@@ -1,0 +1,310 @@
+package dev.tanner.osmat
+
+import dev.tanner.osmat.privilege.EmbeddedPosixShell
+import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
+import dev.tanner.osmat.privilege.ShizukuBinderManager
+import dev.tanner.osmat.privilege.ShizukuController
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * Canonical JVM unit suite for [EmbeddedTermuxBootstrap] and [EmbeddedPosixShell]:
+ * archive extraction, SHA256SUMS verification, Zip-Slip & symlink confinement,
+ * persistent POSIX shell execution, background subshell FD safety, and `shizuku-shell` guards.
+ *
+ * Author: Tanner
+ */
+class EmbeddedTermuxAndPosixShellTest {
+
+    private fun buildZip(entries: Map<String, String>): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zos ->
+            for ((name, content) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(content.toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    @Test
+    fun bootstrap_reportsArchiveMissingExtractsAtomicallySetsEnvAndBlocksZipSlip() {
+        val tempRoot = Files.createTempDirectory("osmat-termux-bootstrap-test-").toFile()
+        try {
+            // 1. Missing archive -> honest BOOTSTRAP_ARCHIVE_MISSING
+            val missing = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "missing"),
+                abiName = "aarch64",
+                archiveStreamProvider = { null },
+            )
+            val missingStatus = missing.ensureInstalled()
+            assertFalse(missingStatus.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_ARCHIVE_MISSING, missingStatus.state)
+            assertNull(missingStatus.bashPath)
+
+            // 2. Valid synthetic bootstrap zip with bin/bash + SYMLINKS.txt
+            val zipBytes = buildZip(
+                mapOf(
+                    "bin/bash" to "#!/bin/sh\necho osmat-embedded-termux\n",
+                    "lib/libandroid-support.so" to "ELF-STUB",
+                    "SYMLINKS.txt" to "bash←bin/sh\n",
+                ),
+            )
+            val okRoot = File(tempRoot, "ok")
+            val installer = EmbeddedTermuxBootstrap(
+                filesRoot = okRoot,
+                abiName = "aarch64",
+                archiveStreamProvider = { name ->
+                    if (name == "bootstrap-aarch64.zip") ByteArrayInputStream(zipBytes) else null
+                },
+            )
+            val ready = installer.ensureInstalled()
+            assertTrue("Expected READY, got ${ready.state}: ${ready.lastError}", ready.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, ready.state)
+            assertNotNull(ready.bashPath)
+            assertTrue(File(okRoot, "usr/bin/bash").isFile)
+            assertTrue(File(okRoot, "home").isDirectory)
+            assertTrue(File(okRoot, "usr/tmp").isDirectory)
+
+            val env = installer.buildEnvironment("/system/bin")
+            assertEquals(File(okRoot, "usr").absolutePath, env["PREFIX"])
+            assertEquals(File(okRoot, "home").absolutePath, env["HOME"])
+            assertTrue(env["PATH"].orEmpty().startsWith(File(okRoot, "usr/bin").absolutePath))
+            assertEquals(File(okRoot, "usr/lib").absolutePath, env["LD_LIBRARY_PATH"])
+            assertEquals("dev.tanner.osmat", env["TERMUX_APP_PACKAGE_NAME"])
+
+            // 3. Zip-Slip attack entry must fail cleanly without writing outside root
+            val evilZip = buildZip(mapOf("../../evil.sh" to "pwn"))
+            val evilInstaller = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "evil"),
+                abiName = "aarch64",
+                archiveStreamProvider = { ByteArrayInputStream(evilZip) },
+            )
+            val failed = evilInstaller.ensureInstalled()
+            assertFalse(failed.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, failed.state)
+            assertFalse(File(tempRoot, "evil.sh").exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bootstrap_confinesSymlinksAndBlocksSingleAndMultiHopEscapes() {
+        val tempRoot = Files.createTempDirectory("osmat-confined-sym-").toFile()
+        try {
+            // 1. Unit-level symlink path confinement inside PREFIX
+            val prefix = File(tempRoot, "usr").apply { mkdirs() }.toPath()
+            assertNotNull(EmbeddedTermuxBootstrap.validateConfinedSymlink(prefix, "../../bin/git", "./libexec/git-core/git-pull"))
+            assertNotNull(EmbeddedTermuxBootstrap.validateConfinedSymlink(prefix, "dash", "./bin/sh"))
+            assertTrue(runCatching { EmbeddedTermuxBootstrap.validateConfinedSymlink(prefix, "/etc/passwd", "./bin/evil") }.exceptionOrNull() is SecurityException)
+            assertTrue(runCatching { EmbeddedTermuxBootstrap.validateConfinedSymlink(prefix, "../../../../escape", "./bin/evil") }.exceptionOrNull() is SecurityException)
+            assertTrue(runCatching { EmbeddedTermuxBootstrap.validateConfinedSymlink(prefix, "bash", "../escape") }.exceptionOrNull() is SecurityException)
+
+            // 2. Direct escaping symlink inside SYMLINKS.txt
+            val escapingZip = buildZip(
+                mapOf("bin/bash" to "#!/bin/sh\n", "SYMLINKS.txt" to "../../../etc/passwd←bin/leak\n"),
+            )
+            val escapeInstaller = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "termux-escape-sym"),
+                abiName = "aarch64",
+            ) { name -> if (name == "bootstrap-aarch64.zip") ByteArrayInputStream(escapingZip) else null }
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, escapeInstaller.ensureInstalled().state)
+
+            // 3. Multi-hop symlink parent traversal (hop 1: a/b/hop_link -> .., hop 2: a/b/hop_link/escape -> ../../outside)
+            val hopZip = buildZip(
+                mapOf(
+                    "bin/bash" to "#!/bin/sh\n",
+                    "a/b/ok.txt" to "ok",
+                    "SYMLINKS.txt" to "..←a/b/hop_link\n../../outside←a/b/hop_link/escape\n",
+                ),
+            )
+            val hopBootstrap = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "termux-hop"),
+                abiName = "aarch64",
+            ) { name -> if (name == "bootstrap-aarch64.zip") ByteArrayInputStream(hopZip) else null }
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, hopBootstrap.ensureInstalled().state)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bootstrap_enforcesSha256SumsWhenRequired() {
+        val tempRoot = Files.createTempDirectory("osmat-termux-sha-").toFile()
+        try {
+            val goodZip = buildZip(mapOf("bin/bash" to "#!/bin/sh\necho ok\n", "SYMLINKS.txt" to "bash←bin/sh\n"))
+            val goodSha = MessageDigest.getInstance("SHA-256").digest(goodZip).joinToString("") { "%02x".format(it) }
+
+            val missingSha = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "termux-no-sha"),
+                abiName = "aarch64",
+                requireSha256Sums = true,
+            ) { name -> if (name == "bootstrap-aarch64.zip") ByteArrayInputStream(goodZip) else null }
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, missingSha.ensureInstalled().state)
+
+            val badSha = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "termux-bad-sha"),
+                abiName = "aarch64",
+                requireSha256Sums = true,
+            ) { name ->
+                when (name) {
+                    "bootstrap-aarch64.zip" -> ByteArrayInputStream(goodZip)
+                    "SHA256SUMS" -> ByteArrayInputStream("${"0".repeat(64)}  bootstrap-aarch64.zip\n".toByteArray())
+                    else -> null
+                }
+            }
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, badSha.ensureInstalled().state)
+
+            val okSha = EmbeddedTermuxBootstrap(
+                filesRoot = File(tempRoot, "termux-ok-sha"),
+                abiName = "aarch64",
+                requireSha256Sums = true,
+            ) { name ->
+                when (name) {
+                    "bootstrap-aarch64.zip" -> ByteArrayInputStream(goodZip)
+                    "SHA256SUMS" -> ByteArrayInputStream("$goodSha  bootstrap-aarch64.zip\n".toByteArray())
+                    else -> null
+                }
+            }
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, okSha.ensureInstalled().state)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_persistsCwdPreservesExitCodeBlocksSleepPollingAndSurvivesBackgroundSubshells() = runTest {
+        val tempRoot = Files.createTempDirectory("osmat-posix-test-").toFile()
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+
+            val step1 = shell.execute("mkdir -p alpha/beta && cd alpha/beta && printf 'ready'", sessionId = "s1")
+            assertTrue("Expected POSIX command success, stderr=${step1.stderr}", step1.ok)
+            assertEquals("ready", step1.stdout)
+            assertFalse(step1.stdout.contains("__OSMAT_PWD__:"))
+            assertTrue(step1.cwd.replace('\\', '/').endsWith("alpha/beta"))
+
+            // Persistent cwd in subsequent command for session "s1"
+            val step2 = shell.execute("echo hello > note.txt && cat note.txt", sessionId = "s1")
+            assertTrue(step2.ok)
+            assertEquals("hello", step2.stdout.trim())
+            assertTrue(File(tempRoot, "alpha/beta/note.txt").isFile)
+
+            // Non-zero exit code preserved across PWD sentinel wrapper
+            val failing = shell.execute("(exit 7)", sessionId = "s1")
+            assertFalse(failing.ok)
+            assertEquals(7, failing.exitCode)
+
+            // Sleep-polling guard
+            val pollBlocked = shell.execute("while true; do sleep 1; done", sessionId = "s1")
+            assertFalse(pollBlocked.ok)
+            assertEquals("SLEEP_POLLING_FORBIDDEN", pollBlocked.errorCode)
+
+            // Background subshells inheriting pipe FDs must not lose output or deadlock future runs
+            for (i in 1..4) {
+                val bg = shell.execute("(sleep 1 &) ; printf 'bg-$i'")
+                assertTrue("Expected bg-$i to succeed without hanging, stderr=${bg.stderr}", bg.ok)
+                assertEquals("bg-$i", bg.stdout)
+            }
+            val afterBg = shell.execute("printf 'still-responsive'")
+            assertTrue(afterBg.ok)
+            assertEquals("still-responsive", afterBg.stdout)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_shizukuShellEnforcesAllowlistReadOnlyDumpsysArmAndLockGates() = runTest {
+        val tempRoot = Files.createTempDirectory("osmat-shizuku-shell-").toFile()
+        var keyguardLocked = false
+        val kp = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val controller = ShizukuController(
+            isKeyguardLockedProvider = { keyguardLocked },
+            hardwarePublicKeyProvider = { kp.public },
+        )
+        val manager = ShizukuBinderManager(context = null, controller = controller)
+        val capturedArgv = ArrayList<List<String>>()
+        val shell = EmbeddedPosixShell(
+            workspaceRoot = tempRoot,
+            shizukuRunner = { argv, _, idempotent ->
+                capturedArgv.add(argv)
+                ShizukuBinderManager.ShizukuExecResult(
+                    exitCode = 0,
+                    stdout = "uid=2000 idempotent=$idempotent argv=${argv.joinToString(" ")}",
+                )
+            },
+            shizukuManager = manager,
+            shizukuController = controller,
+        )
+        try {
+            // 1. UI automation binaries and shell escapes are completely disallowed in shizuku-shell
+            for (forbidden in listOf("input tap 100 200", "am start -n a/.B", "uiautomator dump", "sh -c id")) {
+                val res = shell.execute(forbidden, engine = "shizuku-shell")
+                assertFalse("Expected $forbidden blocked", res.ok)
+                assertEquals("DISALLOWED_SHIZUKU_COMMAND", res.errorCode)
+            }
+
+            // 2. Read-only diagnostics work while disarmed; mutating dumpsys subcommands are NOT read-only
+            val roRes = shell.execute("wm size", engine = "shizuku-shell")
+            assertTrue(roRes.ok)
+            assertEquals(listOf("wm", "size"), capturedArgv.single())
+            assertTrue(roRes.stdout.contains("idempotent=true"))
+
+            assertTrue(EmbeddedPosixShell.isReadOnlyShizukuTokens(listOf("dumpsys", "activity", "activities")))
+            for (mutating in listOf(
+                listOf("dumpsys", "battery", "unplug"),
+                listOf("dumpsys", "battery", "set", "level", "5"),
+                listOf("dumpsys", "battery", "reset"),
+                listOf("dumpsys", "deviceidle", "force-idle"),
+                listOf("dumpsys", "deviceidle", "whitelist", "+com.foo"),
+                listOf("dumpsys", "deviceidle", "enable"),
+                listOf("dumpsys", "deviceidle", "disable"),
+            )) {
+                assertFalse("Expected mutating dumpsys $mutating not read-only", EmbeddedPosixShell.isReadOnlyShizukuTokens(mutating))
+            }
+
+            // 3. Mutating allowlisted commands require armed + unlocked state
+            val mutDisarmed = shell.execute("settings put global stay_on_while_plugged_in 0", engine = "shizuku-shell")
+            assertFalse(mutDisarmed.ok)
+            assertEquals("SHIZUKU_DISARMED", mutDisarmed.errorCode)
+
+            val ch = controller.issueArmChallenge()
+            val sigHex = Signature.getInstance("SHA256withECDSA").run {
+                initSign(kp.private); update(ch.challengeBytes); sign()
+            }.joinToString("") { "%02x".format(it) }
+            assertTrue(controller.armWithSignature(sigHex))
+
+            keyguardLocked = true
+            val mutLocked = shell.execute("wm size 720x1280", engine = "shizuku-shell")
+            assertFalse(mutLocked.ok)
+            assertEquals("USER_UNLOCK_REQUIRED", mutLocked.errorCode)
+
+            keyguardLocked = false
+            val mutArmed = shell.execute("wm size 720x1280", engine = "shizuku-shell")
+            assertTrue(mutArmed.ok)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+}

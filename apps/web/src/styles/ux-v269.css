@@ -1,0 +1,672 @@
+/* ==========================================================================
+   Osmat v2.6.9 — Global Button Scale Unification, Minimalist Chat Canvas,
+   Sidebar Switcher Geometry Fix, Merged Activity Rows & Mobile Workspace Sheet
+   Author: Tanner
+   ========================================================================== */
+
+:root {
+  --osmat-btn-h-lg: 40px;
+  --osmat-btn-h-md: 36px;
+  --osmat-btn-h-sm: 30px;
+  --osmat-btn-h-xs: 26px;
+  --osmat-btn-radius: 10px;
+  --osmat-btn-radius-sm: 8px;
+  --osmat-btn-radius-pill: 999px;
+  --osmat-btn-transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 1. Global Button Size & Style Unification */
+.btn,
+.ah-touch-btn {
+  min-block-size: var(--osmat-btn-h-lg);
+  padding: 0 16px;
+  border-radius: var(--osmat-btn-radius);
+  font-size: 0.85rem;
+  font-weight: 500;
+  line-height: 1.25;
+  gap: 6px;
+  transition: var(--osmat-btn-transition);
+}
+
+.btn.btn-compact,
+.remote-approval-btn-approve,
+.remote-approval-btn-decline {
+  min-block-size: var(--osmat-btn-h-md);
+  padding: 0 13px;
+  border-radius: var(--osmat-btn-radius);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  transition: var(--osmat-btn-transition);
+}
+
+.sidebar-new-chat-btn,
+.sidebar-settings-btn,
+.header-action-pill {
+  min-block-size: var(--osmat-btn-h-md);
+  height: var(--osmat-btn-h-md);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  transition: var(--osmat-btn-transition);
+}
+
+/* Header icon controls share one exact outer height across standalone & glass-capsule buttons */
+.remote-main > header .remote-icon-btn,
+.remote-main > header .mobile-menu-btn,
+.remote-main > header .expand-btn,
+.remote-main > header .mp-header-icon-btn,
+.ht-settings-header .remote-icon-btn {
+  width: var(--osmat-btn-h-md);
+  height: var(--osmat-btn-h-md);
+  min-width: var(--osmat-btn-h-md);
+  min-height: var(--osmat-btn-h-md);
+  border-radius: var(--osmat-btn-radius-pill);
+  transition: var(--osmat-btn-transition);
+}
+
+.header-glass-group {
+  height: var(--osmat-btn-h-md);
+  min-height: var(--osmat-btn-h-md);
+  padding: 3px;
+  gap: 2px;
+  align-items: center;
+  border-radius: var(--osmat-btn-radius-pill);
+  box-sizing: border-box;
+}
+
+.header-glass-group .remote-icon-btn {
+  width: var(--osmat-btn-h-sm);
+  height: var(--osmat-btn-h-sm);
+  min-width: var(--osmat-btn-h-sm);
+  min-height: var(--osmat-btn-h-sm);
+  border-radius: var(--osmat-btn-radius-pill);
+}
+
+/* Unified Composer Controls (Local Osmat + AgentHub Remote) */
+.composer-tool-btn,
+.ah-composer-pill-btn {
+  height: var(--osmat-btn-h-sm);
+  min-block-size: var(--osmat-btn-h-sm);
+  padding: 0 9px;
+  gap: 4.5px;
+  border-radius: var(--osmat-btn-radius-pill);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.25;
+  transition: var(--osmat-btn-transition);
+}
+
+.composer-tool-btn.is-icon-only,
+.ah-composer-pill-btn:has(> svg:only-child) {
+  width: var(--osmat-btn-h-sm);
+  min-width: var(--osmat-btn-h-sm);
+  padding: 0;
+  justify-content: center;
+}
+
+.remote-send-btn,
+.ah-composer-send-btn {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: var(--osmat-btn-radius-pill);
+  transition: var(--osmat-btn-transition);
+}
+
+/* Unified Mini Action Controls */
+.remote-card-mini-copy,
+.ah-mini-copy-btn,
+.cds-thinking-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: var(--osmat-btn-h-xs);
+  min-block-size: var(--osmat-btn-h-xs);
+  padding: 0 8px;
+  border-radius: var(--osmat-btn-radius-sm);
+  font-size: 0.725rem;
+  font-weight: 500;
+  line-height: 1.2;
+  transition: var(--osmat-btn-transition);
+}
+
+@media (pointer: coarse) {
+  .btn:not(.btn-compact),
+  .ah-touch-btn {
+    min-block-size: 40px;
+  }
+  .btn.btn-compact {
+    min-block-size: var(--osmat-btn-h-md);
+  }
+}
+
+@media (max-width: 700px) {
+  .remote-main > header .remote-icon-btn,
+  .remote-main > header .mobile-menu-btn,
+  .remote-main > header .expand-btn,
+  .remote-main > header .mp-header-icon-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+  }
+  .header-glass-group {
+    height: 34px;
+    min-height: 34px;
+    padding: 3px;
+  }
+  .header-glass-group .remote-icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+  }
+}
+
+@media (max-width: 440px) {
+  .remote-main-header-actions .remote-icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .composer-tool-btn,
+  .ah-composer-pill-btn {
+    height: 28px;
+    min-block-size: 28px;
+    padding: 0 7px;
+    gap: 3.5px;
+    font-size: 0.74rem;
+  }
+  .composer-tool-btn.is-icon-only,
+  .ah-composer-pill-btn:has(> svg:only-child) {
+    width: 28px;
+    min-width: 28px;
+    padding: 0;
+  }
+  .remote-send-btn,
+  .ah-composer-send-btn {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+}
+
+/* 2. Sidebar Switcher (`Osmat | AgentHub`) — Proportional Fit, Concentric Radii, Zero Overflow */
+.stage-switcher.is-sidebar-switcher {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 11px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.stage-switcher.is-sidebar-switcher .stage-switch-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  min-block-size: 34px;
+  padding: 0 10px;
+  gap: 5px;
+  border-radius: 8px;
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  overflow: hidden;
+}
+
+.stage-switcher.is-sidebar-switcher .stage-switch-btn > svg {
+  display: inline-flex !important;
+  flex-shrink: 0;
+}
+
+.stage-switcher.is-sidebar-switcher .stage-switch-badge {
+  height: 18px;
+  min-block-size: 18px;
+  padding: 0 5px;
+  gap: 3px;
+  font-size: 0.6875rem;
+  flex-shrink: 0;
+}
+
+/* 3. Minimalist Chat Timeline & Quiet Overflow Actions */
+.remote-user-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  width: 100%;
+}
+
+.remote-user-row .remote-message.user {
+  padding: 10px 15px;
+  border-radius: 18px 18px 5px 18px;
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+
+.remote-message.assistant {
+  border-left: 0;
+  padding: 2px 0;
+  font-size: 0.95rem;
+  line-height: 1.68;
+}
+
+.remote-turn-tag.is-minimal {
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--remote-muted);
+}
+
+.msg-action-row {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-block-size: 26px;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.msg-action-row.is-align-end {
+  justify-content: flex-end;
+  margin-top: 1px;
+  margin-right: 2px;
+}
+
+.remote-user-row:hover .msg-action-row,
+.remote-user-row:focus-within .msg-action-row,
+.remote-message:hover .msg-action-row,
+.remote-message:focus-within .msg-action-row,
+.msg-action-row:has([aria-expanded="true"]) {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .msg-action-row {
+    opacity: 1;
+  }
+}
+
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  min-block-size: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--osmat-btn-radius-sm);
+  background: transparent;
+  color: var(--remote-muted);
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: var(--osmat-btn-transition);
+}
+
+.msg-action-btn.is-icon-only,
+.ah-msg-copy-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-block-size: 28px;
+  padding: 0;
+  border-radius: var(--osmat-btn-radius-sm);
+}
+
+.msg-action-btn:hover,
+.msg-action-btn.is-active,
+.ah-msg-copy-btn:hover {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
+}
+
+.msg-action-btn.is-copied,
+.ah-msg-copy-btn.is-copied {
+  color: var(--remote-green);
+}
+
+.msg-branch-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-right: 2px;
+}
+
+.msg-branch-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--remote-secondary);
+  padding: 0 2px;
+}
+
+.msg-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.msg-more-menu {
+  position: fixed;
+  z-index: 190;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--cds-surface-popover, var(--remote-surface));
+  box-shadow: var(--cds-shadow-popover, 0 10px 28px rgba(15, 23, 42, 0.14));
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.msg-more-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-block-size: 32px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 0.79rem;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.msg-more-item:hover {
+  background: var(--remote-hover);
+}
+
+.msg-more-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.msg-more-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 10px 4px;
+  font-size: 0.72rem;
+  color: var(--remote-muted);
+  line-height: 1.35;
+}
+
+.msg-more-meta + .msg-more-item { border-top: 1px solid var(--remote-line); }
+
+.ah-activity-progressive-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 6px;
+}
+
+.ah-activity-progressive-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  color: var(--remote-secondary);
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ah-activity-progressive-btn:hover {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
+}
+
+.ah-activity-progressive-btn.is-primary {
+  background: var(--cds-clay-soft);
+  border-color: color-mix(in oklab, var(--cds-clay) 38%, transparent);
+  color: var(--cds-clay-ink);
+}
+
+.ah-activity-progressive-btn.is-danger-active {
+  background: color-mix(in oklab, var(--danger-tint) 65%, var(--remote-surface));
+  border-color: color-mix(in oklab, var(--remote-red) 42%, transparent);
+  color: var(--remote-red);
+}
+
+/* 4. AgentHub Header Subtitle, Unified Strip, Rendering State & Compact Merged Activity Rows */
+.header-remote-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.header-remote-host {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.header-remote-sep,
+.header-remote-state {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ah-context-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ah-context-strip .btn.ah-strip-action-btn,
+.ah-context-strip .ah-strip-action-btn {
+  min-block-size: 28px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--osmat-btn-radius-pill);
+  font-size: 0.75rem;
+}
+
+.ah-rendering-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding-block: 6px;
+}
+
+.ah-idle-empty-hint {
+  padding: 28px 8px;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--remote-muted);
+}
+
+.ah-composer-toolbar {
+  gap: 4px;
+}
+
+.ah-composer-tools-left {
+  gap: 3px;
+}
+
+/* 5. Mobile Workspace Picker Bottom Sheet (IME-Safe, Never Covers Header) */
+.ws-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 189;
+  background: rgba(15, 23, 42, 0.24);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+.composer-ws-popover.is-mobile-sheet {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  top: auto;
+  width: auto;
+  max-width: none;
+  border-radius: 20px 20px 14px 14px;
+  z-index: 192;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 18px 46px rgba(15, 23, 42, 0.24);
+}
+
+.ws-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  margin: 8px auto 2px;
+  background: color-mix(in oklab, var(--remote-ink) 20%, transparent);
+  flex-shrink: 0;
+}
+
+.composer-ws-popover.is-mobile-sheet .ws-pop-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 6. Symmetrical Archive & Batch Controls (AgentHub + Local Sidebar) */
+.ah-sb-archive-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+.ah-sb-archive-tabs {
+  display: inline-flex; align-items: center; gap: 2px; height: 32px; padding: 2px; border-radius: 10px;
+  background: var(--well-bg); border: 1px solid var(--remote-line); min-width: 0; box-sizing: border-box; flex: 1 1 auto;
+}
+.ah-sb-archive-tab {
+  flex: 1 1 0%; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 8px;
+  border: 0; border-radius: 7px; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500;
+  cursor: pointer; white-space: nowrap;
+}
+.ah-sb-archive-tab.active { background: var(--remote-surface); color: var(--remote-ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
+.ah-sb-batch-toggle {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 32px; padding: 0 10px; border-radius: 10px;
+  border: 1px solid var(--remote-line); background: var(--remote-surface); color: var(--remote-secondary);
+  font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap; flex-shrink: 0; box-sizing: border-box;
+}
+.ah-sb-batch-toggle:hover:not(:disabled) { background: var(--remote-hover); color: var(--remote-ink); }
+.ah-sb-batch-toggle.active { background: var(--cds-clay-soft); border-color: color-mix(in oklab, var(--cds-clay) 42%, transparent); color: var(--cds-clay-ink); font-weight: 600; }
+.ah-sb-batch-toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+.sidebar-filter-stack { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+.sidebar-filter-row .ah-sb-batch-toggle { height: 34px; border-radius: 999px; padding: 0 11px; }
+.ah-sb-batch-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 9px; border-radius: 10px;
+  border: 1px solid color-mix(in oklab, var(--cds-clay) 28%, var(--remote-line));
+  background: color-mix(in oklab, var(--cds-clay-soft) 55%, var(--remote-surface));
+}
+.ah-sb-batch-link { border: 0; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500; padding: 2px 4px; cursor: pointer; }
+.ah-sb-batch-link:hover { color: var(--remote-ink); }
+.ah-sb-batch-apply {
+  height: 26px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--cds-clay); color: #ffffff;
+  font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.ah-sb-batch-apply:disabled { opacity: 0.45; cursor: not-allowed; }
+.ah-tree-check {
+  width: 17px; height: 17px; margin-top: 2px; border-radius: 5px; border: 1.5px solid var(--remote-line-strong);
+  background: var(--remote-surface); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: #ffffff;
+}
+.ah-tree-check.is-checked { background: var(--cds-clay); border-color: var(--cds-clay); }
+.ah-tree-row.is-batch-checked, .session-row.is-batch-checked { background: color-mix(in oklab, var(--cds-clay-soft) 65%, transparent); }
+.local-batch-row-inner { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
+.ah-context-strip.is-unified {
+  align-items: center;
+  min-height: 32px;
+  padding: 0;
+  gap: 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.ah-strip-action-btn { height: 28px; min-height: 28px; padding: 0 10px; }
+
+/* 7. Antigravity Swarm & Subagent Coordination Panel */
+.ah-swarm-panel {
+  border-radius: 12px; border: 1px solid var(--remote-line); background: var(--remote-surface);
+  overflow: hidden; margin-bottom: 10px;
+}
+.ah-swarm-head {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: 38px; padding: 7px 12px; border: 0; background: transparent; color: var(--remote-ink);
+  font: inherit; cursor: pointer; text-align: left;
+}
+.ah-swarm-head:hover { background: var(--remote-hover); }
+.ah-swarm-head-left, .ah-swarm-head-right { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.ah-swarm-icon { color: var(--cds-clay-ink); flex-shrink: 0; }
+.ah-swarm-title { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ah-swarm-meta { font-size: 11px; color: var(--remote-muted); white-space: nowrap; }
+.ah-swarm-pill {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px;
+  background: var(--well-bg); color: var(--remote-secondary); font-size: 11px; font-weight: 500; flex-shrink: 0;
+}
+.ah-swarm-pill.is-live { background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600; }
+.ah-swarm-pill.is-role { background: var(--ok-tint); color: var(--remote-green); }
+.ah-swarm-caret { color: var(--remote-muted); transition: transform 0.16s ease; flex-shrink: 0; }
+.ah-swarm-caret.is-open { transform: rotate(90deg); }
+.ah-swarm-body {
+  display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px;
+  border-top: 1px solid var(--remote-line); background: var(--step-surface-1);
+}
+.ah-swarm-goal { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.ah-swarm-goal strong { color: var(--remote-ink); font-weight: 600; }
+.ah-swarm-goal p { margin: 0; color: var(--remote-secondary); line-height: 1.5; }
+.ah-swarm-members { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+.ah-swarm-member {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0;
+  padding: 8px 10px; border-radius: 10px; border: 1px solid var(--remote-line); background: var(--remote-surface);
+  color: var(--remote-ink); text-align: left; cursor: pointer; transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.ah-swarm-member:hover:not(:disabled) { border-color: var(--cds-clay); background: var(--remote-hover); }
+.ah-swarm-member.is-current { border-color: var(--cds-clay); background: var(--cds-clay-soft); cursor: default; }
+.ah-swarm-member.is-killed { opacity: 0.68; }
+.ah-swarm-member-top { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
+.ah-swarm-member-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ah-swarm-member-role { margin-left: auto; font-size: 10.5px; color: var(--remote-muted); white-space: nowrap; flex-shrink: 0; }
+.ah-swarm-member-sub {
+  width: 100%; font-size: 11px; color: var(--remote-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ah-swarm-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--remote-muted); }
+.ah-swarm-dot.is-running { background: var(--cds-clay); box-shadow: 0 0 0 2px var(--cds-clay-soft); }
+.ah-swarm-dot.is-waiting { background: var(--remote-green); }
+.ah-swarm-dot.is-killed, .ah-swarm-dot.is-stopped { opacity: 0.5; }
+.ah-swarm-board {
+  border-radius: 9px; border: 1px solid var(--remote-line); background: var(--remote-surface); padding: 6px 10px;
+}
+.ah-swarm-board > summary { font-size: 11.5px; font-weight: 500; color: var(--remote-secondary); cursor: pointer; user-select: none; }
+.ah-swarm-board-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 220px; overflow-y: auto; }
+.ah-swarm-board-item { display: flex; flex-direction: column; gap: 2px; padding-top: 6px; border-top: 1px solid var(--remote-line); }
+.ah-swarm-board-item:first-child { padding-top: 0; border-top: 0; }
+.ah-swarm-board-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--remote-ink); }
+.ah-swarm-board-text { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--remote-secondary); white-space: pre-wrap; word-break: break-word; }

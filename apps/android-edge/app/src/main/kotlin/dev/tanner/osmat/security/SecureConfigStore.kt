@@ -1,0 +1,638 @@
+package dev.tanner.osmat.security
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import dev.tanner.osmat.keepalive.HttpOriginGuard
+import dev.tanner.osmat.keepalive.LoopbackHttpSupport
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.InvalidAlgorithmParameterException
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * AES-256-GCM authenticated configuration store + bounded structured local file store (`sessions.json`,
+ * `MEMORY.md <= 2200 chars`, `USER.md <= 1375 chars`) for Osmat Android Edge.
+ *
+ * Author: Tanner
+ */
+class SecureConfigStore private constructor(
+    private val keyProvider: () -> SecretKey,
+    private val reader: (String) -> String?,
+    private val writer: (String, String?) -> Unit,
+    val storageDir: File,
+) {
+    private constructor(appContext: Context, prefs: SharedPreferences) : this(
+        keyProvider = { getOrCreateAndroidMasterKey() },
+        reader = { k -> prefs.getString(k, null) },
+        writer = { k, v -> prefs.edit().apply { if (v == null) remove(k) else putString(k, v) }.apply() },
+        storageDir = File(appContext.filesDir, "osmat-store"),
+    )
+
+    constructor(context: Context) : this(
+        appContext = context.applicationContext,
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
+
+    constructor(
+        secretKey: SecretKey,
+        backingMap: MutableMap<String, String> = LinkedHashMap(),
+        storageDir: File = Files.createTempDirectory("osmat-jvm-store").toFile(),
+    ) : this(
+        keyProvider = { secretKey },
+        reader = { k -> backingMap[k] },
+        writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
+        storageDir = storageDir,
+    )
+
+    data class StandaloneGatewayConfig(
+        val apiBaseUrl: String = DEFAULT_API_BASE_URL,
+        val apiKey: String = "",
+        val wireProtocol: String = DEFAULT_WIRE_PROTOCOL,
+        val defaultModel: String = DEFAULT_MODEL_ID,
+        val startInstruction: String = "",
+        val agentHubBaseUrl: String = "",
+        val hasAgentHubAuth: Boolean = false,
+        val agentHubTokenMasked: String = "",
+    ) {
+        fun toPublicJson(): JsonObject = buildJsonObject {
+            put("apiBaseUrl", apiBaseUrl); put("hasApiKey", apiKey.isNotBlank()); put("apiKeyMasked", maskApiKey(apiKey))
+            put("wireProtocol", wireProtocol); put("defaultModel", defaultModel); put("startInstruction", startInstruction)
+            put("agentHubBaseUrl", agentHubBaseUrl); put("hasAgentHubAuth", hasAgentHubAuth); put("agentHubTokenMasked", agentHubTokenMasked)
+        }
+    }
+
+    data class AgentHubGatewayConfig(
+        val baseUrl: String = "",
+        val token: String = "",
+        val cookie: String = "",
+        val cfClientId: String = "",
+        val cfClientSecret: String = "",
+    ) {
+        fun toPublicJson(): JsonObject = buildJsonObject {
+            put("agentHubBaseUrl", baseUrl)
+            put("hasAgentHubAuth", token.isNotBlank() || cookie.isNotBlank())
+            put("agentHubTokenMasked", maskApiKey(token.ifBlank { cookie }))
+            put("hasAgentHubCfSecret", cfClientSecret.isNotBlank())
+        }
+    }
+
+    data class MagpiePluginConfig(
+        val enabled: Boolean = false,
+        val reusePrimaryEndpoint: Boolean = true,
+        val baseUrl: String = "",
+        val apiKey: String = "",
+        val cfClientId: String = "",
+        val cfClientSecret: String = "",
+        val pinnedAccount: String = "",
+        val enabledMcpServers: List<String> = emptyList(),
+    ) {
+        fun toPublicJson(effectiveBaseUrl: String, effectiveApiKey: String): JsonObject = buildJsonObject {
+            put("enabled", enabled); put("reusePrimaryEndpoint", reusePrimaryEndpoint); put("baseUrl", baseUrl)
+            put("effectiveBaseUrl", effectiveBaseUrl); put("hasApiKey", effectiveApiKey.isNotBlank())
+            put("apiKeyMasked", maskApiKey(effectiveApiKey)); put("cfClientId", cfClientId)
+            put("hasCfSecret", cfClientSecret.isNotBlank()); put("pinnedAccount", pinnedAccount)
+            put("enabledMcpServers", buildJsonArray { enabledMcpServers.forEach { add(JsonPrimitive(it)) } })
+        }
+    }
+
+    @Serializable
+    data class StoredToolCall(
+        val id: String,
+        val name: String,
+        val argumentsJson: String = "{}",
+        val thoughtSignature: String = "",
+    )
+
+    @Serializable
+    data class StoredThinkingBlock(val thinking: String = "", val signature: String = "", val redactedData: String = "")
+
+    @Serializable
+    data class StoredTodoItem(val id: String, val title: String, val status: String = "pending")
+
+    @Serializable
+    data class StoredSessionMessage(
+        val role: String,
+        val content: String,
+        val timestampMs: Long = System.currentTimeMillis(),
+        val entryId: String = "",
+        val thinking: String = "",
+        val thinkingBlocks: List<StoredThinkingBlock> = emptyList(),
+        val reasoningContent: String = "",
+        val toolCalls: List<StoredToolCall> = emptyList(),
+        val toolCallId: String = "",
+        val toolName: String = "",
+        val isError: Boolean = false,
+        val durationMs: Long = 0L,
+        val imageCount: Int = 0,
+    )
+
+    @Serializable
+    data class StoredSessionRecord(
+        val id: String,
+        val title: String,
+        val modelId: String = DEFAULT_MODEL_ID,
+        val createdAt: Long = System.currentTimeMillis(),
+        val updatedAt: Long = System.currentTimeMillis(),
+        val messages: List<StoredSessionMessage> = emptyList(),
+        val pinned: Boolean = false,
+        val archived: Boolean = false,
+        val harnessMode: String = "auto",
+        val executionPlane: String = "phone-direct-api",
+        val strengthProfile: String = "",
+        val todos: List<StoredTodoItem> = emptyList(),
+    ) {
+        fun toJson(): JsonObject = SessionStoreSupport.sessionRecordToJson(this)
+    }
+
+    private val fileLock = Any()
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
+    private val secretCache = ConcurrentHashMap<String, Pair<String, String>>(16)
+    private var cachedMemoryMd: String? = null
+    private var cachedMemoryStamp: Long = Long.MIN_VALUE
+    private var cachedUserMd: String? = null
+    private var cachedUserStamp: Long = Long.MIN_VALUE
+    private var cachedSessions: List<StoredSessionRecord>? = null
+    private var cachedSessionsStamp: Long = Long.MIN_VALUE
+
+    init {
+        runCatching { storageDir.mkdirs() }
+    }
+
+    fun putSecret(key: String, plaintext: String) {
+        val sealed = encryptValue(plaintext, keyProvider(), aad = "$OSMAT_PACKAGE:$key")
+        writer(key, sealed)
+        secretCache[key] = sealed to plaintext
+    }
+
+    fun getSecret(key: String): String? {
+        val raw = reader(key) ?: run { secretCache.remove(key); return null }
+        secretCache[key]?.takeIf { it.first == raw }?.let { return it.second }
+        val decrypted = runCatching { decryptValue(raw, keyProvider(), aad = "$OSMAT_PACKAGE:$key") }.getOrNull()
+        if (decrypted != null) secretCache[key] = raw to decrypted
+        return decrypted
+    }
+
+    fun removeSecret(key: String) {
+        secretCache.remove(key)
+        writer(key, null)
+    }
+
+    fun isHandoffCompleted(): Boolean = getSecret(KEY_HANDOFF_COMPLETED) == "true"
+
+    fun setHandoffCompleted(completed: Boolean) = putSecret(KEY_HANDOFF_COMPLETED, if (completed) "true" else "false")
+
+    private fun unmaskedSecret(raw: String?): String? = raw?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
+
+    private fun hasOriginChanged(prevUrlKey: String, nextUrl: String?): Boolean {
+        val prev = getSecret(prevUrlKey)?.trim().orEmpty()
+        return nextUrl != null && prev.isNotEmpty() && !HttpOriginGuard.isSameOrigin(prev, nextUrl.trim())
+    }
+
+    private fun updateSecretField(key: String, candidate: String?, forceClear: Boolean) {
+        if (forceClear) removeSecret(key) else if (!candidate.isNullOrBlank()) putSecret(key, candidate.trim())
+    }
+
+    fun getGatewayConfig(): StandaloneGatewayConfig {
+        var rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
+        val rawKey = getSecret(KEY_API_KEY).orEmpty()
+        var rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
+        if (getSecret(KEY_LEGACY_DEFAULT_CLEANED) != "true") {
+            val isLegacyResidue = rawKey.isBlank() && rawUrl == "http://127.0.0.1:3425" &&
+                (rawModel.isEmpty() || rawModel == "anthropic/claude-sonnet-4-5")
+            if (isLegacyResidue) {
+                removeSecret(KEY_API_BASE_URL); removeSecret(KEY_DEFAULT_MODEL)
+                rawUrl = ""; rawModel = ""
+            }
+            putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
+        }
+        val hub = getAgentHubConfig()
+        return StandaloneGatewayConfig(
+            apiBaseUrl = rawUrl.ifEmpty { DEFAULT_API_BASE_URL },
+            apiKey = rawKey,
+            wireProtocol = getSecret(KEY_WIRE_PROTOCOL)?.trim()?.ifEmpty { DEFAULT_WIRE_PROTOCOL } ?: DEFAULT_WIRE_PROTOCOL,
+            defaultModel = rawModel.ifEmpty { DEFAULT_MODEL_ID },
+            startInstruction = getSecret(KEY_START_INSTRUCTION).orEmpty(),
+            agentHubBaseUrl = hub.baseUrl,
+            hasAgentHubAuth = hub.token.isNotBlank() || hub.cookie.isNotBlank(),
+            agentHubTokenMasked = maskApiKey(hub.token.ifBlank { hub.cookie }),
+        )
+    }
+
+    fun getAgentHubConfig(): AgentHubGatewayConfig = AgentHubGatewayConfig(
+        baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
+        token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
+        cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
+        cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
+        cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
+    )
+
+    fun saveAgentHubConfig(
+        baseUrl: String? = null,
+        token: String? = null,
+        cookie: String? = null,
+        cfClientId: String? = null,
+        cfClientSecret: String? = null,
+        clearAuth: Boolean = false,
+        clearCfSecret: Boolean = false,
+    ): AgentHubGatewayConfig {
+        val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
+        val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
+        baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
+        if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
+            removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
+        } else {
+            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, originChanged && effToken.isNullOrBlank())
+            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, originChanged && effCookie.isNullOrBlank())
+        }
+        cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
+        updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
+        return getAgentHubConfig()
+    }
+
+    fun getMagpiePluginConfig(): MagpiePluginConfig = MagpiePluginConfig(
+        enabled = getSecret(KEY_MAGPIE_ENABLED) == "true",
+        reusePrimaryEndpoint = getSecret(KEY_MAGPIE_REUSE_PRIMARY) != "false",
+        baseUrl = getSecret(KEY_MAGPIE_BASE_URL)?.trim().orEmpty(),
+        apiKey = getSecret(KEY_MAGPIE_API_KEY)?.trim().orEmpty(),
+        cfClientId = getSecret(KEY_MAGPIE_CF_ID)?.trim().orEmpty(),
+        cfClientSecret = getSecret(KEY_MAGPIE_CF_SECRET)?.trim().orEmpty(),
+        pinnedAccount = getSecret(KEY_MAGPIE_PINNED_ACCOUNT)?.trim().orEmpty(),
+        enabledMcpServers = getSecret(KEY_MAGPIE_MCP_SERVERS).orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+    )
+
+    fun saveMagpiePluginConfig(
+        enabled: Boolean? = null,
+        reusePrimaryEndpoint: Boolean? = null,
+        baseUrl: String? = null,
+        apiKey: String? = null,
+        clearApiKey: Boolean = false,
+        cfClientId: String? = null,
+        cfClientSecret: String? = null,
+        clearCfSecret: Boolean = false,
+        pinnedAccount: String? = null,
+        enabledMcpServers: List<String>? = null,
+    ): MagpiePluginConfig {
+        val originChanged = hasOriginChanged(KEY_MAGPIE_BASE_URL, baseUrl)
+        val effKey = unmaskedSecret(apiKey); val effCf = unmaskedSecret(cfClientSecret)
+        enabled?.let { putSecret(KEY_MAGPIE_ENABLED, if (it) "true" else "false") }
+        reusePrimaryEndpoint?.let { putSecret(KEY_MAGPIE_REUSE_PRIMARY, if (it) "true" else "false") }
+        baseUrl?.let { putSecret(KEY_MAGPIE_BASE_URL, it.trim()) }
+        updateSecretField(KEY_MAGPIE_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
+        cfClientId?.let { putSecret(KEY_MAGPIE_CF_ID, it.trim()) }
+        updateSecretField(KEY_MAGPIE_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
+        pinnedAccount?.let { putSecret(KEY_MAGPIE_PINNED_ACCOUNT, it.trim().take(120)) }
+        enabledMcpServers?.let { list ->
+            val safe = list.map { it.trim() }.filter { it.matches(Regex("^[A-Za-z0-9_-]{1,48}$")) }.distinct()
+            putSecret(KEY_MAGPIE_MCP_SERVERS, safe.joinToString(","))
+        }
+        return getMagpiePluginConfig()
+    }
+
+    fun saveGatewayConfig(
+        apiBaseUrl: String? = null,
+        apiKey: String? = null,
+        wireProtocol: String? = null,
+        defaultModel: String? = null,
+        startInstruction: String? = null,
+        clearApiKey: Boolean = false,
+    ): StandaloneGatewayConfig {
+        putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
+        val originChanged = hasOriginChanged(KEY_API_BASE_URL, apiBaseUrl)
+        val effKey = unmaskedSecret(apiKey)
+        apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
+        updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
+        wireProtocol?.let { putSecret(KEY_WIRE_PROTOCOL, it.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL }) }
+        defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
+        startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
+        return getGatewayConfig()
+    }
+
+    private fun fileStamp(f: File): Long = if (f.isFile) (f.lastModified() shl 20) xor f.length() else -1L
+
+    fun readMemoryMd(): String = synchronized(fileLock) {
+        val f = File(storageDir, FILE_MEMORY_MD); val stamp = fileStamp(f)
+        cachedMemoryMd?.takeIf { stamp == cachedMemoryStamp }?.let { return@synchronized it }
+        val loaded = if (f.isFile) f.readText(StandardCharsets.UTF_8).take(MAX_MEMORY_CHARS) else ""
+        cachedMemoryMd = loaded; cachedMemoryStamp = stamp; loaded
+    }
+
+    fun writeMemoryMd(content: String): Result<String> = synchronized(fileLock) {
+        if (content.length > MAX_MEMORY_CHARS) return@synchronized Result.failure(IllegalArgumentException("MEMORY.md length (${content.length}) exceeds cap ($MAX_MEMORY_CHARS chars)."))
+        storageDir.mkdirs(); val f = File(storageDir, FILE_MEMORY_MD)
+        f.writeText(content, StandardCharsets.UTF_8)
+        cachedMemoryMd = content; cachedMemoryStamp = fileStamp(f); Result.success(content)
+    }
+
+    fun readUserMd(): String = synchronized(fileLock) {
+        val f = File(storageDir, FILE_USER_MD); val stamp = fileStamp(f)
+        cachedUserMd?.takeIf { stamp == cachedUserStamp }?.let { return@synchronized it }
+        val loaded = if (f.isFile) f.readText(StandardCharsets.UTF_8).take(MAX_USER_CHARS) else ""
+        cachedUserMd = loaded; cachedUserStamp = stamp; loaded
+    }
+
+    fun writeUserMd(content: String): Result<String> = synchronized(fileLock) {
+        if (content.length > MAX_USER_CHARS) return@synchronized Result.failure(IllegalArgumentException("USER.md length (${content.length}) exceeds cap ($MAX_USER_CHARS chars)."))
+        storageDir.mkdirs(); val f = File(storageDir, FILE_USER_MD)
+        f.writeText(content, StandardCharsets.UTF_8)
+        cachedUserMd = content; cachedUserStamp = fileStamp(f); Result.success(content)
+    }
+
+    fun manageMemory(target: String, operation: String, content: String = "", oldText: String = ""): JsonObject = synchronized(fileLock) {
+        val isUser = target.trim().equals("user", ignoreCase = true)
+        SessionStoreSupport.applyMemoryOperation(
+            targetLabel = if (isUser) "user" else "memory", operation = operation,
+            current = if (isUser) readUserMd() else readMemoryMd(), cap = if (isUser) MAX_USER_CHARS else MAX_MEMORY_CHARS,
+            content = content, oldText = oldText, writer = { next -> if (isUser) writeUserMd(next) else writeMemoryMd(next) },
+        )
+    }
+
+    fun listSessions(): List<StoredSessionRecord> = synchronized(fileLock) {
+        val f = File(storageDir, FILE_SESSIONS_JSON); val stamp = fileStamp(f)
+        cachedSessions?.takeIf { stamp == cachedSessionsStamp }?.let { return@synchronized it }
+        val loaded = if (!f.isFile) emptyList() else runCatching {
+            json.decodeFromString<List<StoredSessionRecord>>(f.readText(StandardCharsets.UTF_8))
+        }.getOrDefault(emptyList())
+        cachedSessions = loaded; cachedSessionsStamp = stamp; loaded
+    }
+
+    fun getSession(sessionId: String): StoredSessionRecord? = listSessions().firstOrNull { it.id == sessionId }
+
+    fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(fileLock) {
+        val existing = listSessions().toMutableList()
+        val idx = existing.indexOfFirst { it.id == session.id }
+        if (idx >= 0) existing[idx] = session else existing.add(0, session)
+        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        session
+    }
+
+    fun appendSessionTurn(sessionId: String, modelId: String, userText: String, assistantText: String): StoredSessionRecord {
+        val now = System.currentTimeMillis()
+        return appendStructuredMessages(
+            sessionId = sessionId, modelId = modelId,
+            newMessages = listOf(
+                StoredSessionMessage(role = "user", content = userText, timestampMs = now),
+                StoredSessionMessage(role = "assistant", content = assistantText, timestampMs = now + 1),
+            ),
+            titleHint = userText,
+        )
+    }
+
+    fun appendStructuredMessages(
+        sessionId: String,
+        modelId: String,
+        newMessages: List<StoredSessionMessage>,
+        todos: List<StoredTodoItem>? = null,
+        titleHint: String? = null,
+    ): StoredSessionRecord = synchronized(fileLock) {
+        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(listSessions(), sessionId, modelId, newMessages, todos, titleHint)
+        persistSessions(all)
+        updated
+    }
+
+    fun patchSessionMetadata(
+        sessionId: String,
+        title: String? = null,
+        pinned: Boolean? = null,
+        archived: Boolean? = null,
+        modelId: String? = null,
+        harnessMode: String? = null,
+        executionPlane: String? = null,
+        strengthProfile: String? = null,
+        todos: List<StoredTodoItem>? = null,
+    ): StoredSessionRecord = synchronized(fileLock) {
+        val (updated, all) = SessionStoreSupport.patchMetadataInList(
+            listSessions(), sessionId, getGatewayConfig().defaultModel,
+            title, pinned, archived, modelId, harnessMode, executionPlane, strengthProfile, todos,
+        )
+        persistSessions(all)
+        updated
+    }
+
+    fun compactSessionHistory(
+        sessionId: String,
+        summaryText: String,
+        keepRecentUserTurns: Int = 2,
+    ): Boolean = synchronized(fileLock) {
+        val existing = listSessions().toMutableList()
+        val idx = existing.indexOfFirst { it.id == sessionId }
+        if (idx < 0) return@synchronized false
+        val current = existing[idx]
+        if (current.messages.size <= 4) return@synchronized false
+        var userTurns = 0
+        var cutIdx = -1
+        for (i in current.messages.lastIndex downTo 1) {
+            if (current.messages[i].role.equals("user", ignoreCase = true)) {
+                userTurns += 1
+                if (userTurns >= keepRecentUserTurns) {
+                    cutIdx = i
+                    break
+                }
+            }
+        }
+        if (cutIdx <= 1) return@synchronized false
+        val summaryMsg = StoredSessionMessage(
+            role = "user",
+            content = "[Compacted $cutIdx earlier messages] ${summaryText.trim().take(600)}",
+            timestampMs = System.currentTimeMillis(),
+            entryId = "compact_${System.currentTimeMillis()}",
+        )
+        val compacted = listOf(summaryMsg) + current.messages.drop(cutIdx)
+        existing[idx] = current.copy(messages = compacted, updatedAt = System.currentTimeMillis())
+        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        true
+    }
+
+    fun truncateSession(
+        sessionId: String,
+        keepCount: Int? = null,
+        beforeEntryId: String? = null,
+        afterEntryId: String? = null,
+    ): StoredSessionRecord? = synchronized(fileLock) {
+        val existing = listSessions().toMutableList()
+        val idx = existing.indexOfFirst { it.id == sessionId }
+        if (idx < 0) return@synchronized null
+        val current = existing[idx]
+        val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
+        val updated = current.copy(messages = sliced, updatedAt = System.currentTimeMillis())
+        existing[idx] = updated
+        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        updated
+    }
+
+    fun branchSession(
+        sourceSessionId: String,
+        entryId: String,
+        newSessionId: String? = null,
+        newTitle: String? = null,
+    ): StoredSessionRecord? = synchronized(fileLock) {
+        val (branched, all) = SessionStoreSupport.branchSessionInList(listSessions(), sourceSessionId, entryId, newSessionId, newTitle)
+            ?: return@synchronized null
+        persistSessions(all)
+        branched
+    }
+
+    fun exportSessionMarkdown(sessionId: String): Pair<String, String>? =
+        getSession(sessionId)?.let(SessionStoreSupport::exportSessionMarkdown)
+
+    fun deleteSession(sessionId: String): Boolean = synchronized(fileLock) {
+        val existing = listSessions()
+        val filtered = existing.filterNot { it.id == sessionId }
+        if (filtered.size == existing.size) return@synchronized false
+        persistSessions(filtered)
+        true
+    }
+
+    private fun persistSessions(records: List<StoredSessionRecord>) {
+        storageDir.mkdirs()
+        val f = File(storageDir, FILE_SESSIONS_JSON)
+        val tmp = File(storageDir, "$FILE_SESSIONS_JSON.tmp")
+        val bytes = json.encodeToString(records).toByteArray(StandardCharsets.UTF_8)
+        java.io.FileOutputStream(tmp).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(f)) {
+            f.writeBytes(bytes)
+            runCatching { tmp.delete() }
+        }
+        cachedSessions = records
+        cachedSessionsStamp = fileStamp(f)
+    }
+
+    companion object {
+        const val PREFS_NAME = "dev.tanner.osmat.secure_prefs"
+        const val MASTER_KEY_ALIAS = "osmat.aes256.config.v1"
+        const val LEGACY_PACKAGE = NotificationOwnerHandoff.LEGACY_PACKAGE
+        const val OSMAT_PACKAGE = NotificationOwnerHandoff.OSMAT_PACKAGE
+        const val MAX_MEMORY_CHARS = 2200
+        const val MAX_USER_CHARS = 1375
+        const val DEFAULT_API_BASE_URL = ""
+        const val DEFAULT_WIRE_PROTOCOL = "chat_completions"
+        const val DEFAULT_MODEL_ID = ""
+
+        private const val FILE_SESSIONS_JSON = "sessions.json"
+        private const val FILE_MEMORY_MD = "MEMORY.md"
+        private const val FILE_USER_MD = "USER.md"
+        private const val KEY_HANDOFF_COMPLETED = "notification_handoff_completed"
+        private const val KEY_LEGACY_DEFAULT_CLEANED = "legacy_default_cleaned_v23"
+        private const val KEY_API_BASE_URL = "gateway_api_base_url"
+        private const val KEY_API_KEY = "gateway_api_key"
+        private const val KEY_WIRE_PROTOCOL = "gateway_wire_protocol"
+        private const val KEY_DEFAULT_MODEL = "gateway_default_model"
+        private const val KEY_START_INSTRUCTION = "gateway_start_instruction"
+        private const val KEY_AGENTHUB_BASE_URL = "agenthub_base_url"
+        private const val KEY_AGENTHUB_TOKEN = "agenthub_token"
+        private const val KEY_AGENTHUB_COOKIE = "agenthub_cookie"
+        private const val KEY_AGENTHUB_CF_ID = "agenthub_cf_id"
+        private const val KEY_AGENTHUB_CF_SECRET = "agenthub_cf_secret"
+        private const val KEY_MAGPIE_ENABLED = "magpie_plugin_enabled"
+        private const val KEY_MAGPIE_REUSE_PRIMARY = "magpie_plugin_reuse_primary"
+        private const val KEY_MAGPIE_BASE_URL = "magpie_plugin_base_url"
+        private const val KEY_MAGPIE_API_KEY = "magpie_plugin_api_key"
+        private const val KEY_MAGPIE_CF_ID = "magpie_plugin_cf_id"
+        private const val KEY_MAGPIE_CF_SECRET = "magpie_plugin_cf_secret"
+        private const val KEY_MAGPIE_PINNED_ACCOUNT = "magpie_plugin_pinned_account"
+        private const val KEY_MAGPIE_MCP_SERVERS = "magpie_plugin_mcp_servers"
+
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_IV_BYTES = 12
+        private const val GCM_TAG_BITS = 128
+        private val secureRandom = SecureRandom()
+
+        private fun maskApiKey(key: String): String {
+            val t = key.trim()
+            return when { t.isEmpty() -> ""; t.length <= 8 -> "••••"; else -> "${t.take(4)}••••${t.takeLast(4)}" }
+        }
+
+        @JvmStatic
+        fun shouldSuppressDuplicatePush(hermesInstalled: Boolean, handoffCompleted: Boolean): Boolean =
+            NotificationOwnerHandoff.shouldSuppressDuplicatePush(hermesInstalled, handoffCompleted)
+
+        @JvmStatic
+        fun generateJvmTestKey(): SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+
+        @JvmStatic
+        fun encryptValue(plaintext: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            fun initFallbackIv(): ByteArray = ByteArray(GCM_IV_BYTES).also {
+                secureRandom.nextBytes(it)
+                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, it))
+            }
+            val iv = try {
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                cipher.iv?.takeIf { it.isNotEmpty() } ?: initFallbackIv()
+            } catch (_: InvalidAlgorithmParameterException) {
+                initFallbackIv()
+            } catch (_: UnsupportedOperationException) {
+                initFallbackIv()
+            }
+            cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
+            val ciphertext = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
+            val enc = Base64.getUrlEncoder().withoutPadding()
+            return "v1:${enc.encodeToString(iv)}:${enc.encodeToString(ciphertext)}"
+        }
+
+        @JvmStatic
+        fun decryptValue(envelope: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String {
+            val parts = envelope.split(':')
+            require(parts.size == 3 && parts[0] == "v1") { "Malformed AES-GCM envelope" }
+            val dec = Base64.getUrlDecoder()
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, dec.decode(parts[1])))
+            cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
+            return String(cipher.doFinal(dec.decode(parts[2])), StandardCharsets.UTF_8)
+        }
+
+        private val singletonLock = Any()
+        @Volatile private var sharedInstance: SecureConfigStore? = null
+
+        @JvmStatic
+        fun getInstance(context: Context): SecureConfigStore =
+            sharedInstance ?: synchronized(singletonLock) {
+                sharedInstance ?: SecureConfigStore(context.applicationContext).also { sharedInstance = it }
+            }
+
+        private val masterKeyLock = Any()
+        @Volatile private var cachedAndroidMasterKey: SecretKey? = null
+
+        private fun getOrCreateAndroidMasterKey(): SecretKey =
+            cachedAndroidMasterKey ?: synchronized(masterKeyLock) {
+                cachedAndroidMasterKey ?: run {
+                    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                    val existing = (ks.getEntry(MASTER_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                    val key = existing ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).apply {
+                        init(
+                            KeyGenParameterSpec.Builder(MASTER_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                                .setKeySize(256)
+                                .build(),
+                        )
+                    }.generateKey()
+                    cachedAndroidMasterKey = key
+                    key
+                }
+            }
+    }
+}

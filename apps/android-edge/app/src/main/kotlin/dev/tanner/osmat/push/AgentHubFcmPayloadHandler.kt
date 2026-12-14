@@ -1,0 +1,231 @@
+package dev.tanner.osmat.push
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import dev.tanner.osmat.MainActivity
+import dev.tanner.osmat.keepalive.OsmatNotificationHelper
+
+/**
+ * Unified FCM data-only payload dispatcher supporting both Osmat native Hub pushes
+ * (`title`, `body`, `sessionId`) and AgentHub Gateway v2.8.65+ Remote FCM pushes
+ * (`type`: `approval` / `cancel_approval` / `question` / `cancel_question` / `reply` /
+ * `desktop_idle` / `error` / `test`, `hub_session_id`, `runner_id`, `approval_id`,
+ * `question_id`, `event_id`).
+ *
+ * - Provides deterministic notification IDs so `cancel_approval` and `cancel_question`
+ *   immediately clear stale heads-up alerts without leaving orphan notifications.
+ * - Maintains a bounded `event_id` deduplication cache (128 entries, 5 min TTL).
+ *
+ * Author: Tanner
+ */
+internal object AgentHubFcmPayloadHandler {
+
+    private const val DEDUP_MAX_ENTRIES = 128
+    private const val DEDUP_TTL_MS = 5 * 60_000L
+    private const val NOTIF_ID_BASE = 20_000
+    private const val NOTIF_ID_RANGE = 40_000
+
+    sealed class ParsedAction {
+        data class Post(
+            val notifId: Int,
+            val title: String,
+            val body: String,
+            val sessionKey: String?,
+            val eventId: String?,
+            val category: String,
+        ) : ParsedAction()
+
+        data class Cancel(
+            val notifId: Int,
+            val kind: String,
+            val targetId: String,
+        ) : ParsedAction()
+
+        data object Ignore : ParsedAction()
+    }
+
+    private val seenEventIds = LinkedHashMap<String, Long>(DEDUP_MAX_ENTRIES + 1, 0.75f, true)
+
+    @Synchronized
+    fun clearDedupCacheForTest() {
+        seenEventIds.clear()
+    }
+
+    @Synchronized
+    fun shouldDropDuplicate(eventId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val clean = eventId?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        val iter = seenEventIds.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (nowMs - entry.value > DEDUP_TTL_MS) iter.remove()
+        }
+        val prev = seenEventIds[clean]
+        if (prev != null && nowMs - prev <= DEDUP_TTL_MS) {
+            return true
+        }
+        seenEventIds[clean] = nowMs
+        while (seenEventIds.size > DEDUP_MAX_ENTRIES) {
+            val firstKey = seenEventIds.entries.firstOrNull()?.key ?: break
+            seenEventIds.remove(firstKey)
+        }
+        return false
+    }
+
+    fun notificationIdForKey(key: String): Int {
+        val positive = key.hashCode() and 0x7FFF_FFFF
+        return NOTIF_ID_BASE + (positive % NOTIF_ID_RANGE)
+    }
+
+    fun approvalNotificationId(approvalId: String): Int =
+        notificationIdForKey("ah:approval:${approvalId.trim()}")
+
+    fun questionNotificationId(questionId: String): Int =
+        notificationIdForKey("ah:question:${questionId.trim()}")
+
+    fun parsePayload(
+        data: Map<String, String>,
+        fallbackTitle: String? = null,
+        fallbackBody: String? = null,
+    ): ParsedAction {
+        val type = data["type"]?.trim()?.lowercase().orEmpty()
+        val eventId = data["event_id"]?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (type == "cancel_approval") {
+            val approvalId = data["approval_id"]?.trim().orEmpty()
+            return if (approvalId.isNotEmpty()) {
+                ParsedAction.Cancel(
+                    notifId = approvalNotificationId(approvalId),
+                    kind = "approval",
+                    targetId = approvalId,
+                )
+            } else {
+                ParsedAction.Ignore
+            }
+        }
+        if (type == "cancel_question") {
+            val questionId = data["question_id"]?.trim().orEmpty()
+            return if (questionId.isNotEmpty()) {
+                ParsedAction.Cancel(
+                    notifId = questionNotificationId(questionId),
+                    kind = "question",
+                    targetId = questionId,
+                )
+            } else {
+                ParsedAction.Ignore
+            }
+        }
+
+        val runnerId = data["runner_id"]?.trim().orEmpty()
+        val hubSessionId = data["hub_session_id"]?.trim().orEmpty()
+        val approvalId = data["approval_id"]?.trim().orEmpty()
+        val questionId = data["question_id"]?.trim().orEmpty()
+        val nativeSessionId = data["sessionId"]?.trim().orEmpty()
+
+        val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: when (type) {
+                "approval" -> "AgentHub 等待审批放行"
+                "question" -> "AgentHub 等待你的回答"
+                "reply" -> "AgentHub 回合已完成"
+                "desktop_idle" -> "电脑端会话已空闲"
+                "error" -> "AgentHub 运行异常"
+                "test" -> "AgentHub 系统推送已就绪"
+                else -> "Osmat"
+            }
+        val body = data["body"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackBody?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return ParsedAction.Ignore
+
+        val sessionKey = when {
+            runnerId.isNotEmpty() && hubSessionId.isNotEmpty() -> "ah:$runnerId::$hubSessionId"
+            hubSessionId.isNotEmpty() -> "ah::$hubSessionId"
+            nativeSessionId.isNotEmpty() -> nativeSessionId
+            else -> null
+        }
+
+        val notifId = when {
+            type == "approval" && approvalId.isNotEmpty() -> approvalNotificationId(approvalId)
+            type == "question" && questionId.isNotEmpty() -> questionNotificationId(questionId)
+            !eventId.isNullOrEmpty() -> notificationIdForKey("evt:$eventId")
+            !sessionKey.isNullOrEmpty() -> notificationIdForKey("sess:$sessionKey:$type")
+            else -> notificationIdForKey("msg:$title:$body")
+        }
+
+        val category = NotificationCompat.CATEGORY_MESSAGE
+
+        return ParsedAction.Post(
+            notifId = notifId,
+            title = title,
+            body = body,
+            sessionKey = sessionKey,
+            eventId = eventId,
+            category = category,
+        )
+    }
+
+    fun handleIncoming(
+        context: Context,
+        data: Map<String, String>,
+        fallbackTitle: String? = null,
+        fallbackBody: String? = null,
+    ): Boolean {
+        val action = parsePayload(data, fallbackTitle, fallbackBody)
+        return when (action) {
+            ParsedAction.Ignore -> false
+            is ParsedAction.Cancel -> {
+                runCatching {
+                    val nm = OsmatNotificationHelper.ensureAlertChannel(context)
+                    nm?.cancel(action.notifId)
+                    nm != null
+                }.getOrDefault(false)
+            }
+            is ParsedAction.Post -> {
+                val isTest = data["type"]?.trim()?.lowercase() == "test"
+                if (!isTest && OsmatNotificationHelper.isForegroundVisible) return false
+                if (!OsmatNotificationHelper.isAlertsEnabled(context)) return false
+                if (!OsmatNotificationHelper.isNotificationPermissionGranted(context)) return false
+                if (shouldDropDuplicate(action.eventId)) return false
+                runCatching {
+                    val nm = OsmatNotificationHelper.ensureAlertChannel(context) ?: return false
+                    val tapIntent = Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        if (!action.sessionKey.isNullOrBlank()) {
+                            putExtra(OsmatNotificationHelper.EXTRA_SESSION_ID, action.sessionKey)
+                        }
+                    }
+                    val pending = PendingIntent.getActivity(
+                        context,
+                        action.notifId and 0x7FFF,
+                        tapIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    val notification = OsmatNotificationHelper.applyOsmaBrand(
+                        context,
+                        NotificationCompat.Builder(context, OsmatNotificationHelper.ALERT_CHANNEL_ID),
+                    )
+                        .setContentTitle(action.title)
+                        .setContentText(action.body)
+                        .setStyle(NotificationCompat.BigTextStyle().setBigContentTitle(action.title).bigText(action.body))
+                        .setCategory(action.category)
+                        .setPriority(NotificationCompat.PRIORITY_MAX)
+                        .setDefaults(NotificationCompat.DEFAULT_ALL)
+                        .setSilent(false)
+                        .setOnlyAlertOnce(false)
+                        .setWhen(System.currentTimeMillis())
+                        .setShowWhen(true)
+                        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                        .setOngoing(false)
+                        .setAutoCancel(true)
+                        .setContentIntent(pending)
+                        .build()
+                    nm.notify(action.notifId, notification)
+                    OsmatNotificationHelper.playFallbackSoundIfChannelMuted(context, nm)
+                    true
+                }.getOrDefault(false)
+            }
+        }
+    }
+}

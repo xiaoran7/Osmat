@@ -1,0 +1,734 @@
+package dev.tanner.osmat.magpie
+
+import dev.tanner.osmat.keepalive.HttpOriginGuard
+import dev.tanner.osmat.keepalive.LoopbackControlServer
+import dev.tanner.osmat.keepalive.LoopbackHttpSupport
+import dev.tanner.osmat.keepalive.arrOrNull
+import dev.tanner.osmat.keepalive.boolOrNull
+import dev.tanner.osmat.keepalive.objOrNull
+import dev.tanner.osmat.keepalive.parseObjectOrNull
+import dev.tanner.osmat.keepalive.strOrNull
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Pure-JDK Cloud-Only Read-Only Magpie `:3425` Gateway Client (`MagpieCloudGatewayClient.kt`).
+ *
+ * Author: Tanner
+ *
+ * Zero Ktor/OkHttp dependencies (keeps Android Edge APK lean).
+ * Strictly proxies read-only `:3425` telemetry, quotas, usage, trace, route & Streamable HTTP MCP endpoints.
+ * Executes probe/dashboard fan-outs concurrently, blocks 3xx redirects, and NEVER touches `:3430`.
+ */
+class MagpieCloudGatewayClient(
+    private val configStore: SecureConfigStore,
+    private val json: Json = Json { ignoreUnknownKeys = true },
+) {
+    data class ResolvedConnection(
+        val baseUrl: String,
+        val apiKey: String,
+        val cfClientId: String,
+        val cfClientSecret: String,
+        val pinnedAccount: String,
+    )
+
+    data class ValidatedEndpoint(
+        val baseUrl: String,
+        val isHttps: Boolean,
+    )
+
+    data class GatewayCallResult(
+        val ok: Boolean,
+        val status: Int,
+        val bodyJson: String,
+        val heldKey: Boolean = false,
+        val errorCode: String? = null,
+        val rawText: String = "",
+    )
+
+    fun resolveEffectiveConnection(): ResolvedConnection {
+        val pluginCfg = configStore.getMagpiePluginConfig()
+        val primary = configStore.getGatewayConfig()
+        val baseUrl = when {
+            pluginCfg.reusePrimaryEndpoint && pluginCfg.baseUrl.isBlank() -> primary.apiBaseUrl.trim()
+            pluginCfg.baseUrl.isNotBlank() -> pluginCfg.baseUrl.trim()
+            else -> primary.apiBaseUrl.trim()
+        }
+        var apiKey = pluginCfg.apiKey.trim()
+        if (apiKey.isEmpty() && pluginCfg.reusePrimaryEndpoint) {
+            val primaryBase = primary.apiBaseUrl.trim()
+            if (baseUrl.isEmpty() || primaryBase.isEmpty() || HttpOriginGuard.isSameOrigin(baseUrl, primaryBase)) {
+                apiKey = primary.apiKey.trim()
+            }
+        }
+        return ResolvedConnection(
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            cfClientId = pluginCfg.cfClientId.trim(),
+            cfClientSecret = pluginCfg.cfClientSecret.trim(),
+            pinnedAccount = pluginCfg.pinnedAccount.trim(),
+        )
+    }
+
+    fun publicConfigJson(): JsonObject {
+        val cfg = configStore.getMagpiePluginConfig()
+        val eff = resolveEffectiveConnection()
+        return cfg.toPublicJson(eff.baseUrl, eff.apiKey)
+    }
+
+    fun probeModelsWithMetadata(
+        baseUrlOverride: String? = null,
+        apiKeyOverride: String? = null,
+        clearApiKey: Boolean = false,
+        explicitProbe: Boolean = false,
+    ): GatewayCallResult {
+        val primary = configStore.getGatewayConfig()
+        val plugin = configStore.getMagpiePluginConfig()
+        val rawOverride = baseUrlOverride?.trim().orEmpty()
+        val targetBase = rawOverride.ifEmpty { primary.apiBaseUrl.trim().ifEmpty { plugin.baseUrl.trim() } }
+        if (targetBase.isEmpty()) {
+            return if (explicitProbe) {
+                GatewayCallResult(
+                    ok = false,
+                    status = 400,
+                    bodyJson = """{"ok":false,"connected":false,"count":0,"models":[],"data":[],"error":"MODEL_ENDPOINT_NOT_CONFIGURED","message":"请先填写模型接口地址后再拉取模型列表。"}""",
+                    errorCode = "MODEL_ENDPOINT_NOT_CONFIGURED",
+                )
+            } else {
+                GatewayCallResult(true, 200, """{"ok":true,"count":0,"models":[],"data":[]}""")
+            }
+        }
+        val sameOriginWithPrimary = rawOverride.isEmpty() ||
+            (primary.apiBaseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(targetBase, primary.apiBaseUrl))
+        val sameOriginWithPlugin = plugin.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(targetBase, plugin.baseUrl)
+        val canUsePluginCf = plugin.enabled && ((plugin.reusePrimaryEndpoint && sameOriginWithPrimary) || sameOriginWithPlugin)
+        val cfId = if (canUsePluginCf) plugin.cfClientId.trim() else ""
+        val cfSec = if (canUsePluginCf) plugin.cfClientSecret.trim() else ""
+
+        val rawKeyOverride = apiKeyOverride?.trim().orEmpty()
+        val savedMasked = primary.toPublicJson()["apiKeyMasked"].strOrNull().orEmpty()
+        val hasExplicitKey = rawKeyOverride.isNotEmpty() && !isMaskedApiKeyPlaceholder(rawKeyOverride, savedMasked)
+        val effectiveKey = when {
+            hasExplicitKey -> rawKeyOverride
+            clearApiKey -> ""
+            sameOriginWithPrimary && primary.apiKey.isNotBlank() -> primary.apiKey.trim()
+            sameOriginWithPlugin -> plugin.apiKey.trim()
+            else -> ""
+        }
+        val conn = ResolvedConnection(
+            baseUrl = targetBase,
+            apiKey = effectiveKey,
+            cfClientId = cfId,
+            cfClientSecret = cfSec,
+            pinnedAccount = "",
+        )
+        val validated = validateEndpoint(conn.baseUrl, cfId.isNotBlank() || cfSec.isNotBlank())
+        if (validated == null) {
+            val reason = MagpieModelProbeSupport.describeInvalidEndpoint(conn.baseUrl)
+            val errBody = buildJsonObject {
+                put("ok", false)
+                put("connected", false)
+                put("count", 0)
+                put("models", JsonArray(emptyList()))
+                put("data", JsonArray(emptyList()))
+                put("error", "invalid_api_url")
+                put("message", reason)
+            }.toString()
+            return GatewayCallResult(false, if (explicitProbe) 400 else 200, errBody, errorCode = "invalid_api_url")
+        }
+        val endpointUrl = "${validated.baseUrl}/v1/models"
+        val extra = LinkedHashMap<String, String>().apply {
+            put("X-Magpie-Prices", "1")
+            put("X-Magpie-Drawers", "1")
+            if (effectiveKey.isNotBlank()) {
+                put("x-api-key", effectiveKey)
+                put("anthropic-version", "2023-06-01")
+            }
+        }
+        val res = executeRaw(validated, conn, "GET", "/v1/models", null, extra, 8_000)
+        if (!res.ok) {
+            val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(json, endpointUrl, res, effectiveKey)
+            val errCode = res.errorCode ?: "UPSTREAM_HTTP_${res.status}"
+            val out = buildJsonObject {
+                put("ok", false)
+                put("connected", false)
+                put("endpoint", endpointUrl)
+                put("count", 0)
+                put("models", JsonArray(emptyList()))
+                put("data", JsonArray(emptyList()))
+                put("upstreamStatus", res.status)
+                put("error", errCode)
+                put("message", errMessage)
+            }
+            return GatewayCallResult(false, 502, out.toString(), errorCode = errCode)
+        }
+        val parsedList = MagpieModelProbeSupport.extractChatModelsArray(json, res.bodyJson)
+        if (parsedList == null) {
+            val out = buildJsonObject {
+                put("ok", false)
+                put("connected", false)
+                put("endpoint", endpointUrl)
+                put("count", 0)
+                put("models", JsonArray(emptyList()))
+                put("data", JsonArray(emptyList()))
+                put("error", "UPSTREAM_INVALID_PAYLOAD")
+                put("message", "接口响应中未包含 data[] 或 models[] 模型列表。")
+            }
+            return GatewayCallResult(false, if (explicitProbe) 502 else 200, out.toString(), errorCode = "UPSTREAM_INVALID_PAYLOAD")
+        }
+        if (parsedList.isEmpty() && explicitProbe) {
+            val out = buildJsonObject {
+                put("ok", false)
+                put("connected", false)
+                put("endpoint", endpointUrl)
+                put("count", 0)
+                put("models", JsonArray(emptyList()))
+                put("data", JsonArray(emptyList()))
+                put("error", "UPSTREAM_EMPTY_MODELS")
+                put("message", "接口连接成功，但未返回可用的对话模型。")
+            }
+            return GatewayCallResult(false, 502, out.toString(), errorCode = "UPSTREAM_EMPTY_MODELS")
+        }
+        val out = buildJsonObject {
+            put("ok", true)
+            put("connected", true)
+            put("endpoint", endpointUrl)
+            put("count", parsedList.size)
+            put("data", parsedList)
+            put("models", parsedList)
+        }
+        return GatewayCallResult(true, 200, out.toString())
+    }
+
+    fun probe(
+        baseUrlOverride: String? = null,
+        apiKeyOverride: String? = null,
+        cfClientIdOverride: String? = null,
+        cfClientSecretOverride: String? = null,
+        clearApiKey: Boolean = false,
+        clearCfSecret: Boolean = false,
+    ): GatewayCallResult {
+        val eff = resolveEffectiveConnection()
+        val rawOverride = baseUrlOverride?.trim().orEmpty()
+        val targetBase = rawOverride.ifEmpty { eff.baseUrl }
+        val sameOrigin = rawOverride.isEmpty() || HttpOriginGuard.isSameOrigin(targetBase, eff.baseUrl)
+        val explicitKey = apiKeyOverride?.trim()?.takeIf {
+            it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it)
+        }
+        val explicitCfSecret = cfClientSecretOverride?.trim()?.takeIf {
+            it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it)
+        }
+        val conn = ResolvedConnection(
+            baseUrl = targetBase,
+            apiKey = explicitKey ?: if (!clearApiKey && sameOrigin) eff.apiKey else "",
+            cfClientId = cfClientIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: if (sameOrigin) eff.cfClientId else "",
+            cfClientSecret = explicitCfSecret ?: if (!clearCfSecret && sameOrigin) eff.cfClientSecret else "",
+            pinnedAccount = eff.pinnedAccount,
+        )
+        val validated = validateEndpoint(conn.baseUrl, conn.cfClientId.isNotBlank() || conn.cfClientSecret.isNotBlank())
+            ?: return invalidEndpointResult(conn.baseUrl)
+
+        val results = runConcurrentCalls(
+            mapOf(
+                "hello" to Callable { executeRaw(validated, conn, "GET", "/api/hello", null, emptyMap(), 3_500) },
+                "limit" to Callable { executeRaw(validated, conn, "GET", "/v1/magpie/limit", null, emptyMap(), 3_500) },
+                "statusline" to Callable { executeRaw(validated, conn, "GET", "/v1/magpie/statusline?format=json", null, emptyMap(), 3_500) },
+                "models" to Callable {
+                    executeRaw(
+                        validated,
+                        conn,
+                        "GET",
+                        "/v1/models",
+                        null,
+                        mapOf("X-Magpie-Prices" to "1", "X-Magpie-Drawers" to "1"),
+                        3_500,
+                    )
+                },
+            ),
+            4_500L,
+        )
+        val hello = results["hello"]!!
+        val limit = results["limit"]!!
+        val statusline = results["statusline"]!!
+        val models = results["models"]!!
+
+        val modelsCount = if (models.ok) {
+            MagpieModelProbeSupport.extractChatModelsArray(json, models.bodyJson)?.size
+                ?: json.parseObjectOrNull(models.bodyJson)?.let { obj ->
+                    (obj["data"] ?: obj["models"]).arrOrNull()?.size
+                }
+                ?: 0
+        } else 0
+        val limitObj = if (limit.ok) parseObj(limit.bodyJson) else null
+        val heldKey = statusline.heldKey ||
+            limitObj?.get("held").boolOrNull() == true ||
+            limitObj?.get("full").boolOrNull() == false
+        val reachable = hello.ok || limit.ok || statusline.ok || models.ok
+
+        val out = buildJsonObject {
+            put("ok", reachable)
+            put("baseUrl", validated.baseUrl)
+            put("modelsCount", modelsCount)
+            put("heldKey", heldKey)
+            if (hello.ok) parseObj(hello.bodyJson)?.let { put("hello", it) }
+            if (limitObj != null) put("limit", limitObj)
+            if (statusline.ok) parseObj(statusline.bodyJson)?.let { put("statusline", it) }
+            if (!reachable) {
+                put("error", "MAGPIE_GATEWAY_UNREACHABLE")
+                put("message", "无法连通该 Magpie 网关地址，请检查网络或鉴权。")
+            }
+        }
+        return GatewayCallResult(reachable, if (reachable) 200 else 502, out.toString(), heldKey)
+    }
+
+    fun dashboard(window: String = "24h"): GatewayCallResult {
+        val pluginCfg = configStore.getMagpiePluginConfig()
+        val eff = resolveEffectiveConnection()
+        if (eff.baseUrl.isBlank()) {
+            val empty = buildJsonObject {
+                put("ok", false)
+                put("configured", false)
+                put("enabled", pluginCfg.enabled)
+                put("probedAt", Instant.now().toString())
+                put("effectiveBaseUrl", "")
+                put("heldKeyMode", false)
+                put("degradedEndpoints", JsonArray(emptyList()))
+            }
+            return GatewayCallResult(true, 200, empty.toString())
+        }
+        val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
+            ?: return invalidEndpointResult(eff.baseUrl)
+
+        val encWin = URLEncoder.encode(window.ifBlank { "24h" }, StandardCharsets.UTF_8.name())
+        val endpoints = linkedMapOf(
+            "hello" to "/api/hello",
+            "limit" to "/v1/magpie/limit",
+            "statusline" to "/v1/magpie/statusline?format=json",
+            "quotas" to "/v1/magpie/quotas/cards",
+            "accounts" to "/v1/magpie/accounts",
+            "usage" to "/v1/magpie/usage?window=$encWin",
+            "usage_requests" to "/v1/magpie/usage/requests?limit=25",
+            "concurrency" to "/v1/magpie/concurrency",
+            "trace" to "/v1/magpie/trace?limit=25",
+            "mcp" to "/v1/magpie/mcp",
+        )
+        val tasks = endpoints.mapValues { (_, path) ->
+            Callable { executeRaw(validated, eff, "GET", path, null, emptyMap(), 4_500) }
+        }
+        val resMap = runConcurrentCalls(tasks, 6_000L)
+
+        val degraded = mutableListOf<String>()
+        var heldKeyMode = false
+        for ((name, res) in resMap) {
+            if (!res.ok) {
+                degraded.add(name)
+                if (res.heldKey) heldKeyMode = true
+            }
+        }
+        val hello = resMap["hello"]!!
+        val limit = resMap["limit"]!!
+        val statusline = resMap["statusline"]!!
+        val quotas = resMap["quotas"]!!
+        val accounts = resMap["accounts"]!!
+        val usage = resMap["usage"]!!
+        val requests = resMap["usage_requests"]!!
+        val concurrency = resMap["concurrency"]!!
+        val trace = resMap["trace"]!!
+        val mcp = resMap["mcp"]!!
+
+        val limitObj = if (limit.ok) parseObj(limit.bodyJson) else null
+        if (limitObj?.get("held").boolOrNull() == true ||
+            limitObj?.get("full").boolOrNull() == false
+        ) {
+            heldKeyMode = true
+        }
+
+        val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || usage.ok || requests.ok || mcp.ok
+        val snapshot = buildJsonObject {
+            put("ok", anyOk)
+            put("configured", true)
+            put("enabled", pluginCfg.enabled)
+            put("probedAt", Instant.now().toString())
+            put("effectiveBaseUrl", validated.baseUrl)
+            put("heldKeyMode", heldKeyMode)
+            put("degradedEndpoints", buildJsonArray { degraded.forEach { add(JsonPrimitive(it)) } })
+            if (!anyOk) put("error", "Unable to reach Magpie Gateway endpoints.")
+            if (hello.ok) parseElement(hello.bodyJson)?.let { put("hello", it) }
+            if (limitObj != null) put("limit", limitObj)
+            if (statusline.ok) parseElement(statusline.bodyJson)?.let { put("statusline", it) }
+            if (quotas.ok) parseElement(quotas.bodyJson)?.let { put("quotas", it) }
+            if (accounts.ok) parseElement(accounts.bodyJson)?.let { put("accounts", it) }
+            if (usage.ok) parseElement(usage.bodyJson)?.let { put("usage", it) }
+            if (requests.ok) parseElement(requests.bodyJson)?.let { put("recentRequestsRaw", it) }
+            if (concurrency.ok) parseElement(concurrency.bodyJson)?.let { put("concurrency", it) }
+            if (trace.ok) parseElement(trace.bodyJson)?.let { put("traceRaw", it) }
+            if (mcp.ok) parseElement(mcp.bodyJson)?.let { put("mcpRaw", it) }
+        }
+        return GatewayCallResult(true, 200, snapshot.toString(), heldKeyMode)
+    }
+
+    fun listMcpTools(server: String): GatewayCallResult {
+        val clean = server.trim()
+        if (!clean.matches(SAFE_MCP_SERVER_REGEX)) {
+            return GatewayCallResult(false, 400, """{"ok":false,"server":"","tools":[],"error":"invalid_mcp_server"}""")
+        }
+        val rpcBody = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", "osmat_list_${System.currentTimeMillis()}")
+            put("method", "tools/list")
+            put("params", buildJsonObject {})
+        }.toString()
+        val res = proxyJson(
+            "POST",
+            "/v1/magpie/mcp/$clean",
+            rpcBody,
+            extraHeaders = mapOf("Accept" to "application/json, text/event-stream"),
+            timeoutMs = 10_000,
+        )
+        if (!res.ok) {
+            return GatewayCallResult(
+                false,
+                res.status,
+                buildJsonObject {
+                    put("ok", false)
+                    put("server", clean)
+                    put("tools", JsonArray(emptyList()))
+                    put("error", res.errorCode ?: "HTTP_${res.status}")
+                }.toString(),
+            )
+        }
+        val rpcObj = parseMcpRpcEnvelope(res.rawText.ifBlank { res.bodyJson })
+        val errEl = rpcObj?.get("error")
+        val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
+        if (errMsg != null) {
+            return GatewayCallResult(
+                false,
+                502,
+                buildJsonObject {
+                    put("ok", false)
+                    put("server", clean)
+                    put("tools", JsonArray(emptyList()))
+                    put("error", errMsg)
+                }.toString(),
+            )
+        }
+        val toolsArr = rpcObj?.get("result").objOrNull()?.get("tools").arrOrNull() ?: JsonArray(emptyList())
+        return GatewayCallResult(
+            true,
+            200,
+            buildJsonObject {
+                put("ok", true)
+                put("server", clean)
+                put("tools", toolsArr)
+            }.toString(),
+        )
+    }
+
+    fun callMcpTool(server: String, tool: String, arguments: JsonElement = buildJsonObject {}): GatewayCallResult {
+        val cleanServer = server.trim()
+        val cleanTool = tool.trim()
+        if (!cleanServer.matches(SAFE_MCP_SERVER_REGEX) || cleanTool.isEmpty()) {
+            return GatewayCallResult(false, 400, """{"ok":false,"server":"","tool":"","contentText":"","error":"invalid_mcp_call"}""")
+        }
+        val rpcBody = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", "osmat_${System.currentTimeMillis()}")
+            put("method", "tools/call")
+            put("params", buildJsonObject {
+                put("name", cleanTool)
+                put("arguments", arguments)
+            })
+        }.toString()
+        val res = proxyJson(
+            "POST",
+            "/v1/magpie/mcp/$cleanServer",
+            rpcBody,
+            extraHeaders = mapOf("Accept" to "application/json, text/event-stream"),
+            timeoutMs = 15_000,
+        )
+        if (!res.ok) {
+            return GatewayCallResult(
+                false,
+                res.status,
+                buildJsonObject {
+                    put("ok", false)
+                    put("server", cleanServer)
+                    put("tool", cleanTool)
+                    put("contentText", "")
+                    put("error", res.errorCode ?: "HTTP_${res.status}")
+                }.toString(),
+            )
+        }
+        val rpcObj = parseMcpRpcEnvelope(res.rawText.ifBlank { res.bodyJson })
+        val errEl = rpcObj?.get("error")
+        val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
+        if (errMsg != null) {
+            return GatewayCallResult(
+                false,
+                502,
+                buildJsonObject {
+                    put("ok", false)
+                    put("server", cleanServer)
+                    put("tool", cleanTool)
+                    put("contentText", "")
+                    put("error", errMsg)
+                }.toString(),
+            )
+        }
+        val resultEl = rpcObj?.get("result")
+        val contentArr = resultEl.objOrNull()?.get("content").arrOrNull()
+        val joined = contentArr?.mapNotNull { it.objOrNull()?.get("text").strOrNull() }
+            ?.filter { it.isNotEmpty() }
+            ?.joinToString("\n")
+            .orEmpty()
+        val text = joined.ifEmpty { resultEl?.toString() ?: res.bodyJson }
+        return GatewayCallResult(
+            true,
+            200,
+            buildJsonObject {
+                put("ok", true)
+                put("server", cleanServer)
+                put("tool", cleanTool)
+                put("contentText", text)
+            }.toString(),
+        )
+    }
+
+    fun proxyJson(
+        method: String,
+        upstreamPath: String,
+        bodyJson: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        timeoutMs: Int = 8_000,
+    ): GatewayCallResult {
+        val eff = resolveEffectiveConnection()
+        val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
+            ?: return invalidEndpointResult(eff.baseUrl)
+        return executeRaw(validated, eff, method, upstreamPath, bodyJson, extraHeaders, timeoutMs)
+    }
+
+    private fun runConcurrentCalls(
+        tasks: Map<String, Callable<GatewayCallResult>>,
+        totalTimeoutMs: Long,
+    ): Map<String, GatewayCallResult> {
+        val futures = tasks.mapValues { (_, task) -> fanoutPool.submit(task) }
+        val deadline = System.currentTimeMillis() + totalTimeoutMs
+        val out = LinkedHashMap<String, GatewayCallResult>(tasks.size)
+        for ((name, fut) in futures) {
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+            out[name] = try {
+                if (remaining == 0L && !fut.isDone) {
+                    fut.cancel(true)
+                    GatewayCallResult(false, 504, """{"ok":false,"error":"TIMEOUT"}""", errorCode = "TIMEOUT")
+                } else {
+                    fut.get(remaining, TimeUnit.MILLISECONDS)
+                }
+            } catch (_: Exception) {
+                fut.cancel(true)
+                GatewayCallResult(false, 504, """{"ok":false,"error":"TIMEOUT"}""", errorCode = "TIMEOUT")
+            }
+        }
+        return out
+    }
+
+    private fun parseMcpRpcEnvelope(raw: String): JsonObject? {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("{")) return parseObj(trimmed)
+        if ("data:" in trimmed) {
+            val lines = trimmed.lineSequence()
+                .filter { it.startsWith("data:") }
+                .map { it.removePrefix("data:").trim() }
+                .toList()
+            for (i in lines.indices.reversed()) {
+                val parsed = parseObj(lines[i])
+                if (parsed != null) return parsed
+            }
+        }
+        return null
+    }
+
+    private fun executeRaw(
+        validated: ValidatedEndpoint,
+        connCfg: ResolvedConnection,
+        method: String,
+        upstreamPath: String,
+        bodyJson: String?,
+        extraHeaders: Map<String, String>,
+        timeoutMs: Int,
+    ): GatewayCallResult {
+        var conn: HttpURLConnection? = null
+        var shouldDisconnect = false
+        return try {
+            val targetUrl = "${validated.baseUrl}${if (upstreamPath.startsWith("/")) upstreamPath else "/$upstreamPath"}"
+            conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                instanceFollowRedirects = false
+                connectTimeout = timeoutMs.coerceAtMost(5_000)
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", extraHeaders["Accept"] ?: "application/json")
+                setRequestProperty("User-Agent", "osmat-android-magpie/${LoopbackControlServer.SERVER_VERSION}")
+                if (connCfg.apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer ${connCfg.apiKey}")
+                if (validated.isHttps && connCfg.cfClientId.isNotBlank() && connCfg.cfClientSecret.isNotBlank()) {
+                    setRequestProperty("CF-Access-Client-Id", connCfg.cfClientId)
+                    setRequestProperty("CF-Access-Client-Secret", connCfg.cfClientSecret)
+                }
+                for ((k, v) in extraHeaders) setRequestProperty(k, v)
+                if (bodyJson != null && method == "POST") {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    outputStream.use { it.write(bodyJson.toByteArray(StandardCharsets.UTF_8)) }
+                }
+            }
+            val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+            if (code in 300..399) {
+                shouldDisconnect = true
+                return GatewayCallResult(
+                    ok = false,
+                    status = 502,
+                    bodyJson = """{"ok":false,"error":"MAGPIE_REDIRECT_BLOCKED","message":"Upstream redirect blocked."}""",
+                    errorCode = "MAGPIE_REDIRECT_BLOCKED",
+                )
+            }
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawText = stream?.use { readBoundedUtf8(it) }.orEmpty()
+            val ok = code in 200..299
+            val errCode = if (!ok) extractErrorCode(rawText) else null
+            val heldKey = code == 403 && errCode == "gateway_key_held"
+            val normalizedBody = if (rawText.trim().startsWith("{") || rawText.trim().startsWith("[")) {
+                rawText
+            } else {
+                buildJsonObject {
+                    put("ok", ok)
+                    put("text", rawText.take(2_000))
+                    if (!ok) put("error", errCode ?: "HTTP_$code")
+                }.toString()
+            }
+            GatewayCallResult(ok = ok, status = code, bodyJson = normalizedBody, heldKey = heldKey, errorCode = errCode, rawText = rawText)
+        } catch (err: Exception) {
+            shouldDisconnect = true
+            val (errCode, msg) = when (err) {
+                is UnknownHostException -> "UPSTREAM_DNS_ERROR" to "无法解析模型网关域名（${err.message ?: validated.baseUrl}），请检查接口地址是否拼写正确。"
+                is SocketTimeoutException -> "UPSTREAM_TIMEOUT" to "连接模型网关超时，请检查网络或代理设置。"
+                is ConnectException -> "UPSTREAM_CONNECTION_REFUSED" to "无法连接到模型网关（${err.message ?: "连接被拒绝"}），请确认目标服务已启动。"
+                else -> "MAGPIE_GATEWAY_UNREACHABLE" to (err.message ?: "Magpie gateway request failed")
+            }
+            GatewayCallResult(
+                ok = false,
+                status = 502,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("error", errCode)
+                    put("message", msg)
+                }.toString(),
+                errorCode = errCode,
+            )
+        } finally {
+            // Only disconnect on error/redirect so HttpURLConnection reuses pooled TLS Keep-Alive sockets.
+            if (shouldDisconnect) runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun extractErrorCode(raw: String): String? {
+        val obj = parseObj(raw) ?: return null
+        val errEl = obj["error"]
+        val nested = errEl.objOrNull()?.get("code").strOrNull()
+        if (!nested.isNullOrBlank()) return nested
+        return obj["code"].strOrNull() ?: errEl.strOrNull()
+    }
+
+    private fun parseObj(raw: String): JsonObject? = json.parseObjectOrNull(raw)
+
+    private fun parseElement(raw: String): JsonElement? =
+        runCatching { json.parseToJsonElement(raw.trim()) }.getOrNull()
+
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int = 512 * 1024): String {
+        val out = ByteArrayOutputStream(8192)
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val n = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toString(StandardCharsets.UTF_8.name())
+    }
+
+    private fun invalidEndpointResult(rawUrl: String): GatewayCallResult {
+        val notConfigured = rawUrl.isBlank()
+        val code = if (notConfigured) "MAGPIE_NOT_CONFIGURED" else "MAGPIE_INVALID_OR_INSECURE_URL"
+        return GatewayCallResult(
+            ok = false,
+            status = if (notConfigured) 503 else 400,
+            bodyJson = buildJsonObject {
+                put("ok", false)
+                put("error", code)
+                put("code", code)
+                put("message", "Configure a valid HTTPS (or LAN/Tailnet HTTP) Magpie Gateway URL.")
+            }.toString(),
+            errorCode = code,
+        )
+    }
+
+    companion object {
+        private val SAFE_MCP_SERVER_REGEX = Regex("^[A-Za-z0-9_-]{1,48}$")
+        private val TRAILING_MODEL_PATH_REGEX =
+            Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
+        private val fanoutPool = Executors.newFixedThreadPool(6) { r ->
+            Thread(r, "osmat-magpie-fanout").apply { isDaemon = true }
+        }
+
+        fun isMaskedApiKeyPlaceholder(rawKey: String, savedMasked: String = ""): Boolean =
+            MagpieModelProbeSupport.isMaskedApiKeyPlaceholder(rawKey, savedMasked)
+
+        fun validateEndpoint(rawUrl: String, hasCfAccess: Boolean = false): ValidatedEndpoint? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            if (!uri.userInfo.isNullOrEmpty()) return null
+            if (uri.port == 3430) return null
+            val host = uri.host?.lowercase() ?: return null
+            val isHttps = scheme == "https"
+            if (hasCfAccess && !isHttps) return null
+            if (!isHttps && !isLocalLanOrTailnetHost(host)) return null
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val cleanPath = (uri.rawPath ?: "").trimEnd('/').replace(TRAILING_MODEL_PATH_REGEX, "").trimEnd('/')
+            return ValidatedEndpoint("$scheme://$host$portPart$cleanPath", isHttps)
+        }
+
+        private fun isLocalLanOrTailnetHost(host: String): Boolean {
+            val h = host.trim('[', ']').lowercase()
+            if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h.endsWith(".ts.net") || h.endsWith(".local")) {
+                return true
+            }
+            val parts = h.split('.')
+            if (parts.size != 4) return false
+            val nums = parts.map { it.toIntOrNull() ?: return false }
+            if (nums.any { it < 0 || it > 255 }) return false
+            val a = nums[0]
+            val b = nums[1]
+            return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 100 && b in 64..127)
+        }
+    }
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="osmat_mint_bg">#F7FAF8</color>
+    <color name="osmat_mint_sidebar">#EFF5F2</color>
+    <color name="osmat_clay_green">#267861</color>
+    <color name="osmat_ink">#16221C</color>
+    <color name="osmat_dark_bg">#0F1110</color>
+    <color name="osmat_slate_bg">#F7FAF8</color>
+    <color name="osmat_notif_accent">#D99A3B</color>
+</resources>

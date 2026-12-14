@@ -1,0 +1,686 @@
+/**
+ * Real `quickjs-wasi` WASM Sandbox Runner (`v0.4.0` M1 Server Core).
+ * Enforces 64 MiB WASM heap cap, SharedArrayBuffer interrupt flag, wall-clock timeout,
+ * and 50-microtask (`JOBS_PER_POLL = 50`) pending job polling without VM re-entrancy.
+ * Author: Tanner
+ */
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  Intrinsics, JSException, type JSValueHandle, MAX_STACK_SIZE, QuickJS, type QuickJSOptions, type Snapshot,
+} from 'quickjs-wasi';
+import type {
+  CodemodeExecutionResult, CodemodeJournalEntry, CodemodeToolSpec,
+  DeclarativeMemoryStorePort, ExtendedHostToolHandlers, WorkspaceOperations,
+} from '@osmat/protocol';
+import { buildUnifiedDiffPatch, getDefaultCodemodeTools, parseSpecWeightGrams, type PriorJournalSeed } from '@osmat/harness';
+
+export interface QuickJsCodemodeOptions {
+  maxToolCalls?: number;
+  timeoutMs?: number;
+  simulateCrashReplay?: boolean;
+  workspace?: WorkspaceOperations;
+  initialStore?: Record<string, unknown>;
+  productionOnly?: boolean;
+  signal?: AbortSignal;
+  hostHandlers?: ExtendedHostToolHandlers;
+  memoryStore?: DeclarativeMemoryStorePort;
+  sessionId?: string;
+  onFileModified?: (relPath: string) => void;
+}
+
+const WASM_HEAP_LIMIT_BYTES = 64 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 3_000;
+const JOBS_PER_POLL = 50;
+const MAX_INSTRUCTION_POLLS = 50_000_000;
+const MAX_CONSOLE_LINES = 24;
+const MAX_CONSOLE_CHARS = 240;
+
+type CompiledWasmModule = NonNullable<QuickJSOptions['wasm']>;
+let cachedWasmModule: Promise<CompiledWasmModule> | null = null;
+
+interface QuickJsSnapshotTemplate {
+  wasm: CompiledWasmModule;
+  snapshot: Snapshot;
+  preludeToken: number;
+  wasmFingerprint: string;
+}
+
+interface PooledWarmVm {
+  vm: QuickJS;
+  setInterrupt: (fn: () => boolean) => void;
+}
+
+const WARM_POOL_TARGET = 2;
+let cachedSnapshotTemplate: Promise<QuickJsSnapshotTemplate> | null = null;
+const warmVmPool: PooledWarmVm[] = [];
+let warmPoolReplenishScheduled = false;
+
+function resolveQuickJsWasmPath(): string {
+  const sibling = join(dirname(fileURLToPath(import.meta.url)), 'quickjs.wasm');
+  if (existsSync(sibling)) return sibling;
+  return createRequire(import.meta.url).resolve('quickjs-wasi/quickjs.wasm');
+}
+
+function loadQuickJsWasmModule(): Promise<CompiledWasmModule> {
+  if (!cachedWasmModule) {
+    const wasmPath = resolveQuickJsWasmPath();
+    const wasmApi = (globalThis as unknown as { WebAssembly?: { compile(b: Uint8Array): Promise<CompiledWasmModule> } }).WebAssembly;
+    cachedWasmModule = readFile(wasmPath)
+      .then((bytes) => (wasmApi ? wasmApi.compile(bytes) : (bytes as CompiledWasmModule)))
+      .catch((err) => { cachedWasmModule = null; throw err; });
+  }
+  return cachedWasmModule;
+}
+
+async function getQuickJsSnapshotTemplate(): Promise<QuickJsSnapshotTemplate> {
+  if (!cachedSnapshotTemplate) {
+    cachedSnapshotTemplate = (async () => {
+      const wasm = await loadQuickJsWasmModule();
+      const tmplVm = await QuickJS.create({
+        wasm,
+        memoryLimit: WASM_HEAP_LIMIT_BYTES,
+        maxStackSize: MAX_STACK_SIZE,
+        wasi: discardOutput,
+        intrinsics: Intrinsics.ALL & ~Intrinsics.WEAK_REF,
+      });
+      try {
+        const versions = tmplVm.versions;
+        const wasmFingerprint = `quickjs-wasi@${versions['quickjs-wasi'] ?? '3.6.2'};quickjs@${versions.quickjs ?? 'ng'};heap=${WASM_HEAP_LIMIT_BYTES};stack=${MAX_STACK_SIZE}`;
+        const preludeFn = tmplVm.evalCode(GUEST_PRELUDE, 'osmat-prelude.js');
+        const preludeToken = tmplVm.exportHandle(preludeFn);
+        tmplVm.runGC();
+        const snapshot = tmplVm.snapshot();
+        preludeFn.dispose();
+        return { wasm, snapshot, preludeToken, wasmFingerprint };
+      } finally {
+        tmplVm.dispose();
+      }
+    })().catch((err) => {
+      cachedSnapshotTemplate = null;
+      throw err;
+    });
+  }
+  return cachedSnapshotTemplate;
+}
+
+async function createWarmRestoredVm(tmpl: QuickJsSnapshotTemplate): Promise<PooledWarmVm> {
+  let activeInterrupt: () => boolean = () => false;
+  const vm = await QuickJS.restore(tmpl.snapshot, {
+    wasm: tmpl.wasm,
+    memoryLimit: WASM_HEAP_LIMIT_BYTES,
+    maxStackSize: MAX_STACK_SIZE,
+    interruptHandler: () => activeInterrupt(),
+    wasi: discardOutput,
+  });
+  return {
+    vm,
+    setInterrupt: (fn: () => boolean) => { activeInterrupt = fn; },
+  };
+}
+
+function scheduleWarmPoolReplenish(tmpl: QuickJsSnapshotTemplate): void {
+  if (warmPoolReplenishScheduled || warmVmPool.length >= WARM_POOL_TARGET) return;
+  warmPoolReplenishScheduled = true;
+  const timer = setTimeout(() => {
+    warmPoolReplenishScheduled = false;
+    void (async () => {
+      while (warmVmPool.length < WARM_POOL_TARGET) {
+        try {
+          warmVmPool.push(await createWarmRestoredVm(tmpl));
+        } catch {
+          break;
+        }
+      }
+    })();
+  }, 0);
+  timer.unref?.();
+}
+
+async function acquireWarmVm(tmpl: QuickJsSnapshotTemplate, interruptFn: () => boolean): Promise<QuickJS> {
+  const pooled = warmVmPool.pop();
+  scheduleWarmPoolReplenish(tmpl);
+  if (pooled) {
+    pooled.setInterrupt(interruptFn);
+    return pooled.vm;
+  }
+  const fresh = await createWarmRestoredVm(tmpl);
+  fresh.setInterrupt(interruptFn);
+  return fresh.vm;
+}
+
+function discardOutput(memory: { readonly buffer: ArrayBufferLike }) {
+  return {
+    fd_write(_fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number): number {
+      const view = new DataView(memory.buffer);
+      let written = 0;
+      for (let i = 0; i < iovsLen; i += 1) written += view.getUint32(iovsPtr + i * 8 + 4, true);
+      view.setUint32(nwrittenPtr, written, true);
+      return 0;
+    },
+  };
+}
+
+const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
+  "use strict";
+  const toolNames = JSON.parse(toolNamesJson), pending = new Map(), storeMap = new Map(Object.entries(JSON.parse(storeJson)));
+  let nextId = 1, finished = false;
+  function lev(a, b) {
+    if (a === b) return 0;
+    const prev = Array.from({ length: b.length + 1 }, (_, j) => j), curr = new Array(b.length + 1);
+    for (let i = 1; i <= a.length; i++) {
+      curr[0] = i;
+      for (let j = 1; j <= b.length; j++) curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1));
+      for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+    }
+    return prev[b.length];
+  }
+  function closestTool(prop) {
+    const lo = prop.toLowerCase(), snake = prop.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+    let best = null, bestDist = 4;
+    for (const cand of toolNames) {
+      const lc = cand.toLowerCase(), d = Math.min(lev(lo, lc), lev(snake, lc));
+      if (d <= 3 && d < bestDist) { bestDist = d; best = cand; }
+    }
+    return best;
+  }
+  function fmt(v) {
+    if (typeof v === "string") return v;
+    if (v === undefined || v === null || typeof v === "number" || typeof v === "boolean") return String(v);
+    if (v instanceof Error) return v.name + ": " + v.message;
+    try { return JSON.stringify(v); } catch { return String(v); }
+  }
+  function done(ok, payload) { if (!finished) { finished = true; bridge("done", ok, payload); } }
+  const backing = Object.create(null);
+  for (const name of toolNames) {
+    backing[name] = (args) => new Promise((resolve, reject) => {
+      let encoded = "{}";
+      try { encoded = args === undefined ? "{}" : JSON.stringify(args); } catch (e) { reject(e); return; }
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      bridge("call", id, name, encoded);
+    });
+  }
+  Object.freeze(backing);
+  globalThis.tools = new Proxy(backing, {
+    get(target, prop) {
+      if (typeof prop !== "string") return undefined;
+      if (prop in target) return target[prop];
+      if (prop === "then" || prop === "toJSON") return undefined;
+      const hint = closestTool(prop);
+      throw new TypeError("tools." + prop + " does not exist." + (hint ? " Did you mean tools." + hint + "?" : ""));
+    },
+    set() { throw new TypeError("Cannot mutate locked-down codemode tools surface."); },
+    deleteProperty() { throw new TypeError("Cannot delete properties from locked-down codemode tools surface."); },
+    defineProperty() { throw new TypeError("Cannot define properties on locked-down codemode tools surface."); }
+  });
+  const logFn = (...a) => bridge("console", a.map(fmt).join(" "));
+  globalThis.console = Object.freeze({ log: logFn, info: logFn, warn: logFn, error: logFn, debug: logFn });
+  globalThis.text = (v) => bridge("text", fmt(v));
+  globalThis.store = (k, v) => { if (typeof k !== "string") throw new TypeError("store() key must be a string"); if (v === undefined) storeMap.delete(k); else storeMap.set(k, JSON.stringify(v)); };
+  globalThis.load = (k) => { if (typeof k !== "string") throw new TypeError("load() key must be a string"); const raw = storeMap.get(k); return raw === undefined ? undefined : JSON.parse(raw); };
+  globalThis.parseSpecWeightGrams = (spec) => {
+    const m = /(\\d+(?:\\.\\d+)?)\\s*(kg|g|千克|克)\\s*(?:[*x×]\\s*(\\d+))?/i.exec(String(spec));
+    if (!m) throw new Error("Unrecognized weight spec: " + spec);
+    return Math.round(parseFloat(m[1]) * (m[2].toLowerCase() === "kg" || m[2] === "千克" ? 1000 : 1) * (m[3] ? parseInt(m[3], 10) : 1));
+  };
+  return {
+    settle(id, ok, payloadJson) {
+      const entry = pending.get(id);
+      if (!entry) return;
+      pending.delete(id);
+      if (!ok) { entry.reject(new Error(payloadJson)); return; }
+      try { entry.resolve(payloadJson === undefined ? undefined : JSON.parse(payloadJson)); } catch (e) { entry.reject(e); }
+    },
+    run(fn) {
+      let p;
+      try { p = fn(); } catch (e) { done(false, fmt(e)); return; }
+      Promise.resolve(p).then((val) => { try { done(true, val === undefined ? undefined : JSON.stringify(val)); } catch (e) { done(false, fmt(e)); } }, (err) => done(false, fmt(err)));
+    },
+    stalled() {
+      if (finished || pending.size > 0) return false;
+      done(false, "DeadlockError: Script is waiting on an unsettled Promise with zero pending host tool calls.");
+      return true;
+    }
+  };
+})`;
+
+interface HostToolEntry { spec: CodemodeToolSpec; invoke: (args: Record<string, unknown>) => Promise<unknown>; }
+const mkSku = (skuId: string, platform: string, title: string, spec: string, listPriceYuan: number, couponYuan: number) => ({ skuId, platform, title, spec, listPriceYuan, couponYuan });
+const SKU_DATA: Record<string, Array<Record<string, unknown>>> = {
+  taobao: [mkSku('TB-101', 'taobao', '桂格有机纯燕麦片双袋装', '500g*2袋', 29.9, 5), mkSku('TB-102', 'taobao', '西麦高纤即食燕麦家庭桶', '1.5kg', 36.8, 6), mkSku('TB-103', 'taobao', '欧扎克纯燕麦便携装', '250g*4', 31.5, 4), mkSku('TB-104', 'taobao', '皇室澳洲进口快熟燕麦', '400g*3罐', 39.9, 8), mkSku('TB-105', 'taobao', '农科院胚芽燕麦片礼盒', '600g*2盒', 34.0, 3)],
+  jd: [mkSku('JD-201', 'jd', '桂格醇香燕麦量贩装', '1kg*2袋', 42.9, 10), mkSku('JD-202', 'jd', '西麦有机纯燕麦罐装', '750g', 22.8, 3), mkSku('JD-203', 'jd', '卡尔顿烘焙燕麦脆片', '350g*4袋', 38.5, 5), mkSku('JD-204', 'jd', '捷森进口全谷物燕麦', '500g*3罐', 44.0, 9), mkSku('JD-205', 'jd', '北大荒黑土地纯燕麦', '2.5kg', 45.9, 8)],
+  pdd: [mkSku('PDD-301', 'pdd', '阴山优麦有机裸燕麦片', '500g*2袋', 21.9, 4), mkSku('PDD-302', 'pdd', '张家口坝上高寒裸燕麦', '1.2kg', 24.5, 5), mkSku('PDD-303', 'pdd', '塞北雪全胚芽即食燕麦', '900g*2桶', 31.8, 6), mkSku('PDD-304', 'pdd', '轻食代餐纯燕麦小袋装', '300g*5袋', 28.9, 3), mkSku('PDD-305', 'pdd', '高原有机钢切燕麦粒', '800g', 23.6, 2)],
+};
+
+const makeSpec = (name: string, replaySafety: 'safe' | 'unsafe' = 'safe', namespace: CodemodeToolSpec['namespace'] = 'core'): CodemodeToolSpec =>
+  ({ name, namespace, description: name, inputType: 'Record<string, unknown>', outputType: 'unknown', jsonSchemaBytes: 540, replaySafety });
+
+let CACHED_STATIC_TOOLS: Map<string, HostToolEntry> | null = null;
+let CACHED_STATIC_TOOL_NAMES_JSON: string | null = null;
+
+function getStaticHostTools(): Map<string, HostToolEntry> {
+  if (CACHED_STATIC_TOOLS) return CACHED_STATIC_TOOLS;
+  const map = new Map<string, HostToolEntry>();
+  const defaults = getDefaultCodemodeTools();
+  const byName = new Map(defaults.map((d) => [d.name, d]));
+  const specOf = (n: string) => byName.get(n) ?? makeSpec(n);
+  const queryVScreen = async (args: Record<string, unknown>) => {
+    const attempt = typeof args.attempt === 'number' ? args.attempt : 1;
+    if (attempt === 1) return { popup: { id: 'daily_checkin_modal', closeNorm: [0.89, 0.16] }, nodes: [] };
+    if (attempt === 3) return { popup: { id: 'study_reminder_banner', closeNorm: [0.91, 0.22] }, nodes: [] };
+    if (attempt >= 4) return { nodes: [{ id: 'chapter_04', label: '第4章 分布式一致性与幂等日志', anchorNorm: [0.52, 0.38] }] };
+    return { nodes: [{ id: `chapter_0${attempt}`, label: `第${attempt}章 基础导论`, anchorNorm: [0.5, 0.72] }] };
+  };
+
+  map.set('commerce_fetch_sku', { spec: specOf('commerce_fetch_sku'), invoke: async (a) => (SKU_DATA[String(a.platform ?? 'taobao')] ?? []).map((x) => ({ ...x })) });
+  map.set('magpie_SearchSku', { spec: makeSpec('magpie_SearchSku', 'safe', 'magpie'), invoke: async (a) => (SKU_DATA[String(a.platform ?? 'taobao')] ?? []).map((x) => ({ ...x, unitGrams: parseSpecWeightGrams(String(x.spec)) })) });
+  map.set('ui_compact_query', { spec: specOf('ui_compact_query'), invoke: queryVScreen });
+  map.set('mobile_VScreenDump', { spec: makeSpec('mobile_VScreenDump', 'safe', 'mobile'), invoke: queryVScreen });
+  map.set('ui_scroll_vscreen', { spec: specOf('ui_scroll_vscreen'), invoke: async (a) => ({ scrolled: true, offsetNorm: Number(((Number(a.step) || 1) * 0.28).toFixed(2)) }) });
+  map.set('tap_norm_anchor', { spec: specOf('tap_norm_anchor'), invoke: async (a) => ({ tapped: true, target: String(a.target ?? 'anchor') }) });
+  map.set('media_transport', { spec: specOf('media_transport'), invoke: async (a) => ({ ok: true, trackTitle: String(a.action ?? 'next') }) });
+  map.set('mobile_MediaControl', { spec: makeSpec('mobile_MediaControl', 'unsafe', 'mobile'), invoke: async (a) => ({ ok: true, trackTitle: String(a.action ?? 'next') }) });
+  map.set('agenthub_preview', { spec: specOf('agenthub_preview'), invoke: async () => ({ status: 'ready', previewUrl: 'https://hub.example.internal' }) });
+  map.set('agenthub_ListRunners', { spec: makeSpec('agenthub_ListRunners', 'safe', 'agenthub'), invoke: async () => [{ runnerId: 'runner-alpha', status: 'online' }, { runnerId: 'runner-beta', status: 'online' }] });
+  map.set('memory_search', { spec: specOf('memory_search'), invoke: async (a) => [{ id: 'mem-01', summary: `Read-only memory match for ${String(a.query ?? 'osmat')}`, score: 0.94 }] });
+  map.set('read_file', {
+    spec: specOf('read_file'),
+    invoke: async (a) => ({ content: `// workspace slice: ${String(a.path ?? 'index.ts')}`, totalLines: 1 }),
+  });
+
+  CACHED_STATIC_TOOLS = map;
+  CACHED_STATIC_TOOL_NAMES_JSON = JSON.stringify([...map.keys()]);
+  return map;
+}
+
+function buildProductionHostTools(
+  workspace: WorkspaceOperations,
+  options?: QuickJsCodemodeOptions,
+): { toolsMap: Map<string, HostToolEntry>; toolNamesJson: string } {
+  const map = new Map<string, HostToolEntry>();
+  const hh = options?.hostHandlers;
+  map.set('list_files', { spec: makeSpec('list_files', 'safe'), invoke: async (a) => workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined) });
+  map.set('glob_files', {
+    spec: makeSpec('glob_files', 'safe'),
+    invoke: async (a) => (hh?.globFiles ? hh.globFiles({ pattern: String(a.pattern ?? '**/*'), subPath: typeof a.subPath === 'string' ? a.subPath : undefined }) : { files: (await workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined)).map((f) => f.path) }),
+  });
+  map.set('grep_search', {
+    spec: makeSpec('grep_search', 'safe'),
+    invoke: async (a) => (hh?.grepSearch ? hh.grepSearch({ query: String(a.query ?? ''), isRegex: Boolean(a.isRegex), subPath: typeof a.subPath === 'string' ? a.subPath : undefined, maxResults: typeof a.maxResults === 'number' ? a.maxResults : 50 }) : { matches: [], truncated: false }),
+  });
+  map.set('read_file', {
+    spec: makeSpec('read_file', 'safe'),
+    invoke: async (a) => workspace.readFile({ path: String(a.path ?? ''), offsetLine: typeof a.offsetLine === 'number' ? a.offsetLine : typeof a.startLine === 'number' ? a.startLine : undefined, limitLines: typeof a.limitLines === 'number' ? a.limitLines : undefined, withHashlines: Boolean(a.withHashlines) }),
+  });
+  let cmCpSeq = 0;
+  const emitCodemodeCheckpoint = (filePath: string, existedBefore: boolean, beforeContent: string, afterContent: string): void => {
+    if (!hh?.onCheckpointCreated) return;
+    const diff = buildUnifiedDiffPatch(filePath, beforeContent, afterContent, existedBefore);
+    cmCpSeq += 1;
+    hh.onCheckpointCreated({
+      checkpointId: `${options?.sessionId ?? 'codemode'}-cmcp-${Date.now().toString(36)}-${cmCpSeq}`,
+      sessionId: options?.sessionId ?? 'codemode',
+      filePath,
+      existedBefore,
+      beforeContent,
+      afterContent,
+      additions: diff.additions,
+      deletions: diff.deletions,
+      diffPatch: diff.patch,
+      createdAt: new Date().toISOString(),
+      rolledBack: false,
+    });
+  };
+  map.set('write_file', {
+    spec: makeSpec('write_file', 'unsafe'),
+    invoke: async (a) => {
+      if (typeof a.content !== 'string') return { ok: false, error: 'write_file requires string content.' };
+      const rawPath = String(a.path ?? '');
+      const pre = hh?.onCheckpointCreated ? await workspace.readFile({ path: rawPath, offsetLine: 1, limitLines: 1_000_000, withHashlines: false, forCheckpoint: true }) : null;
+      const res = await workspace.writeFile({ path: rawPath, content: a.content, readToken: typeof a.readToken === 'string' ? a.readToken : undefined });
+      if (res.ok) {
+        options?.onFileModified?.(res.path);
+        if (pre && !pre.truncated) emitCodemodeCheckpoint(res.path, pre.ok, pre.ok ? pre.content : '', a.content);
+      }
+      return res;
+    },
+  });
+  map.set('edit_file', {
+    spec: makeSpec('edit_file', 'unsafe'),
+    invoke: async (a) => {
+      const hasEdits = Array.isArray(a.edits) && a.edits.length > 0;
+      if (hasEdits) {
+        if (typeof a.startAnchor === 'string' || typeof a.endAnchor === 'string') {
+          return { ok: false, error: 'edit_file cannot mix startAnchor/endAnchor with edits[].' };
+        }
+        for (const h of a.edits as unknown[]) {
+          if (!h || typeof h !== 'object' || typeof (h as Record<string, unknown>).oldText !== 'string' || typeof (h as Record<string, unknown>).newText !== 'string') {
+            return { ok: false, error: 'edit_file edits[] items must have string oldText and newText.' };
+          }
+        }
+      } else if (typeof a.newText !== 'string') {
+        return { ok: false, error: 'edit_file requires string newText or edits[].' };
+      }
+      const rawPath = String(a.path ?? '');
+      const pre = hh?.onCheckpointCreated ? await workspace.readFile({ path: rawPath, offsetLine: 1, limitLines: 1_000_000, withHashlines: false, forCheckpoint: true }) : null;
+      const res = await workspace.editFile({
+        path: rawPath,
+        oldText: typeof a.oldText === 'string' ? a.oldText : undefined,
+        newText: typeof a.newText === 'string' ? a.newText : '',
+        replaceAll: typeof a.replaceAll === 'boolean' ? a.replaceAll : undefined,
+        ...(hasEdits ? { edits: a.edits as Array<{ oldText: string; newText: string; replaceAll?: boolean }> } : {}),
+        startAnchor: typeof a.startAnchor === 'string' ? a.startAnchor : undefined,
+        endAnchor: typeof a.endAnchor === 'string' ? a.endAnchor : undefined,
+        readToken: typeof a.readToken === 'string' ? a.readToken : undefined,
+      });
+      if (res.ok) {
+        options?.onFileModified?.(res.path);
+        if (pre && pre.ok && !pre.truncated) {
+          const post = await workspace.readFile({ path: rawPath, offsetLine: 1, limitLines: 1_000_000, withHashlines: false, forCheckpoint: true });
+          if (post.ok && !post.truncated) emitCodemodeCheckpoint(res.path, true, pre.content, post.content);
+        }
+      }
+      return res;
+    },
+  });
+  map.set('web_fetch', {
+    spec: makeSpec('web_fetch', 'safe'),
+    invoke: async (a) => (hh?.webFetch ? hh.webFetch({ url: String(a.url ?? ''), maxChars: typeof a.maxChars === 'number' ? a.maxChars : 16_000 }) : { ok: false, error: 'web_fetch unavailable in this sandbox.' }),
+  });
+  map.set('memory_read', {
+    spec: makeSpec('memory_read', 'safe'),
+    invoke: async (a) => {
+      if (!options?.memoryStore) return { ok: true, entries: [] };
+      const target = a.target === 'USER.md' ? 'USER.md' : 'MEMORY.md';
+      return options.memoryStore.mutate({ action: 'read', target });
+    },
+  });
+  // Keep workspace_* aliases pointing to the real tools for compatibility
+  map.set('workspace_list_files', map.get('list_files')!);
+  map.set('workspace_read_file', map.get('read_file')!);
+  map.set('workspace_write_file', map.get('write_file')!);
+  map.set('workspace_edit_file', map.get('edit_file')!);
+  return { toolsMap: map, toolNamesJson: JSON.stringify([...map.keys()]) };
+}
+
+function buildHostTools(workspace?: WorkspaceOperations, options?: QuickJsCodemodeOptions): { toolsMap: Map<string, HostToolEntry>; toolNamesJson: string } {
+  if (options?.productionOnly && workspace) {
+    return buildProductionHostTools(workspace, options);
+  }
+  const staticMap = getStaticHostTools();
+  if (!workspace) return { toolsMap: staticMap, toolNamesJson: CACHED_STATIC_TOOL_NAMES_JSON! };
+
+  const map = new Map(staticMap);
+  const readSpec = staticMap.get('read_file')!.spec;
+  map.set('read_file', {
+    spec: readSpec,
+    invoke: async (a) => workspace.readFile({ path: String(a.path ?? ''), offsetLine: typeof a.startLine === 'number' ? a.startLine : undefined }),
+  });
+  map.set('workspace_list_files', { spec: makeSpec('workspace_list_files', 'safe'), invoke: async (a) => workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined) });
+  map.set('workspace_read_file', {
+    spec: makeSpec('workspace_read_file', 'safe'),
+    invoke: async (a) => workspace.readFile({ path: String(a.path ?? ''), offsetLine: typeof a.offsetLine === 'number' ? a.offsetLine : undefined, limitLines: typeof a.limitLines === 'number' ? a.limitLines : undefined, withHashlines: Boolean(a.withHashlines) }),
+  });
+  map.set('workspace_write_file', {
+    spec: makeSpec('workspace_write_file', 'unsafe'),
+    invoke: async (a) => workspace.writeFile({ path: String(a.path ?? ''), content: String(a.content ?? ''), readToken: typeof a.readToken === 'string' ? a.readToken : undefined }),
+  });
+  map.set('workspace_edit_file', {
+    spec: makeSpec('workspace_edit_file', 'unsafe'),
+    invoke: async (a) => {
+      const hasEdits = Array.isArray(a.edits) && a.edits.length > 0;
+      if (hasEdits) {
+        for (const h of a.edits as unknown[]) {
+          if (!h || typeof h !== 'object' || typeof (h as Record<string, unknown>).oldText !== 'string' || typeof (h as Record<string, unknown>).newText !== 'string') {
+            return { ok: false, error: 'workspace_edit_file edits[] items must have string oldText and newText.' };
+          }
+        }
+      }
+      return workspace.editFile({
+        path: String(a.path ?? ''),
+        oldText: typeof a.oldText === 'string' ? a.oldText : undefined,
+        newText: typeof a.newText === 'string' ? a.newText : '',
+        replaceAll: typeof a.replaceAll === 'boolean' ? a.replaceAll : undefined,
+        ...(hasEdits ? { edits: a.edits as Array<{ oldText: string; newText: string; replaceAll?: boolean }> } : {}),
+        startAnchor: typeof a.startAnchor === 'string' ? a.startAnchor : undefined,
+        endAnchor: typeof a.endAnchor === 'string' ? a.endAnchor : undefined,
+        readToken: typeof a.readToken === 'string' ? a.readToken : undefined,
+      });
+    },
+  });
+  return { toolsMap: map, toolNamesJson: JSON.stringify([...map.keys()]) };
+}
+
+function buildTelemetry(code: string, finalOutput: string, journalCount: number, totalDurationMs: number): CodemodeExecutionResult['telemetry'] {
+  const classicReactTurns = Math.max(2, journalCount * 2 + 1);
+  const classicContextTokens = Math.max(2200, journalCount * 2800 + 2200);
+  const classicEstimatedLatencyMs = Math.max(2800, journalCount * 1750 + 1800);
+  const codemodeContextTokens = Math.max(24, Math.ceil((code.length + finalOutput.length) / 4));
+  const contextSavedPct = Number(Math.max(0, Math.min(99.5, ((classicContextTokens - codemodeContextTokens) / classicContextTokens) * 100)).toFixed(1));
+  const latencySavedPct = Number(Math.max(0, Math.min(99.5, ((classicEstimatedLatencyMs - (950 + totalDurationMs)) / classicEstimatedLatencyMs) * 100)).toFixed(1));
+  return { classicReactTurns, classicContextTokens, classicEstimatedLatencyMs, codemodeTurns: 1, codemodeContextTokens, contextSavedPct, latencySavedPct };
+}
+
+interface WasmPassParams {
+  tmpl: QuickJsSnapshotTemplate; code: string; toolsMap: Map<string, HostToolEntry>; toolNamesJson: string;
+  maxToolCalls: number; timeoutMs: number; initialStoreJson: string; signal?: AbortSignal;
+  priorJournal?: ReadonlyMap<number, PriorJournalSeed>; recordResults?: Map<number, unknown>; silentConsole?: boolean;
+}
+
+interface WasmPassOutcome {
+  ok: boolean; interrupted: boolean; wasmFingerprint: string;
+  consoleLogs: string[]; journal: CodemodeJournalEntry[]; finalOutput: string; errorHint?: string;
+}
+
+async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcome> {
+  const { tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal, priorJournal, recordResults, silentConsole } = params;
+  const deadlineMs = performance.now() + timeoutMs;
+  let polls = 0, interrupted = false, timedOutFlag = false, seqCounter = 0;
+
+  // Zero-Atomics, throttled clock & AbortSignal interrupt check (samples every 64 bytecode polls).
+  const shouldInterrupt = (): boolean => {
+    polls += 1;
+    if (signal?.aborted || timedOutFlag || polls >= MAX_INSTRUCTION_POLLS || ((polls & 0x3f) === 0 && performance.now() >= deadlineMs)) {
+      interrupted = true;
+      timedOutFlag = true;
+      return true;
+    }
+    return false;
+  };
+  const watchdog = setTimeout(() => { interrupted = true; timedOutFlag = true; }, timeoutMs);
+  watchdog.unref();
+
+  const vm = await acquireWarmVm(tmpl, shouldInterrupt);
+
+  const consoleLogs: string[] = [], textOutputs: string[] = [], journal: CodemodeJournalEntry[] = [];
+  const outboundCalls: Array<{ id: number; name: string; argsJson: string }> = [];
+  let doneResult: { ok: boolean; payload?: string } | null = null;
+  let fatalHostError: Error | null = null;
+  const { wasmFingerprint } = tmpl;
+  const exports = vm._getExports();
+  const haltedMsg = 'Blocked or halted by Osmat QuickJS-WASI sandbox guard.';
+  const failOut = (errorHint: string, finalOutput = haltedMsg) => ({ ok: false, interrupted, wasmFingerprint, consoleLogs, journal, finalOutput, errorHint });
+
+  const drainJobs = (): void => {
+    let jobs = 0;
+    while (exports.qjs_is_job_pending()) {
+      if (exports.qjs_execute_pending_job() < 0) {
+        if (shouldInterrupt()) interrupted = true;
+        throw new Error(interrupted ? `TimeoutError: QuickJS interrupted after ${timeoutMs}ms` : 'QuickJS promise job failed');
+      }
+      if (++jobs % JOBS_PER_POLL === 0 && shouldInterrupt()) {
+        throw new Error(`TimeoutError: QuickJS microtask loop interrupted after ${jobs} jobs (${timeoutMs}ms budget)`);
+      }
+    }
+  };
+
+  let bridgeH: JSValueHandle | undefined, apiH: JSValueHandle | undefined;
+  let settleH: JSValueHandle | undefined, runH: JSValueHandle | undefined, stalledH: JSValueHandle | undefined;
+
+  try {
+    bridgeH = vm.newFunction('__osmatBridge', (kindH, aH, bH, cH) => {
+      const kind = kindH.toString();
+      if (kind === 'call') outboundCalls.push({ id: aH.toNumber(), name: bH.toString(), argsJson: cH.isUndefined ? '{}' : cH.toString() });
+      else if (kind === 'console' && !silentConsole && consoleLogs.length < MAX_CONSOLE_LINES) {
+        const line = aH.toString();
+        consoleLogs.push(line.length > MAX_CONSOLE_CHARS ? `${line.slice(0, MAX_CONSOLE_CHARS - 3)}...` : line);
+      } else if (kind === 'text') textOutputs.push(aH.toString());
+      else if (kind === 'done') doneResult = { ok: aH.toBoolean(), payload: bH === undefined || bH.isUndefined ? undefined : bH.toString() };
+      return vm.undefined;
+    });
+
+    apiH = vm.withScope((s) => {
+      const preludeFn = vm.importHandle(tmpl.preludeToken);
+      return s.escape(vm.callFunction(preludeFn, vm.undefined, bridgeH!, vm.newString(toolNamesJson), vm.newString(initialStoreJson)));
+    });
+    settleH = apiH.getProp('settle'); runH = apiH.getProp('run'); stalledH = apiH.getProp('stalled');
+
+    let userFn: JSValueHandle;
+    try { userFn = vm.evalCode(`(async () => {\n${code}\n})`, 'codemode.js'); } catch (err) {
+      if (err instanceof JSException) { const hint = `${err.name}: ${err.message}`; err.dispose(); return failOut(hint, 'Codemode script failed syntax compilation.'); }
+      throw err;
+    }
+
+    vm.callFunction(runH, apiH, userFn).dispose();
+    userFn.dispose();
+    drainJobs();
+
+    while (!doneResult && outboundCalls.length > 0) {
+      if (shouldInterrupt()) throw new Error(`TimeoutError: QuickJS execution exceeded ${timeoutMs}ms`);
+      const batch = outboundCalls.splice(0, outboundCalls.length);
+      type SettledCall = { id: number; ok: boolean; json?: string; errMsg?: string };
+      const settledResults: SettledCall[] = [];
+
+      const runnable: Array<{
+        id: number; name: string; seq: number; argsPreview: string; parsedArgs: Record<string, unknown>;
+        toolEntry: HostToolEntry; cached?: PriorJournalSeed;
+      }> = [];
+
+      for (const call of batch) {
+        const toolEntry = toolsMap.get(call.name);
+        if (!toolEntry) {
+          settledResults.push({ id: call.id, ok: false, errMsg: `Unknown tool ${call.name}` });
+          continue;
+        }
+        if (seqCounter >= maxToolCalls) { fatalHostError = new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`); throw fatalHostError; }
+        const seq = ++seqCounter;
+        let parsedArgs: Record<string, unknown> = {};
+        let argsPreview = call.argsJson;
+        try { parsedArgs = JSON.parse(call.argsJson) as Record<string, unknown>; } catch { parsedArgs = {}; argsPreview = '{}'; }
+        runnable.push({ id: call.id, name: call.name, seq, argsPreview, parsedArgs, toolEntry, cached: priorJournal?.get(seq) });
+      }
+
+      const outcomes = await Promise.all(runnable.map(async (item) => {
+        if (item.cached && item.cached.toolName === item.name) {
+          const json = item.cached.result !== undefined ? JSON.stringify(item.cached.result) : undefined;
+          return { item, ok: true, json, replayed: true as const, durationMs: 0.4, resultPreview: item.cached.resultPreview };
+        }
+        const t0 = performance.now();
+        try {
+          const resultValue = await item.toolEntry.invoke(item.parsedArgs);
+          const durationMs = Number(Math.max(0.2, performance.now() - t0).toFixed(2));
+          const json = resultValue !== undefined ? JSON.stringify(resultValue) : undefined;
+          const previewBase = json ?? 'null';
+          const resultPreview = previewBase.length > 96 ? `${previewBase.slice(0, 93)}...` : previewBase;
+          recordResults?.set(item.seq, resultValue);
+          return { item, ok: true, json, replayed: false as const, durationMs, resultPreview };
+        } catch (toolErr) {
+          return { item, ok: false, errMsg: toolErr instanceof Error ? toolErr.message : String(toolErr), replayed: false as const, durationMs: 0, resultPreview: '' };
+        }
+      }));
+
+      for (const out of outcomes) {
+        if (out.ok) {
+          journal.push({
+            seq: out.item.seq, toolName: out.item.name, argsPreview: out.item.argsPreview,
+            replayedFromJournal: out.replayed, replaySafety: out.item.toolEntry.spec.replaySafety,
+            durationMs: out.durationMs, resultPreview: out.resultPreview,
+          });
+          settledResults.push({ id: out.item.id, ok: true, json: out.json });
+        } else {
+          settledResults.push({ id: out.item.id, ok: false, errMsg: out.errMsg });
+        }
+      }
+
+      if (shouldInterrupt()) throw new Error(`TimeoutError: QuickJS execution exceeded ${timeoutMs}ms`);
+      vm.withScope(() => {
+        for (const s of settledResults) {
+          vm.callFunction(
+            settleH!, apiH!, vm.newNumber(s.id), s.ok ? vm.true : vm.false,
+            s.ok ? (s.json === undefined ? vm.undefined : vm.newString(s.json)) : vm.newString(s.errMsg ?? 'Tool error'),
+          );
+        }
+      });
+      drainJobs();
+    }
+
+    if (!doneResult) vm.callFunction(stalledH, apiH).dispose();
+    const finalDone = doneResult as { ok: boolean; payload?: string } | null;
+    if (!finalDone || !finalDone.ok || interrupted) {
+      const rawErr = finalDone?.payload ?? 'Unknown QuickJS execution failure';
+      if (rawErr.includes('interrupted')) interrupted = true;
+      return failOut(rawErr);
+    }
+
+    let formatted = '';
+    if (finalDone.payload !== undefined) {
+      const parsed: unknown = JSON.parse(finalDone.payload);
+      formatted = typeof parsed === 'string' ? parsed : parsed !== null && typeof parsed === 'object' ? JSON.stringify(parsed, null, 2) : String(parsed);
+    } else if (textOutputs.length > 0) formatted = textOutputs.join('\n');
+    return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: formatted };
+  } catch (err) {
+    if (err instanceof JSException) { const msg = `${err.name}: ${err.message}`; if (msg.includes('interrupted')) interrupted = true; err.dispose(); return failOut(msg); }
+    const effective = fatalHostError ?? err;
+    return failOut(effective instanceof Error ? `${effective.name}: ${effective.message}` : String(effective));
+  } finally {
+    clearTimeout(watchdog);
+    stalledH?.dispose(); runH?.dispose(); settleH?.dispose(); apiH?.dispose(); bridgeH?.dispose();
+    vm.dispose();
+  }
+}
+
+export async function executeQuickJsWasiCodemode(
+  code: string,
+  options?: QuickJsCodemodeOptions,
+): Promise<CodemodeExecutionResult> {
+  const tCompile0 = performance.now();
+  const tmpl = await getQuickJsSnapshotTemplate();
+  const warmStartMs = Number(Math.max(0.1, performance.now() - tCompile0).toFixed(2));
+  const maxToolCalls = Math.max(0, Math.min(64, Math.floor(options?.maxToolCalls ?? 24)));
+  const timeoutMs = Math.max(20, Math.min(15_000, Math.floor(options?.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
+  const initialStoreJson = options?.initialStore ? JSON.stringify(options.initialStore) : '{}';
+  const { toolsMap, toolNamesJson } = buildHostTools(options?.workspace, options);
+
+  let priorJournal: Map<number, PriorJournalSeed> | undefined;
+  if (options?.simulateCrashReplay) {
+    const seedResults = new Map<number, unknown>();
+    const dry = await runSingleWasmPass({ tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal: options?.signal, recordResults: seedResults, silentConsole: true });
+    if (dry.journal.length > 0) {
+      const limit = Math.max(1, dry.journal.length - 1);
+      priorJournal = new Map<number, PriorJournalSeed>();
+      for (const item of dry.journal) {
+        if (item.seq <= limit && item.replaySafety === 'safe') {
+          priorJournal.set(item.seq, { seq: item.seq, toolName: item.toolName, result: seedResults.get(item.seq), resultPreview: item.resultPreview });
+        }
+      }
+    }
+  }
+
+  const startedAt = performance.now();
+  const pass = await runSingleWasmPass({ tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal: options?.signal, priorJournal });
+  const elapsedMs = performance.now() - startedAt;
+  const journalMs = pass.journal.reduce((s, j) => s + j.durationMs, 0);
+  const totalDurationMs = Number((warmStartMs + Math.max(elapsedMs, journalMs)).toFixed(2));
+
+  return {
+    ok: pass.ok, engine: 'quickjs-wasi', wasmHeapLimitBytes: WASM_HEAP_LIMIT_BYTES,
+    wasmFingerprint: pass.wasmFingerprint, interrupted: pass.interrupted,
+    executedCode: code, consoleLogs: pass.consoleLogs, warmStartMs, totalDurationMs,
+    journal: pass.journal, finalOutput: pass.finalOutput, errorHint: pass.errorHint,
+    telemetry: buildTelemetry(code, pass.finalOutput, pass.journal.length, totalDurationMs),
+  };
+}

@@ -1,0 +1,452 @@
+import type {
+  MagpieRouteHop,
+  MagpieRouteTelemetry,
+  ModelCapabilityTier,
+  ModelDescriptor,
+  ModelPricePerMillion,
+  OsmatPluginManifest,
+  ReasoningEffort,
+  WireProtocol,
+} from '@osmat/protocol';
+
+export interface RawMagpieModel {
+  id: string;
+  display_name?: string;
+  owned_by?: string;
+  reasoning?: boolean;
+  supported_reasoning_levels?: Array<{ effort: string }>;
+  context_window?: number;
+  max_output_tokens?: number;
+  native_endpoints?: string[];
+  modalities?: { input?: string[]; output?: string[] };
+  service_tiers?: string[];
+  web_search?: boolean;
+  tool_call?: boolean;
+  magpie_label?: string;
+  magpie_cards?: unknown[];
+  magpie_price?: {
+    input?: number;
+    output?: number;
+    cache_read?: number;
+    cache_write?: number;
+  };
+}
+
+const VALID_EFFORTS = new Set<ReasoningEffort>(['none', 'low', 'medium', 'high', 'xhigh']);
+const VALID_INPUT_MODALITIES = new Set<'text' | 'image' | 'pdf' | 'audio'>(['text', 'image', 'pdf', 'audio']);
+const VALID_OUTPUT_MODALITIES = new Set<'text' | 'image'>(['text', 'image']);
+
+const FAST_WEAK_TOKENS = new Set([
+  'flash', 'mini', 'lite', 'haiku', 'fast', 'nano',
+  '8b', '7b', '4b', '3b', 'termux', 'edge',
+]);
+
+const WORKHORSE_FAMILIES = ['sonnet', 'deepseek', 'gpt-4.1', 'gemini-2.5', 'qwen-max', 'glm-5'];
+
+function tokenizeSlug(value: string): string[] {
+  return value.toLowerCase().split(/[/\-_.:@\s]+/).filter(Boolean);
+}
+
+function resolveWireProtocol(endpoints: string[] | undefined, provider: string, lowerId: string): WireProtocol {
+  const isGoogleGemini = provider === 'google' || provider === 'gemini' || lowerId.includes('gemini');
+  if (endpoints && endpoints.length > 0) {
+    if (endpoints.some((ep) => ep.includes('/v1/messages'))) return 'anthropic-messages';
+    if (endpoints.some((ep) => ep.includes('/v1/responses'))) return 'openai-responses';
+    if (isGoogleGemini && endpoints.some((ep) => ep.includes('/v1beta'))) return 'gemini-generate-content';
+    if (endpoints.some((ep) => ep.includes('/v1/chat/completions'))) return 'openai-completions';
+    if (endpoints.some((ep) => ep.includes('/v1beta'))) return 'gemini-generate-content';
+    return 'openai-completions';
+  }
+  if (provider === 'anthropic') return 'anthropic-messages';
+  if (provider === 'google' || provider === 'gemini') return 'gemini-generate-content';
+  return 'openai-completions';
+}
+
+function normalizeEfforts(raw: RawMagpieModel): ReasoningEffort[] {
+  const collected: ReasoningEffort[] = [];
+  for (const item of raw.supported_reasoning_levels ?? []) {
+    const normalized = item.effort.toLowerCase() as ReasoningEffort;
+    if (VALID_EFFORTS.has(normalized) && !collected.includes(normalized)) {
+      collected.push(normalized);
+    }
+  }
+  if (collected.length === 0) {
+    return raw.reasoning ? ['low', 'medium', 'high'] : ['none'];
+  }
+  return collected;
+}
+
+function normalizePrice(rawPrice: RawMagpieModel['magpie_price']): ModelPricePerMillion | undefined {
+  if (!rawPrice) return undefined;
+  return {
+    input: rawPrice.input ?? 0,
+    output: rawPrice.output ?? 0,
+    ...(rawPrice.cache_read !== undefined ? { cacheRead: rawPrice.cache_read } : {}),
+    ...(rawPrice.cache_write !== undefined ? { cacheWrite: rawPrice.cache_write } : {}),
+  };
+}
+
+/**
+ * 5-signal deterministic Frontier / Workhorse / Fast-Weak model classifier
+ * built for Magpie `/v1/models` metadata without mutating host state.
+ */
+export function classifyMagpieModel(
+  raw: RawMagpieModel,
+  overrideTier?: ModelCapabilityTier,
+): ModelDescriptor {
+  const lowerId = raw.id.toLowerCase();
+  const slugSource = `${raw.id} ${raw.display_name ?? ''}`.toLowerCase();
+  const tokens = tokenizeSlug(slugSource);
+  const isVirtualGroup = lowerId.startsWith('group/');
+  const provider =
+    raw.owned_by?.trim() ||
+    (raw.id.includes('/') ? (raw.id.split('/')[0] ?? 'unknown') : 'unknown');
+
+  let score = 50;
+  const reasons: string[] = [];
+
+  // Signal 1: Slug & virtual group tokens
+  const matchedWeak = tokens.filter((t) => FAST_WEAK_TOKENS.has(t));
+  const hasStrongFamily =
+    tokens.includes('opus') ||
+    tokens.includes('pro') ||
+    tokens.includes('deep') ||
+    lowerId.includes('sonnet-5') ||
+    lowerId.includes('gpt-5') ||
+    lowerId.includes('gemini-4');
+  const hasWorkhorseFamily = WORKHORSE_FAMILIES.some((fam) => lowerId.includes(fam));
+
+  if (hasStrongFamily && matchedWeak.length === 0) {
+    score += 22;
+    reasons.push('slug:frontier-signature');
+  } else if (hasWorkhorseFamily && matchedWeak.length > 0) {
+    score -= 8;
+    reasons.push(`slug:hybrid-workhorse-fast(${matchedWeak.join(',')})`);
+  } else if (matchedWeak.length > 0) {
+    score -= 18;
+    reasons.push(`slug:fast-weak-tokens(${matchedWeak.join(',')})`);
+  } else if (hasWorkhorseFamily) {
+    score += 4;
+    reasons.push('slug:workhorse-family');
+  }
+
+  if (isVirtualGroup) {
+    score -= 6;
+    reasons.push('slug:virtual-failover-group');
+  }
+
+  // Signal 2: Reasoning capability & effort ceiling
+  const supportedEfforts = normalizeEfforts(raw);
+  const reasoning = Boolean(
+    raw.reasoning || supportedEfforts.some((effort) => effort !== 'none'),
+  );
+  if (supportedEfforts.includes('xhigh')) {
+    score += 14;
+    reasons.push('reasoning:xhigh-effort');
+  } else if (supportedEfforts.includes('high')) {
+    score += 6;
+    reasons.push('reasoning:high-effort');
+  } else if (reasoning) {
+    score += 3;
+    reasons.push('reasoning:standard');
+  } else {
+    score -= 8;
+    reasons.push('reasoning:absent');
+  }
+
+  // Signal 3: Magpie token pricing signal (USD / 1M tokens)
+  const price = normalizePrice(raw.magpie_price);
+  if (price) {
+    if (price.output >= 20 || price.input >= 5) {
+      score += 12;
+      reasons.push('price:frontier-premium');
+    } else if (price.output >= 1.2 || price.input >= 0.3) {
+      score += 3;
+      reasons.push('price:workhorse-band');
+    } else {
+      score -= 10;
+      reasons.push('price:ultra-cheap-or-local');
+    }
+  }
+
+  // Signal 4: Context window & max output token capacity
+  const contextWindow = raw.context_window ?? 128_000;
+  const maxOutputTokens = raw.max_output_tokens ?? 8_192;
+  if (contextWindow >= 300_000 && maxOutputTokens >= 32_000) {
+    score += 10;
+    reasons.push(`capacity:large-context(${Math.round(contextWindow / 1000)}k)`);
+  } else if (contextWindow >= 128_000 && maxOutputTokens >= 16_000) {
+    score += 3;
+    reasons.push(`capacity:standard-context(${Math.round(contextWindow / 1000)}k)`);
+  } else if (contextWindow <= 64_000 || maxOutputTokens <= 4_096) {
+    score -= 10;
+    reasons.push(`capacity:compact-context(${Math.round(contextWindow / 1000)}k)`);
+  }
+
+  // Signal 5: Native wire protocol endpoint fidelity
+  const rawEndpoints = raw.native_endpoints ?? (raw as { endpoints?: string[] }).endpoints;
+  const preferredWireApi = resolveWireProtocol(rawEndpoints, provider, lowerId);
+  if (
+    preferredWireApi === 'anthropic-messages' ||
+    preferredWireApi === 'openai-responses' ||
+    preferredWireApi === 'gemini-generate-content'
+  ) {
+    score += 2;
+    reasons.push(`wire:${preferredWireApi}`);
+  } else {
+    reasons.push('wire:openai-completions');
+  }
+
+  const clampedScore = Math.max(0, Math.min(100, score));
+  let computedTier: ModelCapabilityTier = 'workhorse';
+  if (clampedScore >= 75) {
+    computedTier = 'frontier';
+  } else if (clampedScore < 42) {
+    computedTier = 'fast_weak';
+  }
+
+  const finalTier = overrideTier ?? computedTier;
+  if (overrideTier) {
+    reasons.push(`override:pinned-${overrideTier}`);
+  }
+
+  const rawInputs = raw.modalities?.input ?? ['text'];
+  const inputModalities = rawInputs.filter((m): m is 'text' | 'image' | 'pdf' | 'audio' =>
+    VALID_INPUT_MODALITIES.has(m as 'text' | 'image' | 'pdf' | 'audio'),
+  );
+  const rawOutputs = raw.modalities?.output ?? ['text'];
+  const outputModalities = rawOutputs.filter((m): m is 'text' | 'image' =>
+    VALID_OUTPUT_MODALITIES.has(m as 'text' | 'image'),
+  );
+
+  return {
+    id: raw.id,
+    displayName: raw.display_name ?? raw.id,
+    provider,
+    tier: finalTier,
+    tierScore: clampedScore,
+    tierReasons: reasons,
+    contextWindow,
+    maxOutputTokens,
+    reasoning,
+    supportedEfforts,
+    modalities: {
+      input: inputModalities.length > 0 ? inputModalities : ['text'],
+      output: outputModalities.length > 0 ? outputModalities : ['text'],
+    },
+    preferredWireApi,
+    ...(isVirtualGroup ? { isVirtualGroup: true } : {}),
+    ...(price ? { price } : {}),
+  };
+}
+
+const BUILTIN_RAW_MODELS: RawMagpieModel[] = [
+  {
+    id: 'anthropic/claude-opus-4-6',
+    display_name: 'Claude Opus 4.6',
+    owned_by: 'anthropic',
+    reasoning: true,
+    supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }],
+    context_window: 1_000_000,
+    max_output_tokens: 64_000,
+    native_endpoints: ['/v1/messages', '/v1/chat/completions'],
+    modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+    magpie_price: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
+  },
+  {
+    id: 'openai/gpt-5.4-pro',
+    display_name: 'GPT-5.4 Pro',
+    owned_by: 'openai',
+    reasoning: true,
+    supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }],
+    context_window: 400_000,
+    max_output_tokens: 64_000,
+    native_endpoints: ['/v1/responses', '/v1/chat/completions'],
+    modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+    magpie_price: { input: 10, output: 40, cache_read: 2.5 },
+  },
+  {
+    id: 'anthropic/claude-sonnet-4-6',
+    display_name: 'Claude Sonnet 4.6',
+    owned_by: 'anthropic',
+    reasoning: true,
+    supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
+    context_window: 200_000,
+    max_output_tokens: 32_000,
+    native_endpoints: ['/v1/messages', '/v1/chat/completions'],
+    modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+    magpie_price: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
+  },
+  {
+    id: 'workbuddy/deepseek-v4.1-flash',
+    display_name: 'DeepSeek V4.1 Flash (Text-Only)',
+    owned_by: 'workbuddy',
+    reasoning: true,
+    supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
+    context_window: 128_000,
+    max_output_tokens: 32_000,
+    native_endpoints: ['/v1/chat/completions'],
+    modalities: { input: ['text'], output: ['text'] },
+    magpie_price: { input: 0.35, output: 1.4, cache_read: 0.07 },
+  },
+  {
+    id: 'group/fast-flash',
+    display_name: 'Magpie Virtual Group · Fast Flash',
+    owned_by: 'magpie-group',
+    reasoning: false,
+    supported_reasoning_levels: [{ effort: 'none' }, { effort: 'low' }],
+    context_window: 64_000,
+    max_output_tokens: 8_192,
+    native_endpoints: ['/v1/chat/completions'],
+    modalities: { input: ['text'], output: ['text'] },
+    magpie_price: { input: 0.08, output: 0.3, cache_read: 0.02 },
+  },
+  {
+    id: 'local/qwen3-8b-termux',
+    display_name: 'Qwen3 8B (Termux On-Device)',
+    owned_by: 'termux-local',
+    reasoning: false,
+    supported_reasoning_levels: [{ effort: 'none' }],
+    context_window: 32_000,
+    max_output_tokens: 4_096,
+    native_endpoints: ['/v1/chat/completions'],
+    modalities: { input: ['text'], output: ['text'] },
+    magpie_price: { input: 0, output: 0 },
+  },
+];
+
+let CACHED_BASE_MODEL_CATALOG: readonly ModelDescriptor[] | null = null;
+
+function getBaseModelCatalogReadOnly(): readonly ModelDescriptor[] {
+  if (!CACHED_BASE_MODEL_CATALOG) {
+    CACHED_BASE_MODEL_CATALOG = BUILTIN_RAW_MODELS.map((raw) => classifyMagpieModel(raw));
+  }
+  return CACHED_BASE_MODEL_CATALOG;
+}
+
+function cloneModelDescriptor(m: ModelDescriptor): ModelDescriptor {
+  return {
+    ...m,
+    tierReasons: [...m.tierReasons],
+    supportedEfforts: [...m.supportedEfforts],
+    modalities: { input: [...m.modalities.input], output: [...m.modalities.output] },
+    ...(m.price ? { price: { ...m.price } } : {}),
+  };
+}
+
+export function getBuiltinModelCatalog(
+  tierOverrides?: Record<string, ModelCapabilityTier>,
+): ModelDescriptor[] {
+  const base = getBaseModelCatalogReadOnly();
+  const hasOverrides = tierOverrides !== undefined && Object.keys(tierOverrides).length > 0;
+  if (!hasOverrides) {
+    return base.map(cloneModelDescriptor);
+  }
+  return BUILTIN_RAW_MODELS.map((raw, i) => {
+    const override = tierOverrides[raw.id];
+    return override === undefined ? cloneModelDescriptor(base[i]!) : classifyMagpieModel(raw, override);
+  });
+}
+
+export function simulateMagpieRoute(
+  sessionId: string,
+  model: ModelDescriptor,
+): MagpieRouteTelemetry {
+  const cleanSession = sessionId.trim() || 'osmat_anon_session';
+  const cacheAffinityHit = sessionId.trim().length > 0;
+  const needsVisionRelay = !model.modalities.input.includes('image');
+  const mountedMcpRelays = needsVisionRelay
+    ? ['magpie-memory', 'magpie-artifacts', 'magpie-vision-looker']
+    : ['magpie-memory', 'magpie-artifacts'];
+
+  if (model.isVirtualGroup || model.id === 'group/fast-flash') {
+    const hops: MagpieRouteHop[] = [
+      {
+        candidate: 'gemini-2.5-flash-primary',
+        effort: 'low',
+        status: 'rate_limited_429',
+        latencyMs: 38,
+      },
+      {
+        candidate: 'workbuddy/deepseek-v4.1-flash-lite',
+        effort: 'low',
+        status: 'healthy_fallback',
+        latencyMs: 74,
+      },
+    ];
+    return {
+      sessionId: cleanSession,
+      askedModel: model.id,
+      resolvedModel: 'workbuddy/deepseek-v4.1-flash-lite',
+      resolvedProvider: 'workbuddy',
+      cacheAffinityHit,
+      ttftMs: 112,
+      hops,
+      mountedMcpRelays,
+    };
+  }
+
+  if (model.id.startsWith('local/')) {
+    return {
+      sessionId: cleanSession,
+      askedModel: model.id,
+      resolvedModel: model.id,
+      resolvedProvider: 'termux-loopback',
+      cacheAffinityHit,
+      ttftMs: 68,
+      hops: [
+        {
+          candidate: model.id,
+          effort: 'none',
+          status: 'selected',
+          latencyMs: 68,
+        },
+      ],
+      mountedMcpRelays: ['termux-local-tools'],
+    };
+  }
+
+  const defaultEffort =
+    model.tier === 'frontier' ? 'high' : model.tier === 'workhorse' ? 'medium' : 'low';
+  const ttftMs = model.tier === 'frontier' ? 235 : model.tier === 'workhorse' ? 148 : 96;
+
+  return {
+    sessionId: cleanSession,
+    askedModel: model.id,
+    resolvedModel: model.id,
+    resolvedProvider: model.provider,
+    cacheAffinityHit,
+    ttftMs,
+    hops: [
+      {
+        candidate: model.id,
+        effort: defaultEffort,
+        status: 'selected',
+        latencyMs: ttftMs,
+      },
+    ],
+    mountedMcpRelays,
+  };
+}
+
+export function createMagpiePluginManifest(enabled: boolean): OsmatPluginManifest {
+  return {
+    id: 'magpie',
+    name: 'Magpie AI Gateway (Read-Only Client)',
+    version: '0.3.0',
+    category: 'gateway',
+    enabled,
+    status: enabled ? 'ready' : 'disabled',
+    endpoint: 'http://127.0.0.1:3425/v1',
+    description:
+      '只读对接 Magpie `/v1/models`、Caller-Key 鉴权、`X-Magpie-Session` 缓存亲和路由与 429 自动故障转移遥测。',
+    capabilities: [
+      'v1-models-discovery',
+      'caller-key-bearer',
+      'session-cache-affinity',
+      'route-failover-telemetry',
+    ],
+    redlineNote:
+      '严守只读客户端边界：仅发起标准 `/v1` 与只读路由探测请求，绝不重启、热改或重建宿主与云端 `magpie.service`。',
+  };
+}

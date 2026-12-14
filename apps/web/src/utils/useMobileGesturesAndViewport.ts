@@ -1,0 +1,219 @@
+/**
+ * Osmat v2.5.0 — Mobile Edge-Swipe Drawers with Gesture Disambiguation, Velocity Continuity,
+ * Touch Slop, `touchcancel` Recovery, `visualViewport` Keyboard Lift & Native Android Back Bridge.
+ * Author: Tanner
+ */
+import { useEffect, useRef } from 'react';
+import { consumeTopOverlayBack, hasActiveOverlayBack } from '../components/Primitives';
+import type { OsmatProductStore } from '../types/product';
+import {
+  GestureDisambiguator,
+  VelocityTracker,
+  triggerTactileFeedback,
+} from './interactionPhysics';
+
+declare global {
+  interface Window {
+    __osmatHandleAndroidBack?: () => boolean;
+  }
+}
+
+export function triggerOsmatHaptic(kind: 'light' | 'confirm' = 'light'): void {
+  triggerTactileFeedback(kind);
+}
+
+const HORIZONTAL_SCROLLER_SELECTOR = [
+  '[data-scroll-snap]',
+  '.ah-runner-ribbon',
+  '.product-tablist',
+  '.mp-stage-tablist',
+  '.mp-tablist',
+  '.ht-seg-track',
+  '.dovet-channel-list',
+  '.remote-composer-left',
+  '.ah-composer-tools-left',
+  '.ah-effort-strip',
+  '.composer-workspace-bar',
+  '.ctx-host-switcher',
+  '.remote-md-table-wrapper',
+  '.md-math-block-wrap',
+  '.md-math-block',
+  'pre',
+  '.table-scroll-region',
+].join(', ');
+
+export function isInsideHorizontalScroller(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target.closest(HORIZONTAL_SCROLLER_SELECTOR)) return true;
+  let node: Element | null = target;
+  for (let depth = 0; depth < 10 && node && node !== document.body && node !== document.documentElement; depth += 1) {
+    if (node.scrollWidth > node.clientWidth + 2) {
+      const overflowX = typeof window !== 'undefined' ? window.getComputedStyle(node).overflowX : '';
+      if (overflowX === 'auto' || overflowX === 'scroll') return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile: boolean): void {
+  const storeRef = useRef(store);
+  const mobileRef = useRef(isMobile);
+  storeRef.current = store;
+  mobileRef.current = isMobile;
+
+  // 1. Dynamic `--vvh` sync on mobile so Android soft keyboard lifts composer cleanly without clipping header.
+  // Desktop relies on `height: 100%` so browser CSS `zoom` (90% / 110%) never overflows or leaves bottom gaps.
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!isMobile || !vv) {
+      document.documentElement.style.removeProperty('--vvh');
+      return;
+    }
+    let rafId: number | null = null;
+    const syncViewportHeight = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
+      });
+    };
+    syncViewportHeight();
+    vv.addEventListener('resize', syncViewportHeight);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      vv.removeEventListener('resize', syncViewportHeight);
+      document.documentElement.style.removeProperty('--vvh');
+    };
+  }, [isMobile]);
+
+  // 2. Native Android hardware/gesture Back interceptor (`window.__osmatHandleAndroidBack`)
+  useEffect(() => {
+    window.__osmatHandleAndroidBack = () => {
+      if (consumeTopOverlayBack()) return true;
+      const s = storeRef.current;
+      if (s.commandPaletteOpen) { s.setCommandPaletteOpen(false); return true; }
+      if (s.checkpointsModalOpen) { s.setCheckpointsModalOpen(false); return true; }
+      if (s.settingsOpen) { s.setSettingsOpen(false); return true; }
+      if (s.findInChatOpen) { s.setFindInChatOpen(false); return true; }
+      if (s.rightSidebarOpen && s.rightSidebarTab !== 'overview') {
+        s.setRightSidebarTab('overview');
+        return true;
+      }
+      if (s.rightSidebarOpen && mobileRef.current) {
+        s.setRightSidebarOpen(false);
+        return true;
+      }
+      if (s.drawerOpen) {
+        s.setDrawerOpen(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete window.__osmatHandleAndroidBack;
+    };
+  }, []);
+
+  // 3. Disambiguated, velocity-aware edge-swipe drawers with `touchcancel` safety
+  useEffect(() => {
+    if (!isMobile) return;
+    const disambiguator = new GestureDisambiguator({ slopPx: 12, biasRatio: 1.4 });
+    const velocity = new VelocityTracker(100);
+    let startX = 0;
+    let tracking = false;
+
+    const resetGesture = () => {
+      tracking = false;
+      disambiguator.reset();
+      velocity.reset();
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        resetGesture();
+        return;
+      }
+      const s = storeRef.current;
+      if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) {
+        resetGesture();
+        return;
+      }
+      if (!s.drawerOpen && isInsideHorizontalScroller(e.target)) {
+        resetGesture();
+        return;
+      }
+      const t = e.touches[0]!;
+      startX = t.clientX;
+      const nearLeftEdge = startX <= 30;
+      const nearRightEdge = startX >= window.innerWidth - 30;
+      tracking = (!s.rightSidebarOpen && (nearLeftEdge || nearRightEdge)) || s.drawerOpen;
+      if (tracking) {
+        disambiguator.begin(t.clientX, t.clientY);
+        velocity.reset(t.clientX, e.timeStamp);
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!tracking || e.touches.length !== 1) return;
+      const t = e.touches[0]!;
+      const sample = disambiguator.move(t.clientX, t.clientY);
+      if (sample.axis === 'vertical') {
+        // Vertical scroll won disambiguation: drop horizontal swipe immediately
+        resetGesture();
+        return;
+      }
+      velocity.add(t.clientX, e.timeStamp);
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (!tracking || e.changedTouches.length === 0) {
+        resetGesture();
+        return;
+      }
+      const t = e.changedTouches[0]!;
+      const sample = disambiguator.move(t.clientX, t.clientY);
+      const vx = velocity.velocity(e.timeStamp);
+      const axis = sample.axis;
+      const dx = sample.dx;
+      resetGesture();
+
+      if (axis !== 'horizontal') return;
+      const fastFling = Math.abs(vx) >= 0.42 && Math.abs(dx) >= 28;
+      if (Math.abs(dx) < 52 && !fastFling) return;
+
+      const s = storeRef.current;
+      if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) return;
+      if (dx > 0) {
+        if (!s.drawerOpen && !s.rightSidebarOpen && startX <= 30) {
+          s.setDrawerOpen(true);
+          triggerTactileFeedback('light');
+        }
+      } else {
+        if (s.drawerOpen) {
+          s.setDrawerOpen(false);
+          triggerTactileFeedback('light');
+        } else if (!s.rightSidebarOpen && startX >= window.innerWidth - 30) {
+          s.openContextSidebar('overview');
+          triggerTactileFeedback('light');
+        }
+      }
+    };
+
+    const onTouchCancel = () => {
+      disambiguator.cancel();
+      resetGesture();
+    };
+
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, [isMobile]);
+}

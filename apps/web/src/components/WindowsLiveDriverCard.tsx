@@ -1,0 +1,251 @@
+/**
+ * Osmat v2.1.1 — Windows Desktop Window Collaboration & Live UIA Inspector Card (Zero Hardcoded Fallbacks).
+ * Author: Tanner
+ */
+import { useCallback, useEffect, useId, useState } from 'react';
+import type {
+  DesktopHostDoctorReport,
+  DesktopPrintWindowResult,
+  DesktopUiaInspectionResult,
+  FloorJobVerificationResult,
+  LiveDesktopWindowInfo,
+} from '@osmat/protocol';
+import {
+  captureDesktopWindowPrint,
+  describeWindowGateBadge,
+  fetchDesktopSnapshot,
+  formatDesktopSourceLabel,
+  inspectDesktopWindowUia,
+  verifyDesktopFloorJob,
+  type DesktopTelemetrySource,
+} from '../utils/desktopDriverClient';
+import {
+  IconAlertFence, IconCheck, IconLayers, IconMonitor, IconPlay, IconRefresh, IconShieldKey,
+} from './Icons';
+import { HelpTip } from './Primitives';
+
+type ActiveReceipt =
+  | { kind: 'uia'; exeName: string; data: DesktopUiaInspectionResult }
+  | { kind: 'capture'; exeName: string; data: DesktopPrintWindowResult };
+
+export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string } = {}) {
+  const isNonWindowsHost = Boolean(hostPlatform && hostPlatform !== 'win32' && hostPlatform !== 'windows' && hostPlatform !== 'browser');
+  const captionId = useId().replace(/:/g, '');
+  const [source, setSource] = useState<DesktopTelemetrySource>('disconnected');
+  const [hostStatus, setHostStatus] = useState<DesktopHostDoctorReport | null>(null);
+  const [windows, setWindows] = useState<LiveDesktopWindowInfo[]>([]);
+  const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
+  const [floorBusy, setFloorBusy] = useState<boolean>(false);
+  const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
+  const [busyHwnd, setBusyHwnd] = useState<number | null>(null);
+  const [receipt, setReceipt] = useState<ActiveReceipt | null>(null);
+
+  const refreshSnapshot = useCallback(async () => {
+    setLoading(true);
+    try {
+      const bundle = await fetchDesktopSnapshot();
+      setSource(bundle.source);
+      setHostStatus(bundle.hostStatus);
+      setWindows(bundle.windows);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isNonWindowsHost) return;
+    void refreshSnapshot();
+  }, [isNonWindowsHost, refreshSnapshot]);
+
+  const handleFloorJobVerify = async () => {
+    setFloorBusy(true);
+    try {
+      const outcome = await verifyDesktopFloorJob();
+      setFloorReceipt(outcome.result);
+    } finally {
+      setFloorBusy(false);
+    }
+  };
+
+  const handleInspectUia = async (win: LiveDesktopWindowInfo) => {
+    setBusyHwnd(win.hwnd);
+    try {
+      const data = await inspectDesktopWindowUia(win);
+      if (data) setReceipt({ kind: 'uia', exeName: win.exeName, data });
+    } finally {
+      setBusyHwnd(null);
+    }
+  };
+
+  const handleCaptureWindow = async (win: LiveDesktopWindowInfo) => {
+    setBusyHwnd(win.hwnd);
+    try {
+      const data = await captureDesktopWindowPrint(win);
+      if (data) setReceipt({ kind: 'capture', exeName: win.exeName, data });
+    } finally {
+      setBusyHwnd(null);
+    }
+  };
+
+  return (
+    <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label="Windows 桌面窗口协同">
+      <div className="card-header-row" style={{ marginBottom: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <IconMonitor size={17} />
+          <h2 className="section-title">桌面窗口协同</h2>
+          <HelpTip
+            label="免打扰桌面协同说明"
+            content="后台读取可见窗口的控件结构与截图，不抢占鼠标键盘焦点；密码管理软件与自身终端自动跳过保护。"
+          />
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false ? 'pill-danger' : 'pill-ok'}`}>
+            <span className="pulse-dot" />
+            <span>
+              {hostStatus?.driverAvailable === false
+                ? '桌面组件未就绪'
+                : formatDesktopSourceLabel(source)}
+            </span>
+          </span>
+          <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void refreshSnapshot()}>
+            <IconRefresh size={14} />
+            <span>{loading ? '扫描中…' : '刷新窗口'}</span>
+          </button>
+        </div>
+      </div>
+
+      {windows.length === 0 ? (
+        <div className="muted-text" style={{ fontSize: 13 }}>
+          {hostStatus && !hostStatus.driverAvailable
+            ? (hostStatus.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
+                ? hostStatus.error
+                : '桌面协同组件尚未就绪，请使用完整版 Windows 桌面客户端或重启应用后再试。')
+            : isNonWindowsHost
+              ? `当前服务端运行在 ${hostPlatform} 平台，桌面 UIA 窗口巡检仅在 Windows 桌面宿主上可用。`
+              : source === 'disconnected'
+                ? '当前未连接本机桌面驱动，启动桌面端或本机服务后即可枚举实时桌面窗口。'
+                : '当前未检出可协同的可见桌面窗口。'}
+        </div>
+      ) : (
+        <div
+          tabIndex={0}
+          role="region"
+          aria-labelledby={captionId}
+          className="table-scroll-region"
+          style={{ maxBlockSize: 320, backgroundColor: 'var(--bg-card)' }}
+        >
+          <table className="clean-table win-driver-table">
+            <caption id={captionId} style={{ padding: '8px 12px', textAlign: 'left', fontSize: '0.775rem', color: 'var(--remote-muted)' }}>
+              实时顶层窗口（{windows.length} 个）
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">应用</th>
+                <th scope="col">窗口标题</th>
+                <th scope="col">状态</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {windows.map((win) => {
+                const gate = describeWindowGateBadge(win);
+                const rowBusy = busyHwnd === win.hwnd;
+                return (
+                  <tr key={win.hwnd}>
+                    <th scope="row" className="mono" style={{ fontSize: '0.78rem' }}>
+                      <span className="single-line-cell">{win.exeName}</span>
+                    </th>
+                    <td><span className="single-line-cell" title={win.title}>{win.title}</span></td>
+                    <td>
+                      <span className={`pill ${gate.pillClass}`}>
+                        {win.gateAllowed ? <IconCheck size={12} /> : <IconAlertFence size={12} />}
+                        <span>{gate.label}</span>
+                      </span>
+                    </td>
+                    <td>
+                      {win.gateAllowed ? (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy} onClick={() => void handleInspectUia(win)}>
+                            <IconLayers size={13} />
+                            <span>读取元素</span>
+                          </button>
+                          <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy} onClick={() => void handleCaptureWindow(win)}>
+                            <IconMonitor size={13} />
+                            <span>截图</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="muted-text" style={{ fontSize: '0.75rem' }}>受保护</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {receipt ? (
+        <div className="stat-tile" style={{ gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>
+              {receipt.kind === 'uia' ? `窗口元素 · ${receipt.exeName}` : `后台截图 · ${receipt.exeName}`}
+            </span>
+            <span className={`pill ${receipt.data.foregroundUnchanged ? 'pill-ok' : 'pill-danger'}`}>
+              <IconCheck size={12} />
+              <span>{receipt.data.foregroundUnchanged ? '未打断当前焦点' : '焦点已变更'}</span>
+            </span>
+          </div>
+
+          {receipt.kind === 'uia' ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {receipt.data.nodes.map((node, idx) => (
+                <div key={node.refId} className="uia-node-chip">
+                  <code className="pill pill-indigo">{node.refId.startsWith('@e') ? node.refId : `@e${idx + 1}`}</code>
+                  <span style={{ fontWeight: 500 }}>{node.name || node.automationId || node.controlType}</span>
+                  {node.isPassword ? <span className="pill pill-gold">密码已掩码</span> : null}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: '0.8125rem' }}>
+              <span className="pill pill-indigo tabular mono">{receipt.data.width} × {receipt.data.height} px</span>
+              <span className="pill tabular mono">{(receipt.data.bytesWritten / 1024).toFixed(1)} KB</span>
+              <code className="single-line-cell muted-text">{receipt.data.outputPath}</code>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {hostStatus ? (
+        <details className="workspace-disclosure">
+          <summary className="workspace-summary" style={{ fontSize: '0.84rem', fontWeight: 500, color: 'var(--remote-secondary)' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <IconShieldKey size={14} />
+              <span>桌面进程清理自检</span>
+            </span>
+            <span className="pill tabular">权限：{hostStatus.integrityLevel}</span>
+          </summary>
+          <div className="workspace-body">
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                <span className="pill pill-ok">{hostStatus.dpiAwareness}</span>
+                <span className="pill tabular">自身进程：{hostStatus.selfSetPids.length} 项</span>
+                {floorReceipt ? (
+                  <span className={`pill tabular ${floorReceipt.survivingProcessesAfterClose === 0 ? 'pill-ok' : 'pill-danger'}`}>
+                    残留子进程：{floorReceipt.survivingProcessesAfterClose}
+                  </span>
+                ) : null}
+              </div>
+              <button type="button" className="btn btn-compact btn-subtle" disabled={floorBusy} onClick={() => void handleFloorJobVerify()}>
+                <IconPlay size={13} />
+                <span>{floorBusy ? '正在检验…' : '检验零残留'}</span>
+              </button>
+            </div>
+          </div>
+        </details>
+      ) : null}
+    </section>
+  );
+}

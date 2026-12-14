@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "remote_core_package": "@xiaoran7/agenthub-remote-core",
+  "remote_core_version": "2.8.69",
+  "protocol_version": "v3",
+  "acp_schema_version": 1,
+  "runner": {
+    "version": "2.8.75-8ed50db",
+    "artifacts": {
+      "x86_64-pc-windows-msvc": {
+        "sha256": "3165ea13a490a7239c19d87199d530ccab373c412975c41ac1d587adaebe0406"
+      }
+    },
+    "variant": "headless-embedded"
+  }
+}

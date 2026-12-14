@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Osmat</string>
+    <string name="keepalive_channel_name">Osmat 后台连接</string>
+    <string name="keepalive_channel_desc">保持本地服务在线，确保熄屏时任务不中断。</string>
+    <string name="keepalive_notif_title">Osmat 正在后台待命</string>
+    <string name="keepalive_notif_body">本地服务已就绪，可随时回到对话处理任务</string>
+    <string name="keepalive_action_emergency_stop">停止控屏</string>
+    <string name="approval_action_approve">允许执行</string>
+    <string name="approval_action_deny">拒绝</string>
+    <string name="biometric_prompt_title">请确认敏感操作</string>
+    <string name="biometric_prompt_subtitle">请验证指纹或锁屏密码以继续执行</string>
+    <string name="biometric_prompt_cancel">取消</string>
+    <string name="notif_listener_label">Osmat 通知协同</string>
+    <string name="assist_service_label">Osmat 快捷助手</string>
+    <string name="quick_tile_label">Osmat</string>
+    <string name="vivo_power_guide_hint">建议在系统设置中开启允许后台高耗电，避免长任务在熄屏后被暂停。</string>
+</resources>

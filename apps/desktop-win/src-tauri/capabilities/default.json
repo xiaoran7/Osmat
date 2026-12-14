@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Osmat main desktop workbench capability",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

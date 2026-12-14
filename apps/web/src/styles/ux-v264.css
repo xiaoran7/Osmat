@@ -1,0 +1,750 @@
+/* ==========================================================================
+   Osmat v2.6.4 — Decoupled Osmat | AgentHub Sidebar, Unified Welcome
+   Remote Target Picker, Multi-Level Settings, Merged Quiet Activity Groups,
+   and Full-Parity AgentHub Composer
+   Author: Tanner
+   ========================================================================== */
+
+/* 1. Sidebar Switcher (`Osmat | AgentHub`) — aria-selected driven (tabs guide) */
+.stage-switcher.is-sidebar-switcher .stage-switch-btn[aria-selected="true"] {
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  border: 1px solid var(--remote-line);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  font-weight: 600;
+}
+.stage-switcher.is-sidebar-switcher .stage-switch-btn[aria-selected="false"] {
+  border: 1px solid transparent;
+}
+
+/* 2. Header Remote Session 2-line Subtitle & Dovet Unread Dot */
+.header-remote-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--remote-muted);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .header-remote-sub {
+  color: rgba(246, 250, 248, 0.82);
+}
+.mp-header-status-dot.is-urgent {
+  background: var(--cds-clay, #b8591e);
+  box-shadow: 0 0 0 2px var(--remote-surface);
+}
+
+/* 3. Unified Welcome Workspace Picker: Local Osmat vs PC Workstation */
+.composer-scope-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  margin: 2px 2px 6px;
+  border-radius: 11px;
+  background: var(--well-bg);
+  border: 1px solid var(--remote-line);
+  flex-shrink: 0;
+}
+.composer-scope-btn {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--remote-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.composer-scope-btn svg {
+  flex-shrink: 0;
+}
+.composer-scope-btn[aria-selected="true"],
+.composer-scope-btn.active {
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  border-color: var(--remote-line);
+  font-weight: 600;
+}
+.composer-scope-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  margin-left: 2px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.composer-remote-picker {
+  padding: 4px 4px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.composer-remote-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  margin: 4px 10px 10px;
+  border-radius: 11px;
+  border: 1px dashed var(--remote-line);
+  background: var(--well-bg);
+  color: var(--remote-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.composer-remote-empty strong {
+  color: var(--remote-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.composer-remote-empty p {
+  margin: 0;
+}
+.composer-remote-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+}
+.composer-remote-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.composer-remote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  color: var(--remote-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.composer-remote-chip:hover {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
+}
+.composer-remote-chip.active {
+  border-color: var(--cds-clay);
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  font-weight: 600;
+}
+.composer-remote-single-host {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--remote-line);
+  background: var(--well-bg);
+  color: var(--remote-ink);
+  font-size: 12.5px;
+}
+.composer-remote-single-host strong {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-remote-agent-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.composer-remote-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  color: var(--remote-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.composer-remote-agent-pill .ah-brand-svg,
+.composer-remote-agent-pill svg {
+  flex-shrink: 0;
+}
+.composer-remote-agent-pill:hover {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
+}
+.composer-remote-agent-pill.active {
+  border-color: var(--cds-clay);
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  font-weight: 600;
+}
+.composer-remote-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--remote-muted);
+}
+.composer-remote-active-agent-hint {
+  color: var(--cds-clay-ink);
+  font-weight: 600;
+}
+.composer-remote-chip.is-offline {
+  opacity: 0.72;
+}
+.composer-remote-chip-state {
+  font-size: 10.5px;
+  color: var(--remote-muted);
+}
+.composer-remote-offline-note {
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--remote-line);
+  background: var(--well-bg);
+  color: var(--remote-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.composer-remote-ws-search {
+  margin: 0;
+  padding: 4px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-bg);
+}
+.composer-ws-origin-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--well-bg);
+  color: var(--remote-secondary);
+  flex-shrink: 0;
+}
+.composer-ws-origin-tag.is-remote {
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+}
+.composer-tool-btn.is-remote-agent-trigger {
+  background: color-mix(in oklab, var(--cds-clay-soft) 68%, var(--remote-surface));
+  border-color: color-mix(in oklab, var(--cds-clay) 36%, var(--remote-line));
+  color: var(--remote-ink);
+  font-weight: 500;
+}
+.composer-tool-btn.is-remote-agent-trigger:hover,
+.composer-tool-btn.is-remote-agent-trigger.active {
+  background: var(--cds-clay-soft);
+  border-color: var(--cds-clay);
+  color: var(--cds-clay-ink);
+}
+.composer-remote-mode-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--cds-clay) 14%, transparent);
+  color: var(--cds-clay-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.composer-remote-agent-popover {
+  width: min(244px, calc(100vw - 24px));
+}
+.composer-workspace-pill.is-remote-target {
+  border-color: color-mix(in oklab, var(--cds-clay) 42%, var(--remote-line));
+  background: color-mix(in oklab, var(--cds-clay-soft) 55%, var(--remote-surface));
+  color: var(--remote-ink);
+}
+:root[data-glass-active="true"] .composer-workspace-pill.is-remote-target {
+  border-color: color-mix(in oklab, var(--cds-clay) 48%, var(--mg-border, var(--remote-line)));
+  background: color-mix(in oklab, var(--cds-clay-soft) 65%, var(--mg-control-bg, var(--remote-surface)));
+}
+:root[data-theme="dark"] .composer-remote-chip,
+:root[data-theme="dark"] .composer-remote-agent-pill,
+:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-remote-chip,
+:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-remote-agent-pill {
+  background: color-mix(in oklab, var(--remote-surface) 88%, transparent);
+  border-color: var(--remote-line);
+  color: var(--remote-secondary);
+}
+:root[data-theme="dark"] .composer-remote-chip.active,
+:root[data-theme="dark"] .composer-remote-agent-pill.active,
+:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-remote-chip.active,
+:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-remote-agent-pill.active {
+  background: var(--cds-clay-soft);
+  border-color: var(--cds-clay);
+  color: var(--cds-clay-ink);
+}
+
+/* 4. Slim Read-Only / Offline Status Bar (replaces bulky 2-row fencing bar) */
+.ah-slim-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  margin: 0 auto 8px;
+  max-width: 780px;
+  width: calc(100% - 24px);
+  border-radius: 10px;
+  border: 1px solid var(--remote-line);
+  background: var(--well-bg);
+  font-size: 12px;
+  color: var(--remote-secondary);
+}
+.ah-slim-status-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ah-slim-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ah-continue-chip-row {
+  display: flex;
+  justify-content: flex-start;
+  margin: 6px 0 2px;
+}
+.ah-continue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, var(--cds-clay) 42%, var(--remote-line));
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.ah-continue-chip:hover:not(:disabled) {
+  background: var(--cds-clay);
+  color: var(--cds-on-clay);
+}
+
+/* 5. AgentHub Full-Parity Single-Layer Composer (matches AgentHub RemoteComposer) */
+.ah-queued-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--remote-line);
+  background: var(--well-bg);
+  font-size: 12px;
+}
+.ah-queued-text {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--remote-ink);
+}
+.ah-queued-attach-tag {
+  color: var(--remote-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.ah-queued-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.ah-composer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 8px;
+  border-radius: 20px;
+  border: 1px solid var(--remote-composer-border);
+  background: var(--remote-composer-bg);
+  box-shadow: var(--cds-shadow-composer);
+  transition: border-color 0.16s ease, box-shadow 0.18s ease;
+}
+.ah-composer-card:hover {
+  border-color: var(--remote-line-strong);
+  box-shadow: var(--cds-shadow-composer-hover);
+}
+.ah-composer-card:focus-within {
+  border-color: var(--cds-clay);
+  box-shadow: var(--cds-shadow-composer-focus);
+}
+.ah-composer-textarea {
+  width: 100%;
+  height: auto;
+  field-sizing: content;
+  min-block-size: 1.5lh;
+  max-block-size: 140px;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--remote-ink);
+  font: inherit;
+  font-size: 14.5px;
+  line-height: 1.5;
+  padding: 0 2px;
+  overflow-y: auto;
+}
+.ah-composer-textarea::placeholder {
+  color: var(--remote-muted);
+}
+.ah-composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ah-composer-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 200px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--remote-line);
+  background: var(--well-bg);
+  font-size: 11.5px;
+  color: var(--remote-ink);
+}
+.ah-composer-attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ah-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 32px;
+}
+.ah-composer-tools-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  scroll-padding-inline: 18px;
+}
+.ah-composer-tools-left::-webkit-scrollbar {
+  display: none;
+}
+.ah-composer-tools-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ah-composer-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--remote-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.ah-composer-pill-btn:hover:not(:disabled) {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
+}
+.ah-composer-pill-btn.is-active {
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  border-color: color-mix(in oklab, var(--cds-clay) 32%, var(--remote-line));
+}
+.ah-composer-send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--cds-clay);
+  color: var(--cds-on-clay);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease;
+}
+.ah-composer-send-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.ah-composer-send-btn.is-stop {
+  background: var(--remote-red, #c9424b);
+  color: #ffffff;
+}
+.ah-composer-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.ah-composer-menu-wrap:first-child,
+.remote-composer-left .composer-tier-wrap:has(> .is-model) {
+  min-width: 36px;
+  flex-shrink: 1;
+}
+.ah-composer-menu-wrap:first-child .ah-composer-pill-btn,
+.remote-composer-left .composer-tier-wrap .is-model {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.ah-composer-pill-btn > svg, .composer-tool-btn > svg { flex-shrink: 0; }
+.ah-composer-tools-left, .remote-composer-toolbar .remote-composer-left { flex-wrap: wrap; }
+.ah-composer-menu-wrap:first-child { flex-basis: 80px; flex-grow: 1; max-width: max-content; }
+.remote-composer-left .composer-tier-wrap:has(> .is-model) { flex: 1 1 86px; max-width: max-content; }
+.remote-composer-left .composer-tier-wrap:has(> .is-remote-agent-trigger) { flex-basis: 72px; }
+.ah-composer-model-label {
+  min-width: 0;
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ah-composer-popover {
+  position: fixed;
+  min-width: 196px;
+  max-width: 280px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  z-index: 190;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ah-composer-popover.is-portaled {
+  z-index: 190;
+  transform-origin: bottom center;
+}
+:root[data-glass-active="true"] .ah-composer-popover.is-portaled {
+  background: var(--mg-card, var(--remote-surface));
+  border-color: var(--mg-border, var(--remote-line));
+  box-shadow: var(--mg-shadow, 0 12px 32px rgba(15, 23, 42, 0.22));
+  backdrop-filter: var(--mg-blur, blur(18px));
+  -webkit-backdrop-filter: var(--mg-blur, blur(18px));
+}
+.ah-composer-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 42px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.ah-composer-popover-item:hover {
+  background: var(--remote-hover);
+}
+.ah-composer-popover-item.active {
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  font-weight: 600;
+}
+
+/* 7. Settings Usage Overview Cards & Sub-Tabs */
+.settings-usage-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+.settings-usage-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--well-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.settings-usage-card-label {
+  font-size: 11.5px;
+  color: var(--remote-muted);
+}
+.settings-usage-card-val {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--remote-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 8. Overflow-safe AgentHub Error Card & Live Session Section Markers */
+.sidebar-ws-error.ah-sb-error-card,
+.ah-sb-error-card {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  align-items: stretch;
+  gap: 4px;
+}
+.ah-sb-error-summary {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--danger-ink, #c23b3b);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.ah-sb-error-details {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font-size: 11px;
+  color: var(--remote-secondary);
+}
+.ah-sb-error-details > summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--remote-muted);
+  font-weight: 500;
+}
+.ah-sb-error-detail-text {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--well-bg);
+  color: var(--remote-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.ah-sb-section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--cds-clay-ink);
+}
+.ah-sb-section-label.is-history {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--remote-line);
+  color: var(--remote-muted);
+  font-weight: 500;
+}
+.ah-sb-live-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cds-clay);
+  flex-shrink: 0;
+}
+.ah-tree-slot {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+/* Unselected running sessions stay visually distinct from `.selected` — live dot + shimmer convey activity without mimicking selection */
+.ah-tree-row.is-live-active:not(.selected) {
+  background: transparent;
+  border-color: transparent;
+}
+.ah-tree-row.is-live-active:not(.selected):hover {
+  background: var(--remote-hover);
+}
+.ah-tree-row.is-live-active .ah-tree-title {
+  color: var(--remote-ink);
+  font-weight: 500;
+}

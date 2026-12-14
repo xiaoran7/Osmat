@@ -1,0 +1,112 @@
+/**
+ * Inline Chat Message Image Grid & Native `<dialog>` Zoom Lightbox (`RemoteMessageImages.tsx`).
+ * Consumes strict raster-MIME & base64-validated `MessageImage[]` produced by
+ * `@xiaoran7/agenthub-remote-core/fold`.
+ * Author: Tanner
+ */
+import { memo, useEffect, useRef, useState } from 'react';
+import type { MessageImage } from '../lib/agenthubRemoteClient';
+import { IconClose } from './Icons';
+
+export interface RemoteMessageImagesProps {
+  images?: ReadonlyArray<MessageImage>;
+  align?: 'user' | 'assistant' | 'composer';
+  isEn?: boolean;
+  onRemove?: (index: number) => void;
+}
+
+export const RemoteMessageImages = memo(function RemoteMessageImages({
+  images,
+  align = 'assistant',
+  isEn = false,
+  onRemove,
+}: RemoteMessageImagesProps) {
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const activeImage = activeIndex !== null && images ? images[activeIndex] ?? null : null;
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (activeImage) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [activeImage]);
+
+  if (!images || images.length === 0) return null;
+  const previewLabel = isEn ? 'Image preview' : '图片预览';
+
+  return (
+    <>
+      <div
+        className={`ah-msg-images is-${align}${images.length === 1 ? ' is-single' : ''}`}
+        role="group"
+        aria-label={align === 'composer' ? (isEn ? 'Attached images' : '已附加图片') : (isEn ? 'Message images' : '消息图片')}
+      >
+        {images.map((img, idx) => {
+          const src = `data:${img.media_type};base64,${img.data}`;
+          const label = isEn ? `Image ${idx + 1}` : `图片 ${idx + 1}`;
+          const key = `${idx}-${img.name ?? img.media_type}-${img.data.length}`;
+          const thumbnail = (
+            <button
+              key={key}
+              type="button"
+              className="ah-msg-image-btn"
+              aria-label={isEn ? `Preview ${label}` : `放大预览 ${label}`}
+              onClick={() => setActiveIndex(idx)}
+            >
+              <img src={src} alt="" loading={align === 'composer' ? 'eager' : 'lazy'} decoding="async" />
+            </button>
+          );
+          return onRemove ? (
+            <div key={key} className="composer-image-thumbnail">
+              {thumbnail}
+              <button
+                type="button"
+                className="composer-image-remove"
+                aria-label={isEn ? `Remove ${label}` : `移除${label}`}
+                onClick={() => onRemove(idx)}
+              >
+                <IconClose size={12} />
+              </button>
+            </div>
+          ) : thumbnail;
+        })}
+      </div>
+
+      <dialog
+        ref={dialogRef}
+        className="ah-image-lightbox"
+        aria-label={previewLabel}
+        onClose={() => setActiveIndex(null)}
+        onClick={(e) => {
+          if (e.target === dialogRef.current) setActiveIndex(null);
+        }}
+      >
+        {activeImage ? (
+          <div className="ah-image-lightbox-inner">
+            <div className="ah-image-lightbox-bar">
+              <span className="ah-image-lightbox-title">{previewLabel}</span>
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle"
+                aria-label={isEn ? 'Close image preview' : '关闭图片预览'}
+                onClick={() => setActiveIndex(null)}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+            <img
+              className="ah-image-lightbox-img"
+              src={`data:${activeImage.media_type};base64,${activeImage.data}`}
+              alt={previewLabel}
+            />
+          </div>
+        ) : null}
+      </dialog>
+    </>
+  );
+});

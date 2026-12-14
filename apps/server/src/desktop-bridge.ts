@@ -1,0 +1,547 @@
+/**
+ * Osmat Windows Native Desktop Driver Bridge (`DesktopNativeBridge`).
+ * Executes real `osmat-win-driver.exe` strictly with `windowsHide: true`, 4 MiB buffer cap,
+ * and 10s timeout. ZERO simulated windows, ZERO simulated BMPs, ZERO fake FloorJob reports:
+ * if the native driver binary is missing, returns honest `DRIVER_BINARY_NOT_FOUND`.
+ * Author: Tanner
+ */
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, extname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type {
+  DesktopActAction,
+  DesktopHostDoctorReport,
+  DesktopPrintWindowResult,
+  DesktopUiaInspectionResult,
+  DesktopUiaNodeSummary,
+  DeviceSystemSnapshot,
+  FloorJobVerificationResult,
+  LiveDesktopWindowInfo,
+  WindowsIntegrityLabel,
+} from '@osmat/protocol';
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_DRIVER_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_RECORDED_INVOCATIONS = 32;
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, '../../..');
+
+export const DRIVER_NOT_FOUND_CODE = 'DRIVER_BINARY_NOT_FOUND';
+const DRIVER_NOT_FOUND_MSG =
+  'DRIVER_BINARY_NOT_FOUND: Native osmat-win-driver.exe is not built or unavailable on this host. Build apps/desktop-win/crates/win-driver with `cargo build --release -p osmat-win-driver`.';
+
+const asNum = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+const optNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const optStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+export interface DriverExecInvocation {
+  command: string;
+  args: string[];
+  driverBinPath: string;
+  subcommand: string;
+  windowsHide: true;
+  timeoutMs: number;
+  maxBufferBytes: number;
+}
+
+export type DesktopDriverRunner = (
+  invocation: DriverExecInvocation,
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+export interface DesktopNativeBridgeOptions {
+  driverBinPath?: string;
+  repoRoot?: string;
+  timeoutMs?: number;
+  runnerOverride?: DesktopDriverRunner;
+}
+
+function tryParseDriverJson(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  const parseCandidate = (raw: string): Record<string, unknown> | null => {
+    const val: unknown = JSON.parse(raw);
+    if (val && typeof val === 'object' && !Array.isArray(val)) return val as Record<string, unknown>;
+    return Array.isArray(val) ? { ok: true, windows: val } : null;
+  };
+  try {
+    return parseCandidate(trimmed);
+  } catch {
+    for (const line of trimmed.split(/\r?\n/).reverse()) {
+      const c = line.trim();
+      if (!c.startsWith('{') && !c.startsWith('[')) continue;
+      try {
+        const hit = parseCandidate(c);
+        if (hit) return hit;
+      } catch {
+        /* scan earlier lines */
+      }
+    }
+    return null;
+  }
+}
+
+export class DesktopNativeBridge {
+  private readonly explicitBin?: string;
+  private readonly repoRoot: string;
+  private readonly timeoutMs: number;
+  private readonly runnerOverride?: DesktopDriverRunner;
+  private readonly recentInvocations: DriverExecInvocation[] = [];
+  private epochCounter = 1;
+
+  constructor(options: DesktopNativeBridgeOptions = {}) {
+    this.explicitBin = options.driverBinPath?.trim() ? resolve(options.driverBinPath.trim()) : undefined;
+    this.repoRoot = options.repoRoot?.trim() ? resolve(options.repoRoot.trim()) : DEFAULT_REPO_ROOT;
+    this.timeoutMs = Math.max(250, Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000));
+    this.runnerOverride = options.runnerOverride;
+  }
+
+  getCandidatePaths(): string[] {
+    const out: string[] = [];
+    if (this.explicitBin) out.push(this.explicitBin);
+    const envBin = process.env.OSMAT_WIN_DRIVER_BIN?.trim();
+    if (envBin) out.push(resolve(envBin));
+    const execDir = dirname(process.execPath);
+    out.push(
+      resolve(MODULE_DIR, 'osmat-win-driver.exe'),
+      resolve(MODULE_DIR, 'hub/osmat-win-driver.exe'),
+      resolve(MODULE_DIR, '..', 'osmat-win-driver.exe'),
+      resolve(MODULE_DIR, '..', 'hub/osmat-win-driver.exe'),
+      resolve(MODULE_DIR, '..', '..', 'osmat-win-driver.exe'),
+      resolve(this.repoRoot, 'apps/desktop-win/target/release/osmat-win-driver.exe'),
+      resolve(this.repoRoot, 'apps/desktop-win/target/debug/osmat-win-driver.exe'),
+      resolve(execDir, 'osmat-win-driver.exe'),
+      resolve(execDir, 'hub/osmat-win-driver.exe'),
+      resolve(execDir, 'resources/osmat-win-driver.exe'),
+      resolve(execDir, 'bin/osmat-win-driver.exe'),
+    );
+    return out;
+  }
+
+  private cachedDriverPath: { at: number; envVal: string; value: string | null } | null = null;
+
+  resolveDriverBinaryPath(): string | null {
+    if (this.explicitBin) return existsSync(this.explicitBin) ? this.explicitBin : null;
+    const envBin = process.env.OSMAT_WIN_DRIVER_BIN?.trim() ?? '';
+    const now = Date.now();
+    if (this.cachedDriverPath && this.cachedDriverPath.envVal === envBin && now - this.cachedDriverPath.at < 30_000) {
+      return this.cachedDriverPath.value;
+    }
+    let resolved: string | null = null;
+    if (envBin) {
+      const resolvedEnv = resolve(envBin);
+      resolved = existsSync(resolvedEnv) ? resolvedEnv : null;
+    } else if (process.platform === 'win32') {
+      resolved = this.getCandidatePaths().find((candidate) => existsSync(candidate)) ?? null;
+    }
+    this.cachedDriverPath = { at: now, envVal: envBin, value: resolved };
+    return resolved;
+  }
+
+  getRecentInvocations(): DriverExecInvocation[] {
+    return [...this.recentInvocations];
+  }
+
+  private async runDriverSubcommand(
+    binPath: string,
+    subcommand: string,
+    subArgs: string[] = [],
+  ): Promise<{ json: Record<string, unknown> | null; errorMessage?: string }> {
+    const ext = extname(binPath).toLowerCase();
+    let command = binPath;
+    let args = [subcommand, ...subArgs];
+    let verbatim = false;
+
+    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+      command = process.execPath;
+      args = [binPath, subcommand, ...subArgs];
+    } else if (process.platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+      command = process.env.ComSpec || 'cmd.exe';
+      const quoted = [binPath, subcommand, ...subArgs].map((a) => `"${a.replaceAll('"', '""')}"`).join(' ');
+      args = ['/d', '/s', '/c', `"${quoted}"`];
+      verbatim = true;
+    }
+
+    const invocation: DriverExecInvocation = {
+      command,
+      args,
+      driverBinPath: binPath,
+      subcommand,
+      windowsHide: true,
+      timeoutMs: this.timeoutMs,
+      maxBufferBytes: MAX_DRIVER_BUFFER_BYTES,
+    };
+    this.recentInvocations.push(invocation);
+    if (this.recentInvocations.length > MAX_RECORDED_INVOCATIONS) this.recentInvocations.shift();
+
+    if (this.runnerOverride) {
+      const res = await this.runnerOverride(invocation);
+      return {
+        json: tryParseDriverJson(res.stdout),
+        errorMessage: res.exitCode === 0 ? undefined : (res.stderr.trim() || `Driver exited with ${res.exitCode}`),
+      };
+    }
+
+    return new Promise((resolveRun) => {
+      execFile(
+        command,
+        args,
+        {
+          windowsHide: true,
+          windowsVerbatimArguments: verbatim,
+          timeout: this.timeoutMs,
+          maxBuffer: MAX_DRIVER_BUFFER_BYTES,
+        },
+        (err, stdout, stderr) => {
+          const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+          const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+          resolveRun({
+            json: tryParseDriverJson(outStr),
+            errorMessage: err ? (errStr.trim() || err.message) : undefined,
+          });
+        },
+      );
+    });
+  }
+
+  async doctor(): Promise<DesktopHostDoctorReport> {
+    const bin = this.resolveDriverBinaryPath();
+    if (bin) {
+      const { json, errorMessage } = await this.runDriverSubcommand(bin, 'doctor');
+      if (json) {
+        return {
+          ok: Boolean(json.ok ?? true),
+          platform: optStr(json.platform) ?? process.platform,
+          driverAvailable: Boolean(json.driverAvailable ?? true),
+          dpiAwareness: (json.dpiAwareness as DesktopHostDoctorReport['dpiAwareness']) ?? 'PerMonitorAwareV2',
+          pid: asNum(json.pid, process.pid),
+          integrityLevel: (json.integrityLevel as WindowsIntegrityLabel) ?? 'Medium',
+          integrityRid: asNum(json.integrityRid, 0x2000),
+          selfSetPids: Array.isArray(json.selfSetPids) ? (json.selfSetPids as number[]) : [process.pid],
+          floorJobKernelVerified: Boolean(json.floorJobKernelVerified),
+          antiFlashCloakSupported: Boolean(json.antiFlashCloakSupported ?? true),
+          snapLayoutsSupported: Boolean(json.snapLayoutsSupported ?? true),
+          webviewLoaded: typeof json.webviewLoaded === 'boolean' ? json.webviewLoaded : undefined,
+          workingSetMb: optNum(json.workingSetMb),
+          privateBytesMb: optNum(json.privateBytesMb),
+        };
+      }
+      return {
+        ok: false,
+        platform: process.platform,
+        driverAvailable: false,
+        dpiAwareness: 'Unavailable',
+        pid: process.pid,
+        integrityLevel: 'Unknown',
+        integrityRid: 0,
+        selfSetPids: process.ppid > 0 ? [process.pid, process.ppid] : [process.pid],
+        floorJobKernelVerified: false,
+        antiFlashCloakSupported: false,
+        snapLayoutsSupported: false,
+        error: errorMessage ?? 'Native osmat-win-driver returned malformed JSON.',
+      };
+    }
+    const mem = process.memoryUsage();
+    return {
+      ok: false,
+      platform: process.platform,
+      driverAvailable: false,
+      dpiAwareness: 'Unavailable',
+      pid: process.pid,
+      integrityLevel: 'Unknown',
+      integrityRid: 0,
+      selfSetPids: process.ppid > 0 ? [process.pid, process.ppid] : [process.pid],
+      floorJobKernelVerified: false,
+      antiFlashCloakSupported: process.platform === 'win32',
+      snapLayoutsSupported: process.platform === 'win32',
+      webviewLoaded: false,
+      workingSetMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      privateBytesMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      error: DRIVER_NOT_FOUND_MSG,
+    };
+  }
+
+  async listWindows(): Promise<{ ok: boolean; driverAvailable: boolean; windows: LiveDesktopWindowInfo[]; error?: string }> {
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) {
+      return { ok: false, driverAvailable: false, windows: [], error: DRIVER_NOT_FOUND_MSG };
+    }
+    const { json, errorMessage } = await this.runDriverSubcommand(bin, 'list-windows');
+    if (json && Array.isArray(json.windows)) {
+      return { ok: Boolean(json.ok ?? true), driverAvailable: true, windows: json.windows as LiveDesktopWindowInfo[] };
+    }
+    return {
+      ok: false,
+      driverAvailable: false,
+      windows: [],
+      error: errorMessage ?? 'Native list-windows failed.',
+    };
+  }
+
+  async inspectUia(hwnd: number, maxNodes = 48): Promise<DesktopUiaInspectionResult> {
+    const safeMax = Math.max(1, Math.min(256, Math.floor(maxNodes || 48)));
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) {
+      return {
+        ok: false,
+        hwnd,
+        epoch: this.epochCounter++,
+        foregroundUnchanged: true,
+        nodeCount: 0,
+        nodes: [],
+        error: DRIVER_NOT_FOUND_MSG,
+      };
+    }
+    const { json, errorMessage } = await this.runDriverSubcommand(bin, 'inspect-uia', [
+      '--hwnd',
+      String(hwnd),
+      '--max-nodes',
+      String(safeMax),
+    ]);
+    if (json) {
+      const nodes = Array.isArray(json.nodes) ? (json.nodes as DesktopUiaNodeSummary[]) : [];
+      return {
+        ok: Boolean(json.ok),
+        hwnd: asNum(json.hwnd, hwnd),
+        epoch: asNum(json.epoch, this.epochCounter++),
+        foregroundUnchanged: Boolean(json.foregroundUnchanged ?? true),
+        nodeCount: asNum(json.nodeCount, nodes.length),
+        nodes,
+        error: optStr(json.error),
+      };
+    }
+    return {
+      ok: false,
+      hwnd,
+      epoch: this.epochCounter++,
+      foregroundUnchanged: true,
+      nodeCount: 0,
+      nodes: [],
+      error: errorMessage ?? 'Native UIA inspection failed.',
+    };
+  }
+
+  async captureWindow(hwnd: number, outputPath: string): Promise<DesktopPrintWindowResult> {
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) {
+      return {
+        ok: false,
+        hwnd,
+        width: 0,
+        height: 0,
+        bytesWritten: 0,
+        outputPath,
+        foregroundUnchanged: true,
+        error: DRIVER_NOT_FOUND_MSG,
+      };
+    }
+    const { json, errorMessage } = await this.runDriverSubcommand(bin, 'capture-window', [
+      '--hwnd',
+      String(hwnd),
+      '--out',
+      outputPath,
+    ]);
+    if (json) {
+      return {
+        ok: Boolean(json.ok),
+        hwnd: asNum(json.hwnd, hwnd),
+        width: asNum(json.width, 0),
+        height: asNum(json.height, 0),
+        bytesWritten: asNum(json.bytesWritten, 0),
+        outputPath: optStr(json.outputPath) ?? outputPath,
+        foregroundUnchanged: Boolean(json.foregroundUnchanged ?? true),
+        error: optStr(json.error),
+      };
+    }
+    return {
+      ok: false,
+      hwnd,
+      width: 0,
+      height: 0,
+      bytesWritten: 0,
+      outputPath,
+      foregroundUnchanged: true,
+      error: errorMessage ?? 'Native PrintWindow capture failed.',
+    };
+  }
+
+  async verifyFloorJob(): Promise<FloorJobVerificationResult> {
+    const startedAt = performance.now();
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) {
+      return {
+        ok: false,
+        jobKillOnCloseArmed: false,
+        breakawayAllowed: false,
+        windowsHideApplied: true,
+        spawnedChildPid: 0,
+        survivingProcessesAfterClose: 0,
+        durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        detail: DRIVER_NOT_FOUND_MSG,
+      };
+    }
+    const { json, errorMessage } = await this.runDriverSubcommand(bin, 'verify-floor-job');
+    if (json) {
+      return {
+        ok: Boolean(json.ok) && json.breakawayAllowed !== true,
+        jobKillOnCloseArmed: Boolean(json.jobKillOnCloseArmed),
+        breakawayAllowed: false,
+        windowsHideApplied: Boolean(json.windowsHideApplied ?? true),
+        spawnedChildPid: asNum(json.spawnedChildPid, 0),
+        spawnedGrandchildPid: optNum(json.spawnedGrandchildPid),
+        survivingProcessesAfterClose: asNum(json.survivingProcessesAfterClose, 0),
+        durationMs: asNum(json.durationMs, Math.round(performance.now() - startedAt)),
+        detail: optStr(json.detail) ?? 'Native FloorJob verification completed.',
+      };
+    }
+    return {
+      ok: false,
+      jobKillOnCloseArmed: false,
+      breakawayAllowed: false,
+      windowsHideApplied: true,
+      spawnedChildPid: 0,
+      survivingProcessesAfterClose: 0,
+      durationMs: Math.round(performance.now() - startedAt),
+      detail: errorMessage ?? 'Native FloorJob verification failed.',
+    };
+  }
+
+  async systemStatus(): Promise<DeviceSystemSnapshot | null> {
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) return null;
+    const { json } = await this.runDriverSubcommand(bin, 'system-status');
+    if (!json || json.ok !== true) return null;
+    const cpu = (json.cpu ?? {}) as Record<string, unknown>;
+    const mem = (json.memory ?? {}) as Record<string, unknown>;
+    const disk = (json.disk ?? {}) as Record<string, unknown>;
+    const power = (json.power ?? {}) as Record<string, unknown>;
+    const version = (json.version ?? {}) as Record<string, unknown>;
+    const rd = (json.remoteDesktop ?? {}) as Record<string, unknown>;
+    const openuu = (rd.openuu ?? {}) as Record<string, unknown>;
+    return {
+      ok: true,
+      source: 'osmat-win-driver',
+      hostname: optStr(json.hostname) ?? 'Windows-PC',
+      osName: optStr(json.osName) ?? 'Windows',
+      osVersion: optStr(json.osVersion) ?? '',
+      arch: optStr(json.arch) ?? process.arch,
+      activityState:
+        json.activityState === 'active' || json.activityState === 'idle' ? json.activityState : 'unknown',
+      idleSeconds: optNum(json.idleSeconds) ?? null,
+      power: {
+        source: power.source === 'ac' || power.source === 'battery' ? power.source : 'unknown',
+        batteryPct: optNum(power.batteryPct) ?? null,
+        charging: typeof power.charging === 'boolean' ? power.charging : null,
+      },
+      cpu: {
+        model: optStr(cpu.model) ?? 'Windows Processor',
+        logicalCores: Math.max(1, asNum(cpu.logicalCores, 1)),
+        usagePct: Math.max(0, Math.min(100, asNum(cpu.usagePct, 0))),
+      },
+      memory: {
+        totalBytes: Math.max(0, asNum(mem.totalBytes, 0)),
+        availableBytes: Math.max(0, asNum(mem.availableBytes, 0)),
+        usedBytes: Math.max(0, asNum(mem.usedBytes, 0)),
+        usedPct: Math.max(0, Math.min(100, asNum(mem.usedPct, 0))),
+      },
+      disk: {
+        mount: optStr(disk.mount) ?? 'C:\\',
+        totalBytes: Math.max(0, asNum(disk.totalBytes, 0)),
+        freeBytes: Math.max(0, asNum(disk.freeBytes, 0)),
+        usedBytes: Math.max(0, asNum(disk.usedBytes, 0)),
+        usedPct: Math.max(0, Math.min(100, asNum(disk.usedPct, 0))),
+      },
+      version: {
+        component: 'osmat-desktop',
+        currentVersion: optStr(version.currentVersion) ?? '',
+      },
+      remoteDesktop: {
+        openuu: {
+          installed: Boolean(openuu.installed),
+          running: Boolean(openuu.running),
+          serviceInstalled: Boolean(openuu.serviceInstalled),
+          deviceCode: optStr(openuu.deviceCode) ?? null,
+          coordUrl: optStr(openuu.coordUrl) ?? null,
+          relayUrl: optStr(openuu.relayUrl) ?? null,
+          binaryPath: optStr(openuu.binaryPath) ?? null,
+        },
+        sunshineDetected: Boolean(rd.sunshineDetected),
+        rdpEnabled: Boolean(rd.rdpEnabled),
+      },
+      sampledAt: new Date().toISOString(),
+    };
+  }
+
+  async actuateWindow(params: {
+    action: DesktopActAction;
+    hwnd: number;
+    refId?: string;
+    automationId?: string;
+    name?: string;
+    value?: string;
+    x?: number;
+    y?: number;
+    toX?: number;
+    toY?: number;
+    deltaY?: number;
+    deltaX?: number;
+    button?: 'left' | 'right' | 'double';
+    keys?: string;
+    mode?: 'text' | 'hotkey';
+  }): Promise<Record<string, unknown>> {
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) {
+      return { ok: false, action: params.action, hwnd: params.hwnd, driverAvailable: false, code: DRIVER_NOT_FOUND_CODE, error: DRIVER_NOT_FOUND_MSG };
+    }
+    let subcmd: string;
+    const args: string[] = ['--hwnd', String(params.hwnd)];
+    if (params.action === 'focus_window') {
+      subcmd = 'focus-window';
+    } else if (params.action === 'invoke_uia') {
+      subcmd = 'invoke-uia';
+      if (params.refId) args.push('--ref', params.refId);
+      if (params.automationId) args.push('--automation-id', params.automationId);
+      if (params.name) args.push('--name', params.name);
+    } else if (params.action === 'set_value_uia') {
+      subcmd = 'set-value-uia';
+      if (params.refId) args.push('--ref', params.refId);
+      if (params.automationId) args.push('--automation-id', params.automationId);
+      if (params.name) args.push('--name', params.name);
+      args.push('--value', params.value ?? '');
+    } else if (params.action === 'click_point') {
+      subcmd = 'click-point';
+      if (typeof params.x !== 'number' || typeof params.y !== 'number') {
+        return { ok: false, action: params.action, hwnd: params.hwnd, error: 'click_point requires integer x and y coordinates.' };
+      }
+      args.push('--x', String(Math.round(params.x)), '--y', String(Math.round(params.y)), '--button', params.button ?? 'left');
+    } else if (params.action === 'scroll_point') {
+      subcmd = 'scroll-point';
+      if (typeof params.x !== 'number' || typeof params.y !== 'number') {
+        return { ok: false, action: params.action, hwnd: params.hwnd, error: 'scroll_point requires integer x and y coordinates.' };
+      }
+      args.push(
+        '--x', String(Math.round(params.x)),
+        '--y', String(Math.round(params.y)),
+        '--delta-y', String(Math.round(params.deltaY ?? 0)),
+        '--delta-x', String(Math.round(params.deltaX ?? 0)),
+      );
+    } else if (params.action === 'drag_point') {
+      subcmd = 'drag-point';
+      if (typeof params.x !== 'number' || typeof params.y !== 'number' || typeof params.toX !== 'number' || typeof params.toY !== 'number') {
+        return { ok: false, action: params.action, hwnd: params.hwnd, error: 'drag_point requires integer x, y, toX, and toY coordinates.' };
+      }
+      args.push(
+        '--x', String(Math.round(params.x)),
+        '--y', String(Math.round(params.y)),
+        '--to-x', String(Math.round(params.toX)),
+        '--to-y', String(Math.round(params.toY)),
+      );
+    } else {
+      subcmd = 'send-keys';
+      args.push('--keys', params.keys ?? '', '--mode', params.mode === 'hotkey' ? 'hotkey' : 'text');
+    }
+    const { json, errorMessage } = await this.runDriverSubcommand(bin, subcmd, args);
+    if (json) return { ...json, driverAvailable: true };
+    return { ok: false, action: params.action, hwnd: params.hwnd, driverAvailable: true, error: errorMessage ?? `osmat-win-driver ${subcmd} failed.` };
+  }
+}

@@ -1,0 +1,154 @@
+import type { ExecutionPlane, ModelCapabilityTier, ReasoningEffort } from './model.js';
+import type { WireImageAttachment, WireThinkingBlock, WireToolCall } from './m1.js';
+
+/**
+ * Adaptive Harness modes uniting Pi's Sovereign Minimalism with OMO's Heavy Guardrails & DAG.
+ */
+export type HarnessMode =
+  | 'auto'           // Adaptive Router picks mode from (ModelCapabilityTier x TaskProfile)
+  | 'pi-sovereign'   // Frontier minimal prompt, 4 core tools + model self-compaction (`context_checkpoint`)
+  | 'omo-guarded'    // Weak/fast model stabilization: lean prompt + Hashline + Read-Lock + Circuit Breaker + Receipt
+  | 'omo-dag';       // Complex multi-stage orchestration: Planner + Category Workers + Frontier DAG + Receipt Gate
+
+export type ResolvedHarnessMode = Exclude<HarnessMode, 'auto'>;
+
+export type TaskCategory =
+  | 'quick'
+  | 'unspecified-low'
+  | 'unspecified-high'
+  | 'visual-engineering'
+  | 'deep-low'
+  | 'deep-high'
+  | 'ultrabrain'
+  | 'mobile-operator'
+  | 'multimodal-looker';
+
+export interface HarnessDecision {
+  requestedMode: HarnessMode;
+  resolvedMode: ResolvedHarnessMode;
+  executionPlane: ExecutionPlane;
+  recommendedEffort: ReasoningEffort;
+  activeTools: string[];
+  deferredTools: string[];
+  enabledGuards: GuardrailId[];
+  selfCompactionEnabled: boolean;
+  hashlineEnabled: boolean;
+  rationale: string[];
+  cacheStrategy: 'transcript-incremental-system' | 'provider-ephemeral';
+}
+
+export type GuardrailId =
+  | 'truncated-tool-reject'
+  | 'hashline-anchor-edit'
+  | 'read-before-write-lock'
+  | 'repeat-call-circuit-breaker'
+  | 'no-sleep-polling-guard'
+  | 'boulder-todo-continuation'
+  | 'claim-receipt-verifier'
+  | 'multimodal-context-firewall'
+  | 'financial-checkout-fence';
+
+/**
+ * Pi-inspired Append-Only Session Tree with incremental SystemMessage & Self-Compaction.
+ */
+export type SessionEntryKind =
+  | 'system_delta'
+  | 'user'
+  | 'assistant'
+  | 'tool_call'
+  | 'tool_result'
+  | 'compaction'
+  | 'context_edit'
+  | 'mode_handoff'
+  | 'approval_gate';
+
+export interface SystemPromptDelta {
+  sectionsChanged: Record<string, string | null>;
+  toolsAdded: string[];
+  toolsRemoved: string[];
+  cachePrefixPreserved: boolean;
+}
+
+export interface CompactionPayload {
+  trigger: 'model-self-checkpoint' | 'threshold-78pct' | 'overflow-recovery' | 'manual';
+  goal: string;
+  constraints: string[];
+  done: string[];
+  inProgress: string[];
+  keyDecisions: string[];
+  nextSteps: string[];
+  readFiles: string[];
+  modifiedFiles: string[];
+  tokensBefore: number;
+  tokensAfter: number;
+  firstKeptEntryId: string | null;
+}
+
+export interface ContextEditPayload {
+  targetEntryId: string;
+  action: 'fold' | 'omit';
+  foldedSummary?: string;
+  savedTokens: number;
+}
+
+export interface HashlinePreview {
+  filePath: string;
+  lines: Array<{
+    lineNumber: number;
+    hash2: string;
+    content: string;
+    formatted: string; // e.g. "12#KP|export function run() {"
+  }>;
+}
+
+export interface DagNodeState {
+  id: string;
+  title: string;
+  category: TaskCategory;
+  assignedModel: string;
+  dependsOn: string[];
+  status: 'pending' | 'ready' | 'running' | 'escalated' | 'completed' | 'failed' | 'skipped';
+  residency: 'resident' | 'queued' | 'persisted_only';
+  escalatedTo?: TaskCategory;
+  summary?: string;
+  durationMs?: number;
+}
+
+export interface ClaimReceiptCheck {
+  claimDetected: boolean;
+  verificationRanAfterLastEdit: boolean;
+  lastEditEntryId?: string;
+  lastVerifyCommand?: string;
+  lastVerifyExitCode?: number;
+  passed: boolean;
+  message: string;
+}
+
+export interface SessionTreeEntry {
+  id: string;
+  parentId: string | null;
+  timestamp: string;
+  kind: SessionEntryKind;
+  harnessMode: ResolvedHarnessMode;
+  modelId?: string;
+  title?: string;
+  content?: string;
+  thinking?: string;
+  thinkingSignature?: string;
+  redactedThinking?: string;
+  thinkingBlocks?: WireThinkingBlock[];
+  images?: WireImageAttachment[];
+  toolCallId?: string;
+  toolCalls?: WireToolCall[];
+  toolName?: string;
+  toolInput?: Record<string, unknown>;
+  toolStatus?: 'running' | 'completed' | 'blocked' | 'failed';
+  isError?: boolean;
+  diffStat?: { additions: number; deletions: number; patch?: string };
+  systemDelta?: SystemPromptDelta;
+  compaction?: CompactionPayload;
+  contextEdit?: ContextEditPayload;
+  dagSnapshot?: DagNodeState[];
+  receiptCheck?: ClaimReceiptCheck;
+  tokenEstimate?: number;
+}

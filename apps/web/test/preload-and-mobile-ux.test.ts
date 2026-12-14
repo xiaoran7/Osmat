@@ -1,0 +1,487 @@
+/**
+ * Osmat — Regression suite for Preloading, SWR Cache, Viewport-Clamped Popovers,
+ * BottomSheet Guard, Desktop/Mobile Capability Gating, Vendor Icons & Magpie UI Boundaries.
+ * Author: Tanner
+ */
+import type { WorkspaceDirectoryEntry } from '@osmat/protocol';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { computeContextPopoverStyle } from '../src/components/ComposerContextRing';
+import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
+import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
+import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
+import { MagpieStage } from '../src/components/MagpieStage';
+import { ModelVendorIcon, resolveModelVendorIcon } from '../src/components/ModelVendorIcon';
+import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
+import { SegmentedControl } from '../src/components/Primitives';
+import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
+import { SettingsNotificationsPanel } from '../src/components/SettingsNotificationsPanel';
+import { I18nProvider } from '../src/i18n/messages';
+import {
+  clearAgentHubInsightsCache,
+  fetchCachedUsageSummary,
+  getCachedUsageSummary,
+} from '../src/lib/agenthubInsightsCache';
+import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import type { MagpiePluginStore } from '../src/state/useMagpiePluginStore';
+import {
+  RIGHT_SIDEBAR_DEFAULT_WIDTH,
+  RIGHT_SIDEBAR_MAX_WIDTH,
+  RIGHT_SIDEBAR_MIN_WIDTH,
+  clampRightSidebarWidth,
+} from '../src/state/useProductStoreAux';
+import type { OsmatProductStore } from '../src/types/product';
+import { isMobilePlatformContext } from '../src/utils/tauriHostBridge';
+import { isInteractiveDragExemptTarget } from '../src/utils/useBottomSheetPhysics';
+import {
+  intentPreloadHandlers,
+  isSettingsChunkReady,
+  preloadSettingsPage,
+  resetViewPreloaderForTest,
+} from '../src/utils/viewPreloader';
+
+describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+
+  afterEach(() => {
+    clearAgentHubInsightsCache();
+    resetViewPreloaderForTest();
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+    vi.restoreAllMocks();
+  });
+
+  it('clamps ComposerModelPopover and anchors Context Ring / right-aligned popovers within mobile & desktop viewports', () => {
+    // 360x800 Android phone (the exact screenshot case where left=68.57 + width=312 overflowed to 380.57!)
+    const mobile360 = computeComposerPopoverBounds({
+      vpW: 360,
+      vpH: 800,
+      windowInnerH: 800,
+      isMobile: true,
+      triggerRect: { left: 68.57, top: 739.43, width: 108 },
+      cardRect: { left: 10, top: 690, width: 340 },
+    });
+    expect(mobile360).not.toBeNull();
+    expect(mobile360!.left).toBe(12);
+    expect(mobile360!.right).toBe(12);
+    expect(mobile360!.width).toBe('auto');
+    expect(mobile360!.bottom).toBe(800 - 690 + 8); // sits cleanly above composer card
+    expect(mobile360!.maxHeight).toBeLessThanOrEqual(690 - 64);
+
+    // Desktop right-edge clamp (trigger near right edge of 1440px screen)
+    const desktopRight = computeComposerPopoverBounds({
+      vpW: 1440,
+      vpH: 900,
+      windowInnerH: 900,
+      isMobile: false,
+      triggerRect: { left: 1320, top: 820, width: 100 },
+      cardRect: { left: 300, top: 780, width: 760 },
+    });
+    expect(desktopRight).not.toBeNull();
+    expect(desktopRight!.width).toBe(320);
+    expect(desktopRight!.left + (desktopRight!.width as number)).toBeLessThanOrEqual(1440 - 12);
+    expect(desktopRight!.left).toBeGreaterThanOrEqual(12);
+
+    // Context Ring popover anchors directly 8px above trigger top (overlapping composer), right-aligned
+    const ctxStyle = computeContextPopoverStyle({
+      vpW: 1280,
+      vpH: 800,
+      windowInnerH: 800,
+      isMobile: false,
+      triggerRect: { left: 860, right: 894, top: 718, width: 34 },
+      cardRect: { left: 260, right: 940, top: 610, width: 680 },
+      cssZoom: 1,
+    });
+    expect(ctxStyle.bottom).toBe(`${800 - 718 + 8}px`);
+    expect(ctxStyle.right).toBe(`${1280 - 894}px`);
+    expect(ctxStyle.left).toBe('auto');
+
+    const permBounds = computeComposerPopoverBounds({
+      vpW: 1280,
+      vpH: 800,
+      windowInnerH: 800,
+      isMobile: false,
+      triggerRect: { left: 760, right: 850, top: 718, width: 90 },
+      cardRect: { left: 260, right: 940, top: 610, width: 680 },
+      desiredDesktopWidth: 264,
+      alignRight: true,
+    });
+    expect(permBounds).not.toBeNull();
+    expect(permBounds!.left).toBe(850 - 264);
+    expect(permBounds!.bottom).toBe(800 - 718 + 10);
+  });
+
+  it('exempts buttons and interactive controls inside sheet headers from BottomSheet pointer drag capture', () => {
+    const mockButton = {
+      closest: (sel: string) => (sel.includes('button') ? {} : null),
+    };
+    const mockBlankHeader = {
+      closest: () => null,
+    };
+    expect(isInteractiveDragExemptTarget(mockButton as unknown as EventTarget)).toBe(true);
+    expect(isInteractiveDragExemptTarget(mockBlankHeader as unknown as EventTarget)).toBe(false);
+    expect(isInteractiveDragExemptTarget(null)).toBe(false);
+  });
+
+  it('memoizes settings chunk preload and fires intentPreloadHandlers once on hover/touch', async () => {
+    expect(isSettingsChunkReady()).toBe(false);
+    const p1 = preloadSettingsPage();
+    const p2 = preloadSettingsPage();
+    expect(p1).toBe(p2);
+    const mod = await p1;
+    expect(mod.OsmatSettingsPage).toBeDefined();
+    expect(isSettingsChunkReady()).toBe(true);
+
+    let calls = 0;
+    const handlers = intentPreloadHandlers(() => {
+      calls += 1;
+      return Promise.resolve();
+    });
+    handlers.onPointerEnter();
+    handlers.onFocus();
+    handlers.onTouchStart();
+    expect(calls).toBe(1);
+  });
+
+  it('coalesces concurrent usage summary requests and serves instant SWR cache hits', async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = vi.fn(async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          period: '7d',
+          runners: [],
+          aggregate: {
+            period: '7d',
+            calls: 12,
+            sessions: 3,
+            input: 1000,
+            output: 500,
+            cache_read: 4000,
+            cache_write: 0,
+            tokens: 1500,
+            cost: 0.42,
+            errors: 0,
+            floor_out: 500,
+            floor_ms: 1000,
+            series: [],
+            by: { model: [], agent: [], provider: [] },
+            heat: [],
+            session_rows: [],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const [a, b] = await Promise.all([
+      fetchCachedUsageSummary('7d', false),
+      fetchCachedUsageSummary('7d', false),
+    ]);
+    expect(fetchCalls).toBe(1);
+    expect(a.ok).toBe(true);
+    expect(b.data?.aggregate.cost).toBe(0.42);
+    expect(getCachedUsageSummary('7d')?.aggregate.tokens).toBe(1500);
+
+    // Subsequent non-forced call hits fresh cache with 0 network calls
+    const c = await fetchCachedUsageSummary('7d', false);
+    expect(fetchCalls).toBe(1);
+    expect(c.data?.aggregate.calls).toBe(12);
+
+    // Force refresh bypasses cache
+    await fetchCachedUsageSummary('7d', true);
+    expect(fetchCalls).toBe(2);
+  });
+
+  it('marks 4+ option SegmentedControls scrollable and guards Magpie ARIA tabpanel & zero :3425/CF Access boundaries', () => {
+    const html4 = renderToStaticMarkup(
+      createElement(SegmentedControl<'a' | 'b' | 'c' | 'd'>, {
+        ariaLabel: '4-tab test',
+        value: 'a',
+        onChange: () => {},
+        options: [
+          { value: 'a', label: '默认指令' },
+          { value: 'b', label: '技能库', badge: '6' },
+          { value: 'c', label: '长期记忆', badge: '0' },
+          { value: 'd', label: '工具目录' },
+        ],
+      }),
+    );
+    expect(html4).toContain('is-scrollable');
+
+    const html3 = renderToStaticMarkup(
+      createElement(SegmentedControl<'light' | 'dark' | 'system'>, {
+        ariaLabel: '3-radio test',
+        value: 'light',
+        onChange: () => {},
+        options: [
+          { value: 'system', label: '跟随系统' },
+          { value: 'light', label: '浅色' },
+          { value: 'dark', label: '深色' },
+        ],
+      }),
+    );
+    expect(html3).not.toContain('is-scrollable');
+
+    const stubStore = {
+      settings: { agentHubBaseUrl: '', hasAgentHubAuth: false },
+      sessions: [],
+      checkpoints: [],
+      models: [],
+      setSettingsOpen: () => {},
+      pushToast: () => {},
+    } as unknown as OsmatProductStore;
+
+    const stubMagpie = {
+      config: {
+        enabled: true,
+        baseUrl: '',
+        effectiveBaseUrl: 'https://magpie.example.test',
+        hasApiKey: true,
+        hasCfAccessCredentials: false,
+        enabledMcpServers: [],
+        quotaRefreshMode: 'manual',
+      },
+      dashboard: null,
+      window: '24h',
+      setWindow: () => {},
+      loadingConfig: false,
+      loadingDashboard: false,
+      refreshingQuotas: false,
+      testing: false,
+      saving: false,
+      sheetOpen: false,
+      setSheetOpen: () => {},
+      configOpen: false,
+      setConfigOpen: () => {},
+      lastError: '',
+      refreshConfig: async () => {},
+      refreshDashboard: async () => {},
+      refreshQuotas: async () => {},
+      saveConfig: async () => true,
+      testConnection: async () => ({ ok: true }),
+      toggleMcpServer: async () => {},
+      callMcpTool: async () => ({ ok: true }),
+    } as unknown as MagpiePluginStore;
+
+    const magpieHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieStage, {
+          store: stubStore,
+          magpiePlugin: stubMagpie,
+          onBackToChat: () => {},
+        }),
+      ),
+    );
+    expect(magpieHtml).toContain('role="tablist"');
+    expect(magpieHtml).toContain('role="tabpanel"');
+    expect(magpieHtml).toContain('aria-labelledby=');
+    expect(magpieHtml).not.toContain(':3425');
+    expect(magpieHtml).not.toContain('Cloudflare Access');
+
+    const magpieSheetHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpiePluginSheet, {
+          open: true,
+          inline: true,
+          onClose: () => {},
+          onToast: () => {},
+          onOpenTelemetry: () => {},
+          magpiePlugin: {
+            ...stubMagpie,
+            config: {
+              enabled: false,
+              reusePrimaryEndpoint: false,
+              baseUrl: '',
+              effectiveBaseUrl: '',
+              hasApiKey: false,
+              apiKeyMasked: '',
+              cfClientId: '',
+              hasCfSecret: false,
+              pinnedAccount: '',
+              enabledMcpServers: [],
+            },
+            savingConfig: false,
+            probeConnection: async () => ({ ok: true }),
+            listMcpTools: async () => ({ ok: true, tools: [] }),
+          } as never,
+        }),
+      ),
+    );
+    expect(magpieSheetHtml).not.toContain('Cloudflare Access');
+    expect(magpieSheetHtml).not.toContain('CF-Access');
+    expect(magpieSheetHtml).not.toContain(':3425');
+  });
+
+  it('enforces desktop vs mobile platform gating, right sidebar width clamping/resizer, vendor SVG matching, collapsed skills & Git popover', () => {
+    expect(isMobilePlatformContext('windows', 'server-hub', false)).toBe(false);
+    expect(isMobilePlatformContext('android', 'android-standalone', false)).toBe(true);
+    expect(isMobilePlatformContext('windows', 'server-hub', true)).toBe(false);
+    expect(isMobilePlatformContext('browser', 'browser-local', true)).toBe(true);
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: { invoke: async () => true } };
+    expect(isMobilePlatformContext('windows', 'server-hub', true)).toBe(false);
+    delete (globalThis as { window?: unknown }).window;
+
+    expect(clampRightSidebarWidth(100)).toBe(RIGHT_SIDEBAR_MIN_WIDTH);
+    expect(clampRightSidebarWidth(999)).toBe(RIGHT_SIDEBAR_MAX_WIDTH);
+    expect(clampRightSidebarWidth(Number.NaN)).toBe(RIGHT_SIDEBAR_DEFAULT_WIDTH);
+    expect(clampRightSidebarWidth(420)).toBe(420);
+
+    const workspaceEntry: WorkspaceDirectoryEntry = {
+      id: 'ws-cs',
+      label: 'DemoSpace',
+      path: 'D:/DemoSpace',
+      exists: true,
+      isGitRepo: true,
+      gitBranch: 'main',
+      gitDirtyCount: 3,
+      gitAhead: 1,
+      gitRepoName: 'tangwg/osmat',
+      gitLastCommitHash: '1275eaf',
+      gitLastCommitSubject: 'chore(release): release Osmat',
+    };
+    const baseStore = {
+      connectionMode: 'server-hub',
+      rightSidebarOpen: true,
+      rightSidebarTab: 'overview',
+      rightSidebarWidth: 420,
+      workspaces: [workspaceEntry],
+      selectedWorkspacePath: 'D:/DemoSpace',
+      models: [{ id: 'anthropic/claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'anthropic' }],
+      selectedModelId: 'anthropic/claude-opus-4-6',
+      settings: { startInstruction: '' },
+      checkpoints: [],
+      skills: [
+        {
+          id: 'codebase-surgical-refactor',
+          name: 'Codebase Surgical Refactor',
+          category: 'code',
+          summary: 'Parallel glob/grep discovery.',
+          enabled: true,
+          autoLoad: true,
+          builtin: true,
+          requiresTools: ['read_file'],
+          content: '# Playbook\n1. Never dump raw playbook.',
+          scanStatus: 'clean',
+          scanFindings: [],
+          updatedAt: '2026-12-07T00:00:00Z',
+        },
+      ],
+      memory: { memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '' },
+      hostCapabilities: { platform: 'windows', workspaceRoot: 'D:/DemoSpace' },
+      setRightSidebarOpen: () => {},
+      setRightSidebarTab: () => {},
+      setRightSidebarWidth: () => {},
+      pushToast: () => {},
+      selectWorkspacePath: async () => {},
+      refreshWorkspaceGit: async () => null,
+    } as unknown as OsmatProductStore;
+
+    const desktopSidebarHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(OsmatContextSidebar, { store: baseStore, isMobile: false, isOverlay: false }),
+      ),
+    );
+    expect(desktopSidebarHtml).toContain('context-sidebar-resizer');
+    expect(desktopSidebarHtml).toContain('role="separator"');
+    expect(desktopSidebarHtml).toContain('width:420px');
+    expect(desktopSidebarHtml).not.toContain('内置终端');
+    expect(desktopSidebarHtml).not.toContain('设备协同');
+
+    const mobileStore = {
+      ...baseStore,
+      connectionMode: 'android-standalone',
+      hostCapabilities: { platform: 'android', workspaceRoot: '' },
+    } as unknown as OsmatProductStore;
+    const mobileSidebarHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(OsmatContextSidebar, { store: mobileStore, isMobile: true, isOverlay: false }),
+      ),
+    );
+    expect(mobileSidebarHtml).not.toContain('context-sidebar-resizer');
+    expect(mobileSidebarHtml).not.toContain('内置终端');
+    expect(mobileSidebarHtml).toContain('设备协同');
+
+    const desktopNotifHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SettingsNotificationsPanel, { store: baseStore, prefs: DEFAULT_UI_PREFS, updateUiPrefs: () => {}, isMobile: false }),
+      ),
+    );
+    expect(desktopNotifHtml).not.toContain('触感与振动反馈');
+    expect(desktopNotifHtml).not.toContain('Firebase 手机推送 (FCM)');
+
+    const mobileNotifHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SettingsNotificationsPanel, { store: mobileStore, prefs: DEFAULT_UI_PREFS, updateUiPrefs: () => {}, isMobile: true }),
+      ),
+    );
+    expect(mobileNotifHtml).toContain('触感与振动反馈');
+    expect(mobileNotifHtml).toContain('Firebase 手机推送 (FCM)');
+
+    const skillsHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(PromptSkillsMemoryPage, { store: baseStore, isMobile: false }),
+      ),
+    );
+    expect(skillsHtml).toContain('Codebase Surgical Refactor');
+    expect(skillsHtml).not.toContain('<pre');
+
+    const gitPopoverHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(ComposerWorkspaceMenu, {
+          store: baseStore,
+          currentWsPath: 'D:/DemoSpace',
+          currentWsLabel: 'DemoSpace',
+          activeWorkspace: workspaceEntry,
+          initialMode: 'git',
+          onClose: () => {},
+        }),
+      ),
+    );
+    expect(gitPopoverHtml).toContain('tangwg/osmat');
+    expect(gitPopoverHtml).toContain('1275eaf');
+    expect(gitPopoverHtml).toContain('↑1');
+
+    expect(resolveModelVendorIcon('openrouter/anthropic/claude-opus-4-6')).toEqual({ icon: 'claude-color', color: true });
+    expect(resolveModelVendorIcon('openai/gpt-5.4')).toEqual({ icon: 'openai', color: false });
+    expect(resolveModelVendorIcon('openai/gpt-5.3-codex')).toEqual({ icon: 'codex-color', color: true });
+    expect(resolveModelVendorIcon('o3-mini')).toEqual({ icon: 'openai', color: false });
+    expect(resolveModelVendorIcon('google/gemini-2.5-pro')).toEqual({ icon: 'gemini-color', color: true });
+    expect(resolveModelVendorIcon('deepseek/deepseek-r1')).toEqual({ icon: 'deepseek-color', color: true });
+    expect(resolveModelVendorIcon('bailian/qwen3-coder-plus')).toEqual({ icon: 'qwen-color', color: true });
+    expect(resolveModelVendorIcon('zhipu/glm-4.7')).toEqual({ icon: 'zhipu-color', color: true });
+    expect(resolveModelVendorIcon('moonshot/kimi-k2')).toEqual({ icon: 'kimi', color: false });
+    expect(resolveModelVendorIcon('xai/grok-3')).toEqual({ icon: 'grok', color: false });
+    expect(resolveModelVendorIcon('mistral/codestral-latest')).toEqual({ icon: 'mistral-color', color: true });
+    expect(resolveModelVendorIcon('minimax/MiniMax-M2.5')).toEqual({ icon: 'minimax-color', color: true });
+    expect(resolveModelVendorIcon('volces/doubao-seed-1.6')).toEqual({ icon: 'doubao-color', color: true });
+    expect(resolveModelVendorIcon('meta-llama/llama-3.3-70b')).toEqual({ icon: 'meta-color', color: true });
+    expect(resolveModelVendorIcon('unknown-custom-model', 'ollama')).toEqual({ icon: 'ollama', color: false });
+    expect(resolveModelVendorIcon('totally-unknown-x')).toBeNull();
+
+    expect(renderToStaticMarkup(createElement(ModelVendorIcon, { modelId: 'anthropic/claude-opus-4-6', size: 15 }))).toContain('./icons/models/claude-color.svg');
+    const monoHtml = renderToStaticMarkup(createElement(ModelVendorIcon, { modelId: 'openai/gpt-5.4', size: 15 }));
+    expect(monoHtml).toContain('is-mono');
+    expect(monoHtml).toContain('./icons/models/openai.svg');
+  });
+});

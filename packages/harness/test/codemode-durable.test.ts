@@ -1,0 +1,328 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { CodemodeJournalEntry, ParkedRunTicket, SessionTreeEntry } from '@osmat/protocol';
+import {
+  compileToolsToTypeDeclarations,
+  createGuardedToolsProxy,
+  executeCodemodePreset,
+  executeCustomCodemodeScript,
+  getDefaultCodemodeTools,
+  getPresetCodemodeSource,
+  parkRunOnSignal,
+  parseSpecWeightGrams,
+  resumeParkedRunWithSignal,
+  sliceTranscriptWithGap,
+} from '../src/index.js';
+
+function makeEntries(count: number): SessionTreeEntry[] {
+  return Array.from({ length: count }, (_, idx) => {
+    const n = idx + 1;
+    return {
+      id: `entry-${String(n).padStart(2, '0')}`,
+      parentId: idx === 0 ? null : `entry-${String(idx).padStart(2, '0')}`,
+      timestamp: new Date(1_765_000_000_000 + n * 1000).toISOString(),
+      kind: n % 2 === 0 ? 'assistant' : 'tool_result',
+      harnessMode: 'pi-sovereign',
+      title: `Step ${n}`,
+      content: `Transcript payload for step ${n} with streaming chunks coalesced.`,
+      tokenEstimate: 120 + n * 10,
+    };
+  });
+}
+
+describe('@osmat/harness — Codemode .d.ts Compiler & Guarded Proxy', () => {
+  it('compiles compact declare const tools .d.ts within inlineBudgetChars and preserves replaySafety & defensive copies', () => {
+    const tools = getDefaultCodemodeTools();
+    expect(tools).toHaveLength(8);
+    expect(new Set(tools.map((t) => t.namespace))).toEqual(new Set(['mobile', 'core', 'agenthub', 'magpie', 'mcp']));
+
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    expect(byName.get('ui_compact_query')?.replaySafety).toBe('safe');
+    expect(byName.get('commerce_fetch_sku')?.replaySafety).toBe('safe');
+    expect(byName.get('read_file')?.replaySafety).toBe('safe');
+    expect(byName.get('tap_norm_anchor')?.replaySafety).toBe('unsafe');
+    expect(byName.get('ui_scroll_vscreen')?.replaySafety).toBe('unsafe');
+    expect(byName.get('media_transport')?.replaySafety).toBe('unsafe');
+
+    tools[0]!.name = 'mutated';
+    expect(getDefaultCodemodeTools()[0]!.name).toBe('ui_compact_query');
+
+    const freshTools = getDefaultCodemodeTools();
+    const defaultBundle = compileToolsToTypeDeclarations(freshTools);
+    expect(defaultBundle.dtsSource).toContain('declare const tools: {');
+    expect(defaultBundle.dtsSource.length).toBeLessThanOrEqual(1200);
+    expect(defaultBundle.includedTools.length).toBeGreaterThan(0);
+    expect(defaultBundle.includedTools.length + defaultBundle.overflowTools.length).toBe(8);
+    expect(defaultBundle.overflowTools.length).toBeGreaterThan(0);
+    expect(defaultBundle.overflowFooter).toBe(
+      `// +${defaultBundle.overflowTools.length} more: ${defaultBundle.overflowTools.join(', ')} (use describeTool(name) to expand)`,
+    );
+    expect(defaultBundle.dtsSource.endsWith(defaultBundle.overflowFooter)).toBe(true);
+    expect(defaultBundle.savingsPct).toBeGreaterThanOrEqual(65);
+
+    const fullBundle = compileToolsToTypeDeclarations(freshTools, 2800);
+    expect(fullBundle.includedTools).toHaveLength(8);
+    expect(fullBundle.overflowTools).toEqual([]);
+    expect(fullBundle.overflowFooter).toBe('');
+
+    const customBundle = compileToolsToTypeDeclarations(
+      [
+        { name: 'read_file', namespace: 'core', replaySafety: 'safe', jsonSchemaBytes: 320, description: 'Read file', inputType: '{ path: string }', outputType: 'string' },
+        { name: 'write_file', namespace: 'core', replaySafety: 'unsafe', jsonSchemaBytes: 360, description: 'Write file', inputType: '{ path: string }', outputType: 'void' },
+      ],
+      8000,
+    );
+    expect(customBundle.includedTools).toEqual(['read_file', 'write_file']);
+
+    const emptyBundle = compileToolsToTypeDeclarations([]);
+    expect(emptyBundle.dtsSource).toBe('declare const tools: {};');
+    expect(emptyBundle.savingsPct).toBe(0);
+  });
+
+  it('replays journal steps without re-executing unsafe handlers and catches tool typos/mutations via Proxy lockdown', () => {
+    const unsafeTapSpy = vi.fn(() => ({ result: { tapped: true, target: 'btn' }, durationMs: 6.0 }));
+    const journal: CodemodeJournalEntry[] = [];
+    const proxy = createGuardedToolsProxy(
+      getDefaultCodemodeTools(),
+      { tap_norm_anchor: unsafeTapSpy },
+      journal,
+      new Map([[1, { seq: 1, toolName: 'tap_norm_anchor', result: { tapped: true, target: 'btn' }, resultPreview: '{"tapped":true}' }]]),
+    );
+    proxy.tap_norm_anchor!({ x: 0.5, y: 0.5, target: 'btn' });
+    expect(unsafeTapSpy).not.toHaveBeenCalled();
+    expect(journal[0]?.replayedFromJournal).toBe(true);
+    expect(journal[0]?.durationMs).toBe(0.4);
+
+    const typoProxy = createGuardedToolsProxy(getDefaultCodemodeTools(), {}, []);
+    expect(() => typoProxy.completelyUnrelatedMethodName!()).toThrow(
+      new TypeError('tools.completelyUnrelatedMethodName does not exist.'),
+    );
+    expect(() => {
+      (typoProxy as Record<string, unknown>).injected = () => {};
+    }).toThrow(TypeError);
+  });
+});
+
+describe('@osmat/harness — Custom Codemode Sandbox, Crash Replay & Security Guards', () => {
+  it('parses weight specs and round-trips preset sources across custom sandbox, crash replay, and Levenshtein typo guard', async () => {
+    expect(parseSpecWeightGrams('500g*2袋')).toBe(1000);
+    expect(parseSpecWeightGrams('1.5kg')).toBe(1500);
+    expect(parseSpecWeightGrams('250g*4')).toBe(1000);
+
+    const skuSource = getPresetCodemodeSource('sku_unit_price_compare');
+    const skuCustom = await executeCustomCodemodeScript(skuSource);
+    const skuPreset = executeCodemodePreset('sku_unit_price_compare');
+    expect(skuCustom.ok).toBe(true);
+    expect(skuCustom.executedCode).toBe(skuSource);
+    expect(skuCustom.journal).toHaveLength(3);
+    expect(skuCustom.consoleLogs?.[0]).toContain('Evaluated 15 SKUs');
+    expect(JSON.parse(skuCustom.finalOutput)).toEqual(JSON.parse(skuPreset.finalOutput));
+    const parsedSku = JSON.parse(skuCustom.finalOutput) as { evaluatedSkus: number; top3: Array<{ skuId: string; unitPricePer100g: number }> };
+    expect(parsedSku.evaluatedSkus).toBe(15);
+    expect(parsedSku.top3[0]?.skuId).toBe('PDD-303');
+    expect(parsedSku.top3[0]?.unitPricePer100g).toBe(1.43);
+
+    const vscreenSource = getPresetCodemodeSource('vscreen_scroll_anchor');
+    const vscreenFresh = await executeCustomCodemodeScript(vscreenSource);
+    expect(vscreenFresh.ok).toBe(true);
+    const parsedVscreen = JSON.parse(vscreenFresh.finalOutput) as { matched: boolean; anchorNorm: [number, number]; popupsDismissed: number };
+    expect(parsedVscreen.matched).toBe(true);
+    expect(parsedVscreen.anchorNorm).toEqual([0.52, 0.38]);
+    expect(parsedVscreen.popupsDismissed).toBe(2);
+
+    const vscreenReplay = await executeCustomCodemodeScript(vscreenSource, { simulateCrashReplay: true });
+    expect(vscreenReplay.ok).toBe(true);
+    expect(vscreenReplay.journal.slice(0, -1).every((j) => j.replayedFromJournal && j.durationMs === 0.4)).toBe(true);
+    expect(vscreenReplay.journal.at(-1)?.replayedFromJournal).toBe(false);
+    expect(vscreenReplay.totalDurationMs).toBeLessThan(vscreenFresh.totalDurationMs);
+
+    const typoCustom = await executeCustomCodemodeScript(getPresetCodemodeSource('typo_proxy_guard'));
+    expect(typoCustom.ok).toBe(false);
+    expect(typoCustom.journal).toHaveLength(0);
+    expect(typoCustom.errorHint).toBe('TypeError: tools.uiCompactQuery does not exist. Did you mean tools.ui_compact_query?');
+  });
+
+  it('executes custom Promise.all scripts and bounds console output to 20 lines x 240 chars', async () => {
+    const customCode = [
+      'const [jd, pdd] = await Promise.all([',
+      "  tools.commerce_fetch_sku({ platform: 'jd', keyword: '燕麦' }),",
+      "  tools.commerce_fetch_sku({ platform: 'pdd', keyword: '燕麦' })",
+      ']);',
+      'const familyPacks = [...jd, ...pdd]',
+      '  .map((s) => ({ id: s.skuId, grams: parseSpecWeightGrams(s.spec), net: s.listPriceYuan - s.couponYuan }))',
+      '  .filter((s) => s.grams >= 1500 && s.net <= 36);',
+      'const avgNet = Number((familyPacks.reduce((acc, x) => acc + x.net, 0) / familyPacks.length).toFixed(2));',
+      'return { count: familyPacks.length, avgNet, ids: familyPacks.map((x) => x.id) };',
+    ].join('\n');
+
+    const res = await executeCustomCodemodeScript(customCode);
+    expect(res.ok).toBe(true);
+    expect(res.journal).toHaveLength(2);
+    expect(res.finalOutput).toContain('\n  "count":');
+    const data = JSON.parse(res.finalOutput) as { count: number; ids: string[] };
+    expect(data.count).toBeGreaterThanOrEqual(4);
+    expect(data.ids).toContain('PDD-303');
+    expect(res.telemetry.codemodeTurns).toBe(1);
+    expect(res.telemetry.contextSavedPct).toBeGreaterThan(80);
+
+    const noisy = await executeCustomCodemodeScript([
+      "console.log('alpha', 42);",
+      "console.info('beta', { ok: true });",
+      "console.warn('gamma', 'x'.repeat(300));",
+      'for (let i = 0; i < 25; i += 1) { console.log(`extra-${i}`); }',
+      "return 'ok';",
+    ].join('\n'));
+    expect(noisy.ok).toBe(true);
+    expect(noisy.finalOutput).toBe('ok');
+    expect(noisy.consoleLogs).toHaveLength(20);
+    expect(noisy.consoleLogs?.[0]).toBe('alpha 42');
+    expect(noisy.consoleLogs?.[1]).toBe('beta {"ok":true}');
+    expect(noisy.consoleLogs?.[2]?.length).toBe(240);
+    expect(noisy.consoleLogs?.[2]?.endsWith('...')).toBe(true);
+  });
+
+  it('enforces maxToolCalls circuit breaker (default 24, catch-swallow resistant custom budget) and timeoutMs', async () => {
+    const defaultBreak = await executeCustomCodemodeScript(
+      "for (let i = 0; i < 30; i += 1) { await tools.read_file({ path: 'src/index.ts' }); } return 'unreachable';",
+    );
+    expect(defaultBreak.ok).toBe(false);
+    expect(defaultBreak.journal).toHaveLength(24);
+    expect(defaultBreak.errorHint).toBe('RangeError: Codemode call budget exceeded (max 24)');
+
+    const customBreak = await executeCustomCodemodeScript(
+      "for (let i = 0; i < 10; i += 1) { try { await tools.read_file({ path: 'a.ts' }); } catch {} } return 'swallowed';",
+      { maxToolCalls: 4 },
+    );
+    expect(customBreak.ok).toBe(false);
+    expect(customBreak.journal).toHaveLength(4);
+    expect(customBreak.errorHint).toBe('RangeError: Codemode call budget exceeded (max 4)');
+
+    const hung = await executeCustomCodemodeScript('await new Promise(() => {});', { timeoutMs: 35 });
+    expect(hung.ok).toBe(false);
+    expect(hung.errorHint).toContain('TimeoutError');
+  });
+
+  it('rejects static, macrotask, unicode-escape, and computed-constructor RCE escapes and shadows ambient globals', async () => {
+    const forbiddenSnippets = [
+      "const fs = await import('node:fs'); return fs;",
+      "return eval('2 + 2');",
+      "return new Function('return 1')();",
+      "return new WebSocket('wss://evil.example');",
+      'return new XMLHttpRequest();',
+      "return localStorage.getItem('token');",
+      "return indexedDB.open('vault');",
+      'const p = ({}).__proto__; return p;',
+      "return ({}).constructor.constructor('return process')();",
+      "return (() => {}).constructor('return globalThis')();",
+      "return tools['constructor'];",
+      "setTimeout(() => {}, 0); return 'escaped';",
+      "const k = 'con' + 'structor'; return ({})[k][k]('return process')();",
+      "const k = 'con' + 'structor'; return (async () => {})[k]('return globalThis')();",
+      "const k = 'con' + 'structor'; return tools[k];",
+      "return \\u0065val('2 + 2');",
+    ];
+
+    for (const snippet of forbiddenSnippets) {
+      const blocked = await executeCustomCodemodeScript(snippet);
+      expect(blocked.ok).toBe(false);
+      expect(blocked.journal).toHaveLength(0);
+      expect(blocked.errorHint).toContain('SecurityError');
+    }
+
+    const shadowProbe = await executeCustomCodemodeScript(
+      'return { w: typeof window, d: typeof document, g: typeof globalThis, s: typeof self, p: typeof process, f: typeof fetch };',
+    );
+    expect(shadowProbe.ok).toBe(true);
+    expect(JSON.parse(shadowProbe.finalOutput)).toEqual({
+      w: 'undefined',
+      d: 'undefined',
+      g: 'undefined',
+      s: 'undefined',
+      p: 'undefined',
+      f: 'undefined',
+    });
+
+    const runtimeFetchAttempt = await executeCustomCodemodeScript("return await fetch('https://example.com');");
+    expect(runtimeFetchAttempt.ok).toBe(false);
+    expect(runtimeFetchAttempt.errorHint).toContain('TypeError');
+  });
+});
+
+describe('@osmat/harness — Durable ToolPark & Gap-Aware Transcript Slicing', () => {
+  it('suspends runs with activeMemoryBytes=0, resumes once on signal, and rejects expired, blank, or replayed resumes', () => {
+    const ticket = parkRunOnSignal({
+      runId: 'run-checkout-09',
+      sessionId: 'sess-mobile-01',
+      reason: 'cashier_handoff',
+      checkpointStep: 4,
+      replaySafety: 'unsafe',
+    });
+    expect(ticket.activeMemoryBytes).toBe(0);
+    expect(ticket.status).toBe('parked');
+    expect(ticket.parkId).toBe('park-run-checkout-09-s4');
+    expect(ticket.wakeSignalKey).toContain('cashier_handoff');
+    expect(ticket.resumedAt).toBeUndefined();
+
+    const resumed = resumeParkedRunWithSignal(ticket, '{"ownerConfirmed":true,"sig":"ecdsa-p256"}');
+    expect(ticket.status).toBe('parked');
+    expect(resumed.status).toBe('resumed');
+    expect(resumed.activeMemoryBytes).toBe(0);
+    expect(resumed.signalPayload).toContain('ecdsa-p256');
+    expect(resumed.resumedAt).toBeTruthy();
+
+    // Double-resume replay must throw
+    expect(() => resumeParkedRunWithSignal(resumed, 'sig_replay')).toThrow(/already been resumed/);
+
+    const expired: ParkedRunTicket = { ...ticket, status: 'expired' };
+    expect(() => resumeParkedRunWithSignal(expired, 'ok')).toThrow(/expired/);
+    expect(() => resumeParkedRunWithSignal(ticket, '   ')).toThrow(/Signal payload required/);
+  });
+
+  it('inserts typed gap item, keeps newest maxWindow entries, and bounds 200k-char entry summaries', () => {
+    const entries = makeEntries(12);
+
+    const gapped = sliceTranscriptWithGap(entries, 'sess-subway-01', 3, 5);
+    expect(gapped.hasGap).toBe(true);
+    expect(gapped.totalEntries).toBe(12);
+    expect(gapped.windowMin).toBe(8);
+    expect(gapped.windowMax).toBe(12);
+    expect(gapped.items).toHaveLength(6);
+
+    const gapItem = gapped.items[0]!;
+    expect(gapItem.kind).toBe('gap');
+    expect(gapItem.gapAfterSeq).toBe(3);
+    expect(gapItem.gapUpToSeq).toBe(7);
+    expect(gapItem.summary).toContain('seq 4..7');
+
+    const retained = gapped.items.slice(1);
+    expect(retained.map((i) => i.seq)).toEqual([8, 9, 10, 11, 12]);
+    expect(retained.every((i) => i.kind === 'entry' && (i.coalescedDeltas ?? 0) >= 1)).toBe(true);
+
+    const contiguous = sliceTranscriptWithGap(entries, 'sess-subway-01', 9);
+    expect(contiguous.hasGap).toBe(false);
+    expect(contiguous.items.map((i) => i.seq)).toEqual([10, 11, 12]);
+
+    const empty = sliceTranscriptWithGap([], 'sess-empty', 0);
+    expect(empty.hasGap).toBe(false);
+    expect(empty.items).toEqual([]);
+
+    const hugeSlice = sliceTranscriptWithGap(
+      [
+        {
+          id: 'e-huge',
+          parentId: null,
+          timestamp: '2026-12-05T00:00:00.000Z',
+          kind: 'tool_result',
+          harnessMode: 'pi-sovereign',
+          title: 'Tool Result',
+          content: '   alpha   beta   gamma   ' + 'x'.repeat(200_000),
+        },
+      ],
+      'sess-huge',
+      0,
+      1,
+    );
+    expect(hugeSlice.items[0]?.summary?.endsWith('...')).toBe(true);
+    expect(hugeSlice.items[0]?.summary).toContain('alpha beta gamma');
+    expect((hugeSlice.items[0]?.summary ?? '').length).toBeLessThan(120);
+  });
+});

@@ -1,0 +1,338 @@
+/**
+ * Regression suite for Osmat v2.7.4 UI & Agent parity upgrades:
+ * 1) Running desktop session does NOT visually mimic `.selected` in CSS
+ * 2) User message images render ABOVE text in a separate sibling DOM node (both AgentHub & local Osmat)
+ * 3) Persistent non-destructive session archive & batch archive store (`archivedSessionsStore`)
+ * 4) Agent-aware native `/` slash commands (Antigravity `/swarm`, Claude Code, Codex 0.174+, Osmat)
+ * 5) `CdsSelect` symmetric icon slot & `matchTriggerWidth` alignment
+ * Author: Tanner
+ */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { PersistentChatSession } from '@osmat/protocol';
+import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
+import { CdsSelect } from '../src/components/CdsSelect';
+import {
+  computeAcceptedSlashDismissKey,
+  resolveComposerAutocomplete,
+} from '../src/components/ComposerSlashAndFileMenu';
+import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
+import { I18nProvider } from '../src/i18n/messages';
+import { formatCompactToolDetail } from '../src/lib/liveTurnProgress';
+import {
+  buildRemoteArchiveKeys,
+  isRemoteItemArchived,
+  readArchivedRemoteSessionKeys,
+  resetArchivedRemoteSessionCacheForTests,
+  writeArchivedRemoteSessionKeys,
+} from '../src/state/archivedSessionsStore';
+import {
+  resetAndroidLoopbackTokenCacheForTest,
+  resolveLoopbackStreamAuthHeaders,
+  setDesktopHubToken,
+} from '../src/state/productAndroidBridge';
+import type { OsmatProductStore } from '../src/types/product';
+
+function installMemoryLocalStorage() {
+  const bag = new Map<string, string>();
+  const mock = {
+    getItem: (k: string) => (bag.has(k) ? bag.get(k)! : null),
+    setItem: (k: string, v: string) => { bag.set(k, String(v)); },
+    removeItem: (k: string) => { bag.delete(k); },
+    clear: () => { bag.clear(); },
+    key: (i: number) => Array.from(bag.keys())[i] ?? null,
+    get length() { return bag.size; },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: mock, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'window', {
+    value: {
+      localStorage: mock,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    },
+    configurable: true,
+    writable: true,
+  });
+}
+
+describe('Osmat v2.7.4 — Running Session Separation, Separate User Media DOM, Persistent Archive & Native Slash Commands', () => {
+  beforeEach(() => {
+    installMemoryLocalStorage();
+    resetArchivedRemoteSessionCacheForTests();
+  });
+
+  it('keeps unselected running sessions visually distinct from selected sessions in CSS', () => {
+    const css = readFileSync(resolve(import.meta.dirname, '../src/styles/ux-v264.css'), 'utf8');
+    expect(css).toMatch(/\.ah-tree-row\.is-live-active:not\(\.selected\)\s*\{[^}]*background:\s*transparent;/s);
+    expect(css).toMatch(/\.ah-tree-row\.is-live-active:not\(\.selected\)\s*\{[^}]*border-color:\s*transparent;/s);
+  });
+
+  it('renders AgentHub user images above text in a separate sibling DOM container (never inside .ah-user-bubble)', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(AgentHubMessageCard, {
+          item: {
+            id: 'u-media-1',
+            kind: 'user',
+            text: 'Check these screenshots please',
+            images: [
+              { media_type: 'image/png', data: 'AAAA', name: 'shot1.png' },
+              { media_type: 'image/png', data: 'BBBB', name: 'shot2.png' },
+            ],
+          },
+          agent: 'antigravity',
+          runnerLabel: 'demo-pc',
+          isStreaming: false,
+          isEn: false,
+        }),
+      ),
+    );
+    const mediaPos = html.indexOf('user-msg-media-row');
+    const bubblePos = html.indexOf('ah-user-bubble');
+    expect(mediaPos).toBeGreaterThan(-1);
+    expect(bubblePos).toBeGreaterThan(mediaPos);
+    const bubbleSlice = html.slice(bubblePos);
+    expect(bubbleSlice).toContain('Check these screenshots please');
+    expect(bubbleSlice).not.toContain('<img');
+    expect(html.slice(mediaPos, bubblePos)).toContain('<img');
+
+    // Whitespace-only text with images must not render an empty bubble
+    const imgOnlyHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(AgentHubMessageCard, {
+          item: {
+            id: 'u-media-only',
+            kind: 'user',
+            text: '   ',
+            images: [{ media_type: 'image/png', data: 'AAAA', name: 'only.png' }],
+          },
+          agent: 'antigravity',
+          runnerLabel: 'demo-pc',
+          isStreaming: false,
+          isEn: false,
+        }),
+      ),
+    );
+    expect(imgOnlyHtml).toContain('user-msg-media-row');
+    expect(imgOnlyHtml).not.toContain('ah-user-bubble');
+  });
+
+  it('renders local Osmat user images above text in a separate sibling DOM container (never inside .remote-message.user)', () => {
+    const now = new Date().toISOString();
+    const session: PersistentChatSession = {
+      sessionId: 'sess-local-img',
+      title: 'Image Layout Check',
+      workspacePath: '/tmp/ws',
+      workspaceLabel: 'ws',
+      createdAt: now,
+      updatedAt: now,
+      pinned: false,
+      archived: false,
+      messageCount: 1,
+      entries: [
+        {
+          id: 'e1',
+          kind: 'user',
+          content: 'Local message below image row',
+          createdAt: now,
+          images: [{ name: 'pic.png', mediaType: 'image/png', dataBase64: 'AAAA' }],
+        },
+      ],
+    };
+    const stubStore = {
+      activeSession: session,
+      models: [],
+      streamingRun: null,
+      loadingSession: false,
+      pendingApproval: null,
+      findInChatOpen: false,
+      findInChatQuery: '',
+      queuedPrompts: [],
+      quotes: [],
+      checkpoints: [],
+      branchPoints: {},
+      setFindInChatOpen: () => {},
+      setFindInChatQuery: () => {},
+      addQuote: () => {},
+      editAndResend: async () => {},
+      regenerateFromTurn: async () => {},
+      switchBranch: async () => {},
+      resolvePendingApproval: async () => {},
+      pushToast: () => {},
+    } as unknown as OsmatProductStore;
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(OsmatRemoteTimeline, {
+          store: stubStore,
+          isMobile: false,
+          onSelectPrompt: () => {},
+        }),
+      ),
+    );
+    const mediaPos = html.indexOf('user-msg-media-row');
+    const articlePos = html.indexOf('class="remote-message user');
+    expect(mediaPos).toBeGreaterThan(-1);
+    expect(articlePos).toBeGreaterThan(mediaPos);
+    const articleSlice = html.slice(articlePos);
+    expect(articleSlice).toContain('Local message below image row');
+    expect(articleSlice).not.toContain('<img');
+  });
+
+  it('persists single and batch remote session archive state non-destructively across restarts', () => {
+    const s1 = { runnerId: 'r1', providerSessionId: 'uuid-1', hubSessionId: 'hub-1' };
+    const s2 = { runnerId: 'r1', providerSessionId: 'uuid-2', hubSessionId: 'hub-2' };
+    const s3 = { runnerId: 'r2', providerSessionId: 'uuid-3' };
+
+    expect(isRemoteItemArchived(s1, readArchivedRemoteSessionKeys())).toBe(false);
+
+    const next1 = readArchivedRemoteSessionKeys();
+    for (const k of buildRemoteArchiveKeys(s1)) next1.add(k);
+    writeArchivedRemoteSessionKeys(next1);
+    resetArchivedRemoteSessionCacheForTests();
+    const afterRestart = readArchivedRemoteSessionKeys();
+    expect(isRemoteItemArchived(s1, afterRestart)).toBe(true);
+    expect(isRemoteItemArchived({ runnerId: 'r1', providerSessionId: 'uuid-1' }, afterRestart)).toBe(true);
+    expect(isRemoteItemArchived({ runnerId: 'r1', hubSessionId: 'hub-1' }, afterRestart)).toBe(true);
+
+    const nextBatch = readArchivedRemoteSessionKeys();
+    for (const item of [s2, s3]) {
+      for (const k of buildRemoteArchiveKeys(item)) nextBatch.add(k);
+    }
+    writeArchivedRemoteSessionKeys(nextBatch);
+    resetArchivedRemoteSessionCacheForTests();
+    const afterBatch = readArchivedRemoteSessionKeys();
+    expect(isRemoteItemArchived(s1, afterBatch)).toBe(true);
+    expect(isRemoteItemArchived(s2, afterBatch)).toBe(true);
+    expect(isRemoteItemArchived(s3, afterBatch)).toBe(true);
+
+    const nextRestore = readArchivedRemoteSessionKeys();
+    for (const item of [s1, s3]) {
+      for (const k of buildRemoteArchiveKeys(item)) nextRestore.delete(k);
+    }
+    writeArchivedRemoteSessionKeys(nextRestore);
+    resetArchivedRemoteSessionCacheForTests();
+    const afterRestore = readArchivedRemoteSessionKeys();
+    expect(isRemoteItemArchived(s1, afterRestore)).toBe(false);
+    expect(isRemoteItemArchived(s2, afterRestore)).toBe(true);
+    expect(isRemoteItemArchived(s3, afterRestore)).toBe(false);
+  });
+
+  it('offers routed Codex and ACP commands and keeps Osmat actions local', () => {
+    const input = { text: '/', skills: [], workspaceFiles: [], isEn: false };
+    for (const agentId of ['antigravity', 'claude_code', 'codex', 'gemini', 'opencode']) {
+      expect(resolveComposerAutocomplete({ ...input, agentId })).toBeNull();
+    }
+    const codexMatch = resolveComposerAutocomplete({
+      ...input,
+      text: '/go',
+      agentId: 'codex',
+      codexGoal: true,
+    });
+    expect(codexMatch?.items).toEqual([expect.objectContaining({ label: '/goal', insertText: '/goal ' })]);
+    const pluginMatch = resolveComposerAutocomplete({
+      ...input, agentId: 'opencode', nativeCommands: [{ name: 'review', description: 'Review this change' }],
+    });
+    expect(pluginMatch?.items).toEqual([expect.objectContaining({ label: '/review', action: 'insert_text', description: 'Review this change' })]);
+
+    const osmatMatch = resolveComposerAutocomplete({
+      text: '/rev',
+      skills: [],
+      workspaceFiles: [],
+      isEn: false,
+      agentId: 'osmat',
+    });
+    expect(osmatMatch?.items[0]?.action).toBe('open_review');
+
+    // Parameterless commands (no trailing space, e.g. /diff or /fork) compute dismiss key so next Enter submits cleanly
+    expect(computeAcceptedSlashDismissKey('/diff', 5)).toBe('slash:0:diff');
+    expect(computeAcceptedSlashDismissKey('/fork', 5)).toBe('slash:0:fork');
+    expect(computeAcceptedSlashDismissKey('/swarm ', 7)).toBeNull();
+  });
+
+  it('renders CdsSelect with uniform centered icon slot for symmetric sidebar alignment', () => {
+    const html = renderToStaticMarkup(
+      createElement(CdsSelect, {
+        value: 'r1',
+        label: '选择工作站',
+        variant: 'compact',
+        matchTriggerWidth: true,
+        options: [
+          {
+            value: 'r1',
+            label: 'demo-pc',
+            badge: '在线',
+            icon: createElement('span', { className: 'remote-status-dot online' }),
+          },
+        ],
+        onChange: () => {},
+      }),
+    );
+    expect(html).toContain('cds-select-icon-slot');
+    expect(html).toContain('demo-pc');
+    expect(html).not.toContain('demo-pc · 在线');
+  });
+
+  it('attaches X-Osmat-Token for desktop :4390 SSE streams (fixes permanent Reconnecting 401 loop)', () => {
+    resetAndroidLoopbackTokenCacheForTest();
+    expect(resolveLoopbackStreamAuthHeaders('http://127.0.0.1:4390/v3/remote/stream')).toEqual({});
+    setDesktopHubToken('desktop-ephemeral-secret');
+    expect(resolveLoopbackStreamAuthHeaders('http://127.0.0.1:4390/v3/remote/stream')).toEqual({
+      'X-Osmat-Token': 'desktop-ephemeral-secret',
+    });
+    expect(resolveLoopbackStreamAuthHeaders('https://platform.example.com/v3/remote/stream')).toEqual({});
+    resetAndroidLoopbackTokenCacheForTest();
+  });
+
+  it('suppresses redacted JSON tool blobs in LiveTurnProgress while preserving real commands and paths', () => {
+    expect(
+      formatCompactToolDetail({
+        id: 't1',
+        kind: 'tool',
+        command: '{ "EndLine": 160, "Path": "[local_path_redacted]", "StartLine": 1 }',
+      }),
+    ).toBeNull();
+    expect(
+      formatCompactToolDetail({
+        id: 't2',
+        kind: 'tool',
+        command: '{ "focus": "Verifying running session events loading" }',
+      }),
+    ).toBeNull();
+    expect(
+      formatCompactToolDetail({
+        id: 't3',
+        kind: 'tool',
+        command: '{ "CommandLine": "npm run verify" }',
+      }),
+    ).toBe('npm run verify');
+    expect(
+      formatCompactToolDetail({
+        id: 't4',
+        kind: 'tool',
+        command: '{ "Path": "apps/web/src/App.tsx", "StartLine": 10, "EndLine": 40 }',
+      }),
+    ).toBe('apps/web/src/App.tsx (L10-40)');
+  });
+
+  it('uses mathematically seamless 300% 100%->0% no-repeat shimmer loops across sidebar and stage', () => {
+    const sbCss = readFileSync(resolve(import.meta.dirname, '../src/styles/agenthub-v263.css'), 'utf8');
+    expect(sbCss).toMatch(/\.remote-session-shimmer-label\s*\{[^}]*background-size:\s*300%\s+100%;/s);
+    expect(sbCss).toMatch(/\.remote-session-shimmer-label\s*\{[^}]*background-repeat:\s*no-repeat;/s);
+    expect(sbCss).toMatch(/@keyframes ah-text-shimmer\s*\{[^}]*0%\s*\{\s*background-position:\s*100%\s+0;\s*\}[^}]*100%\s*\{\s*background-position:\s*0%\s+0;\s*\}/s);
+
+    const craftCss = readFileSync(resolve(import.meta.dirname, '../src/styles/ux-craft.css'), 'utf8');
+    expect(craftCss).toMatch(/\.osmat-text-shimmer\s*\{[^}]*background-size:\s*300%\s+100%;/s);
+    expect(craftCss).toMatch(/@keyframes osmat-text-shimmer-sweep\s*\{\s*from\s*\{\s*background-position:\s*100%\s+0;\s*\}\s*to\s*\{\s*background-position:\s*0%\s+0;\s*\}\s*\}/);
+  });
+});

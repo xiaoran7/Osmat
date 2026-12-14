@@ -1,0 +1,437 @@
+/**
+ * Osmat v2.4.4 — Auxiliary Store Slice & Pure Store Helpers (`useProductStoreAux.ts`).
+ * - Sidebar localStorage readers, tool-arg summary & session-scoped queue resolver
+ * - Skills, Declarative Memory, Built-in Terminal & Android Privilege/Media sub-hook
+ * Author: Tanner
+ */
+import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import type {
+  DeclarativeMemoryState,
+  EmbeddedAgentDescriptor,
+  MemoryMutationResult,
+  MemoryTargetFile,
+  NativeShizukuLiveStatus,
+  NativeTermuxLiveStatus,
+  PersistentChatSession,
+  ProductHostCapabilities,
+  SkillCategory,
+  SkillDocument,
+  TerminalEngineKind,
+  TerminalExecResult,
+  WorkspaceDirectoryEntry,
+} from '@osmat/protocol';
+import type {
+  ProductToast,
+  ScopedQueuedPrompt,
+  ShizukuControlAction,
+  TerminalHistoryItem,
+  TermuxControlAction,
+} from '../types/product';
+import {
+  browseProductDirectory,
+  createProductSkill,
+  deleteProductSkill,
+  execProductTerminal,
+  fetchAgentHubOverview,
+  fetchProductAndroidStatus,
+  fetchProductWorkspaceFiles,
+  fetchProductWorkspaceGit,
+  invokeProductMedia,
+  invokeProductShizuku,
+  invokeProductTermux,
+  mutateProductMemory,
+  patchProductSkill,
+  readProductWorkspaceFile,
+  selectProductWorkspace,
+  toggleProductSkill,
+  updateProductSession,
+} from './productApiClient';
+import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+
+export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
+export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
+export const RIGHT_SIDEBAR_OPEN_KEY = 'osmat-right-sidebar-open';
+export const RIGHT_SIDEBAR_WIDTH_KEY = 'osmat-right-sidebar-width';
+export const RIGHT_SIDEBAR_MIN_WIDTH = 280;
+export const RIGHT_SIDEBAR_MAX_WIDTH = 580;
+export const RIGHT_SIDEBAR_DEFAULT_WIDTH = 356;
+
+export function clampRightSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return RIGHT_SIDEBAR_DEFAULT_WIDTH;
+  return Math.min(RIGHT_SIDEBAR_MAX_WIDTH, Math.max(RIGHT_SIDEBAR_MIN_WIDTH, Math.round(width)));
+}
+
+export function readInitialSidebarWidth(): number {
+  try {
+    const n = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(n) && n >= 220 && n <= 400) return Math.max(248, Math.round(n));
+  } catch { /* ignore */ }
+  return 268;
+}
+
+export function readInitialRightSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(RIGHT_SIDEBAR_WIDTH_KEY);
+    if (raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= RIGHT_SIDEBAR_MIN_WIDTH && n <= RIGHT_SIDEBAR_MAX_WIDTH) {
+        return clampRightSidebarWidth(n);
+      }
+    }
+  } catch { /* ignore */ }
+  return RIGHT_SIDEBAR_DEFAULT_WIDTH;
+}
+
+export function readInitialSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function readInitialRightSidebarOpen(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.matchMedia('(max-width: 1120px)').matches) return false;
+  try {
+    return localStorage.getItem(RIGHT_SIDEBAR_OPEN_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function summarizeToolArgs(input: Record<string, unknown>): string {
+  for (const k of ['path', 'command', 'pattern', 'query', 'packageName', 'package_name', 'url', 'action']) {
+    if (typeof input[k] === 'string' && String(input[k]).trim()) return String(input[k]).trim().slice(0, 80);
+  }
+  const raw = JSON.stringify(input);
+  return raw === '{}' ? '' : raw.slice(0, 80);
+}
+
+export function resolveActiveQueuedPrompt(
+  entry: ScopedQueuedPrompt | null,
+  activeSessionId: string,
+): string | null {
+  if (!entry || !activeSessionId || entry.sessionId !== activeSessionId) return null;
+  return entry.text;
+}
+
+export function resolveApprovalToastMessage(approved: boolean, resolvedOk: boolean): string {
+  if (!resolvedOk) return '确认请求未生效，可能已超时或连接中断';
+  return approved ? '已允许本次执行' : '已拒绝该操作';
+}
+
+export function upsertDeduplicatedToast(
+  prev: readonly ProductToast[],
+  incoming: ProductToast,
+  maxVisible = 3,
+): { next: ProductToast[]; activeId: string; evictedIds: string[]; deduplicated: boolean } {
+  const msgKey = incoming.message.trim();
+  const actionKey = (incoming.actionLabel ?? '').trim();
+  const existing = prev.find(
+    (item) => item.message.trim() === msgKey && (item.actionLabel ?? '').trim() === actionKey,
+  );
+  if (existing) {
+    const updated: ProductToast = {
+      ...existing,
+      message: incoming.message,
+      ...(incoming.actionLabel ? { actionLabel: incoming.actionLabel } : {}),
+      ...(incoming.onAction ? { onAction: incoming.onAction } : {}),
+    };
+    return {
+      next: prev.map((item) => (item.id === existing.id ? updated : item)),
+      activeId: existing.id,
+      evictedIds: [],
+      deduplicated: true,
+    };
+  }
+  const limit = Math.max(1, maxVisible);
+  const evicted = prev.length >= limit ? prev.slice(0, prev.length - (limit - 1)) : [];
+  const kept = prev.length >= limit ? prev.slice(-(limit - 1)) : prev;
+  return {
+    next: [...kept, incoming],
+    activeId: incoming.id,
+    evictedIds: evicted.map((item) => item.id),
+    deduplicated: false,
+  };
+}
+
+export function mergeBootstrapSessionsPreservingEntries(
+  prev: PersistentChatSession[],
+  incoming: PersistentChatSession[],
+): PersistentChatSession[] {
+  if (prev.length === 0) return incoming;
+  const prevById = new Map(prev.map((s) => [s.sessionId, s]));
+  let anyChanged = prev.length !== incoming.length;
+  const merged = incoming.map((item, idx) => {
+    const existing = prevById.get(item.sessionId);
+    const nextItem =
+      item.entries.length === 0 && existing && existing.entries.length > 0
+        ? { ...item, entries: existing.entries }
+        : item;
+    if (
+      existing &&
+      existing.title === nextItem.title &&
+      existing.updatedAt === nextItem.updatedAt &&
+      existing.pinned === nextItem.pinned &&
+      existing.archived === nextItem.archived &&
+      existing.modelId === nextItem.modelId &&
+      existing.agentId === nextItem.agentId &&
+      existing.workspacePath === nextItem.workspacePath &&
+      existing.workspaceLabel === nextItem.workspaceLabel &&
+      existing.harnessMode === nextItem.harnessMode &&
+      existing.executionPlane === nextItem.executionPlane &&
+      existing.strengthProfile === nextItem.strengthProfile &&
+      existing.entries === nextItem.entries
+    ) {
+      if (prev[idx] !== existing) anyChanged = true;
+      return existing;
+    }
+    anyChanged = true;
+    return nextItem;
+  });
+  return anyChanged ? merged : prev;
+}
+
+export function useProductStoreAux(params: {
+  selectedWorkspacePath: string;
+  setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
+  workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  activeSessionIdRef: MutableRefObject<string>;
+  setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
+  addQuote: (label: string, text: string) => void;
+  pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
+}) {
+  const {
+    selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+  } = params;
+
+  const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
+  const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
+  const [skills, setSkills] = useState<SkillDocument[]>([]);
+  const [terminalEngine, setTerminalEngine] = useState<TerminalEngineKind>('host-shell');
+  const [terminalCwd, setTerminalCwd] = useState<string>('');
+  const [terminalBusy, setTerminalBusy] = useState<boolean>(false);
+  const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryItem[]>([]);
+  const [commandHistoryRing, setCommandHistoryRing] = useState<string[]>([]);
+  const [androidStatus, setAndroidStatus] = useState<Record<string, unknown> | null>(null);
+
+  const refreshAgentHub = useCallback(async (force = false) => {
+    const ov = await fetchAgentHubOverview(force);
+    if (ov) { setAgents(ov.agents); setWorkspaces(ov.workspaces); }
+  }, []);
+
+  const selectWorkspacePath = useCallback(async (path: string) => {
+    const clean = path.trim();
+    if (!clean) {
+      if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
+      setSelectedWorkspacePathState('');
+      const sid = activeSessionIdRef.current;
+      if (sid) {
+        setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
+        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' });
+      }
+      pushToast('已切换为不使用工作区');
+      return;
+    }
+    const res = await selectProductWorkspace(clean);
+    if (!res.ok || !res.workspace) { pushToast(res.error ?? '目录不可用'); return; }
+    if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
+    setSelectedWorkspacePathState(res.workspace.path);
+    setTerminalCwd(res.workspace.path);
+    if (res.workspaces) setWorkspaces(res.workspaces);
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
+      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label });
+    }
+    const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
+    pushToast(
+      res.created
+        ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
+        : `已切换工作区：${res.workspace.label}${gitSuffix}`,
+    );
+  }, [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
+
+  const refreshWorkspaceGit = useCallback(async (path?: string) => {
+    const target = (path ?? selectedWorkspacePath).trim();
+    if (!target) return null;
+    const updated = await fetchProductWorkspaceGit(target, true);
+    if (updated) {
+      setWorkspaces((prev) => {
+        const idx = prev.findIndex((w) => w.id === updated.id || w.path.toLowerCase() === updated.path.toLowerCase());
+        if (idx === -1) return [updated, ...prev];
+        return prev.map((w, i) => (i === idx ? updated : w));
+      });
+    }
+    return updated;
+  }, [selectedWorkspacePath]);
+
+  const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
+  const listWorkspaceTree = useCallback(
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) =>
+      fetchProductWorkspaceFiles(
+        opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
+        subPath,
+        opts?.recursive,
+      ),
+    [selectedWorkspacePath],
+  );
+  const readWorkspaceFile = useCallback((relPath: string) => readProductWorkspaceFile(selectedWorkspacePath || undefined, relPath), [selectedWorkspacePath]);
+
+  const mutateMemory = useCallback(
+    async (input: {
+      action: 'add' | 'patch' | 'remove';
+      target: MemoryTargetFile;
+      content?: string;
+      oldText?: string;
+    }): Promise<MemoryMutationResult> => {
+      const res = await mutateProductMemory(input);
+      if (res.state) setMemory(res.state);
+      if (!res.ok && res.error) pushToast(res.error);
+      return res;
+    },
+    [pushToast],
+  );
+
+  const toggleSkill = useCallback(
+    async (id: string, enabled: boolean) => {
+      setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, enabled } : s)));
+      const res = await toggleProductSkill(id, enabled);
+      setSkills(res.skills);
+      if (!res.ok && res.error) pushToast(res.error);
+    },
+    [pushToast],
+  );
+
+  const createSkill = useCallback(
+    async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
+      const res = await createProductSkill(input);
+      setSkills(res.skills);
+      pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
+    },
+    [pushToast],
+  );
+
+  const patchSkill = useCallback(
+    async (id: string, patch: Partial<SkillDocument>) => {
+      const res = await patchProductSkill(id, patch);
+      setSkills(res.skills);
+      if (!res.ok && res.error) pushToast(res.error);
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
+    },
+    [pushToast],
+  );
+
+  const deleteSkill = useCallback(
+    async (id: string) => {
+      const res = await deleteProductSkill(id);
+      setSkills(res.skills);
+      pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
+    },
+    [pushToast],
+  );
+
+  const execTerminalCommand = useCallback(
+    async (command: string, engineOverride?: TerminalEngineKind): Promise<TerminalExecResult> => {
+      const clean = command.trim();
+      const engine = engineOverride ?? terminalEngine;
+      if (!clean) {
+        return { ok: false, engine, cwd: terminalCwd, exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false };
+      }
+      setTerminalBusy(true);
+      setCommandHistoryRing((prev) => (prev[0] === clean ? prev : [clean, ...prev].slice(0, 50)));
+      try {
+        const res = await execProductTerminal({
+          engine,
+          command: clean,
+          cwd: terminalCwd,
+          workspacePath: selectedWorkspacePath || undefined,
+          sessionId: activeSessionIdRef.current || 'default',
+        });
+        if (res.cwd) setTerminalCwd(res.cwd);
+        setTerminalHistory((prev) => [
+          ...prev.slice(-99),
+          {
+            id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            engine: res.engine,
+            command: clean,
+            cwd: res.cwd || terminalCwd,
+            exitCode: res.exitCode,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            durationMs: res.durationMs,
+            timedOut: res.timedOut,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        return res;
+      } finally {
+        setTerminalBusy(false);
+      }
+    },
+    [terminalEngine, terminalCwd, selectedWorkspacePath, activeSessionIdRef],
+  );
+
+  const clearTerminalHistory = useCallback(() => setTerminalHistory([]), []);
+
+  const sendTerminalToChat = useCallback(
+    (item: TerminalHistoryItem) => {
+      const output = [item.stdout.trim(), item.stderr.trim()].filter(Boolean).join('\n').slice(0, 1200);
+      addQuote(
+        `终端输出 (${item.exitCode === 0 ? '成功' : `退出码 ${item.exitCode}`})`,
+        `$ ${item.command}${output ? `\n${output}` : ''}`,
+      );
+      window.requestAnimationFrame(() => {
+        document.getElementById('osmat-remote-prompt')?.focus();
+      });
+    },
+    [addQuote],
+  );
+
+  const refreshAndroidStatus = useCallback(async () => {
+    const st = await fetchProductAndroidStatus();
+    setAndroidStatus(st);
+    if (st) {
+      setHostCapabilities((prev) => ({
+        ...prev,
+        ...(st.shizuku ? { shizuku: st.shizuku as NativeShizukuLiveStatus } : {}),
+        ...(st.termux ? { termux: st.termux as NativeTermuxLiveStatus } : {}),
+      }));
+    }
+  }, [setHostCapabilities]);
+
+  const invokeShizukuAction = useCallback(
+    async (action: ShizukuControlAction, payload?: Record<string, unknown>) => {
+      const res = await invokeProductShizuku(action, payload);
+      if (res.shizuku) setHostCapabilities((prev) => ({ ...prev, shizuku: res.shizuku as NativeShizukuLiveStatus }));
+      void refreshAndroidStatus();
+      return res;
+    },
+    [refreshAndroidStatus, setHostCapabilities],
+  );
+
+  const invokeTermuxAction = useCallback(
+    async (action: TermuxControlAction, payload?: Record<string, unknown>) => {
+      const res = await invokeProductTermux(action, payload);
+      void refreshAndroidStatus();
+      return res;
+    },
+    [refreshAndroidStatus],
+  );
+
+  const invokeMediaAction = useCallback(async (action: string) => invokeProductMedia(action), []);
+
+  return {
+    agents, setAgents, workspaces, setWorkspaces,
+    refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
+    memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
+    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
+    androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
+  };
+}

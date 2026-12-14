@@ -1,0 +1,193 @@
+/**
+ * Osmat v2.6.3 — AgentHub Latest Message Card (`AgentHubMessageCard.tsx`).
+ * Direct faithful port of AgentHub Web v2.8.67 `RemoteMessageCard.tsx`:
+ * - Splits `<thinking>` / `<thought>` blocks via `@xiaoran7/agenthub-remote-core/fold` (`splitThinkingContent`)
+ *   into collapsible `AgentHubThinkingAccordion` — never leaks raw `<thinking>` tags.
+ * - Renders authentic provider brand icon (`AgentHubBrandIcon`), Markdown body, images, and copy action.
+ * Author: Tanner
+ */
+import { memo, useMemo, useState } from 'react';
+import { splitThinkingContent, type ConversationItem } from '../lib/agenthubRemoteFold';
+import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import { AgentHubBrandIcon } from './AgentHubBrandIcon';
+import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
+import { IconCheck, IconCopy } from './Icons';
+import { MessageMoreMenu } from './TimelineMessageActions';
+import { MarkdownView } from './MarkdownView';
+import { TurnDuration } from './LiveTurnProgress';
+import { RemoteMessageImages } from './RemoteMessageImages';
+
+export interface AgentHubMessageCardProps {
+  item: ConversationItem;
+  missingImageCount?: number;
+  answerTextOverride?: string;
+  agent: string;
+  runnerLabel: string;
+  isStreaming?: boolean;
+  settled?: boolean;
+  isEn?: boolean;
+  showReasoning?: boolean;
+  isContinuation?: boolean;
+  showFooterActions?: boolean;
+  optimisticStatus?: 'sending' | 'sent' | 'failed';
+  optimisticId?: string;
+  optimisticError?: string;
+  durationMs?: number;
+  recoveryAction?: { label: string; run: () => void };
+  onRetryOptimistic?: (optimisticId: string) => void;
+  onDismissOptimistic?: (optimisticId: string) => void;
+  onRetryPrompt?: () => void;
+  retryDisabled?: boolean;
+}
+
+export const AgentHubMessageCard = memo(function AgentHubMessageCard({
+  item,
+  missingImageCount = 0,
+  answerTextOverride,
+  agent,
+  runnerLabel: _runnerLabel,
+  isStreaming = false,
+  settled = false,
+  isEn = false,
+  showReasoning = true,
+  isContinuation = false,
+  showFooterActions = false,
+  optimisticStatus,
+  optimisticId,
+  optimisticError,
+  durationMs,
+  recoveryAction,
+  onRetryOptimistic,
+  onDismissOptimistic,
+  onRetryPrompt,
+  retryDisabled = false,
+}: AgentHubMessageCardProps) {
+  const [copied, setCopied] = useState(false);
+
+  const parsed = useMemo(() => {
+    const raw = answerTextOverride !== undefined ? answerTextOverride : item.text;
+    if (item.kind !== 'assistant') {
+      return { thinking: null as string | null, cleanText: raw, isThinkingLive: false };
+    }
+    return splitThinkingContent(raw, isStreaming);
+  }, [answerTextOverride, isStreaming, item.kind, item.text]);
+
+  if (item.kind === 'user') {
+    const hasImages = Boolean(item.images && item.images.length > 0);
+    const hasText = Boolean(parsed.cleanText.trim());
+    const showStatus = optimisticStatus === 'sending' || optimisticStatus === 'failed';
+    return (
+      <div className={`ah-msg-row is-user${settled ? ' is-settled-turn' : ''}`}>
+        {hasImages ? (
+          <div className="user-msg-media-row">
+            <RemoteMessageImages images={item.images} align="user" isEn={isEn} />
+          </div>
+        ) : null}
+        {hasText || missingImageCount > 0 || showStatus ? (
+          <div className={`ah-user-bubble${showStatus ? ` is-opt-${optimisticStatus}` : ''}`}>
+            {missingImageCount > 0 ? (
+              <div className="ah-image-notice">
+                {isEn ? `Unavailable images: ${missingImageCount}` : `有 ${missingImageCount} 张图片未载入`}
+              </div>
+            ) : null}
+            {hasText ? <div className="ah-user-text">{parsed.cleanText}</div> : null}
+            {showStatus ? (
+              <div className="ah-opt-status-row">
+                {optimisticStatus === 'sending' ? (
+                  <span className="osmat-text-shimmer is-inline">{isEn ? 'Sending to PC…' : '正在送达工作站…'}</span>
+                ) : (
+                  <>
+                    <span className="ah-opt-failed">{optimisticError || (isEn ? 'Delivery failed' : '发送失败')}</span>
+                    {optimisticId ? (
+                      <span className="ah-opt-actions">
+                        {recoveryAction ? (
+                          <button type="button" className="btn btn-compact btn-subtle" onClick={recoveryAction.run}>
+                            {recoveryAction.label}
+                          </button>
+                        ) : null}
+                        <button type="button" className="btn btn-compact btn-subtle" disabled={retryDisabled} onClick={() => onRetryOptimistic?.(optimisticId)}>
+                          {isEn ? 'Retry' : '重试'}
+                        </button>
+                        <button type="button" className="btn btn-compact btn-subtle" onClick={() => onDismissOptimistic?.(optimisticId)}>
+                          {isEn ? 'Dismiss' : '移除'}
+                        </button>
+                      </span>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  const visibleThinking = showReasoning ? parsed.thinking : null;
+  const hasVisibleBody = Boolean(visibleThinking || parsed.cleanText.trim() || (item.images && item.images.length > 0));
+  if (!hasVisibleBody) return null;
+
+  const brand = getAgentBrandMeta(agent);
+
+  const handleCopy = async () => {
+    const copyText = parsed.cleanText.trim() || parsed.thinking || '';
+    if (!copyText) return;
+    try {
+      await navigator.clipboard.writeText(copyText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch { /* ignore */ }
+  };
+
+  const actionButtons = (
+    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+      {parsed.cleanText.trim() ? (
+        <button
+          type="button"
+          className={`ah-msg-copy-btn${copied ? ' is-copied' : ''}`}
+          aria-label={copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy reply' : '复制回复')}
+          title={copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+        </button>
+      ) : null}
+      {onRetryPrompt ? (
+        <MessageMoreMenu isEn={isEn} align="end" buttonClass="ah-msg-copy-btn"
+          modelLabel={brand.label} retry={onRetryPrompt} retryDisabled={retryDisabled} />
+      ) : null}
+    </div>
+  );
+
+  return (
+    <article className={`ah-msg-row is-assistant${isContinuation ? ' is-continuation' : ''}${settled ? ' is-settled-turn' : ''}`}>
+      {!isContinuation ? (
+        <div className="ah-assistant-head">
+          <span className="ah-assistant-lead">
+            <AgentHubBrandIcon agent={agent} size={14} />
+            <strong>{brand.label}</strong>
+          </span>
+          {actionButtons}
+        </div>
+      ) : null}
+
+      <div className="ah-assistant-body">
+        {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={isEn} /> : null}
+        {visibleThinking ? (
+          <AgentHubThinkingAccordion text={visibleThinking} isLive={parsed.isThinkingLive} isEn={isEn} />
+        ) : null}
+        {parsed.cleanText.trim() ? (
+          <MarkdownView
+            content={parsed.cleanText}
+            keyPrefix={item.id}
+            isStreaming={isStreaming && !parsed.isThinkingLive}
+          />
+        ) : null}
+        <RemoteMessageImages images={item.images} align="assistant" isEn={isEn} />
+        {isContinuation && showFooterActions ? (
+          <div className="ah-assistant-foot-actions">{actionButtons}</div>
+        ) : null}
+      </div>
+    </article>
+  );
+});

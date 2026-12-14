@@ -1,0 +1,95 @@
+/**
+ * Osmat v2.5.4 — Focused Minimal Welcome Stage (`OsmatWelcome.tsx`).
+ * Clean, distraction-free home screen: Osma emblem + greeting + focused composer,
+ * with at most a compact setup banner or urgent approval notice when needed.
+ * Author: Tanner
+ */
+import { memo, type ReactNode } from 'react';
+import { useI18n } from '../i18n/messages';
+import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import type { OsmatProductStore } from '../types/product';
+import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
+import { BrandLogo } from './BrandLogo';
+import { IconChevronRight, IconShieldKey } from './Icons';
+
+export interface OsmatWelcomeProps {
+  store: OsmatProductStore;
+  agentHub?: AgentHubGlobalStore;
+  isMobile: boolean;
+  onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
+  composerSlot?: ReactNode;
+}
+
+export const OsmatWelcome = memo(function OsmatWelcome({
+  store,
+  agentHub,
+  onOpenRemoteSession,
+  composerSlot,
+}: OsmatWelcomeProps) {
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en';
+
+  const hour = new Date().getHours();
+  const greetingTitle =
+    hour < 6 ? t.greetNight : hour < 12 ? t.greetMorning : hour < 18 ? t.greetAfternoon : t.greetEvening;
+
+  const needsConnectionSetup =
+    (store.connectionMode === 'browser-local' && !store.magpieConnected) ||
+    (store.connectionMode === 'android-standalone' &&
+      !store.settings.upstreamBaseUrl.trim() &&
+      !store.settings.upstreamApiKey.trim() &&
+      !store.settings.hasUpstreamApiKey);
+
+  const firstUrgentApproval = agentHub?.allPendingApprovals[0] ?? null;
+
+  return (
+    <div className="remote-welcome is-minimal-home">
+      <div className="welcome-minimal-hero">
+        <div className="welcome-brand-row">
+          <BrandLogo size={50} variant="badge" />
+        </div>
+        <h2>{greetingTitle}</h2>
+      </div>
+
+      {needsConnectionSetup ? (
+        <button
+          type="button"
+          className="welcome-gateway-banner"
+          {...intentPreloadHandlers(preloadSettingsPage)}
+          onClick={() => store.setSettingsOpen(true)}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <IconShieldKey size={16} />
+            <span>{t.setupGatewayBanner}</span>
+          </span>
+          <IconChevronRight size={16} />
+        </button>
+      ) : null}
+
+      {firstUrgentApproval ? (
+        <div className="welcome-urgent-inline">
+          <span className="welcome-urgent-inline-copy">
+            <IconShieldKey size={14} />
+            <span>
+              <strong>{firstUrgentApproval.toolName || (isEn ? 'Pending approval' : '远端待审批')}</strong>
+              {' · '}
+              {firstUrgentApproval.commandPreview ||
+                firstUrgentApproval.sessionTitle ||
+                agentHub?.runners.find((r) => r.id === firstUrgentApproval.runnerId)?.deviceName ||
+                firstUrgentApproval.runnerId}
+            </span>
+          </span>
+          <button
+            type="button"
+            className="btn btn-compact btn-primary"
+            onClick={() => onOpenRemoteSession?.(firstUrgentApproval.runnerId, firstUrgentApproval.hubSessionId)}
+          >
+            <span>{isEn ? 'Review' : '立即审批'}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {composerSlot ? <div className="welcome-composer-wrap">{composerSlot}</div> : null}
+    </div>
+  );
+});

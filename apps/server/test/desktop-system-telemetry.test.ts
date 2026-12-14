@@ -1,0 +1,109 @@
+/**
+ * Integration & Security Regression Tests for Host System Telemetry & OpenUU Discovery (`desktop-system-telemetry.test.ts`).
+ * Verifies `/v1/desktop/system-status`, `.wasm` MIME type, and zero secret/PIN leakage from OpenUU config files.
+ * Author: Tanner
+ */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createOsmatServer,
+  probeOpenUuConfigMetadata,
+  type OsmatServerHandle,
+} from '../src/index.js';
+
+describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery', () => {
+  const servers: OsmatServerHandle[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) await servers.pop()!.shutdown();
+    while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  });
+
+  function makeDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('extracts only non-secret OpenUU metadata and never leaks PINs or passwords', () => {
+    const dir = makeDir('osmat-openuu-');
+    const cfgPath = join(dir, 'service-config.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        device_code: '987654321',
+        host_pin: 'TOP_SECRET_PIN_42',
+        pin: 'ANOTHER_SECRET',
+        secret_key_hex: 'deadbeef',
+        coord_url: 'https://coord.example.com/',
+        relay_url: 'http://100.64.0.42:3340/',
+      }),
+      'utf8',
+    );
+
+    const meta = probeOpenUuConfigMetadata([cfgPath]);
+    expect(meta.installed).toBe(true);
+    expect(meta.deviceCode).toBe('987654321');
+    expect(meta.coordUrl).toBe('https://coord.example.com');
+    expect(meta.relayUrl).toBe('http://100.64.0.42:3340');
+    const serialized = JSON.stringify(meta);
+    expect(serialized).not.toContain('TOP_SECRET_PIN_42');
+    expect(serialized).not.toContain('ANOTHER_SECRET');
+    expect(serialized).not.toContain('deadbeef');
+  });
+
+  it('returns real host system telemetry from GET /v1/desktop/system-status', async () => {
+    const dataDir = makeDir('osmat-sys-data-');
+    const wsDir = makeDir('osmat-sys-ws-');
+    const server = createOsmatServer({ dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    servers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const res = await fetch(`${url}/v1/desktop/system-status?force=1`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.ok).toBe(true);
+    expect(typeof body.hostname).toBe('string');
+    expect(typeof body.osName).toBe('string');
+    const cpu = body.cpu as { logicalCores: number; usagePct: number; model: string };
+    expect(cpu.logicalCores).toBeGreaterThanOrEqual(1);
+    expect(cpu.usagePct).toBeGreaterThanOrEqual(0);
+    expect(cpu.usagePct).toBeLessThanOrEqual(100);
+    expect(cpu.model.length).toBeGreaterThan(0);
+    const mem = body.memory as { totalBytes: number; availableBytes: number; usedPct: number };
+    expect(mem.totalBytes).toBeGreaterThan(0);
+    expect(mem.availableBytes).toBeLessThanOrEqual(mem.totalBytes);
+    const disk = body.disk as { totalBytes: number; freeBytes: number };
+    expect(disk.totalBytes).toBeGreaterThan(0);
+    const version = body.version as { currentVersion: string; upToDate?: boolean | null };
+    expect(version.currentVersion.length).toBeGreaterThan(0);
+    expect(version.upToDate).toBeNull();
+
+    // Concurrent forced probes share in-flight sampling instead of stampeding the host.
+    const [r1, r2] = await Promise.all([
+      fetch(`${url}/v1/desktop/system-status?force=1`),
+      fetch(`${url}/v1/desktop/system-status?force=1`),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const [b1, b2] = (await Promise.all([r1.json(), r2.json()])) as Array<Record<string, unknown>>;
+    expect(b1.sampledAt).toBe(b2.sampledAt);
+  });
+
+  it('serves vendored .wasm assets with application/wasm MIME type', async () => {
+    const dataDir = makeDir('osmat-wasm-data-');
+    const wsDir = makeDir('osmat-wasm-ws-');
+    const staticDir = makeDir('osmat-wasm-static-');
+    writeFileSync(join(staticDir, 'sample.wasm'), new Uint8Array([0x00, 0x61, 0x73, 0x6d]));
+    const server = createOsmatServer({ dataDir, workspaceDir: wsDir, staticDir, skipAdbProbe: true });
+    servers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const res = await fetch(`${url}/sample.wasm`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/wasm');
+  });
+});

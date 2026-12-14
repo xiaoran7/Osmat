@@ -1,0 +1,587 @@
+package dev.tanner.osmat.keepalive
+
+import android.content.Context
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.agenthub.NativeAgentHubKeepAliveStream
+import dev.tanner.osmat.privilege.EmbeddedPosixShell
+import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
+import dev.tanner.osmat.privilege.NowPlayingController
+import dev.tanner.osmat.privilege.ShizukuBinderManager
+import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.BiometricGuard
+import dev.tanner.osmat.security.NotificationOwnerHandoff
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.io.OutputStream
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+
+/**
+ * Dispatcher for Osmat v2.6.5 Android Loopback endpoints (`/v1/android/...`,
+ * `/v1/workspaces/files`, `/v1/config`, `/v1/agenthub/...`, `/v3/remote/...`, `/v1/memory`).
+ *
+ * Author: Tanner
+ */
+internal class LoopbackV2Routes(
+    private val context: Context?,
+    private val json: Json,
+    private val configStore: SecureConfigStore,
+    private val posixShell: EmbeddedPosixShell,
+    private val shizukuManager: ShizukuBinderManager,
+    private val shizukuExecutor: ShizukuStepExecutor,
+    private val nowPlayingController: NowPlayingController?,
+    private val agentHubClient: AgentHubGatewayClient,
+    private val nativeAgentHubStream: NativeAgentHubKeepAliveStream? = null,
+    private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
+) {
+
+    fun tryHandle(
+        sock: Socket,
+        req: LoopbackHttpCodec.ParsedHttpRequest,
+        safeHeaders: Map<String, String>,
+        output: OutputStream,
+        loopbackHost: String,
+        boundPort: Int,
+    ): Boolean {
+        fun respond(status: Int, body: String) {
+            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort)
+        }
+        fun parseBody(): JsonObject? =
+            if (req.body.isBlank()) buildJsonObject {} else json.parseObjectOrNull(req.body)
+
+        val method = req.method
+        val path = req.path
+
+        when {
+            method == "GET" && path == "/v1/android/status" -> {
+                val hermesInstalled = context?.let(NotificationOwnerHandoff::isLegacyHermesInstalled) ?: false
+                val handoffDone = configStore.isHandoffCompleted()
+                val body = buildJsonObject {
+                    put("ok", true)
+                    put("version", LoopbackControlServer.SERVER_VERSION)
+                    put("applicationId", NotificationOwnerHandoff.OSMAT_PACKAGE)
+                    put("loopbackPort", boundPort)
+                    put("shizuku", shizukuManager.refreshState().toJson())
+                    val embeddedTermuxSnap = posixShell.termuxBootstrap?.let { bootstrap ->
+                        val cur = bootstrap.status()
+                        if (cur.state == EmbeddedTermuxBootstrap.STATE_NOT_EXTRACTED) {
+                            bootstrap.ensureInstalledAsync()
+                        } else {
+                            cur
+                        }
+                    }
+                    put(
+                        "termux",
+                        buildJsonObject {
+                            put("installed", embeddedTermuxSnap?.ready == true || embeddedTermuxSnap?.state == EmbeddedTermuxBootstrap.STATE_INSTALLING)
+                            put("runCommandGranted", embeddedTermuxSnap?.ready == true)
+                            put("prefixAccessible", embeddedTermuxSnap?.ready == true)
+                            put("builtinShellReady", true)
+                            put("embedded", true)
+                            put("state", embeddedTermuxSnap?.state ?: "POSIX_ONLY")
+                            if (embeddedTermuxSnap != null) {
+                                put("prefixPath", embeddedTermuxSnap.prefixPath)
+                            }
+                        },
+                    )
+                    if (embeddedTermuxSnap != null) {
+                        put("embeddedTermux", embeddedTermuxSnap.toJson())
+                    }
+                    put(
+                        "terminal",
+                        buildJsonObject {
+                            put("ready", true)
+                            put(
+                                "engine",
+                                if (embeddedTermuxSnap?.ready == true) EmbeddedPosixShell.ENGINE_EMBEDDED_TERMUX
+                                else EmbeddedPosixShell.ENGINE_POSIX,
+                            )
+                            put("workspaceRoot", posixShell.workspaceRoot.absolutePath)
+                        },
+                    )
+                    put(
+                        "power",
+                        buildJsonObject {
+                            put("vivoOrIqoo", VivoPowerGuide.isVivoDevice())
+                            put("cgroupFrozen", VivoPowerGuide.inspectCurrentCgroupFrozen())
+                        },
+                    )
+                    put(
+                        "handoff",
+                        buildJsonObject {
+                            put("hermesInstalled", hermesInstalled)
+                            put("suppressDuplicatePush", NotificationOwnerHandoff.shouldSuppressDuplicatePush(hermesInstalled, handoffDone))
+                        },
+                    )
+                    put("config", configStore.getGatewayConfig().toPublicJson())
+                }.toString()
+                respond(200, body)
+                return true
+            }
+
+            method == "GET" && path == "/v1/android/shizuku/status" -> {
+                val snap = shizukuManager.refreshState()
+                respond(200, buildJsonObject { put("ok", true); put("shizuku", snap.toJson()); for ((k, v) in snap.toJson()) put(k, v) }.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/request-permission" -> {
+                val requested = shizukuManager.requestPermission()
+                respond(200, buildJsonObject { put("ok", requested); put("dispatched", requested); put("shizuku", shizukuManager.refreshState().toJson()) }.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/open-app" -> {
+                respond(200, buildJsonObject { put("ok", shizukuManager.openShizukuApp()) }.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/open-wireless-adb" -> {
+                respond(200, buildJsonObject { put("ok", shizukuManager.openWirelessDebuggingSettings()) }.toString())
+                return true
+            }
+
+            (method == "POST" || method == "GET") && path == "/v1/android/shizuku/self-check" -> {
+                respond(200, runBlocking { shizukuManager.selfCheck() }.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/challenge" -> {
+                val issued = shizukuManager.controller.issueArmChallenge()
+                val pubKey = runCatching { BiometricGuard.ensureHardwareKeyPair().publicKeyDerBase64 }.getOrNull()
+                respond(200, buildJsonObject {
+                    put("ok", true); put("nonce", issued.nonce); put("timestampMs", issued.timestampMs); put("challengeBase64", issued.challengeBase64)
+                    if (pubKey != null) put("publicKeyDerBase64", pubKey)
+                }.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/arm" -> {
+                val body = parseBody() ?: run { respond(400, """{"ok":false,"error":"invalid_json"}"""); return true }
+                val sigHex = body["signatureHex"].strOrNull()?.trim().orEmpty()
+                if (sigHex.isEmpty()) {
+                    respond(403, """{"ok":false,"code":"HARDWARE_SIGNATURE_REQUIRED","error":"StrongBox/TEE EC P-256 biometric signatureHex over issued challenge is required."}""")
+                    return true
+                }
+                val armed = shizukuManager.controller.armWithSignature(ecdsaSignatureHex = sigHex)
+                if (!armed) {
+                    respond(403, """{"ok":false,"code":"INVALID_ECDSA_SIGNATURE","error":"Cryptographic SHA256withECDSA signature verification failed or challenge expired/missing."}""")
+                } else {
+                    respond(200, buildJsonObject {
+                        put("ok", true); put("armed", true); put("armMode", shizukuManager.controller.armMode); put("shizuku", shizukuManager.refreshState().toJson())
+                    }.toString())
+                }
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/disarm" -> {
+                shizukuManager.disarmAndKillSwitch()
+                respond(200, buildJsonObject { put("ok", true); put("armed", false); put("shizuku", shizukuManager.refreshState().toJson()) }.toString())
+                return true
+            }
+
+            (method == "POST" || method == "GET") && path == "/v1/android/shizuku/observe" -> {
+                val body = if (method == "POST") parseBody() else buildJsonObject {}
+                if (body == null) {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val shot = body["includeScreenshot"].boolOrNull()
+                    ?: (req.query["screenshot"] == "1" || req.query["includeScreenshot"] == "true")
+                val mode = body["displayMode"].strOrNull() ?: req.query["displayMode"]
+                val res = runBlocking { shizukuExecutor.observeScreen(includeScreenshot = shot, displayMode = mode) }
+                respond(200, res.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/act" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val actions = body["actions"].arrOrNull()
+                    ?.mapNotNull { it.strOrNull() }
+                    ?: body["action"].strOrNull()?.let(::listOf)
+                    ?: emptyList()
+                val shot = body["includeScreenshot"].boolOrNull() == true
+                val res = runBlocking { shizukuExecutor.executeActions(actions, includeScreenshot = shot) }
+                respond(200, res.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/shizuku/launch" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val pkg = body["packageName"].strOrNull()
+                    ?: body["package"].strOrNull()
+                    ?: body["app"].strOrNull().orEmpty()
+                val mode = body["displayMode"].strOrNull() ?: ShizukuStepExecutor.MODE_MAIN_SCREEN
+                val shot = body["includeScreenshot"].boolOrNull() == true
+                val res = runBlocking { shizukuExecutor.launchApp(pkg, mode, shot) }
+                respond(200, res.toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/terminal/exec" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val command = body["command"].strOrNull().orEmpty()
+                val sessionId = body["sessionId"].strOrNull() ?: EmbeddedPosixShell.DEFAULT_SESSION_ID
+                val engine = body["engine"].strOrNull() ?: EmbeddedPosixShell.ENGINE_POSIX
+                val timeoutMs = body["timeoutMs"].longOrNull() ?: EmbeddedPosixShell.DEFAULT_TIMEOUT_MS
+                val outcome = runBlocking {
+                    posixShell.execute(command = command, sessionId = sessionId, engine = engine, timeoutMs = timeoutMs)
+                }
+                respond(if (outcome.errorCode == "EMPTY_COMMAND") 400 else 200, outcome.toJson().toString())
+                return true
+            }
+
+            method == "GET" && path == "/v1/android/termux/status" -> {
+                val snap = posixShell.termuxBootstrap?.let { bootstrap ->
+                    val cur = bootstrap.status()
+                    if (cur.state == EmbeddedTermuxBootstrap.STATE_NOT_EXTRACTED) {
+                        bootstrap.ensureInstalledAsync()
+                    } else {
+                        cur
+                    }
+                }
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("embedded", true)
+                        put("installed", snap?.ready == true || snap?.state == EmbeddedTermuxBootstrap.STATE_INSTALLING)
+                        put("runCommandGranted", snap?.ready == true)
+                        put("prefixAccessible", snap?.ready == true)
+                        put("builtinShellReady", true)
+                        if (snap != null) {
+                            put("embeddedTermux", snap.toJson())
+                            for ((k, v) in snap.toJson()) put(k, v)
+                        }
+                    }.toString(),
+                )
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/termux/open-app" -> {
+                respond(
+                    410,
+                    """{"ok":false,"error":"EXTERNAL_TERMUX_REMOVED","message":"Osmat embeds its own Termux distribution automatically; external com.termux is no longer used."}""",
+                )
+                return true
+            }
+
+            (method == "GET" || method == "POST") && path == "/v1/android/termux/bootstrap" -> {
+                val bootstrap = posixShell.termuxBootstrap
+                if (bootstrap == null) {
+                    respond(
+                        503,
+                        """{"ok":false,"state":"BOOTSTRAP_UNAVAILABLE","error":"EmbeddedTermuxBootstrap is not attached."}""",
+                    )
+                    return true
+                }
+                val st = if (method == "POST") bootstrap.ensureInstalledAsync() else bootstrap.status()
+                val httpStatus = when {
+                    st.ready -> 200
+                    st.state == EmbeddedTermuxBootstrap.STATE_INSTALLING -> 202
+                    else -> 503
+                }
+                respond(
+                    httpStatus,
+                    buildJsonObject {
+                        put("ok", st.ready || st.state == EmbeddedTermuxBootstrap.STATE_INSTALLING)
+                        put("embeddedTermux", st.toJson())
+                        for ((k, v) in st.toJson()) put(k, v)
+                    }.toString(),
+                )
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/termux/exec" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val cmd = body["command"].strOrNull().orEmpty()
+                val workdir = body["workdir"].strOrNull()?.trim().orEmpty()
+                val timeoutMs = body["timeoutMs"].longOrNull() ?: EmbeddedPosixShell.DEFAULT_TIMEOUT_MS
+                val effectiveCmd = if (workdir.isNotEmpty() && !workdir.contains('\n') && !workdir.contains('\r')) {
+                    val escapedDir = workdir.replace("'", "'\"'\"'")
+                    "cd '$escapedDir' && $cmd"
+                } else {
+                    cmd
+                }
+                val outcome = runBlocking {
+                    posixShell.execute(effectiveCmd, engine = EmbeddedPosixShell.ENGINE_EMBEDDED_TERMUX, timeoutMs = timeoutMs)
+                }
+                respond(200, outcome.toJson().toString())
+                return true
+            }
+
+            method == "GET" && path == "/v1/android/media/status" -> {
+                val raw = nowPlayingController?.snapshotJson()
+                    ?: """{"notification_access_granted":false,"active_count":0,"now_playing":null,"sessions":[]}"""
+                respond(200, raw)
+                return true
+            }
+
+            method == "POST" && path == "/v1/android/media/action" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val action = body["action"].strOrNull().orEmpty()
+                val seek = body["seekPositionMs"].longOrNull()
+                val raw = nowPlayingController?.dispatchTransportAction(action, seek)
+                    ?: """{"ok":false,"error":"MEDIA_CONTROLLER_UNAVAILABLE"}"""
+                respond(200, raw)
+                return true
+            }
+
+            method == "GET" && path == "/v1/workspaces/files" -> {
+                val rootDir = posixShell.workspaceRoot.apply { mkdirs() }.canonicalFile
+                val rootPrefix = rootDir.path + File.separator
+                fun resolveConfined(rel: String): File? {
+                    val clean = rel.trim().replace('\\', '/').trimStart('/')
+                    if (clean.split('/').any { it == ".." }) return null
+                    val target = if (clean.isEmpty()) rootDir else File(rootDir, clean)
+                    val canon = runCatching { target.canonicalFile }.getOrNull() ?: return null
+                    return if (canon.path == rootDir.path || canon.path.startsWith(rootPrefix)) canon else null
+                }
+                val readFile = req.query["readFile"].orEmpty()
+                if (readFile.isNotBlank()) {
+                    val file = resolveConfined(readFile)
+                    if (file == null || !file.isFile) {
+                        respond(404, """{"ok":false,"path":"","content":"文件不存在或超出工作区范围","truncated":false}""")
+                        return true
+                    }
+                    val maxBytes = 131_072
+                    val buf = ByteArray(maxBytes + 1)
+                    var totalRead = 0
+                    file.inputStream().use { ins ->
+                        while (totalRead < buf.size) {
+                            val n = ins.read(buf, totalRead, buf.size - totalRead)
+                            if (n <= 0) break
+                            totalRead += n
+                        }
+                    }
+                    val truncated = totalRead > maxBytes
+                    val text = String(buf, 0, minOf(totalRead, maxBytes), StandardCharsets.UTF_8)
+                    val relPath = file.path.removePrefix(rootPrefix).replace('\\', '/')
+                    respond(200, buildJsonObject {
+                        put("ok", true); put("path", relPath); put("content", text); put("truncated", truncated)
+                    }.toString())
+                    return true
+                }
+                val subDir = resolveConfined(req.query["subPath"].orEmpty())
+                if (subDir == null || !subDir.isDirectory) {
+                    respond(400, """{"ok":false,"files":[]}""")
+                    return true
+                }
+                val items = subDir.listFiles().orEmpty()
+                    .filter { !it.name.startsWith(".osmat-tmp") }
+                    .sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
+                    .take(200)
+                val filesJson = buildJsonArray {
+                    for (item in items) {
+                        val rel = item.canonicalFile.path.removePrefix(rootPrefix).replace('\\', '/')
+                        add(buildJsonObject {
+                            put("name", item.name)
+                            put("path", rel)
+                            put("isDir", item.isDirectory)
+                            put("sizeBytes", if (item.isDirectory) 0L else item.length())
+                        })
+                    }
+                }
+                respond(200, buildJsonObject { put("ok", true); put("files", filesJson) }.toString())
+                return true
+            }
+
+            method == "GET" && path == "/v1/config" -> {
+                val cfg = configStore.getGatewayConfig().toPublicJson()
+                respond(200, buildJsonObject { put("ok", true); put("config", cfg); for ((k, v) in cfg) put(k, v) }.toString())
+                return true
+            }
+
+            (method == "POST" || method == "PUT") && path == "/v1/config" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                if (body.containsKey("agentHubBaseUrl") ||
+                    body.containsKey("agentHubToken") ||
+                    body.containsKey("agentHubCfClientId") ||
+                    body.containsKey("agentHubCfClientSecret") ||
+                    body["clearAgentHubAuth"].boolOrNull() == true
+                ) {
+                    configStore.saveAgentHubConfig(
+                        baseUrl = body["agentHubBaseUrl"].strOrNull(),
+                        token = body["agentHubToken"].strOrNull(),
+                        cfClientId = body["agentHubCfClientId"].strOrNull(),
+                        cfClientSecret = body["agentHubCfClientSecret"].strOrNull(),
+                        clearAuth = body["clearAgentHubAuth"].boolOrNull() == true,
+                    )
+                    nativeAgentHubStream?.refreshConnection(clearBuffer = true)
+                    crossDeviceBridge?.wakeRelay()
+                }
+                val saved = configStore.saveGatewayConfig(
+                    apiBaseUrl = body["apiBaseUrl"].strOrNull(),
+                    apiKey = body["apiKey"].strOrNull(),
+                    wireProtocol = body["wireProtocol"].strOrNull(),
+                    defaultModel = body["defaultModel"].strOrNull(),
+                    startInstruction = body["startInstruction"].strOrNull(),
+                    clearApiKey = body["clearApiKey"].boolOrNull() == true,
+                ).toPublicJson()
+                respond(200, buildJsonObject { put("ok", true); put("config", saved); for ((k, v) in saved) put(k, v) }.toString())
+                return true
+            }
+
+            method == "GET" && path == "/v1/agenthub/status" -> {
+                respond(200, agentHubClient.statusJson().toString())
+                return true
+            }
+
+            method == "POST" && path == "/v1/agenthub/login" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val res = agentHubClient.login(
+                    baseUrlOverride = body["baseUrl"].strOrNull(),
+                    email = body["email"].strOrNull().orEmpty(),
+                    password = body["password"].strOrNull().orEmpty(),
+                    cfClientId = body["cfClientId"].strOrNull(),
+                    cfClientSecret = body["cfClientSecret"].strOrNull(),
+                )
+                if (res.ok) {
+                    nativeAgentHubStream?.refreshConnection(clearBuffer = true)
+                    crossDeviceBridge?.wakeRelay()
+                }
+                respond(res.status, res.bodyJson)
+                return true
+            }
+
+            OnDeviceFileAndSkillTools.tryHandleSkillsRoute(configStore, method, path, req.body) { st, payload -> respond(st, payload) } -> {
+                return true
+            }
+
+            crossDeviceBridge?.tryHandleLoopbackRoute(method, path, req.body) { st, payload -> respond(st, payload) } == true -> {
+                return true
+            }
+
+            method == "POST" && path == "/v1/agenthub/logout" -> {
+                agentHubClient.logout()
+                nativeAgentHubStream?.refreshConnection(clearBuffer = true)
+                crossDeviceBridge?.wakeRelay()
+                respond(200, """{"ok":true,"authenticated":false}""")
+                return true
+            }
+
+            method == "GET" && path == "/v3/remote/stream" -> {
+                sock.soTimeout = 0
+                val lastId = safeHeaders.entries.firstOrNull { it.key.equals("last-event-id", ignoreCase = true) }?.value
+                val forwardQuery = LoopbackHttpCodec.stripQueryParam(req.rawQuery, "osmat_token")
+                val relay = nativeAgentHubStream
+                val parsedQuery = NativeAgentHubKeepAliveStream.parseRelayQuery(forwardQuery)
+                val afterCursor = parsedQuery.afterCursor ?: lastId
+                val canServeFromNativeRelay = parsedQuery.relayAllowed && relay != null && relay.isRunning
+                if (canServeFromNativeRelay &&
+                    relay.serveClientStream(
+                        afterCursor = afterCursor,
+                        clientOutput = output,
+                        loopbackHost = loopbackHost,
+                        boundPort = boundPort,
+                        requestedEpoch = parsedQuery.requestedEpoch,
+                    )
+                ) {
+                    return true
+                }
+                agentHubClient.proxySseStream(forwardQuery, lastId, output, loopbackHost, boundPort)
+                return true
+            }
+
+            path.startsWith("/v3/remote/") -> {
+                val normalizedPath = AgentHubGatewayClient.normalizeRemoteV3Path(path)
+                if (normalizedPath == null) {
+                    respond(
+                        400,
+                        """{"ok":false,"error":"INVALID_REMOTE_PATH","message":"Path traversal outside /v3/remote/ is forbidden."}""",
+                    )
+                    return true
+                }
+                val forwardQuery = LoopbackHttpCodec.stripQueryParam(req.rawQuery, "osmat_token")
+                val pathWithQuery = if (forwardQuery.isNotEmpty()) "$normalizedPath?$forwardQuery" else normalizedPath
+                val reqBody = if (method == "POST" || method == "PUT" || method == "PATCH") req.body else null
+                val res = agentHubClient.proxyJson(method, pathWithQuery, reqBody)
+                respond(res.status, res.bodyJson)
+                return true
+            }
+
+            method == "GET" && path == "/v1/memory" -> {
+                val mem = configStore.readMemoryMd()
+                val usr = configStore.readUserMd()
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("memoryMd", mem)
+                        put("memoryChars", mem.length)
+                        put("memoryMaxChars", SecureConfigStore.MAX_MEMORY_CHARS)
+                        put("userMd", usr)
+                        put("userChars", usr.length)
+                        put("userMaxChars", SecureConfigStore.MAX_USER_CHARS)
+                    }.toString(),
+                )
+                return true
+            }
+
+            (method == "POST" || method == "PUT") && path == "/v1/memory" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                if (body.containsKey("target") || body.containsKey("operation")) {
+                    val res = configStore.manageMemory(
+                        target = body["target"].strOrNull() ?: "memory",
+                        operation = body["operation"].strOrNull() ?: "write",
+                        content = body["content"].strOrNull().orEmpty(),
+                        oldText = body["oldText"].strOrNull().orEmpty(),
+                    )
+                    val ok = res["ok"].boolOrNull() == true
+                    respond(if (ok) 200 else 400, res.toString())
+                    return true
+                }
+                body["memoryMd"].strOrNull()?.let { nextMem ->
+                    configStore.writeMemoryMd(nextMem).onFailure { err ->
+                        respond(400, buildJsonObject { put("ok", false); put("error", err.message ?: "memory_cap_exceeded") }.toString())
+                        return true
+                    }
+                }
+                body["userMd"].strOrNull()?.let { nextUsr ->
+                    configStore.writeUserMd(nextUsr).onFailure { err ->
+                        respond(400, buildJsonObject { put("ok", false); put("error", err.message ?: "user_cap_exceeded") }.toString())
+                        return true
+                    }
+                }
+                val mem = configStore.readMemoryMd()
+                val usr = configStore.readUserMd()
+                respond(200, buildJsonObject {
+                    put("ok", true); put("memoryMd", mem); put("memoryChars", mem.length); put("userMd", usr); put("userChars", usr.length)
+                }.toString())
+                return true
+            }
+        }
+        return false
+    }
+}

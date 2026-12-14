@@ -1,0 +1,516 @@
+package dev.tanner.osmat.keepalive
+
+import android.content.Context
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.OutputStream
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Dispatcher for Osmat Android Edge v2.6.5 Session, Detached Run Stream, Active Run Replay,
+ * Steer/Abort, and Interactive HITL Approval routes (`/v1/sessions`, `/v1/runs`, `/v1/approvals`).
+ *
+ * Author: Tanner
+ */
+internal class LoopbackSessionAndRunRoutes(
+    private val context: Context?,
+    private val json: Json,
+    private val configStore: SecureConfigStore,
+    private val agentRunner: OnDeviceAgentRunner,
+    private val runRegistry: AndroidRunRegistry,
+    private val runCounter: AtomicLong,
+    private val onRunWakeAcquire: (() -> Unit)?,
+    private val onRunWakeRelease: (() -> Unit)?,
+    private val onInlineApprovalNeeded: ((approvalId: String, summary: String) -> Unit)? = null,
+) {
+
+    fun tryHandle(
+        sock: Socket,
+        req: LoopbackHttpCodec.ParsedHttpRequest,
+        safeHeaders: Map<String, String>,
+        output: OutputStream,
+        loopbackHost: String,
+        boundPort: Int,
+    ): Boolean {
+        val respond: (Int, String) -> Unit = { status, body ->
+            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort)
+        }
+        val parseBody: () -> JsonObject? = {
+            if (req.body.isBlank()) buildJsonObject {} else json.parseObjectOrNull(req.body)
+        }
+
+        val method = req.method
+        val path = req.path
+
+        when {
+            method == "GET" && path == "/v1/sessions" -> {
+                val list = configStore.listSessions()
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("sessions", buildJsonArray { list.forEach { add(it.toJson()) } })
+                    }.toString(),
+                )
+                return true
+            }
+
+            method == "POST" && path == "/v1/sessions" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val id = body["id"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: body["sessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "sess-${System.currentTimeMillis()}"
+                val title = body["title"].strOrNull()?.trim()?.ifEmpty { "New Session" } ?: "New Session"
+                val modelId = body["modelId"].strOrNull() ?: configStore.getGatewayConfig().defaultModel
+                val saved = configStore.upsertSession(
+                    SecureConfigStore.StoredSessionRecord(
+                        id = id,
+                        title = title,
+                        modelId = modelId,
+                        harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
+                        executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
+                        strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
+                    ),
+                )
+                respond(200, buildJsonObject { put("ok", true); put("session", saved.toJson()) }.toString())
+                return true
+            }
+
+            path.startsWith("/v1/sessions/") -> {
+                return handleSessionSubRoute(method, path, parseBody, respond)
+            }
+
+            method == "POST" && path == "/v1/runs/stream" -> {
+                handleDetachedRunStream(sock, safeHeaders, output, loopbackHost, boundPort, parseBody, respond)
+                return true
+            }
+
+            method == "GET" && path == "/v1/runs/active" -> {
+                val sid = req.query["sessionId"]?.trim()?.takeIf { it.isNotEmpty() }
+                val runsArr = runRegistry.listActiveRuns(sid)
+                val firstActive = runsArr.firstOrNull() ?: JsonNull
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("runs", runsArr)
+                        put("active", firstActive)
+                    }.toString(),
+                )
+                return true
+            }
+
+            path.startsWith("/v1/runs/") -> {
+                return handleRunSubRoute(sock, method, path, req, safeHeaders, output, loopbackHost, boundPort, parseBody, respond)
+            }
+
+            method == "POST" && path.startsWith("/v1/approvals/") -> {
+                val approvalId = LoopbackHttpCodec.decodeUrlPath(path.removePrefix("/v1/approvals/")).trim()
+                if (approvalId.isEmpty() || '/' in approvalId) {
+                    respond(400, """{"ok":false,"error":"invalid_approval_id"}""")
+                    return true
+                }
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val approved = body["approved"].boolOrNull()
+                    ?: (body["decision"].strOrNull()?.equals("approved", ignoreCase = true) == true)
+                val allowInSession = body["allowInSession"].boolOrNull() == true
+                val reason = body["reason"].strOrNull()
+                val res = runRegistry.resolveApproval(approvalId, approved, allowInSession, reason)
+                if (!res.found) {
+                    respond(404, """{"ok":false,"error":"not_found","message":"Approval $approvalId not found."}""")
+                    return true
+                }
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("resumed", true)
+                        res.runId?.let { put("runId", it) }
+                        res.sessionId?.let { put("sessionId", it) }
+                        put(
+                            "approval",
+                            buildJsonObject {
+                                put("approvalId", res.approvalId ?: approvalId)
+                                put("status", if (approved) "approved" else "denied")
+                            },
+                        )
+                    }.toString(),
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun handleSessionSubRoute(
+        method: String,
+        path: String,
+        parseBody: () -> JsonObject?,
+        respond: (Int, String) -> Unit,
+    ): Boolean {
+        val rest = path.removePrefix("/v1/sessions/")
+        val slashIdx = rest.indexOf('/')
+        if (slashIdx < 0) {
+            val sessionId = LoopbackHttpCodec.decodeUrlPath(rest)
+            when (method) {
+                "GET" -> {
+                    val found = configStore.getSession(sessionId)
+                    if (found == null) respond(404, """{"ok":false,"error":"session_not_found"}""")
+                    else respond(200, buildJsonObject { put("ok", true); put("session", found.toJson()) }.toString())
+                    return true
+                }
+                "PATCH" -> {
+                    val body = parseBody() ?: run {
+                        respond(400, """{"ok":false,"error":"invalid_json"}""")
+                        return true
+                    }
+                    val todosList = body["todos"].arrOrNull()?.let(OnDeviceAgentHelpers::toStoredTodos)
+                    val updated = configStore.patchSessionMetadata(
+                        sessionId = sessionId,
+                        title = body["title"].strOrNull(),
+                        pinned = body["pinned"].boolOrNull(),
+                        archived = body["archived"].boolOrNull(),
+                        modelId = body["modelId"].strOrNull(),
+                        harnessMode = body["harnessMode"].strOrNull(),
+                        executionPlane = body["executionPlane"].strOrNull(),
+                        strengthProfile = body["strengthProfile"].strOrNull(),
+                        todos = todosList,
+                    )
+                    respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
+                    return true
+                }
+                "DELETE" -> {
+                    runRegistry.abortSessionRun(sessionId)
+                    val deleted = configStore.deleteSession(sessionId)
+                    respond(200, buildJsonObject { put("ok", true); put("deleted", deleted) }.toString())
+                    return true
+                }
+            }
+            return false
+        }
+
+        val sessionId = LoopbackHttpCodec.decodeUrlPath(rest.substring(0, slashIdx))
+        val subAction = rest.substring(slashIdx + 1)
+        return when {
+            method == "POST" && subAction == "truncate" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val updated = configStore.truncateSession(
+                    sessionId = sessionId,
+                    keepCount = body["keepCount"].intOrNull(),
+                    beforeEntryId = body["beforeEntryId"].strOrNull(),
+                    afterEntryId = body["afterEntryId"].strOrNull(),
+                )
+                if (updated == null) {
+                    respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
+                } else {
+                    respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
+                }
+                true
+            }
+
+            method == "POST" && subAction == "branch" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val entryId = body["entryId"].strOrNull().orEmpty()
+                val newSessionId = body["newSessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                val newTitle = body["newTitle"].strOrNull() ?: body["title"].strOrNull()
+                val branched = configStore.branchSession(sessionId, entryId, newSessionId, newTitle)
+                if (branched == null) {
+                    respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
+                } else {
+                    respond(200, buildJsonObject { put("ok", true); put("session", branched.toJson()) }.toString())
+                }
+                true
+            }
+
+            method == "GET" && subAction == "export" -> {
+                val exported = configStore.exportSessionMarkdown(sessionId)
+                if (exported == null) {
+                    respond(404, """{"ok":false,"error":"session_not_found"}""")
+                } else {
+                    respond(
+                        200,
+                        buildJsonObject {
+                            put("ok", true)
+                            put("markdown", exported.first)
+                            put("filename", exported.second)
+                        }.toString(),
+                    )
+                }
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    private fun handleRunSubRoute(
+        sock: Socket,
+        method: String,
+        path: String,
+        req: LoopbackHttpCodec.ParsedHttpRequest,
+        safeHeaders: Map<String, String>,
+        output: OutputStream,
+        loopbackHost: String,
+        boundPort: Int,
+        parseBody: () -> JsonObject?,
+        respond: (Int, String) -> Unit,
+    ): Boolean {
+        val rest = path.removePrefix("/v1/runs/")
+        val slashIdx = rest.indexOf('/')
+        if (slashIdx <= 0) return false
+        val runId = LoopbackHttpCodec.decodeUrlPath(rest.substring(0, slashIdx)).trim()
+        val subAction = rest.substring(slashIdx + 1)
+
+        return when {
+            method == "GET" && subAction == "events" -> {
+                val afterRaw = req.query["after"]
+                    ?: safeHeaders.entries.firstOrNull { it.key.equals("last-event-id", ignoreCase = true) }?.value
+                val afterSeq = afterRaw?.toLongOrNull() ?: 0L
+                val pendingFrames = ArrayBlockingQueue<AndroidRunRegistry.BufferedRunEvent>(256)
+                val sub = runRegistry.subscribe(runId, afterSeq) { frame ->
+                    if (!pendingFrames.offer(frame)) {
+                        pendingFrames.poll()
+                        pendingFrames.offer(frame)
+                    }
+                }
+                if (!sub.found) {
+                    respond(404, """{"ok":false,"error":"run_not_found","message":"Run not found or expired."}""")
+                    return true
+                }
+                sock.soTimeout = 0
+                LoopbackHttpCodec.writeSseStreamHeaders(
+                    output,
+                    loopbackHost,
+                    boundPort,
+                    extraHeaders = mapOf("X-Osmat-Run-Id" to runId),
+                )
+                streamSubscribedRun(sub, pendingFrames, afterSeq, output)
+                true
+            }
+
+            method == "POST" && subAction == "abort" -> {
+                val (aborted, sid) = runRegistry.abortRun(runId)
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("aborted", aborted)
+                        put("runId", runId)
+                        sid?.let { put("sessionId", it) }
+                    }.toString(),
+                )
+                true
+            }
+
+            method == "POST" && subAction == "steer" -> {
+                val body = parseBody() ?: run {
+                    respond(400, """{"ok":false,"error":"invalid_json"}""")
+                    return true
+                }
+                val text = (body["message"].strOrNull() ?: body["text"].strOrNull()).orEmpty().trim()
+                if (text.isEmpty()) {
+                    respond(400, """{"ok":false,"error":"message_required"}""")
+                    return true
+                }
+                val (queued, count) = runRegistry.enqueueSteer(runId, text)
+                if (!queued) {
+                    respond(404, """{"ok":false,"error":"run_not_active"}""")
+                } else {
+                    respond(200, buildJsonObject { put("ok", true); put("queuedCount", count) }.toString())
+                }
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    private fun handleDetachedRunStream(
+        sock: Socket,
+        safeHeaders: Map<String, String>,
+        output: OutputStream,
+        loopbackHost: String,
+        boundPort: Int,
+        parseBody: () -> JsonObject?,
+        respond: (Int, String) -> Unit,
+    ) {
+        val body = parseBody() ?: run {
+            respond(400, """{"ok":false,"error":"invalid_json"}""")
+            return
+        }
+        val images = OnDeviceAgentHelpers.sanitizeIncomingImages(body["images"].arrOrNull())
+        val rawPrompt = body["prompt"].strOrNull()?.trim().orEmpty()
+        val effectivePrompt = rawPrompt.ifEmpty { if (images.isNotEmpty()) "请分析附带的图片。" else "" }
+        if (effectivePrompt.isEmpty()) {
+            respond(400, """{"ok":false,"error":"prompt_required"}""")
+            return
+        }
+
+        val bearer = safeHeaders.entries.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
+            ?.value?.removePrefix("Bearer ")?.trim()
+            ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
+        val requestedRunId = body["runId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "run-${runCounter.getAndIncrement()}"
+        val sessionId = body["sessionId"].strOrNull()?.trim()?.ifEmpty { "default" } ?: "default"
+        val maxTurns = body["maxTurns"].intOrNull() ?: OnDeviceAgentRunner.DEFAULT_MAX_TURNS
+        val truncateBeforeEntryId = body["truncateBeforeEntryId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto"
+        val permissionPolicy = body["permissionPolicy"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto"
+        val effort = body["effort"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val enableApprovals = body["disableApprovals"].boolOrNull() != true
+        val apiBaseUrl = body["apiBaseUrl"].strOrNull()
+            ?: body["upstreamBaseUrl"].strOrNull()
+            ?: body["magpieBaseUrl"].strOrNull()
+        val apiKey = bearer ?: (body["apiKey"].strOrNull() ?: body["upstreamApiKey"].strOrNull())?.takeUnless {
+            LoopbackHttpSupport.isMaskedSecretPlaceholder(it)
+        }
+        val modelId = body["modelId"].strOrNull() ?: body["model"].strOrNull()
+        val wireProtocol = body["wireProtocol"].strOrNull()
+
+        val params = OnDeviceAgentRunner.AgentRunParams(
+            runId = requestedRunId,
+            sessionId = sessionId,
+            prompt = effectivePrompt,
+            apiBaseUrl = apiBaseUrl,
+            apiKey = apiKey,
+            wireProtocol = wireProtocol,
+            modelId = modelId,
+            maxTurns = maxTurns,
+            images = images,
+            harnessMode = harnessMode,
+            permissionPolicy = permissionPolicy,
+            effort = effort,
+            truncateBeforeEntryId = truncateBeforeEntryId,
+            enableApprovals = enableApprovals,
+        )
+
+        val runId = runRegistry.startDetachedRun(
+            runId = requestedRunId,
+            sessionId = sessionId,
+            onWakeAcquire = onRunWakeAcquire,
+            onWakeRelease = onRunWakeRelease,
+        ) { handle ->
+            val control = OnDeviceAgentRunner.AgentRunControl(
+                isCancelled = { handle.isCancelled() },
+                onAbortableConnection = { hook -> handle.setAbortConnectionHook(hook) },
+                onActiveProcess = { proc -> handle.setActiveProcess(proc) },
+                drainSteer = { handle.drainSteer() },
+                awaitApproval = if (enableApprovals) {
+                    { turn, toolCallId, toolName, input, code, reason, risk ->
+                        handle.awaitApproval(
+                            turn = turn,
+                            toolCallId = toolCallId,
+                            toolName = toolName,
+                            input = input,
+                            code = code,
+                            reason = reason,
+                            risk = risk,
+                            onInlineNotify = { approvalId, summary ->
+                                if (context != null && !OsmatNotificationHelper.isForegroundVisible) {
+                                    onInlineApprovalNeeded?.invoke(approvalId, summary)
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    null
+                },
+            )
+            agentRunner.runStreaming(params, control) { event, dataJson ->
+                handle.publishEvent(event, dataJson)
+            }
+        }
+
+        val pendingFrames = ArrayBlockingQueue<AndroidRunRegistry.BufferedRunEvent>(256)
+        val sub = runRegistry.subscribe(runId, 0L) { frame ->
+            if (!pendingFrames.offer(frame)) {
+                pendingFrames.poll()
+                pendingFrames.offer(frame)
+            }
+        }
+        sock.soTimeout = 0
+        LoopbackHttpCodec.writeSseStreamHeaders(
+            output,
+            loopbackHost,
+            boundPort,
+            extraHeaders = mapOf(
+                "X-Osmat-Run-Id" to runId,
+                "X-Osmat-Session-Id" to sessionId,
+            ),
+        )
+        streamSubscribedRun(sub, pendingFrames, 0L, output)
+    }
+
+    private fun streamSubscribedRun(
+        sub: AndroidRunRegistry.SubscriptionResult,
+        pendingFrames: ArrayBlockingQueue<AndroidRunRegistry.BufferedRunEvent>,
+        afterSeq: Long,
+        output: OutputStream,
+    ) {
+        try {
+            var lastSentSeq = afterSeq
+            var sawTerminal = false
+            for (missed in sub.replay) {
+                if (missed.seq > lastSentSeq) {
+                    LoopbackHttpCodec.writeSseEventWithId(output, missed.seq, missed.event, missed.dataJson)
+                    lastSentSeq = missed.seq
+                    if (isTerminalEvent(missed.event)) sawTerminal = true
+                }
+            }
+            if (sub.finished || sawTerminal) return
+
+            while (true) {
+                val first = pendingFrames.poll(15, TimeUnit.SECONDS)
+                if (first == null) {
+                    output.write(SSE_PING_BYTES)
+                    output.flush()
+                    continue
+                }
+                if (first.seq > lastSentSeq) {
+                    LoopbackHttpCodec.writeSseEventWithId(output, first.seq, first.event, first.dataJson)
+                    lastSentSeq = first.seq
+                    if (isTerminalEvent(first.event)) return
+                }
+                while (true) {
+                    val next = pendingFrames.poll() ?: break
+                    if (next.seq > lastSentSeq) {
+                        LoopbackHttpCodec.writeSseEventWithId(output, next.seq, next.event, next.dataJson)
+                        lastSentSeq = next.seq
+                        if (isTerminalEvent(next.event)) return
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Detached subscriber disconnected; background Agent coroutine continues running undisturbed.
+        } finally {
+            sub.unsubscribe()
+        }
+    }
+
+    private fun isTerminalEvent(event: String): Boolean = event == "run_done" || event == "run_error"
+
+    companion object {
+        private val SSE_PING_BYTES = ": ping\n\n".toByteArray(StandardCharsets.UTF_8)
+    }
+}

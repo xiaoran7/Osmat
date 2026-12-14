@@ -1,0 +1,375 @@
+package dev.tanner.osmat.agenthub
+
+import dev.tanner.osmat.keepalive.PhoneDirectWireClient
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.UUID
+
+/**
+ * Phone -> PC AgentHub protocol adapter for [AndroidCrossDeviceBridge]:
+ * `pc_list_devices`, `pc_control` (`system_status`, `dispatch_session`, `remote_control_info`),
+ * `/v1/cross-device/peers`, and runner-backed Remote Control session resolution.
+ *
+ * Author: Tanner
+ */
+internal class AndroidCrossDevicePcClient(
+    private val agentHubClient: AgentHubGatewayClient,
+    private val json: Json,
+    private val getConfig: () -> AndroidCrossDeviceBridge.CrossDeviceConfig,
+) {
+
+    fun buildPcControlToolSpecs(): List<PhoneDirectWireClient.AgentToolSpec> {
+        if (!getConfig().enablePcControlTools) return emptyList()
+        return listOf(
+            buildToolSpec(
+                name = "pc_list_devices",
+                desc = "List same-account online PCs running Osmat / osmat-runner, including workspaces and active sessions.",
+                props = emptyMap(),
+                required = emptyList(),
+            ),
+            buildToolSpec(
+                name = "pc_control",
+                desc = "Inspect hardware/activity status, resolve Remote Control info, or dispatch a session prompt to a same-account online PC.",
+                props = mapOf(
+                    "runnerId" to ("string" to "Target PC runnerId from pc_list_devices"),
+                    "action" to ("string" to "system_status | dispatch_session | remote_control_info"),
+                    "prompt" to ("string" to "Task prompt when action=dispatch_session"),
+                    "hubSessionId" to ("string" to "Optional existing hubSessionId to continue via send_prompt"),
+                    "workspacePath" to ("string" to "Target PC ws-* workspace ID or label when creating a new session"),
+                    "agent" to ("string" to "Optional PC engine: codex, claude, or osmat"),
+                ),
+                required = listOf("runnerId", "action"),
+            ),
+        )
+    }
+
+    fun executePcTool(name: String, args: JsonObject): Pair<Boolean, String>? {
+        if (name != "pc_list_devices" && name != "pc_control") return null
+        if (!getConfig().enablePcControlTools) {
+            return false to """{"ok":false,"code":"CROSS_DEVICE_TOOL_DISABLED","message":"PC control tools are disabled in Settings."}"""
+        }
+        if (name == "pc_list_devices") {
+            val res = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null)
+            return res.ok to res.bodyJson.take(12_000)
+        }
+        val runnerId = (args["runnerId"] ?: args["runner_id"]).asStringOrNull()?.trim().orEmpty()
+        val action = args["action"].asStringOrNull()?.trim().orEmpty().ifEmpty { "system_status" }
+        if (runnerId.isEmpty()) {
+            return false to """{"ok":false,"code":"MISSING_RUNNER_ID","message":"runnerId is required. Call pc_list_devices first."}"""
+        }
+        val encoded = MobileNodeRelayWorker.encodeSegment(runnerId)
+        return when (action) {
+            "system_status" -> executeSystemStatus(encoded)
+            "remote_control_info" -> {
+                val plan = resolveRemoteControlSession(runnerId, runnerId)
+                (plan["ok"].asBooleanOrNull() == true) to plan.toString()
+            }
+            "dispatch_session" -> executeDispatchSession(runnerId, encoded, args)
+            else -> false to """{"ok":false,"code":"UNSUPPORTED_ACTION","message":"Unsupported pc_control action: $action"}"""
+        }
+    }
+
+    private fun executeSystemStatus(encodedRunnerId: String): Pair<Boolean, String> {
+        val res = agentHubClient.proxyJson("GET", "/v3/remote/runners/$encodedRunnerId/system", null)
+        if (res.status == 404 || res.status == 501) {
+            return false to """{"ok":false,"code":"UNSUPPORTED_GATEWAY_FEATURE","message":"Target runner or gateway does not support /v3/remote/runners/:id/system telemetry."}"""
+        }
+        if (!res.ok) {
+            return false to res.bodyJson.take(12_000)
+        }
+        val unwrapped = runCatching {
+            val root = json.parseToJsonElement(res.bodyJson).asJsonObjectOrNull() ?: return@runCatching null
+            root["system"].asJsonObjectOrNull()
+                ?: root["snapshot"].asJsonObjectOrNull()
+                ?: root
+        }.getOrNull()
+        return true to (unwrapped?.toString() ?: res.bodyJson).take(12_000)
+    }
+
+    private fun executeDispatchSession(
+        runnerId: String,
+        encodedRunnerId: String,
+        args: JsonObject,
+    ): Pair<Boolean, String> {
+        val prompt = args["prompt"].asStringOrNull()?.trim().orEmpty()
+        if (prompt.isEmpty()) {
+            return false to """{"ok":false,"code":"PROMPT_REQUIRED","message":"prompt is required for dispatch_session."}"""
+        }
+        val existingHubId = (args["hubSessionId"] ?: args["hub_session_id"]).asStringOrNull()?.trim().orEmpty()
+        val requestedWs = (args["workspacePath"] ?: args["workspace_path"]).asStringOrNull()?.trim().orEmpty()
+        val agentType = (args["agent"] ?: args["agentType"] ?: args["agent_type"])
+            .asStringOrNull()?.trim().orEmpty().ifEmpty { "codex" }
+
+        val snapRes = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null)
+        if (!snapRes.ok) return false to snapRes.bodyJson.take(12_000)
+        val snapRoot = runCatching { json.parseToJsonElement(snapRes.bodyJson).asJsonObjectOrNull() }.getOrNull()
+            ?: return false to """{"ok":false,"code":"INVALID_SESSIONS_SNAPSHOT","message":"Malformed /v3/remote/sessions response."}"""
+
+        val targetRunner = snapRoot["runners"].asJsonArrayOrNull().orEmpty().firstNotNullOfOrNull { elem ->
+            val ro = elem.asJsonObjectOrNull() ?: return@firstNotNullOfOrNull null
+            val rid = ro["runner_id"].asStringOrNull() ?: ro["id"].asStringOrNull()
+            if (rid == runnerId) ro else null
+        }
+        if (targetRunner == null || targetRunner["online"].asBooleanOrNull() != true) {
+            return false to """{"ok":false,"code":"RUNNER_OFFLINE","message":"Target PC '$runnerId' is offline or unreachable."}"""
+        }
+
+        val hello = targetRunner["hello"].asJsonObjectOrNull()
+        val sessionHostGen = if (existingHubId.isNotEmpty()) {
+            snapRoot["sessions"].asJsonArrayOrNull().orEmpty().firstNotNullOfOrNull { elem ->
+                val so = elem.asJsonObjectOrNull() ?: return@firstNotNullOfOrNull null
+                val binding = so["binding"].asJsonObjectOrNull()
+                val sid = binding?.get("hub_session_id").asStringOrNull()
+                    ?: so["hub_session_id"].asStringOrNull()
+                    ?: so["hubSessionId"].asStringOrNull()
+                if (sid == existingHubId) {
+                    binding?.get("host_generation").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: so["host_generation"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        val hostGen = hello?.get("host_generation").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: targetRunner["host_generation"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: targetRunner["hostGeneration"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: sessionHostGen
+            ?: return false to """{"ok":false,"code":"MISSING_HOST_GENERATION","message":"Runner '$runnerId' did not advertise host_generation in hello."}"""
+
+        val cmdId = "mob-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(6)}"
+        val cmdBody = if (existingHubId.isNotEmpty()) {
+            buildJsonObject {
+                put("client_cmd_id", cmdId)
+                put("hub_session_id", existingHubId)
+                put("host_generation", hostGen)
+                put(
+                    "command",
+                    buildJsonObject {
+                        put("action", "send_prompt")
+                        put("text", prompt)
+                        put("acquire_control", true)
+                    },
+                )
+            }.toString()
+        } else {
+            val rawWorkspaces = (hello?.get("workspaces").asJsonArrayOrNull()
+                ?: targetRunner["workspaces"].asJsonArrayOrNull())
+                .orEmpty()
+                .mapNotNull { it.asStringOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+            val wsIds = rawWorkspaces.filter { it.startsWith("ws-") }
+            if (wsIds.isEmpty()) {
+                return false to """{"ok":false,"code":"NO_AUTHORIZED_WORKSPACE","message":"Runner '$runnerId' has no authorized ws-* workspace in hello.workspaces."}"""
+            }
+            val labels = hello?.get("workspace_labels").asJsonObjectOrNull()
+            val resolvedWsId = when {
+                requestedWs.isEmpty() || requestedWs == "." -> wsIds.first()
+                requestedWs in wsIds -> requestedWs
+                else -> wsIds.firstOrNull { wsId ->
+                    val label = labels?.get(wsId).asStringOrNull()?.trim()
+                    label != null && label.equals(requestedWs, ignoreCase = true)
+                }
+            } ?: return false to """{"ok":false,"code":"INVALID_WORKSPACE","message":"Requested workspace '$requestedWs' is not an authorized ws-* workspace on runner '$runnerId'."}"""
+
+            buildJsonObject {
+                put("client_cmd_id", cmdId)
+                put("hub_session_id", "osmat-mob-${System.currentTimeMillis()}")
+                put("host_generation", hostGen)
+                put(
+                    "command",
+                    buildJsonObject {
+                        put("action", "connect")
+                        put("mode", "create")
+                        put("workspace_path", resolvedWsId)
+                        put("agent_type", agentType)
+                        put("initial_prompt", buildJsonObject { put("text", prompt) })
+                    },
+                )
+            }.toString()
+        }
+
+        val res = agentHubClient.proxyJson("POST", "/v3/remote/runners/$encodedRunnerId/commands", cmdBody)
+        return res.ok to res.bodyJson.take(12_000)
+    }
+
+    fun resolveRemoteControlSession(runnerId: String, deviceName: String): JsonObject {
+        val cleanId = runnerId.trim()
+        val displayName = deviceName.ifBlank { cleanId }
+        if (!getConfig().reuseRunnerForRemoteControl) {
+            return buildJsonObject {
+                put("ok", false)
+                put("source", "manual")
+                put("runnerId", cleanId)
+                put("deviceName", displayName)
+                put("deviceCode", "")
+                put("tailnetCoordUrl", "")
+                put("tailnetRelayUrl", "")
+                put("publicCoordUrl", "")
+                put("publicRelayUrl", "")
+                put("hostRunning", false)
+                put("requiresPin", true)
+            }
+        }
+
+        var deviceCode = ""
+        var tailnetCoord = ""
+        var tailnetRelay = ""
+        var publicCoord = ""
+        var publicRelay = ""
+        var hostRunning = false
+        var source = "manual"
+
+        fun ingestUrl(raw: String?, isRelay: Boolean, expectedTailnet: Boolean? = null) {
+            val sanitized = CrossDeviceUrlSanitizer.sanitizeUrl(raw, isRelay) ?: return
+            if (expectedTailnet != null && sanitized.isTailnetOrPrivate != expectedTailnet) return
+            if (sanitized.isTailnetOrPrivate) {
+                if (isRelay && tailnetRelay.isEmpty()) tailnetRelay = sanitized.url
+                if (!isRelay && tailnetCoord.isEmpty()) tailnetCoord = sanitized.url
+            } else {
+                if (isRelay && publicRelay.isEmpty()) publicRelay = sanitized.url
+                if (!isRelay && publicCoord.isEmpty()) publicCoord = sanitized.url
+            }
+        }
+
+        if (cleanId.isNotEmpty()) {
+            val encoded = MobileNodeRelayWorker.encodeSegment(cleanId)
+            val rcRes = agentHubClient.proxyJson("POST", "/v3/remote/runners/$encoded/remote-control/session", "{}")
+            if (rcRes.ok) {
+                source = "osmat-runner"
+                runCatching {
+                    val obj = json.parseToJsonElement(rcRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching
+                    deviceCode = (obj["device_code"].asStringOrNull()
+                        ?: obj["deviceCode"].asStringOrNull().orEmpty()).filter { it.isDigit() }.take(9)
+                    ingestUrl(obj["tailnet_coord_url"].asStringOrNull(), isRelay = false, expectedTailnet = true)
+                    ingestUrl(obj["tailnet_relay_url"].asStringOrNull(), isRelay = true, expectedTailnet = true)
+                    ingestUrl(obj["public_coord_url"].asStringOrNull(), isRelay = false, expectedTailnet = false)
+                    ingestUrl(obj["public_relay_url"].asStringOrNull(), isRelay = true, expectedTailnet = false)
+                    ingestUrl(obj["coord_url"].asStringOrNull() ?: obj["coordUrl"].asStringOrNull(), isRelay = false)
+                    ingestUrl(obj["relay_url"].asStringOrNull() ?: obj["relayUrl"].asStringOrNull(), isRelay = true)
+                    hostRunning = obj["host_running"].asBooleanOrNull() != false
+                }
+            } else {
+                val sysRes = agentHubClient.proxyJson("GET", "/v3/remote/runners/$encoded/system", null)
+                if (sysRes.ok) {
+                    runCatching {
+                        val root = json.parseToJsonElement(sysRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching
+                        val snap = root["system"].asJsonObjectOrNull()
+                            ?: root["snapshot"].asJsonObjectOrNull()
+                            ?: root
+                        val openuu = snap["remoteDesktop"].asJsonObjectOrNull()?.get("openuu").asJsonObjectOrNull()
+                        if (openuu != null) {
+                            source = "osmat-runner"
+                            hostRunning = openuu["running"].asBooleanOrNull() == true
+                            deviceCode = openuu["deviceCode"].asStringOrNull().orEmpty().filter { it.isDigit() }.take(9)
+                            ingestUrl(openuu["coordUrl"].asStringOrNull(), isRelay = false)
+                            ingestUrl(openuu["relayUrl"].asStringOrNull(), isRelay = true)
+                        }
+                    }
+                }
+            }
+        }
+
+        val ok = deviceCode.isNotEmpty() || tailnetCoord.isNotEmpty() || publicCoord.isNotEmpty()
+        return buildJsonObject {
+            put("ok", ok)
+            put("source", source)
+            put("runnerId", cleanId)
+            put("deviceName", displayName)
+            put("deviceCode", deviceCode)
+            put("tailnetCoordUrl", tailnetCoord)
+            put("tailnetRelayUrl", tailnetRelay)
+            put("publicCoordUrl", publicCoord)
+            put("publicRelayUrl", publicRelay)
+            put("hostRunning", hostRunning)
+            put("requiresPin", true)
+        }
+    }
+
+    fun buildPeersResponseJson(): String {
+        val sessRes = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null)
+        val pcs = runCatching {
+            val root = json.parseToJsonElement(sessRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching buildJsonArray {}
+            buildJsonArray {
+                root["runners"].asJsonArrayOrNull()?.forEach { elem ->
+                    val r = elem.asJsonObjectOrNull() ?: return@forEach
+                    val id = r["runner_id"].asStringOrNull() ?: r["id"].asStringOrNull() ?: return@forEach
+                    val hello = r["hello"].asJsonObjectOrNull()
+                    val name = hello?.get("device_name").asStringOrNull()?.takeIf { it.isNotBlank() }
+                        ?: hello?.get("deviceName").asStringOrNull()?.takeIf { it.isNotBlank() }
+                        ?: r["device_name"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                        ?: r["deviceName"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                        ?: id
+                    val workspaces = hello?.get("workspaces").asJsonArrayOrNull()
+                        ?: r["workspaces"].asJsonArrayOrNull()
+                    add(buildJsonObject {
+                        put("id", id)
+                        put("kind", "pc")
+                        put("name", name)
+                        put("online", r["online"].asBooleanOrNull() == true)
+                        put("transport", "platform-runner")
+                        if (workspaces != null) put("workspaces", workspaces)
+                    })
+                }
+            }
+        }.getOrDefault(buildJsonArray {})
+
+        val phones = runCatching {
+            val mobileRes = agentHubClient.proxyJson("GET", "/v3/remote/mobile-nodes", null)
+            if (!mobileRes.ok) return@runCatching buildJsonArray {}
+            val root = json.parseToJsonElement(mobileRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching buildJsonArray {}
+            val nodes = root["nodes"].asJsonArrayOrNull() ?: root["phones"].asJsonArrayOrNull()
+            buildJsonArray {
+                nodes?.forEach { elem ->
+                    val n = elem.asJsonObjectOrNull() ?: return@forEach
+                    val id = n["node_id"].asStringOrNull() ?: n["id"].asStringOrNull() ?: return@forEach
+                    val name = n["device_name"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                        ?: n["name"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                        ?: id
+                    add(buildJsonObject {
+                        put("id", id)
+                        put("kind", "phone")
+                        put("name", name)
+                        put("online", n["online"].asBooleanOrNull() == true)
+                        put("transport", "platform-mobile-node")
+                        n["capabilities"].asJsonArrayOrNull()?.let { put("capabilities", it) }
+                    })
+                }
+            }
+        }.getOrDefault(buildJsonArray {})
+
+        return buildJsonObject {
+            put("ok", true)
+            put("pcs", pcs)
+            put("phones", phones)
+        }.toString()
+    }
+
+    private fun buildToolSpec(
+        name: String,
+        desc: String,
+        props: Map<String, Pair<String, String>>,
+        required: List<String>,
+    ): PhoneDirectWireClient.AgentToolSpec = PhoneDirectWireClient.AgentToolSpec(
+        name = name,
+        description = desc,
+        inputSchema = buildJsonObject {
+            put("type", "object")
+            put("properties", buildJsonObject {
+                for ((k, v) in props) {
+                    put(k, buildJsonObject {
+                        put("type", v.first)
+                        put("description", v.second)
+                    })
+                }
+            })
+            if (required.isNotEmpty()) {
+                put("required", buildJsonArray { required.forEach { add(JsonPrimitive(it)) } })
+            }
+        },
+    )
+}

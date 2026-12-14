@@ -1,0 +1,662 @@
+/**
+ * Osmat v2.4.4 — Inline GFM Renderer, Safe Links, Clipboard & Memoized Block Elements (`MarkdownCodeAndBlocks.tsx`).
+ * - Blocks protocol-relative `//host` & `/\host` + dangerous schemes (`file:`, `javascript:`, `data:`, `vbscript:`)
+ * - Prevents nested `<a>` inside Markdown link labels (`inLink` guard)
+ * - Syncs per-block code wrap toggle cleanly with `:root[data-wrap-code]` without `!important` deadlocks
+ * Author: Tanner
+ */
+import { memo, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useI18n } from '../i18n/messages';
+import {
+  EXTENDED_LANG_LABELS,
+  MarkdownSafeImage,
+  highlightCodeTokens,
+  isGfmSeparatorRow,
+  parseColumnAlign,
+  renderNestedListTree,
+  splitMarkdownBlocks,
+  splitTableCells,
+} from './MarkdownExtras';
+import {
+  extractDisplayMathBody,
+  INLINE_MATH_TOKEN_SOURCE,
+  MathFormula,
+} from './MarkdownMath';
+
+interface AndroidClipboardWindow {
+  OsmatAndroidBridge?: {
+    copyToClipboard?: (label: string, text: string) => boolean;
+    performHaptic?: (kind: string) => void;
+  };
+}
+
+export async function copyTextUniversal(text: string, label = 'Osmat'): Promise<boolean> {
+  if (!text) return false;
+  try {
+    const bridge = (window as unknown as AndroidClipboardWindow).OsmatAndroidBridge;
+    if (bridge?.copyToClipboard && bridge.copyToClipboard(label, text)) {
+      bridge.performHaptic?.('confirm');
+      return true;
+    }
+  } catch { /* fall through */ }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+const ALERT_META: Record<string, { zh: string; en: string; tone: 'note' | 'tip' | 'important' | 'warning' | 'caution' }> = {
+  NOTE: { zh: '说明', en: 'Note', tone: 'note' },
+  TIP: { zh: '实用建议', en: 'Tip', tone: 'tip' },
+  IMPORTANT: { zh: '关键提示', en: 'Important', tone: 'important' },
+  WARNING: { zh: '注意事项', en: 'Warning', tone: 'warning' },
+  CAUTION: { zh: '高风险操作', en: 'Caution', tone: 'caution' },
+};
+
+const FIND_REGEX_CACHE = new Map<string, { re: RegExp; lower: string }>();
+
+function getFindMatcher(q: string): { re: RegExp; lower: string } {
+  let cached = FIND_REGEX_CACHE.get(q);
+  if (!cached) {
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cached = { re: new RegExp(`(${escaped})`, 'gi'), lower: q.toLowerCase() };
+    if (FIND_REGEX_CACHE.size >= 16) {
+      const oldest = FIND_REGEX_CACHE.keys().next().value;
+      if (oldest !== undefined) FIND_REGEX_CACHE.delete(oldest);
+    }
+    FIND_REGEX_CACHE.set(q, cached);
+  }
+  return cached;
+}
+
+export function highlightFind(text: string, query: string, keyBase: string): ReactNode {
+  const q = query.trim();
+  if (!q || !text) return text;
+  const { re, lower } = getFindMatcher(q);
+  return text.split(re).map((part, idx) =>
+    part.toLowerCase() === lower
+      ? <mark key={`${keyBase}-m-${idx}`} className="chat-find-mark">{part}</mark>
+      : part,
+  );
+}
+
+export function isSafeHref(rawHref: string): boolean {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return false;
+  if (/^(?:javascript|vbscript|data|file):/i.test(trimmed)) return false;
+  return /^(https?:\/\/|mailto:|\/(?!\/|\\)|#)/i.test(trimmed);
+}
+
+export function isSafeImageSrc(rawSrc: string): boolean {
+  const trimmed = rawSrc.trim();
+  if (!isSafeHref(trimmed)) return false;
+  return /^(https?:\/\/|\/(?!\/|\\))/i.test(trimmed);
+}
+
+const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
+const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
+const INLINE_SPAN_ATOM = '(?:`[^`\\n]+`|\\\\.|[^*\\n])';
+const INLINE_UNDERSCORE_ATOM = '(?:`[^`\\n]+`|\\\\.|[^_\\n])';
+
+const INLINE_TOKEN_SOURCE = [
+  '(`{2,})([^\\n]+?)\\1',
+  '`[^`\\n]+`',
+  '\\\\([\\\\`*_\\[\\]{}()#+\\-.!~|$<>])',
+  INLINE_MATH_TOKEN_SOURCE,
+  '<br\\s*\\/?>',
+  '<kbd>([^<\\n]+?)<\\/kbd>',
+  '<sup>([^<\\n]+?)<\\/sup>',
+  '<sub>([^<\\n]+?)<\\/sub>',
+  MD_IMAGE_TOKEN_SOURCE,
+  `\\*\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*\\*`,
+  `(?<![A-Za-z0-9_])___${INLINE_UNDERSCORE_ATOM}+?___(?![A-Za-z0-9_])`,
+  `\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*`,
+  `(?<![A-Za-z0-9_])__${INLINE_UNDERSCORE_ATOM}+?__(?![A-Za-z0-9_])`,
+  '~~(?:`[^`\\n]+`|\\\\.|[^~\\n])+?~~',
+  '==(?:`[^`\\n]+`|\\\\.|[^=\\n])+?==',
+  MD_LINK_TOKEN_SOURCE,
+  '<((?:https?:\\/\\/|mailto:)[^\\s<>]+)>',
+  `(?<!\\*)\\*(?!\\s)${INLINE_SPAN_ATOM}+?(?<!\\s)\\*(?!\\*)`,
+  `(?<![A-Za-z0-9_])_(?!\\s)${INLINE_UNDERSCORE_ATOM}+?(?<!\\s)_(?![A-Za-z0-9_])`,
+  '\\bhttps?:\\/\\/[^\\s<>()]+(?:\\([^\\s<>()]*\\)|[^\\s<>().,!?;:\'"\\]}])',
+].join('|');
+
+const INLINE_TOKEN_POOL: readonly RegExp[] = [
+  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
+  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
+  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
+  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
+];
+
+const FILE_BADGE_RE = /^(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?$/;
+
+export function renderInlineMarkdown(
+  text: string,
+  findQuery: string,
+  keyPrefix: string,
+  depth = 0,
+  inLink = false,
+): ReactNode {
+  if (!text) return null;
+  if (depth > 3) return highlightFind(text, findQuery, keyPrefix);
+
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  const regex = INLINE_TOKEN_POOL[depth]!;
+  regex.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let seq = 0;
+
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      const plain = text.slice(lastIndex, match.index);
+      const k = `${keyPrefix}-t-${seq++}`;
+      nodes.push(findQuery ? <span key={k}>{highlightFind(plain, findQuery, `${k}-f`)}</span> : plain);
+    }
+    const raw = match[0];
+    if (match[1] && match[2] !== undefined) {
+      let inner = match[2];
+      if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^\s]/.test(inner)) {
+        inner = inner.slice(1, -1);
+      }
+      const isPath = FILE_BADGE_RE.test(inner);
+      nodes.push(
+        <code key={`${keyPrefix}-cm-${seq++}`} className={isPath ? 'md-inline-code md-path-pill' : 'md-inline-code'}>
+          {highlightFind(inner, findQuery, `${keyPrefix}-cmf-${seq}`)}
+        </code>,
+      );
+    } else if (raw.startsWith('`') && raw.endsWith('`') && raw.length >= 2) {
+      const inner = raw.slice(1, -1);
+      const isPath = FILE_BADGE_RE.test(inner);
+      nodes.push(
+        <code key={`${keyPrefix}-c-${seq++}`} className={isPath ? 'md-inline-code md-path-pill' : 'md-inline-code'}>
+          {highlightFind(inner, findQuery, `${keyPrefix}-cf-${seq}`)}
+        </code>,
+      );
+    } else if (match[3] !== undefined) {
+      const escapedChar = match[3];
+      const k = `${keyPrefix}-esc-${seq++}`;
+      nodes.push(findQuery ? <span key={k}>{highlightFind(escapedChar, findQuery, `${k}-f`)}</span> : escapedChar);
+    } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length >= 3) {
+      const tex = raw.slice(1, -1).trim();
+      if (tex && !/^\d[\d,.\s]*$/.test(tex)) {
+        nodes.push(<MathFormula key={`${keyPrefix}-math-${seq++}`} tex={tex} />);
+      } else {
+        const k = `${keyPrefix}-mt-${seq++}`;
+        nodes.push(findQuery ? <span key={k}>{highlightFind(raw, findQuery, `${k}-f`)}</span> : raw);
+      }
+    } else if (/^<br\s*\/?>$/i.test(raw)) {
+      nodes.push(<br key={`${keyPrefix}-br-${seq++}`} />);
+    } else if (match[4] !== undefined) {
+      nodes.push(<kbd key={`${keyPrefix}-kbd-${seq++}`} className="md-kbd">{highlightFind(match[4], findQuery, `${keyPrefix}-kbdf-${seq}`)}</kbd>);
+    } else if (match[5] !== undefined) {
+      nodes.push(<sup key={`${keyPrefix}-sup-${seq++}`}>{renderInlineMarkdown(match[5], findQuery, `${keyPrefix}-supi-${seq}`, depth + 1, inLink)}</sup>);
+    } else if (match[6] !== undefined) {
+      nodes.push(<sub key={`${keyPrefix}-sub-${seq++}`}>{renderInlineMarkdown(match[6], findQuery, `${keyPrefix}-subi-${seq}`, depth + 1, inLink)}</sub>);
+    } else if (raw.startsWith('![') && match[8]) {
+      const alt = match[7] ?? '';
+      const src = match[8];
+      if (isSafeImageSrc(src)) {
+        nodes.push(<MarkdownSafeImage key={`${keyPrefix}-img-${seq++}`} src={src} alt={alt} />);
+      } else {
+        nodes.push(<span key={`${keyPrefix}-imgs-${seq++}`}>{alt || src}</span>);
+      }
+    } else if ((raw.startsWith('***') && raw.endsWith('***') && raw.length >= 6) || (raw.startsWith('___') && raw.endsWith('___') && raw.length >= 6)) {
+      nodes.push(
+        <strong key={`${keyPrefix}-bi-${seq++}`}>
+          <em>{renderInlineMarkdown(raw.slice(3, -3), findQuery, `${keyPrefix}-bii-${seq}`, depth + 1, inLink)}</em>
+        </strong>,
+      );
+    } else if ((raw.startsWith('**') && raw.endsWith('**') && raw.length >= 4) || (raw.startsWith('__') && raw.endsWith('__') && raw.length >= 4)) {
+      nodes.push(
+        <strong key={`${keyPrefix}-b-${seq++}`}>
+          {renderInlineMarkdown(raw.slice(2, -2), findQuery, `${keyPrefix}-bi-${seq}`, depth + 1, inLink)}
+        </strong>,
+      );
+    } else if (raw.startsWith('~~') && raw.endsWith('~~') && raw.length >= 4) {
+      nodes.push(
+        <del key={`${keyPrefix}-d-${seq++}`}>
+          {renderInlineMarkdown(raw.slice(2, -2), findQuery, `${keyPrefix}-di-${seq}`, depth + 1, inLink)}
+        </del>,
+      );
+    } else if (raw.startsWith('==') && raw.endsWith('==') && raw.length >= 4) {
+      nodes.push(
+        <mark key={`${keyPrefix}-mk-${seq++}`} className="md-mark">
+          {renderInlineMarkdown(raw.slice(2, -2), findQuery, `${keyPrefix}-mki-${seq}`, depth + 1, inLink)}
+        </mark>,
+      );
+    } else if (raw.startsWith('[') && match[9] && match[10]) {
+      const label = match[9];
+      const href = match[10];
+      if (!inLink && isSafeHref(href)) {
+        nodes.push(
+          <a key={`${keyPrefix}-a-${seq++}`} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
+            {renderInlineMarkdown(label, findQuery, `${keyPrefix}-ai-${seq}`, depth + 1, true)}
+          </a>,
+        );
+      } else {
+        nodes.push(
+          <span key={`${keyPrefix}-as-${seq++}`}>
+            {renderInlineMarkdown(label, findQuery, `${keyPrefix}-asf-${seq}`, depth + 1, inLink)}
+          </span>,
+        );
+      }
+    } else if (match[11]) {
+      const href = match[11];
+      const label = href.replace(/^mailto:/i, '');
+      if (!inLink && isSafeHref(href)) {
+        nodes.push(
+          <a key={`${keyPrefix}-al-${seq++}`} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
+            {highlightFind(label, findQuery, `${keyPrefix}-alf-${seq}`)}
+          </a>,
+        );
+      } else {
+        nodes.push(<span key={`${keyPrefix}-als-${seq++}`}>{highlightFind(label, findQuery, `${keyPrefix}-alsf-${seq}`)}</span>);
+      }
+    } else if ((raw.startsWith('*') && raw.endsWith('*') && raw.length >= 3) || (raw.startsWith('_') && raw.endsWith('_') && raw.length >= 3)) {
+      nodes.push(
+        <em key={`${keyPrefix}-i-${seq++}`}>
+          {renderInlineMarkdown(raw.slice(1, -1), findQuery, `${keyPrefix}-ii-${seq}`, depth + 1, inLink)}
+        </em>,
+      );
+    } else if (/^https?:\/\//i.test(raw)) {
+      if (!inLink && isSafeHref(raw)) {
+        nodes.push(
+          <a key={`${keyPrefix}-u-${seq++}`} href={raw} target="_blank" rel="noopener noreferrer" className="md-link">
+            {highlightFind(raw, findQuery, `${keyPrefix}-uf-${seq}`)}
+          </a>,
+        );
+      } else {
+        nodes.push(<span key={`${keyPrefix}-us-${seq++}`}>{highlightFind(raw, findQuery, `${keyPrefix}-usf-${seq}`)}</span>);
+      }
+    } else {
+      nodes.push(<span key={`${keyPrefix}-r-${seq++}`}>{highlightFind(raw, findQuery, `${keyPrefix}-rf-${seq}`)}</span>);
+    }
+    lastIndex = regex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    const tail = text.slice(lastIndex);
+    const k = `${keyPrefix}-tail-${seq}`;
+    nodes.push(findQuery ? <span key={k}>{highlightFind(tail, findQuery, `${k}-f`)}</span> : tail);
+  }
+  return nodes;
+}
+
+/* Shared singleton observer for `:root[data-wrap-code]` */
+const wrapSubscribers = new Set<() => void>();
+let wrapObserver: MutationObserver | null = null;
+
+function subscribeGlobalWrapCode(cb: () => void): () => void {
+  wrapSubscribers.add(cb);
+  if (!wrapObserver && typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
+    wrapObserver = new MutationObserver(() => {
+      for (const fn of wrapSubscribers) fn();
+    });
+    wrapObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-wrap-code'],
+    });
+  }
+  return () => {
+    wrapSubscribers.delete(cb);
+    if (wrapSubscribers.size === 0 && wrapObserver) {
+      wrapObserver.disconnect();
+      wrapObserver = null;
+    }
+  };
+}
+
+function getGlobalWrapCodeSnapshot(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.dataset?.wrapCode === 'true';
+}
+
+function useGlobalWrapCode(): boolean {
+  return useSyncExternalStore(subscribeGlobalWrapCode, getGlobalWrapCodeSnapshot, () => false);
+}
+
+function countLinesFast(text: string): number {
+  if (!text) return 1;
+  let count = 1;
+  let idx = text.indexOf('\n');
+  while (idx !== -1) {
+    count += 1;
+    idx = text.indexOf('\n', idx + 1);
+  }
+  return count;
+}
+
+export const FencedCodeBlock = memo(function FencedCodeBlock({
+  lang,
+  code,
+  unclosed,
+  findQuery,
+}: {
+  lang: string;
+  code: string;
+  unclosed: boolean;
+  findQuery: string;
+}) {
+  const { locale, t } = useI18n();
+  const globalWrap = useGlobalWrapCode();
+  const [copied, setCopied] = useState(false);
+  const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    setWrapOverride(null);
+  }, [globalWrap]);
+
+  const wrapped = wrapOverride ?? globalWrap;
+  const cleanLang = lang.trim().toLowerCase().split(/\s+/)[0] ?? '';
+  const displayLang = EXTENDED_LANG_LABELS[cleanLang] ?? (cleanLang || (locale === 'en' ? 'Text' : '文本'));
+  const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
+  const diffLines = useMemo(() => (isDiff ? code.split('\n') : null), [isDiff, code]);
+  const highlightedNodes = useMemo(
+    () => (!isDiff && !findQuery ? highlightCodeTokens(code, cleanLang) : null),
+    [isDiff, findQuery, code, cleanLang],
+  );
+  const lineCount = diffLines ? diffLines.length : countLinesFast(code);
+  const [expandedLong, setExpandedLong] = useState(false);
+  const isLongCode = !unclosed && lineCount > 36;
+  const linesLabel =
+    locale === 'en'
+      ? `${lineCount} line${lineCount === 1 ? '' : 's'}${unclosed ? ' · streaming…' : ''}`
+      : `${lineCount} 行${unclosed ? ' · 生成中…' : ''}`;
+
+  return (
+    <div className={`md-code-card${wrapped ? ' is-wrapped' : ''}${expandedLong ? ' is-expanded' : ''}`}>
+      <div className="md-code-head">
+        <span className="md-code-meta">
+          <span className="md-code-lang">{displayLang}</span>
+          <span className="md-code-lines tabular">{linesLabel}</span>
+        </span>
+        <span className="md-code-actions">
+          {isLongCode ? (
+            <button
+              type="button"
+              className="remote-card-mini-copy"
+              aria-expanded={expandedLong}
+              onClick={() => setExpandedLong((prev) => !prev)}
+            >
+              <span>{expandedLong ? (locale === 'en' ? 'Collapse' : '收起') : (locale === 'en' ? 'Expand' : '展开')}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="remote-card-mini-copy"
+            aria-pressed={wrapped}
+            onClick={() => setWrapOverride((prev) => !(prev ?? globalWrap))}
+          >
+            <span>{wrapped ? t.unwrapBtn : t.wrapBtn}</span>
+          </button>
+          <button
+            type="button"
+            className="remote-card-mini-copy"
+            onClick={() => void copyTextUniversal(code, displayLang).then((ok) => {
+              if (ok) { setCopied(true); window.setTimeout(() => setCopied(false), 1600); }
+            })}
+          >
+            <span>{copied ? t.copiedBtn : t.copyBtn}</span>
+          </button>
+        </span>
+      </div>
+      <pre className={wrapped ? 'is-wrapped' : undefined} data-unwrap={!wrapped ? 'true' : undefined}>
+        <code>
+          {diffLines
+            ? diffLines.map((ln, idx) => {
+                const add = ln.startsWith('+') && !ln.startsWith('+++');
+                const del = ln.startsWith('-') && !ln.startsWith('---');
+                const hunk = ln.startsWith('@@');
+                return (
+                  <span
+                    key={idx}
+                    className={`md-diff-line${add ? ' add' : del ? ' del' : hunk ? ' hunk' : ''}`}
+                  >
+                    {highlightFind(ln, findQuery, `dl-${idx}`)}
+                    {'\n'}
+                  </span>
+                );
+              })
+            : (highlightedNodes ?? highlightFind(code, findQuery, 'code'))}
+        </code>
+      </pre>
+    </div>
+  );
+});
+
+export const MarkdownBlockItem = memo(function MarkdownBlockItem({
+  block,
+  findQuery,
+  blockKey,
+  nestDepth = 0,
+}: {
+  block: string;
+  findQuery: string;
+  blockKey: string;
+  nestDepth?: number;
+}) {
+  const { locale } = useI18n();
+  const trimmed = block.trimStart();
+
+  const detailsMatch = /^<details(?:\s+open)?(?:\s[^>]*)?>\s*([\s\S]*?)(?:<\/details>\s*)?$/i.exec(trimmed);
+  if (detailsMatch && nestDepth < 2) {
+    const innerRaw = (detailsMatch[1] ?? '').trim();
+    const summaryHit = /^<summary>([\s\S]*?)<\/summary>\s*([\s\S]*)$/i.exec(innerRaw);
+    const summaryText = summaryHit ? summaryHit[1]!.trim() : (locale === 'en' ? 'Details' : '展开详情');
+    const bodyMd = summaryHit ? summaryHit[2]!.trim() : innerRaw;
+    const innerBlocks = bodyMd ? splitMarkdownBlocks(bodyMd) : [];
+    const defaultOpen = /^<details\b[^>]*\bopen\b/i.test(trimmed);
+    return (
+      <details className="md-details" open={defaultOpen || undefined}>
+        <summary className="md-details-summary">
+          {renderInlineMarkdown(summaryText, findQuery, `${blockKey}-ds`)}
+        </summary>
+        {innerBlocks.length > 0 ? (
+          <div className="md-details-body">
+            {innerBlocks.map((ib, idx) => (
+              <MarkdownBlockItem
+                key={`${blockKey}-db-${idx}`}
+                block={ib}
+                findQuery={findQuery}
+                blockKey={`${blockKey}-db-${idx}`}
+                nestDepth={nestDepth + 1}
+              />
+            ))}
+          </div>
+        ) : null}
+      </details>
+    );
+  }
+
+  const fenceStart = /^(`{3,}|~{3,})([^\n]*)\n?([\s\S]*)$/.exec(trimmed);
+  if (fenceStart) {
+    const marker = fenceStart[1]!;
+    const lang = fenceStart[2]?.trim() ?? '';
+    let body = fenceStart[3] ?? '';
+    let unclosed = true;
+    const lastNl = body.lastIndexOf('\n');
+    const lastLine = (lastNl === -1 ? body : body.slice(lastNl + 1)).trim();
+    const fenceChar = marker[0] ?? '`';
+    let isValidClosingFence = lastLine.length >= marker.length;
+    if (isValidClosingFence) {
+      for (let i = 0; i < lastLine.length; i += 1) {
+        if (lastLine[i] !== fenceChar) {
+          isValidClosingFence = false;
+          break;
+        }
+      }
+    }
+    if (isValidClosingFence) {
+      body = lastNl === -1 ? '' : body.slice(0, lastNl);
+      unclosed = false;
+    }
+    return (
+      <FencedCodeBlock
+        lang={lang}
+        code={body}
+        unclosed={unclosed}
+        findQuery={findQuery}
+      />
+    );
+  }
+
+  const displayMathBody = extractDisplayMathBody(trimmed);
+  if (displayMathBody) {
+    return (
+      <div className="md-math-block-wrap">
+        <MathFormula tex={displayMathBody} display />
+      </div>
+    );
+  }
+
+  if (/^(?:---|\*\*\*|___)\s*$/.test(trimmed)) {
+    return <hr className="md-hr" />;
+  }
+
+  const hMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+  if (hMatch) {
+    const level = hMatch[1]!.length;
+    const content = (
+      <>
+        {renderInlineMarkdown(hMatch[2]!, findQuery, `${blockKey}-h`)}
+      </>
+    );
+    if (level === 1) return <h1 className="md-h1">{content}</h1>;
+    if (level === 2) return <h2 className="md-h2">{content}</h2>;
+    if (level === 3) return <h3 className="md-h3">{content}</h3>;
+    return <h4 className="md-h4">{content}</h4>;
+  }
+
+  const lines = block.split('\n');
+
+  if (lines.length >= 2 && lines[0]!.includes('|') && isGfmSeparatorRow(lines[1]!)) {
+    const headers = splitTableCells(lines[0]!);
+    const aligns = splitTableCells(lines[1]!).map(parseColumnAlign);
+    const rows = lines.slice(2).filter((l) => l.trim().includes('|')).map(splitTableCells);
+    return (
+      <div
+        className="remote-md-table-wrapper"
+        role="region"
+        tabIndex={0}
+        aria-label={locale === 'en' ? 'Data table' : '数据表格'}
+      >
+        <table className="remote-md-table">
+          <thead>
+            <tr>
+              {headers.map((h, ci) => (
+                <th key={ci} scope="col" style={{ textAlign: aligns[ci] ?? 'left' }}>
+                  {renderInlineMarkdown(h, findQuery, `${blockKey}-th-${ci}`)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, ri) => (
+              <tr key={ri}>
+                {headers.map((_, ci) => {
+                  const cell = r[ci] ?? '';
+                  const isNumeric = /^[$¥€+-]?\d[\d,.%\s/-]*$/.test(cell);
+                  return (
+                    <td
+                      key={ci}
+                      className={isNumeric ? 'tabular' : undefined}
+                      style={{ textAlign: aligns[ci] ?? 'left' }}
+                    >
+                      {renderInlineMarkdown(cell, findQuery, `${blockKey}-td-${ri}-${ci}`)}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  if (lines.every((l) => l.trimStart().startsWith('>') || !l.trim())) {
+    const stripped = lines.map((l) => l.trimStart().replace(/^>\s?/, ''));
+    const alertHit = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(stripped[0] ?? '');
+    if (alertHit) {
+      const key = alertHit[1]!.toUpperCase();
+      const meta = ALERT_META[key] ?? ALERT_META.NOTE!;
+      const rest = [alertHit[2], ...stripped.slice(1)].filter((s) => s !== undefined && s !== '').join('\n');
+      const innerAlertBlocks = rest && nestDepth < 2 ? splitMarkdownBlocks(rest) : [];
+      return (
+        <aside className={`md-alert md-alert-${meta.tone}`} role="note">
+          <div className="md-alert-title">{locale === 'en' ? meta.en : meta.zh}</div>
+          {innerAlertBlocks.length > 0 ? (
+            <div className="md-alert-body">
+              {innerAlertBlocks.map((ib, idx) => (
+                <MarkdownBlockItem
+                  key={`${blockKey}-ab-${idx}`}
+                  block={ib}
+                  findQuery={findQuery}
+                  blockKey={`${blockKey}-ab-${idx}`}
+                  nestDepth={nestDepth + 1}
+                />
+              ))}
+            </div>
+          ) : rest ? (
+            <div className="md-alert-body">
+              {renderInlineMarkdown(rest, findQuery, `${blockKey}-al`)}
+            </div>
+          ) : null}
+        </aside>
+      );
+    }
+    const innerQuoteText = stripped.join('\n').trim();
+    const innerQuoteBlocks = innerQuoteText && nestDepth < 2 ? splitMarkdownBlocks(innerQuoteText) : [];
+    return (
+      <blockquote className="md-blockquote">
+        {innerQuoteBlocks.length > 0 ? (
+          innerQuoteBlocks.map((ib, idx) => (
+            <MarkdownBlockItem
+              key={`${blockKey}-qb-${idx}`}
+              block={ib}
+              findQuery={findQuery}
+              blockKey={`${blockKey}-qb-${idx}`}
+              nestDepth={nestDepth + 1}
+            />
+          ))
+        ) : (
+          <>
+            {renderInlineMarkdown(innerQuoteText, findQuery, `${blockKey}-bq`)}
+          </>
+        )}
+      </blockquote>
+    );
+  }
+
+  if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[0] ?? '')) {
+    return (
+      <>
+        {renderNestedListTree(
+          lines,
+          (txt, kp) => renderInlineMarkdown(txt, findQuery, kp),
+          blockKey,
+        )}
+      </>
+    );
+  }
+
+  return (
+    <p className="md-paragraph">
+      {renderInlineMarkdown(block, findQuery, `${blockKey}-p`)}
+    </p>
+  );
+});

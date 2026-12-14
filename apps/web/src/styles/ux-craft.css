@@ -1,0 +1,233 @@
+/* ==========================================================================
+   Osmat v2.5.0 — UX Craft: Stage Switcher, Welcome AgentHub Deck, Optical Craft,
+   Text/Skeleton Shimmer, View Transitions, Coarse-Pointer & Forced-Colors (`ux-craft.css`)
+   Author: Tanner
+   ========================================================================== */
+
+/* 1. Skip Link, Scroll Anchoring & Inertial Scroll Polish */
+.skip-link {
+  position: fixed; top: calc(10px + var(--safe-top)); left: calc(12px + var(--safe-left));
+  z-index: 3000; padding: 8px 14px; border-radius: 999px;
+  background: var(--cds-clay); color: var(--cds-on-clay);
+  font-size: 0.875rem; font-weight: 600; text-decoration: none; box-shadow: var(--cds-shadow-lg);
+}
+
+.remote-scroll-area, .ah-stage-scroll, .remote-session-tree, .ctx-sidebar-body, .ht-sheet-body {
+  overflow-anchor: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.remote-main:focus { outline: none; }
+
+/* 2. Optical Alignment, Optical Centering, Baseline Craft & Hover Bridge */
+.optical-icon { transform: translateY(-0.5px); flex-shrink: 0; }
+.optical-send { transform: translate(-0.5px, 0.5px); }
+.kpi-baseline { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.helptip-popover::before { content: ""; position: absolute; inset: -12px -8px auto -8px; height: 14px; }
+
+/* 3. Text Shimmer (`ui-design` Rule 15) & Cold-Load Skeleton Shimmer */
+.osmat-text-shimmer {
+  display: inline-block; font-size: 0.84rem; font-weight: 500;
+  letter-spacing: 0.01em; color: var(--remote-secondary); padding: 4px 2px;
+  contain: paint;
+}
+.osmat-text-shimmer.is-inline { padding: 0; font-size: inherit; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .osmat-text-shimmer {
+    background-image: linear-gradient(90deg, var(--remote-muted) 0%, var(--remote-muted) 38%, var(--remote-ink) 50%, var(--remote-muted) 62%, var(--remote-muted) 100%);
+    background-size: 300% 100%; background-repeat: no-repeat; background-position: 100% 0;
+    background-clip: text; -webkit-background-clip: text; color: transparent;
+    animation: osmat-text-shimmer-sweep 2s linear infinite;
+  }
+  .osmat-skeleton-card { animation: osmat-skeleton-sweep 1.8s ease-in-out infinite; }
+  .is-spinning { animation: osmat-spin 0.85s linear infinite; }
+}
+@keyframes osmat-text-shimmer-sweep { from { background-position: 100% 0; } to { background-position: 0% 0; } }
+@keyframes osmat-skeleton-sweep { from { background-position: 100% 0; } to { background-position: 0% 0; } }
+@keyframes osmat-spin { to { transform: rotate(360deg); } }
+
+.osmat-skeleton-card {
+  border-radius: 16px; border: 1px solid var(--remote-line); background-size: 300% 100%; background-repeat: no-repeat; contain: paint;
+  background-image: linear-gradient(90deg, var(--cds-surface-1) 0%, var(--cds-surface-1) 36%, color-mix(in oklab, var(--cds-clay) 8%, var(--remote-surface)) 50%, var(--cds-surface-1) 64%, var(--cds-surface-1) 100%);
+}
+
+/* 4. Top-Bar Primary Stage Switcher (Chat <-> Built-in AgentHub) */
+.stage-switcher {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2.5px; flex-shrink: 0;
+  border-radius: 999px; border: 1px solid var(--remote-line); background: var(--well-bg);
+}
+.stage-switch-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  height: 28px; min-block-size: 28px; padding: 0 11px; border: 1px solid transparent; border-radius: 999px;
+  background: transparent; color: var(--remote-secondary); font-size: 0.8rem; font-weight: 500;
+  line-height: 1.35; letter-spacing: 0.005em; white-space: nowrap; cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.14s ease-out;
+}
+.stage-switch-btn:hover:not(.active) { color: var(--remote-ink); background: color-mix(in oklab, var(--remote-ink) 5%, transparent); }
+.stage-switch-btn:active { transform: scale(0.965); }
+.stage-switch-btn.active {
+  background: var(--remote-surface); border-color: var(--remote-line); color: var(--remote-ink);
+  font-weight: 600; box-shadow: var(--cds-shadow-sm);
+}
+.stage-switch-badge {
+  display: inline-flex; align-items: center; gap: 4px; min-block-size: 18px; padding: 0 6px;
+  border-radius: 999px; font-size: 0.7rem; font-weight: 600; line-height: 1.2;
+}
+.stage-switch-badge.is-online { background: var(--ok-tint); color: var(--remote-green); }
+.stage-switch-badge.is-urgent { background: var(--danger-ink); color: #ffffff; }
+.stage-live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--remote-green); }
+
+.header-remote-h1 { display: flex; align-items: center; gap: 8px; }
+.header-title-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.header-subtle-title { color: var(--remote-secondary) !important; font-weight: 500 !important; }
+.header-back-crumb {
+  display: inline-flex; align-items: center; gap: 4px; min-block-size: 28px; padding: 2px 9px 2px 6px;
+  margin-inline-start: -4px; border: 1px solid var(--remote-line); border-radius: 999px;
+  background: var(--remote-surface); color: var(--remote-secondary); font-size: 0.78rem; font-weight: 500;
+  cursor: pointer; flex-shrink: 0; transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.header-back-crumb:hover { border-color: var(--cds-clay); color: var(--cds-clay-ink); background: var(--cds-clay-soft); }
+.remote-mobile-attention-banner.is-urgent {
+  background: color-mix(in oklab, var(--remote-amber) 14%, var(--remote-surface));
+  border-bottom-color: var(--amber-border);
+}
+
+/* 5. Left Sidebar Workstation Link & Composer Direct Handoff Pill */
+.sidebar-ws-hub-link {
+  display: inline-flex; align-items: center; gap: 2px; min-block-size: 26px; padding: 0 7px;
+  border: 0; border-radius: 7px; background: transparent; color: var(--cds-clay-ink); font-size: 0.74rem; font-weight: 600; cursor: pointer;
+}
+.sidebar-ws-hub-link:hover { background: var(--cds-clay-soft); }
+
+.composer-ah-handoff-pill {
+  display: inline-flex; align-items: center; gap: 5px; min-block-size: 32px; padding: 0 11px; flex-shrink: 0;
+  border-radius: 999px; border: 1px solid color-mix(in oklab, var(--cds-clay) 26%, var(--remote-line));
+  background: color-mix(in oklab, var(--cds-clay) 7%, transparent); color: var(--cds-clay-ink);
+  font-size: 0.78rem; font-weight: 600; white-space: nowrap; cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.14s ease-out;
+}
+.composer-ah-handoff-pill:hover { background: var(--cds-clay-soft); border-color: var(--cds-clay); }
+.composer-ah-handoff-pill:active { transform: scale(0.965); }
+.composer-ah-handoff-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--remote-green); }
+
+/* 6. Welcome Stage Balanced Vertical Rhythm */
+.remote-welcome { max-width: 680px; padding: 18px 16px 22px; }
+.welcome-grid-4 { gap: 12px; margin-top: 16px; }
+.remote-welcome-chip { padding: 15px 18px; gap: 6px; }
+
+/* 7. Coarse-Pointer Ergonomics, High Contrast & Forced Colors */
+@media (pointer: coarse) {
+  .ah-facet-chip, .sidebar-ws-new-btn, .ah-runner-ws-chip { min-block-size: 38px; }
+  .ah-touch-btn, .btn { min-block-size: 42px; }
+}
+@media (prefers-contrast: more) {
+  :root { --remote-line: var(--remote-line-strong); }
+  .stage-switcher, .ah-hub-hero, .ah-session-card, .ah-runner-card { border-width: 1.5px; }
+}
+@media (forced-colors: active) {
+  .stage-switch-btn.active, .ah-facet-chip.active { outline: 2px solid Highlight; border-color: Highlight !important; }
+  .ah-hub-hero, .ah-runner-card, .ah-session-card {
+    background: Canvas !important; color: CanvasText !important; border: 1px solid ButtonBorder !important;
+  }
+}
+/* 9. Pre-Rendered / State-Cached SPA Stage & Sidebar Panes (Zero Full-Root Flash) */
+.osmat-stage-pane {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .osmat-stage-pane:not(.is-cached-hidden) {
+    animation: osmat-stage-fade 140ms var(--ease-out) both;
+  }
+}
+@keyframes osmat-stage-fade {
+  from { opacity: 0.72; }
+  to { opacity: 1; }
+}
+.osmat-stage-pane.is-cached-hidden,
+.ctx-cached-tab.is-cached-hidden {
+  display: none;
+}
+@supports (content-visibility: hidden) {
+  .osmat-stage-pane.is-cached-hidden,
+  .ctx-cached-tab.is-cached-hidden {
+    display: flex;
+    content-visibility: hidden;
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+    contain: layout style paint;
+  }
+}
+
+/* 10. Single-Line Responsive Terminal Prompt Bar */
+.terminal-prompt-bar {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.terminal-cwd-pill {
+  flex-shrink: 0;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-cmd-input {
+  flex: 1 1 80px;
+  min-width: 0;
+}
+.terminal-clear-btn {
+  flex-shrink: 0;
+}
+@media (max-width: 460px) {
+  .terminal-cwd-pill { max-width: 64px; font-size: 11.5px; }
+  .terminal-clear-text { display: none; }
+}
+.ctx-embedded-page .terminal-clear-text { display: none; }
+
+@media (max-width: 700px) {
+  .stage-switcher { padding: 2px; gap: 1.5px; }
+  .stage-switch-btn { height: 26px; min-block-size: 26px; padding: 0 10px; gap: 4px; font-size: 0.77rem; }
+  .ah-hub-tabs-wrap .ht-seg-btn { min-block-size: 38px; padding: 6px 8px; font-size: 0.82rem; }
+  .ah-hub-hero-actions .btn { min-block-size: 42px; }
+}
+
+@media (max-width: 440px) {
+  .remote-main > header {
+    padding-inline: calc(10px + var(--safe-left)) calc(10px + var(--safe-right)) !important;
+    gap: 6px !important;
+  }
+  .remote-header-left {
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .stage-switcher {
+    padding: 2px;
+    max-width: 100%;
+  }
+  .stage-switch-btn {
+    height: 25px;
+    min-block-size: 25px;
+    padding: 0 9px;
+    gap: 4px;
+    font-size: 0.75rem;
+  }
+  .stage-switch-btn > svg {
+    display: none;
+  }
+  .remote-main-header-actions {
+    gap: 4px !important;
+  }
+  .remote-main-header-actions .remote-icon-btn {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+}

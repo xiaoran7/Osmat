@@ -1,0 +1,611 @@
+package dev.tanner.osmat.agenthub
+
+import dev.tanner.osmat.keepalive.HttpOriginGuard
+import dev.tanner.osmat.keepalive.LoopbackHttpCodec
+import dev.tanner.osmat.keepalive.LoopbackHttpSupport
+import dev.tanner.osmat.keepalive.parseObjectOrNull
+import dev.tanner.osmat.keepalive.strOrNull
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.BufferedInputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Direct Remote v3 HTTP + SSE Gateway Client for existing AgentHub (`xiaoran7/agenthub` v2.8.12+, MIT).
+ *
+ * Author: Tanner
+ *
+ * Speaks the exact production AgentHub Gateway contract without re-implementing a duplicate AgentHub:
+ * - `POST /v1/auth/login` (`__Host-agent_pulse_session` / `agent_pulse_session` cookie extraction)
+ * - Bearer token, session cookie, and optional Cloudflare Access Service Token headers
+ * - HTTPS enforcement for public hosts (plain HTTP allowed strictly for loopback / LAN / Tailnet)
+ * - Direct pass-through for `/v3/remote/...` JSON & `/v3/remote/stream` SSE endpoints
+ */
+class AgentHubGatewayClient(
+    private val configStore: SecureConfigStore,
+    private val json: Json = Json { ignoreUnknownKeys = true },
+    private val onFcmSyncStateChanged: ((Boolean) -> Unit)? = null,
+) {
+    data class GatewayCallResult(
+        val ok: Boolean,
+        val status: Int,
+        val bodyJson: String,
+    )
+
+    data class ValidatedEndpoint(
+        val baseUrl: String,
+        val isHttps: Boolean,
+    )
+
+    private val inFlightGets = ConcurrentHashMap<String, CompletableFuture<GatewayCallResult>>()
+
+    fun statusJson(): JsonObject {
+        val cfg = configStore.getAgentHubConfig()
+        val configured = cfg.baseUrl.isNotBlank()
+        if (!configured) {
+            return buildJsonObject {
+                put("ok", true)
+                put("configured", false)
+                put("connected", false)
+                put("baseUrl", "")
+                put("hasAuth", false)
+                put("code", "AGENTHUB_NOT_CONFIGURED")
+            }
+        }
+        val probe = proxyJson("GET", "/v3/remote/sessions", null)
+        return buildJsonObject {
+            put("ok", true)
+            put("configured", true)
+            put("connected", probe.ok)
+            put("baseUrl", cfg.baseUrl)
+            put("hasAuth", cfg.token.isNotBlank() || cfg.cookie.isNotBlank())
+            put("statusCode", probe.status)
+        }
+    }
+
+    fun login(
+        baseUrlOverride: String? = null,
+        email: String,
+        password: String,
+        cfClientId: String? = null,
+        cfClientSecret: String? = null,
+    ): GatewayCallResult {
+        val existing = configStore.getAgentHubConfig()
+        val rawUrl = baseUrlOverride?.trim()?.takeIf { it.isNotEmpty() } ?: existing.baseUrl
+        val validated = validateBaseUrl(rawUrl)
+            ?: return GatewayCallResult(
+                ok = false,
+                status = if (rawUrl.isBlank()) 503 else 400,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("error", if (rawUrl.isBlank()) "AGENTHUB_NOT_CONFIGURED" else "AGENTHUB_INVALID_OR_INSECURE_URL")
+                    put("message", "Configure a valid HTTPS (or LAN/Tailnet HTTP) AgentHub Gateway URL first.")
+                }.toString(),
+            )
+
+        val cleanEmail = email.trim()
+        if (cleanEmail.isEmpty() || password.isEmpty()) {
+            return GatewayCallResult(
+                ok = false,
+                status = 400,
+                bodyJson = """{"ok":false,"error":"INVALID_CREDENTIALS","message":"Email and password are required."}""",
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("email", cleanEmail)
+            put("password", password)
+        }.toString()
+
+        val explicitOverride = baseUrlOverride?.trim()?.takeIf { it.isNotEmpty() }
+        val sameOriginAsStored = explicitOverride == null ||
+            HttpOriginGuard.isSameOrigin(validated.baseUrl, existing.baseUrl)
+        val effCfId = cfClientId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (sameOriginAsStored) existing.cfClientId else ""
+        val effCfSecret = cfClientSecret?.trim()
+            ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
+            ?: if (sameOriginAsStored) existing.cfClientSecret else ""
+
+        val loginUrl = "${validated.baseUrl}/v1/auth/login"
+        var conn: HttpURLConnection? = null
+        var shouldDisconnect = false
+        return try {
+            conn = (URI(loginUrl).toURL().openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (validated.isHttps && effCfId.isNotBlank() && effCfSecret.isNotBlank()) {
+                    setRequestProperty("CF-Access-Client-Id", effCfId)
+                    setRequestProperty("CF-Access-Client-Secret", effCfSecret)
+                }
+            }
+            conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
+            val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+            if (code in 300..399) {
+                shouldDisconnect = true
+                return GatewayCallResult(
+                    ok = false,
+                    status = 502,
+                    bodyJson = """{"ok":false,"error":"AGENTHUB_REDIRECT_BLOCKED","code":"AGENTHUB_REDIRECT_BLOCKED","message":"Upstream AgentHub redirect blocked."}""",
+                )
+            }
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val bodyText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+
+            if (code !in 200..299) {
+                shouldDisconnect = true
+                return GatewayCallResult(
+                    ok = false,
+                    status = code,
+                    bodyJson = wrapJsonOrError(bodyText, false, "HTTP_$code"),
+                )
+            }
+
+            val setCookies = conn.headerFields.entries
+                .filter { (k, _) -> k != null && k.equals("Set-Cookie", ignoreCase = true) }
+                .flatMap { it.value }
+
+            val cookie = extractSessionCookie(setCookies, validated.isHttps)
+            val parsedLogin = json.parseObjectOrNull(bodyText)
+            val bodyToken = parsedLogin?.get("token").strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedLogin?.get("accessToken").strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedLogin?.get("access_token").strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+            if (cookie == null && bodyToken == null) {
+                return GatewayCallResult(
+                    ok = false,
+                    status = 502,
+                    bodyJson = """{"ok":false,"error":"MISSING_SESSION_COOKIE","message":"AgentHub login succeeded without session cookie or token."}""",
+                )
+            }
+
+            configStore.saveAgentHubConfig(
+                baseUrl = validated.baseUrl,
+                token = bodyToken,
+                cookie = cookie,
+                cfClientId = effCfId.ifBlank { null },
+                cfClientSecret = effCfSecret.ifBlank { null },
+            )
+            GatewayCallResult(
+                ok = true,
+                status = 200,
+                bodyJson = buildJsonObject {
+                    put("ok", true)
+                    put("authenticated", true)
+                    put("baseUrl", validated.baseUrl)
+                    put("email", cleanEmail)
+                }.toString(),
+            )
+        } catch (e: Exception) {
+            shouldDisconnect = true
+            val (causeCode, msg) = LoopbackHttpSupport.classifyNetworkFailure(e, loginUrl, "AgentHub 登录")
+            GatewayCallResult(
+                ok = false,
+                status = 502,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("error", "AGENTHUB_UNREACHABLE")
+                    put("causeCode", causeCode)
+                    put("message", msg)
+                }.toString(),
+            )
+        } finally {
+            if (shouldDisconnect) runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun logout() {
+        configStore.saveAgentHubConfig(clearAuth = true)
+    }
+
+    fun proxyJson(
+        method: String,
+        pathWithQuery: String,
+        requestBody: String?,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): GatewayCallResult {
+        val cfg = configStore.getAgentHubConfig()
+        val validated = validateBaseUrl(cfg.baseUrl)
+            ?: return GatewayCallResult(
+                ok = false,
+                status = if (cfg.baseUrl.isBlank()) 503 else 400,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("error", if (cfg.baseUrl.isBlank()) "AGENTHUB_NOT_CONFIGURED" else "AGENTHUB_INVALID_OR_INSECURE_URL")
+                    put("message", "AgentHub Gateway URL is not configured or uses insecure HTTP on a public host.")
+                }.toString(),
+            )
+
+        val rawWithSlash = if (pathWithQuery.startsWith("/")) pathWithQuery else "/$pathWithQuery"
+        val qIdx = rawWithSlash.indexOf('?')
+        val pathPart = if (qIdx >= 0) rawWithSlash.substring(0, qIdx) else rawWithSlash
+        val strippedQuery = if (qIdx >= 0) LoopbackHttpCodec.stripQueryParam(rawWithSlash.substring(qIdx + 1), "osmat_token") else ""
+        val querySuffix = if (strippedQuery.isNotEmpty()) "?$strippedQuery" else ""
+        val normalizedPath = normalizeRemoteV3Path(pathPart)
+            ?: return GatewayCallResult(
+                ok = false,
+                status = 400,
+                bodyJson = """{"ok":false,"error":"INVALID_REMOTE_PATH","message":"Path traversal outside /v3/remote/ is forbidden."}""",
+            )
+        val upperMethod = method.uppercase()
+        if (upperMethod == "PATCH") {
+            return GatewayCallResult(
+                ok = false,
+                status = 501,
+                bodyJson = """{"ok":false,"error":"METHOD_NOT_SUPPORTED","message":"Android HttpURLConnection loopback proxy does not support HTTP PATCH."}""",
+            )
+        }
+        val targetUrl = "${validated.baseUrl}$normalizedPath$querySuffix"
+        val effectiveReadTimeout = if (readTimeoutMs == READ_TIMEOUT_MS && isLargeReadEndpoint(normalizedPath)) {
+            LARGE_READ_TIMEOUT_MS
+        } else {
+            readTimeoutMs.coerceAtLeast(1_000)
+        }
+        val isLongPoll = querySuffix.contains("wait_ms=", ignoreCase = true)
+        val allowRetry = upperMethod == "GET" && !isLongPoll
+        val coalesce = allowRetry && isCoalesceableReadPath(normalizedPath)
+        if (!coalesce) {
+            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+        }
+
+        val flightKey = "$targetUrl|${cfg.token.hashCode()}|${cfg.cookie.hashCode()}|${cfg.cfClientId.hashCode()}"
+        val created = CompletableFuture<GatewayCallResult>()
+        val existing = inFlightGets.putIfAbsent(flightKey, created)
+        if (existing != null) {
+            return runCatching { existing.get() }.getOrElse {
+                executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+            }
+        }
+        return try {
+            val result = executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+            created.complete(result)
+            result
+        } catch (t: Throwable) {
+            created.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightGets.remove(flightKey, created)
+        }
+    }
+
+    private fun executeProxyJson(
+        upperMethod: String,
+        normalizedPath: String,
+        targetUrl: String,
+        requestBody: String?,
+        validated: ValidatedEndpoint,
+        cfg: SecureConfigStore.AgentHubGatewayConfig,
+        effectiveReadTimeout: Int,
+        allowRetry: Boolean,
+    ): GatewayCallResult {
+        val maxAttempts = if (allowRetry) MAX_IDEMPOTENT_GET_ATTEMPTS else 1
+        var lastResult: GatewayCallResult? = null
+        var lastError: Exception? = null
+
+        for (attempt in 0 until maxAttempts) {
+            if (attempt > 0) {
+                runCatching { Thread.sleep(RETRY_BACKOFF_MS[minOf(attempt - 1, RETRY_BACKOFF_MS.lastIndex)]) }
+            }
+            var conn: HttpURLConnection? = null
+            var shouldDisconnect = false
+            try {
+                conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+                    requestMethod = upperMethod
+                    instanceFollowRedirects = false
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = effectiveReadTimeout
+                    setRequestProperty("Accept", "application/json")
+                    if (attempt > 0) setRequestProperty("Connection", "close")
+                    attachCredentials(this, validated.isHttps, cfg)
+                    if (requestBody != null && (upperMethod == "POST" || upperMethod == "PUT")) {
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                }
+                if (conn.doOutput && requestBody != null) {
+                    conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
+                }
+                val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+                if (code in 300..399) {
+                    shouldDisconnect = true
+                    return GatewayCallResult(
+                        ok = false,
+                        status = 502,
+                        bodyJson = """{"ok":false,"error":"AGENTHUB_REDIRECT_BLOCKED","code":"AGENTHUB_REDIRECT_BLOCKED","message":"Upstream AgentHub redirect blocked."}""",
+                    )
+                }
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val bodyText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val contentType = conn.contentType
+                if (code !in 200..299) {
+                    shouldDisconnect = true
+                } else if (upperMethod == "POST") {
+                    if (normalizedPath == "/v3/remote/push/fcm/register") {
+                        runCatching { onFcmSyncStateChanged?.invoke(true) }
+                    } else if (normalizedPath == "/v3/remote/push/fcm/unregister") {
+                        runCatching { onFcmSyncStateChanged?.invoke(false) }
+                    }
+                }
+                val res = GatewayCallResult(
+                    ok = code in 200..299,
+                    status = code,
+                    bodyJson = wrapJsonOrError(bodyText, code in 200..299, "HTTP_$code", contentType),
+                )
+                if (allowRetry && code in RETRYABLE_HTTP_STATUS && attempt + 1 < maxAttempts) {
+                    lastResult = res
+                    continue
+                }
+                return res
+            } catch (e: IOException) {
+                shouldDisconnect = true
+                lastError = e
+                if (!allowRetry || attempt + 1 >= maxAttempts) break
+            } catch (e: Exception) {
+                shouldDisconnect = true
+                lastError = e
+                break
+            } finally {
+                if (shouldDisconnect) runCatching { conn?.disconnect() }
+            }
+        }
+
+        if (lastResult != null) return lastResult
+        val err = lastError ?: IOException("Unknown AgentHub error")
+        val (causeCode, msg) = LoopbackHttpSupport.classifyNetworkFailure(err, targetUrl, "AgentHub 网关")
+        return GatewayCallResult(
+            ok = false,
+            status = 502,
+            bodyJson = buildJsonObject {
+                put("ok", false)
+                put("error", "AGENTHUB_UNREACHABLE")
+                put("causeCode", causeCode)
+                put("message", msg)
+            }.toString(),
+        )
+    }
+
+    fun proxySseStream(
+        query: String,
+        lastEventId: String?,
+        clientOutput: OutputStream,
+        loopbackHost: String,
+        boundPort: Int,
+    ) {
+        val cfg = configStore.getAgentHubConfig()
+        val validated = validateBaseUrl(cfg.baseUrl)
+        if (validated == null) {
+            val body = """{"ok":false,"error":"AGENTHUB_NOT_CONFIGURED","message":"AgentHub Gateway URL is not configured."}"""
+            writeRawJson(clientOutput, if (cfg.baseUrl.isBlank()) 503 else 400, body, loopbackHost, boundPort)
+            return
+        }
+        val cleanQuery = LoopbackHttpCodec.stripQueryParam(query, "osmat_token")
+        val qs = if (cleanQuery.isBlank()) "" else "?$cleanQuery"
+        val targetUrl = "${validated.baseUrl}/v3/remote/stream$qs"
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = SSE_READ_TIMEOUT_MS
+                setRequestProperty("Accept", "text/event-stream")
+                setRequestProperty("Cache-Control", "no-cache")
+                if (!lastEventId.isNullOrBlank()) setRequestProperty("Last-Event-ID", lastEventId)
+                attachCredentials(this, validated.isHttps, cfg)
+            }
+            val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+            if (code in 300..399) {
+                writeRawJson(
+                    clientOutput,
+                    502,
+                    """{"ok":false,"error":"AGENTHUB_REDIRECT_BLOCKED","code":"AGENTHUB_REDIRECT_BLOCKED","message":"Upstream AgentHub redirect blocked."}""",
+                    loopbackHost,
+                    boundPort,
+                )
+                return
+            }
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                writeRawJson(clientOutput, code, wrapJsonOrError(errBody, false, "HTTP_$code"), loopbackHost, boundPort)
+                return
+            }
+            val replayEpoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
+            val header = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: text/event-stream; charset=utf-8\r\n")
+                append("Cache-Control: no-cache, no-transform\r\n")
+                append("Connection: keep-alive\r\n")
+                if (replayEpoch != null && !replayEpoch.contains('\r') && !replayEpoch.contains('\n')) {
+                    append("X-AgentHub-Replay-Epoch: $replayEpoch\r\n")
+                }
+                append("Access-Control-Allow-Origin: http://$loopbackHost:$boundPort\r\n")
+                append("\r\n")
+            }
+            clientOutput.write(header.toByteArray(StandardCharsets.UTF_8))
+            clientOutput.flush()
+            BufferedInputStream(conn.inputStream).use { input ->
+                val buf = ByteArray(4096)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    clientOutput.write(buf, 0, n)
+                    clientOutput.flush()
+                }
+            }
+        } catch (_: Exception) {
+            // Client disconnected or upstream closed stream
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    internal fun attachCredentials(
+        conn: HttpURLConnection,
+        isHttps: Boolean,
+        cfg: SecureConfigStore.AgentHubGatewayConfig,
+    ) {
+        if (cfg.token.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer ${cfg.token}")
+        if (cfg.cookie.isNotBlank() && (!cfg.cookie.startsWith("__Host-") || isHttps)) {
+            conn.setRequestProperty("Cookie", cfg.cookie)
+        }
+        if (isHttps && cfg.cfClientId.isNotBlank() && cfg.cfClientSecret.isNotBlank()) {
+            conn.setRequestProperty("CF-Access-Client-Id", cfg.cfClientId)
+            conn.setRequestProperty("CF-Access-Client-Secret", cfg.cfClientSecret)
+        }
+    }
+
+    internal fun wrapJsonOrError(
+        raw: String,
+        ok: Boolean,
+        fallbackCode: String,
+        contentType: String? = null,
+    ): String {
+        val trimmed = raw.trim()
+        val looksJsonContainer = (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+            (trimmed.startsWith("[") && trimmed.endsWith("]"))
+        if (looksJsonContainer) {
+            // Fast zero-DOM pass-through for large responses (e.g. /hello with 1000+ sessions or
+            // multi-MB history/snapshot payloads) and explicit application/json 2xx replies so Android's
+            // bounded JVM heap never OOM/ANRs re-serializing millions of JsonElement AST nodes.
+            val isJsonContentType = contentType?.contains("json", ignoreCase = true) == true
+            if ((ok && isJsonContentType) || trimmed.length > FAST_PASS_JSON_THRESHOLD_CHARS) {
+                return trimmed
+            }
+            val valid = runCatching { json.parseToJsonElement(trimmed) }.isSuccess
+            if (valid) return trimmed
+        }
+        return buildJsonObject {
+            put("ok", ok)
+            if (!ok) put("error", fallbackCode)
+            if (trimmed.isNotEmpty()) put("message", trimmed.take(500))
+        }.toString()
+    }
+
+    private fun writeRawJson(output: OutputStream, status: Int, body: String, host: String, port: Int) {
+        val reason = LoopbackHttpCodec.reasonPhrase(status)
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        val hdr = "HTTP/1.1 $status $reason\r\nContent-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: http://$host:$port\r\nConnection: close\r\n\r\n"
+        output.write(hdr.toByteArray(StandardCharsets.UTF_8))
+        output.write(bytes)
+        output.flush()
+    }
+
+    companion object {
+        private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val READ_TIMEOUT_MS = 20_000
+        private const val LARGE_READ_TIMEOUT_MS = 30_000
+        internal const val SSE_READ_TIMEOUT_MS = 65_000
+        private const val FAST_PASS_JSON_THRESHOLD_CHARS = 32 * 1024
+        private const val MAX_IDEMPOTENT_GET_ATTEMPTS = 3
+        private val RETRY_BACKOFF_MS = longArrayOf(200L, 450L)
+        private val RETRYABLE_HTTP_STATUS = setOf(502, 503, 504, 520, 522, 524)
+        private val TRAILING_API_SUFFIX_RE = Regex("/(?:v1(?:/auth/login)?|v3/remote)$", RegexOption.IGNORE_CASE)
+
+        private fun isLargeReadEndpoint(path: String): Boolean =
+            path.endsWith("/hello") || path.endsWith("/events") || path.contains("/usage")
+
+        private fun isCoalesceableReadPath(path: String): Boolean =
+            path == "/v3/remote/sessions" ||
+                (path.startsWith("/v3/remote/runners/") && path.endsWith("/hello"))
+
+        private fun percentDecodeStrict(segment: String): String? {
+            if ('%' !in segment) return segment
+            val out = java.io.ByteArrayOutputStream(segment.length)
+            var i = 0
+            while (i < segment.length) {
+                val ch = segment[i]
+                if (ch == '%') {
+                    if (i + 2 >= segment.length) return null
+                    val hi = Character.digit(segment[i + 1], 16)
+                    val lo = Character.digit(segment[i + 2], 16)
+                    if (hi < 0 || lo < 0) return null
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                } else {
+                    val bytes = ch.toString().toByteArray(StandardCharsets.UTF_8)
+                    out.write(bytes)
+                    i += 1
+                }
+            }
+            return out.toString(StandardCharsets.UTF_8.name())
+        }
+
+        fun normalizeRemoteV3Path(rawPath: String): String? {
+            if (rawPath.isBlank() || '\\' in rawPath || '\u0000' in rawPath || rawPath.contains("//")) return null
+            if (!rawPath.startsWith("/v3/remote/") || rawPath == "/v3/remote/") return null
+            val rawSegments = rawPath.split('/').drop(1)
+            if (rawSegments.size < 3 || rawSegments[0] != "v3" || rawSegments[1] != "remote") return null
+
+            for (seg in rawSegments) {
+                if (seg.isEmpty() || seg == "." || seg == "..") return null
+                if (seg.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+                val decoded = percentDecodeStrict(seg) ?: return null
+                if (decoded.isEmpty() || decoded == "." || decoded == ".." ||
+                    '/' in decoded || '\\' in decoded || '\u0000' in decoded
+                ) {
+                    return null
+                }
+            }
+            // Confirm URI syntax validity while preserving safe percent-encoding (e.g. %20, +)
+            val parsed = runCatching { URI("http://127.0.0.1$rawPath") }.getOrNull() ?: return null
+            if (parsed.rawPath != rawPath) return null
+            return rawPath
+        }
+
+        fun validateBaseUrl(rawUrl: String): ValidatedEndpoint? {
+            val trimmed = rawUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            if (!uri.userInfo.isNullOrEmpty() || !uri.rawUserInfo.isNullOrEmpty()) return null
+            val host = uri.host?.lowercase()?.trim('[', ']') ?: return null
+            val isHttps = scheme == "https"
+            if (!isHttps && !isPrivateOrLoopbackHost(host)) return null
+            val cleanPath = (uri.rawPath ?: "").trimEnd('/').replace(TRAILING_API_SUFFIX_RE, "")
+            val hostPart = if (':' in host) "[$host]" else host
+            val portPart = if (uri.port in 1..65535) ":${uri.port}" else ""
+            return ValidatedEndpoint(baseUrl = "$scheme://$hostPart$portPart$cleanPath", isHttps = isHttps)
+        }
+
+        fun extractSessionCookie(setCookies: List<String>, allowHostPrefix: Boolean): String? {
+            for (raw in setCookies) {
+                val first = raw.substringBefore(';').trim()
+                val eq = first.indexOf('=')
+                if (eq <= 0) continue
+                val name = first.substring(0, eq).trim()
+                val value = first.substring(eq + 1).trim()
+                if (value.isEmpty()) continue
+                if (name == "__Host-agent_pulse_session" && allowHostPrefix) return "$name=$value"
+                if (name == "agent_pulse_session") return "$name=$value"
+            }
+            return null
+        }
+
+        internal fun isPrivateOrLoopbackHost(host: String): Boolean {
+            if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host.endsWith(".local") || host.endsWith(".ts.net")) {
+                return true
+            }
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            val nums = parts.map { it.toIntOrNull() ?: return false }
+            if (nums.any { it !in 0..255 }) return false
+            val (a, b) = nums[0] to nums[1]
+            return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 100 && b in 64..127)
+        }
+    }
+}

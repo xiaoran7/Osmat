@@ -1,0 +1,105 @@
+package dev.tanner.osmat.keepalive
+
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+
+/**
+ * Cookie-free localhost origin, DNS-rebinding, cross-port Fetch Metadata, and constant-time
+ * loopback token guard for [LoopbackControlServer].
+ *
+ * Author: Tanner
+ */
+class HttpOriginGuard {
+
+    fun isCrossSiteMutationBlocked(method: String, secFetchSiteHeader: String?): Boolean =
+        Companion.isCrossSiteMutationBlocked(method, secFetchSiteHeader)
+
+    fun sanitizeHeaders(rawHeaders: Map<String, String>): Map<String, String> =
+        Companion.sanitizeHeaders(rawHeaders)
+
+    companion object {
+        private val SAFE_READ_METHODS = setOf("GET", "HEAD", "OPTIONS")
+        private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")
+
+        fun isHostAllowed(hostHeader: String?, boundPort: Int): Boolean {
+            if (hostHeader == null) return true
+            val normalized = hostHeader.trim().lowercase(Locale.US)
+            if (normalized.isEmpty()) return false
+            return normalized == "127.0.0.1:$boundPort" || normalized == "localhost:$boundPort"
+        }
+
+        fun isOriginAllowed(originHeader: String?, boundPort: Int): Boolean {
+            if (originHeader == null) return true
+            val normalized = originHeader.trim().lowercase(Locale.US)
+            if (normalized.isEmpty()) return false
+            return normalized == "http://127.0.0.1:$boundPort" || normalized == "http://localhost:$boundPort"
+        }
+
+        fun isApiProtectedRoute(path: String): Boolean =
+            (path == "/v1" || path.startsWith("/v1/") || path == "/v3" || path.startsWith("/v3/")) &&
+                path != "/v1/health"
+
+        fun isSecFetchSiteAllowed(path: String, secFetchSiteHeader: String?): Boolean {
+            if (secFetchSiteHeader == null || !isApiProtectedRoute(path)) return true
+            val fetchSite = secFetchSiteHeader.trim().lowercase(Locale.US)
+            return fetchSite in ALLOWED_FETCH_SITES
+        }
+
+        fun isCrossSiteMutationBlocked(method: String, secFetchSiteHeader: String?): Boolean {
+            val normalizedMethod = method.trim().uppercase(Locale.US)
+            if (normalizedMethod in SAFE_READ_METHODS) {
+                return false
+            }
+            val fetchSite = secFetchSiteHeader?.trim()?.lowercase(Locale.US) ?: return false
+            return fetchSite !in ALLOWED_FETCH_SITES
+        }
+
+        fun isLoopbackTokenValid(
+            expectedToken: String?,
+            headerToken: String?,
+            queryToken: String?,
+        ): Boolean {
+            if (expectedToken.isNullOrEmpty()) return true
+            val candidate = headerToken?.trim()?.takeIf { it.isNotEmpty() }
+                ?: queryToken?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return false
+            return MessageDigest.isEqual(
+                expectedToken.toByteArray(StandardCharsets.UTF_8),
+                candidate.toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+
+        fun isSameOrigin(urlA: String?, urlB: String?): Boolean {
+            val a = parseOriginTuple(urlA) ?: return false
+            val b = parseOriginTuple(urlB) ?: return false
+            return a == b
+        }
+
+        private fun parseOriginTuple(rawUrl: String?): Triple<String, String, Int>? {
+            val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = uri.host?.lowercase(Locale.US)?.trim('[', ']')?.takeIf { it.isNotEmpty() } ?: return null
+            val port = when {
+                uri.port > 0 -> uri.port
+                scheme == "https" -> 443
+                else -> 80
+            }
+            return Triple(scheme, host, port)
+        }
+
+        fun sanitizeHeaders(rawHeaders: Map<String, String>): Map<String, String> {
+            if (rawHeaders.isEmpty()) return emptyMap()
+            val cleaned = LinkedHashMap<String, String>(rawHeaders.size)
+            for ((key, value) in rawHeaders) {
+                if (!key.trim().equals("cookie", ignoreCase = true)) {
+                    cleaned[key] = value
+                }
+            }
+            return cleaned
+        }
+    }
+}

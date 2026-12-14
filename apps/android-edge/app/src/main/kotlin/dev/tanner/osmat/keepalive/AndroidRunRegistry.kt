@@ -1,0 +1,566 @@
+package dev.tanner.osmat.keepalive
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Detached background run registry, replayable event buffer (1024 frames/run), live steer queue,
+ * millisecond abort coordinator, and interactive HITL approval waiter for Osmat Android Edge.
+ *
+ * Author: Tanner
+ */
+class AndroidRunRegistry(
+    private val streamHub: GatewayStreamHub? = null,
+    private val onApprovalDismissed: ((String) -> Unit)? = null,
+    private val onRunStarted: ((runId: String, startedAtMs: Long) -> Unit)? = null,
+    private val onRunEvent: ((runId: String, event: String, dataJson: String) -> Unit)? = null,
+    private val onRunFinished: ((runId: String, cancelled: Boolean) -> Unit)? = null,
+) : AutoCloseable {
+
+    data class BufferedRunEvent(
+        val seq: Long,
+        val event: String,
+        val dataJson: String,
+        val timestampMs: Long = System.currentTimeMillis(),
+    )
+
+    data class ApprovalDecision(
+        val approved: Boolean,
+        val allowInSession: Boolean = false,
+        val reason: String? = null,
+    )
+
+    data class PendingApproval(
+        val approvalId: String,
+        val runId: String,
+        val sessionId: String,
+        val turn: Int,
+        val toolCallId: String,
+        val toolName: String,
+        val input: JsonObject,
+        val code: String,
+        val reason: String,
+        val risk: String,
+        val createdAtIso: String,
+        val deferred: CompletableDeferred<ApprovalDecision>,
+    ) {
+        fun toPublicJson(): JsonObject = buildJsonObject {
+            put("approvalId", approvalId)
+            put("toolCallId", toolCallId)
+            put("toolName", toolName)
+            put("input", input)
+            put("code", code)
+            put("reason", reason)
+            put("risk", risk)
+            put("createdAt", createdAtIso)
+        }
+    }
+
+    data class ResolveApprovalResult(
+        val found: Boolean,
+        val runId: String? = null,
+        val sessionId: String? = null,
+        val approvalId: String? = null,
+        val toolCallId: String? = null,
+        val toolName: String? = null,
+    )
+
+    data class SubscriptionResult(
+        val found: Boolean,
+        val finished: Boolean,
+        val replay: List<BufferedRunEvent>,
+        val unsubscribe: () -> Unit,
+    )
+
+    internal class ActiveRunEntry(
+        val runId: String,
+        val sessionId: String,
+        val startedAtIso: String,
+    ) {
+        @Volatile var status: String = STATUS_RUNNING
+        @Volatile var finished: Boolean = false
+        @Volatile var finishedAtMs: Long = 0L
+        @Volatile var terminalEmitted: Boolean = false
+        @Volatile var job: Job? = null
+        @Volatile var abortConnectionHook: (() -> Unit)? = null
+        @Volatile var activeProcess: Process? = null
+        @Volatile var pendingApproval: PendingApproval? = null
+        val cancelled = AtomicBoolean(false)
+        val events = ArrayDeque<BufferedRunEvent>(64)
+        var lastSeq: Long = 0L
+        val steerQueue = ArrayDeque<String>(4)
+        val subscribers = CopyOnWriteArraySet<(BufferedRunEvent) -> Unit>()
+    }
+
+    inner class RunHandle internal constructor(private val entry: ActiveRunEntry) {
+        val runId: String get() = entry.runId
+        val sessionId: String get() = entry.sessionId
+
+        fun isCancelled(): Boolean = entry.cancelled.get()
+
+        fun publishEvent(event: String, dataJson: String): Long =
+            this@AndroidRunRegistry.publishEventInternal(entry, event, dataJson)
+
+        fun setAbortConnectionHook(hook: (() -> Unit)?) {
+            entry.abortConnectionHook = hook
+            if (hook != null && entry.cancelled.get()) {
+                runCatching { hook.invoke() }
+            }
+        }
+
+        fun setActiveProcess(proc: Process?) {
+            entry.activeProcess = proc
+            if (proc != null && entry.cancelled.get()) {
+                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            }
+        }
+
+        fun drainSteer(): List<String> = synchronized(lock) {
+            if (entry.steerQueue.isEmpty()) return@synchronized emptyList()
+            val drained = ArrayList<String>(entry.steerQueue.size)
+            while (entry.steerQueue.isNotEmpty()) {
+                drained.add(entry.steerQueue.removeFirst())
+            }
+            drained
+        }
+
+        suspend fun awaitApproval(
+            turn: Int,
+            toolCallId: String,
+            toolName: String,
+            input: JsonObject,
+            code: String,
+            reason: String,
+            risk: String,
+            onInlineNotify: ((approvalId: String, summary: String) -> Unit)? = null,
+        ): ApprovalDecision {
+            if (entry.cancelled.get()) {
+                return ApprovalDecision(approved = false, reason = "Run aborted while waiting for approval.")
+            }
+            val approvalId = "appr_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val deferred = CompletableDeferred<ApprovalDecision>()
+            val pending = PendingApproval(
+                approvalId = approvalId,
+                runId = entry.runId,
+                sessionId = entry.sessionId,
+                turn = turn,
+                toolCallId = toolCallId,
+                toolName = toolName,
+                input = input,
+                code = code,
+                reason = reason,
+                risk = risk,
+                createdAtIso = Instant.now().toString(),
+                deferred = deferred,
+            )
+            synchronized(lock) {
+                if (entry.cancelled.get() || entry.finished) {
+                    return ApprovalDecision(approved = false, reason = "Run aborted while waiting for approval.")
+                }
+                entry.pendingApproval = pending
+                entry.status = STATUS_AWAITING_APPROVAL
+            }
+
+            publishEvent(
+                "approval_needed",
+                buildJsonObject {
+                    put("type", "approval_needed")
+                    put("runId", entry.runId)
+                    put("sessionId", entry.sessionId)
+                    put("turn", turn)
+                    put("approvalId", approvalId)
+                    put("toolCallId", toolCallId)
+                    put("toolName", toolName)
+                    put("input", input)
+                    put("code", code)
+                    put("reason", reason)
+                    put("risk", risk)
+                }.toString(),
+            )
+            runCatching { onInlineNotify?.invoke(approvalId, "$toolName: $reason".take(180)) }
+
+            val decision = try {
+                deferred.await()
+            } catch (e: CancellationException) {
+                clearPendingApproval(entry, approvalId)
+                throw e
+            }
+
+            val resolvedEventJson = buildJsonObject {
+                put("type", "approval_resolved")
+                put("runId", entry.runId)
+                put("sessionId", entry.sessionId)
+                put("turn", turn)
+                put("approvalId", approvalId)
+                put("toolCallId", toolCallId)
+                put("toolName", toolName)
+                put("approved", decision.approved)
+            }.toString()
+            publishEvent("approval_resolved", resolvedEventJson)
+            return decision
+        }
+    }
+
+    private val lock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeRuns = LinkedHashMap<String, ActiveRunEntry>()
+    private val activeRunsBySession = HashMap<String, ActiveRunEntry>()
+    private val recentFinished = LinkedHashMap<String, ActiveRunEntry>()
+
+    fun startDetachedRun(
+        runId: String,
+        sessionId: String,
+        onWakeAcquire: (() -> Unit)? = null,
+        onWakeRelease: (() -> Unit)? = null,
+        block: suspend (RunHandle) -> Unit,
+    ): String {
+        val cleanRunId = runId.trim().ifEmpty { "run_${UUID.randomUUID().toString().replace("-", "").take(12)}" }
+        val cleanSessionId = sessionId.trim().ifEmpty { "default" }
+        val entry = ActiveRunEntry(
+            runId = cleanRunId,
+            sessionId = cleanSessionId,
+            startedAtIso = Instant.now().toString(),
+        )
+        val superseded = ArrayList<ActiveRunEntry>(2)
+        synchronized(lock) {
+            pruneRecentFinishedLocked()
+            activeRunsBySession[cleanSessionId]?.let { prior ->
+                activeRuns.remove(prior.runId)
+                superseded.add(prior)
+            }
+            activeRuns[cleanRunId]?.let { priorSame ->
+                if (priorSame !in superseded) {
+                    if (activeRunsBySession[priorSame.sessionId] === priorSame) {
+                        activeRunsBySession.remove(priorSame.sessionId)
+                    }
+                    superseded.add(priorSame)
+                }
+            }
+            recentFinished.remove(cleanRunId)
+            activeRuns[cleanRunId] = entry
+            activeRunsBySession[cleanSessionId] = entry
+        }
+        val priorJobs = superseded.mapNotNull { it.job }
+        for (old in superseded) {
+            cancelEntryExecution(old, "Superseded by a new run in this session.")
+        }
+
+        val startedAtMs = System.currentTimeMillis()
+        runCatching { onRunStarted?.invoke(cleanRunId, startedAtMs) }
+
+        val handle = RunHandle(entry)
+        val job = scope.launch {
+            onWakeAcquire?.invoke()
+            try {
+                for (pj in priorJobs) {
+                    if (entry.cancelled.get()) throw CancellationException("Run aborted.")
+                    runCatching { withTimeoutOrNull(1_500L) { pj.join() } }
+                }
+                if (entry.cancelled.get()) throw CancellationException("Run aborted.")
+                block(handle)
+            } catch (e: CancellationException) {
+                if (!entry.terminalEmitted) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "Run aborted."
+                    publishEventInternal(
+                        entry,
+                        "run_error",
+                        buildJsonObject {
+                            put("type", "run_error")
+                            put("ok", false)
+                            put("runId", entry.runId)
+                            put("sessionId", entry.sessionId)
+                            put("turn", 0)
+                            put("code", "RUN_ABORTED")
+                            put("message", msg)
+                            put("error", msg)
+                        }.toString(),
+                    )
+                }
+            } catch (t: Throwable) {
+                if (!entry.terminalEmitted) {
+                    val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+                    publishEventInternal(
+                        entry,
+                        "run_error",
+                        buildJsonObject {
+                            put("type", "run_error")
+                            put("ok", false)
+                            put("runId", entry.runId)
+                            put("sessionId", entry.sessionId)
+                            put("turn", 0)
+                            put("code", "RUN_INTERNAL_ERROR")
+                            put("message", msg)
+                            put("error", msg)
+                        }.toString(),
+                    )
+                }
+            } finally {
+                finishRun(entry)
+                onWakeRelease?.invoke()
+            }
+        }
+        entry.job = job
+        return cleanRunId
+    }
+
+    fun subscribe(
+        runId: String,
+        afterSeq: Long,
+        listener: (BufferedRunEvent) -> Unit,
+    ): SubscriptionResult {
+        val key = runId.trim()
+        synchronized(lock) {
+            pruneRecentFinishedLocked()
+            val entry = activeRuns[key] ?: recentFinished[key]
+                ?: return SubscriptionResult(found = false, finished = true, replay = emptyList(), unsubscribe = {})
+            val replay = entry.events.filter { it.seq > afterSeq }
+            val isFinished = entry.finished || !activeRuns.containsKey(key)
+            if (!isFinished) {
+                entry.subscribers.add(listener)
+            }
+            return SubscriptionResult(
+                found = true,
+                finished = isFinished,
+                replay = replay,
+                unsubscribe = { entry.subscribers.remove(listener) },
+            )
+        }
+    }
+
+    fun listActiveRuns(sessionId: String? = null): JsonArray {
+        val cleanSid = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(lock) {
+            return buildJsonArray {
+                for (entry in activeRuns.values) {
+                    if (cleanSid != null && entry.sessionId != cleanSid) continue
+                    val pending = entry.pendingApproval
+                    add(
+                        buildJsonObject {
+                            put("runId", entry.runId)
+                            put("sessionId", entry.sessionId)
+                            put("status", entry.status)
+                            put("startedAt", entry.startedAtIso)
+                            put("finished", entry.finished)
+                            put("lastSeq", entry.lastSeq)
+                            if (pending != null) put("pendingApproval", pending.toPublicJson()) else put("pendingApproval", JsonNull)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun enqueueSteer(runIdOrSessionId: String, text: String): Pair<Boolean, Int> {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) return false to 0
+        synchronized(lock) {
+            val entry = findActiveEntryLocked(runIdOrSessionId) ?: return false to 0
+            if (entry.steerQueue.size >= MAX_STEER_QUEUE) entry.steerQueue.removeFirst()
+            entry.steerQueue.addLast(cleanText)
+            return true to entry.steerQueue.size
+        }
+    }
+
+    fun abortRun(runIdOrSessionId: String): Pair<Boolean, String?> {
+        val target = synchronized(lock) { findActiveEntryLocked(runIdOrSessionId) } ?: return false to null
+        cancelEntryExecution(target, "Run aborted by user.")
+        return true to target.sessionId
+    }
+
+    fun abortSessionRun(sessionId: String): Boolean {
+        val target = synchronized(lock) { activeRunsBySession[sessionId.trim()] } ?: return false
+        cancelEntryExecution(target, "Session run aborted.")
+        return true
+    }
+
+    fun abortAllActiveRuns(): Int {
+        val targets = synchronized(lock) { activeRuns.values.toList() }
+        for (target in targets) {
+            cancelEntryExecution(target, "Run aborted by user from overlay.")
+        }
+        return targets.size
+    }
+
+    fun resolveApproval(
+        approvalIdOrToolCallId: String,
+        approved: Boolean,
+        allowInSession: Boolean = false,
+        reason: String? = null,
+    ): ResolveApprovalResult {
+        val target = approvalIdOrToolCallId.trim()
+        if (target.isEmpty()) return ResolveApprovalResult(found = false)
+        var matched: PendingApproval? = null
+        synchronized(lock) {
+            for (entry in activeRuns.values) {
+                val p = entry.pendingApproval ?: continue
+                if (p.approvalId == target || p.toolCallId == target) {
+                    entry.pendingApproval = null
+                    entry.status = STATUS_RUNNING
+                    matched = p
+                    break
+                }
+            }
+        }
+        val pending = matched ?: return ResolveApprovalResult(found = false)
+        dismissApprovalNotification(pending.approvalId)
+        pending.deferred.complete(ApprovalDecision(approved = approved, allowInSession = allowInSession, reason = reason))
+        return ResolveApprovalResult(
+            found = true,
+            runId = pending.runId,
+            sessionId = pending.sessionId,
+            approvalId = pending.approvalId,
+            toolCallId = pending.toolCallId,
+            toolName = pending.toolName,
+        )
+    }
+
+    override fun close() {
+        val snapshot = synchronized(lock) {
+            val all = activeRuns.values.toList()
+            activeRuns.clear()
+            activeRunsBySession.clear()
+            recentFinished.clear()
+            all
+        }
+        for (entry in snapshot) {
+            cancelEntryExecution(entry, "Loopback server shutting down.")
+        }
+        scope.cancel()
+    }
+
+    private fun publishEventInternal(entry: ActiveRunEntry, event: String, dataJson: String): Long {
+        val frame: BufferedRunEvent
+        synchronized(lock) {
+            entry.lastSeq += 1L
+            frame = BufferedRunEvent(seq = entry.lastSeq, event = event, dataJson = dataJson)
+            if (entry.events.size >= MAX_BUFFERED_EVENTS_PER_RUN) {
+                entry.events.removeFirst()
+            }
+            entry.events.addLast(frame)
+            if (event == "run_done") {
+                entry.status = STATUS_COMPLETED
+                entry.terminalEmitted = true
+            } else if (event == "run_error") {
+                entry.status = STATUS_FAILED
+                entry.terminalEmitted = true
+            }
+        }
+        streamHub?.publish(event, dataJson)
+        runCatching { onRunEvent?.invoke(entry.runId, event, dataJson) }
+        for (sub in entry.subscribers) {
+            runCatching { sub(frame) }
+        }
+        return frame.seq
+    }
+
+    private fun cancelEntryExecution(entry: ActiveRunEntry, reason: String) {
+        entry.cancelled.set(true)
+        val pending = synchronized(lock) {
+            val p = entry.pendingApproval
+            entry.pendingApproval = null
+            p
+        }
+        if (pending != null) {
+            dismissApprovalNotification(pending.approvalId)
+            pending.deferred.complete(ApprovalDecision(approved = false, reason = reason))
+        }
+        runCatching { entry.abortConnectionHook?.invoke() }
+        runCatching { entry.activeProcess?.takeIf { it.isAlive }?.destroyForcibly() }
+        entry.job?.cancel(CancellationException(reason))
+    }
+
+    private fun clearPendingApproval(entry: ActiveRunEntry, approvalId: String) {
+        val removed = synchronized(lock) {
+            val p = entry.pendingApproval
+            if (p?.approvalId == approvalId) {
+                entry.pendingApproval = null
+                if (!entry.finished) entry.status = STATUS_RUNNING
+                p
+            } else {
+                null
+            }
+        }
+        if (removed != null) dismissApprovalNotification(removed.approvalId)
+    }
+
+    private fun finishRun(entry: ActiveRunEntry) {
+        val pending: PendingApproval?
+        synchronized(lock) {
+            pending = entry.pendingApproval
+            entry.pendingApproval = null
+            entry.abortConnectionHook = null
+            entry.activeProcess = null
+            entry.finished = true
+            entry.finishedAtMs = System.currentTimeMillis()
+            if (entry.status == STATUS_RUNNING || entry.status == STATUS_AWAITING_APPROVAL) {
+                entry.status = if (entry.cancelled.get()) STATUS_FAILED else STATUS_COMPLETED
+            }
+            if (activeRuns[entry.runId] === entry) {
+                activeRuns.remove(entry.runId)
+            }
+            if (activeRunsBySession[entry.sessionId] === entry) {
+                activeRunsBySession.remove(entry.sessionId)
+            }
+            recentFinished[entry.runId] = entry
+            pruneRecentFinishedLocked()
+        }
+        if (pending != null) {
+            dismissApprovalNotification(pending.approvalId)
+            pending.deferred.complete(ApprovalDecision(approved = false, reason = "Run finished."))
+        }
+        entry.subscribers.clear()
+        runCatching { onRunFinished?.invoke(entry.runId, entry.cancelled.get()) }
+    }
+
+    private fun dismissApprovalNotification(approvalId: String) {
+        runCatching { onApprovalDismissed?.invoke(approvalId) }
+    }
+
+    private fun findActiveEntryLocked(runIdOrSessionId: String): ActiveRunEntry? {
+        val key = runIdOrSessionId.trim()
+        return activeRuns[key] ?: activeRunsBySession[key]
+    }
+
+    private fun pruneRecentFinishedLocked() {
+        val now = System.currentTimeMillis()
+        val iter = recentFinished.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next().value
+            if (e.finishedAtMs > 0L && now - e.finishedAtMs > FINISHED_RUN_TTL_MS) {
+                iter.remove()
+            }
+        }
+        while (recentFinished.size > MAX_RECENT_FINISHED_RUNS) {
+            val oldestKey = recentFinished.keys.firstOrNull() ?: break
+            recentFinished.remove(oldestKey)
+        }
+    }
+
+    companion object {
+        const val STATUS_RUNNING = "running"
+        const val STATUS_AWAITING_APPROVAL = "awaiting_approval"
+        const val STATUS_COMPLETED = "completed"
+        const val STATUS_FAILED = "failed"
+        const val MAX_BUFFERED_EVENTS_PER_RUN = 1024
+        private const val FINISHED_RUN_TTL_MS = 60_000L
+        private const val MAX_RECENT_FINISHED_RUNS = 32
+        private const val MAX_STEER_QUEUE = 16
+    }
+}

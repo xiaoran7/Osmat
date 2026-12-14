@@ -1,0 +1,492 @@
+package dev.tanner.osmat
+
+import dev.tanner.osmat.keepalive.ApprovalActionReceiver
+import dev.tanner.osmat.keepalive.ManualNotificationPermissionAction
+import android.app.NotificationManager
+import dev.tanner.osmat.keepalive.OsmatNotificationHelper
+import dev.tanner.osmat.keepalive.OsmatProactivePermissionStep
+import dev.tanner.osmat.keepalive.evaluateOsmatAlertChannelReady
+import dev.tanner.osmat.keepalive.isOsmatOemManualFloatRom
+import dev.tanner.osmat.keepalive.resolveOsmatProactivePermissionStep
+import dev.tanner.osmat.keepalive.StartupNotificationPromptAction
+import dev.tanner.osmat.keepalive.VivoPowerGuide
+import dev.tanner.osmat.keepalive.resolveManualNotificationPermissionAction
+import dev.tanner.osmat.keepalive.resolveStartupNotificationPromptAction
+import dev.tanner.osmat.keepalive.shouldMarkPermanentlyDeniedAfterDenial
+import dev.tanner.osmat.privilege.TwinNotificationListener
+import dev.tanner.osmat.push.OsmatPushManager
+import dev.tanner.osmat.push.computeAgentHubFcmSyncFingerprint
+import dev.tanner.osmat.security.NotificationOwnerHandoff
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class OsmatNotificationAndPushTest {
+
+    @Test
+    fun `startup permission state machine handles API 32, targetSdk 36 runtime retries, and permanent backoff`() {
+        // API 32 does not prompt runtime POST_NOTIFICATIONS
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 32,
+                targetSdkVersion = 36,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 0,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        // Already granted never prompts
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 36,
+                hasPermission = true,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 0,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        // Fresh install on API 36 / targetSdk 36 prompts runtime dialog
+        assertEquals(
+            StartupNotificationPromptAction.RUNTIME_DIALOG,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 36,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 0,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        // Single-launch debounce blocks second prompt in same launch
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 36,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = true,
+                promptAttempts = 1,
+                permanentlyDenied = false,
+                shouldShowRationale = true,
+            ),
+        )
+        // First denial retries on next cold launch
+        assertEquals(
+            StartupNotificationPromptAction.RUNTIME_DIALOG,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 36,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 1,
+                permanentlyDenied = false,
+                shouldShowRationale = true,
+            ),
+        )
+        // Permanently denied backs off automatically
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 36,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 2,
+                permanentlyDenied = true,
+                shouldShowRationale = false,
+            ),
+        )
+        // If OS resets permission state so rationale is true again, allow prompt
+        assertEquals(
+            StartupNotificationPromptAction.RUNTIME_DIALOG,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 36,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 2,
+                permanentlyDenied = true,
+                shouldShowRationale = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `startup permission state machine handles targetSdk 28 compat channel and one cold-launch retry`() {
+        // Fresh install on API 36 / targetSdk 28 uses compat channel + guide path
+        assertEquals(
+            StartupNotificationPromptAction.COMPAT_CHANNEL_AND_GUIDE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 28,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 0,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        // Single-launch debounce
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 28,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = true,
+                promptAttempts = 0,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        // After 1st dismissal, next cold launch retries once
+        assertEquals(
+            StartupNotificationPromptAction.COMPAT_CHANNEL_AND_GUIDE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 28,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 1,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        // After 2nd dismissal, backs off permanently
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 28,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 2,
+                permanentlyDenied = false,
+                shouldShowRationale = false,
+            ),
+        )
+        assertEquals(
+            StartupNotificationPromptAction.NONE,
+            resolveStartupNotificationPromptAction(
+                sdkInt = 36,
+                targetSdkVersion = 28,
+                hasPermission = false,
+                alreadyRequestedThisLaunch = false,
+                promptAttempts = 1,
+                permanentlyDenied = true,
+                shouldShowRationale = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `manual permission action routes permanently denied and targetSdk 28 directly to system settings`() {
+        assertEquals(
+            ManualNotificationPermissionAction.ALREADY_GRANTED,
+            resolveManualNotificationPermissionAction(36, 28, hasPermission = true, permanentlyDenied = false, shouldShowRationale = false),
+        )
+        assertEquals(
+            ManualNotificationPermissionAction.OPEN_SYSTEM_SETTINGS,
+            resolveManualNotificationPermissionAction(36, 28, hasPermission = false, permanentlyDenied = false, shouldShowRationale = false),
+        )
+        assertEquals(
+            ManualNotificationPermissionAction.RUNTIME_DIALOG,
+            resolveManualNotificationPermissionAction(36, 36, hasPermission = false, permanentlyDenied = false, shouldShowRationale = false),
+        )
+        assertEquals(
+            ManualNotificationPermissionAction.OPEN_SYSTEM_SETTINGS,
+            resolveManualNotificationPermissionAction(36, 36, hasPermission = false, permanentlyDenied = true, shouldShowRationale = false),
+        )
+        assertEquals(
+            ManualNotificationPermissionAction.RUNTIME_DIALOG,
+            resolveManualNotificationPermissionAction(36, 36, hasPermission = false, permanentlyDenied = true, shouldShowRationale = true),
+        )
+        assertFalse(shouldMarkPermanentlyDeniedAfterDenial(32, promptedBefore = true, canShowRationale = false))
+        assertFalse(shouldMarkPermanentlyDeniedAfterDenial(36, promptedBefore = false, canShowRationale = false))
+        assertFalse(shouldMarkPermanentlyDeniedAfterDenial(36, promptedBefore = true, canShowRationale = true))
+        assertTrue(shouldMarkPermanentlyDeniedAfterDenial(36, promptedBefore = true, canShowRationale = false))
+    }
+
+    @Test
+    fun `AgentHub FCM sync fingerprint deduplicates steady state and re-syncs on rotation, auth change, or force`() {
+        assertNull(
+            computeAgentHubFcmSyncFingerprint(
+                enabled = false,
+                baseUrl = "https://hub.example.com",
+                cookie = "sid=1",
+                accessToken = "",
+                fcmToken = "fcm_tok_12345678901234567890",
+                lastSyncedFingerprint = null,
+                force = false,
+            ),
+        )
+        assertNull(
+            computeAgentHubFcmSyncFingerprint(
+                enabled = true,
+                baseUrl = "https://hub.example.com",
+                cookie = "",
+                accessToken = "",
+                fcmToken = "fcm_tok_12345678901234567890",
+                lastSyncedFingerprint = null,
+                force = false,
+            ),
+        )
+        val firstFp = computeAgentHubFcmSyncFingerprint(
+            enabled = true,
+            baseUrl = "https://hub.example.com/",
+            cookie = "sid=1",
+            accessToken = "",
+            fcmToken = "fcm_tok_1",
+            lastSyncedFingerprint = null,
+            force = false,
+        )
+        assertNotNull(firstFp)
+        // Same fingerprint without force skips redundant registration
+        assertNull(
+            computeAgentHubFcmSyncFingerprint(
+                enabled = true,
+                baseUrl = "https://hub.example.com",
+                cookie = "sid=1",
+                accessToken = "",
+                fcmToken = "fcm_tok_1",
+                lastSyncedFingerprint = firstFp,
+                force = false,
+            ),
+        )
+        // Force resync (e.g. post-permission-grant) bypasses steady-state skip
+        assertEquals(
+            firstFp,
+            computeAgentHubFcmSyncFingerprint(
+                enabled = true,
+                baseUrl = "https://hub.example.com",
+                cookie = "sid=1",
+                accessToken = "",
+                fcmToken = "fcm_tok_1",
+                lastSyncedFingerprint = firstFp,
+                force = true,
+            ),
+        )
+        // Token rotation or credential change triggers re-sync
+        assertNotNull(
+            computeAgentHubFcmSyncFingerprint(
+                enabled = true,
+                baseUrl = "https://hub.example.com",
+                cookie = "sid=1",
+                accessToken = "",
+                fcmToken = "fcm_tok_2",
+                lastSyncedFingerprint = firstFp,
+                force = false,
+            ),
+        )
+        assertNotNull(
+            computeAgentHubFcmSyncFingerprint(
+                enabled = true,
+                baseUrl = "https://hub.example.com",
+                cookie = "sid=2",
+                accessToken = "",
+                fcmToken = "fcm_tok_1",
+                lastSyncedFingerprint = firstFp,
+                force = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `deep link js encoder safely escapes session keys`() {
+        val js = OsmatNotificationHelper.buildDeepLinkJs("ah:pc-1::hub-99")
+        assertTrue(js.contains("osmat-open-session"))
+        assertTrue(js.contains("\"ah:pc-1::hub-99\""))
+    }
+
+    @Test
+    fun `oem background power and autostart guides target vivo, xiaomi, oppo, huawei and generic safely`() {
+        val vivoPower = VivoPowerGuide.buildBackgroundPowerSpecs(vivoOrIqoo = true, manufacturer = "vivo", brand = "vivo")
+        assertEquals(VivoPowerGuide.VIVO_POWER_HIGH_BG_ACTIVITY, vivoPower.first().second)
+        assertTrue(vivoPower.any { it.second == VivoPowerGuide.VIVO_ABE_EXCESSIVE_POWER_ACTIVITY })
+
+        val vivoAuto = VivoPowerGuide.buildAutoStartSpecs(manufacturer = "vivo", brand = "iQOO")
+        assertEquals(VivoPowerGuide.VIVO_PERM_BG_START_ACTIVITY, vivoAuto.first().second)
+        assertTrue(vivoAuto.any { it.second == VivoPowerGuide.VIVO_SECURE_BG_START_ACTIVITY })
+
+        val xiaomiPower = VivoPowerGuide.buildBackgroundPowerSpecs(vivoOrIqoo = false, manufacturer = "Xiaomi", brand = "Redmi")
+        assertEquals("com.miui.powerkeeper", xiaomiPower.first().first)
+
+        val oppoPower = VivoPowerGuide.buildBackgroundPowerSpecs(vivoOrIqoo = false, manufacturer = "OnePlus", brand = "OnePlus")
+        assertEquals("com.oplus.battery", oppoPower.first().first)
+
+        val huaweiAuto = VivoPowerGuide.buildAutoStartSpecs(manufacturer = "HONOR", brand = "HONOR")
+        assertTrue(huaweiAuto.any { it.first == "com.hihonor.systemmanager" })
+
+        val genericPower = VivoPowerGuide.buildBackgroundPowerSpecs(vivoOrIqoo = false, manufacturer = "Google", brand = "Pixel")
+        assertTrue(genericPower.isEmpty())
+    }
+
+    @Test
+    fun `notification owner handoff suppresses duplicate push before handoff and stamps local only`() {
+        val handoff = NotificationOwnerHandoff()
+
+        assertTrue(handoff.shouldSuppressDuplicatePush(hermesInstalled = true, handoffCompleted = false))
+        assertFalse(handoff.shouldSuppressDuplicatePush(hermesInstalled = true, handoffCompleted = true))
+        assertFalse(handoff.shouldSuppressDuplicatePush(hermesInstalled = false, handoffCompleted = false))
+
+        val preHandoff = TwinNotificationListener.stampLocalNotification(
+            key = "0|com.tencent.mm|101",
+            packageName = "com.tencent.mm",
+            title = "Course Reminder",
+            text = "Distributed Systems starts in 10m",
+            postedAtMs = 1_765_000_000_000L,
+            hermesInstalled = true,
+            handoffCompleted = false,
+        )
+        assertTrue(preHandoff.localOnly)
+        assertTrue(preHandoff.pushSuppressed)
+        assertTrue(preHandoff.toJsonLine().contains("\"local_only\":true"))
+
+        val postHandoff = TwinNotificationListener.stampLocalNotification(
+            key = "0|com.tencent.mm|102",
+            packageName = "com.tencent.mm",
+            title = "Course Reminder",
+            text = "Chapter 05 unlocked",
+            postedAtMs = 1_765_000_060_000L,
+            hermesInstalled = true,
+            handoffCompleted = true,
+        )
+        assertTrue(postHandoff.localOnly)
+        assertFalse(postHandoff.pushSuppressed)
+    }
+
+    @Test
+    fun `lockscreen blocks approval action while permitting deny and alert channel masks push token`() {
+        assertTrue(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_APPROVE, isKeyguardLocked = true))
+        assertFalse(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_DENY, isKeyguardLocked = true))
+        assertFalse(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_APPROVE, isKeyguardLocked = false))
+
+        assertEquals("osmat_alerts_v3", OsmatNotificationHelper.ALERT_CHANNEL_ID)
+        assertFalse(OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE)
+        assertTrue(
+            evaluateOsmatAlertChannelReady(
+                hasPermission = true,
+                importance = NotificationManager.IMPORTANCE_HIGH,
+                hasSound = true,
+            ),
+        )
+        assertFalse(
+            evaluateOsmatAlertChannelReady(
+                hasPermission = false,
+                importance = NotificationManager.IMPORTANCE_HIGH,
+                hasSound = true,
+            ),
+        )
+        assertFalse(
+            evaluateOsmatAlertChannelReady(
+                hasPermission = true,
+                importance = NotificationManager.IMPORTANCE_DEFAULT,
+                hasSound = true,
+            ),
+        )
+        assertFalse(
+            evaluateOsmatAlertChannelReady(
+                hasPermission = true,
+                importance = NotificationManager.IMPORTANCE_HIGH,
+                hasSound = false,
+            ),
+        )
+        assertEquals(
+            "abcdefghij…456789",
+            OsmatPushManager.maskToken("abcdefghij_middle_secret_456789"),
+        )
+    }
+
+    @Test
+    fun `proactive coordinator never locks out targetSdk 28 and escalates battery channel and OEM float`() {
+        assertTrue(isOsmatOemManualFloatRom(manufacturer = "vivo", brand = "vivo"))
+        assertFalse(isOsmatOemManualFloatRom(manufacturer = "Google", brand = "Pixel"))
+
+        // targetSdk 28 on Android 17 must proactively prompt every cold launch when notifications are off
+        assertEquals(
+            OsmatProactivePermissionStep.WAIT_COMPAT_THEN_SHEET_NOTIFICATIONS,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 28, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = true,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = true, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_ENABLE_NOTIFICATIONS,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 28, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = true,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = true, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = true, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_BATTERY_EXEMPTION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 28, alertsEnabled = true, hasPermission = true,
+                channelHeadsUpReady = true, batteryOptimizationIgnored = false, permanentlyDenied = false,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = true,
+                alreadyCheckedCompatThisLaunch = true, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = true, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_ENABLE_CHANNEL_HEADS_UP,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 28, alertsEnabled = true, hasPermission = true,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = true, permanentlyDenied = false,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = true,
+                alreadyCheckedCompatThisLaunch = true, alreadyRequestedBatteryThisLaunch = true,
+                autoBatteryPromptedBefore = true, isOemManualFloatRom = true, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_CONFIRM_OEM_FLOAT,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 28, alertsEnabled = true, hasPermission = true,
+                channelHeadsUpReady = true, batteryOptimizationIgnored = true, permanentlyDenied = false,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = true,
+                alreadyCheckedCompatThisLaunch = true, alreadyRequestedBatteryThisLaunch = true,
+                autoBatteryPromptedBefore = true, isOemManualFloatRom = true, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        assertEquals(
+            OsmatProactivePermissionStep.NONE,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 28, alertsEnabled = true, hasPermission = true,
+                channelHeadsUpReady = true, batteryOptimizationIgnored = true, permanentlyDenied = false,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = true,
+                alreadyCheckedCompatThisLaunch = true, alreadyRequestedBatteryThisLaunch = true,
+                autoBatteryPromptedBefore = true, isOemManualFloatRom = true, oemFloatConfirmedV3 = true,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `product invariants lock non-persistent WeChat-style alerts as default`() {
+        assertFalse(
+            OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE,
+            "Persistent foreground keepalive notification must default to false (WeChat-style transient heads-up alerts).",
+        )
+        assertEquals("osmat_alerts_v3", OsmatNotificationHelper.ALERT_CHANNEL_ID)
+    }
+}

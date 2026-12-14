@@ -1,0 +1,539 @@
+package dev.tanner.osmat.keepalive
+
+import android.content.Context
+import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.dovet.DovetGatewayClient
+import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.privilege.EmbeddedPosixShell
+import dev.tanner.osmat.privilege.NowPlayingController
+import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.time.Instant
+
+/**
+ * Standalone On-Device Multi-Turn Agent Runner (`DEFAULT_MAX_TURNS = 25`, `MAX_ALLOWED_TURNS = 48`)
+ * for Osmat Android Edge v2.6.5 with lossless structured history, multimodal images/screenshots,
+ * 78% auto-compaction, overflow recovery, repeat-call circuit breaker, boulder todo continuation,
+ * live steer injection, streaming shell output deltas, and interactive HITL approval gating.
+ *
+ * Author: Tanner
+ */
+class OnDeviceAgentRunner(
+    private val context: Context?,
+    private val wireClient: PhoneDirectWireClient,
+    private val configStore: SecureConfigStore,
+    private val posixShell: EmbeddedPosixShell,
+    private val shizukuExecutor: ShizukuStepExecutor?,
+    private val nowPlayingController: NowPlayingController?,
+    private val streamHub: GatewayStreamHub? = null,
+    private val magpieClient: MagpieCloudGatewayClient? = null,
+    private val dovetClient: DovetGatewayClient? = null,
+    private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
+) {
+
+    data class AgentRunParams(
+        val runId: String,
+        val sessionId: String,
+        val prompt: String,
+        val apiBaseUrl: String? = null,
+        val apiKey: String? = null,
+        val wireProtocol: String? = null,
+        val modelId: String? = null,
+        val maxTurns: Int = DEFAULT_MAX_TURNS,
+        val images: List<PhoneDirectWireClient.WireImageAttachment> = emptyList(),
+        val harnessMode: String = "auto",
+        val permissionPolicy: String = "auto",
+        val effort: String? = null,
+        val truncateBeforeEntryId: String? = null,
+        val enableApprovals: Boolean = true,
+    )
+
+    class AgentRunControl(
+        val isCancelled: () -> Boolean = { false },
+        val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+        val onActiveProcess: ((Process?) -> Unit)? = null,
+        val drainSteer: () -> List<String> = { emptyList() },
+        val awaitApproval: (suspend (
+            turn: Int,
+            toolCallId: String,
+            toolName: String,
+            input: JsonObject,
+            code: String,
+            reason: String,
+            risk: String,
+        ) -> AndroidRunRegistry.ApprovalDecision)? = null,
+    )
+
+    data class AgentRunSummary(
+        val ok: Boolean,
+        val runId: String,
+        val sessionId: String,
+        val modelId: String,
+        val turns: Int,
+        val finalText: String,
+        val todos: JsonArray,
+        val errorMessage: String? = null,
+        val usage: PhoneDirectWireClient.AgentTokenUsage = PhoneDirectWireClient.AgentTokenUsage(),
+    )
+
+    private val toolDeps = OnDeviceAgentHelpers.ToolRuntimeDeps(
+        configStore, posixShell, shizukuExecutor, nowPlayingController, magpieClient, dovetClient, crossDeviceBridge,
+    )
+
+    suspend fun runStreaming(
+        params: AgentRunParams,
+        runControl: AgentRunControl? = null,
+        onSseEvent: (event: String, dataJson: String) -> Unit,
+    ): AgentRunSummary = withContext(Dispatchers.IO) {
+        val storedCfg = configStore.getGatewayConfig()
+        val explicitBaseUrl = params.apiBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedBaseUrl = explicitBaseUrl ?: storedCfg.apiBaseUrl
+        val canReuseStoredKey = explicitBaseUrl == null || HttpOriginGuard.isSameOrigin(explicitBaseUrl, storedCfg.apiBaseUrl)
+        val resolvedApiKey = params.apiKey?.trim()?.takeIf {
+            it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it)
+        } ?: if (canReuseStoredKey) storedCfg.apiKey else ""
+        val resolvedModel = params.modelId?.trim()?.takeIf { it.isNotEmpty() } ?: storedCfg.defaultModel
+        val resolvedProtocol = PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol(
+            params.wireProtocol?.takeIf { it.isNotBlank() } ?: storedCfg.wireProtocol,
+            resolvedBaseUrl,
+        )
+        val boundedTurns = params.maxTurns.coerceIn(1, MAX_ALLOWED_TURNS)
+        val resolvedMode = when (params.harnessMode.trim().lowercase()) {
+            "omo-guarded" -> "omo-guarded"; "omo-dag" -> "omo-dag"; else -> "pi-sovereign"
+        }
+
+        val emit: (String, JsonObject) -> Unit = { event, payloadObj ->
+            val serialized = payloadObj.toString()
+            if (runControl == null) streamHub?.publish(event, serialized)
+            onSseEvent(event, serialized)
+        }
+
+        emit("run_start", buildJsonObject {
+            put("type", "run_start"); put("runId", params.runId); put("sessionId", params.sessionId)
+            put("modelId", resolvedModel); put("resolvedMode", resolvedMode)
+            put("executionPlane", "phone-direct-api"); put("timestamp", Instant.now().toString())
+        })
+
+        if (resolvedBaseUrl.isBlank()) {
+            val msg = "Gateway apiBaseUrl is not configured. Configure /v1/config first."
+            emitRunError(emit, params.runId, params.sessionId, 0, "GATEWAY_UNCONFIGURED", msg)
+            return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
+        }
+
+        val effectivePrompt = params.prompt.trim().ifEmpty { if (params.images.isNotEmpty()) "请分析附带的图片。" else "" }
+        if (effectivePrompt.isEmpty()) {
+            val msg = "Prompt or image attachment is required."
+            emitRunError(emit, params.runId, params.sessionId, 0, "PROMPT_REQUIRED", msg)
+            return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
+        }
+
+        if (!params.truncateBeforeEntryId.isNullOrBlank()) {
+            runCatching { configStore.truncateSession(params.sessionId, beforeEntryId = params.truncateBeforeEntryId) }
+        }
+
+        val existingSession = configStore.getSession(params.sessionId)
+        val rehydrated = OnDeviceAgentHelpers.rehydrateConversation(existingSession?.messages.orEmpty())
+        val conversation = rehydrated.messages
+        val usedToolCallIds = rehydrated.usedToolCallIds
+        var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
+            ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
+        var todosUpdatedThisRun = false
+
+        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt, images = params.images))
+        val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
+        pendingPersist.add(SecureConfigStore.StoredSessionMessage(
+            role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
+            entryId = "${params.runId}_user", imageCount = params.images.size,
+        ))
+        fun flushPersistedMessages() {
+            if (pendingPersist.isEmpty()) return
+            val batch = pendingPersist.toList()
+            pendingPersist.clear()
+            runCatching {
+                configStore.appendStructuredMessages(
+                    sessionId = params.sessionId, modelId = resolvedModel, newMessages = batch,
+                    todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
+                )
+            }
+        }
+
+        val systemPrompt = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, params.harnessMode, params.permissionPolicy)
+
+        val compactFocus = OnDeviceFileAndSkillTools.parseManualCompactCommand(effectivePrompt)
+        if (compactFocus != null) {
+            val comp = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, preserveRecentTurns = 2, aggressive = true)
+            val persistedCompact = runCatching {
+                configStore.compactSessionHistory(
+                    sessionId = params.sessionId,
+                    summaryText = compactFocus.ifEmpty { comp.summary },
+                    keepRecentUserTurns = 2,
+                )
+            }.getOrDefault(false)
+            emitCompaction(emit, params.runId, params.sessionId, "manual", comp)
+            val focusNote = if (compactFocus.isNotEmpty()) "（聚焦：$compactFocus）" else ""
+            val reply = if (comp.compacted || persistedCompact) {
+                "已完成手动上下文压缩并落盘$focusNote：${comp.tokensBefore} -> ${comp.tokensAfter} 估算 Token（${comp.summary}）。"
+            } else {
+                "当前会话上下文较短，无需压缩$focusNote（约 ${comp.tokensBefore} Token）。"
+            }
+            pendingPersist.add(SecureConfigStore.StoredSessionMessage(
+                role = "assistant", content = reply, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_assistant",
+            ))
+            flushPersistedMessages()
+            emit("run_done", buildJsonObject {
+                put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)
+                put("modelId", resolvedModel); put("resolvedModel", resolvedModel)
+                put("turns", 0); put("turnsExecuted", 0); put("text", reply); put("todos", currentTodos)
+                put("usage", buildJsonObject { put("inputTokens", 0); put("outputTokens", 0); put("cacheReadTokens", 0); put("cacheWriteTokens", 0) })
+            })
+            return@withContext AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, 0, reply, currentTodos)
+        }
+        val mpExtraHeaders = LinkedHashMap<String, String>()
+        val enabledMcpServers = resolveMagpieHeadersAndMcp(resolvedBaseUrl, mpExtraHeaders)
+        val dovetEnabled = dovetClient?.getConfig()?.let { it.enabled && it.enableAgentTools } == true
+        val tools = OnDeviceAgentHelpers.buildToolSpecs(enabledMcpServers, dovetEnabled) + (crossDeviceBridge?.buildPcControlToolSpecs() ?: emptyList())
+        val contextWindow = OnDeviceAgentHelpers.estimateContextWindow(resolvedModel)
+        val thinkingBudget = OnDeviceAgentHelpers.resolveThinkingBudget(params.effort, resolvedProtocol, resolvedModel)
+
+        val fullAssistantReply = StringBuilder()
+        var lastTurnText = ""
+        var completedTurns = 0
+        var endedOnToolExecution = false
+        var totalInputTokens = 0; var totalOutputTokens = 0; var totalCacheReadTokens = 0; var totalCacheWriteTokens = 0
+        var lastCallSig: String? = null
+        var consecutiveRepeats = 0
+        var boulderNudgeSent = false
+        var overflowRetriedTurn = 0
+        var steerSeq = 0
+        var assistantSegmentSeq = 0
+        val sessionAllowedTools = HashSet<String>()
+
+        fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens)
+
+        fun applySteerMessages(turn: Int, msgs: List<String>) {
+            for (s in msgs) {
+                steerSeq += 1
+                conversation.add(PhoneDirectWireClient.AgentMessage.User(content = s))
+                pendingPersist.add(SecureConfigStore.StoredSessionMessage("user", s, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq"))
+            }
+            emit("steer_applied", buildJsonObject {
+                put("type", "steer_applied"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn)
+                put("messages", buildJsonArray { msgs.forEach { add(JsonPrimitive(it)) } })
+            })
+        }
+
+        fun drainPendingSteer(): List<String> =
+            runControl?.drainSteer?.invoke().orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+
+        fun drainAndInjectSteer(turn: Int): Boolean {
+            val msgs = drainPendingSteer()
+            if (msgs.isEmpty()) return false
+            applySteerMessages(turn, msgs)
+            return true
+        }
+
+        val checkCancelled: suspend () -> Unit = {
+            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
+            currentCoroutineContext().ensureActive()
+        }
+
+        try {
+            for (turn in 1..boundedTurns) {
+                checkCancelled()
+                if (turn > 1) drainAndInjectSteer(turn)
+                completedTurns = turn
+                emit("turn_start", buildJsonObject { put("type", "turn_start"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn) })
+
+                fun invokeTurn(): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
+                    request = PhoneDirectWireClient.AgentWireRequest(
+                        baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
+                        systemPrompt = systemPrompt, messages = conversation, tools = tools,
+                        protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
+                        reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
+                        isCancelled = runControl?.isCancelled, onAbortableConnection = runControl?.onAbortableConnection,
+                    ),
+                    onThinkingDelta = { delta ->
+                        emit("thinking_delta", buildJsonObject { put("type", "thinking_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
+                    },
+                    onTextDelta = { delta ->
+                        emit("text_delta", buildJsonObject { put("type", "text_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
+                    },
+                )
+
+                var turnOutcome = invokeTurn()
+                checkCancelled()
+                if (!turnOutcome.ok && overflowRetriedTurn != turn && OnDeviceAgentHelpers.isContextOverflowError(turnOutcome.statusCode, turnOutcome.errorMessage)) {
+                    overflowRetriedTurn = turn
+                    val comp = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, preserveRecentTurns = 2, aggressive = true)
+                    emitCompaction(emit, params.runId, params.sessionId, "overflow-recovery", comp)
+                    turnOutcome = invokeTurn()
+                    checkCancelled()
+                }
+
+                totalInputTokens += turnOutcome.usage.inputTokens
+                totalOutputTokens += turnOutcome.usage.outputTokens
+                totalCacheReadTokens += turnOutcome.usage.cacheReadTokens
+                totalCacheWriteTokens += turnOutcome.usage.cacheWriteTokens
+
+                if (!turnOutcome.ok) {
+                    val errText = turnOutcome.errorMessage ?: "Model wire turn failed."
+                    flushPersistedMessages()
+                    emitRunError(emit, params.runId, params.sessionId, turn, "WIRE_TURN_ERROR", errText)
+                    return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errText, totalUsage())
+                }
+
+                val normalizedCalls = turnOutcome.toolCalls.mapIndexed { idx, tc ->
+                    val uniqueId = OnDeviceAgentHelpers.normalizeUniqueToolCallId(tc.id, turn, idx, usedToolCallIds)
+                    if (uniqueId == tc.id) tc else tc.copy(id = uniqueId)
+                }
+                lastTurnText = turnOutcome.text
+                if (turnOutcome.text.isNotEmpty()) {
+                    if (fullAssistantReply.isNotEmpty()) fullAssistantReply.append('\n')
+                    fullAssistantReply.append(turnOutcome.text)
+                }
+
+                conversation.add(PhoneDirectWireClient.AgentMessage.Assistant(
+                    content = turnOutcome.text, toolCalls = normalizedCalls,
+                    thinkingBlocks = turnOutcome.thinkingBlocks, reasoningContent = turnOutcome.reasoningContent,
+                ))
+                val pendingSteer = if (normalizedCalls.isEmpty() && turn < boundedTurns) drainPendingSteer() else emptyList()
+                val boulderEligible = todosUpdatedThisRun || resolvedMode == "omo-guarded" || resolvedMode == "omo-dag"
+                val boulderRemaining = if (normalizedCalls.isEmpty() && pendingSteer.isEmpty() && boulderEligible && !boulderNudgeSent && turn < boundedTurns) {
+                    OnDeviceAgentHelpers.toStoredTodos(currentTodos).filter { it.status == "pending" || it.status == "in_progress" }
+                } else emptyList()
+                val willContinue = normalizedCalls.isNotEmpty() || pendingSteer.isNotEmpty() || boulderRemaining.isNotEmpty()
+                val hasVisibleSegment = turnOutcome.text.trim().isNotEmpty() || turnOutcome.thinking.trim().isNotEmpty()
+                val assistantEntryId = when {
+                    !willContinue -> "${params.runId}_assistant"
+                    hasVisibleSegment -> {
+                        assistantSegmentSeq += 1
+                        "${params.runId}_assistant_t$assistantSegmentSeq"
+                    }
+                    else -> "${params.runId}_a$turn"
+                }
+                pendingPersist.add(SecureConfigStore.StoredSessionMessage(
+                    role = "assistant", content = turnOutcome.text, timestampMs = System.currentTimeMillis(),
+                    entryId = assistantEntryId, thinking = turnOutcome.thinking,
+                    thinkingBlocks = turnOutcome.thinkingBlocks.map { SecureConfigStore.StoredThinkingBlock(it.thinking, it.signature, it.redactedData) },
+                    reasoningContent = turnOutcome.reasoningContent,
+                    toolCalls = normalizedCalls.map { SecureConfigStore.StoredToolCall(it.id, it.name, it.argumentsJson, it.thoughtSignature) },
+                ))
+
+                if (normalizedCalls.isEmpty()) {
+                    if (pendingSteer.isNotEmpty()) {
+                        applySteerMessages(turn, pendingSteer)
+                        flushPersistedMessages()
+                        continue
+                    }
+                    if (boulderRemaining.isNotEmpty()) {
+                        boulderNudgeSent = true
+                        val nudge = "[GUARD:boulder-todo-continuation] 仍有未完成的任务清单项（${boulderRemaining.joinToString("; ") { "${it.id}: ${it.title}" }}）。请继续完成并更新 todo_write，若存在阻塞请说明原因。"
+                        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = nudge))
+                        flushPersistedMessages()
+                        continue
+                    }
+                    endedOnToolExecution = false
+                    break
+                }
+
+                if (turnOutcome.stopReason == "length" || turnOutcome.stopReason == "max_tokens") {
+                    endedOnToolExecution = true
+                    val rejectMsg = """{"ok":false,"code":"TRUNCATED_TOOL_CALL","error":"Model hit max_tokens while emitting tool arguments; tool execution rejected. Split the step and retry."}"""
+                    for (call in normalizedCalls) {
+                        emitToolStart(emit, params.runId, params.sessionId, turn, call)
+                        emitToolEnd(emit, params.runId, params.sessionId, turn, call, "blocked", false, 0L, rejectMsg)
+                        conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(call.id, rejectMsg, isError = true, toolName = call.name))
+                        pendingPersist.add(SecureConfigStore.StoredSessionMessage(role = "tool", content = rejectMsg, timestampMs = System.currentTimeMillis(), entryId = "${call.id}_res", toolCallId = call.id, toolName = call.name, isError = true))
+                    }
+                    flushPersistedMessages()
+                    continue
+                }
+
+                endedOnToolExecution = true
+                for (call in normalizedCalls) {
+                    checkCancelled()
+                    emitToolStart(emit, params.runId, params.sessionId, turn, call)
+                    val t0 = System.currentTimeMillis()
+                    val callSig = OnDeviceAgentHelpers.buildStableArgsSignature(call.name, call.arguments)
+                    val nextRepeats = if (callSig == lastCallSig) consecutiveRepeats + 1 else 1
+                    consecutiveRepeats = nextRepeats
+                    lastCallSig = callSig
+
+                    val (toolStatus, toolOk, toolOutputJson) = when {
+                        nextRepeats >= 3 -> Triple("blocked", false, buildJsonObject {
+                            put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
+                            put("error", "Tool '${call.name}' repeated 3 consecutive times with identical arguments; blocked to break loop.")
+                        }.toString())
+                        call.parseError != null -> Triple("failed", false, buildJsonObject {
+                            put("ok", false); put("code", "INVALID_TOOL_ARGUMENTS_JSON")
+                            put("error", "Malformed JSON arguments for tool '${call.name}': ${call.parseError}")
+                        }.toString())
+                        else -> runGuardedToolCall(
+                            params, runControl, sessionAllowedTools, turn, call,
+                            onTodoUpdated = { todos ->
+                                currentTodos = todos
+                                todosUpdatedThisRun = true
+                                emit("todo_update", buildJsonObject { put("type", "todo_update"); put("runId", params.runId); put("sessionId", params.sessionId); put("todos", todos) })
+                            },
+                            onShellDelta = { stream, delta ->
+                                emit("tool_output_delta", buildJsonObject {
+                                    put("type", "tool_output_delta"); put("runId", params.runId); put("sessionId", params.sessionId)
+                                    put("turn", turn); put("toolCallId", call.id); put("toolName", call.name); put("stream", stream); put("delta", delta)
+                                })
+                            },
+                            checkCancelled = checkCancelled,
+                        )
+                    }
+
+                    val dur = System.currentTimeMillis() - t0
+                    val sseOutput = OnDeviceAgentHelpers.stripScreenshotBlobForSse(toolOutputJson)
+                    emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, sseOutput)
+
+                    val (cleanedForModel, screenshotAttachment) = OnDeviceAgentHelpers.extractScreenshotAttachment(toolOutputJson, call.name)
+                    if (screenshotAttachment != null) OnDeviceAgentHelpers.clearPriorToolImages(conversation)
+                    conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(
+                        toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
+                        images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
+                    ))
+                    pendingPersist.add(SecureConfigStore.StoredSessionMessage(
+                        role = "tool", content = sseOutput.take(16_000), timestampMs = System.currentTimeMillis(),
+                        entryId = "${call.id}_res", toolCallId = call.id, toolName = call.name,
+                        isError = !toolOk, durationMs = dur, imageCount = if (screenshotAttachment != null) 1 else 0,
+                    ))
+                }
+
+                if (OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation) > (contextWindow * 78) / 100) {
+                    val comp = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, preserveRecentTurns = 2, aggressive = false)
+                    if (comp.compacted) emitCompaction(emit, params.runId, params.sessionId, "threshold-78pct", comp)
+                }
+                flushPersistedMessages()
+            }
+
+            if (endedOnToolExecution) {
+                val limitMsg = "已达到单次最大执行步数（$completedTurns 步），任务尚未收尾；请发送“继续”接着执行。"
+                pendingPersist.add(SecureConfigStore.StoredSessionMessage(role = "assistant", content = limitMsg, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_limit"))
+                flushPersistedMessages()
+                emitRunError(emit, params.runId, params.sessionId, completedTurns, "MAX_TURNS_EXCEEDED", limitMsg)
+                return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString().ifBlank { limitMsg }, currentTodos, limitMsg, totalUsage())
+            }
+
+            flushPersistedMessages()
+            val usageObj = totalUsage()
+            emit("run_done", buildJsonObject {
+                put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)
+                put("modelId", resolvedModel); put("resolvedModel", resolvedModel)
+                put("turns", completedTurns); put("turnsExecuted", completedTurns)
+                put("text", lastTurnText); put("todos", currentTodos)
+                put("usage", buildJsonObject {
+                    put("inputTokens", usageObj.inputTokens); put("outputTokens", usageObj.outputTokens)
+                    put("cacheReadTokens", usageObj.cacheReadTokens); put("cacheWriteTokens", usageObj.cacheWriteTokens)
+                })
+            })
+            val previewSource = lastTurnText.ifBlank { fullAssistantReply.toString() }
+            if (context != null && !OsmatNotificationHelper.isForegroundVisible && OsmatNotificationHelper.isAlertsEnabled(context)) {
+                val preview = previewSource.replace(Regex("\\s+"), " ").trim().take(120).ifEmpty { "回复已完成，点击查看详情" }
+                OsmatNotificationHelper.postAlertNotification(context, "Osmat · 回复已完成", preview, params.sessionId)
+            }
+            AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, usage = usageObj)
+        } finally {
+            flushPersistedMessages()
+        }
+    }
+
+    private suspend fun runGuardedToolCall(
+        params: AgentRunParams,
+        runControl: AgentRunControl?,
+        sessionAllowedTools: MutableSet<String>,
+        turn: Int,
+        call: PhoneDirectWireClient.AgentToolCall,
+        onTodoUpdated: (JsonArray) -> Unit,
+        onShellDelta: (String, String) -> Unit,
+        checkCancelled: suspend () -> Unit,
+    ): Triple<String, Boolean, String> {
+        val approvalReq = if (params.enableApprovals && runControl?.awaitApproval != null) {
+            OnDeviceAgentHelpers.evaluateToolApproval(call.name, call.arguments, params.permissionPolicy, sessionAllowedTools)
+        } else null
+        if (approvalReq != null) {
+            val dec = runControl!!.awaitApproval!!.invoke(turn, call.id, call.name, call.arguments, approvalReq.code, approvalReq.reason, approvalReq.risk)
+            checkCancelled()
+            if (!dec.approved) {
+                val denied = dec.reason?.takeIf { it.isNotBlank() } ?: "用户拒绝执行工具 ${call.name}。"
+                return Triple("blocked", false, buildJsonObject { put("ok", false); put("code", "USER_DENIED_APPROVAL"); put("error", "[USER_DENIED_APPROVAL] $denied") }.toString())
+            }
+            if (dec.allowInSession) sessionAllowedTools.add(call.name)
+        }
+        val (ok, rawOut) = OnDeviceAgentHelpers.executeOnDeviceTool(
+            toolDeps, call.name, call.arguments, params.sessionId, onTodoUpdated, onShellDelta, runControl?.onActiveProcess,
+        )
+        val status = when {
+            ok -> "completed"
+            rawOut.contains("CASHIER_HARD_FENCE_BLOCKED") || rawOut.contains("USER_UNLOCK_REQUIRED") || rawOut.contains("SHIZUKU_DISARMED") -> "blocked"
+            else -> "failed"
+        }
+        return Triple(status, ok, rawOut)
+    }
+
+    private fun resolveMagpieHeadersAndMcp(resolvedBaseUrl: String, targetHeaders: MutableMap<String, String>): List<String> {
+        val mpCfg = configStore.getMagpiePluginConfig()
+        val client = magpieClient ?: return emptyList()
+        if (!mpCfg.enabled) return emptyList()
+        val effMp = client.resolveEffectiveConnection()
+        if (effMp.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(resolvedBaseUrl, effMp.baseUrl)) {
+            if (effMp.pinnedAccount.isNotBlank()) targetHeaders["X-Magpie-Account"] = effMp.pinnedAccount
+            if (resolvedBaseUrl.startsWith("https://", ignoreCase = true) && effMp.cfClientId.isNotBlank() && effMp.cfClientSecret.isNotBlank()) {
+                targetHeaders["CF-Access-Client-Id"] = effMp.cfClientId
+                targetHeaders["CF-Access-Client-Secret"] = effMp.cfClientSecret
+            }
+        }
+        return mpCfg.enabledMcpServers
+    }
+
+    private fun emitCompaction(emit: (String, JsonObject) -> Unit, runId: String, sessionId: String, trigger: String, comp: OnDeviceAgentHelpers.CompactionOutcome) {
+        emit("compaction_done", buildJsonObject {
+            put("type", "compaction_done"); put("runId", runId); put("sessionId", sessionId); put("trigger", trigger)
+            put("tokensBefore", comp.tokensBefore); put("tokensAfter", comp.tokensAfter); put("summary", comp.summary)
+        })
+    }
+
+    private fun emitRunError(emit: (String, JsonObject) -> Unit, runId: String, sessionId: String, turn: Int, code: String, message: String) {
+        emit("run_error", buildJsonObject {
+            put("type", "run_error"); put("ok", false); put("runId", runId); put("sessionId", sessionId)
+            put("turn", turn); put("code", code); put("message", message); put("error", message)
+        })
+    }
+
+    private fun emitToolStart(emit: (String, JsonObject) -> Unit, runId: String, sessionId: String, turn: Int, call: PhoneDirectWireClient.AgentToolCall) {
+        emit("tool_start", buildJsonObject {
+            put("type", "tool_start"); put("runId", runId); put("sessionId", sessionId); put("turn", turn)
+            put("toolCallId", call.id); put("name", call.name); put("toolName", call.name); put("input", call.arguments)
+        })
+    }
+
+    private fun emitToolEnd(emit: (String, JsonObject) -> Unit, runId: String, sessionId: String, turn: Int, call: PhoneDirectWireClient.AgentToolCall, status: String, ok: Boolean, durationMs: Long, output: String) {
+        emit("tool_end", buildJsonObject {
+            put("type", "tool_end"); put("runId", runId); put("sessionId", sessionId); put("turn", turn)
+            put("toolCallId", call.id); put("name", call.name); put("toolName", call.name)
+            put("status", status); put("ok", ok); put("isError", !ok); put("durationMs", durationMs)
+            put("output", output); put("outputPreview", output.take(600))
+        })
+    }
+
+    companion object {
+        const val DEFAULT_MAX_TURNS = 25
+        private const val MAX_ALLOWED_TURNS = 48
+
+        fun buildToolSpecs(enabledMagpieMcpServers: List<String> = emptyList(), dovetEnabled: Boolean = false): List<PhoneDirectWireClient.AgentToolSpec> =
+            OnDeviceAgentHelpers.buildToolSpecs(enabledMagpieMcpServers, dovetEnabled)
+    }
+}

@@ -1,0 +1,462 @@
+/**
+ * Osmat v2.5.0 — Fixed App-Shell Header with First-Class Primary Stage Switcher (`OsmatRemoteHeader.tsx`).
+ * Surfaces built-in AgentHub directly in the top bar with live online runner count & pending approval badge,
+ * eliminating mode errors between Local Osmat Chat and Remote AgentHub Workstations.
+ * Author: Tanner
+ */
+import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useI18n } from '../i18n/messages';
+import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
+import { bindHeaderScrolledHost } from '../state/ephemeralStores';
+import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import type { DovetPluginStore } from '../state/useDovetPluginStore';
+import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
+import type { OsmatProductStore } from '../types/product';
+import type { PrimaryStageId } from '../utils/experienceContinuity';
+import { intentPreloadHandlers, preloadAllContextPanels, preloadDovetStage, preloadMagpieStage } from '../utils/viewPreloader';
+import {
+  handleDesktopDragMouseDown,
+  isMobilePlatformContext,
+} from '../utils/tauriHostBridge';
+import { DesktopWindowControls } from './DesktopWindowControls';
+import {
+  IconArrowLeft,
+  IconDovet,
+  IconDownload,
+  IconLayers,
+  IconMagpie,
+  IconMenu,
+  IconMoon,
+  IconPlus,
+  IconSearch,
+  IconSidebarLeft,
+  IconSidebarRight,
+  IconSun,
+} from './Icons';
+import { useRealElapsedLabel, useStabilizedStatusLabel } from './LiveTurnProgress';
+import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+
+export interface OsmatRemoteHeaderProps {
+  store: OsmatProductStore;
+  agentHub?: AgentHubGlobalStore;
+  magpiePlugin?: MagpiePluginStore;
+  dovetPlugin?: DovetPluginStore;
+  primaryStage: PrimaryStageId;
+  onSwitchStage: (next: PrimaryStageId, opts?: { clearRemote?: boolean }) => void;
+  onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
+  isMobile: boolean;
+  inTauriHost: boolean;
+  themeMode: OsmatThemeMode;
+  scrolled?: boolean;
+  showInAppBanner?: boolean;
+  inert?: boolean;
+  onToggleQuickTheme: () => void;
+}
+
+export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
+  store,
+  agentHub,
+  magpiePlugin,
+  dovetPlugin,
+  primaryStage,
+  onSwitchStage,
+  onOpenRemoteSession,
+  isMobile,
+  inTauriHost,
+  themeMode,
+  scrolled = false,
+  showInAppBanner = true,
+  inert = false,
+  onToggleQuickTheme,
+}: OsmatRemoteHeaderProps) {
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en';
+  const [renaming, setRenaming] = useState<boolean>(false);
+  const [renameDraft, setRenameDraft] = useState<string>('');
+  const lastCompEndRef = useRef<number | null>(null);
+  const cancellingRenameRef = useRef<boolean>(false);
+
+  const remoteSession = agentHub?.activeSession ?? null;
+  const inDovet = primaryStage === 'dovet' && !remoteSession;
+  const inMagpie = primaryStage === 'magpie' && !remoteSession;
+  const activeSession = remoteSession || inDovet || inMagpie ? null : store.activeSession;
+  const sessionCheckpointCount = activeSession
+    ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
+    : 0;
+  const resolvedTheme = resolveOsmatTheme(themeMode);
+  const remotePendingCount = (agentHub?.allPendingApprovals.length ?? 0) + (agentHub?.allPendingQuestions.length ?? 0);
+  const totalBadgeCount = (store.pendingApproval ? 1 : 0) + remotePendingCount;
+  const bannerRemoteApproval = !store.pendingApproval
+    ? agentHub?.allPendingApprovals.find(
+        (a) =>
+          !remoteSession ||
+          a.hubSessionId !== remoteSession.hubSessionId ||
+          (a.runnerId && a.runnerId !== remoteSession.runnerId),
+      ) ?? null
+    : null;
+
+  const liveRunForSession =
+    activeSession && store.streamingRun?.sessionId === activeSession.sessionId
+      ? store.streamingRun
+      : null;
+
+  const rawLiveRunStatusText = (() => {
+    if (!liveRunForSession) return '';
+    const todos = liveRunForSession.todos;
+    if (todos.length > 0) {
+      const done = todos.filter((item) => item.status === 'completed').length;
+      return isEn
+        ? `Step ${Math.min(todos.length, done + 1)} / ${todos.length}`
+        : `正在执行第 ${Math.min(todos.length, done + 1)} / ${todos.length} 步`;
+    }
+    const runningTool = liveRunForSession.activeTools.find((item) => item.status === 'running');
+    if (runningTool) return humanizeToolStatusLabel(runningTool.name, isEn);
+    return isEn ? 'Thinking…' : '正在思考…';
+  })();
+  const liveRunStatusText = useStabilizedStatusLabel(
+    rawLiveRunStatusText,
+    Boolean(liveRunForSession),
+    liveRunForSession?.runId ?? '',
+  );
+  const liveRunElapsed = useRealElapsedLabel(liveRunForSession?.startedAtMs ?? null, Boolean(liveRunForSession));
+
+  const startInlineRename = () => {
+    if (!activeSession) return;
+    cancellingRenameRef.current = false;
+    setRenameDraft(activeSession.title);
+    setRenaming(true);
+  };
+
+  const commitInlineRename = () => {
+    if (cancellingRenameRef.current) {
+      cancellingRenameRef.current = false;
+      setRenaming(false);
+      return;
+    }
+    setRenaming(false);
+    if (!activeSession) return;
+    const clean = renameDraft.trim();
+    if (clean && clean !== activeSession.title) {
+      void store.renameSession(activeSession.sessionId, clean);
+    }
+  };
+
+  const handleRenameKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
+      if (
+        native.isComposing ||
+        native.keyCode === 229 ||
+        (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50)
+      ) {
+        return;
+      }
+      commitInlineRename();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancellingRenameRef.current = true;
+      setRenaming(false);
+    }
+  };
+
+  const isRemoteRunning = Boolean(
+    remoteSession &&
+      remoteSession.online &&
+      (/run|work|stream|think|exec/i.test(remoteSession.executionState) ||
+        (remoteSession.desktopActive && !remoteSession.controlConnected)),
+  );
+  const remoteHostName = remoteSession
+    ? (agentHub?.activeRunner?.deviceName ||
+      agentHub?.runners.find((r) => r.id === remoteSession.runnerId)?.deviceName ||
+      remoteSession.runnerId)
+    : '';
+  const showHeaderNewChat = isMobile || store.sidebarCollapsed;
+
+  return (
+    <>
+      <header
+        ref={bindHeaderScrolledHost}
+        data-scrolled={scrolled ? 'true' : undefined}
+        inert={inert || undefined}
+        onMouseDown={inTauriHost ? handleDesktopDragMouseDown : undefined}
+      >
+        <div className="remote-header-left">
+          {isMobile ? (
+            <button
+              type="button"
+              className="remote-icon-btn mobile-menu-btn"
+              aria-controls="osmat-remote-sidebar"
+              aria-expanded={store.drawerOpen}
+              aria-label={t.openMenu}
+              onClick={() => store.setDrawerOpen(true)}
+            >
+              <IconMenu size={18} />
+              {totalBadgeCount > 0 ? (
+                <span className="remote-mobile-menu-badge tabular" aria-hidden="true">{totalBadgeCount}</span>
+              ) : null}
+            </button>
+          ) : store.sidebarCollapsed ? (
+            <button
+              type="button"
+              className="remote-icon-btn expand-btn"
+              aria-label={t.expandSidebar}
+              title={t.expandSidebar}
+              onClick={store.toggleSidebarCollapsed}
+            >
+              <IconSidebarLeft size={17} direction="expand" />
+            </button>
+          ) : null}
+
+          {/* Compact back pill only for dedicated sub-pages (Magpie / Dovet) */}
+          {inMagpie || inDovet ? (
+            <button
+              type="button"
+              className="header-back-crumb"
+              onClick={() => onSwitchStage('local', { clearRemote: false })}
+              aria-label={isEn ? 'Back to Chat' : '返回对话'}
+            >
+              <IconArrowLeft size={14} />
+              <span>{isEn ? 'Back' : '返回'}</span>
+            </button>
+          ) : null}
+
+          {/* Context Title / Remote Session Title (AgentHub RemoteHeader parity — clean 2-line hierarchy) */}
+          <div className="remote-header-title-wrap">
+            {remoteSession ? (
+              <>
+                <h1 className="header-remote-h1">
+                  <span className="header-title-ellipsis" title={remoteSession.title}>{remoteSession.title}</span>
+                </h1>
+                <p className="header-remote-sub">
+                  {isMobile && isRemoteRunning ? null : (
+                    <span className="header-remote-host" title={remoteHostName}>
+                      {remoteHostName} · {getAgentBrandMeta(remoteSession.agent).label}
+                    </span>
+                  )}
+                  {isRemoteRunning ? (
+                    <>
+                      {!isMobile ? <span className="header-remote-sep" aria-hidden="true">·</span> : null}
+                      <span className="header-remote-state osmat-text-shimmer is-inline">
+                        {isEn ? 'Working' : '正在工作'}
+                      </span>
+                    </>
+                  ) : !remoteSession.online ? (
+                    <>
+                      <span className="header-remote-sep" aria-hidden="true">·</span>
+                      <span className="header-remote-state">{isEn ? 'Offline' : '离线'}</span>
+                    </>
+                  ) : null}
+                </p>
+              </>
+            ) : inMagpie ? (
+              <h1>{isEn ? 'Magpie Gateway' : 'Magpie 控制台'}</h1>
+            ) : inDovet ? (
+              <h1>{isEn ? 'Dovet Transfer' : 'Dovet 跨端互传'}</h1>
+            ) : activeSession ? (
+              <>
+                {renaming ? (
+                  <input
+                    type="text"
+                    className="inline-rename-input"
+                    style={{ maxWidth: 420 }}
+                    aria-label={t.rename}
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
+                    onKeyDown={handleRenameKeyDown}
+                    onBlur={commitInlineRename}
+                  />
+                ) : (
+                  <h1>
+                    <button
+                      type="button"
+                      className="header-title-btn"
+                      onClick={startInlineRename}
+                      title={t.rename}
+                    >
+                      <span className="header-title-ellipsis">{activeSession.title}</span>
+                    </button>
+                  </h1>
+                )}
+                {liveRunStatusText ? (
+                  <p className="header-remote-sub">
+                    <span className="osmat-text-shimmer is-inline">{liveRunStatusText}</span>
+                    {liveRunElapsed ? (
+                      <>
+                        <span className="header-remote-sep" aria-hidden="true">·</span>
+                        <span className="header-remote-state tabular">{liveRunElapsed}</span>
+                      </>
+                    ) : null}
+                  </p>
+                ) : null}
+              </>
+            ) : !isMobile ? (
+              <h1 className="header-subtle-title">{t.newChatTitle}</h1>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="remote-main-header-actions">
+          {dovetPlugin?.config.enabled ? (
+            <button
+              type="button"
+              className={`mp-header-icon-btn${inDovet ? ' active' : ''}`}
+              aria-label={isEn ? 'Open Dovet Transfer' : '打开 Dovet 跨端互传'}
+              aria-current={inDovet ? 'page' : undefined}
+              title={isEn ? 'Dovet Transfer (Alt+3)' : 'Dovet 跨端互传 (Alt+3)'}
+              {...intentPreloadHandlers(preloadDovetStage)}
+              onClick={() => onSwitchStage(inDovet ? 'local' : 'dovet', { clearRemote: Boolean(remoteSession) })}
+            >
+              <IconDovet size={16} />
+              {dovetPlugin.totalUnread > 0 ? (
+                <span className="mp-header-status-dot is-urgent" aria-hidden="true" />
+              ) : null}
+            </button>
+          ) : null}
+
+          {magpiePlugin?.config.enabled || store.magpieConnected ? (
+            <button
+              type="button"
+              className={`mp-header-icon-btn${inMagpie ? ' active' : ''}`}
+              aria-label={isEn ? 'Open Magpie Console' : '打开 Magpie 控制台'}
+              aria-current={inMagpie ? 'page' : undefined}
+              title={isEn ? 'Magpie Gateway Console' : 'Magpie 网关控制台'}
+              {...intentPreloadHandlers(preloadMagpieStage)}
+              onClick={() => onSwitchStage(inMagpie ? 'local' : 'magpie', { clearRemote: true })}
+            >
+              <IconMagpie size={17} />
+              {magpiePlugin?.statusline?.ok || store.magpieConnected ? (
+                <span className="mp-header-status-dot" aria-hidden="true" />
+              ) : null}
+            </button>
+          ) : null}
+
+          {activeSession && !isMobile ? (
+            <>
+              {sessionCheckpointCount > 0 ? (
+                <button
+                  type="button"
+                  className={`header-action-pill ${store.rightSidebarOpen && store.rightSidebarTab === 'review' ? 'active' : ''}`}
+                  onClick={() => store.openContextSidebar('review')}
+                  aria-label={isEn ? `Review ${sessionCheckpointCount} file changes` : `查看 ${sessionCheckpointCount} 处文件变更`}
+                  title={isEn ? 'Open file change checkpoints & rollback' : '打开文件变更检查点与一键回滚'}
+                >
+                  <IconLayers size={14} />
+                  <span className="tabular">{isEn ? `Review ${sessionCheckpointCount}` : `变更 ${sessionCheckpointCount}`}</span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                className={`header-action-pill ${store.findInChatOpen ? 'active' : ''}`}
+                onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
+                aria-label={t.findInChat}
+                title={`${t.findInChat} (Ctrl+F)`}
+              >
+                <IconSearch size={14} />
+                <span>{t.findInChat}</span>
+              </button>
+
+              <button
+                type="button"
+                className="header-action-pill"
+                onClick={() => void store.exportSessionMarkdown(activeSession.sessionId)}
+                aria-label={t.exportMd}
+                title={t.exportMd}
+              >
+                <IconDownload size={15} />
+                <span>{t.exportShort}</span>
+              </button>
+            </>
+          ) : null}
+
+          <div className="header-glass-group">
+            <button
+              type="button"
+              className="remote-icon-btn"
+              aria-label={resolvedTheme === 'dark' ? t.switchToLight : t.switchToDark}
+              title={resolvedTheme === 'dark' ? t.switchToLight : t.switchToDark}
+              onClick={onToggleQuickTheme}
+            >
+              {resolvedTheme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
+            </button>
+
+            {showHeaderNewChat ? (
+              <button
+                type="button"
+                className="remote-icon-btn"
+                aria-label={t.newChat}
+                title={t.newChat}
+                onClick={() => {
+                  onSwitchStage('local', { clearRemote: true });
+                  store.openWelcome();
+                }}
+              >
+                <IconPlus size={16} />
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              className={`remote-icon-btn ${store.rightSidebarOpen ? 'active' : ''}`}
+              {...intentPreloadHandlers(() => preloadAllContextPanels(isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile)))}
+              aria-controls="osmat-context-sidebar"
+              aria-expanded={store.rightSidebarOpen}
+              aria-label={store.rightSidebarOpen ? t.closeAuxPanel : t.openAuxPanel}
+              title={`${store.rightSidebarOpen ? t.closeAuxPanel : t.openAuxPanel} (Ctrl+I)`}
+              onClick={() => store.setRightSidebarOpen(!store.rightSidebarOpen)}
+            >
+              <IconSidebarRight size={16} />
+            </button>
+          </div>
+
+          <DesktopWindowControls inTauriHost={inTauriHost} />
+        </div>
+      </header>
+
+      {showInAppBanner && isMobile && !store.drawerOpen && store.pendingApproval ? (
+        <div className="remote-mobile-attention-banner" role="region" aria-label={t.awaitingConfirm} inert={inert || undefined}>
+          <span className="remote-mobile-attention-dot" aria-hidden="true" />
+          <span className="remote-mobile-attention-text">
+            {t.confirmPromptPrefix}{store.pendingApproval.title}
+          </span>
+          <button
+            type="button"
+            className="remote-mobile-attention-btn"
+            onClick={() => {
+              const el = document.getElementById('osmat-approval-banner');
+              if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                el.focus();
+              }
+            }}
+          >
+            {isEn ? 'Review' : '查看审批'}
+          </button>
+        </div>
+      ) : showInAppBanner && !store.drawerOpen && bannerRemoteApproval && agentHub ? (
+        <div className="remote-mobile-attention-banner is-urgent" role="region" aria-label="电脑工作站待审批" inert={inert || undefined}>
+          <span className="remote-mobile-attention-dot" aria-hidden="true" />
+          <span className="remote-mobile-attention-text">
+            {isEn ? 'Workstation approval: ' : '电脑工作站待审批：'}
+            {bannerRemoteApproval.toolName ||
+              bannerRemoteApproval.sessionTitle ||
+              agentHub.runners.find((r) => r.id === bannerRemoteApproval.runnerId)?.deviceName ||
+              bannerRemoteApproval.runnerId}
+          </span>
+          <button
+            type="button"
+            className="remote-mobile-attention-btn"
+            onClick={() => onOpenRemoteSession(bannerRemoteApproval.runnerId, bannerRemoteApproval.hubSessionId)}
+          >
+            {isEn ? 'Review' : '前往审批'}
+          </button>
+        </div>
+      ) : null}
+    </>
+  );
+});

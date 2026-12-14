@@ -1,0 +1,317 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ModelDescriptor, WireTurnRequest } from '@osmat/protocol';
+import {
+  buildAnthropicMessagesBody,
+  buildGeminiGenerateContentBody,
+  buildOpenAiCompletionsBody,
+  buildOpenAiResponsesBody,
+  classifyMagpieModel,
+  parseGeminiGenerateContentSse,
+  resolveGeminiStreamUrl,
+  resolveWireEndpointUrl,
+  streamWireModelTurn,
+} from '../src/index.js';
+
+const origFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = origFetch;
+});
+
+function sseStreamFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  return new ReadableStream({
+    start(ctrl) {
+      for (const c of chunks) ctrl.enqueue(enc.encode(c));
+      ctrl.close();
+    },
+  });
+}
+
+const GEMINI_MODEL: ModelDescriptor = {
+  id: 'google/gemini-2.5-pro',
+  displayName: 'Gemini 2.5 Pro',
+  provider: 'google',
+  tier: 'frontier',
+  tierScore: 95,
+  tierReasons: ['frontier'],
+  contextWindow: 1_000_000,
+  maxOutputTokens: 8_192,
+  reasoning: true,
+  supportedEfforts: ['low', 'medium', 'high'],
+  modalities: { input: ['text', 'image'], output: ['text'] },
+  preferredWireApi: 'gemini-generate-content',
+};
+
+const CLAUDE_MODEL: ModelDescriptor = {
+  ...GEMINI_MODEL,
+  id: 'anthropic/claude-opus-4-6',
+  displayName: 'Claude Opus 4.6',
+  provider: 'anthropic',
+  maxOutputTokens: 8_192,
+  preferredWireApi: 'anthropic-messages',
+};
+
+const OPENAI_MODEL: ModelDescriptor = {
+  ...GEMINI_MODEL,
+  id: 'openai/gpt-5.2-codex',
+  displayName: 'GPT-5.2 Codex',
+  provider: 'openai',
+  maxOutputTokens: 16_384,
+  preferredWireApi: 'openai-responses',
+};
+
+describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropic thinkingBlocks', () => {
+  it('captures Gemini thoughtSignature on functionCall/thought, detects unexpected EOF, and keeps functionResponse turns pure', async () => {
+    expect(resolveGeminiStreamUrl('https://generativelanguage.googleapis.com/v1beta', 'models/gemini-2.5-pro')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse',
+    );
+
+    const stream = sseStreamFromChunks([
+      `data: ${JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [
+              { text: 'Thinking step', thought: true, thoughtSignature: 'sig_thought_1' },
+              { functionCall: { id: 'fc_1', name: 'read_file', args: { path: 'a.ts' } }, thoughtSignature: 'sig_call_1' },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+      })}\n\n`,
+    ]);
+    const parsed = await parseGeminiGenerateContentSse(stream, { markFirstDelta: () => {} });
+    expect(parsed.streamError).toBeUndefined();
+    expect(parsed.toolCalls[0]?.thoughtSignature).toBe('sig_call_1');
+    expect(parsed.thinkingBlocks?.[0]).toMatchObject({ type: 'thinking', thoughtSignature: 'sig_thought_1' });
+
+    // Unexpected EOF without finishReason reports streamError
+    const eofStream = sseStreamFromChunks([
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'partial' }] } }] })}\n\n`,
+    ]);
+    const eofParsed = await parseGeminiGenerateContentSse(eofStream, { markFirstDelta: () => {} });
+    expect(eofParsed.streamError).toContain('Unexpected EOF');
+
+    // Request builder round-trips thoughtSignature and separates visual inlineData from functionResponse user turn
+    const req: WireTurnRequest = {
+      endpointBase: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'k',
+      sessionId: 's_gem',
+      model: GEMINI_MODEL,
+      effort: 'high',
+      systemBlocks: ['System'],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'Inspect screen' },
+        {
+          role: 'assistant',
+          content: '',
+          thinkingBlocks: [{ type: 'thinking', thinking: 'Checking', thoughtSignature: 'sig_thought_1' }],
+          toolCalls: [{ id: 'fc_1', name: 'desktop_inspect', input: { action: 'capture' }, thoughtSignature: 'sig_call_1' }],
+        },
+        {
+          role: 'tool_result',
+          toolCallId: 'fc_1',
+          toolName: 'desktop_inspect',
+          content: '{"ok":true}',
+          images: [{ mediaType: 'image/png', dataBase64: 'AAAA', name: 'cap.png' }],
+        },
+      ],
+    };
+    const body = buildGeminiGenerateContentBody(req);
+    const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    const modelTurn = contents.find((c) => c.role === 'model');
+    expect(modelTurn?.parts.some((p) => p.thoughtSignature === 'sig_call_1' && p.functionCall)).toBe(true);
+    const fnRespTurn = contents.find((c) => c.parts.some((p) => p.functionResponse));
+    expect(fnRespTurn?.parts.every((p) => 'functionResponse' in p)).toBe(true);
+    const visualTurn = contents.find((c) => c.parts.some((p) => p.inlineData));
+    expect(visualTurn?.role).toBe('user');
+  });
+
+  it('omits empty Anthropic multimodal tool_result text, replays ordered thinkingBlocks, clamps max_tokens, and prefers Gemini wire in Magpie', async () => {
+    const gemModel = classifyMagpieModel({ id: 'google/gemini-2.5-pro', endpoints: ['/v1beta/models/gemini-2.5-pro:generateContent'] });
+    expect(gemModel.preferredWireApi).toBe('gemini-generate-content');
+
+    let capturedAnthropicBody: Record<string, unknown> | null = null;
+    globalThis.fetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedAnthropicBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const sse = [
+        'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-4-6","usage":{"input_tokens":10}}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step 1"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_live_1"}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ];
+      return new Response(sseStreamFromChunks(sse), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }) as unknown as typeof fetch;
+
+    const res = await streamWireModelTurn({
+      endpointBase: 'http://127.0.0.1:3425/v1',
+      apiKey: 'k',
+      sessionId: 's_anth',
+      model: { ...CLAUDE_MODEL, maxOutputTokens: 4096 },
+      effort: 'high',
+      maxOutputTokens: 99999,
+      systemBlocks: ['Sys'],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'Look' },
+        {
+          role: 'assistant',
+          content: '',
+          thinkingBlocks: [
+            { type: 'thinking', thinking: 'Valid signed thought', signature: 'sig_1' },
+            { type: 'thinking', thinking: 'Unsigned thought dropped' },
+            { type: 'redacted_thinking', data: 'enc_blob' },
+          ],
+          toolCalls: [{ id: 'tc_img', name: 'desktop_inspect', input: {} }],
+        },
+        {
+          role: 'tool_result',
+          toolCallId: 'tc_img',
+          toolName: 'desktop_inspect',
+          content: '   ',
+          images: [{ mediaType: 'image/png', dataBase64: 'BBBB' }],
+        },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.thinkingBlocks).toEqual([{ type: 'thinking', thinking: 'Step 1', signature: 'sig_live_1' }]);
+    expect(capturedAnthropicBody).toBeTruthy();
+    expect(Number(capturedAnthropicBody!.max_tokens)).toBeLessThanOrEqual(4096);
+    const msgs = capturedAnthropicBody!.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    const assistantBlocks = msgs[1]!.content;
+    expect(assistantBlocks.filter((b) => b.type === 'thinking')).toHaveLength(1);
+    expect(assistantBlocks.some((b) => b.type === 'redacted_thinking' && b.data === 'enc_blob')).toBe(true);
+    const toolResBlock = msgs[2]!.content[0]!;
+    const toolContentArr = toolResBlock.content as Array<Record<string, unknown>>;
+    expect(toolContentArr.some((p) => p.type === 'text')).toBe(false);
+    expect(toolContentArr.some((p) => p.type === 'image')).toBe(true);
+  });
+
+  it('batches consecutive multimodal tool_results before deferred image user turn on OpenAI Completions & Responses', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      const isResp = String(url).includes('/responses');
+      const sse = isResp
+        ? ['data: {"type":"response.output_text.delta","delta":"done"}\n\n', 'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n']
+        : ['data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'];
+      return new Response(sseStreamFromChunks(sse), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }) as unknown as typeof fetch;
+
+    const parallelMessages: WireTurnRequest['messages'] = [
+      { role: 'user', content: 'Capture two windows' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: 'c1', name: 'desktop_inspect', input: { id: 1 } },
+          { id: 'c2', name: 'desktop_inspect', input: { id: 2 } },
+        ],
+      },
+      { role: 'tool_result', toolCallId: 'c1', toolName: 'desktop_inspect', content: 'ok1', images: [{ mediaType: 'image/png', dataBase64: 'AAA' }] },
+      { role: 'tool_result', toolCallId: 'c2', toolName: 'desktop_inspect', content: 'ok2', images: [{ mediaType: 'image/png', dataBase64: 'BBB' }] },
+    ];
+
+    // 1. OpenAI Responses API
+    const respRes = await streamWireModelTurn({
+      endpointBase: 'http://127.0.0.1:3425/v1',
+      apiKey: 'k',
+      sessionId: 's_oai_resp',
+      model: OPENAI_MODEL,
+      effort: 'medium',
+      systemBlocks: ['Sys'],
+      tools: [],
+      messages: parallelMessages,
+    });
+    expect(respRes.ok).toBe(true);
+    const respInput = capturedBodies[0]!.input as Array<{ type?: string; role?: string }>;
+    const types = respInput.map((item) => item.type ?? item.role);
+    // Both function_call_outputs MUST appear contiguously BEFORE the deferred visual user message!
+    const firstOut = types.indexOf('function_call_output');
+    const lastOut = types.lastIndexOf('function_call_output');
+    expect(lastOut - firstOut).toBe(1);
+    expect(types.slice(lastOut + 1)).toContain('user');
+
+    // 2. OpenAI Chat Completions API (also verifies /openai base is NOT hijacked as Gemini!)
+    const compRes = await streamWireModelTurn({
+      endpointBase: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      apiKey: 'k',
+      sessionId: 's_oai_comp',
+      model: { ...OPENAI_MODEL, id: 'gemini-2.5-flash', preferredWireApi: 'openai-completions' },
+      effort: 'low',
+      systemBlocks: ['Sys'],
+      tools: [],
+      messages: parallelMessages,
+    });
+    expect(compRes.ok).toBe(true);
+    const compMsgs = capturedBodies[1]!.messages as Array<{ role: string }>;
+    const roles = compMsgs.map((m) => m.role);
+    const firstToolIdx = roles.indexOf('tool');
+    const lastToolIdx = roles.lastIndexOf('tool');
+    expect(lastToolIdx - firstToolIdx).toBe(1);
+    expect(roles[lastToolIdx + 1]).toBe('user');
+  });
+
+  it('invalidates mutated WeakMap tools cache, accumulates multi-chunk Gemini thought + empty signature frame, and guards OpenAI reasoning_content', async () => {
+    // 1. In-place mutated tools array must invalidate WeakMap caches across all 3 wire builders
+    const mutableTools: WireTurnRequest['tools'] = [
+      { name: 'read_file', description: 'Read', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+    ];
+    const baseReq: WireTurnRequest = {
+      endpointBase: 'http://127.0.0.1:3425/v1',
+      apiKey: 'k',
+      sessionId: 's_cache',
+      model: CLAUDE_MODEL,
+      systemBlocks: [],
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: mutableTools,
+    };
+    expect((buildAnthropicMessagesBody(baseReq).tools as unknown[]).length).toBe(1);
+    expect((buildOpenAiResponsesBody(baseReq).tools as unknown[]).length).toBe(1);
+    expect((buildOpenAiCompletionsBody(baseReq).tools as unknown[]).length).toBe(1);
+
+    mutableTools.push({ name: 'skill_manage', description: 'Manage skills', inputSchema: { type: 'object', properties: {} } });
+    expect((buildAnthropicMessagesBody(baseReq).tools as unknown[]).length).toBe(2);
+    expect((buildOpenAiResponsesBody(baseReq).tools as unknown[]).length).toBe(2);
+    expect((buildOpenAiCompletionsBody(baseReq).tools as unknown[]).length).toBe(2);
+
+    // 2. Multi-chunk Gemini thought text + trailing empty-text signature frame + normal text does NOT fabricate empty thinking block
+    const multiThoughtStream = sseStreamFromChunks([
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Part 1 ', thought: true }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Part 2', thought: true }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '', thought: true, thoughtSignature: 'gem_sig_final' }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Final answer' }] }, finishReason: 'STOP' }] })}\n\n`,
+    ]);
+    const parsedMulti = await parseGeminiGenerateContentSse(multiThoughtStream, { markFirstDelta: () => {} });
+    expect(parsedMulti.streamError).toBeUndefined();
+    expect(parsedMulti.thinking).toBe('Part 1 Part 2');
+    expect(parsedMulti.thinkingSignature).toBeUndefined();
+    expect(parsedMulti.thinkingBlocks).toEqual([{ type: 'thinking', thinking: 'Part 1 Part 2', thoughtSignature: 'gem_sig_final' }]);
+    expect(parsedMulti.text).toBe('Final answer');
+
+    // 3. Google /v1beta/openai URL resolves without inserting /v1, and strict OpenAI / Google /openai omit reasoning_content
+    expect(resolveWireEndpointUrl('https://generativelanguage.googleapis.com/v1beta/openai', 'openai-completions', 'gemini-2.5-pro')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    );
+    const thinkingMsgs: WireTurnRequest['messages'] = [
+      { role: 'user', content: 'test' },
+      { role: 'assistant', content: '', thinking: 'Deep thought', toolCalls: [{ id: 'tc1', name: 'read_file', input: {}, inputJson: '{}' }] },
+    ];
+    const officialOai = buildOpenAiCompletionsBody({ ...baseReq, endpointBase: 'https://api.openai.com/v1', model: OPENAI_MODEL, messages: thinkingMsgs });
+    expect((officialOai.messages as Array<Record<string, unknown>>)[1]?.reasoning_content).toBeUndefined();
+    const googleCompat = buildOpenAiCompletionsBody({ ...baseReq, endpointBase: 'https://generativelanguage.googleapis.com/v1beta/openai', model: GEMINI_MODEL, messages: thinkingMsgs });
+    expect((googleCompat.messages as Array<Record<string, unknown>>)[1]?.reasoning_content).toBeUndefined();
+    const deepseekRelay = buildOpenAiCompletionsBody({
+      ...baseReq,
+      endpointBase: 'https://api.deepseek.com/v1',
+      model: { ...OPENAI_MODEL, id: 'deepseek/deepseek-reasoner', preferredWireApi: 'openai-completions' },
+      messages: thinkingMsgs,
+    });
+    expect((deepseekRelay.messages as Array<Record<string, unknown>>)[1]?.reasoning_content).toBe('Deep thought');
+  });
+});

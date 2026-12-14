@@ -1,0 +1,730 @@
+/* ==========================================================================
+   Osmat v2.6.3 — Sidebar Mode Switcher, AgentHub Latest Session Tree,
+   Text Shimmer Statuses, Quiet Activity Groups, Diff Rollup & Magpie Full Stage
+   Author: Tanner
+   ========================================================================== */
+
+/* 1. Left Sidebar Mode Switcher (`对话 | AgentHub | optional Dovet`) */
+.stage-switcher.is-sidebar-switcher {
+  display: flex;
+  width: 100%;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 12px;
+  background: var(--well-bg);
+  border: 1px solid var(--remote-line);
+  flex-shrink: 0;
+}
+.stage-switcher.is-sidebar-switcher .stage-switch-btn {
+  flex: 1 1 0%;
+  min-width: 0;
+  justify-content: center;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  font-size: 0.8125rem;
+}
+
+/* 2. AgentHub Dedicated Left Sidebar Panel (`SidebarAgentHubPanel`) */
+.ah-sb-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.ah-sb-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ah-sb-device-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ah-sb-single-device {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  font-size: 12.5px;
+}
+.ah-sb-device-name {
+  font-weight: 600;
+  color: var(--remote-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ah-sb-device-state {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--remote-muted);
+  flex-shrink: 0;
+}
+.ah-sb-device-select,
+.ah-sb-agent-select {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+.ah-sb-controls .cds-select-trigger.cds-select-compact {
+  width: 100%;
+  max-width: none;
+  min-block-size: 34px;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  border-radius: 10px;
+  border-color: var(--remote-line);
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  box-sizing: border-box;
+}
+.ah-sb-controls .cds-select-trigger.cds-select-compact:hover:not(:disabled) {
+  background: var(--remote-hover);
+  border-color: var(--remote-line-strong);
+}
+
+.ah-sb-search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  box-sizing: border-box;
+}
+.ah-sb-lead-slot {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ah-sb-search-box:focus-within {
+  border-color: var(--cds-clay);
+  box-shadow: 0 0 0 2px var(--cds-clay-soft);
+}
+.ah-sb-search-icon { color: var(--remote-muted); flex-shrink: 0; }
+.ah-sb-search-box input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 12.5px;
+}
+.ah-sb-search-box input::placeholder { color: var(--remote-muted); }
+
+.ah-sb-attention-strip {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-tint);
+}
+.ah-sb-attention-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ah-sb-attention-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--danger-ink);
+}
+.ah-sb-attention-jump {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--danger-ink);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ah-sb-attention-desc {
+  font-size: 11.5px;
+  color: var(--remote-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ah-sb-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 14px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+}
+.ah-sb-empty-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ah-sb-empty-card p { margin: 0; font-size: 12px; line-height: 1.55; color: var(--remote-secondary); }
+.ah-sb-loading-hint { padding: 14px 10px; font-size: 12.5px; }
+
+/* 3. AgentHub Session Tree Items — Brand Icon + Live State Dot + Flowing Text Shimmer */
+.ah-sb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+.ah-tree-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 6px 7px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ah-tree-row:hover { background: var(--remote-hover); }
+.ah-tree-row.selected {
+  background: var(--remote-selected);
+  border-color: color-mix(in oklab, var(--cds-clay) 26%, var(--remote-line));
+}
+.ah-tree-row.has-pending {
+  border-color: var(--danger-border);
+}
+.ah-tree-row-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.ah-tree-lead {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--cds-alpha-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--remote-secondary);
+}
+.ah-brand-svg { display: block; flex-shrink: 0; object-fit: contain; }
+:root[data-theme="dark"] .ah-brand-svg.is-mono,
+:root[data-ultra-glass="true"] .ah-brand-svg.is-mono { filter: invert(1) brightness(1.1); }
+
+/* Live State Corner Dot (AgentHub v2.8.67 parity) */
+.remote-session-state-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--remote-sidebar);
+  background: var(--remote-muted);
+}
+.remote-session-state-dot.running {
+  background: var(--cds-clay);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--cds-clay) 28%, transparent);
+  animation: ah-dot-pulse 1.8s ease-in-out infinite;
+}
+.remote-session-state-dot.waiting {
+  background: var(--remote-amber);
+  box-shadow: 0 0 0 2px var(--warn-tint);
+}
+.remote-session-state-dot.reconnecting {
+  background: var(--remote-secondary);
+  animation: ah-dot-pulse 1.2s ease-in-out infinite;
+}
+.remote-session-state-dot.idle {
+  opacity: 0.45;
+}
+@keyframes ah-dot-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.18); opacity: 0.72; }
+}
+
+.ah-tree-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 0%;
+  overflow: hidden;
+}
+.ah-tree-title {
+  font-size: 0.825rem;
+  font-weight: 500;
+  line-height: 1.38;
+  color: var(--remote-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ah-tree-row:hover .ah-tree-title,
+.ah-tree-row.selected .ah-tree-title {
+  color: var(--remote-ink);
+}
+.ah-tree-row.selected .ah-tree-title { font-weight: 600; }
+
+.ah-tree-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 2px;
+  column-gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--remote-muted);
+}
+
+/* Flowing Title Text Shimmer for live running AgentHub sessions — single-line shimmer only (opt-in motion) */
+.ah-tree-title.is-running-shimmer {
+  color: var(--cds-clay-ink);
+  font-weight: 500;
+}
+.ah-tree-row.selected .ah-tree-title.is-running-shimmer {
+  font-weight: 600;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ah-tree-title.is-running-shimmer {
+    background-image: linear-gradient(
+      90deg,
+      var(--cds-clay-ink) 0%,
+      var(--cds-clay-ink) 36%,
+      color-mix(in oklab, var(--cds-clay-ink) 28%, #ffffff) 50%,
+      var(--cds-clay-ink) 64%,
+      var(--cds-clay-ink) 100%
+    );
+    background-size: 300% 100%;
+    background-repeat: no-repeat;
+    background-position: 100% 0;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: ah-text-shimmer 2.2s linear infinite;
+  }
+}
+
+/* Flowing Text Shimmer for inline status labels — seamless 300% 100%→0% sweep */
+.remote-session-shimmer-label {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--cds-clay-ink);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .remote-session-shimmer-label {
+    background-image: linear-gradient(
+      90deg,
+      var(--cds-clay-ink) 0%,
+      var(--cds-clay-ink) 38%,
+      color-mix(in oklab, var(--cds-clay-ink) 38%, #ffffff) 50%,
+      var(--cds-clay-ink) 62%,
+      var(--cds-clay-ink) 100%
+    );
+    background-size: 300% 100%;
+    background-repeat: no-repeat;
+    background-position: 100% 0;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+    animation: ah-text-shimmer 2.2s linear infinite;
+  }
+}
+@keyframes ah-text-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: 0% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .remote-session-state-dot.running, .remote-session-state-dot.reconnecting { animation: none; }
+}
+
+.ah-tree-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ah-tree-badge.is-waiting { background: var(--warn-tint); color: var(--warn-ink); }
+.ah-tree-badge.is-reconnecting { background: var(--remote-hover); color: var(--remote-secondary); }
+.ah-tree-badge.is-controlled { background: var(--ok-tint); color: var(--remote-green); }
+
+.ah-tree-ws {
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ah-tree-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--cds-alpha-1);
+  color: var(--remote-secondary);
+}
+.ah-tree-tokens {
+  font-size: 10.5px;
+  color: var(--remote-muted);
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ah-tree-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.ah-tree-pending-dot {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger-ink);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ah-tree-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--remote-muted);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.ah-tree-row:hover .ah-tree-copy-btn,
+.ah-tree-row:focus-within .ah-tree-copy-btn { opacity: 1; }
+.ah-tree-copy-btn:hover { background: var(--remote-surface); color: var(--remote-ink); }
+
+.ah-sb-more-btn {
+  margin-top: 4px;
+  width: 100%;
+  min-height: 32px;
+  border-radius: 9px;
+  border: 1px dashed var(--remote-line);
+  background: transparent;
+  color: var(--remote-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ah-sb-more-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
+
+.ah-sb-utility-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--remote-line);
+}
+.ah-sb-util-btn {
+  flex: 1 1 0%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--remote-line);
+  background: transparent;
+  color: var(--remote-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ah-sb-util-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.ah-sb-util-btn.active {
+  background: var(--cds-clay-soft);
+  border-color: color-mix(in oklab, var(--cds-clay) 38%, transparent);
+  color: var(--cds-clay-ink);
+  font-weight: 600;
+}
+
+/* 4. Minimalist AgentHub Welcome Canvas (replaces bloated dashboard wall) */
+.ah-stage-scroll.is-ah-minimal-centered {
+  justify-content: center;
+}
+.ah-minimal-welcome-wrap {
+  width: 100%;
+  max-width: 680px;
+  margin: auto;
+  padding: 24px 20px 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+.ah-minimal-attention-wrap { width: 100%; }
+.ah-minimal-welcome {
+  width: 100%;
+  padding: 32px 26px;
+  border-radius: 20px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  box-shadow: var(--cds-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+.ah-minimal-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ah-minimal-title-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ah-minimal-title-row h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--remote-ink);
+}
+.ah-minimal-sub {
+  margin: 0;
+  max-width: 480px;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--remote-secondary);
+}
+.ah-minimal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.ah-subview-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.ah-subview-bar strong { font-size: 1rem; color: var(--remote-ink); }
+
+/* 5. AgentHub Latest Transcript Rendering: Quiet Activity Group, Diff Rollup & Message Header */
+.ah-activity-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.5;
+}
+.ah-activity-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ah-tool-icon { display: inline-flex; color: var(--remote-muted); flex-shrink: 0; }
+.ah-tool-desc-copy { margin: 0; font-size: 12.5px; color: var(--remote-secondary); line-height: 1.5; }
+.ah-tool-foot-actions { display: flex; justify-content: flex-end; }
+.ah-mini-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--remote-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.ah-mini-copy-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
+
+/* Diff Viewer & Turn Diff Rollup */
+.ah-diff-stat-pair { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; flex-shrink: 0; }
+.ah-diff-add { color: var(--remote-green); }
+.ah-diff-del { color: var(--danger-ink); }
+.ah-diff-viewer {
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 9px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-code-bg);
+  font-size: 11.5px;
+  line-height: 1.55;
+  padding: 6px 0;
+}
+.ah-diff-line { padding: 0 10px; white-space: pre; }
+.ah-diff-line.is-add { background: var(--ok-tint); color: var(--remote-green); }
+.ah-diff-line.is-del { background: var(--danger-tint); color: var(--danger-ink); }
+.ah-diff-line.is-hunk { color: var(--cds-clay-ink); background: var(--cds-clay-soft); }
+.ah-diff-line.is-meta { color: var(--remote-muted); }
+
+.ah-diff-rollup {
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  overflow: hidden;
+}
+.ah-diff-rollup-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ah-diff-rollup-head:hover { background: var(--remote-hover); }
+.ah-diff-rollup-left, .ah-diff-rollup-right { display: inline-flex; align-items: center; gap: 7px; }
+.ah-diff-rollup-list { border-top: 1px solid var(--remote-line); padding: 6px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+.ah-diff-file-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+}
+.ah-diff-file-summary:hover { background: var(--remote-hover); }
+.ah-diff-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--remote-ink); }
+
+.ah-assistant-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ah-assistant-lead { display: inline-flex; align-items: center; gap: 7px; }
+.ah-msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--remote-muted);
+  font-size: 11.5px;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.ah-msg-row.is-assistant:hover .ah-msg-copy-btn,
+.ah-msg-row.is-assistant:focus-within .ah-msg-copy-btn { opacity: 1; }
+.ah-msg-copy-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
+@media (hover: none), (max-width: 700px) {
+  .ah-msg-copy-btn { opacity: 1; }
+}
+
+/* Glass parity for AgentHub v2.6.3 surfaces */
+:root[data-glass-active="true"] :is(.ah-minimal-welcome, .ah-diff-rollup, .ah-sb-empty-card) {
+  background: var(--mg-card);
+  border-color: var(--mg-border);
+  box-shadow: var(--mg-shadow);
+  backdrop-filter: var(--mg-blur);
+  -webkit-backdrop-filter: var(--mg-blur);
+}
+:root[data-glass-active="true"] :is(.ah-sb-single-device, .ah-sb-controls .cds-select-trigger.cds-select-compact, .ah-sb-search-box, .ah-activity-toggle) {
+  background: var(--mg-control-bg);
+  border-color: var(--mg-border-soft);
+}
+:root[data-glass-active="true"] .remote-sidebar .ah-sb-empty-card {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}

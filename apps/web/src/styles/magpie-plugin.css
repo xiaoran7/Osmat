@@ -1,0 +1,481 @@
+/* Osmat v2.4.8 — Magpie Cloud-Only Read-Only Plugin Styles (`magpie-plugin.css`) */
+
+/* Header statusline pill (hidden completely when plugin disabled) */
+.mp-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  max-width: 210px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  color: var(--remote-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.mp-header-pill:hover {
+  background: var(--cds-clay-soft);
+  border-color: var(--cds-clay);
+  color: var(--cds-clay-ink);
+}
+.mp-header-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Plugin settings sheet */
+.mp-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.mp-field-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mp-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--remote-ink);
+}
+.mp-probe-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+}
+.mp-probe-box.is-ok {
+  border-color: rgba(31, 122, 90, 0.34);
+  background: var(--ok-tint);
+}
+.mp-probe-box.is-err {
+  border-color: rgba(194, 59, 59, 0.34);
+}
+.mp-probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13.5px;
+}
+.mp-sheet-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+/* Telemetry 4-tab locked-height drawer (`ui-design` Rule 10 + `modern-web-guidance` `tabs`) */
+.mp-telemetry-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mp-telemetry-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mp-telemetry-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--remote-secondary);
+}
+.mp-telemetry-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mp-held-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(201, 134, 42, 0.36);
+  background: rgba(201, 134, 42, 0.08);
+  color: var(--remote-ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.mp-tablist {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 1px solid var(--remote-line);
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+}
+.mp-tablist::-webkit-scrollbar {
+  display: none;
+}
+.mp-tab-btn {
+  position: relative;
+  flex: none;
+  min-height: 40px;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: var(--remote-secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mp-tab-btn:hover {
+  color: var(--remote-ink);
+}
+.mp-tab-btn[aria-selected="true"] {
+  color: var(--cds-clay-ink);
+}
+.mp-tab-btn[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 0;
+  border-block-end: 2.5px solid var(--cds-clay-ink);
+}
+
+/* Strictly locked height in drawer to prevent layout shift; natural flow when embedded inline in Settings */
+.mp-tabpanel-locked {
+  height: 430px;
+  min-height: 430px;
+  max-height: 58vh;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-right: 2px;
+}
+.mp-tabpanel-locked.is-inline {
+  height: auto;
+  min-height: 260px;
+  max-height: none;
+  overflow-y: visible;
+  scrollbar-gutter: auto;
+  padding-right: 0;
+}
+.mp-panel-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mp-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--remote-surface);
+  border: 1px solid var(--remote-line);
+}
+.mp-card-title {
+  font-size: 13.5px;
+  color: var(--remote-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-card-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--remote-muted);
+}
+.mp-card-identity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--remote-secondary);
+}
+.mp-card-account {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-card-plan {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--remote-muted);
+}
+.mp-balance-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--remote-ink) 6%, transparent);
+}
+.mp-balance-label {
+  font-size: 12px;
+  color: var(--remote-secondary);
+}
+.mp-balance-val {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--remote-ink);
+}
+.mp-windows-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mp-window-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mp-window-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.mp-window-name {
+  color: var(--remote-secondary);
+  font-weight: 500;
+}
+.mp-window-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--remote-muted);
+}
+.mp-card-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--danger-ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mp-card-error > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mp-card-error svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.mp-unread-disclosure {
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-ink) 4%, transparent);
+  overflow: hidden;
+}
+.mp-unread-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 11px 14px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--remote-ink);
+}
+.mp-unread-summary::-webkit-details-marker {
+  display: none;
+}
+.mp-unread-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.mp-unread-chev {
+  color: var(--remote-muted);
+  transition: transform 0.16s var(--ease-out);
+}
+.mp-unread-disclosure[open] .mp-unread-chev {
+  transform: rotate(90deg);
+}
+.mp-unread-hint {
+  font-size: 11.5px;
+  color: var(--remote-muted);
+}
+.mp-unread-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px;
+  padding: 0 12px 12px;
+}
+.mp-unread-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--remote-ink) 5%, transparent);
+  font-size: 12px;
+  color: var(--remote-secondary);
+}
+.mp-unread-account {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+.mp-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mp-progress-track {
+  flex: 1 1 auto;
+  height: 7px;
+  min-height: 7px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--remote-ink) 14%, transparent);
+  border: 1px solid color-mix(in oklab, var(--remote-ink) 10%, transparent);
+  overflow: hidden;
+}
+.mp-window-item .mp-progress-track {
+  flex: none;
+  width: 100%;
+}
+.mp-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--remote-green);
+}
+.mp-progress-fill.tone-mid {
+  background: var(--remote-amber, #c9862a);
+}
+.mp-progress-fill.tone-low {
+  background: var(--danger-ink, #c23b3b);
+}
+.mp-progress-val {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--remote-ink);
+  flex-shrink: 0;
+}
+
+.mp-kpi-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12.5px;
+  color: var(--remote-secondary);
+}
+.mp-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px;
+}
+.mp-kpi-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--remote-surface);
+  border: 1px solid var(--remote-line);
+}
+.mp-kpi-label {
+  font-size: 11.5px;
+  color: var(--remote-muted);
+}
+.mp-kpi-num {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--remote-ink);
+}
+.mp-subhead {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--remote-secondary);
+  margin-bottom: 6px;
+}
+.mp-ledger-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mp-ledger-row,
+.mp-mcp-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--remote-surface);
+  border: 1px solid var(--remote-line);
+}
+.mp-mcp-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.mp-account-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mp-empty {
+  padding: 28px 14px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--remote-muted);
+}
+
+@media (max-width: 700px) {
+  .mp-header-pill {
+    max-width: 128px;
+    padding: 0 9px;
+  }
+}

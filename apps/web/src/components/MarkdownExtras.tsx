@@ -1,0 +1,585 @@
+/**
+ * Osmat v2.6.9 — Enhanced Markdown Helpers (`MarkdownExtras.tsx`).
+ * Provides:
+ * - Backtick-safe GFM table cell splitting & 1+-dash separator detection
+ * - Recursive nested/mixed list tree renderer (`<ol start>`, `1)`, multi-level tasks)
+ * - Lightweight zero-dependency syntax tokenizer for fenced code blocks
+ * - Safe image component with lazy loading and graceful fallback
+ * Author: Tanner
+ */
+import { useState, type ReactNode } from 'react';
+import { normalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
+
+export interface MarkdownBlockSplitResult {
+  blocks: string[];
+  settledOffset: number;
+  settledCount: number;
+}
+
+const BLOCK_LIST_START_RE = /^(?:[-*+]|\d+[.)])\s+/;
+const BLOCK_HEADING_OR_HR_RE = /^(?:#{1,6}\s+|(?:---|\*\*\*|___)\s*$)/;
+const BLOCK_SETEXT_H1_RE = /^={3,}\s*$/;
+const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>$/i;
+const BLOCK_DETAILS_CLOSE_RE = /^<\/details>\s*$/i;
+
+/**
+ * Splits Markdown into top-level blocks while tracking the exact character offset (`settledOffset`)
+ * and block index (`settledCount`) of the last definitively closed top-level block.
+ * Supports zero-blank-line transitions (paragraph -> list / blockquote / GFM table / `<details>` / Setext H1)
+ * while guaranteeing 100% character-by-character parity with incremental streaming cache.
+ */
+export function splitMarkdownBlocksWithSettleOffset(
+  raw: string,
+  alreadyNormalized = false,
+): MarkdownBlockSplitResult {
+  const normalized = alreadyNormalized
+    ? raw
+    : normalizeLatexDelimiters(raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n/g, '\n'));
+  if (!normalized.trim()) {
+    return { blocks: [], settledOffset: 0, settledCount: 0 };
+  }
+  const lines = normalized.split('\n');
+  const blocks: string[] = [];
+  let buf: string[] = [];
+  let bufKind: 'none' | 'para' | 'list' | 'quote' | 'table' = 'none';
+  let fenceMarker: string | null = null;
+  let inMathBlock = false;
+  let inHtmlComment = false;
+  let inDetailsBlock = false;
+  let cursor = 0;
+  let settledOffset = 0;
+  let settledCount = 0;
+
+  const flush = () => {
+    if (buf.length > 0) {
+      const joined = buf.join('\n').trimEnd();
+      if (joined.trim()) blocks.push(joined);
+      buf = [];
+    }
+    bufKind = 'none';
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const hasNewline = i < lines.length - 1;
+    const nextCursor = cursor + line.length + (hasNewline ? 1 : 0);
+    const trimmed = line.trimStart();
+    const lineTrimmed = line.trim();
+    const fenceHit = /^(`{3,}|~{3,})/.exec(trimmed);
+
+    if (fenceMarker) {
+      buf.push(line);
+      if (
+        fenceHit &&
+        fenceHit[1]![0] === fenceMarker[0] &&
+        fenceHit[1]!.length >= fenceMarker.length &&
+        trimmed.slice(fenceHit[1]!.length).trim() === ''
+      ) {
+        fenceMarker = null;
+        flush();
+        if (hasNewline) {
+          settledOffset = nextCursor;
+          settledCount = blocks.length;
+        }
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (inDetailsBlock) {
+      buf.push(line);
+      if (BLOCK_DETAILS_CLOSE_RE.test(trimmed)) {
+        inDetailsBlock = false;
+        flush();
+        if (hasNewline) {
+          settledOffset = nextCursor;
+          settledCount = blocks.length;
+        }
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (fenceHit) {
+      flush();
+      if (hasNewline && blocks.length > settledCount) {
+        settledOffset = cursor;
+        settledCount = blocks.length;
+      }
+      fenceMarker = fenceHit[1]!;
+      buf.push(line);
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (inMathBlock) {
+      buf.push(line);
+      if (
+        lineTrimmed === '$$' ||
+        (lineTrimmed.endsWith('$$') && lineTrimmed.length > 2 && !lineTrimmed.startsWith('$$'))
+      ) {
+        inMathBlock = false;
+        flush();
+        if (hasNewline) {
+          settledOffset = nextCursor;
+          settledCount = blocks.length;
+        }
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (
+      lineTrimmed.startsWith('$$') &&
+      lineTrimmed.endsWith('$$') &&
+      lineTrimmed.length >= 5 &&
+      !lineTrimmed.slice(2, -2).includes('$$')
+    ) {
+      flush();
+      blocks.push(lineTrimmed);
+      if (hasNewline) {
+        settledOffset = nextCursor;
+        settledCount = blocks.length;
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (
+      lineTrimmed === '$$' ||
+      (lineTrimmed.startsWith('$$') && lineTrimmed.length > 2 && !lineTrimmed.slice(2).includes('$$'))
+    ) {
+      flush();
+      if (hasNewline && blocks.length > settledCount) {
+        settledOffset = cursor;
+        settledCount = blocks.length;
+      }
+      inMathBlock = true;
+      buf.push(line);
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (inHtmlComment) {
+      if (lineTrimmed.includes('-->')) {
+        inHtmlComment = false;
+        if (hasNewline) {
+          settledOffset = nextCursor;
+          settledCount = blocks.length;
+        }
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (lineTrimmed.startsWith('<!--')) {
+      flush();
+      if (lineTrimmed.endsWith('-->') && lineTrimmed.length >= 7) {
+        if (hasNewline) {
+          settledOffset = nextCursor;
+          settledCount = blocks.length;
+        }
+        cursor = nextCursor;
+        continue;
+      }
+      if (!lineTrimmed.includes('-->')) {
+        inHtmlComment = true;
+        cursor = nextCursor;
+        continue;
+      }
+    }
+
+    if (BLOCK_DETAILS_OPEN_RE.test(trimmed)) {
+      flush();
+      if (hasNewline && blocks.length > settledCount) {
+        settledOffset = cursor;
+        settledCount = blocks.length;
+      }
+      inDetailsBlock = true;
+      buf.push(line);
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (!lineTrimmed) {
+      flush();
+      if (hasNewline) {
+        settledOffset = nextCursor;
+        settledCount = blocks.length;
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (bufKind === 'para' && buf.length === 1 && BLOCK_SETEXT_H1_RE.test(trimmed)) {
+      const headingText = buf[0]!.trim();
+      buf = [];
+      bufKind = 'none';
+      if (headingText) blocks.push(`# ${headingText}`);
+      if (hasNewline) {
+        settledOffset = nextCursor;
+        settledCount = blocks.length;
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (BLOCK_HEADING_OR_HR_RE.test(trimmed)) {
+      flush();
+      blocks.push(line.trim());
+      if (hasNewline) {
+        settledOffset = nextCursor;
+        settledCount = blocks.length;
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    const isQuote = trimmed.startsWith('>');
+    const isList = BLOCK_LIST_START_RE.test(trimmed);
+    const isIndented = line.startsWith('  ') || line.startsWith('\t');
+    const nextLine = lines[i + 1];
+    const startsTable = line.includes('|') && nextLine !== undefined && isGfmSeparatorRow(nextLine);
+
+    if (bufKind === 'table' && !line.includes('|')) {
+      flush();
+    } else if (bufKind === 'quote' && !isQuote) {
+      flush();
+    } else if (bufKind === 'list' && !isList && !isIndented && (isQuote || startsTable)) {
+      flush();
+    } else if (bufKind === 'para' && (isQuote || isList || startsTable)) {
+      flush();
+    }
+
+    if (bufKind === 'none') {
+      if (startsTable) bufKind = 'table';
+      else if (isQuote) bufKind = 'quote';
+      else if (isList) bufKind = 'list';
+      else bufKind = 'para';
+    }
+
+    buf.push(line);
+    cursor = nextCursor;
+  }
+
+  flush();
+  return { blocks, settledOffset, settledCount };
+}
+
+export function splitMarkdownBlocks(raw: string): string[] {
+  return splitMarkdownBlocksWithSettleOffset(raw).blocks;
+}
+
+export const EXTENDED_LANG_LABELS: Record<string, string> = {
+  ts: 'TypeScript', typescript: 'TypeScript', tsx: 'TSX',
+  js: 'JavaScript', javascript: 'JavaScript', jsx: 'JSX', mjs: 'JavaScript', cjs: 'JavaScript',
+  py: 'Python', python: 'Python', rs: 'Rust', rust: 'Rust', kt: 'Kotlin', kotlin: 'Kotlin', kts: 'Kotlin',
+  sh: 'Shell', bash: 'Bash', zsh: 'Shell', shell: 'Shell', fish: 'Shell',
+  ps1: 'PowerShell', powershell: 'PowerShell', pwsh: 'PowerShell', bat: 'Batch', cmd: 'CMD',
+  json: 'JSON', jsonc: 'JSONC', json5: 'JSON5', yaml: 'YAML', yml: 'YAML', toml: 'TOML', ini: 'INI', env: 'ENV',
+  md: 'Markdown', markdown: 'Markdown', mdx: 'MDX',
+  html: 'HTML', htm: 'HTML', css: 'CSS', scss: 'SCSS', less: 'Less', svg: 'SVG', xml: 'XML',
+  sql: 'SQL', sqlite: 'SQL', postgres: 'SQL', mysql: 'SQL', graphql: 'GraphQL', gql: 'GraphQL',
+  diff: 'Diff', patch: 'Diff', go: 'Go', java: 'Java', c: 'C', h: 'C', cpp: 'C++', cc: 'C++', cxx: 'C++', hpp: 'C++',
+  cs: 'C#', csharp: 'C#', swift: 'Swift', dart: 'Dart', php: 'PHP', rb: 'Ruby', ruby: 'Ruby', lua: 'Lua', zig: 'Zig',
+  dockerfile: 'Dockerfile', docker: 'Dockerfile', makefile: 'Makefile', make: 'Makefile',
+  nginx: 'Nginx', proto: 'Protobuf', protobuf: 'Protobuf', http: 'HTTP',
+  vue: 'Vue', svelte: 'Svelte', latex: 'LaTeX', tex: 'LaTeX', mermaid: 'Mermaid', csv: 'CSV', tsv: 'TSV',
+  txt: 'Text', text: 'Text', plaintext: 'Text',
+};
+
+/** Splits a GFM table row while preserving `\|` escapes and pipes inside inline backtick code spans. */
+export function splitTableCells(row: string): string[] {
+  const trimmed = row.trim();
+  const start = trimmed.startsWith('|') ? 1 : 0;
+  let end = trimmed.length;
+  if (end > start && trimmed[end - 1] === '|') {
+    let slashes = 0;
+    for (let k = end - 2; k >= start && trimmed[k] === '\\'; k -= 1) slashes += 1;
+    if (slashes % 2 === 0) end -= 1;
+  }
+  const clean = trimmed.slice(start, end);
+  const cells: string[] = [];
+  let cur = '';
+  let inTickLen = 0;
+
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i]!;
+    if (ch === '`') {
+      let run = 1;
+      while (i + run < clean.length && clean[i + run] === '`') run += 1;
+      if (inTickLen === 0) inTickLen = run;
+      else if (inTickLen === run) inTickLen = 0;
+      cur += clean.slice(i, i + run);
+      i += run - 1;
+      continue;
+    }
+    if (inTickLen === 0 && ch === '\\' && clean[i + 1] === '|') {
+      cur += '|';
+      i += 1;
+      continue;
+    }
+    if (inTickLen === 0 && ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+/** GFM-compliant separator row matcher (accepts 1+ dashes per column, e.g. `| - | :-: | --: |`). */
+export function isGfmSeparatorRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('-')) return false;
+  if (!trimmed.includes('|') && !/^:?-{3,}:?$/.test(trimmed)) return false;
+  const cells = splitTableCells(trimmed);
+  return cells.length >= 1 && cells.every((c) => /^:?-{1,}:?$/.test(c));
+}
+
+export function parseColumnAlign(cell: string): 'left' | 'center' | 'right' {
+  if (cell.startsWith(':') && cell.endsWith(':')) return 'center';
+  if (cell.endsWith(':')) return 'right';
+  return 'left';
+}
+
+export interface NestedListItemNode {
+  indent: number;
+  ordered: boolean;
+  startNum: number;
+  checked: boolean | null;
+  text: string;
+  children: NestedListItemNode[];
+}
+
+export interface ListGroupNode {
+  ordered: boolean;
+  startNum: number;
+  items: NestedListItemNode[];
+}
+
+const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(?:\[([ xX])\]\s+)?(.*)$/;
+
+function buildListTree(lines: string[]): NestedListItemNode[] {
+  const flat: NestedListItemNode[] = [];
+  for (const raw of lines) {
+    const m = LIST_ITEM_RE.exec(raw);
+    if (m) {
+      flat.push({
+        indent: (m[1] ?? '').replace(/\t/g, '  ').length,
+        ordered: Boolean(m[3]),
+        startNum: m[3] ? Math.max(1, Number.parseInt(m[3], 10) || 1) : 1,
+        checked: m[4] !== undefined ? m[4].toLowerCase() === 'x' : null,
+        text: m[5] ?? '',
+        children: [],
+      });
+    } else if (flat.length > 0 && raw.trim()) {
+      flat[flat.length - 1]!.text += `\n${raw.trim()}`;
+    }
+  }
+
+  const roots: NestedListItemNode[] = [];
+  const stack: NestedListItemNode[] = [];
+
+  for (const node of flat) {
+    while (stack.length > 0 && node.indent <= stack[stack.length - 1]!.indent) {
+      stack.pop();
+    }
+    const parent = stack[stack.length - 1];
+    if (parent && node.indent >= parent.indent + 2) {
+      parent.children.push(node);
+    } else {
+      stack.length = 0;
+      roots.push(node);
+    }
+    stack.push(node);
+  }
+  return roots;
+}
+
+function groupSiblingListItems(nodes: NestedListItemNode[]): ListGroupNode[] {
+  const groups: ListGroupNode[] = [];
+  for (const node of nodes) {
+    const prev = groups[groups.length - 1];
+    if (prev && prev.ordered === node.ordered) {
+      prev.items.push(node);
+    } else {
+      groups.push({ ordered: node.ordered, startNum: node.startNum, items: [node] });
+    }
+  }
+  return groups;
+}
+
+export function renderNestedListTree(
+  lines: string[],
+  renderInline: (text: string, keyPrefix: string) => ReactNode,
+  keyPrefix: string,
+): ReactNode {
+  const roots = buildListTree(lines);
+  if (roots.length === 0) return null;
+
+  const renderGroups = (nodes: NestedListItemNode[], levelKey: string, depth: number): ReactNode => {
+    const groups = groupSiblingListItems(nodes);
+    return groups.map((group, gIdx) => {
+      const ListTag = group.ordered ? 'ol' : 'ul';
+      const hasTasks = group.items.some((i) => i.checked !== null);
+      return (
+        <ListTag
+          key={`${levelKey}-g-${gIdx}`}
+          className={`md-list${hasTasks ? ' md-task-list' : ''}${depth > 0 ? ' md-list-nested' : ''}`}
+          start={group.ordered && group.startNum !== 1 ? group.startNum : undefined}
+        >
+          {group.items.map((item, idx) => (
+            <li
+              key={`${levelKey}-g-${gIdx}-li-${idx}`}
+              className={item.checked !== null ? 'md-task-item' : undefined}
+            >
+              {item.checked !== null ? (
+                <span className={`md-task-box${item.checked ? ' checked' : ''}`} aria-hidden="true">
+                  {item.checked ? (
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  ) : null}
+                </span>
+              ) : null}
+              <div className="md-list-item-content">
+                <span className={item.checked ? 'md-task-done' : undefined}>
+                  {renderInline(item.text, `${levelKey}-g-${gIdx}-t-${idx}`)}
+                </span>
+                {item.children.length > 0
+                  ? renderGroups(item.children, `${levelKey}-g-${gIdx}-c-${idx}`, depth + 1)
+                  : null}
+              </div>
+            </li>
+          ))}
+        </ListTag>
+      );
+    });
+  };
+
+  return renderGroups(roots, keyPrefix, 0);
+}
+
+/* Lightweight Zero-Dependency Syntax Tokenizer for Fenced Code Blocks */
+type CodeTokenKind = 'comment' | 'string' | 'keyword' | 'number' | 'type' | 'attr' | 'plain';
+
+const KEYWORD_SET = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'defer', 'del',
+  'do', 'elif', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'fn', 'for', 'from', 'fun',
+  'func', 'function', 'go', 'if', 'impl', 'import', 'in', 'interface', 'is', 'lambda', 'let', 'loop',
+  'match', 'mod', 'mut', 'new', 'nil', 'None', 'not', 'null', 'object', 'or', 'override', 'package',
+  'pass', 'private', 'protected', 'pub', 'public', 'raise', 'readonly', 'return', 'select', 'self',
+  'static', 'struct', 'super', 'switch', 'this', 'throw', 'trait', 'true', 'True', 'False', 'try',
+  'type', 'typeof', 'undefined', 'use', 'val', 'var', 'void', 'where', 'while', 'with', 'yield',
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'ON', 'GROUP', 'ORDER', 'BY', 'LIMIT',
+  'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'ALTER', 'DROP', 'AS', 'AND', 'OR',
+]);
+
+const HIGHLIGHT_LANGS = new Set([
+  'ts', 'typescript', 'tsx', 'js', 'javascript', 'jsx', 'mjs', 'cjs',
+  'py', 'python', 'rs', 'rust', 'kt', 'kotlin', 'kts', 'java', 'go',
+  'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'cs', 'csharp', 'swift', 'dart', 'php', 'rb', 'ruby',
+  'sh', 'bash', 'zsh', 'shell', 'ps1', 'powershell', 'pwsh',
+  'json', 'jsonc', 'yaml', 'yml', 'toml', 'sql', 'sqlite', 'postgres', 'mysql', 'css', 'scss',
+]);
+
+const HASH_COMMENT_LANGS = new Set([
+  'py', 'python', 'sh', 'bash', 'zsh', 'shell', 'ps1', 'powershell', 'pwsh', 'yaml', 'yml', 'toml', 'rb', 'ruby',
+]);
+
+const SQL_LANGS = new Set(['sql', 'sqlite', 'postgres', 'mysql']);
+const JSON_LANGS = new Set(['json', 'jsonc']);
+
+export function highlightCodeTokens(code: string, cleanLang: string): ReactNode | null {
+  if (!code || code.length > 24_000 || !HIGHLIGHT_LANGS.has(cleanLang)) return null;
+
+  const isHashComment = HASH_COMMENT_LANGS.has(cleanLang);
+  const isSql = SQL_LANGS.has(cleanLang);
+  const isJson = JSON_LANGS.has(cleanLang);
+
+  const parts: string[] = [
+    '(\\/\\*[^]*?\\*\\/|\\/\\/[^\\n]*)',
+    ...(isHashComment ? ['(#[^\\n]*)'] : []),
+    ...(isSql ? ['(--[^\\n]*)'] : []),
+    '("(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|`(?:\\\\.|[^`\\\\])*`)',
+    '(@[A-Za-z_][\\w.]*)',
+    '\\b(0x[0-9a-fA-F_]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?[a-zA-Z%]*)\\b',
+    '\\b([A-Za-z_$][\\w$]*)\\b',
+  ];
+  const re = new RegExp(parts.join('|'), 'g');
+
+  const out: ReactNode[] = [];
+  let last = 0;
+  let seq = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(code)) !== null) {
+    if (match.index > last) {
+      out.push(code.slice(last, match.index));
+    }
+    const raw = match[0];
+    let kind: CodeTokenKind = 'plain';
+    if (
+      raw.startsWith('//') ||
+      raw.startsWith('/*') ||
+      (isHashComment && raw.startsWith('#')) ||
+      (isSql && raw.startsWith('--'))
+    ) {
+      kind = 'comment';
+    } else if (raw[0] === '"' || raw[0] === "'" || raw[0] === '`') {
+      const after = code.slice(re.lastIndex).trimStart();
+      kind = isJson && after.startsWith(':') ? 'attr' : 'string';
+    } else if (raw[0] === '@') {
+      kind = 'attr';
+    } else if (/^\d/.test(raw)) {
+      kind = 'number';
+    } else if (KEYWORD_SET.has(raw) || (isSql && KEYWORD_SET.has(raw.toUpperCase()))) {
+      kind = 'keyword';
+    } else if (/^[A-Z][A-Za-z0-9_]*$/.test(raw) && raw.length >= 2) {
+      kind = 'type';
+    }
+
+    if (kind === 'plain') {
+      out.push(raw);
+    } else {
+      out.push(
+        <span key={seq++} className={`md-tok-${kind}`}>
+          {raw}
+        </span>,
+      );
+    }
+    last = re.lastIndex;
+  }
+
+  if (last < code.length) out.push(code.slice(last));
+  return out;
+}
+
+export function MarkdownSafeImage({ src, alt }: { src: string; alt: string }) {
+  const [failed, setFailed] = useState(false);
+
+  if (failed) {
+    return (
+      <a href={src} target="_blank" rel="noopener noreferrer" className="md-link md-img-fallback">
+        {alt || src}
+      </a>
+    );
+  }
+
+  return (
+    <span className="md-img-frame">
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        className="md-img"
+        onError={() => setFailed(true)}
+      />
+      {alt ? <span className="md-img-caption">{alt}</span> : null}
+    </span>
+  );
+}

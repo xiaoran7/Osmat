@@ -1,0 +1,209 @@
+/**
+ * Osmat Android FCM Sync & Notification Deep-Link Coordinator (`androidPushSync.ts`).
+ * - Listens for asynchronous native FCM token readiness (`osmat-fcm-token-ready`) and permission grants
+ *   (`osmat-notif-permission-change`) so cold starts and post-login sessions never miss FCM registration.
+ * - Parses notification tap deep-link keys (`ah:<runnerId>::<hubSessionId>`, `ah::<hubSessionId>`, or
+ *   local `<sessionId>`) for both cold-start consumption and warm `onNewIntent` events.
+ * Author: Tanner
+ */
+import { useEffect, useRef } from 'react';
+import { registerAgentHubFcmToken } from '../lib/agenthubRemoteClient';
+import type { ConnectionRuntimeMode } from '../types/product';
+import { getActiveConnectionInfo } from './productApiClient';
+import {
+  readAndroidFcmBridgeStatus,
+  registerFcmDeviceToken,
+  requestAndroidFcmTokenRefresh,
+  type AndroidFcmBridgeStatus,
+} from './productConfigActions';
+
+export type ParsedAndroidDeepLink =
+  | { kind: 'agenthub'; runnerId: string; hubSessionId: string }
+  | { kind: 'local'; sessionId: string };
+
+export function parseAndroidDeepLinkSessionKey(raw: string | null | undefined): ParsedAndroidDeepLink | null {
+  const clean = (raw ?? '').trim();
+  if (!clean) return null;
+  if (clean.startsWith('ah::')) {
+    const hubSessionId = clean.slice(4).trim();
+    return hubSessionId ? { kind: 'agenthub', runnerId: '', hubSessionId } : null;
+  }
+  if (clean.startsWith('ah:')) {
+    const rest = clean.slice(3);
+    const sep = rest.indexOf('::');
+    if (sep < 0) return null;
+    const runnerId = rest.slice(0, sep).trim();
+    const hubSessionId = rest.slice(sep + 2).trim();
+    if (!hubSessionId) return null;
+    return { kind: 'agenthub', runnerId, hubSessionId };
+  }
+  return { kind: 'local', sessionId: clean };
+}
+
+export function consumePendingAndroidDeepLinkSession(): string | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as unknown as {
+    OsmatAndroidBridge?: { consumePendingDeepLinkSession?: () => string };
+  }).OsmatAndroidBridge;
+  try {
+    const raw = bridge?.consumePendingDeepLinkSession?.()?.trim() ?? '';
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+export function waitForAndroidFcmToken(timeoutMs = 1_800): Promise<AndroidFcmBridgeStatus | null> {
+  const initial = readAndroidFcmBridgeStatus();
+  if (initial?.hasToken && initial.token) return Promise.resolve(initial);
+  if (typeof window === 'undefined') return Promise.resolve(initial);
+  requestAndroidFcmTokenRefresh();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('osmat-fcm-token-ready', onReady);
+      window.clearTimeout(timer);
+      resolve(readAndroidFcmBridgeStatus());
+    };
+    const onReady = () => {
+      const fresh = readAndroidFcmBridgeStatus();
+      if (fresh?.hasToken && fresh.token) finish();
+    };
+    const timer = window.setTimeout(finish, Math.max(250, timeoutMs));
+    window.addEventListener('osmat-fcm-token-ready', onReady);
+    const immediate = readAndroidFcmBridgeStatus();
+    if (immediate?.hasToken && immediate.token) finish();
+  });
+}
+
+let lastAutoSyncedHubKey = '';
+let hubSyncInFlight: Promise<boolean> | null = null;
+let lastAutoSyncedAgentHubKey = '';
+let agentHubSyncInFlight: Promise<boolean> | null = null;
+
+export function resetAndroidPushSyncCacheForTest(): void {
+  lastAutoSyncedHubKey = '';
+  hubSyncInFlight = null;
+  lastAutoSyncedAgentHubKey = '';
+  agentHubSyncInFlight = null;
+}
+
+export async function syncAndroidFcmToHub(force = false): Promise<boolean> {
+  const conn = getActiveConnectionInfo();
+  if (conn.mode !== 'server-hub') return false;
+  const androidFcm = readAndroidFcmBridgeStatus();
+  if (!androidFcm?.hasToken || !androidFcm.token) {
+    if (androidFcm?.configured) requestAndroidFcmTokenRefresh();
+    return false;
+  }
+  const syncKey = `${conn.hubOrigin || ''}|${androidFcm.token}`;
+  if (!force && syncKey === lastAutoSyncedHubKey) return true;
+  if (hubSyncInFlight) return hubSyncInFlight;
+  hubSyncInFlight = (async () => {
+    try {
+      const res = await registerFcmDeviceToken({
+        token: androidFcm.token,
+        deviceName: androidFcm.deviceName,
+        platform: 'android',
+        appVersion: androidFcm.appVersion,
+      });
+      if (res.ok) lastAutoSyncedHubKey = syncKey;
+      return res.ok;
+    } finally {
+      hubSyncInFlight = null;
+    }
+  })();
+  return hubSyncInFlight;
+}
+
+export async function syncAndroidAgentHubFcmIfEnabled(
+  enabled: boolean,
+  configured: boolean,
+  force = false,
+): Promise<boolean> {
+  if (!enabled || !configured) {
+    if (!enabled) lastAutoSyncedAgentHubKey = '';
+    return false;
+  }
+  const conn = getActiveConnectionInfo();
+  if (conn.mode === 'browser-local') return false;
+  const androidFcm = readAndroidFcmBridgeStatus();
+  if (!androidFcm?.hasToken || !androidFcm.token) {
+    if (androidFcm?.configured) requestAndroidFcmTokenRefresh();
+    return false;
+  }
+  const syncKey = `${conn.mode}|${conn.hubOrigin || ''}|${androidFcm.token}`;
+  if (!force && syncKey === lastAutoSyncedAgentHubKey) return true;
+  if (agentHubSyncInFlight) return agentHubSyncInFlight;
+  agentHubSyncInFlight = (async () => {
+    try {
+      const res = await registerAgentHubFcmToken({
+        token: androidFcm.token,
+        device_label: `Osmat · ${androidFcm.deviceName || 'Android'}`,
+        platform: 'android',
+      });
+      if (res.ok) lastAutoSyncedAgentHubKey = syncKey;
+      return res.ok;
+    } finally {
+      agentHubSyncInFlight = null;
+    }
+  })();
+  return agentHubSyncInFlight;
+}
+
+export function useAndroidPushAndDeepLink(params: {
+  connectionMode: ConnectionRuntimeMode;
+  agentHubConfigured: boolean;
+  agentHubFcmEnabled: boolean;
+  agentHubSessions: ReadonlyArray<{ runnerId: string; hubSessionId: string }>;
+  onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
+  onOpenAgentHubLobby: () => void;
+  onOpenLocalSession: (sessionId: string) => void;
+  onCloseSettings: () => void;
+}): void {
+  const handlersRef = useRef(params);
+  handlersRef.current = params;
+
+  useEffect(() => {
+    const syncAll = (force = false) => {
+      if (params.connectionMode === 'server-hub') void syncAndroidFcmToHub(force);
+      void syncAndroidAgentHubFcmIfEnabled(params.agentHubFcmEnabled, params.agentHubConfigured, force);
+    };
+    syncAll(false);
+    const onTokenReady = () => syncAll(false);
+    const onPermChange = (evt: Event) => {
+      if ((evt as CustomEvent<{ state?: string }>).detail?.state === 'granted') syncAll(true);
+    };
+    window.addEventListener('osmat-fcm-token-ready', onTokenReady);
+    window.addEventListener('osmat-notif-permission-change', onPermChange);
+    return () => {
+      window.removeEventListener('osmat-fcm-token-ready', onTokenReady);
+      window.removeEventListener('osmat-notif-permission-change', onPermChange);
+    };
+  }, [params.connectionMode, params.agentHubConfigured, params.agentHubFcmEnabled]);
+
+  useEffect(() => {
+    const routeSessionKey = (rawKey: string | null | undefined) => {
+      const target = parseAndroidDeepLinkSessionKey(rawKey);
+      if (!target) return;
+      const h = handlersRef.current;
+      h.onCloseSettings();
+      if (target.kind === 'agenthub') {
+        const rid = target.runnerId || h.agentHubSessions.find((s) => s.hubSessionId === target.hubSessionId)?.runnerId || '';
+        if (rid) h.onOpenRemoteSession(rid, target.hubSessionId);
+        else h.onOpenAgentHubLobby();
+      } else {
+        h.onOpenLocalSession(target.sessionId);
+      }
+    };
+    routeSessionKey(consumePendingAndroidDeepLinkSession());
+    const onOpenSession = (evt: Event) => {
+      consumePendingAndroidDeepLinkSession();
+      routeSessionKey((evt as CustomEvent<{ sessionKey?: string }>).detail?.sessionKey);
+    };
+    window.addEventListener('osmat-open-session', onOpenSession);
+    return () => window.removeEventListener('osmat-open-session', onOpenSession);
+  }, []);
+}

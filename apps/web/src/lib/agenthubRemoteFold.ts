@@ -1,0 +1,788 @@
+/**
+ * Osmat — AgentHub Remote v3 SSOT Types, Error Mapping & Transcript Fold Adapter (`agenthubRemoteFold.ts`).
+ * Re-exports protocol contracts from `@xiaoran7/agenthub-remote-core/protocol` and delegates
+ * transcript folding, plan extraction, pending approvals/questions, and turn failures directly
+ * to `@xiaoran7/agenthub-remote-core/fold` — zero hand-written protocol forks.
+ * Author: Tanner
+ */
+import { readNativeSlashCommands } from './agentSlashCommands';
+import { codexDisplayItem, isCodexInterruptContext } from './codexTranscript';
+import {
+  conversationItems,
+  extractCommandAttachmentImages,
+  extractEventTurnId,
+  groupConversationItems,
+  latestPlanStepsForScope,
+  latestTurnFailure,
+  pendingApprovals as extractCorePendingApprovals,
+  pendingQuestions as extractCorePendingQuestions,
+  remoteError,
+  settledConversationItems,
+  splitThinkingContent,
+  trimSupersededEvents,
+  type ConversationActivityEntry,
+  type ConversationGroup,
+  type ConversationItem,
+  type DiscoveryCandidate,
+  type MessageImage,
+  type RemoteCommandRecord,
+  type RemoteEvent,
+  type RemoteRunnerHello,
+  type RemoteRunnerHelloResponse,
+  type RemoteSessionDetail,
+} from '@xiaoran7/agenthub-remote-core/fold';
+import type {
+  RemoteAvailableAgent,
+  RemoteBinding,
+  RemotePendingApproval as CoreRemotePendingApproval,
+  RemotePendingQuestion as CoreRemotePendingQuestion,
+  RemoteRunnerCapabilitiesResponse,
+  RemoteRunnerUsageResponse,
+  RemoteUsageDayPoint,
+  RemoteUsageDigest,
+  RemoteUsageRankRow,
+  RemoteUsageSeriesPoint,
+  RemoteUsageSessionRow,
+  RemoteUsageSummaryResponse,
+  RemoteUsageSummaryRunnerItem,
+  UsagePeriod,
+} from '@xiaoran7/agenthub-remote-core/protocol';
+import type { PlanStepEntry, PlanStepStatus } from './liveTurnProgress';
+
+export {
+  groupConversationItems,
+  remoteError,
+  splitThinkingContent,
+  trimSupersededEvents,
+  type ConversationActivityEntry,
+  type ConversationGroup,
+  type ConversationItem,
+  type CoreRemotePendingApproval,
+  type CoreRemotePendingQuestion,
+  type DiscoveryCandidate,
+  type MessageImage,
+  type PlanStepEntry,
+  type PlanStepStatus,
+  type RemoteAvailableAgent,
+  type RemoteBinding,
+  type RemoteCommandRecord,
+  type RemoteEvent,
+  type RemoteRunnerHello,
+  type RemoteRunnerHelloResponse,
+  type RemoteRunnerUsageResponse,
+  type RemoteSessionDetail,
+  type RemoteUsageDayPoint,
+  type RemoteUsageDigest,
+  type RemoteUsageRankRow,
+  type RemoteUsageSeriesPoint,
+  type RemoteUsageSessionRow,
+  type RemoteUsageSummaryResponse,
+  type RemoteUsageSummaryRunnerItem,
+  type UsagePeriod,
+};
+
+export type RemoteCapabilitiesResponse = RemoteRunnerCapabilitiesResponse;
+
+const UNKNOWN_REMOTE_ERR = remoteError(new Error('__osmat_unknown_probe__'));
+
+const OSMAT_EXTRA_REMOTE_ERROR_MAP: Readonly<Record<string, string>> = {
+  slash_not_supported: '当前 Agent 会话未开放该斜杠命令',
+  goal_requires_objective: '用 /goal 加上目标描述来创建新会话',
+  invalid_goal_command: '/goal edit 后需填写新目标，暂停、恢复和清除无需附加内容',
+  goal_attachments_unsupported: '图片请作为单独的消息发送',
+  codex_command_stop_unconfirmed: '已中断回复，工作站尚未确认命令已停止，请检查执行结果',
+  goal_objective_too_long: 'Codex 目标最多 4000 字符',
+  payload_too_large: '远端单条消息的附件总量过大，请移除部分附件后重试',
+  invalid_field: '远端指令参数校验未通过（请刷新工作站后重试）',
+  invalid_request: '远端请求参数无效，请刷新后重试',
+  workspace_not_authorized: '当前目录未授权给该工作站，请先选择已授权工作区或刷新工作站',
+  workspace_path_forbidden: '出于安全限制，不允许操作该系统或受保护目录',
+  csrf_required: '本机执行器鉴权令牌已过期，请重试',
+  native_id_required: '该会话缺少原生会话标识，请重新打开会话',
+  native_session_already_bound: '该会话已打开，正在同步最新状态',
+  invalid_model: '所选模型参数无效，请切换模型后重试',
+  stale_host_generation: '工作站刚刚重启，正在自动刷新状态，请重试',
+  local_runner_error: '本机 osmat-runner 执行异常，请重试',
+  command_rejected: '工作站拒绝执行该指令，请检查会话与工作区状态',
+};
+
+export function formatRemoteErrorCode(code?: string, fallbackMessage?: string): string {
+  if (code) {
+    const clean = code.trim();
+    const mapped = remoteError(new Error(clean));
+    if (mapped && mapped !== UNKNOWN_REMOTE_ERR) return mapped;
+    const extra = OSMAT_EXTRA_REMOTE_ERROR_MAP[clean] ?? OSMAT_EXTRA_REMOTE_ERROR_MAP[clean.toLowerCase()];
+    if (extra) return extra;
+  }
+  if (fallbackMessage) {
+    const extraFallback = OSMAT_EXTRA_REMOTE_ERROR_MAP[fallbackMessage.trim().toLowerCase()];
+    if (extraFallback) return extraFallback;
+  }
+  return fallbackMessage || code || UNKNOWN_REMOTE_ERR;
+}
+
+export interface RemoteModelOption {
+  id: string;
+  name?: string;
+  displayName: string;
+  description?: string;
+  contextWindow?: number;
+  reasoningEfforts?: string[];
+}
+
+export interface RemoteRunnerModelsCatalog {
+  agents?: Record<string, RemoteModelOption[]>;
+  data?: RemoteModelOption[];
+}
+
+export interface RemoteRunnerInfo {
+  id: string;
+  online: boolean;
+  localDirect?: boolean;
+  hostGeneration: string;
+  deviceName?: string;
+  workspaces: string[];
+  workspaceLabels: Record<string, string>;
+  remoteFsSupported: boolean;
+  connectInitialPrompt?: boolean;
+  universalPreview?: boolean;
+  codexSessionControl?: boolean;
+  codexGoal?: boolean;
+  sessionRelease?: boolean;
+  attachRunning?: boolean;
+  availableAgents?: RemoteAvailableAgent[];
+  models?: RemoteRunnerModelsCatalog;
+  candidates: RemoteDiscoveryCandidate[];
+  pendingApprovals?: RemotePendingApproval[];
+  pendingQuestions?: RemotePendingQuestion[];
+  hasFullDiscovery?: boolean;
+}
+
+export interface RemoteSubagentInfo {
+  providerSessionId: string;
+  title?: string;
+  model?: string;
+  totalTokens?: number;
+  lastActivityAtMs?: number;
+}
+
+export interface RemoteDiscoveryCandidate {
+  providerSessionId: string;
+  workspacePath: string;
+  title: string;
+  provider: string;
+  model?: string;
+  totalTokens?: number;
+  executionState?: string;
+  lastActivityAtMs?: number;
+  resumable?: boolean;
+  desktopActive?: boolean;
+  archived?: boolean;
+  subagents?: RemoteSubagentInfo[];
+}
+
+export interface RemoteSessionInfo {
+  hubSessionId: string;
+  runnerId: string;
+  title: string;
+  agent: string;
+  workspacePath: string;
+  executionState: string;
+  controlConnected: boolean;
+  hostGeneration: string;
+  online: boolean;
+  providerSessionId?: string;
+  currentTurnId?: string | null;
+  bindingStateAtMs?: number;
+  model?: string;
+  totalTokens?: number;
+  lastActivityAtMs?: number;
+  hasExplicitTitle?: boolean;
+  desktopActive?: boolean;
+  subagents?: RemoteSubagentInfo[];
+}
+
+export interface RemotePendingApproval {
+  approvalId: string;
+  hubSessionId: string;
+  hostGeneration: string;
+  turnId: string;
+  canApprove?: boolean;
+  canDecline?: boolean;
+  toolName?: string;
+  commandPreview?: string;
+  path?: string;
+  diff?: string;
+  description?: string;
+  riskLevel?: 'low' | 'medium' | 'high';
+  decision?: { approved: boolean; status: 'pending' | 'failed' };
+}
+
+export interface RemoteQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface RemotePendingQuestion {
+  questionId: string;
+  hubSessionId: string;
+  hostGeneration: string;
+  turnId: string;
+  prompt: string;
+  header?: string;
+  options: RemoteQuestionOption[];
+  multiSelect: boolean;
+}
+
+export interface RemoteTranscriptItem {
+  id: string;
+  kind: 'user' | 'assistant' | 'tool' | 'system';
+  text: string;
+  images?: MessageImage[];
+  title?: string;
+  command?: string;
+  output?: string;
+  description?: string;
+  diff?: string;
+  status?: 'running' | 'completed' | 'failed';
+  background?: boolean;
+  turnId?: string;
+  phase?: 'commentary' | 'final_answer';
+  durationMs?: number;
+}
+
+export interface RemotePluginItem {
+  id: string;
+  name?: string;
+  label?: string;
+  version?: string;
+  enabled?: boolean;
+  installed?: boolean;
+  runner_id?: string;
+  description?: string;
+  capabilities?: Record<string, boolean>;
+}
+
+export interface RemotePluginsResponse {
+  plugins: RemotePluginItem[];
+  runners: Array<{ runner_id?: string; id?: string; online?: boolean; plugins?: RemotePluginItem[] }>;
+}
+
+export interface RemoteFsDirsResponse {
+  ok: boolean;
+  error?: string;
+  current_path?: string;
+  display_path?: string;
+  parent_path?: string | null;
+  home_path?: string | null;
+  roots?: string[];
+  entries?: Array<{ name: string; path: string; has_children?: boolean }>;
+}
+
+export interface RemoteEventEnvelope {
+  cursor: number;
+  runner_id: string;
+  payload: Record<string, unknown>;
+}
+
+export interface RemoteSessionsSnapshot {
+  configured: boolean;
+  cursor: number;
+  runners: RemoteRunnerInfo[];
+  sessions: RemoteSessionInfo[];
+  error?: string;
+}
+
+export function mapCoreApproval(
+  raw: CoreRemotePendingApproval | Record<string, unknown>,
+  fallbackHubId = '',
+): RemotePendingApproval | null {
+  const rec = raw as Record<string, unknown>;
+  const id = String(rec.approval_id ?? rec.approvalId ?? '');
+  if (!id) return null;
+  const risk =
+    rec.risk_level === 'high' || rec.risk_level === 'medium' || rec.risk_level === 'low'
+      ? rec.risk_level
+      : undefined;
+  return {
+    approvalId: id,
+    hubSessionId: String(rec.hub_session_id ?? fallbackHubId),
+    hostGeneration: String(rec.host_generation ?? ''),
+    turnId: String(rec.turn_id ?? ''),
+    ...(typeof rec.can_approve === 'boolean' ? { canApprove: rec.can_approve } : {}),
+    ...(typeof rec.can_decline === 'boolean' ? { canDecline: rec.can_decline } : {}),
+    toolName: typeof rec.tool_name === 'string' ? rec.tool_name : undefined,
+    commandPreview: typeof rec.command_preview === 'string' ? rec.command_preview : undefined,
+    path: typeof rec.path === 'string' ? rec.path : undefined,
+    diff: typeof rec.diff === 'string' ? rec.diff : undefined,
+    description: typeof rec.description === 'string' ? rec.description : undefined,
+    riskLevel: risk,
+  };
+}
+
+export function mapCoreQuestion(
+  raw: CoreRemotePendingQuestion | Record<string, unknown>,
+  fallbackHubId = '',
+): RemotePendingQuestion | null {
+  const rec = raw as Record<string, unknown>;
+  const id = String(rec.question_id ?? rec.questionId ?? '');
+  if (!id) return null;
+  const rawOpts = Array.isArray(rec.options) ? (rec.options as Array<Record<string, unknown>>) : [];
+  return {
+    questionId: id,
+    hubSessionId: String(rec.hub_session_id ?? fallbackHubId),
+    hostGeneration: String(rec.host_generation ?? ''),
+    turnId: String(rec.turn_id ?? ''),
+    prompt: String(rec.prompt ?? '请回答远端 Agent 提问'),
+    header: typeof rec.header === 'string' ? rec.header : undefined,
+    options: rawOpts
+      .filter((o) => typeof o.label === 'string')
+      .map((o) => ({
+        label: String(o.label),
+        description: typeof o.description === 'string' ? o.description : undefined,
+      })),
+    multiSelect: Boolean(rec.multi_select),
+  };
+}
+
+function normalizeModelOptionList(rawList: unknown): RemoteModelOption[] {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set<string>();
+  const out: RemoteModelOption[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawId =
+      typeof rec.id === 'string'
+        ? rec.id
+        : typeof rec.name === 'string'
+          ? rec.name
+          : '';
+    const id = rawId.trim();
+    if (!id || id === '<synthetic>') continue;
+    const lower = id.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    const rawDisplay =
+      typeof rec.display_name === 'string'
+        ? rec.display_name
+        : typeof rec.displayName === 'string'
+          ? rec.displayName
+          : typeof rec.name === 'string'
+            ? rec.name
+            : '';
+    const displayName = rawDisplay.trim() || id.replace(/^models\//u, '');
+    const contextWindow =
+      typeof rec.context_window === 'number'
+        ? rec.context_window
+        : typeof rec.contextWindow === 'number'
+          ? rec.contextWindow
+          : undefined;
+    const rawEfforts = rec.supportedReasoningEfforts ?? rec.supported_reasoning_levels;
+    const reasoningEfforts = Array.isArray(rawEfforts) ? rawEfforts.flatMap((option: unknown) => {
+      const value = typeof option === 'string' ? option
+        : option && typeof option === 'object' ? ('reasoningEffort' in option ? option.reasoningEffort : 'effort' in option ? option.effort : undefined)
+          : undefined;
+      return typeof value === 'string' ? [value] : [];
+    }) : undefined;
+    out.push({
+      id,
+      ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
+      displayName,
+      ...(typeof rec.description === 'string' && rec.description.trim()
+        ? { description: rec.description.trim() }
+        : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(reasoningEfforts ? { reasoningEfforts } : {}),
+    });
+  }
+  return out;
+}
+
+function parseRunnerModelsCatalog(raw: unknown): RemoteRunnerModelsCatalog | undefined {
+  if (!raw) return undefined;
+  if (Array.isArray(raw)) {
+    const data = normalizeModelOptionList(raw);
+    return data.length > 0 ? { data } : undefined;
+  }
+  if (typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const agentsRaw = rec.agents && typeof rec.agents === 'object' && !Array.isArray(rec.agents)
+    ? (rec.agents as Record<string, unknown>)
+    : null;
+  const agents: Record<string, RemoteModelOption[]> = {};
+  if (agentsRaw) {
+    for (const [key, value] of Object.entries(agentsRaw)) {
+      const cleanKey = key.trim();
+      if (!cleanKey) continue;
+      const list = normalizeModelOptionList(value);
+      if (list.length > 0) agents[cleanKey] = list;
+    }
+  }
+  const data = normalizeModelOptionList(rec.data);
+  const hasAgents = Object.keys(agents).length > 0;
+  if (!hasAgents && data.length === 0) return undefined;
+  return {
+    ...(hasAgents ? { agents } : {}),
+    ...(data.length > 0 ? { data } : {}),
+  };
+}
+
+export function parseRunnerHelloData(hello: Record<string, unknown> | null): {
+  hostGeneration: string;
+  deviceName?: string;
+  workspaces: string[];
+  workspaceLabels: Record<string, string>;
+  candidates: RemoteDiscoveryCandidate[];
+  pendingApprovals: RemotePendingApproval[];
+  pendingQuestions: RemotePendingQuestion[];
+  hasFullDiscovery: boolean;
+  connectInitialPrompt?: boolean;
+  universalPreview?: boolean;
+  codexSessionControl?: boolean;
+  sessionRelease?: boolean;
+  attachRunning?: boolean;
+  availableAgents?: RemoteAvailableAgent[];
+  models?: RemoteRunnerModelsCatalog;
+} {
+  const discovery =
+    hello?.discovery && typeof hello.discovery === 'object'
+      ? (hello.discovery as Record<string, unknown>)
+      : null;
+  const capabilities =
+    hello?.capabilities && typeof hello.capabilities === 'object'
+      ? (hello.capabilities as Record<string, unknown>)
+      : null;
+  const connectInitialPrompt =
+    typeof capabilities?.connect_initial_prompt === 'boolean'
+      ? capabilities.connect_initial_prompt
+      : typeof hello?.connect_initial_prompt === 'boolean'
+        ? hello.connect_initial_prompt
+        : undefined;
+  const universalPreview =
+    typeof capabilities?.universal_preview === 'boolean'
+      ? capabilities.universal_preview
+      : typeof hello?.universal_preview === 'boolean'
+        ? hello.universal_preview
+        : undefined;
+  const codexSessionControl =
+    typeof capabilities?.codex_session_control === 'boolean'
+      ? capabilities.codex_session_control
+      : typeof hello?.codex_session_control === 'boolean'
+        ? hello.codex_session_control
+        : undefined;
+  const sessionRelease =
+    typeof capabilities?.session_release === 'boolean'
+      ? capabilities.session_release
+      : typeof hello?.session_release === 'boolean'
+        ? hello.session_release
+        : undefined;
+  const attachRunning =
+    typeof capabilities?.attach_running === 'boolean'
+      ? capabilities.attach_running
+      : typeof hello?.attach_running === 'boolean'
+        ? hello.attach_running
+        : undefined;
+  const rawAgents = Array.isArray(hello?.available_agents)
+    ? (hello!.available_agents as Array<Record<string, unknown>>)
+    : [];
+  const availableAgents: RemoteAvailableAgent[] = rawAgents
+    .filter((a) => typeof a?.id === 'string' && a.id.trim().length > 0)
+    .map((a) => ({
+      id: String(a.id).trim(),
+      label: typeof a.label === 'string' && a.label.trim() ? a.label.trim() : String(a.id).trim(),
+      kind: a.kind === 'plugin' ? 'plugin' : 'native',
+      available: a.available !== false,
+      launchable: a.launchable !== false,
+      ...(typeof a.reason === 'string' ? { reason: a.reason } : {}),
+    }));
+  const hasFullDiscovery = Array.isArray(discovery?.candidates);
+  const rawCandidates = hasFullDiscovery
+    ? (discovery!.candidates as Array<Record<string, unknown>>)
+    : [];
+  const rawApprovals = Array.isArray(hello?.pending_approvals)
+    ? (hello!.pending_approvals as Array<Record<string, unknown>>)
+    : [];
+  const models = parseRunnerModelsCatalog(hello?.models);
+  const rawQuestions = Array.isArray(hello?.pending_questions)
+    ? (hello!.pending_questions as Array<Record<string, unknown>>)
+    : [];
+  return {
+    hostGeneration: String(hello?.host_generation ?? ''),
+    deviceName: typeof hello?.device_name === 'string' ? hello.device_name : undefined,
+    workspaces: Array.isArray(hello?.workspaces)
+      ? (hello!.workspaces as unknown[]).filter((w): w is string => typeof w === 'string')
+      : [],
+    workspaceLabels:
+      hello?.workspace_labels && typeof hello.workspace_labels === 'object'
+        ? (hello.workspace_labels as Record<string, string>)
+        : {},
+    candidates: rawCandidates
+      .filter((c) => typeof c.provider_session_id === 'string')
+      .map((c) => {
+        const rawSubs = Array.isArray(c.subagents) ? (c.subagents as Array<Record<string, unknown>>) : [];
+        const subagents: RemoteSubagentInfo[] = rawSubs
+          .filter((sub) => typeof sub.provider_session_id === 'string')
+          .map((sub) => ({
+            providerSessionId: String(sub.provider_session_id),
+            title: typeof sub.title === 'string' ? sub.title : undefined,
+            model: typeof sub.model === 'string' ? sub.model : undefined,
+            totalTokens: typeof sub.total_tokens === 'number' ? sub.total_tokens : undefined,
+            lastActivityAtMs: typeof sub.last_activity_at_ms === 'number' ? sub.last_activity_at_ms : undefined,
+          }));
+        return {
+          providerSessionId: String(c.provider_session_id),
+          workspacePath: String(c.workspace_path ?? ''),
+          title: String(c.title || c.provider_session_id),
+          provider: String(c.provider ?? 'codex'),
+          model: typeof c.model === 'string' ? c.model : undefined,
+          totalTokens: typeof c.total_tokens === 'number' ? c.total_tokens : undefined,
+          executionState: typeof c.execution_state === 'string' ? c.execution_state : undefined,
+          lastActivityAtMs: typeof c.last_activity_at_ms === 'number' ? c.last_activity_at_ms : undefined,
+          resumable: typeof c.resumable === 'boolean' ? c.resumable : undefined,
+          desktopActive: typeof c.desktop_active === 'boolean' ? c.desktop_active : undefined,
+          ...(c.archived === true ? { archived: true } : {}),
+          ...(subagents.length > 0 ? { subagents } : {}),
+        };
+      }),
+    pendingApprovals: rawApprovals
+      .map((a) => mapCoreApproval(a))
+      .filter((a): a is RemotePendingApproval => a !== null),
+    pendingQuestions: rawQuestions
+      .map((q) => mapCoreQuestion(q))
+      .filter((q): q is RemotePendingQuestion => q !== null),
+    hasFullDiscovery,
+    ...(connectInitialPrompt !== undefined ? { connectInitialPrompt } : {}),
+    ...(universalPreview !== undefined ? { universalPreview } : {}),
+    ...(codexSessionControl !== undefined ? { codexSessionControl } : {}),
+    ...(sessionRelease !== undefined ? { sessionRelease } : {}),
+    ...(attachRunning !== undefined ? { attachRunning } : {}),
+    ...(availableAgents.length > 0 ? { availableAgents } : {}),
+    ...(models ? { models } : {}),
+  };
+}
+
+export function toCoreRemoteEvent(env: RemoteEventEnvelope): RemoteEvent {
+  const rawPayload = (env.payload ?? {}) as Record<string, unknown>;
+  if (typeof rawPayload.type === 'string' && rawPayload.type.length > 0) {
+    return env as unknown as RemoteEvent;
+  }
+  const inferredType = rawPayload.event ? 'event' : rawPayload.receipt ? 'receipt' : '';
+  return {
+    cursor: env.cursor,
+    runner_id: env.runner_id,
+    payload: { ...rawPayload, type: inferredType } as RemoteEvent['payload'],
+  };
+}
+
+function mapCoreConversationItem(item: ConversationItem): RemoteTranscriptItem {
+  const isDiffCommand =
+    item.kind === 'tool' &&
+    typeof item.command === 'string' &&
+    (item.command.startsWith('--- ') || item.command.startsWith('@@'));
+  return {
+    ...item,
+    ...(isDiffCommand ? { diff: item.command } : {}),
+  };
+}
+
+function commandPrompt(record: RemoteCommandRecord) {
+  const command = record.command?.command;
+  return command?.action === 'send_prompt' ? command : command?.action === 'connect' ? command.initial_prompt : undefined;
+}
+
+function normalizeUserCompareText(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ');
+}
+
+export function sameTranscriptImages(left?: MessageImage[], right?: MessageImage[]): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.length === right.length && left.every((image, index) => {
+    const other = right[index]!;
+    return image.media_type === other.media_type && image.data === other.data && image.name === other.name;
+  });
+}
+
+export function dedupeAdjacentReplayUserItems(
+  items: ReadonlyArray<RemoteTranscriptItem>,
+  commands: ReadonlyArray<RemoteCommandRecord> = [],
+): RemoteTranscriptItem[] {
+  const commandIds = new Map<string, Set<string>>();
+  const commandTurns = new Map<string, string>();
+  for (const cmd of commands) {
+    if (cmd.receipt?.status === 'rejected' || cmd.receipt?.status === 'failed') continue;
+    const turn = cmd.receipt?.result?.turn?.id;
+    if (turn) commandTurns.set(cmd.command.client_cmd_id, turn);
+    const norm = normalizeUserCompareText(commandPrompt(cmd)?.text ?? '');
+    if (!norm) continue;
+    const ids = commandIds.get(norm) ?? new Set<string>();
+    ids.add(cmd.command.client_cmd_id);
+    commandIds.set(norm, ids);
+  }
+
+  const out: RemoteTranscriptItem[] = [];
+  const byTurn = new Map<string, number>();
+  let previousText = '';
+  let adjacentCount = 0;
+  for (const item of items) {
+    if (item.kind !== 'user') {
+      out.push(item);
+      previousText = '';
+      continue;
+    }
+    if (!item.images?.length && isCodexInterruptContext(item.text)) continue;
+    const text = normalizeUserCompareText(codexDisplayItem(item).text);
+    const turnId = item.turnId || commandTurns.get(item.id);
+    const index = turnId ? byTurn.get(turnId) : undefined;
+    const adjacent = text && text === previousText && adjacentCount >= (commandIds.get(text)?.size ?? 1);
+    const slot = index ?? (adjacent ? out.length - 1 : -1);
+    const prior = out[slot];
+    if (prior && (!turnId || !prior.turnId || prior.turnId === turnId) &&
+        (index === undefined || normalizeUserCompareText(codexDisplayItem(prior).text) === text) &&
+        (!prior.images?.length || !item.images?.length || sameTranscriptImages(prior.images, item.images))) {
+      if (turnId) byTurn.set(turnId, slot);
+      out[slot] = { ...prior, turnId: prior.turnId || turnId, images: prior.images?.length ? prior.images : item.images };
+      continue;
+    }
+    if (turnId) byTurn.set(turnId, out.length);
+    out.push(turnId && !item.turnId ? { ...item, turnId } : item);
+    adjacentCount = previousText === text ? adjacentCount + 1 : 1;
+    previousText = text;
+  }
+  return out;
+}
+
+export function foldRemoteEvents(
+  events: ReadonlyArray<RemoteEventEnvelope>,
+  hubSessionId: string,
+  commands: ReadonlyArray<RemoteCommandRecord> = [],
+  activeTurnId: string | null = null,
+): {
+  items: RemoteTranscriptItem[];
+  pendingApprovals: RemotePendingApproval[];
+  pendingQuestions: RemotePendingQuestion[];
+  planSteps: PlanStepEntry[];
+  nativeCommands?: ReturnType<typeof readNativeSlashCommands>;
+} {
+  const coreEvents: RemoteEvent[] = [];
+  let rawNativeCommands: unknown;
+  let history: Array<{ role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
+  const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase'>>();
+  const lastAnswer = new Map<string, string>();
+  const durations = new Map<string, number>();
+  for (let i = 0; i < events.length; i += 1) {
+    const core = toCoreRemoteEvent(events[i]!);
+    const native = core.payload.event;
+    if (native) {
+      const targetHub = native.binding?.hub_session_id || ('hub_session_id' in native && native.hub_session_id);
+      if (typeof targetHub === 'string' && targetHub && targetHub !== hubSessionId) continue;
+      const params = native.raw?.params;
+      const entries = params?.items;
+      const turnId = params && extractEventTurnId(params);
+      if (native.kind === 'history/snapshot' && Array.isArray(entries) && entries.length) {
+        history = entries;
+        messageMeta.clear();
+        durations.clear();
+        lastAnswer.clear();
+      } else if ((native.kind === 'item/started' || native.kind === 'item/completed') && turnId) {
+        const item = params?.item as { type?: string; id?: string; phase?: string } | undefined;
+        if (item?.id && (item.type === 'userMessage' || item.type === 'agentMessage')) {
+          const phase = item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : messageMeta.get(item.id)?.phase;
+          messageMeta.set(item.id, { turnId, phase });
+          if (native.kind === 'item/completed' && item.type === 'agentMessage' && phase !== 'commentary') {
+            lastAnswer.set(turnId, item.id);
+          }
+        }
+      } else if (native.kind === 'turn/completed') {
+        const turn = params?.turn as { id?: string; durationMs?: number } | undefined;
+        const answer = turn?.id && lastAnswer.get(turn.id);
+        if (answer && typeof turn?.durationMs === 'number' && turn.durationMs >= 0) {
+          durations.set(answer, turn.durationMs);
+        }
+      }
+      if (native.kind === 'thread/availableCommands/updated') {
+        rawNativeCommands = native.raw?.params?.commands;
+        continue;
+      }
+    }
+    coreEvents.push(core);
+  }
+
+  const runnerScope = coreEvents.find((e) => e.runner_id)?.runner_id ?? 'remote';
+  const scope = `${runnerScope}::${hubSessionId}`;
+  const notices = new Map<string, 'completed' | 'failed'>();
+  history.forEach((entry, index) => {
+    const id = scope + (entry.id || `history-${index}`);
+    if (entry.kind === 'message' && (entry.turn_id || entry.phase || entry.id?.startsWith('user:'))) {
+      const phase = entry.phase === 'commentary' || entry.phase === 'final_answer' ? entry.phase : undefined;
+      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase });
+    }
+    if (entry.role === 'system' && entry.kind === 'status') {
+      notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
+    } else if (entry.role === 'assistant' && typeof entry.duration_ms === 'number' && entry.duration_ms >= 0) {
+      durations.set(id, entry.duration_ms);
+    }
+  });
+  const rawItems = settledConversationItems(
+    conversationItems(coreEvents, [...commands], scope, activeTurnId),
+    coreEvents,
+    [...commands],
+    activeTurnId,
+  );
+  const items: RemoteTranscriptItem[] = dedupeAdjacentReplayUserItems(
+    rawItems.map(item => {
+      if (notices.has(item.id)) return { id: item.id, kind: 'system', status: notices.get(item.id), text: item.text };
+      const mapped = mapCoreConversationItem(item);
+      const meta = messageMeta.get(item.id);
+      if (meta?.turnId) mapped.turnId = meta.turnId;
+      if (meta?.phase) mapped.phase = meta.phase;
+      const duration = durations.get(item.id);
+      if (duration !== undefined) mapped.durationMs = duration;
+      return mapped;
+    }),
+    commands,
+  );
+
+  if (activeTurnId && !items.some(item => item.kind === 'user')) {
+    const accepted = commands.find(record => record.command.hub_session_id === hubSessionId &&
+      record.receipt?.status === 'accepted' && record.receipt.result?.turn?.id === activeTurnId);
+    const prompt = accepted && commandPrompt(accepted);
+    if (accepted && prompt) {
+      const { images, nonImageLabels } = extractCommandAttachmentImages(prompt.attachments);
+      const text = [nonImageLabels.join(' '), prompt.text].filter(Boolean).join('\n');
+      if (images || (text && !isCodexInterruptContext(text))) {
+        items.unshift({ id: accepted.command.client_cmd_id, turnId: activeTurnId, kind: 'user', text, images });
+      }
+    }
+  }
+  const failure = latestTurnFailure(coreEvents, hubSessionId);
+  if (failure?.message) {
+    items.push({
+      id: `err:${failure.turnId ?? 'latest'}`,
+      kind: 'system',
+      text: failure.message,
+    });
+  }
+
+  const latest = commands.at(-1);
+  if (latest?.command.hub_session_id === hubSessionId && latest.command.command.action === 'interrupt' &&
+      latest.receipt?.code === 'codex_command_stop_unconfirmed') {
+    items.push({ id: `stop:${latest.command.client_cmd_id}`, kind: 'system', text: formatRemoteErrorCode(latest.receipt.code) });
+  }
+  const approvals = extractCorePendingApprovals(coreEvents, hubSessionId)
+    .map((a) => mapCoreApproval(a, hubSessionId))
+    .filter((a): a is RemotePendingApproval => a !== null);
+
+  const questions = extractCorePendingQuestions(coreEvents, hubSessionId)
+    .map((q) => mapCoreQuestion(q, hubSessionId))
+    .filter((q): q is RemotePendingQuestion => q !== null);
+
+  return {
+    items,
+    pendingApprovals: approvals,
+    pendingQuestions: questions,
+    planSteps: latestPlanStepsForScope(scope),
+    ...(rawNativeCommands ? { nativeCommands: readNativeSlashCommands(rawNativeCommands) } : {}),
+  };
+}

@@ -1,0 +1,326 @@
+package dev.tanner.osmat
+
+import dev.tanner.osmat.keepalive.HttpOriginGuard
+import dev.tanner.osmat.keepalive.KeepAliveStateLatch
+import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
+import dev.tanner.osmat.keepalive.PhoneDirectWireClient
+import dev.tanner.osmat.keepalive.WebViewSecurityPolicy
+import dev.tanner.osmat.privilege.EmbeddedPosixShell
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.Base64
+
+/**
+ * Canonical JVM unit suite for Android on-device runtime & security primitives:
+ * [KeepAliveStateLatch], [HttpOriginGuard], [WebViewSecurityPolicy], [SecureConfigStore],
+ * [PhoneDirectWireClient], and [OnDeviceAgentRunner].
+ *
+ * Author: Tanner
+ */
+class OnDeviceRuntimeAndSecurityTest {
+
+    @Test
+    fun keepAliveStateLatch_defersStopUntilForegroundAndRecoversStuckStartTimeout() {
+        val latch = KeepAliveStateLatch()
+
+        assertTrue("Initial start must trigger startForegroundService", latch.requestStart())
+        assertEquals(
+            KeepAliveStateLatch.Snapshot(isStarting = true, isRunning = false, stopRequested = false),
+            latch.snapshot(),
+        )
+
+        // Rapid stop before onStartCommand calls startForeground(...) must be deferred
+        assertFalse(
+            "Stop while starting must be deferred to avoid ForegroundServiceDidNotStartInTimeException",
+            latch.requestStop(),
+        )
+        assertEquals(
+            KeepAliveStateLatch.Snapshot(isStarting = true, isRunning = false, stopRequested = true),
+            latch.snapshot(),
+        )
+        assertFalse(
+            "Service must immediately stopSelf() after entering foreground when stop was deferred",
+            latch.onForegroundEntered(),
+        )
+        assertEquals(
+            KeepAliveStateLatch.Snapshot(isStarting = false, isRunning = false, stopRequested = false),
+            latch.snapshot(),
+        )
+
+        // Normal lifecycle: start -> foreground -> stop
+        assertTrue(latch.requestStart())
+        assertTrue(latch.onForegroundEntered())
+        assertTrue(latch.requestStop())
+        assertFalse(latch.snapshot().isRunning)
+
+        // Stuck isStarting expires after startTimeoutMs
+        var latchClock = 1_000L
+        val timedLatch = KeepAliveStateLatch(startTimeoutMs = 5_000L, clockMs = { latchClock })
+        assertTrue(timedLatch.requestStart())
+        assertFalse(timedLatch.requestStart())
+        latchClock += 6_000L
+        assertFalse("Stuck isStarting must expire after timeout", timedLatch.snapshot().isStarting)
+        assertTrue(timedLatch.requestStart())
+    }
+
+    @Test
+    fun httpOriginGuard_stripsCookiesAndBlocksCrossSiteRequests() {
+        val guard = HttpOriginGuard()
+
+        val cleaned = guard.sanitizeHeaders(
+            mapOf(
+                "Host" to "127.0.0.1:4390",
+                "Cookie" to "other_local_service_session=secret123",
+                "cookie" to "dup=456",
+                "X-Osmat-Token" to "tok_loopback",
+            ),
+        )
+        assertFalse(cleaned.containsKey("Cookie"))
+        assertFalse(cleaned.containsKey("cookie"))
+        assertEquals("tok_loopback", cleaned["X-Osmat-Token"])
+
+        assertTrue(guard.isCrossSiteMutationBlocked("POST", "cross-site"))
+        assertTrue(guard.isCrossSiteMutationBlocked("POST", "same-site"))
+        assertTrue(guard.isCrossSiteMutationBlocked("delete", "CROSS-SITE"))
+        assertFalse(guard.isCrossSiteMutationBlocked("POST", "same-origin"))
+        assertFalse(guard.isCrossSiteMutationBlocked("POST", "none"))
+        assertFalse(guard.isCrossSiteMutationBlocked("GET", "cross-site"))
+        assertFalse(HttpOriginGuard.isSecFetchSiteAllowed("/v1/sessions", "cross-site"))
+        assertFalse(HttpOriginGuard.isSecFetchSiteAllowed("/v1/sessions", "same-site"))
+        assertTrue(HttpOriginGuard.isSecFetchSiteAllowed("/v1/health", "cross-site"))
+    }
+
+    @Test
+    fun webViewSecurityPolicy_enforcesReloadSubframeMimeHeadersAssetTraversalAndBridgeOrigin() {
+        assertTrue(WebViewSecurityPolicy.shouldReloadOnServiceConnected(4391, 0, "file:///android_asset/web/index.html"))
+        assertFalse(WebViewSecurityPolicy.shouldReloadOnServiceConnected(4391, 4391, "http://127.0.0.1:4391/index.html?osmat_token=abc"))
+        assertTrue(
+            WebViewSecurityPolicy.shouldBlockSubframeRequest(
+                isForMainFrame = false,
+                scheme = "https",
+                host = "evil.example",
+                port = 443,
+                path = "/frame.html",
+                loopbackPort = 4391,
+                headers = mapOf("Sec-Fetch-Dest" to "iframe"),
+            ),
+        )
+
+        val wasmMeta = WebViewSecurityPolicy.interceptedAssetMeta("assets/engine.wasm")
+        assertEquals("application/wasm", wasmMeta.mimeType)
+        assertEquals("nosniff", wasmMeta.headers["X-Content-Type-Options"])
+        assertEquals("no-referrer", wasmMeta.headers["Referrer-Policy"])
+
+        assertTrue(WebViewSecurityPolicy.isTrustedAssetPath("file", "/android_asset/web/index.html"))
+        assertFalse(WebViewSecurityPolicy.isTrustedAssetPath("file", "/android_asset/web/../../shared_prefs/secret.xml"))
+        assertFalse(WebViewSecurityPolicy.isTrustedAssetPath("file", "/android_asset/web/%2e%2e/secret.xml"))
+
+        assertTrue(WebViewSecurityPolicy.isTrustedBridgeOrigin("http://127.0.0.1:4391/index.html", 4391))
+        assertFalse(WebViewSecurityPolicy.isTrustedBridgeOrigin("https://evil.example/index.html", 4391))
+        assertFalse(WebViewSecurityPolicy.isTrustedBridgeOrigin("http://127.0.0.1:9999/index.html", 4391))
+    }
+
+    @Test
+    fun secureConfigStore_usesProviderGcmIvMigratesLegacyAndPreservesOrWipesApiKeyOnOriginChange() {
+        val tempRoot = Files.createTempDirectory("osmat-config-security-").toFile()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+
+            // 1. AES-GCM provider IV format (12-byte IV, v1:iv:ct) and round-trip decrypt
+            val sealed = SecureConfigStore.encryptValue("secret-payload-v244", key, "dev.tanner.osmat:test")
+            val parts = sealed.split(':')
+            assertEquals(3, parts.size)
+            assertEquals("v1", parts[0])
+            assertEquals(12, Base64.getUrlDecoder().decode(parts[1]).size)
+            assertEquals("secret-payload-v244", SecureConfigStore.decryptValue(sealed, key, "dev.tanner.osmat:test"))
+
+            val backing = LinkedHashMap<String, String>()
+            val storeDir = File(tempRoot, "store")
+            val store = SecureConfigStore(secretKey = key, backingMap = backing, storageDir = storeDir)
+
+            // 2. Legacy unconfigured residue cleaned once on first read
+            store.putSecret("gateway_api_base_url", "http://127.0.0.1:3425")
+            store.putSecret("gateway_default_model", "anthropic/claude-sonnet-4-5")
+            val migrated = store.getGatewayConfig()
+            assertEquals("", migrated.apiBaseUrl)
+            assertEquals("", migrated.apiKey)
+            assertNull(store.getSecret("gateway_api_base_url"))
+            assertNull(store.getSecret("gateway_default_model"))
+
+            // 3. Explicit localhost config persists on reload without wiping
+            store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:3425", apiKey = "")
+            val reloaded = SecureConfigStore(secretKey = key, backingMap = backing, storageDir = storeDir).getGatewayConfig()
+            assertEquals("http://127.0.0.1:3425", reloaded.apiBaseUrl)
+            assertEquals("", reloaded.apiKey)
+
+            // 4. Blank apiKey preserves existing secret on same origin; origin change wipes it; explicit clear wipes it
+            store.saveGatewayConfig(apiKey = "sk-android-keep-778899")
+            store.saveGatewayConfig(defaultModel = "anthropic/claude-opus-4-6", apiKey = "")
+            val preserved = store.getGatewayConfig()
+            assertEquals("sk-android-keep-778899", preserved.apiKey)
+            assertEquals("anthropic/claude-opus-4-6", preserved.defaultModel)
+
+            store.saveGatewayConfig(apiBaseUrl = "https://other-gateway.example.com")
+            assertEquals("", store.getGatewayConfig().apiKey)
+
+            store.saveGatewayConfig(apiKey = "sk-temp-clear")
+            store.saveGatewayConfig(clearApiKey = true)
+            assertEquals("", store.getGatewayConfig().apiKey)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun phoneDirectWireClient_blocksPublicCleartextHttpIgnoresJsonNullAndFlagsBrokenToolJson() {
+        val client = PhoneDirectWireClient()
+
+        // 1. Cleartext HTTP to public host blocked
+        val blockedPublic = client.streamTurn(
+            PhoneDirectWireClient.WireTurnRequest(
+                baseUrl = "http://api.public-llm.example/v1",
+                apiKey = "sk-1",
+                modelId = "gpt-5",
+                prompt = "hi",
+            ),
+        )
+        assertFalse(blockedPublic.ok)
+        assertEquals(400, blockedPublic.statusCode)
+
+        // 2. JSON null deltas never turn into literal "null"
+        val ssePayload = """
+            data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":null}}]}
+
+            data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"step-1","content":null}}]}
+
+            data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Hello ","reasoning_content":null}}]}
+
+            data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Tanner","tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"exec_shell","arguments":"{\"command\":"}}]}}]}
+
+            data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"id":null,"function":{"name":null,"arguments":"\"pwd\"}"}}]}}]}
+
+            data: [DONE]
+        """.trimIndent()
+        val deltas = StringBuilder()
+        val outcome = client.parseSsePayloadForTest(
+            rawSseText = ssePayload,
+            protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+            onTextDelta = { deltas.append(it) },
+        )
+        assertTrue(outcome.ok)
+        assertEquals("step-1", outcome.thinking)
+        assertEquals("Hello Tanner", outcome.text)
+        assertEquals("Hello Tanner", deltas.toString())
+        assertFalse(outcome.text.contains("null"))
+        assertEquals(1, outcome.toolCalls.size)
+        assertEquals("call_abc123", outcome.toolCalls[0].id)
+        assertEquals("exec_shell", outcome.toolCalls[0].name)
+        assertEquals("pwd", outcome.toolCalls[0].arguments["command"]?.jsonPrimitive?.contentOrNull)
+
+        // 3. Broken tool-call arguments surface parseError
+        val brokenSse = """
+            data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_bad","type":"function","function":{"name":"exec_shell","arguments":"{broken_json"}}]}}]}
+
+            data: [DONE]
+        """.trimIndent()
+        assertNotNull(client.parseSsePayloadForTest(brokenSse).toolCalls.single().parseError)
+    }
+
+    @Test
+    fun onDeviceAgentRunner_guardsCredentialOriginRefusesBrokenToolJsonAndEmitsStepLimitSummary() = runTest {
+        val tempRoot = Files.createTempDirectory("osmat-agent-runner-sec-").toFile()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+
+            // 1. Credential origin guard: stored apiKey must NOT leak to a different apiBaseUrl override
+            store.saveGatewayConfig(apiBaseUrl = "https://magpie.example.com", apiKey = "sk-prod-secret-9999")
+            var capturedApiKey: String? = "UNSET"
+            val spyWire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(
+                    request: AgentWireRequest,
+                    onThinkingDelta: (String) -> Unit,
+                    onTextDelta: (String) -> Unit,
+                ): AgentWireOutcome {
+                    capturedApiKey = request.apiKey
+                    return AgentWireOutcome(ok = true, statusCode = 200, protocol = request.protocol, text = "ok")
+                }
+            }
+            val spyRunner = OnDeviceAgentRunner(
+                context = null,
+                wireClient = spyWire,
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws1")),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+            spyRunner.runStreaming(
+                OnDeviceAgentRunner.AgentRunParams(
+                    runId = "r1",
+                    sessionId = "s1",
+                    prompt = "hello",
+                    apiBaseUrl = "http://127.0.0.1:18080",
+                ),
+            ) { _, _ -> }
+            assertEquals("", capturedApiKey)
+
+            // 2. Broken tool JSON refused with INVALID_TOOL_ARGUMENTS_JSON & step-limit emits non-empty summary
+            store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:4391")
+            var shellExecutedOnBadJson = false
+            val badToolWire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(
+                    request: AgentWireRequest,
+                    onThinkingDelta: (String) -> Unit,
+                    onTextDelta: (String) -> Unit,
+                ): AgentWireOutcome = AgentWireOutcome(
+                    ok = true,
+                    statusCode = 200,
+                    protocol = request.protocol,
+                    text = "",
+                    toolCalls = listOf(
+                        AgentToolCall(
+                            id = "c1",
+                            name = "exec_shell",
+                            argumentsJson = "{bad",
+                            arguments = Json.parseToJsonElement("""{"parseError":"bad"}""").jsonObject,
+                            parseError = "Unexpected token",
+                        ),
+                    ),
+                )
+            }
+            val runner = OnDeviceAgentRunner(
+                context = null,
+                wireClient = badToolWire,
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws2")),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+            val events = ArrayList<Pair<String, String>>()
+            val summary = runner.runStreaming(
+                OnDeviceAgentRunner.AgentRunParams(runId = "r_limit", sessionId = "s_limit", prompt = "loop", maxTurns = 1),
+            ) { ev, data ->
+                if (ev == "tool_end" && data.contains("\"ok\":true")) shellExecutedOnBadJson = true
+                events.add(ev to data)
+            }
+            assertFalse(shellExecutedOnBadJson)
+            assertTrue(events.any { it.first == "tool_end" && it.second.contains("INVALID_TOOL_ARGUMENTS_JSON") })
+            assertTrue("Step-limit finalText must be non-empty", summary.finalText.isNotBlank())
+            val savedAssistant = store.getSession("s_limit")?.messages?.lastOrNull { it.role == "assistant" }?.content.orEmpty()
+            assertTrue("Saved session assistant message must not be empty", savedAssistant.isNotBlank())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+}

@@ -1,0 +1,215 @@
+// Author: Tanner
+// Osmat v2.6.3 — System Tray Menu, Headless Wakeup (Window + Local Hub) & Benchmark Self-Test Runner
+
+use crate::host_runtime::ensure_local_hub_online;
+use crate::runner_runtime::restart_osmat_runner;
+use crate::{mark_quit_requested, open_or_focus_main_window, release_main_webview, request_app_quit};
+use osmat_win_driver::{count_descendant_processes_by_name, get_own_memory_mb};
+use serde::Serialize;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::AppHandle;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfTestBenchmarkReport {
+    pub ok: bool,
+    pub idle_tray_working_set_mb: f64,
+    pub idle_tray_private_mb: f64,
+    pub windowed_shell_working_set_mb: f64,
+    pub windowed_shell_private_mb: f64,
+    pub post_release_tray_working_set_mb: f64,
+    pub remaining_webview_children_after_close: usize,
+    pub cloak_verified: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn dismiss_embedded_runner_tray_window(child_pid: u32) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+    if child_pid == 0 {
+        return false;
+    }
+    let class_wide: Vec<u16> = "AgentHubRunnerTrayClass\0".encode_utf16().collect();
+    let mut after: Option<HWND> = None;
+    let mut dismissed = false;
+    for _ in 0..16 {
+        let Ok(hwnd) = (unsafe {
+            FindWindowExW(None, after, PCWSTR(class_wide.as_ptr()), PCWSTR::null())
+        }) else {
+            break;
+        };
+        if hwnd.0.is_null() {
+            break;
+        }
+        let mut owner_pid: u32 = 0;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+        }
+        if owner_pid == child_pid {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            dismissed = true;
+        }
+        after = Some(hwnd);
+    }
+    dismissed
+}
+
+#[cfg(not(windows))]
+pub(crate) fn dismiss_embedded_runner_tray_window(_child_pid: u32) -> bool {
+    false
+}
+
+/// Dismisses any redundant legacy tray icon registered by Osmat's own embedded `osmat-runner` child
+/// without stopping its background HTTP/WebSocket daemon, so only Osmat's single tray icon appears.
+pub(crate) fn spawn_embedded_runner_tray_suppressor(child_pid: u32) {
+    if child_pid == 0 {
+        return;
+    }
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if dismiss_embedded_runner_tray_window(child_pid) {
+                // Re-check briefly in case the child retried Shell_NotifyIconW during boot
+                thread::sleep(Duration::from_millis(350));
+                let _ = dismiss_embedded_runner_tray_window(child_pid);
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    });
+}
+
+/// Opens or focuses the main workbench immediately (<10ms) and ensures the local Hub (:4390)
+/// is also woken off-thread — critical when the host was booted with `--headless-tray`.
+fn wake_workbench_and_hub(app_handle: AppHandle) {
+    thread::spawn(move || {
+        let _ = open_or_focus_main_window(&app_handle, true);
+    });
+    thread::spawn(|| {
+        let _ = ensure_local_hub_online();
+    });
+}
+
+pub(crate) fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "open_workbench", "打开 Osmat 工作台", true, None::<&str>)?;
+    let release_item = MenuItem::with_id(
+        app,
+        "release_webview",
+        "最小化到托盘 (保持工作站在线)",
+        true,
+        None::<&str>,
+    )?;
+    let restart_runner_item = MenuItem::with_id(
+        app,
+        "restart_runner",
+        "重启本机 osmat-runner",
+        true,
+        None::<&str>,
+    )?;
+    let quit_item = MenuItem::with_id(app, "quit_osmat", "退出 Osmat", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_item, &release_item, &restart_runner_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("osmat-tray")
+        .tooltip("Osmat — 跨端智能体工作台 (含 osmat-runner)")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "open_workbench" => {
+                wake_workbench_and_hub(app_handle.clone());
+            }
+            "release_webview" => {
+                let h = app_handle.clone();
+                thread::spawn(move || {
+                    let _ = release_main_webview(&h);
+                });
+            }
+            "restart_runner" => {
+                thread::spawn(|| {
+                    let _ = restart_osmat_runner();
+                });
+            }
+            "quit_osmat" => {
+                request_app_quit(app_handle);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                wake_workbench_and_hub(tray.app_handle().clone());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
+pub(crate) fn spawn_self_test_runner(app: AppHandle, out_path: Option<PathBuf>, emit_stdout: bool) {
+    thread::spawn(move || {
+        let host_pid = std::process::id();
+        thread::sleep(Duration::from_millis(150));
+        let (idle_ws, idle_priv) = get_own_memory_mb();
+
+        let cloak_verified = open_or_focus_main_window(&app, false).unwrap_or(false);
+        thread::sleep(Duration::from_millis(1500));
+        let (win_ws, win_priv) = get_own_memory_mb();
+
+        let _ = release_main_webview(&app);
+        thread::sleep(Duration::from_millis(600));
+        let settle_deadline = Instant::now() + Duration::from_millis(600);
+        let mut remaining = count_descendant_processes_by_name(host_pid, "msedgewebview2.exe");
+        while remaining > 0 && Instant::now() < settle_deadline {
+            thread::sleep(Duration::from_millis(50));
+            remaining = count_descendant_processes_by_name(host_pid, "msedgewebview2.exe");
+        }
+        let (post_ws, _) = get_own_memory_mb();
+
+        let ok = cloak_verified && remaining == 0;
+        let report = SelfTestBenchmarkReport {
+            ok,
+            idle_tray_working_set_mb: idle_ws,
+            idle_tray_private_mb: idle_priv,
+            windowed_shell_working_set_mb: win_ws,
+            windowed_shell_private_mb: win_priv,
+            post_release_tray_working_set_mb: post_ws,
+            remaining_webview_children_after_close: remaining,
+            cloak_verified,
+        };
+
+        if let Ok(mut json) = serde_json::to_string_pretty(&report) {
+            json.push('\n');
+            if let Some(dest) = out_path {
+                if let Some(parent) = dest.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                let _ = fs::write(dest, json.as_bytes());
+            }
+            if emit_stdout {
+                let mut stdout = io::stdout().lock();
+                let _ = stdout.write_all(json.as_bytes());
+                let _ = stdout.flush();
+            }
+        }
+
+        mark_quit_requested();
+        app.exit(if ok { 0 } else { 1 });
+    });
+}

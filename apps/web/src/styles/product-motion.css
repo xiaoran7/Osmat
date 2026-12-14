@@ -1,0 +1,94 @@
+/**
+ * Osmat v2.1.0 — Left Sidebar Quick Actions, Agent Strip & Physics-Based Spring Motion (`product-motion.css`).
+ * Follows `modern-web-guidance` (`motion`, `physics-based-easing`, `natural-interactions`).
+ * Author: Tanner
+ */
+
+/* Left Sidebar Quick Actions & Workspace Folder Grouping */
+.sidebar-quick-actions { display: flex; align-items: center; gap: 8px; padding: 4px 2px 6px; }
+
+.sidebar-new-chat-btn {
+  flex: 1 1 0%; min-width: 0; min-height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 0 14px; border-radius: 12px; border: 1px solid var(--remote-line);
+  background: var(--remote-surface); color: var(--remote-ink); font: inherit;
+  font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  cursor: pointer; box-shadow: var(--cds-shadow-sm);
+}
+.sidebar-new-chat-btn > svg { flex-shrink: 0; }
+.sidebar-new-chat-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-new-chat-btn:hover, .sidebar-new-chat-btn.active {
+  border-color: var(--cds-clay); background: var(--cds-clay-soft); color: var(--cds-clay-ink); transform: translateY(-1px);
+}
+
+.sidebar-folder-header {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 5px 8px; margin-bottom: 2px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--remote-muted); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.sidebar-folder-header:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.sidebar-folder-left, .sidebar-folder-right { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sidebar-folder-left span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Physics-Based Spring Motion & Tactile Feedback (Opt-In for No-Preference) */
+@media (prefers-reduced-motion: no-preference) {
+  .osmat-context-sidebar {
+    animation: osmat-sidebar-slide-in 260ms var(--ease-spring) both;
+  }
+
+  .remote-attach-popover,
+  .composer-model-popover,
+  .session-menu-popover {
+    animation: osmat-popover-pop 210ms var(--ease-spring) both;
+  }
+
+  .remote-welcome-chip {
+    transition: transform 220ms var(--ease-spring), border-color 160ms ease, box-shadow 200ms ease;
+    animation: osmat-spring-rise 320ms var(--ease-spring) both;
+  }
+  .remote-welcome-chip:nth-child(1) { animation-delay: 20ms; }
+  .remote-welcome-chip:nth-child(2) { animation-delay: 55ms; }
+  .remote-welcome-chip:nth-child(3) { animation-delay: 90ms; }
+  .remote-welcome-chip:nth-child(4) { animation-delay: 125ms; }
+  .remote-welcome-chip:hover { transform: translate3d(0, -2px, 0); }
+
+  .remote-message:not(.is-settled-turn) {
+    animation: osmat-spring-rise 240ms var(--ease-out) both;
+  }
+
+  .remote-send-btn,
+  .remote-icon-btn,
+  .header-action-pill,
+  .sidebar-new-chat-btn,
+  .welcome-gateway-banner,
+  .ctx-nav-row,
+  .ctx-agent-pill,
+  .composer-tier-option {
+    transition: transform 140ms var(--ease-spring), background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .remote-send-btn:not(:disabled):active,
+  .remote-icon-btn:active,
+  .header-action-pill:active,
+  .sidebar-new-chat-btn:active,
+  .welcome-gateway-banner:active,
+  .ctx-nav-row:active,
+  .ctx-agent-pill:active,
+  .composer-tier-option:active {
+    transform: scale(0.965);
+  }
+}
+
+@keyframes osmat-sidebar-slide-in {
+  from { opacity: 0; transform: translate3d(18px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes osmat-popover-pop {
+  from { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.96); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes osmat-spring-rise {
+  from { opacity: 0; transform: translate3d(0, 8px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}

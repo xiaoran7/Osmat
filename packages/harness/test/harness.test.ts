@@ -1,0 +1,453 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  ModelDescriptor,
+  OsmatDiyProfile,
+  SessionTreeEntry
+} from '@osmat/protocol';
+import {
+  PI_CORE_TOOLS,
+  analyzeTaskPrompt,
+  buildInteractiveRunTrace,
+  buildPiSystemDelta,
+  checkNoSleepPollingCommand,
+  computeLineHash2,
+  escalateDagNode,
+  formatHashlines,
+  parseEscalationSignal,
+  planFrontierDag,
+  projectSessionBranch,
+  routeTaskAndModel,
+  streamLiveOrSimulatedTurn,
+  verifyAndApplyHashlineEdit,
+  verifyClaimReceipt,
+  verifyReadBeforeWriteLock
+} from '../src/index.js';
+
+const FRONTIER_MODEL: ModelDescriptor = {
+  id: 'claude-opus-4.6',
+  displayName: 'Claude Opus 4.6',
+  provider: 'anthropic',
+  tier: 'frontier',
+  tierScore: 97,
+  tierReasons: ['frontier reasoning', 'strong tool autonomy'],
+  contextWindow: 200_000,
+  maxOutputTokens: 16_384,
+  reasoning: true,
+  supportedEfforts: ['low', 'medium', 'high'],
+  modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+  preferredWireApi: 'anthropic-messages'
+};
+
+const WEAK_TEXT_ONLY_MODEL: ModelDescriptor = {
+  id: 'qwen-coder-flash-7b',
+  displayName: 'Qwen Coder Flash 7B',
+  provider: 'dashscope',
+  tier: 'fast_weak',
+  tierScore: 44,
+  tierReasons: ['fast edge model', 'needs deterministic guards'],
+  contextWindow: 32_768,
+  maxOutputTokens: 4_096,
+  reasoning: false,
+  supportedEfforts: ['none'],
+  modalities: { input: ['text'], output: ['text'] },
+  preferredWireApi: 'openai-completions'
+};
+
+function makeDiy(overrides?: Partial<OsmatDiyProfile>): OsmatDiyProfile {
+  return {
+    profileName: 'Tanner Hybrid Default',
+    selfHostedSiteUrl: 'https://osmat.example.internal',
+    defaultExecutionPlane: 'hybrid-auto',
+    defaultHarnessMode: 'auto',
+    liveApiEndpoint: '',
+    liveApiKey: '',
+    compactionThresholdPct: 78,
+    enableModelSelfCompaction: true,
+    enableHashlineOnWeakModels: true,
+    customSystemPreamble: '',
+    tierOverrides: {},
+    forcedGuards: [],
+    enabledPlugins: ['magpie', 'agenthub', 'hermes'],
+    ...overrides
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('@osmat/harness — analyzeTaskPrompt & routeTaskAndModel', () => {
+  it('detects mobile actuation, financial checkout risk, repo/shell intents, and complexity', () => {
+    const music = analyzeTaskPrompt('帮我切歌到下一首音乐', 'android');
+    expect(music.requiresMobileActuation).toBe(true);
+    expect(music.requiresRepoOrShell).toBe(false);
+    expect(music.estimatedComplexity).toBe('simple');
+    expect(music.sideEffectRisk).toBe('reversible');
+
+    const shopping = analyzeTaskPrompt('在淘宝和京东比价蓝牙耳机，选最低价加购并准备下单付款', 'android');
+    expect(shopping.requiresMobileActuation).toBe(true);
+    expect(shopping.sideEffectRisk).toBe('critical_financial');
+    expect(shopping.estimatedComplexity).toBe('complex');
+
+    const englishPay = analyzeTaskPrompt('Verify payload display layout in README', 'desktop');
+    expect(englishPay.sideEffectRisk).not.toBe('critical_financial');
+
+    const englishCheckout = analyzeTaskPrompt('Proceed to checkout and pay for order', 'web');
+    expect(englishCheckout.sideEffectRisk).toBe('critical_financial');
+
+    const repoDag = analyzeTaskPrompt('重构多模块架构，设计并行 DAG 调度器并执行 git 编译测试与部署', 'desktop');
+    expect(repoDag.requiresRepoOrShell).toBe(true);
+    expect(repoDag.estimatedComplexity).toBe('complex');
+    expect(repoDag.sideEffectRisk).toBe('high');
+  });
+
+  it('routes (ModelCapabilityTier x TaskProfile) across pi-sovereign, omo-guarded, and omo-dag', () => {
+    const diy = makeDiy();
+
+    const simpleRepo = analyzeTaskPrompt('修复 score.ts 的边界条件并运行测试', 'desktop');
+    const piDecision = routeTaskAndModel(FRONTIER_MODEL, simpleRepo, diy);
+    expect(piDecision.resolvedMode).toBe('pi-sovereign');
+    expect(piDecision.activeTools).toEqual(expect.arrayContaining([...PI_CORE_TOOLS, 'tool_search', 'context_checkpoint']));
+    expect(piDecision.deferredTools).toContain('mobile_media_transport');
+    expect(piDecision.selfCompactionEnabled).toBe(true);
+    expect(piDecision.cacheStrategy).toBe('transcript-incremental-system');
+
+    const weakDecision = routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, simpleRepo, diy);
+    expect(weakDecision.resolvedMode).toBe('omo-guarded');
+    expect(weakDecision.hashlineEnabled).toBe(true);
+    expect(weakDecision.enabledGuards).toEqual(
+      expect.arrayContaining([
+        'hashline-anchor-edit',
+        'read-before-write-lock',
+        'repeat-call-circuit-breaker',
+        'no-sleep-polling-guard',
+        'boulder-todo-continuation',
+        'claim-receipt-verifier',
+        'multimodal-context-firewall'
+      ])
+    );
+
+    const complexArch = analyzeTaskPrompt('重构多模块架构并编排跨包并行 DAG 测试流水线', 'android');
+    const dagDecision = routeTaskAndModel(FRONTIER_MODEL, complexArch, diy);
+    expect(dagDecision.resolvedMode).toBe('omo-dag');
+    expect(dagDecision.enabledGuards).toContain('claim-receipt-verifier');
+    expect(dagDecision.executionPlane).toBe('workstation-remote');
+
+    const dagNoAgentHub = routeTaskAndModel(
+      FRONTIER_MODEL,
+      complexArch,
+      makeDiy({ enabledPlugins: ['magpie'] })
+    );
+    expect(dagNoAgentHub.executionPlane).toBe('cloud-hub');
+
+    const mobileOnly = analyzeTaskPrompt('打开学习通后台刷课并开启静音检测', 'android');
+    const mobileDecision = routeTaskAndModel(FRONTIER_MODEL, mobileOnly, diy);
+    expect(mobileDecision.executionPlane).toBe('phone-direct-api');
+
+    const explicitOnCheckout = analyzeTaskPrompt('立即下单并支付订单', 'android');
+    const honored = routeTaskAndModel(FRONTIER_MODEL, explicitOnCheckout, diy, 'pi-sovereign');
+    expect(honored.resolvedMode).toBe('pi-sovereign');
+    expect(honored.enabledGuards).toContain('financial-checkout-fence');
+  });
+});
+
+describe('@osmat/harness — Clean-room Hashline, Guards & Claim-Receipt', () => {
+  it('computes 2-consonant line hashes, auto-strips weak-model prefix, and previews ±2 mismatch lines', () => {
+    const h1 = computeLineHash2('  export const limit = 42;  ');
+    const h2 = computeLineHash2('export   const limit = 42;');
+    const h3 = computeLineHash2('export const limit = 99;');
+    expect(h1).toMatch(/^[BCDFGHJKLMNPQRST]{2}$/);
+    expect(h1).toBe(h2);
+    expect(h1).not.toBe(h3);
+
+    const sample = [
+      'line one',
+      'line two',
+      'const retries = 1;',
+      'line four',
+      'line five',
+      'line six'
+    ].join('\n');
+    const formatted = formatHashlines('src/retry.ts', sample);
+    expect(formatted.lines).toHaveLength(6);
+    const line3Hash = formatted.lines[2]!.hash2;
+    expect(formatted.lines[2]!.formatted).toBe(`3#${line3Hash}|const retries = 1;`);
+
+    const echoed = verifyAndApplyHashlineEdit(
+      sample,
+      3,
+      line3Hash,
+      `3#${line3Hash}|const retries = 3;`
+    );
+    expect(echoed.ok).toBe(true);
+    expect(echoed.autoCorrected).toBe(true);
+    expect(echoed.updatedContent?.split('\n')[2]).toBe('const retries = 3;');
+
+    const wrongHash = line3Hash === 'BC' ? 'DF' : 'BC';
+    const mismatch = verifyAndApplyHashlineEdit(sample, 3, wrongHash, 'const retries = 5;');
+    expect(mismatch.ok).toBe(false);
+    const previewLines = mismatch.mismatchPreview?.split('\n') ?? [];
+    expect(previewLines).toHaveLength(5);
+    expect(previewLines[0]?.startsWith('1#')).toBe(true);
+    expect(previewLines[4]?.startsWith('5#')).toBe(true);
+
+    // Preserves CRLF line endings during hashline edits
+    const crlfDoc = 'const a = 1;\r\nconst b = 2;\r\n';
+    const crlfPreview = verifyAndApplyHashlineEdit(crlfDoc, 1, 'ZZ', 'const a = 10;');
+    expect(crlfPreview.ok).toBe(false);
+    const crlfHash = /^1#([A-Z]{2})\|/.exec(crlfPreview.mismatchPreview ?? '')?.[1] ?? '';
+    const crlfApplied = verifyAndApplyHashlineEdit(crlfDoc, 1, crlfHash, 'const a = 10;');
+    expect(crlfApplied.ok).toBe(true);
+    expect(crlfApplied.updatedContent).toBe('const a = 10;\r\nconst b = 2;\r\n');
+  });
+
+  it('enforces Claim-Receipt verification (incl. JSON exitCode), read-before-write lock without substring bypass, and no-sleep polling', () => {
+    const baseEntries: SessionTreeEntry[] = [
+      { id: 'e1', parentId: null, timestamp: '2026-12-04T00:00:00Z', kind: 'tool_call', harnessMode: 'omo-guarded', toolName: 'read', toolInput: { filePath: 'src/app.ts' }, toolStatus: 'completed' },
+      { id: 'e2', parentId: 'e1', timestamp: '2026-12-04T00:00:01Z', kind: 'tool_result', harnessMode: 'omo-guarded', toolName: 'edit', toolStatus: 'completed', diffStat: { additions: 2, deletions: 1 } }
+    ];
+
+    expect(verifyReadBeforeWriteLock('src/app.ts', baseEntries).allowed).toBe(true);
+    expect(verifyReadBeforeWriteLock('src/unseen.ts', baseEntries).allowed).toBe(false);
+    const fakeMentionEntries: SessionTreeEntry[] = [
+      {
+        id: 'm1', parentId: null, timestamp: '2026-12-08T00:00:00Z', harnessMode: 'omo-guarded',
+        kind: 'tool_result', title: 'Read README', toolName: 'read_file',
+        toolInput: { path: 'README.md' }, toolStatus: 'completed',
+        content: '[README.md lines 1-2/2 LF]\nSee src/auth.ts for details.'
+      }
+    ];
+    expect(verifyReadBeforeWriteLock('src/auth.ts', fakeMentionEntries).allowed).toBe(false);
+    expect(verifyReadBeforeWriteLock('README.md', fakeMentionEntries).allowed).toBe(true);
+
+    expect(checkNoSleepPollingCommand('sleep 10 && cat build.log').allowed).toBe(false);
+    expect(checkNoSleepPollingCommand('sleep "5" && ls').allowed).toBe(false);
+    expect(checkNoSleepPollingCommand('while true; do\n  sleep 2\ndone').allowed).toBe(false);
+    expect(checkNoSleepPollingCommand('npx vitest run').allowed).toBe(true);
+
+    const premature = verifyClaimReceipt('修复完毕，测试通过！', baseEntries);
+    expect(premature.claimDetected).toBe(true);
+    expect(premature.verificationRanAfterLastEdit).toBe(false);
+    expect(premature.passed).toBe(false);
+
+    const jsonFailVerify = verifyClaimReceipt('测试通过！', [
+      { id: 'w1', parentId: null, timestamp: '2026-12-08T00:00:00Z', harnessMode: 'omo-guarded', kind: 'tool_result', title: 'Edit', toolName: 'edit_file', toolStatus: 'completed', diffStat: { additions: 1, deletions: 1 } },
+      { id: 'v1', parentId: 'w1', timestamp: '2026-12-08T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', title: 'Test', toolName: 'termux_exec', toolInput: { command: 'npm test' } },
+      { id: 'v2', parentId: 'v1', timestamp: '2026-12-08T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', title: 'Test', toolName: 'termux_exec', content: '{"ok":false,"exitCode":1}' }
+    ]);
+    expect(jsonFailVerify.passed).toBe(false);
+    expect(jsonFailVerify.lastVerifyExitCode).toBe(1);
+
+    const verifiedEntries: SessionTreeEntry[] = [
+      ...baseEntries,
+      { id: 'e3', parentId: 'e2', timestamp: '2026-12-04T00:00:02Z', kind: 'tool_call', harnessMode: 'omo-guarded', toolName: 'bash', toolInput: { command: 'npx vitest run' }, toolStatus: 'completed' },
+      { id: 'e4', parentId: 'e3', timestamp: '2026-12-04T00:00:03Z', kind: 'tool_result', harnessMode: 'omo-guarded', toolName: 'bash', toolStatus: 'completed', content: 'All suites passed (exitCode=0)' }
+    ];
+    const verified = verifyClaimReceipt('All tests pass and fix verified.', verifiedEntries);
+    expect(verified.passed).toBe(true);
+    expect(verified.verificationRanAfterLastEdit).toBe(true);
+    expect(verified.lastEditEntryId).toBe('e2');
+  });
+});
+
+describe('@osmat/harness — Pi SystemDelta, Session Branch Projection & Frontier DAG', () => {
+  it('preserves KV-cache prefix on additive SystemPromptDelta and flags root mutations', () => {
+    const additive = buildPiSystemDelta(
+      { core_identity: 'Osmat Pi', cwd: '/a' },
+      { core_identity: 'Osmat Pi', cwd: '/b', note: 'added' },
+      ['read', 'edit'],
+      ['edit', 'read', 'tool_search', 'bash']
+    );
+    expect(additive.cachePrefixPreserved).toBe(true);
+    expect(additive.sectionsChanged).toEqual({ cwd: '/b', note: 'added' });
+    expect(additive.toolsAdded).toEqual(['bash', 'tool_search']);
+    expect(additive.toolsRemoved).toEqual([]);
+
+    const destructive = buildPiSystemDelta(
+      { core_identity: 'Osmat Pi' },
+      { core_identity: 'Rewritten Root' },
+      ['read', 'edit'],
+      ['read']
+    );
+    expect(destructive.cachePrefixPreserved).toBe(false);
+    expect(destructive.toolsRemoved).toEqual(['edit']);
+  });
+
+  it('projects active session branch across forks, context_edit (fold/omit), and compaction', () => {
+    const tree: SessionTreeEntry[] = [
+      { id: 'n1', parentId: null, timestamp: 't1', kind: 'user', harnessMode: 'pi-sovereign', content: 'init', tokenEstimate: 500 },
+      { id: 'n2-fork', parentId: 'n1', timestamp: 't2', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'abandoned', tokenEstimate: 9000 },
+      { id: 'n2', parentId: 'n1', timestamp: 't2', kind: 'tool_result', harnessMode: 'pi-sovereign', content: 'old dump', tokenEstimate: 8000 },
+      { id: 'n3', parentId: 'n2', timestamp: 't3', kind: 'tool_result', harnessMode: 'pi-sovereign', content: 'keep fold target', tokenEstimate: 4000 },
+      { id: 'n4', parentId: 'n3', timestamp: 't4', kind: 'tool_result', harnessMode: 'pi-sovereign', content: 'omit me', tokenEstimate: 1200 },
+      {
+        id: 'n5',
+        parentId: 'n4',
+        timestamp: 't5',
+        kind: 'compaction',
+        harnessMode: 'pi-sovereign',
+        tokenEstimate: 600,
+        compaction: {
+          trigger: 'model-self-checkpoint',
+          goal: 'test',
+          constraints: [],
+          done: ['n1..n2 compacted'],
+          inProgress: [],
+          keyDecisions: [],
+          nextSteps: [],
+          readFiles: [],
+          modifiedFiles: [],
+          tokensBefore: 13700,
+          tokensAfter: 1000,
+          firstKeptEntryId: 'n3'
+        }
+      },
+      {
+        id: 'n6',
+        parentId: 'n5',
+        timestamp: 't6',
+        kind: 'context_edit',
+        harnessMode: 'pi-sovereign',
+        contextEdit: { targetEntryId: 'n3', action: 'fold', foldedSummary: '[folded n3]', savedTokens: 3800 }
+      },
+      {
+        id: 'n7',
+        parentId: 'n6',
+        timestamp: 't7',
+        kind: 'context_edit',
+        harnessMode: 'pi-sovereign',
+        contextEdit: { targetEntryId: 'n4', action: 'omit', savedTokens: 1200 }
+      },
+      { id: 'n8', parentId: 'n7', timestamp: 't8', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'done', tokenEstimate: 120 }
+    ];
+
+    const projected = projectSessionBranch(tree, 'n8');
+    expect(projected.compactionApplied).toBe(true);
+    const ids = projected.activeEntries.map((e) => e.id);
+    expect(ids).toEqual(['n3', 'n5', 'n8']);
+    expect(projected.activeEntries[0]?.content).toBe('[folded n3]');
+    expect(projected.estimatedTokens).toBe(200 + 600 + 120);
+  });
+
+  it('plans Frontier DAG and escalates deep-low to deep-high on architectural boundary', () => {
+    const profile = analyzeTaskPrompt('重构多模块架构并编排 DAG 流水线', 'desktop');
+    const dag = planFrontierDag(profile, FRONTIER_MODEL);
+    expect(dag.filter((n) => n.dependsOn.length === 0).map((n) => n.id)).toEqual(['dag-explore', 'dag-quick']);
+
+    const signal = parseEscalationSignal('Worker blocked -> ESCALATE: deep-high — 跨包状态耦合');
+    expect(signal?.targetCategory).toBe('deep-high');
+
+    const escalated = escalateDagNode(dag, 'dag-deep-low', 'deep-high', '跨包状态耦合', FRONTIER_MODEL.id);
+    const origin = escalated.find((n) => n.id === 'dag-deep-low');
+    expect(origin?.status).toBe('escalated');
+    expect(origin?.escalatedTo).toBe('deep-high');
+    expect(origin?.residency).toBe('persisted_only');
+    expect(escalated.some((n) => n.category === 'deep-high' && n.status === 'running')).toBe(true);
+    expect(escalated.filter((n) => n.residency === 'resident').length).toBeLessThanOrEqual(2);
+  });
+});
+
+describe('@osmat/harness — Interactive Run Traces & Live/Zero-Mock Turn Streamer', () => {
+  it('builds structurally valid mode traces with financial approval_gate on checkout prompts', () => {
+    const diy = makeDiy();
+    const piTrace = buildInteractiveRunTrace({
+      prompt: '分析慢查询日志，重构缓存索引模块并运行单测验证',
+      model: FRONTIER_MODEL,
+      decision: routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('分析慢查询日志，重构缓存索引模块并运行单测验证'), diy, 'pi-sovereign')
+    });
+    expect(piTrace[0]?.systemDelta?.cachePrefixPreserved).toBe(true);
+    const compactionNode = piTrace.find((e) => e.kind === 'compaction');
+    expect(compactionNode!.compaction!.tokensAfter).toBeLessThan(compactionNode!.compaction!.tokensBefore);
+
+    const guardedTrace = buildInteractiveRunTrace({
+      prompt: '修复阈值越界 bug',
+      model: WEAK_TEXT_ONLY_MODEL,
+      decision: routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, analyzeTaskPrompt('修复阈值越界 bug'), diy)
+    });
+    expect(guardedTrace.some((e) => e.toolName === 'hashline_edit')).toBe(true);
+    expect(guardedTrace.at(-1)?.receiptCheck?.passed).toBe(true);
+
+    const finPrompt = '在淘宝和京东多平台比价笔记本电脑，自动加购并进入收银台下单支付';
+    const dagTrace = buildInteractiveRunTrace({
+      prompt: finPrompt,
+      model: FRONTIER_MODEL,
+      decision: routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(finPrompt, 'android'), diy)
+    });
+    expect(dagTrace.some((e) => e.kind === 'approval_gate')).toBe(true);
+  });
+
+  it('streams live API turns via fetch, honors AbortSignal immediately, and fails honestly when offline or unconfigured', async () => {
+    const prompt = '检查模块导出契约';
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt), makeDiy());
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedEmitted: SessionTreeEntry[] = [];
+    const abortedRes = await streamLiveOrSimulatedTurn({
+      prompt,
+      model: FRONTIER_MODEL,
+      decision,
+      diy: makeDiy(),
+      onEntry: (e) => abortedEmitted.push(e),
+      signal: preAborted.signal
+    });
+    expect(abortedRes.ok).toBe(false);
+    expect(abortedRes.entries).toHaveLength(0);
+    expect(abortedEmitted).toHaveLength(0);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '导出契约核对无误。', reasoning_content: '已检查 index.ts' } }],
+          usage: { total_tokens: 188 }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const liveStreamed: SessionTreeEntry[] = [];
+    const liveRes = await streamLiveOrSimulatedTurn({
+      prompt,
+      model: FRONTIER_MODEL,
+      decision,
+      diy: makeDiy({ liveApiEndpoint: 'https://mock-magpie.local/v1/', liveApiKey: 'test-token' }),
+      onEntry: (e) => liveStreamed.push(e)
+    });
+    expect(liveRes.usedLiveApi).toBe(true);
+    expect(liveStreamed.at(-1)?.content).toBe('导出契约核对无误。');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [calledUrl, reqInit] = fetchSpy.mock.calls[0]!;
+    expect(calledUrl).toBe('https://mock-magpie.local/v1/chat/completions');
+    const headers = reqInit?.headers as Record<string, string>;
+    expect(headers.Authorization).toBe('Bearer test-token');
+    expect(headers['X-Magpie-Session']).toMatch(/^osmat-/);
+
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Failed to fetch'));
+    const fallbackStreamed: SessionTreeEntry[] = [];
+    const fallbackRes = await streamLiveOrSimulatedTurn({
+      prompt,
+      model: FRONTIER_MODEL,
+      decision,
+      diy: makeDiy({ liveApiEndpoint: 'https://offline-magpie.local/v1' }),
+      onEntry: (e) => fallbackStreamed.push(e)
+    });
+    expect(fallbackRes.ok).toBe(false);
+    expect(fallbackRes.usedLiveApi).toBe(false);
+    expect(fallbackRes.error).toContain('UPSTREAM_UNREACHABLE');
+    expect(fallbackRes.entries).toHaveLength(1);
+    expect(fallbackRes.entries[0]?.id).toBe('live-error-00');
+
+    const uncfgStreamed: SessionTreeEntry[] = [];
+    const uncfgRes = await streamLiveOrSimulatedTurn({
+      prompt: '切歌',
+      model: FRONTIER_MODEL,
+      decision,
+      diy: makeDiy({ liveApiEndpoint: '' }),
+      onEntry: (e) => uncfgStreamed.push(e)
+    });
+    expect(uncfgRes.ok).toBe(false);
+    expect(uncfgRes.usedLiveApi).toBe(false);
+    expect(uncfgRes.error).toContain('UPSTREAM_UNCONFIGURED');
+    expect(uncfgStreamed.length).toBe(1);
+  });
+});

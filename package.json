@@ -1,0 +1,40 @@
+{
+  "name": "osmat-monorepo",
+  "version": "2.8.5",
+  "private": true,
+  "description": "Osmat (Osmanthus + t) — Adaptive Harness Cross-Platform Agent Ecosystem (Phone Direct API + Cloud Hub + Self-Hosted DIY Workbench)",
+  "author": "Tanner",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "node apps/server/dist/index.js",
+    "dev:web": "npm --workspace @osmat/web run dev",
+    "acp": "node apps/server/dist/acp-server.js",
+    "build": "npm run build:packages && npm --workspace @osmat/web run build && npm --workspace @osmat/server run build",
+    "build:packages": "tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins",
+    "typecheck": "tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins apps/server apps/web",
+    "test": "vitest run",
+    "check:lines": "node scripts/check-line-limits.mjs",
+    "check:versions": "node scripts/check-version-sync.mjs",
+    "smoke:viewport": "node scripts/smoke-viewport.mjs",
+    "release:sync": "node scripts/release-sync.mjs",
+    "verify:agenthub-compat": "node scripts/stage-agenthub-runner.mjs --verify-only",
+    "sync:agenthub": "node scripts/sync-agenthub.mjs",
+    "verify": "npm run check:lines && npm run check:versions && npm run verify:agenthub-compat && npm run typecheck && npm run test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7"
+  }
+}

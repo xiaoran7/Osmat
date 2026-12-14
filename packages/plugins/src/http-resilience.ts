@@ -1,0 +1,232 @@
+/**
+ * Isomorphic HTTP Fetch Diagnostics & Idempotent GET Retry Helpers (`http-resilience.ts`).
+ * - Pure Web-standard ESM (ZERO `node:*` or DOM imports) for identical execution across Server, Web, and Mobile.
+ * - Walks nested `err.cause` and `AggregateError.errors[0]` chains so opaque `TypeError: fetch failed`
+ *   surfaces actual socket/DNS/TLS/timeout root causes.
+ * - Retries ONLY idempotent `GET`/`HEAD` requests on transient socket drops or 502/503/504/52x responses;
+ *   never retries `POST`/`PUT`/`PATCH`/`DELETE`, `3xx`, `4xx`, TLS cert failures, or caller-aborted signals.
+ * Author: Tanner
+ */
+
+export interface FetchErrorInfo {
+  code: string;
+  detail: string;
+  retryable: boolean;
+  timedOut: boolean;
+}
+
+/**
+ * Non-enumerable Symbol tag attached to `RequestInit` on retry attempts (`attempt > 0`).
+ * Ignored by browsers, WebIDL `fetch`, JSON serialization, and test spies, while allowing
+ * `@osmat/server`'s proxy-aware Node transport to bypass stale keep-alive sockets (`agent: false`).
+ */
+export const OSMAT_FRESH_SOCKET_SYMBOL = Symbol.for('osmat.freshSocket');
+
+export const RETRYABLE_TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504, 520, 522, 524]);
+
+const NON_RETRYABLE_TLS_CODES = new Set([
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+const RETRYABLE_NET_CODES = new Set([
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EPROTO',
+  'PROXY_CONNECT_FAILED',
+]);
+
+export function sanitizeUrlForError(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const cleanPath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return `${parsed.host}${cleanPath}` || rawUrl;
+  } catch {
+    return rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+  }
+}
+
+export function redactUrlSecretsInMessage(rawMessage: string): string {
+  return rawMessage
+    .replace(/([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+/gi, '$1***')
+    .replace(/(https?:\/\/|wss?:\/\/)[^@\s/]+@/gi, '$1***@');
+}
+
+export function describeFetchError(err: unknown, timeoutMs?: number): FetchErrorInfo {
+  const visited = new Set<unknown>();
+  let cur: unknown = err;
+  let name = '';
+  let code = '';
+  let specificMsg = '';
+  let rootMsg = '';
+
+  for (let depth = 0; depth < 5 && cur && !visited.has(cur); depth += 1) {
+    visited.add(cur);
+    const rec = cur as {
+      name?: unknown;
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    if (!name && typeof rec.name === 'string' && rec.name) name = rec.name;
+    if (!code && typeof rec.code === 'string' && rec.code) code = rec.code;
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      const m = redactUrlSecretsInMessage(rec.message.trim());
+      if (!rootMsg) rootMsg = m;
+      if (m.toLowerCase() !== 'fetch failed') specificMsg = m;
+    }
+    cur =
+      rec.cause !== undefined
+        ? rec.cause
+        : Array.isArray(rec.errors) && rec.errors.length > 0
+          ? rec.errors[0]
+          : undefined;
+  }
+
+  const timedOut =
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT';
+
+  if (timedOut) {
+    const sec = timeoutMs ? `${Math.max(1, Math.round(timeoutMs / 1000))}s` : 'timeout';
+    return {
+      code: code || 'FETCH_TIMEOUT',
+      detail: `request timed out (${sec})`,
+      retryable: true,
+      timedOut: true,
+    };
+  }
+
+  if (NON_RETRYABLE_TLS_CODES.has(code)) {
+    return {
+      code,
+      detail: specificMsg ? `${code}: ${specificMsg}` : code,
+      retryable: false,
+      timedOut: false,
+    };
+  }
+
+  const lower = `${specificMsg} ${rootMsg}`.toLowerCase();
+  const retryable =
+    RETRYABLE_NET_CODES.has(code) ||
+    code.startsWith('ERR_SSL_') ||
+    lower.includes('fetch failed') ||
+    lower.includes('other side closed') ||
+    lower.includes('socket hang up') ||
+    lower.includes('terminated') ||
+    lower.includes('econnreset');
+
+  const cleanMsg =
+    specificMsg ||
+    (rootMsg && rootMsg.toLowerCase() !== 'fetch failed' ? rootMsg : 'network connection failed');
+  const detail = code && !cleanMsg.includes(code) ? `${code} (${cleanMsg})` : cleanMsg;
+  return {
+    code: code || 'FETCH_FAILED',
+    detail: detail.slice(0, 180),
+    retryable,
+    timedOut: false,
+  };
+}
+
+export function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError'),
+    );
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface IdempotentFetchParams {
+  fetchImpl: typeof fetch;
+  url: string;
+  init: RequestInit;
+  timeoutMs: number;
+  externalSignal?: AbortSignal;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+}
+
+export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): Promise<Response> {
+  const method = (params.init.method ?? 'GET').toUpperCase();
+  const isIdempotentRead = method === 'GET' || method === 'HEAD';
+  const maxRetries = isIdempotentRead
+    ? Math.max(0, Math.min(3, Math.floor(params.maxRetries ?? 1)))
+    : 0;
+  const baseDelayMs = Math.max(0, Math.min(5_000, Math.round(params.retryBaseDelayMs ?? 200)));
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (params.externalSignal?.aborted) {
+      throw params.externalSignal.reason instanceof Error
+        ? params.externalSignal.reason
+        : new DOMException('Request aborted', 'AbortError');
+    }
+
+    const timeoutSig = AbortSignal.timeout(params.timeoutMs);
+    const mergedSig = params.externalSignal
+      ? AbortSignal.any([params.externalSignal, timeoutSig])
+      : timeoutSig;
+
+    const attemptInit: RequestInit & Record<symbol, unknown> = {
+      ...params.init,
+      redirect: 'manual',
+      signal: mergedSig,
+    };
+    if (attempt > 0) {
+      attemptInit[OSMAT_FRESH_SOCKET_SYMBOL] = true;
+    }
+
+    try {
+      const res = await params.fetchImpl(params.url, attemptInit);
+      if (isIdempotentRead && RETRYABLE_TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
+        await res.body?.cancel().catch(() => undefined);
+        if (baseDelayMs > 0) await delayWithAbort(baseDelayMs * (attempt + 1), params.externalSignal);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (params.externalSignal?.aborted) throw err;
+      const info = describeFetchError(err, params.timeoutMs);
+      const canRetry = isIdempotentRead && info.retryable && attempt < maxRetries && (!info.timedOut || attempt === 0);
+      if (!canRetry) throw err;
+      if (baseDelayMs > 0) await delayWithAbort(baseDelayMs * (attempt + 1), params.externalSignal);
+    }
+  }
+  throw lastErr;
+}

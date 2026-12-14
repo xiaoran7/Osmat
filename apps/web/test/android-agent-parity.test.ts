@@ -1,0 +1,494 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PersistentChatSession } from '@osmat/protocol';
+import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
+import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
+import { I18nProvider } from '../src/i18n/messages';
+import {
+  LS_PRODUCT_KEYS,
+  getAndroidLoopbackToken,
+  isAndroidLoopbackRequestUrl,
+  mapAndroidRecordToSession,
+  readLocalJson,
+  resetAndroidLoopbackTokenCacheForTest,
+  syncAndroidSessionOverlay,
+  withAndroidLoopbackAuth,
+} from '../src/state/productAndroidBridge';
+import {
+  DEFAULT_PRODUCT_SETTINGS,
+  fetchProductBootstrap,
+  resolveProductApproval,
+  updateProductSession,
+} from '../src/state/productApiClient';
+import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/productRunActions';
+import { getSessionActiveBranchEntries } from '../src/state/productSessionTree';
+import {
+  abortActiveProductRun,
+  normalizeIncomingFrame,
+  steerActiveProductRun,
+  truncateProductSessionEntries,
+  type NormalizedRunStreamEvent,
+} from '../src/state/productSseClient';
+import type { OsmatProductStore } from '../src/types/product';
+
+const origWindow = (globalThis as { window?: unknown }).window;
+const origFetch = globalThis.fetch;
+
+function createMockStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+    setItem: (k: string, v: string) => { map.set(k, String(v)); },
+    removeItem: (k: string) => { map.delete(k); },
+    clear: () => { map.clear(); },
+  };
+}
+
+function makeJsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeSseResponse(chunks: string[], headers: Record<string, string> = {}): Response {
+  const enc = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      for (const c of chunks) ctrl.enqueue(enc.encode(c));
+      ctrl.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream; charset=utf-8', ...headers },
+  });
+}
+
+afterEach(() => {
+  resetAndroidLoopbackTokenCacheForTest();
+  (globalThis as { window?: unknown }).window = origWindow;
+  globalThis.fetch = origFetch;
+  vi.restoreAllMocks();
+});
+
+describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
+  it('caches OsmatAndroidBridge & URL token, scrubs ?osmat_token= preserving other query/hash, and scopes header injection', () => {
+    const replaceState = vi.fn();
+    const getToken = vi.fn(() => 'tok_android_bridge_64hex');
+    const storage = createMockStorage();
+
+    // 1. URL query token scrubbed while keeping other params & hash, and remembered for ephemeral loopback port
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        hostname: '127.0.0.1',
+        protocol: 'http:',
+        port: '45123',
+        pathname: '/index.html',
+        search: '?view=chat&osmat_token=tok_ephemeral_123&lang=zh',
+        hash: '#bottom',
+      },
+      history: { state: { a: 1 }, replaceState },
+      localStorage: storage,
+    };
+    expect(getAndroidLoopbackToken()).toBe('tok_ephemeral_123');
+    expect(replaceState).toHaveBeenCalledWith({ a: 1 }, '', '/index.html?view=chat&lang=zh#bottom');
+    // Simulate browser updated search after replaceState: cached token still authenticates ephemeral loopback port
+    ((globalThis as { window: { location: { search: string } } }).window).location.search = '?view=chat&lang=zh';
+    expect(getAndroidLoopbackToken()).toBe('tok_ephemeral_123');
+    expect(isAndroidLoopbackRequestUrl('http://127.0.0.1:45123/v1/sessions')).toBe(true);
+    expect(isAndroidLoopbackRequestUrl('https://evil.example/v1/sessions')).toBe(false);
+
+    // 2. OsmatAndroidBridge reference-level caching (only calls JNI getter once per bridge instance)
+    resetAndroidLoopbackTokenCacheForTest();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: '127.0.0.1', protocol: 'http:', port: '4391', pathname: '/', search: '?osmat_token=tok_old', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+      OsmatAndroidBridge: { getLoopbackToken: getToken },
+    };
+    expect(getAndroidLoopbackToken()).toBe('tok_android_bridge_64hex');
+    expect(getAndroidLoopbackToken()).toBe('tok_android_bridge_64hex');
+    expect(getToken).toHaveBeenCalledTimes(1);
+
+    const authed = withAndroidLoopbackAuth('http://127.0.0.1:4391/v1/runs/active');
+    expect(new Headers(authed.headers).get('X-Osmat-Token')).toBe('tok_android_bridge_64hex');
+    const external = withAndroidLoopbackAuth('https://api.example.com/v1/models');
+    expect(new Headers(external.headers).get('X-Osmat-Token')).toBeNull();
+  });
+
+  it('preserves structured entries, todos, pinned/archived & modelId in mapAndroidRecordToSession and never fabricates approval on CashierHardFence', () => {
+    const mapped = mapAndroidRecordToSession(
+      {
+        id: 'sess_struct_1',
+        title: 'Android Check',
+        modelId: 'cloud/group/codex-business-fast',
+        pinned: true,
+        archived: false,
+        harnessMode: 'omo-guarded',
+        todos: [{ id: 't1', title: 'Probe kernel', status: 'completed' }],
+        entries: [
+          { id: 'e1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'omo-guarded', content: 'Check kernel' },
+          { id: 'e2', parentId: 'e1', timestamp: '2026-12-10T00:00:01Z', kind: 'tool_call', harnessMode: 'omo-guarded', toolName: 'exec_shell', toolCallId: 'tc1', toolStatus: 'completed' },
+          { id: 'e3', parentId: 'e2', timestamp: '2026-12-10T00:00:02Z', kind: 'tool_result', harnessMode: 'omo-guarded', toolName: 'exec_shell', toolCallId: 'tc1', toolStatus: 'completed', content: 'Linux 6.6' },
+          { id: 'e4', parentId: 'e3', timestamp: '2026-12-10T00:00:03Z', kind: 'assistant', harnessMode: 'omo-guarded', content: 'Android 16 x86_64' },
+        ],
+      },
+      { sess_struct_1: { modelId: 'override/model-v2' } },
+    );
+
+    expect(mapped.sessionId).toBe('sess_struct_1');
+    expect(mapped.pinned).toBe(true);
+    expect(mapped.modelId).toBe('override/model-v2');
+    expect(mapped.entries.map((e) => e.kind)).toEqual(['user', 'tool_call', 'tool_result', 'assistant']);
+    expect(mapped.todos).toEqual([{ id: 't1', title: 'Probe kernel', status: 'completed' }]);
+
+    // Without overlay modelId, backend modelId is preserved
+    const mappedNoOverlay = mapAndroidRecordToSession(
+      { id: 'sess_struct_2', title: 'S2', modelId: 'google/gemini-2.5-pro', entries: [] },
+      {},
+    );
+    expect(mappedNoOverlay.modelId).toBe('google/gemini-2.5-pro');
+
+    // CASHIER_HARD_FENCE_BLOCKED must stay a blocked tool_end and NOT emit a synthetic approval_needed
+    const events: NormalizedRunStreamEvent[] = [];
+    normalizeIncomingFrame(
+      'tool_end',
+      {
+        runId: 'r1', sessionId: 's1', turn: 1, toolCallId: 'tc_pay', name: 'phone_screen_act', ok: false, status: 'blocked',
+        output: '{"ok":false,"code":"CASHIER_HARD_FENCE_BLOCKED","detail":"Payment screen blocked"}',
+      },
+      's1', 'm1', (ev) => events.push(ev),
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe('tool_end');
+    expect(events.some((e) => e.type === 'approval_needed')).toBe(false);
+  });
+
+  it('routes truncate, steer, abort, PATCH session, and resolveProductApproval to Android :4391 with overlay sync', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: '127.0.0.1', protocol: 'http:', port: '4391', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+      OsmatAndroidBridge: { getLoopbackToken: () => 'tok_live_4391' },
+    };
+
+    const calls: Array<{ url: string; method: string; body?: string; token: string | null }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const token = new Headers(init?.headers).get('X-Osmat-Token');
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined, token });
+
+      if (url.endsWith('/v1/android/status')) {
+        return makeJsonResponse({
+          ok: true, version: '2.6.5',
+          terminal: { ready: true, engine: 'posix', workspaceRoot: '/data/user/0/dev.tanner.osmat/files/workspace' },
+          config: { apiBaseUrl: 'http://127.0.0.1:3425', defaultModel: 'cloud/group/codex-business-fast' },
+        });
+      }
+      if (url.endsWith('/v1/sessions')) return makeJsonResponse({ ok: true, sessions: [] });
+      if (url.endsWith('/v1/memory')) return makeJsonResponse({ ok: true, memoryMd: '', userMd: '' });
+      if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [{ id: 'cloud/group/codex-business-fast' }] });
+      if (url.endsWith('/v1/sessions/s1/truncate')) {
+        return makeJsonResponse({
+          ok: true,
+          session: {
+            id: 's1', title: 'S1', modelId: 'cloud/group/codex-business-fast',
+            entries: [{ id: 'e1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'keep' }],
+          },
+        });
+      }
+      if (url.endsWith('/v1/sessions/s1') && method === 'PATCH') {
+        return makeJsonResponse({ ok: true, session: { id: 's1', title: 'Updated', pinned: true, modelId: 'm_new', entries: [] } });
+      }
+      if (url.includes('/v1/runs/run-9/steer')) return makeJsonResponse({ ok: true, queuedCount: 1 });
+      if (url.includes('/v1/runs/run-9/abort')) return makeJsonResponse({ ok: true, aborted: true });
+      if (url.includes('/v1/approvals/appr_42')) return makeJsonResponse({ ok: true, resumed: true });
+      return makeJsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch;
+
+    const boot = await fetchProductBootstrap();
+    expect(boot.connectionMode).toBe('android-standalone');
+
+    // Seed overlay with 2 entries, then truncate before e2
+    const seedSession: PersistentChatSession = {
+      sessionId: 's1', title: 'S1', agentId: 'osmat', modelId: 'cloud/group/codex-business-fast',
+      harnessMode: 'auto', executionPlane: 'phone-direct-api', createdAt: '2026-12-10T00:00:00Z', updatedAt: '2026-12-10T00:00:00Z',
+      pinned: false, archived: false, workspaceLabel: '', todos: [],
+      entries: [
+        { id: 'e1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'keep' },
+        { id: 'e2', parentId: 'e1', timestamp: '2026-12-10T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'drop' },
+      ],
+    };
+    syncAndroidSessionOverlay(seedSession);
+
+    const truncated = await truncateProductSessionEntries('http://127.0.0.1:4391', 'android-standalone', 's1', { beforeEntryId: 'e2' });
+    expect(truncated?.entries.map((e) => e.id)).toEqual(['e1']);
+    const overlayAfter = readLocalJson<Record<string, { entries?: Array<{ id: string }> }>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    expect(overlayAfter.s1?.entries?.map((e) => e.id)).toEqual(['e1']);
+
+    expect(await steerActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-9', 'pivot now')).toBe(true);
+    expect(await abortActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-9')).toBe(true);
+    expect(await resolveProductApproval('appr_42', true, true)).toBe(true);
+    expect(await resolveProductApproval('', true, false)).toBe(false);
+
+    const patched = await updateProductSession('s1', { title: 'Updated', pinned: true, modelId: 'm_new' });
+    expect(patched?.title).toBe('Updated');
+    expect(patched?.pinned).toBe(true);
+
+    const apprCall = calls.find((c) => c.url.includes('/v1/approvals/appr_42'));
+    expect(apprCall?.method).toBe('POST');
+    expect(apprCall?.token).toBe('tok_live_4391');
+    expect(apprCall?.body).toContain('"allowInSession":true');
+  });
+
+  it('reattaches active detached run in android-standalone via /v1/runs/active + /events?after=0 and refreshes bootstrap on memory mutation', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: '127.0.0.1', protocol: 'http:', port: '4391', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+      OsmatAndroidBridge: { getLoopbackToken: () => 'tok_reattach' },
+    };
+
+    const canonicalSession = {
+      id: 'sess_re_1', title: 'Reattached', modelId: 'cloud/group/codex-business-fast',
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Save memory' },
+        { id: 'a1', parentId: 'u1', timestamp: '2026-12-10T00:00:03Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Saved!' },
+      ],
+    };
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/v1/android/status')) return makeJsonResponse({ ok: true, version: '2.6.5', terminal: { ready: true, engine: 'posix', workspaceRoot: '/ws' }, config: {} });
+      if (url.endsWith('/v1/sessions')) return makeJsonResponse({ ok: true, sessions: [canonicalSession] });
+      if (url.endsWith('/v1/memory')) return makeJsonResponse({ ok: true, memoryMd: '', userMd: '' });
+      if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [] });
+      if (url.includes('/v1/runs/active')) {
+        return makeJsonResponse({
+          ok: true,
+          runs: [{
+            runId: 'run-live-7', sessionId: 'sess_re_1', startedAt: '2026-12-10T00:00:00Z', finished: false, lastSeq: 2,
+            pendingApproval: { approvalId: 'appr_live_1', toolCallId: 'tc_1', toolName: 'exec_shell', code: 'HIGH_RISK', reason: 'Confirm cmd', risk: 'high' },
+          }],
+        });
+      }
+      if (url.includes('/v1/runs/run-live-7/events')) {
+        return makeSseResponse([
+          'id: 1\nevent: tool_start\ndata: {"runId":"run-live-7","sessionId":"sess_re_1","turn":1,"toolCallId":"tc_m","name":"memory_manage","input":{"target":"memory","operation":"append"}}\n\n',
+          'id: 2\nevent: tool_end\ndata: {"runId":"run-live-7","sessionId":"sess_re_1","turn":1,"toolCallId":"tc_m","name":"memory_manage","ok":true,"status":"completed","output":"{\\"ok\\":true}"}\n\n',
+          'id: 3\nevent: text_delta\ndata: {"runId":"run-live-7","sessionId":"sess_re_1","turn":2,"delta":"Saved!"}\n\n',
+          'id: 4\nevent: run_done\ndata: {"ok":true,"runId":"run-live-7","sessionId":"sess_re_1","modelId":"cloud/group/codex-business-fast","turns":2,"text":"Saved!","todos":[]}\n\n',
+        ]);
+      }
+      if (url.endsWith('/v1/sessions/sess_re_1')) return makeJsonResponse({ ok: true, session: canonicalSession });
+      return makeJsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    const refreshBootstrap = vi.fn(async () => {});
+    const setPendingApproval = vi.fn();
+    let sessionsState: PersistentChatSession[] = [{
+      sessionId: 'sess_re_1', title: 'Old', agentId: 'osmat', modelId: 'cloud/group/codex-business-fast',
+      harnessMode: 'auto', executionPlane: 'phone-direct-api', createdAt: '2026-12-10T00:00:00Z', updatedAt: '2026-12-10T00:00:00Z',
+      pinned: false, archived: false, workspaceLabel: '', todos: [], entries: [],
+    }];
+    const deps: ProductRunActionsDeps = {
+      connectionMode: 'android-standalone',
+      settings: DEFAULT_PRODUCT_SETTINGS,
+      hostCapabilities: { platform: 'android', workspaceRoot: '/ws' },
+      models: [], selectedWorkspacePath: '/ws', selectedAgentId: 'osmat', strengthProfile: 'strong-pi',
+      selectedModelId: 'cloud/group/codex-business-fast', harnessMode: 'auto', executionPlane: 'phone-direct-api', effortLevel: 'medium',
+      quotesByScopeRef: { current: {} }, imagesByScopeRef: { current: {} }, clearQuotes: vi.fn(), clearImageAttachments: vi.fn(),
+      pendingApproval: null, setPendingApproval, setActivePageState: vi.fn(),
+      setSessions: (updater) => { sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater; },
+      setStreamingRun: vi.fn(), setLastRunAborted: vi.fn(), setQueuedBySession: vi.fn(),
+      setCheckpoints: vi.fn(), setCompiledPrompt: vi.fn(), setActiveSessionId: vi.fn(),
+      enqueuePrompt: vi.fn(), pushToast: vi.fn(), refreshAgentHub: vi.fn(async () => {}), refreshBootstrap,
+      activeSessionIdRef: { current: 'sess_re_1' }, sessionsRef: { current: sessionsState },
+      streamingRunRef: { current: null }, queuedBySessionRef: { current: {} }, runAbortRef: { current: null },
+      manualAbortedRef: { current: false }, startingRunRef: { current: false }, runEpochRef: { current: 0 },
+      activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
+      sendPromptRef: { current: async () => {} },
+    };
+
+    let capturedReattach: ((sid: string) => Promise<void>) | null = null;
+    function Harness() {
+      const actions = useProductRunActions(deps);
+      capturedReattach = actions.reattachActiveSessionRun;
+      return null;
+    }
+    renderToStaticMarkup(createElement(Harness));
+    expect(capturedReattach).toBeTypeOf('function');
+
+    await capturedReattach!('sess_re_1');
+    expect(setPendingApproval).toHaveBeenCalledWith(expect.objectContaining({ approvalId: 'appr_live_1', toolName: 'exec_shell' }));
+    expect(refreshBootstrap).toHaveBeenCalledTimes(1);
+    expect(sessionsState[0]?.entries.some((e) => e.content === 'Saved!')).toBe(true);
+  });
+
+  it('renders Android sandbox status in ComposerWorkspaceMenu and authentic 26 Android native tools in PromptSkillsMemoryPage', () => {
+    const mockStore = {
+      connectionMode: 'android-standalone',
+      hostCapabilities: { platform: 'android', workspaceRoot: '/data/user/0/dev.tanner.osmat/files/workspace' },
+      workspaces: [],
+      selectedWorkspacePath: '/data/user/0/dev.tanner.osmat/files/workspace',
+      selectedModelId: 'cloud/group/codex-business-fast',
+      models: [],
+      skills: [],
+      compiledPrompt: null,
+      refreshCompiledPrompt: vi.fn(async () => {}),
+      refreshBootstrap: vi.fn(async () => {}),
+      selectWorkspacePath: vi.fn(async () => {}),
+      browseWorkspaceDir: vi.fn(async () => ({ ok: false, currentPath: '', parentPath: null, entries: [] })),
+      addWorkspacePath: vi.fn(async () => null),
+      openContextSidebar: vi.fn(),
+      setSettingsOpen: vi.fn(),
+      toggleSkill: vi.fn(async () => {}),
+      createSkill: vi.fn(async () => ({ ok: true })),
+      patchSkill: vi.fn(async () => ({ ok: true })),
+      deleteSkill: vi.fn(async () => ({ ok: true })),
+    } as unknown as OsmatProductStore;
+
+    const wsHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        locale: 'zh',
+        setLocale: () => {},
+        children: createElement(ComposerWorkspaceMenu, {
+          store: mockStore,
+          isMobile: true,
+          currentWsPath: '/data/user/0/dev.tanner.osmat/files/workspace',
+          currentWsLabel: 'workspace',
+          initialMode: 'workspaces',
+          onClose: () => {},
+        }),
+      }),
+    );
+    expect(wsHtml).toContain('本机 Osmat');
+    expect(wsHtml).toContain('手机端内置沙箱工作区');
+    expect(wsHtml).not.toContain('搜索工作区');
+    expect(wsHtml).not.toContain('添加项目目录');
+    expect(wsHtml).not.toContain('不使用工作区');
+    expect(wsHtml).not.toContain('本机控制面暂未连接');
+
+    const toolsHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        locale: 'zh',
+        setLocale: () => {},
+        children: createElement(PromptSkillsMemoryPage, { store: mockStore, isMobile: true, initialTab: 'tools' }),
+      }),
+    );
+    expect(toolsHtml).toContain('已注册工具集（共 26 项）');
+    expect(toolsHtml).toContain('当前分层已启用 26 项');
+    expect(toolsHtml).toContain('read_file');
+    expect(toolsHtml).toContain('grep_search');
+    expect(toolsHtml).toContain('web_fetch');
+    expect(toolsHtml).toContain('web_search');
+    expect(toolsHtml).toContain('phone_assist_read');
+    expect(toolsHtml).toContain('android_notifications_read');
+    expect(toolsHtml).toContain('phone_screen_observe');
+    expect(toolsHtml).toContain('termux_exec');
+    expect(toolsHtml).toContain('dovet_deliver');
+    expect(toolsHtml).not.toContain('codemode');
+    expect(toolsHtml).not.toContain('glob_files');
+  });
+
+  it('preserves pre-truncation history and parallel tool_result lineage during android-standalone truncate-and-rerun streaming', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: '127.0.0.1', protocol: 'http:', port: '4391', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+      requestAnimationFrame: (cb: FrameRequestCallback) => { cb(0); return 1; },
+      cancelAnimationFrame: () => {},
+      OsmatAndroidBridge: { getLoopbackToken: () => 'tok_trunc_live' },
+    };
+
+    const truncatedServerRec = {
+      id: 'sess_tr_1', title: 'TruncTest', modelId: 'cloud/group/codex-business-fast',
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Turn 1' },
+        { id: 'a1', parentId: 'u1', timestamp: '2026-12-10T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Reply 1' },
+      ],
+    };
+    let liveBranchDuringStream: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/v1/android/status')) return makeJsonResponse({ ok: true, version: '2.6.5', terminal: { ready: true, engine: 'posix', workspaceRoot: '/ws' }, config: {} });
+      if (url.endsWith('/v1/sessions')) return makeJsonResponse({ ok: true, sessions: [truncatedServerRec] });
+      if (url.endsWith('/v1/memory')) return makeJsonResponse({ ok: true, memoryMd: '', userMd: '' });
+      if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [] });
+      if (url.endsWith('/v1/sessions/sess_tr_1/truncate')) return makeJsonResponse({ ok: true, session: truncatedServerRec });
+      if (url.endsWith('/v1/runs/stream')) {
+        return makeSseResponse([
+          'event: tool_start\ndata: {"runId":"r_tr","sessionId":"sess_tr_1","turn":1,"toolCallId":"tc_1","name":"exec_shell","input":{"command":"echo 1"}}\n\n',
+          'event: tool_start\ndata: {"runId":"r_tr","sessionId":"sess_tr_1","turn":1,"toolCallId":"tc_2","name":"exec_shell","input":{"command":"echo 2"}}\n\n',
+          'event: tool_end\ndata: {"runId":"r_tr","sessionId":"sess_tr_1","turn":1,"toolCallId":"tc_1","name":"exec_shell","ok":true,"status":"completed","output":"1"}\n\n',
+          'event: tool_end\ndata: {"runId":"r_tr","sessionId":"sess_tr_1","turn":1,"toolCallId":"tc_2","name":"exec_shell","ok":true,"status":"completed","output":"2"}\n\n',
+          'event: text_delta\ndata: {"runId":"r_tr","sessionId":"sess_tr_1","turn":2,"delta":"Edited reply"}\n\n',
+          'event: run_done\ndata: {"ok":true,"runId":"r_tr","sessionId":"sess_tr_1","modelId":"cloud/group/codex-business-fast","turns":2,"text":"Edited reply","todos":[]}\n\n',
+        ]);
+      }
+      if (url.endsWith('/v1/sessions/sess_tr_1')) return makeJsonResponse({ ok: false }, 404);
+      return makeJsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    let sessionsState: PersistentChatSession[] = [{
+      sessionId: 'sess_tr_1', title: 'TruncTest', agentId: 'osmat', modelId: 'cloud/group/codex-business-fast',
+      harnessMode: 'auto', executionPlane: 'phone-direct-api', createdAt: '2026-12-10T00:00:00Z', updatedAt: '2026-12-10T00:00:03Z',
+      pinned: false, archived: false, workspaceLabel: '', todos: [], activeLeafId: 'a2',
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Turn 1' },
+        { id: 'a1', parentId: 'u1', timestamp: '2026-12-10T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Reply 1' },
+        { id: 'u2', parentId: 'a1', timestamp: '2026-12-10T00:00:02Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Old Turn 2' },
+        { id: 'a2', parentId: 'u2', timestamp: '2026-12-10T00:00:03Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Old Reply 2' },
+      ],
+    }];
+    const deps: ProductRunActionsDeps = {
+      connectionMode: 'android-standalone',
+      settings: DEFAULT_PRODUCT_SETTINGS,
+      hostCapabilities: { platform: 'android', workspaceRoot: '/ws' },
+      models: [], selectedWorkspacePath: '/ws', selectedAgentId: 'osmat', strengthProfile: 'strong-pi',
+      selectedModelId: 'cloud/group/codex-business-fast', harnessMode: 'auto', executionPlane: 'phone-direct-api', effortLevel: 'medium',
+      quotesByScopeRef: { current: {} }, imagesByScopeRef: { current: {} }, clearQuotes: vi.fn(), clearImageAttachments: vi.fn(),
+      pendingApproval: null, setPendingApproval: vi.fn(), setActivePageState: vi.fn(),
+      setSessions: (updater) => {
+        sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater;
+        const cur = sessionsState[0];
+        if (cur) liveBranchDuringStream = getSessionActiveBranchEntries(cur.entries, cur.activeLeafId).map((e) => e.id);
+      },
+      setStreamingRun: vi.fn(), setLastRunAborted: vi.fn(), setQueuedBySession: vi.fn(),
+      setCheckpoints: vi.fn(), setCompiledPrompt: vi.fn(), setActiveSessionId: vi.fn(),
+      enqueuePrompt: vi.fn(), pushToast: vi.fn(), refreshAgentHub: vi.fn(async () => {}), refreshBootstrap: vi.fn(async () => {}),
+      activeSessionIdRef: { current: 'sess_tr_1' }, sessionsRef: { current: sessionsState },
+      streamingRunRef: { current: null }, queuedBySessionRef: { current: {} }, runAbortRef: { current: null },
+      manualAbortedRef: { current: false }, startingRunRef: { current: false }, runEpochRef: { current: 0 },
+      activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
+      sendPromptRef: { current: async () => {} },
+    };
+
+    let capturedSend: ProductRunActionsDeps['sendPromptRef']['current'] | null = null;
+    function Harness() {
+      const actions = useProductRunActions(deps);
+      capturedSend = actions.sendPrompt;
+      return null;
+    }
+    renderToStaticMarkup(createElement(Harness));
+    await capturedSend!('Edited Turn 2', 'sess_tr_1', { truncateBeforeEntryId: 'u2' });
+
+    expect(liveBranchDuringStream).toContain('u1');
+    expect(liveBranchDuringStream).toContain('a1');
+    expect(liveBranchDuringStream).not.toContain('u2');
+    expect(liveBranchDuringStream).not.toContain('a2');
+    expect(liveBranchDuringStream).toContain('tc_1_res');
+    expect(liveBranchDuringStream).toContain('tc_2_res');
+    const finalBranch = getSessionActiveBranchEntries(sessionsState[0]!.entries, sessionsState[0]!.activeLeafId);
+    expect(finalBranch.some((e) => e.kind === 'assistant' && e.content === 'Edited reply')).toBe(true);
+  });
+});

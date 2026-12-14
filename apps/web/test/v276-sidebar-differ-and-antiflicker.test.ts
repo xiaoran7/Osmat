@@ -1,0 +1,363 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  aggregateFileDiffs,
+  extractAllToolDiffs,
+  extractSessionDiffsFromItems,
+} from '../src/lib/universalDiffParser';
+import { computeStatusLabelTransitionDelayMs } from '../src/components/LiveTurnProgress';
+import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import {
+  buildConnectingSessionPlaceholder,
+  shouldRejectRegressiveBackgroundSnapshot,
+  stabilizeEvents,
+  stabilizeTranscriptItems,
+} from '../src/state/agentHubDiff';
+import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
+import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
+
+describe('Universal Multi-Agent Differ (ALL Agents + Osmat Native)', () => {
+  it('extracts Claude Code Edit, MultiEdit, Write & NotebookEdit diffs', () => {
+    const editRes = extractAllToolDiffs({
+      title: 'Edit: src/app.ts',
+      command: JSON.stringify({
+        file_path: 'src/app.ts',
+        old_string: 'const x = 1;\nconst y = 2;',
+        new_string: 'const x = 1;\nconst y = 99;\nconst z = 3;',
+      }),
+    });
+    expect(editRes?.diffs).toHaveLength(1);
+    expect(editRes!.diffs[0]!.filePath).toBe('src/app.ts');
+    expect(editRes!.diffs[0]!.added).toBe(2);
+    expect(editRes!.diffs[0]!.removed).toBe(1);
+
+    const multiRes = extractAllToolDiffs({
+      title: 'MultiEdit: src/multi.ts',
+      command: JSON.stringify({
+        file_path: 'src/multi.ts',
+        edits: [
+          { old_string: 'a = 1', new_string: 'a = 2' },
+          { old_string: 'b = 3', new_string: 'b = 4' },
+        ],
+      }),
+    });
+    expect(multiRes?.diffs).toHaveLength(1);
+    expect(multiRes!.diffs[0]!.added).toBe(2);
+    expect(multiRes!.diffs[0]!.removed).toBe(2);
+
+    const writeRes = extractAllToolDiffs({
+      title: 'Write: docs/new.md',
+      command: JSON.stringify({
+        file_path: 'docs/new.md',
+        content: '# Hello\nLine 2\n',
+      }),
+    });
+    expect(writeRes?.diffs[0]?.status).toBe('added');
+    expect(writeRes?.diffs[0]?.added).toBe(2);
+  });
+
+  it('extracts Codex multi-file apply_patch diffs', () => {
+    const patch = [
+      '*** Begin Patch',
+      '*** Update File: src/a.rs',
+      '@@ -1,2 +1,2 @@',
+      '-fn old() {}',
+      '+fn fixed() {}',
+      '*** Add File: src/b.rs',
+      '+pub const OK: bool = true;',
+      '*** Delete File: src/old.rs',
+      '-pub const DEAD: bool = false;',
+      '*** End Patch',
+    ].join('\n');
+
+    const res = extractAllToolDiffs({ title: 'apply_patch', command: patch });
+    expect(res?.diffs).toHaveLength(3);
+    expect(res!.diffs[0]!.filePath).toBe('src/a.rs');
+    expect(res!.diffs[0]!.status).toBe('modified');
+    expect(res!.diffs[1]!.filePath).toBe('src/b.rs');
+    expect(res!.diffs[1]!.status).toBe('added');
+    expect(res!.diffs[2]!.filePath).toBe('src/old.rs');
+    expect(res!.diffs[2]!.status).toBe('deleted');
+  });
+
+  it('extracts Antigravity edit_file (single & Edits[]), replace_file_content & multi_replace_file_content', () => {
+    const agEdits = extractAllToolDiffs({
+      title: 'edit_file: apps/web/src/App.tsx',
+      command: JSON.stringify({
+        Path: 'apps/web/src/App.tsx',
+        Edits: [
+          { Target: 'oldOne()', Replacement: 'newOne()' },
+          { Target: 'oldTwo()', Replacement: 'newTwo()\nextra()' },
+        ],
+      }),
+    });
+    expect(agEdits?.diffs).toHaveLength(1);
+    expect(agEdits!.diffs[0]!.added).toBe(3);
+    expect(agEdits!.diffs[0]!.removed).toBe(2);
+
+    const agMultiReplace = extractAllToolDiffs({
+      title: 'multi_replace_file_content',
+      command: JSON.stringify({
+        TargetFile: 'packages/core/mod.ts',
+        ReplacementChunks: [
+          { TargetContent: 'alpha', ReplacementContent: 'beta' },
+        ],
+      }),
+    });
+    expect(agMultiReplace?.diffs[0]?.filePath).toBe('packages/core/mod.ts');
+    expect(agMultiReplace?.diffs[0]?.added).toBe(1);
+    expect(agMultiReplace?.diffs[0]?.removed).toBe(1);
+  });
+
+  it('extracts Gemini / OpenCode / Cursor / Qwen / ACP & Search-Replace blocks', () => {
+    const acp = extractAllToolDiffs({
+      title: 'fileChange',
+      command: JSON.stringify({
+        changes: [
+          { path: 'src/one.ts', oldText: 'v1', newText: 'v2' },
+          { path: 'src/two.ts', old_str: 'foo', new_str: 'bar' },
+        ],
+      }),
+    });
+    expect(acp?.diffs).toHaveLength(2);
+
+    const sr = extractAllToolDiffs({
+      title: 'search_replace: src/qwen.py',
+      command: '<<<<<<< SEARCH\nx = 1\n=======\nx = 2\ny = 3\n>>>>>>> REPLACE',
+    });
+    expect(sr?.diffs[0]?.filePath).toBe('src/qwen.py');
+    expect(sr?.diffs[0]?.added).toBe(2);
+    expect(sr?.diffs[0]?.removed).toBe(1);
+  });
+
+  it('aggregates multiple edits to the same file across a session cleanly', () => {
+    const sessionDiffs = extractSessionDiffsFromItems([
+      { kind: 'user', text: 'fix bug' },
+      {
+        kind: 'tool',
+        title: 'Edit: src/a.ts',
+        command: JSON.stringify({ file_path: 'src/a.ts', old_string: 'one', new_string: 'ONE' }),
+      },
+      {
+        kind: 'tool',
+        title: 'Edit: src/a.ts',
+        command: JSON.stringify({ file_path: './src/a.ts', old_string: 'two', new_string: 'TWO\nTHREE' }),
+      },
+    ]);
+    expect(sessionDiffs).toHaveLength(1);
+    expect(sessionDiffs[0]!.added).toBe(3);
+    expect(sessionDiffs[0]!.removed).toBe(2);
+
+    const combined = aggregateFileDiffs(sessionDiffs);
+    expect(combined).toHaveLength(1);
+  });
+});
+
+describe('Live turn anti-flicker stability', () => {
+  it('stabilizeEvents ignores volatile cursor/binding ticks when snapshot items are unchanged', () => {
+    const items = [{ id: '1', role: 'user', text: 'hi' }, { id: '2', role: 'assistant', text: 'hello' }];
+    const prev: RemoteEventEnvelope[] = [
+      {
+        cursor: 1,
+        runner_id: 'r1',
+        payload: { type: 'event', event: { kind: 'history/snapshot', binding: { ts: 100 }, raw: { params: { items } } } },
+      },
+    ];
+    const next: RemoteEventEnvelope[] = [
+      {
+        cursor: 99,
+        runner_id: 'r1',
+        payload: { type: 'event', event: { kind: 'history/snapshot', binding: { ts: 200 }, raw: { params: { items: structuredClone(items) } } } },
+      },
+    ];
+    expect(stabilizeEvents(prev, next)).toBe(prev);
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, [])).toBe(true);
+  });
+
+  it('keeps Codex rendering and the selected title while a discovered thread has no binding', () => {
+    const target = { runnerId: 'local', hubSessionId: '00000000-0000-4000-8000-000000000001' };
+    const candidate = {
+      provider: 'codex', providerSessionId: target.hubSessionId, title: '看图', workspacePath: 'project',
+    };
+    const runner: RemoteRunnerInfo = {
+      id: target.runnerId, online: true, hostGeneration: 'g1', workspaces: [], workspaceLabels: {},
+      remoteFsSupported: true, candidates: [candidate],
+    };
+    expect(buildConnectingSessionPlaceholder(target, [runner])).toMatchObject({
+      agent: 'codex', title: '看图', workspacePath: 'project', controlConnected: false,
+    });
+    expect(buildConnectingSessionPlaceholder(target, [{ ...runner, id: 'other' }]).agent).toBe('agenthub');
+    expect(buildConnectingSessionPlaceholder(target, [{ ...runner, candidates: [{ ...candidate, provider: 'claude' }] }]).agent).toBe('agenthub');
+  });
+
+  it('clears a completed preview and ignores a stale running discovery while preserving the other active session', () => {
+    const runner: RemoteRunnerInfo = {
+      id: 'r1',
+      online: true,
+      localDirect: true,
+      hostGeneration: 'g1',
+      workspaces: [],
+      workspaceLabels: {},
+      remoteFsSupported: true,
+      candidates: [
+        {
+          providerSessionId: 'ag_123',
+          workspacePath: 'D:/DemoSpace',
+          title: 'Example-App Simil',
+          provider: 'antigravity',
+          desktopActive: true,
+          executionState: 'idle',
+          lastActivityAtMs: 100,
+        },
+      ],
+    };
+
+    const baseSession: RemoteSessionInfo = {
+      hubSessionId: 'h1',
+      runnerId: 'r1',
+      title: 'Example-App Simil',
+      agent: 'antigravity',
+      workspacePath: 'D:/DemoSpace',
+      executionState: 'idle',
+      controlConnected: false,
+      hostGeneration: 'g1',
+      online: true,
+      providerSessionId: 'ag_123',
+    };
+
+    const enriched = enrichSessionsWithRunners([baseSession], [runner]);
+    expect(enriched[0]!.executionState).toBe('running');
+    expect(enriched[0]!.desktopActive).toBe(true);
+
+    const afterBinding = applyBindingUpdatesToSessions(
+      [...enriched, { ...baseSession, hubSessionId: 'h2', providerSessionId: 'ag_456', executionState: 'running' }],
+      [
+        {
+          runnerId: 'r1',
+          provider: 'antigravity',
+          binding: {
+            hub_session_id: 'h1',
+            provider_session_id: 'ag_123',
+            workspace_path: 'D:/DemoSpace',
+            execution_state: 'completed',
+            control_connected: false,
+          } as Parameters<typeof applyBindingUpdatesToSessions>[1][number]['binding'],
+        },
+      ],
+      [runner],
+      200,
+    );
+    const hydrated = enrichSessionsWithRunners(afterBinding, [runner]);
+    expect(hydrated.map(({ executionState, desktopActive }) => [executionState, desktopActive])).toEqual([
+      ['completed', false], ['running', true],
+    ]);
+    const restarted = { ...runner, candidates: [{ ...runner.candidates[0]!, lastActivityAtMs: 300 }] };
+    expect(enrichSessionsWithRunners(afterBinding, [restarted])[0]?.executionState).toBe('running');
+
+    const settled = { ...runner, candidates: [{ ...runner.candidates[0]!, desktopActive: undefined }] };
+    expect(enrichSessionsWithRunners([{ ...enriched[0]!, bindingStateAtMs: 200 }], [settled])[0]?.executionState).toBe('idle');
+    const newHost = { ...runner, hostGeneration: 'g2', candidates: [] };
+    expect(enrichSessionsWithRunners([
+      { ...enriched[0]!, controlConnected: true, currentTurnId: 'old-turn' },
+    ], [newHost])[0]).toMatchObject({ executionState: 'idle', controlConnected: false, currentTurnId: null, desktopActive: false });
+  });
+
+  it('shows an unowned Codex turn at equal catalog timestamps and preserves a newer binding event', () => {
+    const session: RemoteSessionInfo = {
+      hubSessionId: 'hub', providerSessionId: 'native', runnerId: 'pc', title: 'Desktop', agent: 'codex',
+      executionState: 'idle', controlConnected: false, online: true, hostGeneration: 'g', workspacePath: '.', lastActivityAtMs: 100,
+    };
+    const runner: RemoteRunnerInfo = {
+      id: 'pc', hostGeneration: 'g', online: true, workspaces: [], workspaceLabels: {}, remoteFsSupported: true,
+      candidates: [{ provider: 'codex', providerSessionId: 'native', workspacePath: '.', desktopActive: true, executionState: 'running', lastActivityAtMs: 100 }],
+    };
+    expect(enrichSessionsWithRunners([session], [runner])[0]?.executionState).toBe('running');
+    const idleDetail = { runnerId: 'pc', binding: {
+      hub_session_id: 'hub', provider_session_id: 'native', workspace_path: '.', host_generation: 'g',
+      execution_state: 'idle', control_connected: false, current_turn_id: null,
+    } };
+    const polled = applyBindingUpdatesToSessions([session], [idleDetail], [runner], 200);
+    expect(enrichSessionsWithRunners(polled, [runner])[0]?.executionState).toBe('running');
+    const firstDetail = applyBindingUpdatesToSessions([], [idleDetail], [runner], 200);
+    expect(enrichSessionsWithRunners(firstDetail, [runner])[0]?.executionState).toBe('running');
+    const ended = applyBindingUpdatesToSessions([{ ...session, executionState: 'running' }], [idleDetail], [runner], 200);
+    expect(enrichSessionsWithRunners(ended, [runner])[0]?.executionState).toBe('idle');
+    expect(enrichSessionsWithRunners([{ ...session, executionState: 'completed', bindingStateAtMs: 200 }], [runner])[0]?.executionState).toBe('completed');
+    runner.candidates = [{ ...runner.candidates[0]!, desktopActive: false, executionState: 'idle' }];
+    expect(enrichSessionsWithRunners([{ ...session, executionState: 'running', bindingStateAtMs: 200 }], [runner])[0]?.executionState).toBe('running');
+    expect(enrichSessionsWithRunners([{ ...session, executionState: 'running' }], [runner])[0]?.executionState).toBe('idle');
+  });
+
+  it('refreshes a replaced image even when the attachment count stays the same', () => {
+    const message = (data: string) => ({
+      id: 'image', kind: 'user' as const, text: '看图', images: [{ media_type: 'image/png', data }],
+    });
+    const prev = [message('AQ==')];
+    expect(stabilizeTranscriptItems(prev, [message('AQ==')])).toBe(prev);
+    expect(stabilizeTranscriptItems(prev, [message('Ag==')])).toEqual([message('Ag==')]);
+  });
+
+  it('stabilizeTranscriptItems reuses unchanged item object references', () => {
+    const a = { id: 'm1', kind: 'assistant' as const, text: 'hello' };
+    const b = { id: 'm2', kind: 'tool' as const, text: '', title: 'read_file' };
+    const prev = [a, b];
+    const next = [
+      { id: 'm1', kind: 'assistant' as const, text: 'hello' },
+      { id: 'm2', kind: 'tool' as const, text: '', title: 'read_file' },
+    ];
+    expect(stabilizeTranscriptItems(prev, next)).toBe(prev);
+  });
+});
+
+describe('UI layout & CSS invariants for Images 1-4', () => {
+  const stylesDir = resolve(process.cwd(), 'apps/web/src/styles');
+  const readCss = (name: string) => readFileSync(resolve(stylesDir, name), 'utf8');
+
+  it('removes thick 3px clay left border bar from selected session rows (Image 2)', () => {
+    const ahCss = readCss('agenthub-v263.css');
+    const shellCss = readCss('remote-shell.css');
+    const prodCss = readCss('product-v2.css');
+
+    expect(ahCss).not.toMatch(/\.ah-tree-row\.selected[\s\S]{0,160}border-left/);
+    expect(shellCss).not.toMatch(/\.remote-session\.selected[\s\S]{0,160}border-left/);
+    expect(prodCss).not.toMatch(/\.session-row\.selected[\s\S]{0,160}border-left/);
+  });
+
+  it('enforces anti-wrap on right sidebar primary nav labels (Image 3) & thin arrowless scrollbar (Image 1)', () => {
+    const ctxCss = readCss('context-sidebar.css');
+    expect(ctxCss).toMatch(/\.ctx-nav-left\s*\{[\s\S]*?flex-shrink:\s*0;[\s\S]*?white-space:\s*nowrap;/);
+
+    const tokensCss = readCss('cds-tokens.css');
+    expect(tokensCss).toContain('::-webkit-scrollbar-button');
+    expect(tokensCss).toContain('width: 5px;');
+    expect(tokensCss).toContain('forced-colors: active');
+  });
+
+  it('uses unified fresh 1400ms generic-hold debounce in LiveTurnProgress and keeps all hooks before early return in OsmatContextSidebar', () => {
+    // Specific -> Generic: fresh 1400ms hold even after a long-running (5s+) tool, so inter-tool gaps don't flash
+    // while prolonged thinking transitions cleanly to "正在思考" after 1400ms.
+    expect(computeStatusLabelTransitionDelayMs('正在观察手机屏幕', '正在思考', 5_000)).toBe(1400);
+    expect(computeStatusLabelTransitionDelayMs('正在观察手机屏幕', '本机实时同步中…', 8_000)).toBe(1400);
+    // Generic -> Specific: immediate transition.
+    expect(computeStatusLabelTransitionDelayMs('正在思考', '正在操作手机界面', 100)).toBe(0);
+    // Specific -> Specific: enforce 900ms dwell on rapid bursts, immediate after >= 900ms.
+    expect(computeStatusLabelTransitionDelayMs('正在读取文件', '正在编辑文件', 200)).toBe(700);
+    expect(computeStatusLabelTransitionDelayMs('正在读取文件', '正在编辑文件', 1_200)).toBe(0);
+
+    const liveProgressSrc = readFileSync(
+      resolve(process.cwd(), 'apps/web/src/components/LiveTurnProgress.tsx'),
+      'utf8',
+    );
+    expect(liveProgressSrc).not.toContain('lastSpecificRef');
+
+    const sidebarSrc = readFileSync(
+      resolve(process.cwd(), 'apps/web/src/components/OsmatContextSidebar.tsx'),
+      'utf8',
+    );
+    const earlyReturnIdx = sidebarSrc.indexOf('if (!store.rightSidebarOpen) return null;');
+    expect(earlyReturnIdx).toBeGreaterThan(0);
+    const afterEarlyReturn = sidebarSrc.slice(earlyReturnIdx);
+    expect(afterEarlyReturn).not.toMatch(/\buse(?:Memo|State|Effect|Callback|Ref)\s*\(/);
+  });
+});

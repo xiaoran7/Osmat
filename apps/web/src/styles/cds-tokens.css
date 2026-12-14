@@ -1,0 +1,430 @@
+/* ==========================================================================
+   Osmat — Osmanthus Warm Ivory & Obsidian Charcoal Design Tokens (Claude-Inspired)
+   WCAG AA >= 4.5:1 verified across Light & Dark surfaces. Author: Tanner
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+  interpolate-size: allow-keywords;
+  --remote-measure: 760px;
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--osmat-safe-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--osmat-safe-bottom, 0px));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--osmat-safe-left, 0px));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--osmat-safe-right, 0px));
+  scroll-padding-top: calc(64px + var(--safe-top));
+  scroll-padding-bottom: calc(32px + var(--safe-bottom));
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", Menlo, Consolas, monospace;
+  --mono: var(--font-mono);
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --cds-panel-radius: 16px;
+  --radius-xl: 14px;
+  --radius-2xl: 16px;
+  --cds-radius-composer: 20px;
+  --df-radius-pill: 999px;
+  --radius-card: 16px;
+  --radius-control: 12px;
+  --radius-pill: 999px;
+  --control-h: 42px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spring: linear(0, 0.45 15%, 1.052 38%, 0.988 62%, 1.004 82%, 1);
+  }
+}
+
+/* Light Theme Default: Clean Cool-Neutral Slate & Osmanthus Accent (Unified across Solid, Pure Blank & Glass) */
+:root,
+:root[data-theme="light"] {
+  --cds-surface-0: #eef2f7;
+  --cds-surface-1: #f7f9fc;
+  --cds-surface-2: #ffffff;
+  --cds-surface-3: #ffffff;
+  --cds-surface-popover: #ffffff;
+
+  --cds-clay: #b8591e;
+  --cds-clay-ink: #9e4812;
+  --cds-clay-hover: #9f4a16;
+  --cds-on-clay: #ffffff;
+  --cds-clay-light: #faefe3;
+  --cds-clay-soft: rgba(184, 89, 30, 0.12);
+
+  --cds-alpha-0: rgba(18, 24, 33, 0);
+  --cds-alpha-1: rgba(18, 24, 33, 0.048);
+  --cds-alpha-2: rgba(18, 24, 33, 0.095);
+  --cds-alpha-3: rgba(18, 24, 33, 0.18);
+  --cds-border: rgba(148, 163, 184, 0.30);
+  --cds-border-strong: rgba(100, 116, 139, 0.42);
+
+  --cds-text-primary: #121821;
+  --cds-text-secondary: #333e4f;
+  --cds-text-muted: #556275;
+
+  --remote-bg: #f7f9fc;
+  --remote-sidebar: #eef2f7;
+  --remote-surface: #ffffff;
+  --remote-card: #ffffff;
+  --remote-chip: #e8edf5;
+  --remote-accent: #b8591e;
+  --accent-primary: #b8591e;
+  --remote-surface-strong: #e8edf5;
+  --remote-raised: #ffffff;
+  --remote-hover: rgba(18, 24, 33, 0.048);
+  --remote-selected: rgba(184, 89, 30, 0.12);
+  --remote-line: rgba(148, 163, 184, 0.30);
+  --remote-line-strong: rgba(100, 116, 139, 0.42);
+  --remote-ink: #121821;
+  --remote-secondary: #333e4f;
+  --remote-muted: #556275;
+  --remote-terracotta: #b8591e;
+  --remote-terracotta-hover: #9f4a16;
+  --remote-terracotta-soft: rgba(184, 89, 30, 0.12);
+  --remote-user-msg-bg: #f9efe5;
+  --remote-user-msg-border: #ead2ba;
+  --remote-code-bg: #f1f5f9;
+  --remote-composer-bg: rgba(255, 255, 255, 0.98);
+  --remote-composer-border: rgba(148, 163, 184, 0.36);
+
+  --remote-blue: #b8591e;
+  --remote-green: #227a52;
+  --remote-amber: #b45309;
+  --remote-red: #c93b44;
+  --warn-ink: #b45309;
+  --warn-tint: rgba(217, 119, 6, 0.13);
+
+  --cds-shadow-sm: 0 2px 10px -2px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --cds-shadow-md: 0 6px 22px -4px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --cds-shadow-lg: 0 14px 36px -6px rgba(15, 23, 42, 0.12);
+  --cds-shadow-popover: 0 12px 32px -4px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.05);
+  --cds-shadow-composer: 0 6px 24px -6px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --cds-shadow-composer-hover: 0 8px 28px -6px rgba(15, 23, 42, 0.11);
+  --cds-shadow-composer-focus: 0 10px 30px -6px rgba(15, 23, 42, 0.12), 0 0 0 3px color-mix(in oklab, var(--cds-clay) 16%, transparent);
+  --remote-modal-shadow: 0 20px 60px rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb: #6d7c90;
+  --scrollbar-track: transparent;
+
+  /* Legacy bridge variable aliases so zero inner cards break */
+  --bg-canvas: var(--remote-bg);
+  --bg-sidebar: var(--remote-sidebar);
+  --bg-card: var(--remote-surface);
+  --bg-elevated: var(--remote-surface);
+  --bg-subtle: var(--remote-surface-strong);
+  --bg-hover: var(--remote-hover);
+  --bg-composer: var(--remote-composer-bg);
+  --ink-primary: var(--remote-ink);
+  --ink-secondary: var(--remote-secondary);
+  --ink-muted: var(--remote-muted);
+  --accent-osmanthus: var(--cds-clay);
+  --border-hairline: var(--remote-line);
+  --border-subtle: var(--remote-line);
+  --border-strong: var(--remote-line-strong);
+  --gold-fill: var(--cds-clay);
+  --gold-ink: var(--cds-clay-ink);
+  --gold-on-fill: var(--cds-on-clay);
+  --gold-tint: var(--cds-clay-soft);
+  --gold-border: color-mix(in oklab, var(--cds-clay) 30%, transparent);
+  --indigo-ink: var(--cds-clay-ink);
+  --indigo-tint: var(--cds-clay-soft);
+  --indigo-border: color-mix(in oklab, var(--cds-clay) 26%, transparent);
+  --ok-ink: var(--remote-green);
+  --ok-tint: rgba(44, 122, 82, 0.11);
+  --danger-ink: var(--remote-red);
+  --danger-tint: rgba(201, 66, 75, 0.1);
+  --danger-border: rgba(201, 66, 75, 0.28);
+  --shadow-card: var(--cds-shadow-sm);
+  --shadow-float: var(--cds-shadow-lg);
+}
+
+:root[data-theme="light"],
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+/* Dark Theme: Deep Slate Night & Golden Osmanthus (Unified across Solid, Pure Blank & Glass) */
+:root[data-theme="dark"],
+[data-theme="dark"] {
+  color-scheme: dark;
+  --cds-surface-0: #0a0d15;
+  --cds-surface-1: #0e121b;
+  --cds-surface-2: #161c29;
+  --cds-surface-3: #1c2434;
+  --cds-surface-popover: #19202e;
+
+  --cds-clay: #e08b52;
+  --cds-clay-ink: #f2ae72;
+  --cds-clay-hover: #ea9d64;
+  --cds-on-clay: #0b1410;
+  --cds-clay-light: #2b2016;
+  --cds-clay-soft: rgba(224, 139, 82, 0.17);
+
+  --cds-alpha-0: rgba(248, 250, 252, 0);
+  --cds-alpha-1: rgba(248, 250, 252, 0.055);
+  --cds-alpha-2: rgba(248, 250, 252, 0.11);
+  --cds-alpha-3: rgba(248, 250, 252, 0.19);
+  --cds-border: rgba(148, 163, 184, 0.18);
+  --cds-border-strong: rgba(148, 163, 184, 0.30);
+
+  --cds-text-primary: #f8fafc;
+  --cds-text-secondary: #d5dfee;
+  --cds-text-muted: #94a3b8;
+
+  --remote-bg: #0e121b;
+  --remote-sidebar: #0a0d15;
+  --remote-surface: #161c29;
+  --remote-card: #161c29;
+  --remote-chip: #1e2637;
+  --remote-accent: #e08b52;
+  --accent-primary: #e08b52;
+  --remote-surface-strong: #1e2637;
+  --remote-raised: #1c2434;
+  --remote-hover: rgba(248, 250, 252, 0.06);
+  --remote-selected: rgba(224, 139, 82, 0.17);
+  --remote-line: rgba(148, 163, 184, 0.18);
+  --remote-line-strong: rgba(148, 163, 184, 0.30);
+  --remote-ink: #f8fafc;
+  --remote-secondary: #d5dfee;
+  --remote-muted: #94a3b8;
+  --remote-terracotta: #e08b52;
+  --remote-terracotta-hover: #ea9d64;
+  --remote-terracotta-soft: rgba(224, 139, 82, 0.17);
+  --remote-user-msg-bg: #292018;
+  --remote-user-msg-border: #4a3726;
+  --remote-code-bg: #0c1018;
+  --remote-composer-bg: #151b28;
+  --remote-composer-border: rgba(148, 163, 184, 0.24);
+
+  --remote-blue: #e08b52;
+  --remote-green: #6ee7a8;
+  --remote-amber: #fbbf24;
+  --remote-red: #ff8c91;
+  --warn-ink: #fbbf24;
+  --warn-tint: rgba(251, 191, 36, 0.16);
+
+  --cds-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.36);
+  --cds-shadow-md: 0 6px 22px -2px rgba(0, 0, 0, 0.48);
+  --cds-shadow-lg: 0 14px 36px -4px rgba(0, 0, 0, 0.62);
+  --cds-shadow-popover: 0 14px 34px rgba(0, 0, 0, 0.62), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --cds-shadow-composer: 0 6px 22px rgba(0, 0, 0, 0.44);
+  --cds-shadow-composer-hover: 0 8px 26px rgba(0, 0, 0, 0.54);
+  --cds-shadow-composer-focus: 0 8px 28px rgba(0, 0, 0, 0.6), 0 0 0 3px color-mix(in oklab, var(--cds-clay) 22%, transparent);
+  --remote-modal-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+  --scrollbar-thumb: #6f8099;
+  --scrollbar-track: transparent;
+  --gold-border: color-mix(in oklab, var(--cds-clay) 32%, transparent);
+  --indigo-border: color-mix(in oklab, var(--cds-clay) 28%, transparent);
+  --ok-tint: rgba(110, 231, 168, 0.14);
+  --danger-tint: rgba(255, 118, 124, 0.15);
+  --danger-border: rgba(255, 138, 143, 0.34);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+/* Scrollbar styling:
+   - Firefox uses standard `scrollbar-width: thin` + `scrollbar-color`.
+   - Chromium / WebView2 / Safari use sleek 5px arrowless `::-webkit-scrollbar` thumbs
+     (because Chromium 121+ on Windows paints thick native arrow buttons whenever `scrollbar-color`/`scrollbar-width` is non-auto).
+   - High-contrast (`forced-colors: active`) always preserves OS system scrollbars. */
+:root {
+  accent-color: var(--cds-clay);
+}
+
+@supports (-moz-appearance: none) {
+  :root,
+  .remote-session-tree,
+  .remote-scroll-area,
+  .ah-stage-scroll,
+  .ctx-sidebar-body,
+  .settings-md-detail,
+  .product-subpage,
+  .mp-stage-scroll,
+  .remote-modal-body,
+  .terminal-output,
+  .ah-diff-viewer,
+  .ctx-diff-pre,
+  .ctx-file-preview,
+  textarea {
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    scrollbar-width: thin;
+  }
+}
+
+@supports not (-moz-appearance: none) {
+  ::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--remote-secondary);
+  }
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  .remote-session-tree,
+  .remote-scroll-area,
+  .ah-stage-scroll,
+  .ctx-sidebar-body,
+  .settings-md-detail,
+  .product-subpage,
+  .mp-stage-scroll,
+  .remote-modal-body,
+  .terminal-output,
+  textarea {
+    scrollbar-color: auto;
+    scrollbar-width: auto;
+  }
+}
+
+@media (max-width: 700px), (pointer: coarse) {
+  :root, .remote-scroll-area, .remote-session-tree, .product-subpage, .terminal-output {
+    scrollbar-gutter: auto !important;
+    scrollbar-width: none;
+  }
+  *::-webkit-scrollbar {
+    width: 0 !important;
+    height: 0 !important;
+    display: none;
+  }
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where(button, a, summary, [role="button"], [role="tab"], [role="switch"], [role="radio"]) {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  background-color: var(--remote-bg);
+  font-size: calc(100% * var(--osmat-font-scale, 1));
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  background-color: var(--remote-bg);
+  color: var(--remote-ink);
+  font-family: var(--font-sans);
+  font-size: 0.96875rem;
+  font-weight: 400;
+  line-height: 1.66;
+  font-optical-sizing: auto;
+  font-kerning: normal;
+  text-rendering: auto;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+:where(h1, h2, h3) { text-wrap: balance; }
+:where(.card-desc, .muted-text) { text-wrap: pretty; }
+:where(a, button, summary, [tabindex]):focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+
+code, pre, .mono { font-family: var(--font-mono); }
+strong, b { font-weight: 600; }
+.tabular { font-variant-numeric: tabular-nums lining-nums; }
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* CDS Thinking Accordion */
+.cds-thinking {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  font-size: 13.5px;
+  margin: 4px 0 8px;
+  overflow: visible;
+}
+.cds-thinking-header { display: flex; align-items: center; gap: 8px; padding: 2px 0; user-select: none; }
+.cds-thinking-toggle {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 0;
+  border: 0; background: transparent; color: var(--cds-text-muted); font: inherit; font-weight: 500;
+  text-align: left; cursor: pointer;
+}
+.cds-thinking-toggle:hover { color: var(--cds-text-primary); }
+.cds-thinking-toggle:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; border-radius: 6px; }
+.cds-thinking-title { color: inherit; font-size: 13.5px; font-weight: 500; letter-spacing: 0.01em; }
+.cds-thinking-copy {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--cds-text-muted); font-size: 11.5px; font-weight: 500; cursor: pointer;
+}
+.cds-thinking-copy:hover { background: var(--remote-hover); color: var(--cds-text-primary); }
+.cds-thinking-copied { display: inline-flex; align-items: center; gap: 4px; color: var(--remote-green); font-weight: 600; }
+.cds-thinking-chevron {
+  display: inline-flex; align-items: center; color: var(--cds-text-muted);
+  transition: transform 0.16s var(--ease-out);
+}
+.cds-thinking-chevron.open { transform: rotate(90deg); }
+.cds-thinking-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.2s var(--ease-out); }
+.cds-thinking-body.open { grid-template-rows: 1fr; }
+.cds-thinking-body-inner { min-height: 0; overflow: hidden; }
+.cds-thinking-text {
+  background: transparent; border-left: 1.5px solid var(--remote-line-strong); color: var(--cds-text-secondary);
+  font-family: var(--font-sans); font-size: 12.5px; line-height: 1.65;
+  margin: 4px 0 2px 2px; padding: 4px 0 4px 12px; white-space: pre-wrap; overflow-wrap: break-word;
+}
+
+@keyframes message-fade-up {
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html, body, * {
+    scroll-behavior: auto !important;
+  }
+}

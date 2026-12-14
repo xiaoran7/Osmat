@@ -1,0 +1,738 @@
+/**
+ * Osmat v2.5.2 — Built-in Dovet Cross-Device Stage, Picker & Native Dialog Styles (`dovet-stage.css`).
+ * Follows `ui-design` (16 rules), `product-typography`, and `modern-web-guidance`
+ * (`light-dismiss-a-dialog`, `interactions-in-complex-layouts`).
+ * Author: Tanner
+ */
+
+.dovet-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Left Channel Rail */
+.dovet-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-surface) 92%, transparent);
+}
+
+:root[data-glass-active="true"] .dovet-rail {
+  background: var(--glass-well-bg);
+  border-right-color: var(--glass-border);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.dovet-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 12px 12px 14px;
+  border-bottom: 1px solid var(--remote-line);
+  flex-shrink: 0;
+}
+
+.dovet-rail-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--remote-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.dovet-rail-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.dovet-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(in oklab, var(--remote-ink) 6%, transparent);
+  color: var(--remote-secondary);
+}
+
+.dovet-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--remote-muted);
+}
+
+.dovet-live-pill.is-live,
+.dovet-live-pill.is-poll {
+  background: var(--ok-tint);
+  color: var(--remote-green);
+}
+
+.dovet-live-pill.is-live .dovet-live-dot,
+.dovet-live-pill.is-poll .dovet-live-dot {
+  background: var(--remote-green);
+}
+
+.dovet-live-pill.is-reconnecting {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.dovet-live-pill.is-error {
+  color: var(--danger-ink);
+  background: color-mix(in oklab, var(--danger-ink) 12%, transparent);
+}
+
+.dovet-channel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 8px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+.dovet-channel-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 12px;
+  transition: background-color 160ms ease;
+}
+
+.dovet-channel-item:hover {
+  background: color-mix(in oklab, var(--remote-ink) 5%, transparent);
+}
+
+.dovet-channel-item.active {
+  background: color-mix(in oklab, var(--remote-accent) 13%, var(--remote-surface));
+}
+
+.dovet-channel-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--remote-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.dovet-channel-accent {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--remote-accent);
+}
+
+.dovet-channel-accent.is-blue { background: #3b82f6; }
+.dovet-channel-accent.is-osmanthus { background: #c68b2c; }
+.dovet-channel-accent.is-emerald { background: #10b981; }
+.dovet-channel-accent.is-violet { background: #8b5cf6; }
+.dovet-channel-accent.is-amber { background: #f59e0b; }
+
+.dovet-channel-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.dovet-channel-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--remote-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dovet-channel-item.active .dovet-channel-title {
+  font-weight: 600;
+}
+
+.dovet-channel-sub {
+  font-size: 12px;
+  color: var(--remote-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dovet-unread-badge {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--remote-accent);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.dovet-channel-del {
+  width: 32px;
+  height: 32px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--remote-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.dovet-channel-item:hover .dovet-channel-del,
+.dovet-channel-del:focus-visible {
+  opacity: 1;
+}
+
+.dovet-channel-del:hover {
+  color: var(--danger-ink);
+  background: color-mix(in oklab, var(--danger-ink) 10%, transparent);
+}
+
+/* Main Column */
+.dovet-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.dovet-column-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--remote-line);
+  flex-shrink: 0;
+  background: color-mix(in oklab, var(--remote-surface) 90%, transparent);
+}
+
+:root[data-glass-active="true"] .dovet-column-head {
+  background: var(--glass-well-bg);
+  border-bottom-color: var(--glass-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.dovet-column-title-wrap {
+  min-width: 0;
+}
+
+.dovet-column-title-wrap h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--remote-ink);
+}
+
+.dovet-column-title-wrap p {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--remote-secondary);
+}
+
+.dovet-column-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dovet-search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-surface) 94%, transparent);
+  color: var(--remote-secondary);
+  transition: border-color 150ms ease;
+}
+
+.dovet-search-box:focus-within {
+  border-color: var(--remote-accent);
+}
+
+.dovet-search-box input {
+  width: 170px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 13px;
+}
+
+/* Message Stream */
+.dovet-stream {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 18px 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.dovet-load-more {
+  display: flex;
+  justify-content: center;
+  padding-bottom: 4px;
+}
+
+.dovet-msg-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-surface) 94%, transparent);
+  box-shadow: 0 4px 18px -4px rgba(15, 23, 42, 0.05);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 108px;
+}
+
+@supports not (content-visibility: auto) {
+  .dovet-msg-card {
+    contain: layout style paint;
+  }
+}
+
+:root[data-glass-active="true"] .dovet-msg-card {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: var(--glass-border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+:root[data-glass-active="true"][data-theme="dark"] .dovet-msg-card {
+  background: rgba(22, 26, 24, 0.90);
+}
+
+.dovet-msg-card.is-self {
+  border-color: color-mix(in oklab, var(--remote-accent) 32%, var(--remote-line));
+}
+
+.dovet-msg-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dovet-sender-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.dovet-sender-pill.is-osmanthus { background: rgba(198, 139, 44, 0.16); color: #9a6510; }
+.dovet-sender-pill.is-blue { background: rgba(59, 130, 246, 0.14); color: #1d4ed8; }
+.dovet-sender-pill.is-emerald { background: rgba(16, 185, 129, 0.14); color: #047857; }
+.dovet-sender-pill.is-violet { background: rgba(139, 92, 246, 0.14); color: #6d28d9; }
+.dovet-sender-pill.is-slate { background: color-mix(in oklab, var(--remote-ink) 8%, transparent); color: var(--remote-secondary); }
+
+:root[data-theme="dark"] .dovet-sender-pill.is-osmanthus { color: #f3c46b; }
+:root[data-theme="dark"] .dovet-sender-pill.is-blue { color: #93c5fd; }
+:root[data-theme="dark"] .dovet-sender-pill.is-emerald { color: #6ee7b7; }
+:root[data-theme="dark"] .dovet-sender-pill.is-violet { color: #c4b5fd; }
+
+.dovet-meta-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: color-mix(in oklab, var(--remote-accent) 12%, transparent);
+  color: var(--remote-ink);
+}
+
+.dovet-meta-chip.is-muted {
+  background: color-mix(in oklab, var(--remote-ink) 6%, transparent);
+  color: var(--remote-secondary);
+}
+
+.dovet-msg-time {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--remote-muted);
+}
+
+.dovet-msg-text {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--remote-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dovet-file-body {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.dovet-thumb-btn {
+  padding: 0;
+  border: 1px solid var(--remote-line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--remote-ink) 4%, transparent);
+  cursor: zoom-in;
+  max-width: 240px;
+  max-height: 168px;
+  display: inline-flex;
+}
+
+.dovet-thumb-btn img {
+  display: block;
+  max-width: 240px;
+  max-height: 168px;
+  object-fit: cover;
+}
+
+.dovet-file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.dovet-file-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--remote-ink);
+  word-break: break-all;
+}
+
+.dovet-file-size {
+  font-size: 12.5px;
+  color: var(--remote-secondary);
+}
+
+.dovet-msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.dovet-act-btn {
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-surface) 96%, transparent);
+  color: var(--remote-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: transform 140ms ease, border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.dovet-act-btn:hover:not(:disabled) {
+  color: var(--remote-ink);
+  border-color: color-mix(in oklab, var(--remote-ink) 26%, transparent);
+  transform: translateY(-1px);
+}
+
+.dovet-act-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.dovet-act-btn.is-primary {
+  border-color: color-mix(in oklab, var(--remote-accent) 40%, transparent);
+  background: color-mix(in oklab, var(--remote-accent) 12%, var(--remote-surface));
+  color: var(--remote-ink);
+}
+
+.dovet-act-btn.is-danger {
+  margin-left: auto;
+  border-color: transparent;
+  background: transparent;
+  color: var(--remote-muted);
+}
+
+.dovet-act-btn.is-danger:hover {
+  color: var(--danger-ink);
+  background: color-mix(in oklab, var(--danger-ink) 10%, transparent);
+  border-color: color-mix(in oklab, var(--danger-ink) 24%, transparent);
+}
+
+/* Empty & Skeleton */
+.dovet-empty {
+  margin: auto;
+  max-width: 440px;
+  text-align: center;
+  padding: 36px 24px;
+  border-radius: 20px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-surface) 92%, transparent);
+}
+
+.dovet-empty-mark {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 14px;
+  border-radius: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in oklab, var(--remote-accent) 14%, transparent);
+  color: var(--remote-accent);
+}
+
+.dovet-empty h3 {
+  margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--remote-ink);
+}
+
+.dovet-empty p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--remote-secondary);
+}
+
+.dovet-skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dovet-skeleton-card {
+  height: 112px;
+  border-radius: 16px;
+  background: linear-gradient(90deg, rgba(148, 163, 184, 0.12) 25%, rgba(148, 163, 184, 0.24) 50%, rgba(148, 163, 184, 0.12) 75%);
+  background-size: 200% 100%;
+  animation: dovetShimmer 1.6s ease-in-out infinite;
+}
+
+.dovet-skeleton-card.is-short { height: 82px; }
+
+@keyframes dovetShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* Composer */
+.dovet-composer {
+  flex-shrink: 0;
+  width: calc(100% - 32px);
+  max-width: 820px;
+  margin: 0 auto 16px;
+  padding: 8px 10px;
+  border-radius: 16px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-surface) 95%, transparent);
+  box-shadow: 0 6px 24px -6px rgba(15, 23, 42, 0.08);
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  transition: border-color 150ms ease;
+}
+
+.dovet-composer:focus-within {
+  border-color: var(--remote-accent);
+}
+
+.dovet-composer textarea {
+  flex: 1 1 auto;
+  min-height: 40px;
+  max-height: 140px;
+  padding: 9px 4px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--remote-ink);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.dovet-attach-btn,
+.dovet-send-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 140ms ease, background-color 140ms ease, opacity 140ms ease;
+}
+
+.dovet-attach-btn {
+  background: color-mix(in oklab, var(--remote-ink) 6%, transparent);
+  color: var(--remote-ink);
+}
+
+.dovet-send-btn {
+  background: var(--remote-accent);
+  color: #ffffff;
+}
+
+.dovet-send-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.dovet-attach-btn:active,
+.dovet-send-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* Drop Overlay */
+.dovet-drop-overlay {
+  position: absolute;
+  inset: 14px;
+  z-index: 20;
+  border-radius: 20px;
+  border: 2px dashed var(--remote-accent);
+  background: color-mix(in oklab, var(--remote-surface) 84%, transparent);
+  backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.dovet-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--remote-ink);
+  text-align: center;
+}
+
+.dovet-drop-card span {
+  font-size: 13px;
+  color: var(--remote-secondary);
+}
+
+/* Mobile Responsive Layout */
+@media (max-width: 760px) {
+  .dovet-stage {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .dovet-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--remote-line);
+  }
+
+  .dovet-rail-head {
+    padding: 8px 12px;
+  }
+
+  .dovet-channel-list {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    touch-action: pan-x pan-y;
+    padding: 6px 10px 8px;
+    gap: 6px;
+  }
+  .dovet-channel-list::-webkit-scrollbar { display: none; }
+
+  .dovet-channel-item {
+    flex-shrink: 0;
+  }
+
+  .dovet-channel-btn {
+    min-height: 40px;
+    padding: 6px 12px;
+  }
+
+  .dovet-column-head {
+    padding: 10px 14px;
+  }
+
+  .dovet-search-box input {
+    width: 112px;
+  }
+
+  .dovet-stream {
+    padding: 12px 14px 18px;
+  }
+
+  .dovet-composer {
+    width: calc(100% - 20px);
+    margin-bottom: 10px;
+  }
+
+  .dovet-field-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dovet-skeleton-card { animation: none; }
+  .dovet-act-btn,
+  .dovet-attach-btn,
+  .dovet-send-btn { transition: none; }
+}

@@ -1,0 +1,233 @@
+/**
+ * Git & Filesystem Helpers + SQLite Row Codecs for WorktreeSlotManager (`worktree-git-helpers.ts`).
+ * Author: Tanner
+ */
+import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import type { WorktreeSlotRecord, WorktreeSlotStatus } from '@osmat/protocol';
+import { normalizeCollabRelPath } from '@osmat/harness';
+
+const DEFAULT_INCLUDE_FILES = ['.env', '.env.local'];
+const MAX_INCLUDE_FILE_BYTES = 2 * 1024 * 1024;
+
+export interface GitExecResult {
+  ok: boolean;
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export function execGit(cwd: string, args: string[], timeoutMs = 20_000): Promise<GitExecResult> {
+  return new Promise((done) => {
+    execFile(
+      'git',
+      args,
+      { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        if (!err) {
+          done({ ok: true, code: 0, stdout: outStr, stderr: errStr });
+          return;
+        }
+        const code = typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code: number }).code) : 1;
+        done({ ok: false, code, stdout: outStr, stderr: errStr || err.message });
+      },
+    );
+  });
+}
+
+export function sha256FileSafe(filePath: string): string | null {
+  try {
+    if (!existsSync(filePath) || !statSync(filePath).isFile()) return null;
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+export function safeUnlinkJunctionOrSymlink(targetPath: string): void {
+  try {
+    if (!existsSync(targetPath)) return;
+    const lst = lstatSync(targetPath);
+    if (!lst.isSymbolicLink()) return;
+    try {
+      unlinkSync(targetPath);
+    } catch {
+      rmdirSync(targetPath);
+    }
+  } catch { /* ignore */ }
+}
+
+export function parsePorcelainPaths(raw: string): string[] {
+  const out = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    let filePart = line.slice(3).trim();
+    const arrow = filePart.indexOf(' -> ');
+    if (arrow !== -1) filePart = filePart.slice(arrow + 4).trim();
+    if (filePart.startsWith('"') && filePart.endsWith('"')) filePart = filePart.slice(1, -1);
+    const norm = normalizeCollabRelPath(filePart);
+    if (norm) out.add(norm);
+  }
+  return Array.from(out);
+}
+
+export function parseNumstatTotals(raw: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [a, d] = line.split('\t');
+    const addN = Number.parseInt(a ?? '', 10);
+    const delN = Number.parseInt(d ?? '', 10);
+    if (Number.isFinite(addN)) additions += addN;
+    if (Number.isFinite(delN)) deletions += delN;
+  }
+  return { additions, deletions };
+}
+
+export function sanitizeBranchSlug(raw: string): string {
+  const ascii = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  return ascii || 'task';
+}
+
+export function copyWorktreeIncludes(mainRepoPath: string, worktreePath: string): string[] {
+  const includeFile = join(mainRepoPath, '.worktreeinclude');
+  let candidates: string[] = [...DEFAULT_INCLUDE_FILES];
+  if (existsSync(includeFile)) {
+    try {
+      const raw = readFileSync(includeFile, 'utf8');
+      const custom = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('#'));
+      if (custom.length > 0) candidates = custom;
+    } catch { /* fallback */ }
+  }
+  const copied: string[] = [];
+  for (const relRaw of candidates) {
+    const cleanRel = normalizeCollabRelPath(relRaw);
+    if (!cleanRel || cleanRel.includes('..') || cleanRel.startsWith('.git/') || cleanRel === '.git' || isAbsolute(cleanRel)) {
+      continue;
+    }
+    const src = resolve(mainRepoPath, cleanRel);
+    const relCheck = relative(mainRepoPath, src);
+    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) continue;
+    if (!existsSync(src)) continue;
+    try {
+      const lst = lstatSync(src);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
+      const dst = resolve(worktreePath, cleanRel);
+      if (existsSync(dst)) continue;
+      mkdirSync(dirname(dst), { recursive: true });
+      copyFileSync(src, dst);
+      copied.push(cleanRel);
+    } catch { /* ignore individual copy error */ }
+  }
+  return copied;
+}
+
+export function tryLinkNodeModules(mainRepoPath: string, worktreePath: string): boolean {
+  const mainNm = join(mainRepoPath, 'node_modules');
+  const slotNm = join(worktreePath, 'node_modules');
+  if (!existsSync(mainNm) || existsSync(slotNm)) return false;
+  try {
+    if (!statSync(mainNm).isDirectory()) return false;
+    for (const lockName of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']) {
+      const mainHash = sha256FileSafe(join(mainRepoPath, lockName));
+      const slotHash = sha256FileSafe(join(worktreePath, lockName));
+      if (mainHash && slotHash && mainHash !== slotHash) return false;
+    }
+    symlinkSync(mainNm, slotNm, process.platform === 'win32' ? 'junction' : 'dir');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const SLOTS_DDL_SQL = `
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA busy_timeout = 5000;
+
+  CREATE TABLE IF NOT EXISTS worktree_slots (
+    slot_id TEXT PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    main_repo_path TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    task_title TEXT NOT NULL,
+    intent_summary TEXT NOT NULL,
+    owner_run_id TEXT,
+    owner_session_id TEXT,
+    agent_id TEXT,
+    status TEXT NOT NULL,
+    port_offset INTEGER NOT NULL DEFAULT 10,
+    linked_node_modules INTEGER NOT NULL DEFAULT 0,
+    copied_includes_json TEXT NOT NULL DEFAULT '[]',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    additions INTEGER NOT NULL DEFAULT 0,
+    deletions INTEGER NOT NULL DEFAULT 0,
+    conflict_files_json TEXT NOT NULL DEFAULT '[]',
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_worktree_slots_repo ON worktree_slots(repo_key, status, created_at DESC);
+`;
+
+function parseStrArray(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
+  const conflictFiles = parseStrArray(row.conflict_files_json);
+  return {
+    slotId: String(row.slot_id),
+    repoKey: String(row.repo_key),
+    mainRepoPath: String(row.main_repo_path),
+    worktreePath: String(row.worktree_path),
+    branchName: String(row.branch_name),
+    baseBranch: String(row.base_branch),
+    taskTitle: String(row.task_title),
+    intentSummary: String(row.intent_summary),
+    ...(typeof row.owner_run_id === 'string' && row.owner_run_id ? { ownerRunId: row.owner_run_id } : {}),
+    ...(typeof row.owner_session_id === 'string' && row.owner_session_id ? { ownerSessionId: row.owner_session_id } : {}),
+    ...(typeof row.agent_id === 'string' && row.agent_id ? { agentId: row.agent_id } : {}),
+    status: String(row.status) as WorktreeSlotStatus,
+    portOffset: Number(row.port_offset ?? 10),
+    linkedNodeModules: Number(row.linked_node_modules ?? 0) === 1,
+    copiedIncludes: parseStrArray(row.copied_includes_json),
+    changedFiles: parseStrArray(row.changed_files_json),
+    additions: Number(row.additions ?? 0),
+    deletions: Number(row.deletions ?? 0),
+    ...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+    ...(typeof row.last_error === 'string' && row.last_error ? { lastError: row.last_error } : {}),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}

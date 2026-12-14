@@ -1,0 +1,310 @@
+/**
+ * Osmat v2.6.3 — AgentHub Latest Tool Card, Diff Viewer & Sanitized Summaries (`AgentHubToolCard.tsx`).
+ * Direct faithful port of AgentHub Web v2.8.67 `RemoteToolCard.tsx`:
+ * - Suppresses `[local_path_redacted]` raw JSON noise in headers (`isRedactedPathOnly`, `readableRemoteText`).
+ * - Parses unified diffs with colored `+` / `-` lines and `+N / -M` badges (`parseDiffStats`).
+ * - Parses structured question payloads (`AskUserQuestion`) cleanly.
+ * Author: Tanner
+ */
+import { memo, useMemo, useState } from 'react';
+import type { ConversationItem } from '../lib/agenthubRemoteFold';
+import {
+  extractAllToolDiffs,
+  parseAllUnifiedDiffs,
+  type ParsedDiffStats,
+} from '../lib/universalDiffParser';
+import {
+  IconCheck,
+  IconChevronRight,
+  IconCodeLab,
+  IconCopy,
+  IconFileText,
+  IconSearch,
+  IconTerminal,
+} from './Icons';
+import { UnifiedDiffViewer } from './UnifiedDiffViewer';
+
+export type { ParsedDiffStats };
+
+export interface ExtractedToolDiff {
+  stats: ParsedDiffStats;
+  all: ParsedDiffStats[];
+  source: 'diff' | 'rawInput' | 'command' | 'output' | 'text';
+}
+
+const REDACTED_TOKEN_RE = /\[local_path_redacted\]/gi;
+
+export function isRedactedPathOnly(raw: string | undefined): boolean {
+  const s = (raw ?? '').trim();
+  if (!s) return true;
+  const stripped = s
+    .replace(REDACTED_TOKEN_RE, '')
+    .replace(/[{}"',:[\]\s\\/-]+/g, '')
+    .replace(/\b(?:path|file_path|file|filepath|target|cwd|directory|dir|startline|endline|limit|offset)\b/gi, '')
+    .replace(/\d+/g, '');
+  return stripped.length === 0;
+}
+
+export function readableRemoteText(raw: string | undefined): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      const obj = JSON.parse(s) as Record<string, unknown>;
+      const parts: string[] = [];
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === null || v === undefined) continue;
+        if (k === 'steps' && Array.isArray(v) && v.length > 0) {
+          const steps = v as Array<{ title?: unknown; status?: unknown }>;
+          const doneCount = steps.filter((st) => st?.status === 'done' || st?.status === 'completed').length;
+          const active = steps.find((st) => st?.status === 'in_progress') ?? steps.at(-1);
+          const activeTitle = typeof active?.title === 'string' ? active.title.trim() : '';
+          parts.push(activeTitle ? `${activeTitle} (${doneCount}/${steps.length})` : `${doneCount}/${steps.length} steps`);
+          continue;
+        }
+        const valStr = typeof v === 'string' ? v.trim() : JSON.stringify(v);
+        if (!valStr || valStr === '[local_path_redacted]') continue;
+        if (/^(?:path|file_path|filepath)$/i.test(k) && valStr.includes('[local_path_redacted]')) continue;
+        parts.push(typeof v === 'string' ? valStr : `${k}: ${valStr}`);
+      }
+      if (parts.length > 0) return parts.join(' · ').slice(0, 140);
+      return '';
+    } catch {
+      // Fall through to plain sanitization
+    }
+  }
+  const cleaned = s.replace(REDACTED_TOKEN_RE, '').replace(/\s+/g, ' ').trim();
+  return cleaned;
+}
+
+export function parseDiffStats(raw: string | undefined, fallbackTitle = ''): ParsedDiffStats | null {
+  const all = parseAllUnifiedDiffs(raw, fallbackTitle);
+  return all[0] ?? null;
+}
+
+export function extractToolDiffStats(item: ConversationItem & { diff?: string }): ExtractedToolDiff | null {
+  const extracted = extractAllToolDiffs(item);
+  if (!extracted || extracted.diffs.length === 0) return null;
+  return {
+    stats: extracted.diffs[0]!,
+    all: extracted.diffs,
+    source: extracted.source,
+  };
+}
+
+function resolveToolIcon(title: string) {
+  const lower = title.toLowerCase();
+  if (/read|view|open|file|write|edit|patch|replace/.test(lower)) return <IconFileText size={13} />;
+  if (/search|grep|find|glob|list/.test(lower)) return <IconSearch size={13} />;
+  if (/bash|shell|command|exec|run|terminal/.test(lower)) return <IconTerminal size={13} />;
+  return <IconCodeLab size={13} />;
+}
+
+export function formatFriendlyToolLabel(rawLabel: string, isEn: boolean): string {
+  const clean = rawLabel.trim();
+  const key = clean.toLowerCase().replace(/[\s-]+/g, '_');
+  if (/^(run_command|bash|shell|exec|exec_command|terminal|cmd|powershell)$/.test(key)) {
+    return isEn ? 'Run' : '命令';
+  }
+  if (/^(read_file|view_file|open_file|read|cat)$/.test(key)) {
+    return isEn ? 'Read' : '读取';
+  }
+  if (/^(edit_file|replace_file_content|multi_replace_file_content|apply_patch|patch|edit)$/.test(key)) {
+    return isEn ? 'Edit' : '编辑';
+  }
+  if (/^(write_file|write_to_file|create_file|write)$/.test(key)) {
+    return isEn ? 'Write' : '写入';
+  }
+  if (/^(update_steps|todo_write|todowrite|update_plan|task_boundary)$/.test(key)) {
+    return isEn ? 'Steps' : '步骤';
+  }
+  if (/^(update_focus|notify_user)$/.test(key)) {
+    return isEn ? 'Status' : '状态';
+  }
+  if (/^(search_web|web_search|read_url_content|fetch_url|webfetch)$/.test(key)) {
+    return isEn ? 'Web' : '联网';
+  }
+  if (/^(grep_search|find_by_name|glob|grep|search|codebase_search)$/.test(key)) {
+    return isEn ? 'Search' : '检索';
+  }
+  if (/^(list_dir|list_files|find_files|ls)$/.test(key)) {
+    return isEn ? 'List' : '目录';
+  }
+  if (/^(phone_observe|phone_screen_observe|observe_screen)$/.test(key)) {
+    return isEn ? 'Screen' : '看屏';
+  }
+  if (/^(phone_execute|phone_act|tap_screen)$/.test(key)) {
+    return isEn ? 'Touch' : '触控';
+  }
+  return clean;
+}
+
+export function formatCleanToolHeader(item: ConversationItem): { label: string; detail: string } {
+  const rawTitle = (item.title || '工具调用').trim();
+  const colonIdx = rawTitle.indexOf(':');
+  const label = colonIdx > 0 ? rawTitle.slice(0, colonIdx).trim() : rawTitle;
+  const titleDetail = colonIdx > 0 ? rawTitle.slice(colonIdx + 1).trim() : '';
+
+  if (titleDetail && !isRedactedPathOnly(titleDetail)) {
+    return { label, detail: titleDetail };
+  }
+  const cmd = (item.command ?? '').trim();
+  if (cmd && !cmd.startsWith('--- ') && !cmd.startsWith('@@') && !isRedactedPathOnly(cmd)) {
+    return { label, detail: readableRemoteText(cmd) };
+  }
+  const desc = (item.description ?? '').trim();
+  if (desc && !isRedactedPathOnly(desc)) {
+    return { label, detail: readableRemoteText(desc) };
+  }
+  return { label, detail: '' };
+}
+
+export const AgentHubToolCard = memo(function AgentHubToolCard({
+  item,
+  isEn = false,
+  compact = false,
+  defaultOpen = false,
+}: {
+  item: ConversationItem;
+  isEn?: boolean;
+  compact?: boolean;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [copied, setCopied] = useState(false);
+
+  const { label, detail } = formatCleanToolHeader(item);
+  const displayLabel = compact ? formatFriendlyToolLabel(label, isEn) : label;
+  const diffExtracted = useMemo(() => extractToolDiffStats(item), [item]);
+  const allDiffs = diffExtracted?.all ?? [];
+  const diffStats = diffExtracted?.stats ?? null;
+  const diffSource = diffExtracted?.source ?? null;
+  const totalAdded = allDiffs.reduce((acc, d) => acc + d.added, 0);
+  const totalRemoved = allDiffs.reduce((acc, d) => acc + d.removed, 0);
+  const cleanDetail = detail || (diffStats && diffStats.filePath !== 'file' ? diffStats.filePath : '');
+  const status = item.status ?? 'completed';
+  const statusLabel =
+    status === 'running'
+      ? (isEn ? 'Running' : '执行中')
+      : status === 'failed'
+        ? (isEn ? 'Failed' : '失败')
+        : (isEn ? 'Done' : '已完成');
+
+  const hasBody = Boolean(
+    diffStats ||
+      (item.command && !isRedactedPathOnly(item.command)) ||
+      item.output?.trim() ||
+      item.description?.trim(),
+  );
+
+  const handleCopyOutput = async () => {
+    const payload = [
+      item.command,
+      item.output,
+      diffSource === 'text' ? item.text : '',
+    ].filter(Boolean).join('\n\n');
+    if (!payload) return;
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch { /* ignore */ }
+  };
+
+  return (
+    <div className={`ah-tool-card${compact ? ' is-compact' : ''} status-${status}`}>
+      <button
+        type="button"
+        className="ah-tool-head"
+        aria-expanded={hasBody ? open : undefined}
+        onClick={() => { if (hasBody) setOpen((p) => !p); }}
+      >
+        <span className="ah-tool-icon" aria-hidden="true">{resolveToolIcon(label)}</span>
+        <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{displayLabel}</span>
+        {cleanDetail ? <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{cleanDetail}</span> : null}
+        {allDiffs.length > 0 ? (
+          <span className="ah-diff-stat-pair tabular">
+            {totalAdded > 0 ? <span className="ah-diff-add">+{totalAdded}</span> : null}
+            {totalRemoved > 0 ? <span className="ah-diff-del">-{totalRemoved}</span> : null}
+          </span>
+        ) : null}
+        {compact && status === 'completed' ? (
+          <span className="ah-tool-state-icon is-done" aria-label={statusLabel} title={statusLabel}>
+            <IconCheck size={12} />
+          </span>
+        ) : (
+          <span className={`pill ${status === 'failed' ? 'pill-danger' : status === 'running' ? 'pill-ok' : 'pill-muted'}`}>
+            {statusLabel}
+          </span>
+        )}
+        {hasBody ? (
+          <span className={`ah-tool-chev${open ? ' is-open' : ''}`} aria-hidden="true">
+            <IconChevronRight size={12} />
+          </span>
+        ) : null}
+      </button>
+
+      {open && hasBody ? (
+        <div className="ah-tool-body">
+          {allDiffs.length > 0 ? (
+            <>
+              {diffSource !== 'command' && item.command && !isRedactedPathOnly(item.command) ? (
+                <pre className="ah-code-pre mono">$ {item.command}</pre>
+              ) : null}
+              {allDiffs.length === 1 ? (
+                <UnifiedDiffViewer
+                  lines={allDiffs[0]!.lines}
+                  patch={allDiffs[0]!.patch}
+                  maxInitialLines={160}
+                  isEn={isEn}
+                  compact
+                />
+              ) : (
+                <div className="ah-diff-multi-stack">
+                  {allDiffs.map((d) => (
+                    <details key={d.filePath} className="ah-diff-file-item" open>
+                      <summary className="ah-diff-file-summary">
+                        <span className="mono ah-diff-file-name" title={d.filePath}>{d.filePath}</span>
+                        <span className="ah-diff-stat-pair tabular">
+                          {d.added > 0 ? <span className="ah-diff-add">+{d.added}</span> : null}
+                          {d.removed > 0 ? <span className="ah-diff-del">-{d.removed}</span> : null}
+                        </span>
+                      </summary>
+                      <UnifiedDiffViewer
+                        lines={d.lines}
+                        patch={d.patch}
+                        maxInitialLines={120}
+                        isEn={isEn}
+                        compact
+                      />
+                    </details>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {item.command && !isRedactedPathOnly(item.command) ? (
+                <pre className="ah-code-pre mono">$ {item.command}</pre>
+              ) : null}
+              {item.description && !isRedactedPathOnly(item.description) && item.description !== detail ? (
+                <p className="ah-tool-desc-copy">{item.description}</p>
+              ) : null}
+            </>
+          )}
+
+          {item.output?.trim() && diffSource !== 'output' ? (
+            <pre className="ah-output-pre mono">{item.output}</pre>
+          ) : null}
+
+          <div className="ah-tool-foot-actions">
+            <button type="button" className="ah-mini-copy-btn" onClick={() => void handleCopyOutput()}>
+              {copied ? <IconCheck size={11} /> : <IconCopy size={11} />}
+              <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy details' : '复制详情')}</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+});

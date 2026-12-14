@@ -1,0 +1,556 @@
+/**
+ * Osmat v2.4.4 — Liquid Glass, High-Translucency Acrylic & DIY Dynamic Background Studio (`SettingsBackgroundSheet.tsx`).
+ * Full DIY Controls:
+ * - Material style (`纯粹实体` | `高透亚克力` | `拟态玻璃 Liquid Glass`)
+ * - 1-Tap Glass Presets (`88% Crystal`, `80% Liquid`, `66% Acrylic`, `44% Frosted`)
+ * - 4 Full-Range Sliders (`Panel Transparency 4%..96%`, `Blur 0px..48px`, `Specular Rim 0%..100%`, `Veil 0%..75%`)
+ * - 6 Curated Presets, 3-Color Live Mesh Mixer, and Local Photo / MP4 Video Upload (IndexedDB)
+ * Author: Tanner
+ */
+import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent } from 'react';
+import { useI18n } from '../i18n/messages';
+import {
+  CURRENT_GLASS_SCHEMA_VER,
+  DEFAULT_DESKTOP_WALLPAPER_URL,
+  DEFAULT_MOBILE_WALLPAPER_URL,
+  applySurfaceMaterialChoice,
+  clearCustomBackdropBlob,
+  computeEffectiveGlassBlurPx,
+  isValidExternalMediaUrl,
+  saveCustomBackdropBlob,
+  type BackdropStrengthKind,
+  type BackgroundMode,
+  type DynamicPresetId,
+  type MotionSpeedKind,
+  type OsmatUiPreferences,
+} from '../state/uiPreferences';
+import { IconClose, IconPlus } from './Icons';
+import { BottomSheet, SegmentedControl } from './Primitives';
+
+const PRESET_DEFS: ReadonlyArray<{ id: DynamicPresetId; gradient: string }> = [
+  { id: 'aurora', gradient: 'linear-gradient(135deg, #10b981, #06b6d4, #84cc16)' },
+  { id: 'bokeh', gradient: 'linear-gradient(135deg, #38bdf8, #818cf8, #f472b6)' },
+  { id: 'ocean', gradient: 'linear-gradient(135deg, #0284c7, #4f46e5, #14b8a6)' },
+  { id: 'sunset', gradient: 'linear-gradient(135deg, #fb7185, #f59e0b, #a855f7)' },
+  { id: 'prism', gradient: 'linear-gradient(135deg, #ec4899, #6366f1, #06b6d4)' },
+  { id: 'emerald', gradient: 'linear-gradient(135deg, #059669, #34d399, #0ea5e9)' },
+];
+
+export function RangeSliderRow({
+  label,
+  valueText,
+  min,
+  max,
+  step,
+  value,
+  onChange,
+}: {
+  label: string;
+  valueText: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <label className="ht-range-row">
+      <span className="ht-range-head">
+        <span>{label}</span>
+        <strong className="tabular">{valueText}</strong>
+      </span>
+      <input
+        type="range"
+        className="ht-range-input"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        aria-valuetext={valueText}
+        style={
+          {
+            '--attr-min': min,
+            '--attr-max': max,
+            '--control-value': value,
+          } as CSSProperties
+        }
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+    </label>
+  );
+}
+
+export function SettingsBackgroundSheet({
+  open,
+  inline = false,
+  resolvedTheme,
+  onClose,
+  prefs,
+  updateUiPrefs,
+  customMediaObjectUrl,
+  setCustomMediaObjectUrl,
+  onToast,
+}: {
+  open: boolean;
+  inline?: boolean;
+  resolvedTheme?: 'light' | 'dark';
+  onClose: () => void;
+  prefs: OsmatUiPreferences;
+  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+  customMediaObjectUrl: string;
+  setCustomMediaObjectUrl: (url: string) => void;
+  onToast: (msg: string) => void;
+}) {
+  const { locale, t } = useI18n();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [urlDraft, setUrlDraft] = useState<string>(prefs.background.mediaExternalUrl);
+
+  useEffect(() => {
+    setUrlDraft(prefs.background.mediaExternalUrl);
+  }, [prefs.background.mediaExternalUrl]);
+
+  const bg = prefs.background;
+  const transparencyPct = Math.min(100, Math.max(0, Math.round((1 - bg.glassAlpha) * 100)));
+  const activeSurface: 'solid' | 'acrylic' = prefs.surfaceStyle === 'solid' ? 'solid' : 'acrylic';
+
+  const presetLabel = (id: DynamicPresetId): string => {
+    if (id === 'aurora') return t.presetAurora;
+    if (id === 'bokeh') return t.presetBokeh;
+    if (id === 'ocean') return t.presetOcean;
+    if (id === 'sunset') return t.presetSunset;
+    if (id === 'prism') return t.presetPrism;
+    return t.presetEmerald;
+  };
+
+  const previewBgStyle = (): CSSProperties => {
+    if (bg.mode === 'none') {
+      return { background: 'var(--remote-bg)' };
+    }
+    if (bg.mode === 'diy') {
+      return { background: `linear-gradient(135deg, ${bg.diyColorA}, ${bg.diyColorB}, ${bg.diyColorC})` };
+    }
+    if (bg.mode === 'default' || bg.mode === 'media') {
+      return { background: '#171926' };
+    }
+    const found = PRESET_DEFS.find((p) => p.id === bg.preset) ?? PRESET_DEFS[0]!;
+    return { background: found.gradient };
+  };
+
+  const handleModeChange = (mode: BackgroundMode) => {
+    updateUiPrefs((prev) => ({
+      ...prev,
+      background: {
+        ...prev.background,
+        mode,
+        glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
+      },
+    }));
+  };
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 28 * 1024 * 1024) {
+      onToast(locale === 'en' ? 'Media file must be under 28 MB' : '本地壁纸或视频请控制在 28 MB 以内');
+      return;
+    }
+    const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
+    try {
+      await saveCustomBackdropBlob(file);
+    } catch {
+      onToast(
+        locale === 'en'
+          ? 'Failed to save local media (browser storage quota or private mode)'
+          : '保存本地壁纸失败（存储空间不足或当前处于无痕模式）',
+      );
+      return;
+    }
+    setCustomMediaObjectUrl(URL.createObjectURL(file));
+    updateUiPrefs((prev) => ({
+      ...prev,
+      background: {
+        ...prev.background,
+        mode: 'media',
+        mediaKind: isVideo ? 'video' : 'image',
+        hasStoredBlob: true,
+        mediaExternalUrl: '',
+        veilPct: Math.min(prev.background.veilPct, 16),
+        glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
+      },
+    }));
+    onToast(locale === 'en' ? 'Custom background applied' : '已应用本地壁纸');
+  };
+
+  const handleApplyUrl = () => {
+    const clean = urlDraft.trim();
+    if (!clean) return;
+    if (!isValidExternalMediaUrl(clean)) {
+      onToast(
+        locale === 'en'
+          ? 'Please enter a valid http:// or https:// media URL'
+          : '请输入有效的 http:// 或 https:// 图片或视频链接',
+      );
+      return;
+    }
+    const isVideo = /\.(mp4|webm|mov)(\?.*)?$/i.test(clean);
+    void clearCustomBackdropBlob();
+    setCustomMediaObjectUrl('');
+    updateUiPrefs((prev) => ({
+      ...prev,
+      background: {
+        ...prev.background,
+        mode: 'media',
+        mediaKind: isVideo ? 'video' : 'image',
+        hasStoredBlob: false,
+        mediaExternalUrl: clean,
+        veilPct: Math.min(prev.background.veilPct, 16),
+        glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
+      },
+    }));
+    onToast(locale === 'en' ? 'Background URL applied' : '已应用在线背景链接');
+  };
+
+  const handleClearMedia = async () => {
+    await clearCustomBackdropBlob();
+    setCustomMediaObjectUrl('');
+    setUrlDraft('');
+    updateUiPrefs((prev) => ({
+      ...prev,
+      background: {
+        ...prev.background,
+        mode: 'default',
+        mediaKind: null,
+        hasStoredBlob: false,
+        mediaExternalUrl: '',
+        glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
+      },
+    }));
+  };
+
+  const validExternalUrl = isValidExternalMediaUrl(bg.mediaExternalUrl) ? bg.mediaExternalUrl.trim() : '';
+  const activeMediaPreview = customMediaObjectUrl || validExternalUrl;
+  const isDarkDom = resolvedTheme
+    ? resolvedTheme === 'dark'
+    : typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';
+  const effectivePreviewAlpha = Math.min(1, Math.max(0, bg.glassAlpha));
+  const effectivePreviewBlur = activeSurface === 'solid' ? 0 : computeEffectiveGlassBlurPx(bg);
+  const useLightPreviewInk =
+    activeSurface === 'acrylic' &&
+    effectivePreviewAlpha < 0.42 &&
+    (isDarkDom || bg.mode === 'default' || bg.mode === 'media');
+  const liveCardBg =
+    activeSurface === 'solid'
+      ? 'var(--remote-surface)'
+      : isDarkDom || (useLightPreviewInk && bg.mode === 'default')
+        ? `linear-gradient(155deg, rgba(34, 39, 52, ${(effectivePreviewAlpha * 0.84).toFixed(2)}), rgba(18, 21, 30, ${(effectivePreviewAlpha * 0.68).toFixed(2)}))`
+        : `linear-gradient(155deg, rgba(255, 255, 255, ${(effectivePreviewAlpha * 0.84).toFixed(2)}), rgba(244, 248, 253, ${(effectivePreviewAlpha * 0.60).toFixed(2)}))`;
+
+  const surfaceBadgeLabel =
+    activeSurface === 'acrylic'
+      ? `${t.surfaceAcrylic} · ${transparencyPct}%`
+      : t.surfaceSolid;
+
+  const fixedTopChrome = (
+    <>
+      <div className="bg-studio-preview" style={previewBgStyle()}>
+        {bg.mode === 'default' ? (
+          <picture style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 0, pointerEvents: 'none' }}>
+            <source media="(orientation: portrait)" srcSet={DEFAULT_MOBILE_WALLPAPER_URL} />
+            <img
+              src={DEFAULT_DESKTOP_WALLPAPER_URL}
+              alt=""
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'center 40%' }}
+            />
+          </picture>
+        ) : bg.mode === 'media' && activeMediaPreview ? (
+          bg.mediaKind === 'video' ? (
+            <video
+              src={activeMediaPreview}
+              autoPlay
+              loop
+              muted
+              playsInline
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }}
+            />
+          ) : (
+            <img
+              src={activeMediaPreview}
+              alt=""
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }}
+            />
+          )
+        ) : null}
+        <div
+          className="bg-studio-glass-card"
+          style={{
+            background: liveCardBg,
+            color: useLightPreviewInk ? '#f8fafc' : isDarkDom ? '#f8fafc' : '#121821',
+            textShadow: useLightPreviewInk ? '0 1px 6px rgba(10, 14, 24, 0.72)' : 'none',
+            backdropFilter: effectivePreviewBlur > 0 ? `blur(${effectivePreviewBlur}px) saturate(165%)` : 'none',
+            WebkitBackdropFilter: effectivePreviewBlur > 0 ? `blur(${effectivePreviewBlur}px) saturate(165%)` : 'none',
+          }}
+        >
+          Osmat · {surfaceBadgeLabel}
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--remote-secondary)' }}>{t.rowSurface}</span>
+        <SegmentedControl<'solid' | 'acrylic'>
+          ariaLabel={t.rowSurface}
+          value={activeSurface}
+          onChange={(v) => updateUiPrefs((p) => applySurfaceMaterialChoice(p, v))}
+          options={[
+            { value: 'solid', label: t.surfaceSolid },
+            { value: 'acrylic', label: t.surfaceAcrylic },
+          ]}
+        />
+      </div>
+    </>
+  );
+
+  const studioBody = (
+    <>
+      {/* 1. Material Controls — Locked-Height Stage (`ui-design` Rule 10) */}
+      <div className="bg-material-stage">
+        {activeSurface === 'solid' ? (
+          <div className="bg-studio-solid-hint">
+            {locale === 'en'
+              ? 'Solid mode keeps crisp opaque surfaces with zero blur overhead. You can still pair any background canvas below.'
+              : '纯粹实体模式保持不透明清晰卡片与最低渲染开销，仍可在下方自由搭配壁纸与画布。'}
+          </div>
+        ) : (
+          <RangeSliderRow
+            label={t.acrylicOpacity}
+            valueText={`${transparencyPct}%`}
+            min={0}
+            max={100}
+            step={1}
+            value={transparencyPct}
+            onChange={(pct) =>
+              updateUiPrefs((p) => ({
+                ...p,
+                background: { ...p.background, glassAlpha: Number(((100 - pct) / 100).toFixed(2)), glassSchemaVer: CURRENT_GLASS_SCHEMA_VER },
+              }))
+            }
+          />
+        )}
+      </div>
+
+      <div style={{ opacity: bg.mode === 'none' ? 0.42 : 1, pointerEvents: bg.mode === 'none' ? 'none' : 'auto', transition: 'opacity 0.16s ease' }}>
+        <RangeSliderRow
+          label={t.backdropVeil}
+          valueText={`${bg.veilPct}%`}
+          min={0}
+          max={75}
+          step={1}
+          value={bg.veilPct}
+          onChange={(veil) =>
+            updateUiPrefs((p) => ({
+              ...p,
+              background: { ...p.background, veilPct: veil },
+            }))
+          }
+        />
+      </div>
+
+      {/* 2. Backdrop Scene Source Switcher + Locked Zero-Shift Stage (`ui-design` Rule 10) */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <span style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--remote-secondary)' }}>
+          {locale === 'en' ? 'Background Canvas' : '背景来源'}
+        </span>
+        <SegmentedControl<BackgroundMode>
+          ariaLabel={t.rowBackground}
+          value={bg.mode}
+          onChange={handleModeChange}
+          options={[
+            { value: 'default', label: t.bgModeDefault },
+            { value: 'none', label: t.bgModeNone },
+            { value: 'preset', label: t.bgModePreset },
+            { value: 'diy', label: t.bgModeDiy },
+            { value: 'media', label: t.bgModeMedia },
+          ]}
+        />
+
+        <div className="bg-source-stage">
+          {bg.mode === 'default' ? (
+            <div className="bg-source-centered">
+              <div className="bg-studio-solid-hint">
+                {locale === 'en'
+                  ? 'Built-in Osma “Moonlight Osmanthus” 2K wallpaper automatically pairs widescreen art on desktop with portrait framing on phones.'
+                  : '内置 Osma「月夜金桂」2K 壁纸，桌面端自动呈现横版全景、移动端自动切换竖版构图。'}
+              </div>
+            </div>
+          ) : bg.mode === 'none' ? (
+            <div className="bg-source-centered">
+              <div className="bg-studio-solid-hint">
+                {locale === 'en'
+                  ? 'Pure minimalist canvas synchronized with light/dark theme for maximum focus and battery savings.'
+                  : '纯净无图画布，随深浅主题自动同步底色，专注高效且更省电。'}
+              </div>
+            </div>
+          ) : bg.mode === 'preset' ? (
+            <div className="bg-source-panel-stack">
+              <div className="bg-preset-grid">
+                {PRESET_DEFS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`bg-preset-card${bg.preset === item.id ? ' active' : ''}`}
+                    onClick={() => updateUiPrefs((p) => ({ ...p, background: { ...p.background, preset: item.id } }))}
+                  >
+                    <span className="bg-preset-dot" style={{ background: item.gradient }} aria-hidden="true" />
+                    <span>{presetLabel(item.id)}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="bg-source-meta-row">
+                <SegmentedControl<MotionSpeedKind>
+                  ariaLabel={t.motionSpeed}
+                  compact
+                  value={bg.motionSpeed}
+                  onChange={(v) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, motionSpeed: v } }))}
+                  options={[
+                    { value: 'paused', label: t.speedPaused },
+                    { value: 'calm', label: t.speedCalm },
+                    { value: 'vivid', label: t.speedVivid },
+                  ]}
+                />
+                <SegmentedControl<BackdropStrengthKind>
+                  ariaLabel={t.bgStrength}
+                  compact
+                  value={bg.strength}
+                  onChange={(v) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, strength: v } }))}
+                  options={[
+                    { value: 'faint', label: t.strengthFaint },
+                    { value: 'medium', label: t.strengthMedium },
+                    { value: 'strong', label: t.strengthStrong },
+                  ]}
+                />
+              </div>
+            </div>
+          ) : bg.mode === 'diy' ? (
+            <div className="bg-source-panel-stack">
+              <div className="diy-color-grid">
+                <label className="diy-color-picker">
+                  <input
+                    type="color"
+                    value={bg.diyColorA}
+                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorA: e.target.value } }))}
+                  />
+                  <span>{t.diyColorA}</span>
+                </label>
+                <label className="diy-color-picker">
+                  <input
+                    type="color"
+                    value={bg.diyColorB}
+                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorB: e.target.value } }))}
+                  />
+                  <span>{t.diyColorB}</span>
+                </label>
+                <label className="diy-color-picker">
+                  <input
+                    type="color"
+                    value={bg.diyColorC}
+                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorC: e.target.value } }))}
+                  />
+                  <span>{t.diyColorC}</span>
+                </label>
+              </div>
+              <div className="bg-source-meta-row">
+                <SegmentedControl<MotionSpeedKind>
+                  ariaLabel={t.motionSpeed}
+                  compact
+                  value={bg.motionSpeed}
+                  onChange={(v) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, motionSpeed: v } }))}
+                  options={[
+                    { value: 'paused', label: t.speedPaused },
+                    { value: 'calm', label: t.speedCalm },
+                    { value: 'vivid', label: t.speedVivid },
+                  ]}
+                />
+                <SegmentedControl<BackdropStrengthKind>
+                  ariaLabel={t.bgStrength}
+                  compact
+                  value={bg.strength}
+                  onChange={(v) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, strength: v } }))}
+                  options={[
+                    { value: 'faint', label: t.strengthFaint },
+                    { value: 'medium', label: t.strengthMedium },
+                    { value: 'strong', label: t.strengthStrong },
+                  ]}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="bg-source-centered">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%' }}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,video/mp4,video/webm"
+                  className="visually-hidden"
+                  onChange={(e) => void handleFileChange(e)}
+                />
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-compact"
+                    style={{ flex: 1 }}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <IconPlus size={14} />
+                    <span>{t.uploadMediaBtn}</span>
+                  </button>
+                  {activeMediaPreview ? (
+                    <button type="button" className="btn btn-subtle btn-compact" onClick={() => void handleClearMedia()}>
+                      <IconClose size={13} />
+                      <span>{t.clearMediaBtn}</span>
+                    </button>
+                  ) : null}
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <div className="field-shell" style={{ flex: 1, minHeight: 40 }}>
+                    <input
+                      type="url"
+                      className="field-input mono"
+                      placeholder={t.mediaUrlPlaceholder}
+                      value={urlDraft}
+                      onChange={(e) => setUrlDraft(e.target.value)}
+                    />
+                  </div>
+                  <button type="button" className="btn btn-compact btn-subtle" onClick={handleApplyUrl}>
+                    {t.applyUrlBtn}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+
+  if (inline) {
+    return (
+      <div className="settings-inline-form">
+        {fixedTopChrome}
+        {studioBody}
+      </div>
+    );
+  }
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title={t.bgSheetTitle}
+      subtitle={t.bgSheetSub}
+      panelClassName="is-fixed-sheet"
+      fixedTop={fixedTopChrome}
+    >
+      {studioBody}
+    </BottomSheet>
+  );
+}

@@ -1,0 +1,416 @@
+/**
+ * Osmat v2.6.3 — Integrated Desktop `osmat-runner` Lifecycle Control Card (`AgentHubRunnerSidecarCard.tsx`).
+ * - Inside Windows Tauri (`isTauriDesktopHost`), talks directly to Rust `runner_runtime` IPC (`FloorJobCage` supervised,
+ *   auto-starts with Osmat, supports silent headless-tray login startup & lossless `~/.agenthub/` -> `~/.Osmat/runner/` migration).
+ * - In standalone Web/Server mode, falls back cleanly to `/v1/desktop/osmat-runner/{status,start,stop,migrate-legacy}`.
+ * - Strictly adopts any already-running external legacy `agenthub-runner` read-only without port collisions.
+ * Author: Tanner
+ */
+import { useCallback, useEffect, useState } from 'react';
+import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
+import type { OsmatProductStore } from '../types/product';
+import {
+  getDesktopOsmatRunnerStatus,
+  isTauriDesktopHost,
+  migrateDesktopLegacyRunnerConfig,
+  setDesktopLaunchAtLogin,
+  setDesktopRunnerAutoStart,
+  startDesktopOsmatRunner,
+  stopDesktopOsmatRunner,
+  takeoverDesktopLegacyRunner,
+  type DesktopOsmatRunnerStatus,
+} from '../utils/tauriHostBridge';
+import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
+
+export function AgentHubRunnerSidecarCard({
+  store,
+  onInspectLocalHost,
+}: {
+  store: OsmatProductStore;
+  onInspectLocalHost?: (deviceName: string) => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [status, setStatus] = useState<DesktopOsmatRunnerStatus | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
+  const inTauri = isTauriDesktopHost();
+
+  const isAndroidStandalone =
+    store.connectionMode === 'android-standalone' ||
+    (store.hostCapabilities.platform === 'android' && store.connectionMode !== 'server-hub');
+
+  const loadStatus = useCallback(async () => {
+    if (isAndroidStandalone) return;
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      if (inTauri) {
+        const nativeStatus = await getDesktopOsmatRunnerStatus();
+        if (nativeStatus) {
+          setStatus(nativeStatus);
+          return;
+        }
+      }
+      const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
+      const res = await fetch(url, withAndroidLoopbackAuth(url));
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        runner?: DesktopOsmatRunnerStatus;
+        message?: string;
+      } | null;
+      if (res.ok && data?.runner) {
+        setStatus(data.runner);
+      } else {
+        setErrorMsg(data?.message ?? `无法查询本机 osmat-runner 状态 (HTTP ${res.status})`);
+      }
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : '';
+      const isNetErr = /failed to fetch|networkerror|load failed/i.test(raw);
+      setErrorMsg(
+        isNetErr
+          ? '未连接到本机桌面服务，请确认 Osmat 本地控制面已启动后重试'
+          : raw || '无法连接本机桌面服务',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [inTauri, isAndroidStandalone]);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  const triggerAction = async (action: 'start' | 'stop') => {
+    setActionBusy(true);
+    try {
+      if (inTauri) {
+        const res =
+          action === 'start'
+            ? await startDesktopOsmatRunner(store.selectedWorkspacePath || undefined)
+            : await stopDesktopOsmatRunner();
+        if (res) {
+          setStatus(res.status);
+          store.pushToast(res.message);
+          return;
+        }
+      }
+      const url = resolveHubApiUrl(`/v1/desktop/osmat-runner/${action}`);
+      const res = await fetch(
+        url,
+        withAndroidLoopbackAuth(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workspacePath: store.selectedWorkspacePath || undefined }),
+        }),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        runner?: DesktopOsmatRunnerStatus;
+        message?: string;
+        error?: string;
+      };
+      if (data.runner) setStatus(data.runner);
+      store.pushToast(data.message ?? data.error ?? (res.ok ? '操作成功' : `操作失败 (HTTP ${res.status})`));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.pushToast(
+        action === 'start'
+          ? `启动 osmat-runner 失败：${msg || '无法连接本机服务'}`
+          : `停止 osmat-runner 失败：${msg || '无法连接本机服务'}`,
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleAutoBindRunner = async () => {
+    setActionBusy(true);
+    try {
+      const url = resolveHubApiUrl('/v1/desktop/osmat-runner/auto-bind');
+      const res = await fetch(
+        url,
+        withAndroidLoopbackAuth(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: DesktopOsmatRunnerStatus;
+        message?: string;
+        error?: string;
+      };
+      if (data.status) setStatus(data.status);
+      else await loadStatus();
+      store.pushToast(data.message ?? data.error ?? (res.ok ? '已复用平台账号绑定本机 osmat-runner' : `绑定失败 (HTTP ${res.status})`));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.pushToast(`复用平台账号绑定失败：${msg || '无法连接本机服务'}`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleMigrateLegacy = async () => {
+    setActionBusy(true);
+    try {
+      if (inTauri) {
+        const res = await migrateDesktopLegacyRunnerConfig();
+        if (res) {
+          setStatus(res.status);
+          store.pushToast(res.message);
+          return;
+        }
+      }
+      const url = resolveHubApiUrl('/v1/desktop/osmat-runner/migrate-legacy');
+      const res = await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST' }));
+      const data = (await res.json().catch(() => ({}))) as {
+        runner?: DesktopOsmatRunnerStatus;
+        message?: string;
+      };
+      if (data.runner) setStatus(data.runner);
+      store.pushToast(data.message ?? (res.ok ? '已迁移配置至 ~/.Osmat/runner/' : '迁移失败'));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.pushToast(`迁移旧版 Runner 配置失败：${msg || '无法连接本机服务'}`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleToggleAutoStart = async (next: boolean) => {
+    if (!inTauri) return;
+    setActionBusy(true);
+    try {
+      const updated = await setDesktopRunnerAutoStart(next);
+      if (updated) {
+        setStatus(updated);
+        store.pushToast(next ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.pushToast(`更新自动启动配置失败：${msg || '桌面端调用异常'}`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleToggleLoginAutostart = async (next: boolean) => {
+    if (!inTauri) return;
+    setActionBusy(true);
+    try {
+      const applied = await setDesktopLaunchAtLogin(next);
+      setStatus((prev) => (prev ? { ...prev, launchAtLogin: applied } : prev));
+      store.pushToast(
+        applied
+          ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
+          : '已取消开机自启',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.pushToast(`更新开机自启设置失败：${msg || '桌面端调用异常'}`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleTakeoverLegacy = async () => {
+    if (!inTauri) return;
+    setActionBusy(true);
+    try {
+      const res = await takeoverDesktopLegacyRunner(true);
+      if (res) {
+        setStatus(res.status);
+        store.pushToast(res.message);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      store.pushToast(`接管内置执行器失败：${msg || '桌面端调用异常'}`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  if (isAndroidStandalone) {
+    return (
+      <div className="stat-tile" style={{ gap: 6 }}>
+        <strong style={{ fontSize: 13 }}>osmat-runner 桌面执行器（PC / 工作站专属）</strong>
+        <span className="muted-text" style={{ fontSize: 12.5 }}>
+          电脑端启动 Osmat 后内置 osmat-runner 会自动上线；在手机端左侧 AgentHub 列表即可查看并操作该工作站的会话。
+        </span>
+      </div>
+    );
+  }
+
+  const stateBadge =
+    status?.state === 'managed_running'
+      ? { cls: 'pill-ok', label: '内置运行中' }
+      : status?.state === 'external_running'
+        ? { cls: 'pill-warn', label: '检测到外部独立 Runner' }
+        : status?.state === 'stopped'
+          ? { cls: 'pill-muted', label: '已内置 · 待启动' }
+          : { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+
+  const configSourceText =
+    status?.configSource === 'osmat-home'
+      ? '~/.Osmat/runner/（统一主目录）'
+      : status?.configSource === 'agenthub-legacy'
+        ? '~/.agenthub/（旧版兼容读取）'
+        : '~/.Osmat/runner/（待首次绑定）';
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="stat-tile" style={{ gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <strong style={{ fontSize: 13.5 }}>本机内置执行器 (osmat-runner)</strong>
+            {status ? (
+              <span className={`pill ${stateBadge.cls}`}>
+                {status.running ? <IconCheck size={11} /> : null}
+                <span>{stateBadge.label}</span>
+              </span>
+            ) : null}
+          </div>
+          <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadStatus()}>
+            <IconRefresh size={13} className={loading ? 'is-spinning' : undefined} />
+            <span>{loading ? '检测中…' : '刷新'}</span>
+          </button>
+        </div>
+
+        {errorMsg ? (
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--danger-ink)', fontSize: 12.5, minWidth: 0 }}>
+            <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
+          </div>
+        ) : status ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5, minWidth: 0 }}>
+            {status.deviceName || status.deviceId ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                <span className="muted-text" style={{ flexShrink: 0 }}>本机节点</span>
+                <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.deviceName ? `${status.deviceName} (${status.deviceId?.slice(-6) ?? ''})` : status.deviceId}</span>
+              </div>
+            ) : null}
+            {status.boundGateway ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                <span className="muted-text" style={{ flexShrink: 0 }}>绑定网关</span>
+                <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.boundGateway}</span>
+              </div>
+            ) : null}
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+              <span className="muted-text" style={{ flexShrink: 0 }}>配置目录</span>
+              <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{configSourceText}</span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+              <span className="muted-text" style={{ flexShrink: 0 }}>本地控制端口</span>
+              <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.consoleUrl}</span>
+            </div>
+            {status.binaryPath ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                <span className="muted-text">执行器程序</span>
+                <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '68%' }} title={status.binaryPath}>
+                  {status.binaryName || status.binaryPath}
+                </span>
+              </div>
+            ) : (
+              <div className="muted-text" style={{ fontSize: 12 }}>
+                请确认安装包内的 <code>runner/osmat-runner.exe</code> 完整，或将其放置于 <code>~/.Osmat/runner/</code> 目录。
+              </div>
+            )}
+            {status.lastError ? (
+              <div style={{ color: 'var(--danger-ink)', fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{status.lastError}</div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {inTauri && status ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--remote-line)' }}>
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, cursor: 'pointer' }}>
+              <span>随 Osmat 自动启动 osmat-runner（推荐，电脑只开一个 Osmat）</span>
+              <input
+                type="checkbox"
+                checked={status.autoStartWithOsmat !== false}
+                disabled={actionBusy}
+                onChange={(e) => void handleToggleAutoStart(e.target.checked)}
+              />
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, cursor: 'pointer' }}>
+              <span>开机静默启动到系统托盘（手机随时远程唤醒，空载 &lt; 20 MB）</span>
+              <input
+                type="checkbox"
+                checked={Boolean(status.launchAtLogin)}
+                disabled={actionBusy}
+                onChange={(e) => void handleToggleLoginAutostart(e.target.checked)}
+              />
+            </label>
+          </div>
+        ) : null}
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          {status && !status.running ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              disabled={actionBusy || !status.binaryFound}
+              onClick={() => void triggerAction('start')}
+            >
+              <IconPlay size={13} />
+              <span>{actionBusy ? '启动中…' : '启动 osmat-runner'}</span>
+            </button>
+          ) : null}
+          {status?.managedByOsmat ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-danger"
+              disabled={actionBusy}
+              onClick={() => void triggerAction('stop')}
+            >
+              <IconStop size={13} />
+              <span>{actionBusy ? '停止中…' : '停止托管 Runner'}</span>
+            </button>
+          ) : null}
+          {store.settings.hasAgentHubAuth && status && !status.boundGateway ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              disabled={actionBusy || !status.binaryFound}
+              onClick={() => void handleAutoBindRunner()}
+            >
+              <span>{actionBusy ? '绑定中…' : '复用平台账号一键绑定'}</span>
+            </button>
+          ) : null}
+          {status?.legacyMigrationAvailable ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              disabled={actionBusy}
+              onClick={() => void handleMigrateLegacy()}
+            >
+              <span>无损迁移 ~/.agenthub 配置</span>
+            </button>
+          ) : null}
+          {inTauri && status?.state === 'external_running' && status.binaryFound ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              disabled={actionBusy}
+              onClick={() => void handleTakeoverLegacy()}
+            >
+              <span>{actionBusy ? '切换中…' : '切换为 Osmat 内置执行器'}</span>
+            </button>
+          ) : null}
+          {onInspectLocalHost ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              onClick={() => onInspectLocalHost(status?.deviceName || '本机工作站')}
+            >
+              <IconMonitor size={13} />
+              <span>本机状态与远程操控</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

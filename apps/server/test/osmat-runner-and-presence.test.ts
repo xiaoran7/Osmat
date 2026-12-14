@@ -1,0 +1,443 @@
+/**
+ * Osmat v2.6.3 — Server Regression Suite for Integrated `osmat-runner`, Unified `~/.Osmat/runner/` Home,
+ * PC Local Session Discovery Export, Desktop Presence & Smart PC-Active Mobile Push Suppression.
+ * Author: Tanner
+ */
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  AgentHubRunnerSidecarManager,
+  FcmPushService,
+  createOsmatServer,
+  migrateLegacyRunnerConfig,
+  syncRunnerGatewayHint,
+} from '../src/index.js';
+
+describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-active smart push', () => {
+  const tempDirs: string[] = [];
+  const makeTmp = (prefix: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    for (const d of tempDirs.splice(0)) {
+      rmSync(d, { recursive: true, force: true });
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('migrates legacy ~/.agenthub runner metadata losslessly into ~/.Osmat/runner/ and syncs non-secret gateway hint', async () => {
+    const root = makeTmp('osmat-runner-mig-');
+    const osmatHome = join(root, '.Osmat');
+    const osmatRunnerDir = join(osmatHome, 'runner');
+    const legacyDir = join(root, '.agenthub');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-preserve-999' }), 'utf8');
+    writeFileSync(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'Demo-Workstation' }), 'utf8');
+    writeFileSync(join(legacyDir, 'binding.json'), JSON.stringify({ server: 'https://hub.example.test' }), 'utf8');
+
+    const fakeBin = join(osmatRunnerDir, process.platform === 'win32' ? 'osmat-runner.exe' : 'osmat-runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    writeFileSync(fakeBin, 'stub', 'utf8');
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      runnerBinPath: fakeBin,
+      defaultWorkspaceRoot: root,
+      osmatRunnerDir,
+      agentHubHomeDir: legacyDir,
+      fetchImpl: (async () => {
+        throw new Error('port closed');
+      }) as typeof fetch,
+    });
+
+    const before = await sidecar.getStatus(true);
+    expect(before.binaryFound).toBe(true);
+    expect(before.binaryName).toContain('osmat-runner');
+    expect(before.configSource).toBe('agenthub-legacy');
+    expect(before.legacyMigrationAvailable).toBe(true);
+    expect(before.deviceId).toBe('dev-preserve-999');
+    expect(before.deviceName).toBe('Demo-Workstation');
+
+    const migrated = sidecar.migrateLegacyConfig();
+    expect(migrated.ok).toBe(true);
+    expect(migrated.migratedFiles).toEqual(['identity.json', 'device.json', 'binding.json']);
+    expect(migrated.skippedFiles).toEqual([]);
+
+    // Original legacy files remain intact for safe rollback
+    expect(existsSync(join(legacyDir, 'identity.json'))).toBe(true);
+    expect(existsSync(join(osmatRunnerDir, 'identity.json'))).toBe(true);
+
+    const after = await sidecar.getStatus(true);
+    expect(after.configSource).toBe('osmat-home');
+    expect(after.legacyMigrationAvailable).toBe(false);
+    expect(after.deviceId).toBe('dev-preserve-999');
+    expect(after.boundGateway).toBe('https://hub.example.test');
+
+    // Second migration is idempotent and skips already-present files
+    const second = migrateLegacyRunnerConfig(osmatHome, legacyDir);
+    expect(second.migratedFiles).toEqual([]);
+    expect(second.skippedFiles).toEqual(['identity.json', 'device.json', 'binding.json']);
+
+    // Transitional upstream runner writes a newer device rename in ~/.agenthub/device.json:
+    // sidecar must surface the fresher name immediately, flag migration available, and refresh ONLY device.json.
+    const legacyDevPath = join(legacyDir, 'device.json');
+    const newerDate = new Date(Date.now() + 5_000);
+    writeFileSync(legacyDevPath, JSON.stringify({ device_name: 'Demo-Workstation-Renamed' }), 'utf8');
+    utimesSync(legacyDevPath, newerDate, newerDate);
+
+    // Strictly newer ~/.Osmat/runner/binding.json must NOT be overwritten by older legacy binding.json
+    const osmatBindPath = join(osmatRunnerDir, 'binding.json');
+    const osmatNewerDate = new Date(Date.now() + 8_000);
+    writeFileSync(osmatBindPath, JSON.stringify({ server: 'https://osmat-primary.example.test' }), 'utf8');
+    utimesSync(osmatBindPath, osmatNewerDate, osmatNewerDate);
+
+    const drifted = await sidecar.getStatus(true);
+    expect(drifted.deviceName).toBe('Demo-Workstation-Renamed');
+    expect(drifted.boundGateway).toBe('https://osmat-primary.example.test');
+    expect(drifted.legacyMigrationAvailable).toBe(true);
+
+    const refreshed = sidecar.migrateLegacyConfig();
+    expect(refreshed.migratedFiles).toEqual(['device.json']);
+    expect(refreshed.skippedFiles).toEqual(['identity.json', 'binding.json']);
+
+    const synced = await sidecar.getStatus(true);
+    expect(synced.deviceName).toBe('Demo-Workstation-Renamed');
+    expect(synced.boundGateway).toBe('https://osmat-primary.example.test');
+    expect(synced.legacyMigrationAvailable).toBe(false);
+
+    // Non-secret gateway hint written cleanly
+    syncRunnerGatewayHint(osmatHome, 'https://relay.example.test/');
+    const hint = JSON.parse(readFileSync(join(osmatRunnerDir, 'gateway-sync.json'), 'utf8')) as {
+      gatewayUrl: string;
+      source: string;
+    };
+    expect(hint.gatewayUrl).toBe('https://relay.example.test');
+    expect(hint.source).toBe('osmat-login');
+  });
+
+  it('suppresses mobile FCM push when PC is active and smart suppression is enabled, but never suppresses explicit tests', async () => {
+    const dataDir = makeTmp('osmat-fcm-presence-');
+    let activity: 'active' | 'idle' | 'unknown' = 'active';
+    const fetchSpy = vi.fn();
+
+    const fcm = new FcmPushService({
+      dataDir,
+      homeDir: dataDir,
+      env: {},
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      pcActivityProvider: async () => activity,
+    });
+
+    // While PC is active, regular alerts with suppressWhenPcActive=true are silently suppressed before OAuth/FCM
+    const suppressed = await fcm.sendNotification({
+      title: '任务完成',
+      body: '桌面端正在使用，手机应静默',
+      type: 'reply',
+      suppressWhenPcActive: true,
+    });
+    expect(suppressed.ok).toBe(true);
+    expect(suppressed.sent).toBe(0);
+    expect(suppressed.suppressedByPcActive).toBe(true);
+    expect(suppressed.skippedReason).toBe('pc_active');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Explicit test push is NEVER suppressed even when PC is active (reaches service-account check honestly)
+    const testRes = await fcm.sendNotification({
+      title: '测试推送',
+      body: '显式测试',
+      type: 'test',
+      suppressWhenPcActive: true,
+    });
+    expect(testRes.suppressedByPcActive).toBeUndefined();
+    expect(testRes.error).toBe('FCM_NOT_CONFIGURED');
+
+    // When PC goes idle, regular push proceeds past the presence gate
+    activity = 'idle';
+    const idleRes = await fcm.sendNotification({
+      title: '任务完成',
+      body: '离开电脑后应恢复推送',
+      type: 'reply',
+      sessionId: 'sess-dedup-1',
+      suppressWhenPcActive: true,
+    });
+    expect(idleRes.suppressedByPcActive).toBeUndefined();
+    expect(idleRes.error).toBe('FCM_NOT_CONFIGURED');
+
+    // Identical non-test dispatch within 15s is deduplicated before hitting FCM again
+    const dupRes = await fcm.sendNotification({
+      title: '任务完成',
+      body: '离开电脑后应恢复推送',
+      type: 'reply',
+      sessionId: 'sess-dedup-1',
+      suppressWhenPcActive: true,
+    });
+    expect(dupRes.ok).toBe(true);
+    expect(dupRes.skippedReason).toBe('deduplicated');
+  });
+
+  it('exposes /v1/desktop/osmat-runner/*, /v1/desktop/presence, and /v1/osmat-runner/local-sessions over HTTP', async () => {
+    const dataDir = makeTmp('osmat-srv-data-');
+    const wsDir = makeTmp('osmat-srv-ws-');
+    const server = createOsmatServer({
+      dataDir,
+      workspaceDir: wsDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    const { url } = await server.start(0, '127.0.0.1');
+    try {
+      // Create a local session so /v1/osmat-runner/local-sessions exports it
+      const createRes = await fetch(`${url}/v1/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '桌面端本地研发会话', workspacePath: wsDir }),
+      });
+      expect(createRes.ok).toBe(true);
+
+      const localSessionsRes = await fetch(`${url}/v1/osmat-runner/local-sessions`);
+      expect(localSessionsRes.ok).toBe(true);
+      const localSessionsJson = (await localSessionsRes.json()) as {
+        ok: boolean;
+        provider: string;
+        count: number;
+        sessions: Array<{ provider: string; title: string; resumable: boolean }>;
+      };
+      expect(localSessionsJson.ok).toBe(true);
+      expect(localSessionsJson.provider).toBe('osmat');
+      expect(localSessionsJson.count).toBeGreaterThanOrEqual(1);
+      expect(localSessionsJson.sessions.some((s) => s.title === '桌面端本地研发会话' && s.provider === 'osmat' && s.resumable)).toBe(true);
+
+      const runnerStatusRes = await fetch(`${url}/v1/desktop/osmat-runner/status`);
+      expect(runnerStatusRes.ok).toBe(true);
+      const runnerStatusJson = (await runnerStatusRes.json()) as {
+        ok: boolean;
+        runner: { port: number; supervisedBy: string; configSource: string };
+      };
+      expect(runnerStatusJson.ok).toBe(true);
+      expect(runnerStatusJson.runner.port).toBe(4200);
+      expect(['tauri-host', 'osmat-server']).toContain(runnerStatusJson.runner.supervisedBy);
+
+      const presenceRes = await fetch(`${url}/v1/desktop/presence`);
+      expect(presenceRes.ok).toBe(true);
+      const presenceJson = (await presenceRes.json()) as {
+        ok: boolean;
+        activityState: string;
+        shouldSuppressMobilePush: boolean;
+      };
+      expect(presenceJson.ok).toBe(true);
+      expect(['active', 'idle', 'unknown']).toContain(presenceJson.activityState);
+      expect(typeof presenceJson.shouldSuppressMobilePush).toBe('boolean');
+    } finally {
+      await server.shutdown();
+    }
+  });
+
+  it('deduplicates concurrent runner start() calls, kills timed-out child process cleanly, and reports binary_missing', async () => {
+    const wsDir = makeTmp('osmat-runner-concur-');
+    const offlineFetch: typeof fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+
+    // 1) Missing binary + no external runner -> fails gracefully as binary_missing
+    const missingSidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      port: 0,
+      runnerBinPath: join(wsDir, 'missing-runner.exe'),
+      osmatRunnerDir: join(wsDir, '.osmat-missing-runner'),
+      agentHubHomeDir: join(wsDir, '.ah-missing'),
+      fetchImpl: offlineFetch,
+    });
+    const missRes = await missingSidecar.autoStartIfAvailable(wsDir);
+    expect(missRes.running).toBe(false);
+    expect(missRes.state).toBe('binary_missing');
+
+    // 2) Concurrent start() deduplicates via startInFlight & kills hung child on startup timeout
+    const pidLogFile = join(wsDir, 'spawned-pids.log');
+    writeFileSync(
+      join(wsDir, 'web'),
+      `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(pidLogFile)}, String(process.pid) + '\\n');\nsetInterval(() => {}, 1000);\n`,
+      'utf8',
+    );
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 0,
+      startupTimeoutMs: 350,
+      osmatRunnerDir: join(wsDir, '.osmat-concur-runner'),
+      agentHubHomeDir: join(wsDir, '.ah-home'),
+      fetchImpl: offlineFetch,
+    });
+    try {
+      const [s1, s2] = await Promise.all([sidecar.start(wsDir), sidecar.start(wsDir)]);
+      expect(s1.ok).toBe(false);
+      expect(s1.statusCode).toBe(502);
+      expect(s2.statusCode).toBe(502);
+
+      const loggedPids = readFileSync(pidLogFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(Number);
+      expect(loggedPids).toHaveLength(1);
+      let childStillAlive = true;
+      try {
+        process.kill(loggedPids[0]!, 0);
+      } catch {
+        childStillAlive = false;
+      }
+      expect(childStillAlive).toBe(false);
+
+      const postTimeoutStatus = await sidecar.getStatus(true);
+      expect(postTimeoutStatus.running).toBe(false);
+      expect(postTimeoutStatus.pid).toBeNull();
+    } finally {
+      sidecar.shutdown();
+    }
+  });
+
+  it('auto-migrates legacy identity before start, passes AGENT_PLATFORM_IDENTITY + --db, and parses authenticated /api/status', async () => {
+    const root = makeTmp('osmat-runner-unified-');
+    const osmatHome = join(root, '.Osmat');
+    const osmatRunnerDir = join(osmatHome, 'runner');
+    const legacyDir = join(root, '.agenthub');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-unified-777' }), 'utf8');
+    writeFileSync(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'demo-pc' }), 'utf8');
+    writeFileSync(join(legacyDir, 'binding.json'), JSON.stringify({ gateway: 'https://platform.example.com' }), 'utf8');
+    writeFileSync(join(legacyDir, 'local-web.token'), 'tok-live-999\n', 'utf8');
+    writeFileSync(join(legacyDir, 'agenthub.db'), 'sqlite-bytes', 'utf8');
+
+    const envLogFile = join(root, 'spawn-env.json');
+    writeFileSync(
+      join(root, 'web'),
+      `const fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(envLogFile)}, JSON.stringify({ envIdentity: process.env.AGENT_PLATFORM_IDENTITY || null, runnerHome: process.env.OSMAT_RUNNER_HOME || null, argv: process.argv.slice(2) }));\nsetInterval(() => {}, 1000);\n`,
+      'utf8',
+    );
+
+    let readyToRespond = false;
+    let seenAuth = '';
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
+      port: 14200,
+      osmatRunnerDir,
+      agentHubHomeDir: legacyDir,
+      startupTimeoutMs: 2_500,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenAuth = hdrs.Authorization ?? '';
+        if (!readyToRespond) {
+          readyToRespond = existsSync(envLogFile);
+          if (!readyToRespond) throw new Error('starting');
+        }
+        return new Response(
+          JSON.stringify({
+            type: 'status',
+            result: {
+              host_generation: 'gen-unified-1',
+              remote_connected: true,
+              remote_transport: 'tailnet',
+              remote_endpoint: 'wss://tailnet.example:3443/v3/remote/ws',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    try {
+      const started = await sidecar.start(root);
+      expect(started.ok).toBe(true);
+      expect(started.status.state).toBe('managed_running');
+      expect(started.status.unifiedHomeActive).toBe(true);
+      expect(started.status.configSource).toBe('osmat-home');
+      expect(started.status.deviceId).toBe('dev-unified-777');
+      expect(started.status.remoteConnected).toBe(true);
+      expect(started.status.remoteTransport).toBe('tailnet');
+      expect(started.status.hostGeneration).toBe('gen-unified-1');
+      expect(seenAuth).toBe('Bearer tok-live-999');
+      expect(existsSync(join(osmatRunnerDir, 'agenthub.db'))).toBe(true);
+
+      const captured = JSON.parse(readFileSync(envLogFile, 'utf8')) as {
+        envIdentity: string | null;
+        runnerHome: string | null;
+        argv: string[];
+      };
+      expect(captured.envIdentity).toBe(join(osmatRunnerDir, 'identity.json'));
+      expect(captured.runnerHome).toBe(osmatRunnerDir);
+      expect(captured.argv).toContain('--db');
+      expect(captured.argv).toContain(join(osmatRunnerDir, 'agenthub.db'));
+    } finally {
+      await sidecar.stop();
+      sidecar.shutdown();
+    }
+  });
+
+  it('autoBindToGateway retries fallback local-web.token across ~/.Osmat/runner and ~/.agenthub on 401', async () => {
+    const root = makeTmp('osmat-runner-dualtok-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    const legacyDir = join(root, '.agenthub');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    mkdirSync(legacyDir, { recursive: true });
+    const OLD_TOK = '11111111111111111111111111111111';
+    const LIVE_TOK = '22222222222222222222222222222222';
+    writeFileSync(join(osmatRunnerDir, 'local-web.token'), `${OLD_TOK}\n`, 'utf8');
+    writeFileSync(join(legacyDir, 'local-web.token'), `${LIVE_TOK}\n`, 'utf8');
+    const older = new Date(Date.now() - 10_000);
+    utimesSync(join(legacyDir, 'local-web.token'), older, older);
+
+    const seenBindAuths: string[] = [];
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      port: 14201,
+      osmatRunnerDir,
+      agentHubHomeDir: legacyDir,
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization ?? '';
+        if (u.endsWith('/api/status')) {
+          return new Response(JSON.stringify({ ok: true }), { status: auth === `Bearer ${LIVE_TOK}` ? 200 : 401 });
+        }
+        if (u.endsWith('/')) {
+          return auth === `Bearer ${LIVE_TOK}`
+            ? new Response('<script>csrfToken: "abcdef0123456789abcdef0123456789"</script>', { status: 200 })
+            : new Response('unauthorized', { status: 401 });
+        }
+        if (u.endsWith('/api/device/bind')) {
+          seenBindAuths.push(auth);
+          if (auth !== `Bearer ${LIVE_TOK}`) {
+            return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+          }
+          return new Response(JSON.stringify({ ok: true, binding: { device_id: 'dev-dual-1' } }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const bound = await sidecar.autoBindToGateway('https://hub.example.test', 'BIND-1234');
+    expect(bound.ok).toBe(true);
+    expect(bound.deviceId).toBe('dev-dual-1');
+    expect(seenBindAuths).toEqual([`Bearer ${OLD_TOK}`, `Bearer ${LIVE_TOK}`]);
+
+    // When every candidate token returns 401, the last Response body must stay readable (HTTP_401, not RUNNER_BIND_UNREACHABLE)
+    const all401Sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      port: 14202,
+      osmatRunnerDir,
+      agentHubHomeDir: legacyDir,
+      fetchImpl: (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith('/api/status')) return new Response('unauthorized', { status: 401 });
+        if (u.endsWith('/')) return new Response('unauthorized', { status: 401 });
+        return new Response(JSON.stringify({ message: 'Invalid local runner token' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    const rejected = await all401Sidecar.autoBindToGateway('https://hub.example.test', 'BIND-9999');
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toBe('HTTP_401');
+    expect(rejected.message).toBe('Invalid local runner token');
+  });
+});

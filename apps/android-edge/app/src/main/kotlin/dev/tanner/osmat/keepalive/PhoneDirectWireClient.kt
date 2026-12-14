@@ -1,0 +1,581 @@
+package dev.tanner.osmat.keepalive
+
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.StringReader
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.charset.StandardCharsets
+
+/**
+ * Native background HTTP/SSE multi-protocol wire client talking directly to Magpie / OpenAI /
+ * Anthropic / Native Gemini v1beta endpoints (`/v1/messages`, `/v1/responses`,
+ * `/v1/chat/completions`, `/v1beta/models/{model}:streamGenerateContent?alt=sse`).
+ *
+ * Author: Tanner
+ */
+open class PhoneDirectWireClient(
+    private val connectTimeoutMs: Int = 10_000,
+    private val readTimeoutMs: Int = 90_000,
+) {
+    enum class WireProtocol(val endpointPath: String) {
+        MESSAGES("/v1/messages"),
+        RESPONSES("/v1/responses"),
+        CHAT_COMPLETIONS("/v1/chat/completions"),
+        GEMINI("/v1beta"),
+        ;
+
+        companion object {
+            fun fromWireName(raw: String?): WireProtocol = when (raw?.trim()?.lowercase()) {
+                "messages", "anthropic", "anthropic-messages", "/v1/messages" -> MESSAGES
+                "responses", "openai-responses", "/v1/responses" -> RESPONSES
+                "gemini", "gemini-generate-content", "/v1beta", "google" -> GEMINI
+                else -> CHAT_COMPLETIONS
+            }
+
+            fun resolveEffectiveProtocol(rawProtocol: String?, baseUrl: String): WireProtocol {
+                when (rawProtocol?.trim()?.lowercase().orEmpty()) {
+                    "messages", "anthropic", "anthropic-messages", "/v1/messages" -> return MESSAGES
+                    "responses", "openai-responses", "/v1/responses" -> return RESPONSES
+                    "gemini", "gemini-generate-content", "/v1beta", "google" -> return GEMINI
+                }
+                val cleanBase = baseUrl.trim().lowercase().trimEnd('/')
+                val host = runCatching { URI.create(cleanBase).host?.lowercase().orEmpty() }.getOrDefault("")
+                if ((host == "generativelanguage.googleapis.com" && !cleanBase.endsWith("/openai")) || cleanBase.endsWith("/v1beta")) {
+                    return GEMINI
+                }
+                if (host == "api.anthropic.com") return MESSAGES
+                return CHAT_COMPLETIONS
+            }
+        }
+    }
+
+    data class WireTurnRequest(
+        val baseUrl: String,
+        val apiKey: String?,
+        val modelId: String,
+        val prompt: String,
+        val protocol: WireProtocol = WireProtocol.CHAT_COMPLETIONS,
+        val sessionId: String? = null,
+    )
+
+    data class WireTurnOutcome(
+        val ok: Boolean,
+        val statusCode: Int,
+        val protocol: WireProtocol,
+        val fullText: String,
+        val errorMessage: String? = null,
+    )
+
+    data class WireImageAttachment(
+        val mediaType: String,
+        val dataBase64: String,
+        val name: String? = null,
+    )
+
+    data class AgentThinkingBlock(
+        val thinking: String = "",
+        val signature: String = "",
+        val redactedData: String = "",
+    )
+
+    data class AgentTokenUsage(
+        val inputTokens: Int = 0,
+        val outputTokens: Int = 0,
+        val cacheReadTokens: Int = 0,
+        val cacheWriteTokens: Int = 0,
+    )
+
+    data class AgentToolSpec(
+        val name: String,
+        val description: String,
+        val inputSchema: JsonObject,
+    )
+
+    data class AgentToolCall(
+        val id: String,
+        val name: String,
+        val argumentsJson: String,
+        val arguments: JsonObject,
+        val parseError: String? = null,
+        val thoughtSignature: String = "",
+    )
+
+    sealed class AgentMessage {
+        data class User(
+            val content: String,
+            val images: List<WireImageAttachment> = emptyList(),
+        ) : AgentMessage()
+
+        data class Assistant(
+            val content: String,
+            val toolCalls: List<AgentToolCall> = emptyList(),
+            val thinkingBlocks: List<AgentThinkingBlock> = emptyList(),
+            val reasoningContent: String = "",
+        ) : AgentMessage()
+
+        data class ToolResult(
+            val toolCallId: String,
+            val content: String,
+            val isError: Boolean = false,
+            val toolName: String = "",
+            val images: List<WireImageAttachment> = emptyList(),
+        ) : AgentMessage()
+    }
+
+    data class AgentWireRequest(
+        val baseUrl: String,
+        val apiKey: String?,
+        val modelId: String,
+        val systemPrompt: String = "",
+        val messages: List<AgentMessage>,
+        val tools: List<AgentToolSpec> = emptyList(),
+        val protocol: WireProtocol = WireProtocol.CHAT_COMPLETIONS,
+        val sessionId: String? = null,
+        val maxOutputTokens: Int = 4096,
+        val extraHeaders: Map<String, String> = emptyMap(),
+        val reasoningEffort: String? = null,
+        val thinkingBudgetTokens: Int = 0,
+        val isCancelled: (() -> Boolean)? = null,
+        val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+    )
+
+    data class AgentWireOutcome(
+        val ok: Boolean,
+        val statusCode: Int,
+        val protocol: WireProtocol,
+        val thinking: String = "",
+        val text: String = "",
+        val toolCalls: List<AgentToolCall> = emptyList(),
+        val stopReason: String = "end_turn",
+        val errorMessage: String? = null,
+        val thinkingBlocks: List<AgentThinkingBlock> = emptyList(),
+        val reasoningContent: String = "",
+        val usage: AgentTokenUsage = AgentTokenUsage(),
+    )
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun buildRequestPayload(request: WireTurnRequest): String = buildAgentPayload(
+        AgentWireRequest(
+            baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
+            messages = listOf(AgentMessage.User(request.prompt)), protocol = request.protocol, sessionId = request.sessionId,
+        ),
+    )
+
+    fun buildAgentPayload(request: AgentWireRequest): String = PhoneWireGeminiAndPayloads.buildPayload(request)
+
+    open fun streamTurn(request: WireTurnRequest, onDelta: (String) -> Unit = {}): WireTurnOutcome {
+        val out = streamAgentTurn(
+            request = AgentWireRequest(
+                baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
+                messages = listOf(AgentMessage.User(request.prompt)), protocol = request.protocol, sessionId = request.sessionId,
+            ),
+            onTextDelta = onDelta,
+        )
+        return WireTurnOutcome(out.ok, out.statusCode, out.protocol, out.text, out.errorMessage)
+    }
+
+    open fun streamAgentTurn(
+        request: AgentWireRequest,
+        onThinkingDelta: (String) -> Unit = {},
+        onTextDelta: (String) -> Unit = {},
+    ): AgentWireOutcome {
+        val cleanBase = PhoneWireGeminiAndPayloads.resolveCleanBase(request.baseUrl)
+        val validatedEndpoint = AgentHubGatewayClient.validateBaseUrl(cleanBase)
+            ?: return errorOutcome(
+                request.protocol, 400,
+                "INSECURE_CLEARTEXT_OR_INVALID_URL: Cleartext http:// to public hosts is forbidden; use https:// or private LAN/Tailnet.",
+            )
+        val targetUrl = PhoneWireGeminiAndPayloads.resolveTargetUrl(validatedEndpoint.baseUrl, request.protocol, request.modelId)
+        val bodyBytes = buildAgentPayload(request).toByteArray(StandardCharsets.UTF_8)
+        var firstDeltaEmitted = false
+
+        for (attempt in 0..PhoneWireGeminiAndPayloads.MAX_RETRIES) {
+            if (isRequestCancelled(request)) return cancelledOutcome(request.protocol)
+            val conn = openWireConnection(targetUrl, request)
+            val abortHook: () -> Unit = { runCatching { conn.disconnect() } }
+            request.onAbortableConnection?.invoke(abortHook)
+            try {
+                if (isRequestCancelled(request)) {
+                    abortHook()
+                    return cancelledOutcome(request.protocol)
+                }
+                conn.setFixedLengthStreamingMode(bodyBytes.size)
+                conn.outputStream.use { out -> out.write(bodyBytes); out.flush() }
+                val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+                if (code in 300..399) {
+                    abortHook()
+                    return errorOutcome(request.protocol, code, "HTTP $code: Redirect blocked for security; configure the final API endpoint directly.")
+                }
+                if (code !in 200..299) {
+                    val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    val retryAfterHeader = conn.getHeaderField("Retry-After")
+                    abortHook()
+                    if (code in PhoneWireGeminiAndPayloads.RETRYABLE_STATUS_CODES &&
+                        attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES &&
+                        !firstDeltaEmitted &&
+                        !isRequestCancelled(request)
+                    ) {
+                        val delayMs = PhoneWireGeminiAndPayloads.parseRetryAfterMs(retryAfterHeader, PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt])
+                        if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, request.isCancelled)) continue
+                        return cancelledOutcome(request.protocol)
+                    }
+                    return errorOutcome(request.protocol, code, "HTTP $code: ${errBody.take(280)}")
+                }
+                return BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
+                    parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta)
+                }
+            } catch (e: CancellationException) {
+                abortHook()
+                throw e
+            } catch (e: Exception) {
+                abortHook()
+                if (isRequestCancelled(request)) return cancelledOutcome(request.protocol)
+                if (!firstDeltaEmitted && attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES && PhoneWireGeminiAndPayloads.isRetryableTransportError(e)) {
+                    if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], request.isCancelled)) continue
+                    return cancelledOutcome(request.protocol)
+                }
+                return errorOutcome(request.protocol, 0, e.message ?: e::class.java.simpleName)
+            } finally {
+                request.onAbortableConnection?.invoke(null)
+            }
+        }
+        return errorOutcome(request.protocol, 0, "Wire request failed after retries.")
+    }
+
+    private fun isRequestCancelled(request: AgentWireRequest): Boolean =
+        request.isCancelled?.invoke() == true || Thread.currentThread().isInterrupted
+
+    private fun cancelledOutcome(protocol: WireProtocol): AgentWireOutcome =
+        AgentWireOutcome(ok = false, statusCode = 0, protocol = protocol, stopReason = "cancelled", errorMessage = "Wire request cancelled.")
+
+    private fun errorOutcome(protocol: WireProtocol, code: Int, message: String): AgentWireOutcome =
+        AgentWireOutcome(ok = false, statusCode = code, protocol = protocol, stopReason = "error", errorMessage = message)
+
+    private fun openWireConnection(targetUrl: String, request: AgentWireRequest): HttpURLConnection =
+        (URI.create(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            instanceFollowRedirects = false
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            doInput = true
+            doOutput = true
+            useCaches = false
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "text/event-stream, application/json")
+            setRequestProperty("User-Agent", "osmat-android/${LoopbackControlServer.SERVER_VERSION}")
+            if (!request.apiKey.isNullOrBlank()) {
+                val key = request.apiKey.trim()
+                if (request.protocol == WireProtocol.GEMINI) setRequestProperty("x-goog-api-key", key)
+                else setRequestProperty("Authorization", "Bearer $key")
+                if (request.protocol == WireProtocol.MESSAGES) {
+                    setRequestProperty("x-api-key", key)
+                    setRequestProperty("anthropic-version", "2023-06-01")
+                }
+            }
+            if (!request.sessionId.isNullOrBlank()) setRequestProperty("X-Magpie-Session", request.sessionId.trim())
+            for ((k, v) in request.extraHeaders) {
+                if (k.isNotBlank() && v.isNotBlank()) setRequestProperty(k, v)
+            }
+        }
+
+    internal fun parseSsePayloadForTest(
+        rawSseText: String,
+        protocol: WireProtocol = WireProtocol.CHAT_COMPLETIONS,
+        onThinkingDelta: (String) -> Unit = {},
+        onTextDelta: (String) -> Unit = {},
+    ): AgentWireOutcome = BufferedReader(StringReader(rawSseText)).use { reader ->
+        parseSseReader(reader, protocol, 200, {}, onThinkingDelta, onTextDelta)
+    }
+
+    private fun parseSseReader(
+        reader: BufferedReader,
+        protocol: WireProtocol,
+        statusCode: Int,
+        onFirstDelta: () -> Unit,
+        onThinkingDelta: (String) -> Unit,
+        onTextDelta: (String) -> Unit,
+    ): AgentWireOutcome {
+        lateinit var st: PhoneWireGeminiAndPayloads.SseParseState
+        fun finalizeCall(
+            id: String,
+            name: String,
+            rawArgs: String,
+            fallbackObj: JsonObject? = null,
+            thoughtSignature: String = "",
+        ) {
+            if (name.isBlank() || (id.isNotBlank() && st.emittedCalls.any { it.id == id })) return
+            val cleanId = id.ifBlank { "call_${st.emittedCalls.size + 1}" }
+            var parseErr: String? = null
+            val parsedObj = if (rawArgs.isBlank()) {
+                fallbackObj ?: buildJsonObject {}
+            } else {
+                try {
+                    json.parseToJsonElement(rawArgs).objOrNull()
+                        ?: throw IllegalArgumentException("Tool arguments must be a JSON object")
+                } catch (e: Exception) {
+                    parseErr = e.message ?: "Malformed tool arguments JSON"
+                    buildJsonObject { put("parseError", parseErr); put("rawArguments", rawArgs.take(500)) }
+                }
+            }
+            st.emittedCalls.add(
+                AgentToolCall(cleanId, name, if (rawArgs.isBlank()) parsedObj.toString() else rawArgs, parsedObj, parseErr, thoughtSignature),
+            )
+        }
+        st = PhoneWireGeminiAndPayloads.SseParseState(onFirstDelta, onThinkingDelta, onTextDelta) { id, name, rawArgs, fallback, thoughtSig ->
+            finalizeCall(id, name, rawArgs, fallback, thoughtSig)
+        }
+        var currentEvent: String? = null
+
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) { currentEvent = null; continue }
+            if (line.startsWith("event:")) { currentEvent = line.removePrefix("event:").trim(); continue }
+            if (!line.startsWith("data:")) continue
+            val rawData = line.removePrefix("data:").trim()
+            if (rawData.isEmpty()) continue
+            if (rawData == "[DONE]") { st.sawChatFinishOrDone = true; st.sawGeminiFinish = true; continue }
+
+            val payload = json.parseObjectOrNull(rawData) ?: continue
+            val evType = payload["type"].strOrNull() ?: currentEvent.orEmpty()
+
+            when (protocol) {
+                WireProtocol.MESSAGES -> when (evType) {
+                    "message_start" -> {
+                        st.sawAnthropicStart = true
+                        val u = payload["message"].objOrNull()?.get("usage").objOrNull()
+                        u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
+                        u?.get("output_tokens").intOrNull()?.let { st.outTokens = it }
+                        u?.get("cache_read_input_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                        u?.get("cache_creation_input_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
+                    }
+                    "content_block_start" -> {
+                        val idx = (payload["index"].intOrNull() ?: 0).toString()
+                        val block = payload["content_block"].objOrNull() ?: continue
+                        when (block["type"].strOrNull()) {
+                            "thinking" -> {
+                                val acc = st.activeThinking.getOrPut(idx) { PhoneWireGeminiAndPayloads.ThinkingAccumulator() }
+                                block["thinking"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { acc.text.append(it); st.emitThinking(it) }
+                                block["signature"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { acc.signature.append(it) }
+                            }
+                            "redacted_thinking" -> block["data"].strOrNull()?.takeIf { it.isNotEmpty() }?.let {
+                                st.thinkingBlocks.add(AgentThinkingBlock(redactedData = it))
+                            }
+                            "text" -> block["text"].strOrNull()?.let(st::emitText)
+                            "tool_use" -> {
+                                onFirstDelta()
+                                st.toolAccumulators[idx] = PhoneWireGeminiAndPayloads.ToolAccumulator(
+                                    id = block["id"].strOrNull() ?: "toolu_$idx",
+                                    name = block["name"].strOrNull().orEmpty(),
+                                    fallbackObj = block["input"].objOrNull(),
+                                )
+                            }
+                        }
+                    }
+                    "content_block_delta" -> {
+                        val idx = (payload["index"].intOrNull() ?: 0).toString()
+                        val delta = payload["delta"].objOrNull() ?: continue
+                        val dType = delta["type"].strOrNull() ?: if (delta["text"].strOrNull() != null) "text_delta" else ""
+                        when (dType) {
+                            "thinking_delta" -> delta["thinking"].strOrNull()?.takeIf { it.isNotEmpty() }?.let {
+                                st.activeThinking.getOrPut(idx) { PhoneWireGeminiAndPayloads.ThinkingAccumulator() }.text.append(it); st.emitThinking(it)
+                            }
+                            "signature_delta" -> delta["signature"].strOrNull()?.takeIf { it.isNotEmpty() }?.let {
+                                st.activeThinking.getOrPut(idx) { PhoneWireGeminiAndPayloads.ThinkingAccumulator() }.signature.append(it)
+                            }
+                            "text_delta" -> delta["text"].strOrNull()?.let(st::emitText)
+                            "input_json_delta" -> delta["partial_json"].strOrNull()?.let {
+                                onFirstDelta(); st.toolAccumulators[idx]?.args?.append(it)
+                            }
+                        }
+                    }
+                    "content_block_stop" -> {
+                        val idx = (payload["index"].intOrNull() ?: 0).toString()
+                        st.activeThinking.remove(idx)?.let { acc ->
+                            if (acc.text.isNotEmpty() || acc.signature.isNotEmpty()) {
+                                st.thinkingBlocks.add(AgentThinkingBlock(acc.text.toString(), acc.signature.toString()))
+                            }
+                        }
+                        st.toolAccumulators.remove(idx)?.let { finalizeCall(it.id, it.name, it.args.toString(), it.fallbackObj) }
+                    }
+                    "message_delta" -> {
+                        payload["delta"].objOrNull()?.get("stop_reason").strOrNull()?.let { sr ->
+                            st.sawAnthropicTerminal = true
+                            st.explicitStopReason = when (sr) { "max_tokens" -> "length"; "tool_use" -> "tool_use"; else -> "end_turn" }
+                        }
+                        val u = payload["usage"].objOrNull()
+                        u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
+                        u?.get("output_tokens").intOrNull()?.let { st.outTokens = it }
+                        u?.get("cache_read_input_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                        u?.get("cache_creation_input_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
+                    }
+                    "message_stop" -> st.sawAnthropicTerminal = true
+                    "error" -> st.streamError = payload["error"].objOrNull()?.get("message").strOrNull()
+                        ?: payload["error"].strOrNull() ?: payload["message"].strOrNull() ?: "Anthropic stream error"
+                }
+
+                WireProtocol.RESPONSES -> processResponsesEvent(st, evType, payload)
+
+                WireProtocol.CHAT_COMPLETIONS -> {
+                    payload["error"]?.let { e -> st.streamError = e.objOrNull()?.get("message").strOrNull() ?: e.strOrNull() ?: "Chat stream error" }
+                    val firstChoice = payload["choices"].arrOrNull()?.firstOrNull().objOrNull()
+                    if (firstChoice != null) st.sawAnyChatChoice = true
+                    val delta = firstChoice?.get("delta").objOrNull()
+                    if (delta != null) {
+                        (delta["reasoning_content"].strOrNull() ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
+                        delta["content"].strOrNull()?.let(st::emitText)
+                        delta["tool_calls"].arrOrNull()?.forEachIndexed { arrPos, tcEl ->
+                            val tcObj = tcEl.objOrNull() ?: return@forEachIndexed
+                            onFirstDelta()
+                            val explicitIdx = tcObj["index"].intOrNull()
+                            var slotKey = (explicitIdx ?: arrPos).toString()
+                            val incomingId = tcObj["id"].strOrNull()?.takeIf { it.isNotEmpty() }
+                            if (explicitIdx == null && incomingId != null) {
+                                val existing = st.toolAccumulators[slotKey]
+                                if (existing != null && existing.id.isNotEmpty() && existing.id != incomingId) slotKey = st.toolAccumulators.size.toString()
+                            }
+                            val acc = st.toolAccumulators.getOrPut(slotKey) { PhoneWireGeminiAndPayloads.ToolAccumulator() }
+                            if (incomingId != null) acc.id = incomingId
+                            val fn = tcObj["function"].objOrNull()
+                            fn?.get("name").strOrNull()?.takeIf { it.isNotEmpty() }?.let { n ->
+                                if (acc.name.isEmpty()) acc.name = n else if (acc.name != n) acc.name += n
+                            }
+                            fn?.get("arguments").strOrNull()?.let { acc.args.append(it) }
+                        }
+                    }
+                    firstChoice?.get("finish_reason").strOrNull()?.takeIf { it.isNotEmpty() }?.let { fr ->
+                        st.sawChatFinishOrDone = true
+                        st.explicitStopReason = when (fr) {
+                            "length" -> "length"
+                            "tool_calls", "function_call" -> "tool_use"
+                            else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                        }
+                    }
+                    val u = payload["usage"].objOrNull()
+                    u?.get("prompt_tokens").intOrNull()?.let { st.inTokens = it }
+                    u?.get("completion_tokens").intOrNull()?.let { st.outTokens = it }
+                    u?.get("prompt_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                }
+
+                WireProtocol.GEMINI -> PhoneWireGeminiAndPayloads.processGeminiPayload(st, payload)
+            }
+        }
+
+        st.activeThinking.values.forEach { acc ->
+            if (acc.text.isNotEmpty() || acc.signature.isNotEmpty()) st.thinkingBlocks.add(AgentThinkingBlock(acc.text.toString(), acc.signature.toString()))
+        }
+        val remainingResponses = st.pendingResponses.values.distinct()
+        if (st.streamError == null) {
+            st.streamError = when (protocol) {
+                WireProtocol.MESSAGES -> if (st.toolAccumulators.isNotEmpty() || (st.sawAnthropicStart && !st.sawAnthropicTerminal)) "Unexpected EOF: Anthropic SSE stream closed before terminal event" else null
+                WireProtocol.RESPONSES -> if (remainingResponses.isNotEmpty() || (st.sawResponsesStart && !st.sawResponsesTerminal)) "Unexpected EOF: OpenAI Responses SSE stream closed before terminal event" else null
+                WireProtocol.CHAT_COMPLETIONS -> if (st.sawAnyChatChoice && !st.sawChatFinishOrDone) "Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]" else null
+                WireProtocol.GEMINI -> if (st.sawAnyGeminiCandidate && !st.sawGeminiFinish) "Unexpected EOF: Gemini SSE stream closed before finishReason" else null
+            }
+        }
+        st.toolAccumulators.values.forEach { finalizeCall(it.id, it.name, it.args.toString(), it.fallbackObj) }
+        remainingResponses.forEach { finalizeCall(it.id, it.name, it.args.toString().ifEmpty { it.initialArgs }, it.fallbackObj) }
+
+        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens)
+        return if (st.streamError != null) {
+            AgentWireOutcome(false, statusCode, protocol, st.thinkingBuf.toString(), st.textBuf.toString(), st.emittedCalls, "error", st.streamError, st.thinkingBlocks, st.reasoningBuf.toString(), usage)
+        } else {
+            val finalStop = st.explicitStopReason ?: if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+            AgentWireOutcome(true, statusCode, protocol, st.thinkingBuf.toString(), st.textBuf.toString(), st.emittedCalls, finalStop, null, st.thinkingBlocks, st.reasoningBuf.toString(), usage)
+        }
+    }
+
+    private fun processResponsesEvent(st: PhoneWireGeminiAndPayloads.SseParseState, evType: String, payload: JsonObject) {
+        when (evType) {
+            "response.created", "response.in_progress" -> st.sawResponsesStart = true
+            "response.output_text.delta" -> payload["delta"].strOrNull()?.let(st::emitText)
+            "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
+                payload["delta"].strOrNull()?.let { st.emitThinking(it, trackReasoning = true) }
+            "response.output_item.added" -> {
+                val item = payload["item"].objOrNull()
+                if (item != null && item["type"].strOrNull() == "function_call") {
+                    st.onFirstDelta()
+                    val itemId = item["id"].strOrNull().orEmpty()
+                    val outIdx = payload["output_index"].intOrNull() ?: (st.emittedCalls.size + st.pendingResponses.size)
+                    val callId = item["call_id"].strOrNull()?.takeIf { it.isNotBlank() } ?: itemId.ifBlank { "call_$outIdx" }
+                    val keys = listOf(itemId, "idx_$outIdx").filter { it.isNotBlank() }
+                    val acc = PhoneWireGeminiAndPayloads.ToolAccumulator(callId, item["name"].strOrNull().orEmpty(), initialArgs = item["arguments"].strOrNull().orEmpty(), keys = keys)
+                    keys.forEach { st.pendingResponses[it] = acc }
+                }
+            }
+            "response.function_call_arguments.delta" -> payload["delta"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { d ->
+                st.onFirstDelta()
+                st.resolvePendingResponseTool(payload["item_id"].strOrNull(), payload["output_index"].intOrNull())?.args?.append(d)
+            }
+            "response.output_item.done" -> {
+                val item = payload["item"].objOrNull()
+                if (item != null && item["type"].strOrNull() == "function_call") {
+                    st.onFirstDelta()
+                    val outIdx = payload["output_index"].intOrNull() ?: st.emittedCalls.size
+                    val pending = st.resolvePendingResponseTool(item["id"].strOrNull(), outIdx)
+                    pending?.keys?.forEach { st.pendingResponses.remove(it) }
+                    val callId = item["call_id"].strOrNull()?.takeIf { it.isNotBlank() }
+                        ?: item["id"].strOrNull()?.takeIf { it.isNotBlank() }
+                        ?: pending?.id?.takeIf { it.isNotBlank() } ?: st.responsesFallbackIds[outIdx] ?: "call_$outIdx"
+                    st.responsesFallbackIds[outIdx] = callId
+                    val streamedArgs = pending?.args?.toString()?.trim().orEmpty()
+                    val doneArgs = item["arguments"].strOrNull().orEmpty().trim()
+                    val rawArgs = when {
+                        doneArgs.isNotEmpty() && (doneArgs != "{}" || streamedArgs.isEmpty()) -> item["arguments"].strOrNull().orEmpty()
+                        streamedArgs.isNotEmpty() -> streamedArgs
+                        doneArgs.isNotEmpty() -> doneArgs
+                        else -> pending?.initialArgs.orEmpty()
+                    }
+                    st.finalizeCall(callId, item["name"].strOrNull()?.ifBlank { null } ?: pending?.name.orEmpty(), rawArgs, null, "")
+                }
+            }
+            "response.completed", "response.incomplete" -> {
+                st.sawResponsesTerminal = true
+                val resp = payload["response"].objOrNull() ?: payload
+                resp["output"].arrOrNull()?.forEachIndexed { outIdx, el ->
+                    val item = el.objOrNull() ?: return@forEachIndexed
+                    if (item["type"].strOrNull() == "function_call") {
+                        val cid = item["call_id"].strOrNull()?.takeIf { it.isNotBlank() }
+                            ?: item["id"].strOrNull()?.takeIf { it.isNotBlank() } ?: st.responsesFallbackIds[outIdx] ?: "call_$outIdx"
+                        st.responsesFallbackIds[outIdx] = cid
+                        st.finalizeCall(cid, item["name"].strOrNull().orEmpty(), item["arguments"].strOrNull().orEmpty(), null, "")
+                    } else if (item["type"].strOrNull() == "message" && st.textBuf.isEmpty()) {
+                        item["content"].arrOrNull()?.forEach { pEl ->
+                            val p = pEl.objOrNull() ?: return@forEach
+                            val pt = p["type"].strOrNull()
+                            if (pt == "output_text" || pt == "text") p["text"].strOrNull()?.let(st::emitText)
+                        }
+                    }
+                }
+                val u = resp["usage"].objOrNull()
+                u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
+                u?.get("output_tokens").intOrNull()?.let { st.outTokens = it }
+                u?.get("input_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                val status = resp["status"].strOrNull() ?: if (evType == "response.incomplete") "incomplete" else "completed"
+                st.explicitStopReason = if (status == "incomplete") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+            }
+            "response.failed", "error" -> {
+                val rErr = payload["response"].objOrNull()?.get("error")
+                val tErr = payload["error"]
+                st.streamError = rErr.objOrNull()?.get("message").strOrNull() ?: rErr.strOrNull()
+                    ?: tErr.objOrNull()?.get("message").strOrNull() ?: tErr.strOrNull() ?: "Responses stream error"
+            }
+        }
+    }
+
+    internal fun extractDeltaText(rawJson: String): String {
+        val obj = json.parseObjectOrNull(rawJson) ?: return ""
+        obj["delta"]?.let { deltaEl ->
+            val txt = deltaEl.objOrNull()?.get("text").strOrNull() ?: deltaEl.strOrNull()
+            if (!txt.isNullOrEmpty()) return txt
+        }
+        return obj["choices"].arrOrNull()?.firstOrNull().objOrNull()?.get("delta").objOrNull()?.get("content").strOrNull().orEmpty()
+    }
+}

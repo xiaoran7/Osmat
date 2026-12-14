@@ -1,0 +1,294 @@
+/**
+ * Pure Payload Normalizers for Magpie `:3425` Cloud Telemetry (`magpie-cloud-normalizers.ts`).
+ * Isomorphic TypeScript ESM with zero Node/DOM dependencies.
+ * Author: Tanner
+ */
+import type {
+  MagpieQuotaCard,
+  MagpieQuotaWindow,
+  MagpieUsageBucket,
+  MagpieUsageRequestRow,
+} from '@osmat/protocol';
+
+export function asObj(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+export function asNum(v: unknown, fallback = 0): number {
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : Number.NaN;
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export function asOptNum(v: unknown): number | undefined {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : Number.NaN;
+  return Number.isFinite(n) ? n : undefined;
+}
+
+export function asStr(v: unknown, fallback = ''): string {
+  return typeof v === 'string' ? v : fallback;
+}
+
+export function nonEmptyStr(v: unknown): string {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : '';
+}
+
+export function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
+  const o = asObj(raw);
+  const rawUsed = asOptNum(o.used);
+  const amount = asOptNum(o.amount);
+  const limit = asOptNum(o.limit ?? o.total);
+  const display = asStr(o.display) || undefined;
+  const resetsAt = asStr(o.resets_at ?? o.resetsAt ?? o.reset_at) || undefined;
+  const resetInSec = asOptNum(o.reset_in_sec ?? o.resetInSec ?? o.resetSecs);
+  const explicitUsedPct = asOptNum(o.used_pct ?? o.usedPct ?? o.percent_used);
+  const explicitRemPct = asOptNum(o.remaining_pct ?? o.remainingPct ?? o.percent_remaining);
+  const usedPct =
+    explicitUsedPct ??
+    (rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100 &&
+      (amount !== undefined || limit === undefined || display !== undefined || resetsAt !== undefined || resetInSec !== undefined)
+      ? rawUsed
+      : rawUsed !== undefined && limit !== undefined && limit > 0
+        ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
+        : undefined);
+  const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
+  return {
+    label: asStr(o.label ?? o.name ?? o.window) || undefined,
+    usedPct,
+    remainingPct,
+    used: amount ?? rawUsed,
+    amount,
+    limit,
+    display,
+    unit: asStr(o.unit) || undefined,
+    resetsAt,
+    runsOutAt: asStr(o.runsOutAt ?? o.runs_out_at) || undefined,
+    resetInSec,
+    aside: o.aside === true ? true : undefined,
+  };
+}
+
+export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
+  const o = asObj(raw);
+  const rawWins = Array.isArray(o.windows) ? o.windows : Array.isArray(o.bars) ? o.bars : [];
+  const windows = rawWins.map(normalizeQuotaWindow);
+  const primaryWin = windows.find((w) => !w.aside) ?? windows[0];
+  const usedPct = asOptNum(o.used_pct ?? o.usedPct) ?? primaryWin?.usedPct;
+  const remainingPct =
+    asOptNum(o.remaining_pct ?? o.remainingPct) ??
+    primaryWin?.remainingPct ??
+    (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
+  const provider = asStr(o.provider ?? o.kind ?? o.vendor, 'unknown');
+  const alias = asStr(o.alias) || undefined;
+  const account = asStr(o.account ?? o.email ?? o.account_name ?? o.user) || undefined;
+  const kind = asStr(o.kind) || undefined;
+  const balance = asStr(o.balance) || undefined;
+  const error = asStr(o.error) || undefined;
+  const notReadYet = Boolean(error && /not read yet/i.test(error));
+  return {
+    id: asStr(o.id ?? o.key ?? o.account_id) || `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
+    provider,
+    account,
+    alias,
+    label: asStr(o.label ?? o.title ?? o.name ?? alias ?? account ?? provider, `Quota #${idx + 1}`),
+    plan: asStr(o.plan ?? o.tier) || undefined,
+    kind,
+    balance,
+    from: asStr(o.from) || undefined,
+    status: asStr(o.status ?? o.state) || undefined,
+    usedPct,
+    remainingPct,
+    resetsAt: asStr(o.resets_at ?? o.resetsAt) || primaryWin?.resetsAt,
+    windows,
+    stale: Boolean(o.stale),
+    notReadYet: notReadYet || undefined,
+    error,
+    raw: o,
+  };
+}
+
+function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
+  const o = asObj(val);
+  const input = asNum(o.input_tokens ?? o.inputTokens ?? o.input);
+  const output = asNum(o.output_tokens ?? o.outputTokens ?? o.output);
+  const cacheRead = asNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read);
+  return {
+    key,
+    label: asStr(o.label ?? o.name, key),
+    requests: asNum(o.requests ?? o.calls ?? o.count),
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: cacheRead,
+    totalTokens: asNum(o.total_tokens ?? o.totalTokens ?? o.tokens, input + output + cacheRead),
+    costUsd: asNum(o.cost_usd ?? o.costUsd ?? o.cost),
+    errors: asOptNum(o.errors),
+  };
+}
+
+export function normalizeBucketList(raw: unknown): MagpieUsageBucket[] {
+  if (Array.isArray(raw)) {
+    return raw.map((item, idx) => {
+      const o = asObj(item);
+      return normalizeBucketItem(asStr(o.id ?? o.model ?? o.provider ?? o.account ?? o.key, `b_${idx}`), o);
+    });
+  }
+  if (raw && typeof raw === 'object') {
+    return Object.entries(raw as Record<string, unknown>).map(([key, val]) => normalizeBucketItem(key, val));
+  }
+  return [];
+}
+
+export function parseMcpRpcResponse(
+  res: { json: unknown | null; text: string },
+  expectedId: string,
+): Record<string, unknown> {
+  let rpcObj = asObj(res.json);
+  if (!res.json && res.text.includes('data:')) {
+    const dataLines = res.text
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trim());
+    for (let i = dataLines.length - 1; i >= 0; i -= 1) {
+      try {
+        const cand = asObj(JSON.parse(dataLines[i]!));
+        if (cand.id === expectedId || 'result' in cand || 'error' in cand) return cand;
+        if (Object.keys(rpcObj).length === 0) rpcObj = cand;
+      } catch {
+        /* ignore malformed SSE line */
+      }
+    }
+  }
+  return rpcObj;
+}
+
+export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageRequestRow {
+  const o = asObj(raw);
+  const routeId = o.route_id !== undefined && o.route_id !== null ? String(o.route_id) : '';
+  const modelLabel =
+    nonEmptyStr(o.model_name) ||
+    nonEmptyStr(o.model) ||
+    nonEmptyStr(o.served) ||
+    nonEmptyStr(o.req) ||
+    nonEmptyStr(o.resolved_model) ||
+    'unknown';
+  const providerLabel = nonEmptyStr(o.providerName) || nonEmptyStr(o.provider) || nonEmptyStr(o.resolved_provider);
+  const accountLabel =
+    nonEmptyStr(o.account) ||
+    nonEmptyStr(o.account_label) ||
+    nonEmptyStr(o.agentName) ||
+    nonEmptyStr(o.agent);
+  return {
+    id: asStr(o.id ?? o.request_id ?? o.req_id, routeId || `req_${idx}`),
+    timestamp: asStr(o.timestamp ?? o.created_at ?? o.ts ?? o.time ?? o.t),
+    model: modelLabel,
+    provider: providerLabel || undefined,
+    account: accountLabel || undefined,
+    status: asOptNum(o.status ?? o.status_code),
+    inputTokens: asNum(o.input_tokens ?? o.inputTokens ?? o.prompt_tokens ?? o.in),
+    outputTokens: asNum(o.output_tokens ?? o.outputTokens ?? o.completion_tokens ?? o.out),
+    cacheReadTokens: asOptNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read),
+    costUsd: asOptNum(o.cost_usd ?? o.costUsd ?? o.cost),
+    latencyMs: asOptNum(o.latency_ms ?? o.duration_ms ?? o.ms),
+    ttftMs: asOptNum(o.ttft_ms ?? o.ttftMs),
+    sessionId: asStr(o.session_id ?? o.session ?? o.native_session) || undefined,
+    error: asStr(o.error) || undefined,
+  };
+}
+
+/**
+ * Aggregates real per-window usage totals (`24h` | `7d` | `30d`) from Magpie's `series` array
+ * when the upstream endpoint always returns a full 30-day series regardless of `?window=`.
+ */
+export function summarizeUsageWindowFromSeries(
+  rawUsage: Record<string, unknown>,
+  window: string,
+): {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  errors: number;
+  byModel: MagpieUsageBucket[];
+  byProvider: MagpieUsageBucket[];
+} | null {
+  const series = Array.isArray(rawUsage.series) ? rawUsage.series : null;
+  if (!series || series.length === 0) return null;
+  const win = window.trim().toLowerCase();
+  if (win === '30d' || win === 'all') return null;
+
+  const daysBack = win === '24h' || win === '1d' ? 1 : win === '7d' ? 7 : 0;
+  if (daysBack === 0) return null;
+
+  const cutoffMs = Date.now() - daysBack * 24 * 60 * 60 * 1000;
+  // Series buckets are daily midnight timestamps in local timezone; include buckets whose end-of-day is >= cutoffMs
+  const selected = series.filter((entry) => {
+    const eo = asObj(entry);
+    const ts = Date.parse(asStr(eo.time));
+    if (!Number.isFinite(ts)) return false;
+    return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
+  });
+  const pool = selected.length > 0 ? selected : series.slice(-daysBack);
+
+  let requests = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let costUsd = 0;
+  let errors = 0;
+  const modelMap = new Map<string, MagpieUsageBucket>();
+  const providerMap = new Map<string, MagpieUsageBucket>();
+
+  const accumulateBucket = (
+    map: Map<string, MagpieUsageBucket>,
+    key: string,
+    rawVal: unknown,
+  ) => {
+    const bo = asObj(rawVal);
+    const prev = map.get(key) ?? {
+      key,
+      label: key,
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+    };
+    prev.requests += asNum(bo.calls ?? bo.requests ?? bo.count);
+    prev.totalTokens += asNum(bo.tokens ?? bo.totalTokens ?? bo.total_tokens);
+    prev.costUsd += asNum(bo.cost ?? bo.costUsd ?? bo.cost_usd);
+    map.set(key, prev);
+  };
+
+  for (const item of pool) {
+    const eo = asObj(item);
+    requests += asNum(eo.calls ?? eo.requests);
+    inputTokens += asNum(eo.input ?? eo.input_tokens);
+    outputTokens += asNum(eo.output ?? eo.output_tokens);
+    cacheReadTokens += asNum(eo.cache_read ?? eo.cache_read_tokens);
+    cacheWriteTokens += asNum(eo.cache_write ?? eo.cache_write_tokens);
+    costUsd += asNum(eo.cost ?? eo.cost_usd);
+    errors += asNum(eo.errors);
+    const by = asObj(eo.by);
+    const byMod = asObj(by.model);
+    for (const [k, v] of Object.entries(byMod)) accumulateBucket(modelMap, k, v);
+    const byProv = asObj(by.provider);
+    for (const [k, v] of Object.entries(byProv)) accumulateBucket(providerMap, k, v);
+  }
+
+  return {
+    requests,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+    costUsd,
+    errors,
+    byModel: Array.from(modelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
+    byProvider: Array.from(providerMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
+  };
+}

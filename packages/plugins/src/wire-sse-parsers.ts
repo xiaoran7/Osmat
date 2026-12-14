@@ -1,0 +1,602 @@
+import type { WireStopReason, WireStreamEvent, WireThinkingBlock, WireTokenUsage, WireToolCall } from '@osmat/protocol';
+
+/**
+ * Pure Web-standard (`ReadableStream` + `TextDecoder`) SSE frame reader and
+ * multi-protocol stream parsers (`/v1/messages`, `/v1/responses`, `/v1/chat/completions`).
+ * Zero `node:*` runtime imports for identical phone-direct-api and cloud-hub execution.
+ * @author Tanner
+ */
+
+export interface RawSseFrame { event?: string; data: string }
+export interface SseParserContext { markFirstDelta: () => void; onEvent?: (event: WireStreamEvent) => void }
+export interface ProtocolParseOutcome {
+  text: string;
+  thinking: string;
+  thinkingSignature?: string;
+  redactedThinking?: string;
+  thinkingBlocks?: WireThinkingBlock[];
+  toolCalls: WireToolCall[];
+  stopReason: WireStopReason;
+  usage: WireTokenUsage;
+  payloadModel?: string;
+  streamError?: string;
+}
+
+export function createEmptyWireUsage(): WireTokenUsage {
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function nonEmptyStr(value: unknown, fallback = ''): string {
+  return typeof value === 'string' && value.length > 0 ? value : fallback;
+}
+
+export function finalizeWireToolCall(
+  id: string,
+  name: string,
+  rawJson: string,
+  fallbackInput?: unknown,
+  thoughtSignature?: string,
+): WireToolCall {
+  const sigField = thoughtSignature ? { thoughtSignature } : {};
+  const trimmed = rawJson.trim();
+  if (trimmed.length === 0) {
+    const fallbackObj = asRecord(fallbackInput);
+    return fallbackObj
+      ? { id, name, inputJson: JSON.stringify(fallbackObj), input: fallbackObj, ...sigField }
+      : { id, name, inputJson: '{}', input: {}, ...sigField };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    const obj = asRecord(parsed);
+    if (!obj) {
+      return { id, name, inputJson: rawJson, input: {}, parseError: 'Tool input must be a JSON object', ...sigField };
+    }
+    return { id, name, inputJson: rawJson, input: obj, ...sigField };
+  } catch (err) {
+    return { id, name, inputJson: rawJson, input: {}, parseError: err instanceof Error ? err.message : String(err), ...sigField };
+  }
+}
+
+export async function consumeSseStream(
+  stream: ReadableStream<Uint8Array>,
+  onFrame: (frame: RawSseFrame) => void,
+  signal?: AbortSignal,
+  idleTimeoutMs = 90_000,
+): Promise<void> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const pendingLineParts: string[] = [];
+  let currentEvent: string | undefined;
+  const dataLines: string[] = [];
+
+  const flushFrame = (): void => {
+    const len = dataLines.length;
+    if (len > 0) {
+      const data = len === 1 ? dataLines[0]! : dataLines.join('\n');
+      const event = currentEvent;
+      currentEvent = undefined;
+      dataLines.length = 0;
+      onFrame({ event, data });
+    } else {
+      currentEvent = undefined;
+    }
+  };
+
+  const processLine = (rawLine: string): void => {
+    const lineLen = rawLine.length;
+    const end = lineLen > 0 && rawLine.charCodeAt(lineLen - 1) === 13 ? lineLen - 1 : lineLen;
+    if (end === 0) return flushFrame();
+    if (rawLine.charCodeAt(0) === 58) return; // ':' comment line
+    const line = end === lineLen ? rawLine : rawLine.slice(0, end);
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    const valStart = colonIdx === -1 ? line.length : (line.charCodeAt(colonIdx + 1) === 32 ? colonIdx + 2 : colonIdx + 1);
+    const value = valStart >= line.length ? '' : line.slice(valStart);
+    if (field === 'data') dataLines.push(value);
+    else if (field === 'event') currentEvent = value.trim();
+  };
+
+  const feedChunk = (decoded: string): void => {
+    if (decoded.length === 0) return;
+    let start = 0;
+    let nlIdx = decoded.indexOf('\n');
+    if (nlIdx === -1) {
+      pendingLineParts.push(decoded);
+      return;
+    }
+    if (pendingLineParts.length > 0) {
+      if (nlIdx > 0) pendingLineParts.push(decoded.slice(0, nlIdx));
+      const fullLine = pendingLineParts.length === 1 ? pendingLineParts[0]! : pendingLineParts.join('');
+      pendingLineParts.length = 0;
+      processLine(fullLine);
+      start = nlIdx + 1;
+      nlIdx = decoded.indexOf('\n', start);
+    }
+    while (nlIdx !== -1) {
+      processLine(decoded.slice(start, nlIdx));
+      start = nlIdx + 1;
+      nlIdx = decoded.indexOf('\n', start);
+    }
+    if (start < decoded.length) {
+      pendingLineParts.push(decoded.slice(start));
+    }
+  };
+
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const readChunkWithWatchdog = async (): Promise<Awaited<ReturnType<typeof reader.read>>> => {
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+      return reader.read();
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void reader.cancel().catch(() => undefined);
+            reject(new Error(`SSE stream idle timeout after ${idleTimeoutMs}ms`));
+          }, idleTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error('SSE stream aborted by caller signal');
+      }
+      const { done, value } = await readChunkWithWatchdog();
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error('SSE stream aborted by caller signal');
+      }
+      if (done) break;
+      feedChunk(decoder.decode(value, { stream: true }));
+    }
+    feedChunk(decoder.decode());
+    if (pendingLineParts.length > 0) {
+      const remainder = pendingLineParts.length === 1 ? pendingLineParts[0]! : pendingLineParts.join('');
+      pendingLineParts.length = 0;
+      processLine(remainder);
+    }
+    flushFrame();
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    reader.releaseLock();
+  }
+}
+
+function createTurnCollector(ctx: SseParserContext) {
+  const state: ProtocolParseOutcome = {
+    text: '',
+    thinking: '',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    usage: createEmptyWireUsage(),
+  };
+  let explicitStop = false;
+
+  return {
+    state,
+    addText(delta: unknown): void {
+      if (typeof delta === 'string' && delta.length > 0) {
+        ctx.markFirstDelta();
+        state.text += delta;
+        ctx.onEvent?.({ type: 'text_delta', delta });
+      }
+    },
+    addThinking(delta: unknown): void {
+      if (typeof delta === 'string' && delta.length > 0) {
+        ctx.markFirstDelta();
+        state.thinking += delta;
+        ctx.onEvent?.({ type: 'thinking_delta', delta });
+      }
+    },
+    addToolCall(id: string, name: string, rawJson: string, fallbackInput?: unknown): void {
+      const call = finalizeWireToolCall(id, name, rawJson, fallbackInput);
+      state.toolCalls.push(call);
+      ctx.onEvent?.({ type: 'tool_call_ready', call });
+    },
+    updateUsage(inp?: unknown, out?: unknown, read?: unknown, write?: unknown): void {
+      if (typeof inp === 'number') state.usage.inputTokens = inp;
+      if (typeof out === 'number') state.usage.outputTokens = out;
+      if (typeof read === 'number') state.usage.cacheReadTokens = read;
+      if (typeof write === 'number') state.usage.cacheWriteTokens = write;
+      ctx.onEvent?.({ type: 'usage', usage: { ...state.usage } });
+    },
+    setStop(reason: WireStopReason): void {
+      explicitStop = true;
+      state.stopReason = reason;
+    },
+    finish(): ProtocolParseOutcome {
+      if (!explicitStop) state.stopReason = state.toolCalls.length > 0 ? 'tool_use' : 'end_turn';
+      return state;
+    },
+  };
+}
+
+function isDoneSentinel(data: string): boolean {
+  return data.length <= 16 && (data === '[DONE]' || data.trim() === '[DONE]');
+}
+
+function parseJsonFrame(frame: RawSseFrame, skipDoneCheck = false): Record<string, unknown> | undefined {
+  if (!skipDoneCheck && isDoneSentinel(frame.data)) return undefined;
+  try {
+    return asRecord(JSON.parse(frame.data));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function parseAnthropicMessagesSse(
+  stream: ReadableStream<Uint8Array>,
+  ctx: SseParserContext,
+  signal?: AbortSignal,
+  idleTimeoutMs?: number,
+): Promise<ProtocolParseOutcome> {
+  const col = createTurnCollector(ctx);
+  const activeTools = new Map<number, { id: string; name: string; chunks: string[]; initialInput?: unknown }>();
+  const activeThinking = new Map<number, { thinking: string; signature: string }>();
+  const thinkingBlocks: WireThinkingBlock[] = [];
+
+  const applyUsage = (rawUsage: unknown): void => {
+    const u = asRecord(rawUsage);
+    if (u) col.updateUsage(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens);
+  };
+
+  let sawMessageStart = false;
+  let sawTerminalStop = false;
+
+  await consumeSseStream(stream, (frame) => {
+    const payload = parseJsonFrame(frame);
+    if (!payload) return;
+    const ev = frame.event || nonEmptyStr(payload.type);
+    const idx = typeof payload.index === 'number' ? payload.index : 0;
+
+    if (ev === 'message_start') {
+      sawMessageStart = true;
+      const msg = asRecord(payload.message);
+      if (nonEmptyStr(msg?.model)) col.state.payloadModel = String(msg?.model);
+      applyUsage(msg?.usage);
+    } else if (ev === 'content_block_start') {
+      const block = asRecord(payload.content_block);
+      if (block?.type === 'text') col.addText(block.text);
+      else if (block?.type === 'thinking') {
+        const initThinking = typeof block.thinking === 'string' ? block.thinking : '';
+        const initSig = typeof block.signature === 'string' ? block.signature : '';
+        activeThinking.set(idx, { thinking: initThinking, signature: initSig });
+        col.addThinking(initThinking);
+      } else if (block?.type === 'redacted_thinking' && typeof block.data === 'string' && block.data) {
+        col.state.redactedThinking = block.data;
+        thinkingBlocks.push({ type: 'redacted_thinking', data: block.data });
+      } else if (block?.type === 'tool_use') {
+        ctx.markFirstDelta();
+        activeTools.set(idx, {
+          id: nonEmptyStr(block.id, `toolu_${idx}`),
+          name: nonEmptyStr(block.name, 'unknown'),
+          chunks: [],
+          initialInput: block.input,
+        });
+      }
+    } else if (ev === 'content_block_delta') {
+      const delta = asRecord(payload.delta);
+      if (delta?.type === 'text_delta') col.addText(delta.text);
+      else if (delta?.type === 'thinking_delta') {
+        col.addThinking(delta.thinking);
+        if (typeof delta.thinking === 'string') {
+          const tb = activeThinking.get(idx);
+          if (tb) tb.thinking += delta.thinking;
+        }
+      } else if (delta?.type === 'signature_delta' && typeof delta.signature === 'string') {
+        const tb = activeThinking.get(idx);
+        if (tb) {
+          tb.signature += delta.signature;
+        } else if (!col.state.thinkingSignature) {
+          col.state.thinkingSignature = delta.signature;
+        }
+      } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+        ctx.markFirstDelta();
+        activeTools.get(idx)?.chunks.push(delta.partial_json);
+      }
+    } else if (ev === 'content_block_stop') {
+      const pendingThinking = activeThinking.get(idx);
+      if (pendingThinking) {
+        activeThinking.delete(idx);
+        thinkingBlocks.push({
+          type: 'thinking',
+          thinking: pendingThinking.thinking,
+          ...(pendingThinking.signature ? { signature: pendingThinking.signature } : {}),
+        });
+        if (!col.state.thinkingSignature && pendingThinking.signature) {
+          col.state.thinkingSignature = pendingThinking.signature;
+        }
+      }
+      const pending = activeTools.get(idx);
+      if (pending) {
+        activeTools.delete(idx);
+        col.addToolCall(pending.id, pending.name, pending.chunks.join(''), pending.initialInput);
+      }
+    } else if (ev === 'message_delta') {
+      const sr = asRecord(payload.delta)?.stop_reason;
+      if (typeof sr === 'string') {
+        sawTerminalStop = true;
+        col.setStop(sr === 'max_tokens' ? 'length' : sr === 'tool_use' ? 'tool_use' : 'end_turn');
+      }
+      applyUsage(payload.usage);
+    } else if (ev === 'message_stop') {
+      sawTerminalStop = true;
+    } else if (ev === 'error') {
+      col.state.streamError = nonEmptyStr(asRecord(payload.error)?.message) || nonEmptyStr(payload.message, 'Anthropic SSE stream error');
+    }
+  }, signal, idleTimeoutMs);
+
+  for (const [, tb] of activeThinking) {
+    thinkingBlocks.push({
+      type: 'thinking',
+      thinking: tb.thinking,
+      ...(tb.signature ? { signature: tb.signature } : {}),
+    });
+    if (!col.state.thinkingSignature && tb.signature) {
+      col.state.thinkingSignature = tb.signature;
+    }
+  }
+  if (thinkingBlocks.length > 0) {
+    col.state.thinkingBlocks = thinkingBlocks;
+  }
+
+  if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
+    col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed before terminal event';
+  }
+  for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
+  return col.finish();
+}
+
+export async function parseOpenAiResponsesSse(
+  stream: ReadableStream<Uint8Array>,
+  ctx: SseParserContext,
+  signal?: AbortSignal,
+  idleTimeoutMs?: number,
+): Promise<ProtocolParseOutcome> {
+  const col = createTurnCollector(ctx);
+  const emittedIds = new Set<string>();
+  const fallbackCallIdByIdx = new Map<number, string>();
+  interface PendingResponseToolItem {
+    keys: string[];
+    callId: string;
+    name: string;
+    initialArgs: string;
+    chunks: string[];
+  }
+  const pendingItems = new Map<string, PendingResponseToolItem>();
+  let sawResponseLifecycleStart = false;
+  let sawResponseTerminal = false;
+
+  const emitOnce = (callId: string, name: string, rawArgs: string): void => {
+    if (emittedIds.has(callId)) return;
+    emittedIds.add(callId);
+    col.addToolCall(callId, name, rawArgs);
+  };
+
+  const resolvePendingItem = (itemIdRaw: unknown, outputIdxRaw: unknown): PendingResponseToolItem | undefined => {
+    const idKey = nonEmptyStr(itemIdRaw);
+    if (idKey && pendingItems.has(idKey)) return pendingItems.get(idKey);
+    if (typeof outputIdxRaw === 'number' && pendingItems.has(`idx_${outputIdxRaw}`)) {
+      return pendingItems.get(`idx_${outputIdxRaw}`);
+    }
+    const uniquePending = new Set(pendingItems.values());
+    return uniquePending.size === 1 ? uniquePending.values().next().value : undefined;
+  };
+
+  await consumeSseStream(stream, (frame) => {
+    const payload = parseJsonFrame(frame);
+    if (!payload) return;
+    const ev = nonEmptyStr(payload.type) || frame.event || '';
+
+    if (ev === 'response.output_text.delta') col.addText(payload.delta);
+    else if (ev === 'response.reasoning_summary_text.delta' || ev === 'response.reasoning_text.delta') col.addThinking(payload.delta);
+    else if (ev === 'response.output_item.added') {
+      const item = asRecord(payload.item);
+      if (item?.type === 'function_call') {
+        ctx.markFirstDelta();
+        const itemId = nonEmptyStr(item.id);
+        const idxNum = typeof payload.output_index === 'number' ? payload.output_index : col.state.toolCalls.length + pendingItems.size;
+        const keys = [itemId, `idx_${idxNum}`].filter(Boolean);
+        const callId = nonEmptyStr(item.call_id) || itemId || `call_${idxNum}`;
+        const init = nonEmptyStr(item.arguments);
+        const entry: PendingResponseToolItem = {
+          keys,
+          callId,
+          name: nonEmptyStr(item.name, 'unknown'),
+          initialArgs: init,
+          chunks: [],
+        };
+        for (const k of keys) pendingItems.set(k, entry);
+      }
+    } else if (ev === 'response.function_call_arguments.delta' && typeof payload.delta === 'string') {
+      ctx.markFirstDelta();
+      resolvePendingItem(payload.item_id, payload.output_index)?.chunks.push(payload.delta);
+    } else if (ev === 'response.output_item.done') {
+      const item = asRecord(payload.item);
+      if (item?.type === 'function_call') {
+        ctx.markFirstDelta();
+        const pending = resolvePendingItem(item.id, payload.output_index);
+        if (pending) {
+          for (const k of pending.keys) pendingItems.delete(k);
+        }
+        const idxNum = typeof payload.output_index === 'number' ? payload.output_index : col.state.toolCalls.length;
+        const callId =
+          nonEmptyStr(item.call_id) ||
+          nonEmptyStr(item.id) ||
+          pending?.callId ||
+          fallbackCallIdByIdx.get(idxNum) ||
+          `call_${idxNum}`;
+        fallbackCallIdByIdx.set(idxNum, callId);
+        const streamedArgs = pending?.chunks.join('').trim() ?? '';
+        const initArgs = pending?.initialArgs.trim() ?? '';
+        const doneArgs = nonEmptyStr(item.arguments).trim();
+        const rawArgs =
+          doneArgs && (doneArgs !== '{}' || !streamedArgs)
+            ? nonEmptyStr(item.arguments)
+            : (streamedArgs || doneArgs || initArgs || '{}');
+        emitOnce(callId, nonEmptyStr(item.name) || pending?.name || 'unknown', rawArgs);
+      }
+    } else if (ev === 'response.completed' || ev === 'response.incomplete') {
+      sawResponseTerminal = true;
+      const resp = asRecord(payload.response) ?? payload;
+      if (nonEmptyStr(resp.model)) col.state.payloadModel = String(resp.model);
+      if (Array.isArray(resp.output)) {
+        for (let outIdx = 0; outIdx < resp.output.length; outIdx += 1) {
+          const item = asRecord(resp.output[outIdx]);
+          if (item?.type === 'function_call') {
+            const fallbackId = fallbackCallIdByIdx.get(outIdx) ?? `call_${outIdx}`;
+            const cid = nonEmptyStr(item.call_id) || nonEmptyStr(item.id) || fallbackId;
+            fallbackCallIdByIdx.set(outIdx, cid);
+            emitOnce(
+              cid,
+              nonEmptyStr(item.name, 'unknown'),
+              typeof item.arguments === 'string' ? item.arguments : '{}',
+            );
+          } else if (item?.type === 'message' && col.state.text.length === 0 && Array.isArray(item.content)) {
+            for (const partRaw of item.content) {
+              const part = asRecord(partRaw);
+              if ((part?.type === 'output_text' || part?.type === 'text') && typeof part.text === 'string') {
+                col.addText(part.text);
+              }
+            }
+          }
+        }
+      }
+      const u = asRecord(resp.usage);
+      if (u) col.updateUsage(u.input_tokens, u.output_tokens, asRecord(u.input_tokens_details)?.cached_tokens);
+      const status = nonEmptyStr(resp.status, ev === 'response.incomplete' ? 'incomplete' : 'completed');
+      col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
+    } else if (ev === 'response.created' || ev === 'response.in_progress') {
+      sawResponseLifecycleStart = true;
+      const model = asRecord(payload.response)?.model;
+      if (nonEmptyStr(model)) col.state.payloadModel = String(model);
+    } else if (ev === 'response.failed' || ev === 'error') {
+      const errObj = asRecord(asRecord(payload.response)?.error) ?? asRecord(payload.error);
+      col.state.streamError = nonEmptyStr(errObj?.message) || nonEmptyStr(payload.message, 'OpenAI Responses SSE error');
+    }
+  }, signal, idleTimeoutMs);
+
+  const remainingPending = new Set(pendingItems.values());
+  if (!col.state.streamError && (remainingPending.size > 0 || (sawResponseLifecycleStart && !sawResponseTerminal))) {
+    col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed before terminal event';
+  }
+  for (const p of remainingPending) emitOnce(p.callId, p.name, p.chunks.join('') || p.initialArgs);
+  return col.finish();
+}
+
+export async function parseOpenAiCompletionsSse(
+  stream: ReadableStream<Uint8Array>,
+  ctx: SseParserContext,
+  signal?: AbortSignal,
+  idleTimeoutMs?: number,
+): Promise<ProtocolParseOutcome> {
+  const col = createTurnCollector(ctx);
+  const accumulators = new Map<number, { id: string; name: string; argChunks: string[]; emitted: boolean }>();
+  let unflushedCount = 0;
+  let sawAnyChoice = false;
+  let sawFinishOrDone = false;
+
+  const flushTools = (): void => {
+    if (unflushedCount === 0) return;
+    const entries = accumulators.size === 1
+      ? Array.from(accumulators.entries())
+      : Array.from(accumulators.entries()).sort(([a], [b]) => a - b);
+    for (const [idx, acc] of entries) {
+      if (acc.emitted) continue;
+      acc.emitted = true;
+      unflushedCount -= 1;
+      const args = acc.argChunks.length === 0 ? '' : acc.argChunks.length === 1 ? acc.argChunks[0]! : acc.argChunks.join('');
+      col.addToolCall(acc.id || `call_${idx}`, acc.name || 'unknown', args);
+    }
+  };
+
+  await consumeSseStream(stream, (frame) => {
+    if (isDoneSentinel(frame.data)) {
+      sawFinishOrDone = true;
+      return flushTools();
+    }
+    const payload = parseJsonFrame(frame, true);
+    if (!payload) return;
+    const errObj = asRecord(payload.error);
+    if (errObj) {
+      col.state.streamError = nonEmptyStr(errObj.message, 'Chat completions stream error');
+      return;
+    }
+    if (nonEmptyStr(payload.model)) col.state.payloadModel = String(payload.model);
+
+    const choice = Array.isArray(payload.choices) ? asRecord(payload.choices[0]) : undefined;
+    if (choice) sawAnyChoice = true;
+    const delta = asRecord(choice?.delta);
+    if (delta) {
+      col.addThinking(typeof delta.reasoning_content === 'string' ? delta.reasoning_content : delta.reasoning);
+      col.addText(delta.content);
+      if (Array.isArray(delta.tool_calls)) {
+        ctx.markFirstDelta();
+        for (let arrPos = 0; arrPos < delta.tool_calls.length; arrPos += 1) {
+          const tc = asRecord(delta.tool_calls[arrPos]);
+          if (!tc) continue;
+          const explicitIdx = typeof tc.index === 'number' ? tc.index : undefined;
+          let idx = explicitIdx ?? arrPos;
+          const incomingId = nonEmptyStr(tc.id);
+          if (explicitIdx === undefined && incomingId) {
+            const existingSlot = accumulators.get(idx);
+            if (existingSlot && existingSlot.id && existingSlot.id !== incomingId) {
+              idx = accumulators.size;
+            }
+          }
+          let acc = accumulators.get(idx);
+          if (!acc) {
+            acc = { id: '', name: '', argChunks: [], emitted: false };
+            accumulators.set(idx, acc);
+            unflushedCount += 1;
+          }
+          if (incomingId) acc.id = incomingId;
+          const fn = asRecord(tc.function);
+          if (typeof fn?.name === 'string' && fn.name.length > 0) {
+            if (!acc.name) acc.name = fn.name;
+            else if (acc.name !== fn.name) acc.name = `${acc.name}${fn.name}`;
+          }
+          if (typeof fn?.arguments === 'string' && fn.arguments.length > 0) acc.argChunks.push(fn.arguments);
+        }
+      }
+    }
+
+    const fr = nonEmptyStr(choice?.finish_reason);
+    if (fr) {
+      sawFinishOrDone = true;
+      flushTools();
+      col.setStop(
+        fr === 'length'
+          ? 'length'
+          : fr === 'tool_calls' || fr === 'function_call' || col.state.toolCalls.length > 0
+            ? 'tool_use'
+            : 'end_turn',
+      );
+    }
+
+    const u = asRecord(payload.usage);
+    if (u) col.updateUsage(u.prompt_tokens, u.completion_tokens, asRecord(u.prompt_tokens_details)?.cached_tokens);
+  }, signal, idleTimeoutMs);
+
+  if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
+    col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]';
+  }
+  flushTools();
+  return col.finish();
+}

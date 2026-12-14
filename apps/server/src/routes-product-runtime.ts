@@ -1,0 +1,783 @@
+/**
+ * Osmat v2.0.0 Runtime Execution, Prompt Compiler, Terminal & SSE Streaming Routes (`routes-product-runtime.ts`).
+ * - `POST /v1/prompt/compile`
+ * - `POST /v1/terminal/exec`
+ * - `POST /v1/runs/stream` (Real-time SSE agent loop)
+ * - `POST /v1/runs/:runId/steer` & `POST /v1/runs/:runId/abort`
+ * Author: Tanner
+ */
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { join, resolve } from 'node:path';
+import { isReasoningEffort } from '@osmat/protocol';
+import type {
+  ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
+  TerminalEngineKind, WireToolSchema,
+} from '@osmat/protocol';
+import {
+  analyzeTaskPrompt, buildHarnessToolSchemas, compileThreeTierSystemPrompt,
+  routeTaskAndModel, runAdaptiveAgentLoop,
+} from '@osmat/harness';
+import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
+import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
+import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
+import {
+  createDetachedRunEventSink,
+  handleDetachedRunControlRoute,
+  sanitizeIncomingImages,
+} from './product-run-stream.js';
+import {
+  createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
+} from './production-executors.js';
+import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
+import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
+import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-agent-tools.js';
+import { buildLocalMcpToolsRuntime } from './mcp-client.js';
+import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
+import { maskSecretKey } from './product-store.js';
+import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
+import type { OsmatHubStore } from './store.js';
+import { NodeWorkspaceOperations } from './workspace-ops.js';
+
+const HOST_CAPS_TTL_MS = 3_000;
+const hostCapsCache = new Map<string, { at: number; value: ProductHostCapabilities }>();
+const hostCapsInFlight = new Map<string, Promise<ProductHostCapabilities>>();
+const agentsMdCache = new Map<string, { file: string; mtimeMs: number; content: string }>();
+const customWorkspacePool = new Map<string, NodeWorkspaceOperations>();
+
+export function getOrCreateWorkspaceOps(
+  rootDir: string,
+  defaultWorkspace: NodeWorkspaceOperations,
+  dataDir?: string | null,
+): NodeWorkspaceOperations {
+  const absRoot = resolve(rootDir);
+  const normKey = process.platform === 'win32' ? absRoot.toLowerCase() : absRoot;
+  const defKey = process.platform === 'win32' ? resolve(defaultWorkspace.rootDir).toLowerCase() : resolve(defaultWorkspace.rootDir);
+  if (normKey === defKey) return defaultWorkspace;
+  const cached = customWorkspacePool.get(normKey);
+  if (cached) return cached;
+  const created = new NodeWorkspaceOperations(absRoot, { dataDir });
+  if (customWorkspacePool.size >= 24) {
+    const oldest = customWorkspacePool.keys().next().value;
+    if (oldest !== undefined) customWorkspacePool.delete(oldest);
+  }
+  customWorkspacePool.set(normKey, created);
+  return created;
+}
+
+function resolveEffectiveHarnessMode(baseMode: HarnessMode, strengthProfile?: ModelStrengthProfile): HarnessMode {
+  if (strengthProfile === 'strong-pi') return 'pi-sovereign';
+  if (strengthProfile === 'weak-omo') return baseMode === 'omo-dag' ? 'omo-dag' : 'omo-guarded';
+  return baseMode;
+}
+
+function execGitReadOnly(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolveOut) => {
+    execFile('git', args, { cwd, windowsHide: true, timeout: 1_500, maxBuffer: 256 * 1024 }, (err, stdout) => {
+      resolveOut(err ? null : typeof stdout === 'string' ? stdout : String(stdout ?? ''));
+    });
+  });
+}
+
+export async function probeHostCapabilities(
+  options: OsmatProductRouteOptions,
+  workspaceRootOverride?: string,
+): Promise<ProductHostCapabilities> {
+  const targetRoot = workspaceRootOverride?.trim() || options.workspace.rootDir;
+  const cacheKey = `${targetRoot}::${options.skipAdbProbe ? '1' : '0'}`;
+  if (!options.adbRunner) {
+    const cached = hostCapsCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < HOST_CAPS_TTL_MS) return { ...cached.value };
+    const inFlight = hostCapsInFlight.get(cacheKey);
+    if (inFlight) return { ...(await inFlight) };
+  }
+
+  const runProbe = async (): Promise<ProductHostCapabilities> => {
+    const platform: ProductHostCapabilities['platform'] =
+      process.platform === 'win32' ? 'windows' : process.platform === 'linux' ? 'linux' : 'browser';
+
+    // Single `git status --porcelain=v1 -b` replaces 2 separate git spawns (branch + dirty count).
+    const [gitStatusRaw, adbDevices] = await Promise.all([
+      execGitReadOnly(targetRoot, ['status', '--porcelain=v1', '-b']),
+      options.skipAdbProbe && !options.adbRunner
+        ? Promise.resolve([])
+        : listConnectedAdbDevicesFast({
+            skipAdbProbe: false,
+            adbBinPath: options.adbBinPath,
+            adbRunner: options.adbRunner,
+          }),
+    ]);
+
+    let gitBranch: string | undefined;
+    let gitDirtyCount: number | undefined;
+    if (gitStatusRaw !== null) {
+      const lines = gitStatusRaw.split(/\r?\n/);
+      let dirty = 0;
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        if (i === 0 && line.startsWith('## ')) {
+          const rest = line.slice(3).trim();
+          const dots = rest.indexOf('...');
+          const rawBranch = (dots === -1 ? rest : rest.slice(0, dots)).replace(/^No commits yet on /, '').trim();
+          if (rawBranch && !rawBranch.startsWith('HEAD (')) gitBranch = rawBranch;
+          else if (rawBranch.startsWith('HEAD (')) gitBranch = 'HEAD';
+        } else if (line.trim().length > 0) {
+          dirty += 1;
+        }
+      }
+      gitDirtyCount = dirty;
+    }
+
+    const result: ProductHostCapabilities = {
+      platform,
+      workspaceRoot: targetRoot,
+      ...(gitBranch ? { gitBranch } : {}),
+      ...(gitDirtyCount !== undefined ? { gitDirtyCount } : {}),
+      desktopDriverAvailable: options.desktopBridge.resolveDriverBinaryPath() !== null,
+      adbDevicesCount: adbDevices.filter((d) => d.state === 'device').length,
+    };
+    if (!options.adbRunner) {
+      hostCapsCache.set(cacheKey, { at: Date.now(), value: result });
+      if (hostCapsCache.size > 32) {
+        const oldestKey = hostCapsCache.keys().next().value;
+        if (oldestKey) hostCapsCache.delete(oldestKey);
+      }
+    }
+    return result;
+  };
+
+  if (!options.adbRunner) {
+    const p = runProbe().finally(() => { hostCapsInFlight.delete(cacheKey); });
+    hostCapsInFlight.set(cacheKey, p);
+    return { ...(await p) };
+  }
+  return { ...(await runProbe()) };
+}
+
+function readWorkspaceAgentsMd(workspaceRoot: string): string | undefined {
+  for (const name of ['AGENTS.md', 'AGENT.md', 'CLAUDE.md']) {
+    const candidate = join(workspaceRoot, name);
+    if (existsSync(candidate)) {
+      try {
+        const st = statSync(candidate);
+        const cached = agentsMdCache.get(workspaceRoot);
+        if (cached && cached.file === candidate && cached.mtimeMs === st.mtimeMs) return cached.content;
+        const content = readFileSync(candidate, 'utf8');
+        if (agentsMdCache.size >= 32) {
+          const oldest = agentsMdCache.keys().next().value;
+          if (oldest !== undefined) agentsMdCache.delete(oldest);
+        }
+        agentsMdCache.set(workspaceRoot, { file: candidate, mtimeMs: st.mtimeMs, content });
+        return content;
+      } catch { /* ignore */ }
+    }
+  }
+  return undefined;
+}
+
+async function resolveModelDescriptor(params: {
+  requestedModelId: string;
+  store: OsmatHubStore;
+  upstreamBaseUrl: string;
+  upstreamApiKey: string;
+  probeLiveMagpie: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<ModelDescriptor> {
+  const diy = params.store.getDiyProfile();
+  const builtin = getBuiltinModelCatalog(diy.tierOverrides);
+  const directHit = builtin.find((m) => m.id === params.requestedModelId);
+  if (directHit) return directHit;
+
+  if (params.probeLiveMagpie) {
+    const discovered = await discoverMagpieModelsReadOnly(params.store, params.upstreamBaseUrl, params.upstreamApiKey, params.fetchImpl);
+    const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
+    if (liveHit) return liveHit;
+  }
+  return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
+}
+
+export async function handleProductRuntimeRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+  method: string,
+  store: OsmatHubStore,
+  options: OsmatProductRouteOptions,
+): Promise<boolean> {
+  if (await handleDetachedRunControlRoute(req, res, pathname, method, store, options)) {
+    return true;
+  }
+  const { productStore, workspace, desktopBridge } = options;
+
+  if (method === 'POST' && pathname === '/v1/prompt/compile') {
+    const body = await readJsonBody(req);
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    // Fast-path: return session-frozen prompt immediately before spawning git/adb probes or disk reads.
+    if (sessionId && body.invalidate !== true) {
+      const cached = productStore.promptCache.get(sessionId);
+      if (cached) {
+        sendJson(res, 200, { ok: true, sessionId, fromCache: true, prompt: cached, ...cached });
+        return true;
+      }
+    }
+
+    const settings = productStore.getSettings();
+    const existingSession = sessionId ? productStore.getSession(sessionId) : undefined;
+
+    const requestedModelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : (existingSession?.modelId ?? settings.defaultModelId);
+    const strengthProfile: ModelStrengthProfile =
+      body.strengthProfile === 'strong-pi' || body.strengthProfile === 'weak-omo' || body.strengthProfile === 'auto'
+        ? body.strengthProfile
+        : (existingSession?.strengthProfile ?? 'auto');
+    const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (existingSession?.harnessMode ?? settings.defaultHarnessMode);
+    const harnessMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
+    const executionPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (existingSession?.executionPlane ?? settings.defaultExecutionPlane);
+    const candidateWs = typeof body.workspacePath === 'string' && body.workspacePath.trim()
+      ? body.workspacePath.trim()
+      : existingSession?.workspacePath;
+    const resolvedWsRoot =
+      (candidateWs ? resolveStrictRegisteredWorkspace(candidateWs, options) : null)
+      ?? workspace.rootDir;
+
+    const model = await resolveModelDescriptor({
+      requestedModelId, store,
+      upstreamBaseUrl: resolveEffectiveUpstreamBase(settings.upstreamBaseUrl || options.magpieUrl),
+      upstreamApiKey: settings.upstreamApiKey,
+      probeLiveMagpie: false,
+    });
+    const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
+    const samplePrompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : 'Inspect workspace and verify changes.';
+    const surface = executionPlane === 'phone-direct-api' ? 'android' : 'desktop';
+    const decision = routeTaskAndModel(model, analyzeTaskPrompt(samplePrompt, surface), diy, harnessMode);
+    const capabilities = await probeHostCapabilities(options, resolvedWsRoot);
+    const useTieredTools = body.tiered !== false;
+    const adbConnected = (capabilities.adbDevicesCount ?? 0) > 0;
+    const activeToolNames = buildHarnessToolSchemas(decision, useTieredTools ? { tiered: true, surface, adbConnected } : undefined).map((t) => t.name);
+    const startInstruction = typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction;
+    const agentsMdContent = readWorkspaceAgentsMd(resolvedWsRoot);
+
+    const compileParams = {
+      model, decision, diy, strengthProfile, capabilities, agentsMdContent,
+      skills: productStore.listSkills(),
+      memory: productStore.getMemoryState(),
+      startInstruction, activeToolNames,
+    };
+
+    if (sessionId) {
+      if (body.invalidate === true) productStore.promptCache.invalidate(sessionId);
+      const { prompt, fromCache } = productStore.promptCache.getOrCompile(sessionId, compileParams);
+      sendJson(res, 200, { ok: true, sessionId, fromCache, prompt, ...prompt });
+      return true;
+    }
+
+    const prompt = compileThreeTierSystemPrompt(compileParams);
+    sendJson(res, 200, { ok: true, fromCache: false, prompt, ...prompt });
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/v1/terminal/exec') {
+    const body = await readJsonBody(req);
+    const command = typeof body.command === 'string' ? body.command : '';
+    if (!command.trim()) {
+      sendJson(res, 400, { ok: false, error: 'empty_command', message: 'Non-empty terminal command is required.' });
+      return true;
+    }
+    const engine = typeof body.engine === 'string' ? (body.engine as TerminalEngineKind) : 'host-shell';
+    const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
+    const timeoutMs = typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : 'default';
+    const reqWsPath = typeof body.workspacePath === 'string' && body.workspacePath.trim() ? body.workspacePath.trim() : undefined;
+    let resolvedTermRoot = workspace.rootDir;
+    if (reqWsPath) {
+      const regReq = resolveStrictRegisteredWorkspace(reqWsPath, options);
+      if (!regReq) {
+        sendJson(res, 403, { ok: false, error: 'workspace_not_registered', message: 'Terminal workspacePath is not registered.' });
+        return true;
+      }
+      resolvedTermRoot = regReq;
+    } else {
+      const sessionWsPath = productStore.getSessionWorkspacePath(sessionId);
+      const fromCwd = cwd && options.workspaceBrowser ? options.workspaceBrowser.findRegisteredWorkspaceForPath(cwd) : null;
+      const fromSession = sessionWsPath ? resolveStrictRegisteredWorkspace(sessionWsPath, options) : null;
+      resolvedTermRoot = fromCwd ?? fromSession ?? workspace.rootDir;
+    }
+    const effectiveTermWorkspace = getOrCreateWorkspaceOps(resolvedTermRoot, workspace, productStore.dataDir);
+
+    const result = await executeInteractiveTerminal(
+      { engine, command, cwd, timeoutMs, sessionId },
+      { workspace: effectiveTermWorkspace, sessionCwds: options.sessionCwds, skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner },
+    );
+    sendJson(res, 200, { ...result, result });
+    return true;
+  }
+
+  const steerMatch = method === 'POST' ? /^\/v1\/runs\/([^/]+)\/steer$/.exec(pathname) : null;
+  if (steerMatch) {
+    const runId = decodeURIComponent(steerMatch[1]!);
+    const body = await readJsonBody(req);
+    const msg = typeof body.message === 'string' ? body.message : typeof body.text === 'string' ? body.text : '';
+    if (!msg.trim()) {
+      sendJson(res, 400, { ok: false, error: 'invalid_message', message: 'Non-empty steer message is required.' });
+      return true;
+    }
+    const enq = productStore.enqueueSteer(runId, msg);
+    if (!enq.ok) {
+      sendJson(res, 404, { ok: false, error: 'run_not_active', message: `Active run "${runId}" not found.` });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, runId, sessionId: enq.sessionId, queuedCount: enq.queuedCount });
+    return true;
+  }
+
+  const abortMatch = method === 'POST' ? /^\/v1\/runs\/([^/]+)\/abort$/.exec(pathname) : null;
+  if (abortMatch) {
+    const runId = decodeURIComponent(abortMatch[1]!);
+    const aborted = productStore.abortRun(runId);
+    if (!aborted.ok) {
+      sendJson(res, 404, { ok: false, error: 'run_not_active', message: `Active run "${runId}" not found.` });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, runId, sessionId: aborted.sessionId, aborted: true });
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/v1/runs/stream') {
+    const body = await readJsonBody(req, 30_000, 32 * 1024 * 1024);
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    const attachedImages = sanitizeIncomingImages(body.images);
+    if (!prompt && !attachedImages) {
+      sendJson(res, 400, { ok: false, error: 'prompt_required', message: 'Non-empty prompt or image attachment is required.' });
+      return true;
+    }
+    const effectivePrompt = prompt || '请分析附带的图片。';
+
+    const settings = productStore.getSettings();
+    const requestedSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    let session = requestedSessionId ? productStore.getSession(requestedSessionId) : undefined;
+    const autoTitle = effectivePrompt.replace(/\s+/g, ' ').slice(0, 64);
+
+    const requestedModelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : (session?.modelId ?? settings.defaultModelId);
+    const requestedAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : (session?.agentId ?? 'osmat');
+    const strengthProfile: ModelStrengthProfile =
+      body.strengthProfile === 'strong-pi' || body.strengthProfile === 'weak-omo' || body.strengthProfile === 'auto'
+        ? body.strengthProfile
+        : (session?.strengthProfile ?? 'auto');
+    const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (session?.harnessMode ?? settings.defaultHarnessMode);
+    const requestedMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
+    const permissionPolicy: PermissionPolicy | undefined =
+      body.permissionPolicy === 'strict' || body.permissionPolicy === 'full' || body.permissionPolicy === 'auto'
+        ? body.permissionPolicy
+        : undefined;
+    const requestedPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (session?.executionPlane ?? settings.defaultExecutionPlane);
+    let requestedWsPath: string | undefined;
+    if (typeof body.workspacePath === 'string' && body.workspacePath.trim()) {
+      const regWs = resolveStrictRegisteredWorkspace(body.workspacePath, options);
+      if (!regWs) {
+        sendJson(res, 403, { ok: false, error: 'workspace_not_registered', message: 'Workspace path is not registered.' });
+        return true;
+      }
+      requestedWsPath = regWs;
+    } else if (session?.workspacePath) {
+      requestedWsPath = resolveStrictRegisteredWorkspace(session.workspacePath, options) ?? undefined;
+    }
+
+    if (!session) {
+      session = productStore.createSession({
+        sessionId: requestedSessionId, title: autoTitle,
+        workspacePath: requestedWsPath, agentId: requestedAgentId, strengthProfile,
+        modelId: requestedModelId, harnessMode: requestedMode, executionPlane: requestedPlane,
+      });
+    } else {
+      if (typeof body.truncateBeforeEntryId === 'string' && body.truncateBeforeEntryId.trim()) {
+        session = productStore.truncateSessionEntries(session.sessionId, { beforeEntryId: body.truncateBeforeEntryId.trim() }) ?? session;
+      }
+      const hasBranchParent = Object.prototype.hasOwnProperty.call(body, 'branchParentId');
+      const explicitActiveLeaf = !hasBranchParent && Object.prototype.hasOwnProperty.call(body, 'activeLeafId')
+        ? (body.activeLeafId === null
+          ? null
+          : typeof body.activeLeafId === 'string' && body.activeLeafId.trim()
+            ? body.activeLeafId.trim()
+            : undefined)
+        : undefined;
+      const shouldRetitle = !session.title.trim() || session.title === 'New Session' || session.title === '新建对话' || session.title === 'Untitled';
+      session = productStore.updateSession(session.sessionId, {
+        ...(shouldRetitle ? { title: autoTitle } : {}),
+        ...(requestedWsPath ? { workspacePath: requestedWsPath } : {}),
+        ...(explicitActiveLeaf !== undefined ? { activeLeafId: explicitActiveLeaf } : {}),
+        agentId: requestedAgentId, strengthProfile,
+        modelId: requestedModelId, harnessMode: requestedMode, executionPlane: requestedPlane,
+      }) ?? session;
+    }
+
+    const effectiveActiveLeafId = Object.prototype.hasOwnProperty.call(body, 'branchParentId')
+      ? (typeof body.branchParentId === 'string' && body.branchParentId.trim() ? body.branchParentId.trim() : null)
+      : session.activeLeafId;
+    let streamedPersistCount = 0;
+
+    const runEpoch = productStore.getSessionEpoch(session.sessionId);
+    const requestedRunId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : undefined;
+    const runCtrl = productStore.registerRun(requestedRunId, session.sessionId);
+    const maxTurns = typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns) ? Math.max(1, Math.min(64, Math.floor(body.maxTurns))) : 25;
+
+    res.socket?.setNoDelay(true);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'X-Osmat-Run-Id': runCtrl.runId,
+      'X-Osmat-Session-Id': session.sessionId,
+    });
+    res.flushHeaders?.();
+
+    const sink = createDetachedRunEventSink({ runId: runCtrl.runId, sessionId: session.sessionId, res, store, options });
+    let currentTurnNum = 1;
+    let releaseCollabLease: (() => void) | undefined;
+    const writeSse: Parameters<typeof runAdaptiveAgentLoop>[0]['onLoopEvent'] = (ev) => {
+      if (ev.type === 'turn_start') currentTurnNum = ev.turn;
+      sink.publishEvent(ev);
+    };
+
+    try {
+      const requestedSlotId = typeof body.slotId === 'string' && body.slotId.trim() ? body.slotId.trim() : undefined;
+      const slotRecord = requestedSlotId ? options.collabRuntime?.slots.getSlot(requestedSlotId) : null;
+      const effectiveWsRoot = slotRecord?.worktreePath ?? requestedWsPath ?? workspace.rootDir;
+      const baseWorkspace = getOrCreateWorkspaceOps(effectiveWsRoot, workspace, productStore.dataDir);
+      const collabPrep = options.collabRuntime?.prepareRunWorkspace({
+        runId: runCtrl.runId,
+        sessionId: session.sessionId,
+        workspaceRoot: effectiveWsRoot,
+        baseWorkspace,
+        agentLabel: requestedAgentId,
+        taskTitle: session.title || effectivePrompt.slice(0, 80),
+        intentSummary: typeof body.intentSummary === 'string' && body.intentSummary.trim() ? body.intentSummary.trim() : effectivePrompt.slice(0, 200),
+        collabMode: body.collabMode === 'readonly' || body.collabMode === 'scoped_shared' || body.collabMode === 'isolated_worktree' ? body.collabMode : undefined,
+        writeScope: body.writeScope && typeof body.writeScope === 'object' && !Array.isArray(body.writeScope) ? (body.writeScope as { allowGlobs: string[]; protectedHotspots?: string[]; allowHotspots?: boolean }) : undefined,
+        slotId: requestedSlotId,
+      });
+      if (collabPrep && !collabPrep.ok) {
+        writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: collabPrep.error || 'Workspace collaboration lease rejected.' });
+        return true;
+      }
+      releaseCollabLease = collabPrep?.release;
+      const effectiveWorkspace = baseWorkspace;
+      const guardedWorkspace = collabPrep?.workspace ?? baseWorkspace;
+      const coordinationContext = collabPrep?.coordinationContext || undefined;
+
+      // External CLIs (Claude Code / Codex / Gemini CLI / OpenCode) run through the official
+      // AgentHub Remote v3 runner (`/v3/remote/runners/:id/commands`), never via ad-hoc local subprocesses.
+      if (requestedAgentId !== 'osmat') {
+        writeSse({
+          type: 'run_error',
+          sessionId: session.sessionId,
+          turn: 0,
+          message: `External CLI agent "${requestedAgentId}" is managed by AgentHub Remote v3. Open or create a workstation session via /v3/remote/runners/:id/commands instead of /v1/runs/stream.`,
+        });
+        return true;
+      }
+
+      const requestedBaseOverride = typeof body.upstreamBaseUrl === 'string' && body.upstreamBaseUrl.trim()
+        ? body.upstreamBaseUrl.trim()
+        : typeof body.apiBaseUrl === 'string' && body.apiBaseUrl.trim()
+          ? body.apiBaseUrl.trim()
+          : undefined;
+      const configuredStoredBase = settings.upstreamBaseUrl || options.magpieUrl;
+      const endpointBase = resolveEffectiveUpstreamBase(requestedBaseOverride || configuredStoredBase);
+      const allowStoredKey =
+        !requestedBaseOverride ||
+        hasSameUrlOrigin(endpointBase, configuredStoredBase ? resolveEffectiveUpstreamBase(configuredStoredBase) : undefined);
+      const rawRunKey =
+        typeof body.upstreamApiKey === 'string' && body.upstreamApiKey.trim()
+          ? body.upstreamApiKey.replace(/[\r\n]+/g, '').trim()
+          : typeof body.apiKey === 'string' && body.apiKey.trim()
+            ? body.apiKey.replace(/[\r\n]+/g, '').trim()
+            : '';
+      const hasExplicitRunKey =
+        rawRunKey.length > 0 && !isMaskedApiKeyPlaceholder(rawRunKey, maskSecretKey(settings.upstreamApiKey));
+      const apiKey = hasExplicitRunKey
+        ? rawRunKey
+        : ((allowStoredKey ? settings.upstreamApiKey : '') || 'magpie-osmat');
+
+      let effectiveModelId = requestedModelId;
+      let preDiscoveredModel: ModelDescriptor | undefined;
+      if (!effectiveModelId) {
+        const discovered = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl);
+        preDiscoveredModel = discovered.models[0];
+        effectiveModelId = preDiscoveredModel?.id ?? '';
+      }
+      if (!effectiveModelId) {
+        writeSse({
+          type: 'run_error',
+          sessionId: session.sessionId,
+          turn: 0,
+          message: 'No model selected or discovered. Configure an API endpoint or select a model in Settings.',
+        });
+        return true;
+      }
+
+      const [model, hostCapabilities] = await Promise.all([
+        preDiscoveredModel
+          ? Promise.resolve(preDiscoveredModel)
+          : resolveModelDescriptor({
+              requestedModelId: effectiveModelId, store, upstreamBaseUrl: endpointBase, upstreamApiKey: apiKey,
+              probeLiveMagpie: Boolean(options.magpieUrl || body.upstreamBaseUrl || settings.upstreamBaseUrl),
+              fetchImpl: options.fetchImpl,
+            }),
+        probeHostCapabilities(options, effectiveWsRoot),
+      ]);
+
+      const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
+      const taskProfile = analyzeTaskPrompt(effectivePrompt, requestedPlane === 'phone-direct-api' ? 'android' : 'desktop');
+      if (attachedImages) taskProfile.hasVisualInput = true;
+      const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, requestedMode);
+      if (isReasoningEffort(body.effort) && model.supportedEfforts.includes(body.effort)) {
+        decision.recommendedEffort = body.effort;
+      }
+      // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
+      const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);
+      // Sync `~/.Osmat/skills/` before compiling prompt so newly dropped SKILL.md files take effect immediately
+      productStore.listSkills();
+
+      const hostHandlers = createServerHostToolHandlers({
+        workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
+        skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
+        signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl,
+        onCheckpointCreated: (cp) => { productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }); },
+        onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
+        onMemoryMutated: () => { productStore.persistMemoryFiles(); },
+        onSkillMutated: () => { productStore.persistSkills(); },
+        drainSteerMessages: () => productStore.drainSteer(runCtrl.runId),
+      });
+
+      const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
+      let magpieExtraHeaders: Record<string, string> | undefined;
+      let magpieExtraTools: WireToolSchema[] | undefined;
+      let magpieExtraToolExecutor:
+        | ((call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>)
+        | undefined;
+      if (options.magpiePluginStore?.getRawConfig().enabled) {
+        const rawMp = options.magpiePluginStore.getRawConfig();
+        const effMp = options.magpiePluginStore.resolveEffectiveConnection();
+        if (effMp.baseUrl && hasSameUrlOrigin(endpointBase, effMp.baseUrl)) {
+          const hdrs: Record<string, string> = {};
+          if (effMp.pinnedAccount) hdrs['X-Magpie-Account'] = effMp.pinnedAccount;
+          if (endpointBase.toLowerCase().startsWith('https://') && effMp.cfClientId && effMp.cfClientSecret) {
+            hdrs['CF-Access-Client-Id'] = effMp.cfClientId;
+            hdrs['CF-Access-Client-Secret'] = effMp.cfClientSecret;
+          }
+          if (Object.keys(hdrs).length > 0) magpieExtraHeaders = hdrs;
+        }
+        if (effMp.baseUrl && rawMp.enabledMcpServers.length > 0) {
+          const allowedServers = rawMp.enabledMcpServers;
+          magpieExtraTools = [
+            {
+              name: 'magpie_mcp',
+              description: `Invoke an enabled read-only Magpie cloud MCP server (${allowedServers.join(', ')}). Pass action="list_tools" to inspect tools on a server, or action="call_tool" with tool and arguments.`,
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  server: { type: 'string', enum: allowedServers, description: 'Enabled Magpie cloud MCP server name.' },
+                  action: { type: 'string', enum: ['list_tools', 'call_tool'], description: 'list_tools or call_tool (default call_tool).' },
+                  tool: { type: 'string', description: 'MCP tool name when action=call_tool.' },
+                  arguments: { type: 'object', description: 'JSON object arguments for the MCP tool.' },
+                },
+                required: ['server'],
+              },
+            },
+          ];
+          magpieExtraToolExecutor = async (call) => {
+            if (call.name !== 'magpie_mcp') return null;
+            const server = typeof call.input.server === 'string' ? call.input.server.trim() : '';
+            if (!allowedServers.includes(server)) {
+              return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `MCP server "${server}" is not enabled in Magpie plugin settings.` }) };
+            }
+            try {
+              const mpClient = new MagpieCloudClient({
+                baseUrl: effMp.baseUrl,
+                apiKey: effMp.apiKey,
+                cfClientId: effMp.cfClientId,
+                cfClientSecret: effMp.cfClientSecret,
+                fetchImpl: options.fetchImpl,
+              });
+              const action = typeof call.input.action === 'string' ? call.input.action : 'call_tool';
+              if (action === 'list_tools') {
+                const listed = await mpClient.listMcpTools(server);
+                return { ok: listed.ok, isError: !listed.ok, content: JSON.stringify(listed).slice(0, 12_000) };
+              }
+              const tool = typeof call.input.tool === 'string' ? call.input.tool.trim() : '';
+              if (!tool) {
+                return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: 'tool name is required for action=call_tool' }) };
+              }
+              const args = call.input.arguments && typeof call.input.arguments === 'object' && !Array.isArray(call.input.arguments)
+                ? (call.input.arguments as Record<string, unknown>)
+                : {};
+              const out = await mpClient.callMcpTool(server, tool, args);
+              return { ok: out.ok, isError: !out.ok, content: (out.ok ? out.contentText : JSON.stringify(out)).slice(0, 16_000) };
+            } catch (err) {
+              return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) };
+            }
+          };
+        }
+      }
+      const streamTurnWithMagpie = magpieExtraHeaders
+        ? (wireReq: Parameters<typeof baseStreamTurn>[0]) =>
+            baseStreamTurn({ ...wireReq, extraHeaders: { ...magpieExtraHeaders, ...wireReq.extraHeaders } })
+        : baseStreamTurn;
+
+      const dovetToolRuntime = buildDovetAgentToolsRuntime({
+        dovetPluginStore: options.dovetPluginStore,
+        workspaceRoot: effectiveWorkspace.rootDir,
+        sessionId: session.sessionId,
+        dataDir: productStore.dataDir,
+        fetchImpl: options.fetchImpl,
+      });
+      const crossDeviceRuntime = buildCrossDeviceAgentToolsRuntime(options.crossDeviceBridge);
+      const localMcpRuntime = buildLocalMcpToolsRuntime({
+        fetchImpl: options.fetchImpl,
+        signal: runCtrl.abortController.signal,
+      });
+      const bgProcessRuntime = buildBgProcessToolsRuntime({
+        workspaceRoot: effectiveWorkspace.rootDir,
+      });
+      const composedExtras = composeExtraToolRuntimes([
+        magpieExtraTools && magpieExtraToolExecutor
+          ? { tools: magpieExtraTools, execute: magpieExtraToolExecutor }
+          : null,
+        localMcpRuntime,
+        bgProcessRuntime,
+        dovetToolRuntime,
+        crossDeviceRuntime,
+      ]);
+
+      const useTieredTools = body.tieredTools !== false;
+      const priorCount = session.entries.length;
+      const effectivePermissionPolicy: PermissionPolicy =
+        permissionPolicy ??
+        (requestedMode === 'omo-guarded'
+          ? 'strict'
+          : requestedMode === 'pi-sovereign'
+            ? 'full'
+            : 'auto');
+      const enableLiveApprovals =
+        body.disableApprovals !== true &&
+        (effectivePermissionPolicy === 'strict' || effectivePermissionPolicy === 'auto' || body.enableApprovals === true);
+      let availableModels: ModelDescriptor[] | undefined;
+      if (decision.resolvedMode === 'omo-dag') {
+        const discovered = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl).catch(() => null);
+        availableModels = discovered && discovered.models.length > 0 ? discovered.models : getBuiltinModelCatalog(effectiveDiy.tierOverrides);
+      }
+      const isRunStillAuthoritative = (): boolean =>
+        !runCtrl.abortController.signal.aborted &&
+        productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
+        productStore.getActiveRun(session!.sessionId)?.runId === runCtrl.runId;
+
+      const loopRes = await runAdaptiveAgentLoop({
+        prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
+        strengthProfile, tieredTools: useTieredTools,
+        permissionPolicy: effectivePermissionPolicy,
+        sessionAllowedTools: session.allowedTools,
+        onAllowToolInSession: (toolName) => { productStore.allowToolInSession(session!.sessionId, toolName); },
+        ...(availableModels ? { availableModels } : {}),
+        ...(effectiveActiveLeafId !== undefined ? { activeLeafId: effectiveActiveLeafId } : {}),
+        ...(enableLiveApprovals ? { awaitToolApproval: sink.createApprovalWaiter(() => currentTurnNum, runCtrl.abortController.signal) } : {}),
+        extraTools: composedExtras.extraTools,
+        extraToolExecutor: composedExtras.extraToolExecutor,
+        streamTurn: streamTurnWithMagpie,
+        workspace: guardedWorkspace,
+        codemodeRunner: (code, cmOpts) =>
+          executeQuickJsWasiCodemode(code, {
+            ...cmOpts,
+            workspace: guardedWorkspace,
+            productionOnly: true,
+            signal: cmOpts?.signal ?? runCtrl.abortController.signal,
+            hostHandlers,
+            memoryStore: productStore.memoryStore,
+            sessionId: session!.sessionId,
+          }),
+        endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
+        priorEntries: session.entries, initialTodos: session.todos,
+        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: productStore.skillsRegistry,
+        startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
+        signal: runCtrl.abortController.signal,
+        onEntry: (entry) => {
+          if (isRunStillAuthoritative()) {
+            productStore.appendSessionEntriesFast(session!.sessionId, [entry], undefined, runEpoch);
+            streamedPersistCount += 1;
+          }
+        },
+        onLoopEvent: writeSse,
+      });
+      sink.flushPendingDelta();
+      // Epoch-fenced final persist: upsert full deltaEntries so post-stream fields (receiptCheck, dagSnapshot) persist!
+      const deltaEntries = loopRes.entries.length > priorCount ? loopRes.entries.slice(priorCount) : loopRes.entries;
+      if (isRunStillAuthoritative()) {
+        productStore.appendSessionEntriesFast(session.sessionId, deltaEntries, loopRes.todos, runEpoch);
+      }
+      if (!runCtrl.abortController.signal.aborted && options.fcmPush) {
+        const lastAssistant = [...deltaEntries]
+          .reverse()
+          .find((e) => e.kind === 'assistant' && typeof e.content === 'string' && e.content.trim().length > 0);
+        const snippet =
+          lastAssistant && typeof lastAssistant.content === 'string'
+            ? lastAssistant.content.replace(/\s+/g, ' ').trim().slice(0, 200)
+            : '智能体已完成本轮任务回复。';
+        void options.fcmPush
+          .sendNotification({
+            title: `Osmat · ${session.title || '回复已完成'}`,
+            body: snippet,
+            type: 'reply',
+            sessionId: session.sessionId,
+            suppressWhenPcActive: true,
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      sink.flushPendingDelta();
+      const stillAuth =
+        !runCtrl.abortController.signal.aborted &&
+        productStore.getSessionEpoch(session.sessionId) === runEpoch &&
+        productStore.getActiveRun(session.sessionId)?.runId === runCtrl.runId;
+      if (stillAuth && streamedPersistCount === 0) {
+        productStore.appendSessionEntriesFast(
+          session.sessionId,
+          [
+            {
+              id: `${runCtrl.runId}-user`,
+              parentId: effectiveActiveLeafId !== undefined ? effectiveActiveLeafId : (session.entries.at(-1)?.id ?? null),
+              timestamp: new Date().toISOString(),
+              kind: 'user',
+              title: 'User Prompt',
+              content: effectivePrompt,
+              ...(attachedImages ? { images: attachedImages } : {}),
+              harnessMode: 'pi-sovereign',
+              modelId: requestedModelId || settings.defaultModelId,
+            },
+          ],
+          undefined,
+          runEpoch,
+        );
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg });
+      if (!runCtrl.abortController.signal.aborted && options.fcmPush) {
+        void options.fcmPush
+          .sendNotification({
+            title: `Osmat · ${session.title || '任务'} 执行异常`,
+            body: errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
+            type: 'alert',
+            sessionId: session.sessionId,
+            suppressWhenPcActive: true,
+          })
+          .catch(() => {});
+      }
+    } finally {
+      releaseCollabLease?.();
+      sink.cleanup();
+      productStore.finishRun(runCtrl.runId, runCtrl);
+    }
+    return true;
+  }
+
+  return false;
+}

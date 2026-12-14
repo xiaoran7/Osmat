@@ -1,0 +1,285 @@
+/**
+ * Osmat v2.6.3 — Platform-Aware Notification, Haptics & Remote Push Bridge (`notificationsBridge.ts`).
+ * - Android (`OsmatAndroidBridge`): enforces OS runtime notification permission + native heads-up alerts + haptics.
+ * - Windows/Desktop Tauri (`isTauriDesktopHost`): treats desktop alerts as ready without bogus WebView2 site-permission blocks,
+ *   emitting in-app/desktop alert events gracefully when Web `Notification.permission` is unavailable.
+ * - Standard Web Browser: respects `window.Notification.permission` without Android-specific copy.
+ * Author: Tanner
+ */
+import { isTauriDesktopHost, notifyDesktopNative } from '../utils/tauriHostBridge';
+import { sendFcmPushNotification } from './productConfigActions';
+
+export interface OsmatNotificationDispatchPrefs {
+  enabled?: boolean;
+  notifyApprovals: boolean;
+  notifyReplies: boolean;
+  inAppBanner: boolean;
+  haptics: boolean;
+  fcmEnabled: boolean;
+  agentHubFcmEnabled?: boolean;
+  smartPcActiveMute?: boolean;
+  ntfyEnabled: boolean;
+  ntfyServer: string;
+  ntfyTopic: string;
+  ntfyToken: string;
+}
+
+export type NotificationPermissionState = 'granted' | 'prompt' | 'blocked' | 'unsupported';
+export type NotificationPermissionRequestResult = 'granted' | 'pending' | 'blocked' | 'unsupported';
+
+interface NativeNotifyBridge {
+  performHaptic?: (kind: string) => void;
+  getNotificationPermissionState?: () => string;
+  requestNotificationPermission?: () => boolean;
+  openNotificationSettings?: () => boolean;
+  setNativeAlertsEnabled?: (enabled: boolean) => boolean;
+  postAlertNotification?: (title: string, body: string) => boolean;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestIgnoreBatteryOptimizations?: () => boolean;
+  openPowerWhitelistSettings?: () => boolean;
+  openAutoStartSettings?: () => boolean;
+}
+
+let cachedHapticsEnabled = true;
+
+export function setCachedHapticsEnabled(enabled: boolean): void {
+  cachedHapticsEnabled = enabled;
+}
+
+export function getCachedHapticsEnabled(): boolean {
+  return cachedHapticsEnabled;
+}
+
+export function triggerOsmatHaptic(kind: 'tick' | 'confirm' = 'tick'): void {
+  if (typeof window === 'undefined') return;
+  if (!cachedHapticsEnabled) return;
+  try {
+    const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+    if (bridge?.performHaptic) {
+      bridge.performHaptic(kind);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(kind === 'confirm' ? 16 : 8);
+    }
+  } catch { /* ignore */ }
+}
+
+export function hasAndroidNotificationBridge(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  return Boolean(bridge?.requestNotificationPermission || bridge?.openNotificationSettings);
+}
+
+export function readNotificationPermissionState(): NotificationPermissionState {
+  if (typeof window === 'undefined') return 'unsupported';
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  if (bridge?.getNotificationPermissionState) {
+    const raw = bridge.getNotificationPermissionState();
+    if (raw === 'granted' || raw === 'prompt' || raw === 'blocked') return raw;
+  }
+  if (isTauriDesktopHost()) {
+    return 'granted';
+  }
+  if (!('Notification' in window)) return 'unsupported';
+  if (Notification.permission === 'granted') return 'granted';
+  if (Notification.permission === 'denied') return 'blocked';
+  return 'prompt';
+}
+
+export function syncNativeAlertsEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+    bridge?.setNativeAlertsEnabled?.(enabled);
+  } catch { /* ignore */ }
+}
+
+export function openSystemNotificationSettings(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  return Boolean(bridge?.openNotificationSettings?.());
+}
+
+export function readBatteryOptimizationIgnored(): boolean | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  if (!bridge?.isIgnoringBatteryOptimizations) return null;
+  try {
+    return Boolean(bridge.isIgnoringBatteryOptimizations());
+  } catch {
+    return null;
+  }
+}
+
+export function requestIgnoreBatteryOptimizationsAction(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  try {
+    return Boolean(bridge?.requestIgnoreBatteryOptimizations?.());
+  } catch {
+    return false;
+  }
+}
+
+export function openBackgroundPowerSettingsAction(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  try {
+    return Boolean(bridge?.openPowerWhitelistSettings?.());
+  } catch {
+    return false;
+  }
+}
+
+export function openAutoStartSettingsAction(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  try {
+    return Boolean(bridge?.openAutoStartSettings?.());
+  } catch {
+    return false;
+  }
+}
+
+export async function requestNotificationPermissionAction(): Promise<NotificationPermissionRequestResult> {
+  if (typeof window === 'undefined') return 'unsupported';
+  const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  if (bridge?.requestNotificationPermission) {
+    return bridge.requestNotificationPermission() ? 'granted' : 'pending';
+  }
+  if (isTauriDesktopHost()) {
+    return 'granted';
+  }
+  if (!('Notification' in window)) return 'unsupported';
+  if (Notification.permission === 'granted') return 'granted';
+  if (Notification.permission === 'denied') return 'blocked';
+  try {
+    return (await Notification.requestPermission()) === 'granted' ? 'granted' : 'blocked';
+  } catch {
+    return 'blocked';
+  }
+}
+
+export async function ensureNotificationPermission(): Promise<'granted' | 'denied' | 'unsupported'> {
+  const res = await requestNotificationPermissionAction();
+  if (res === 'granted') return 'granted';
+  if (res === 'unsupported') return 'unsupported';
+  return 'denied';
+}
+
+export async function dispatchOsmatNotification(
+  title: string,
+  body: string,
+  notifPrefs: OsmatNotificationDispatchPrefs,
+  forceEvenIfFocused = false,
+  onClick?: () => void,
+): Promise<{ localShown: boolean; ntfySent: boolean; ntfyError?: string; fcmSent?: boolean; fcmError?: string }> {
+  if (notifPrefs.enabled === false && !forceEvenIfFocused) {
+    return { localShown: false, ntfySent: false };
+  }
+  let localShown = false;
+  let ntfySent = false;
+  let ntfyError: string | undefined;
+  let fcmSent = false;
+  let fcmError: string | undefined;
+  const hasAndroidBridge =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge?.postAlertNotification);
+  const inTauri = isTauriDesktopHost();
+
+  const isUnfocused = typeof document === 'undefined' ? true : (document.hidden || !document.hasFocus());
+  if (typeof window !== 'undefined' && (forceEvenIfFocused || isUnfocused)) {
+    const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+    if (bridge?.postAlertNotification) {
+      localShown = Boolean(bridge.postAlertNotification(title, body));
+    } else if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        const notif = new Notification(title, {
+          body,
+          requireInteraction: false,
+          silent: false,
+        });
+        const autoCloseTimer = window.setTimeout(() => {
+          try {
+            notif.close();
+          } catch { /* ignore */ }
+        }, 5_000);
+        notif.onclose = () => {
+          window.clearTimeout(autoCloseTimer);
+        };
+        notif.onclick = () => {
+          window.clearTimeout(autoCloseTimer);
+          window.focus();
+          onClick?.();
+          notif.close();
+        };
+        localShown = true;
+      } catch { /* ignore */ }
+    } else if (inTauri) {
+      try {
+        window.dispatchEvent(new CustomEvent('osmat-desktop-alert', { detail: { title, body } }));
+        void notifyDesktopNative(title, body);
+        localShown = true;
+      } catch { /* ignore */ }
+    }
+  }
+
+  if (notifPrefs.ntfyEnabled && notifPrefs.ntfyTopic.trim()) {
+    const topic = notifPrefs.ntfyTopic.trim();
+    let server = (notifPrefs.ntfyServer.trim() || 'https://ntfy.sh').replace(/\/+$/, '');
+    const encTopic = encodeURIComponent(topic);
+    if (server.endsWith(`/${topic}`)) server = server.slice(0, -(topic.length + 1));
+    else if (server.endsWith(`/${encTopic}`)) server = server.slice(0, -(encTopic.length + 1));
+    let isSubpathServer = false;
+    try {
+      const parsed = new URL(server);
+      isSubpathServer = parsed.pathname.replace(/\/+$/, '').length > 0;
+    } catch { /* fallback to root JSON publish */ }
+    const headers: Record<string, string> = {
+      'Content-Type': isSubpathServer ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8',
+    };
+    if (notifPrefs.ntfyToken.trim()) headers.Authorization = `Bearer ${notifPrefs.ntfyToken.trim()}`;
+    const targetUrl = isSubpathServer
+      ? `${server}/${encTopic}?title=${encodeURIComponent(title)}`
+      : server;
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: isSubpathServer ? body : JSON.stringify({ topic, title, message: body }),
+      });
+      ntfySent = res.ok;
+      if (!res.ok) ntfyError = `HTTP ${res.status}`;
+    } catch (err) {
+      ntfyError = err instanceof Error ? err.message : 'Network error';
+    }
+  }
+
+  if (notifPrefs.fcmEnabled !== false && (!hasAndroidBridge || forceEvenIfFocused)) {
+    const fcmRes = await sendFcmPushNotification({
+      title,
+      body,
+      type: 'alert',
+      suppressWhenPcActive: !forceEvenIfFocused && notifPrefs.smartPcActiveMute !== false,
+    });
+    fcmSent = fcmRes.ok && fcmRes.sent > 0;
+    if (
+      !fcmSent &&
+      fcmRes.error &&
+      fcmRes.error !== 'LOCAL_HUB_OFFLINE' &&
+      fcmRes.error !== 'NO_REGISTERED_DEVICES' &&
+      fcmRes.error !== 'FCM_NOT_CONFIGURED'
+    ) {
+      fcmError = fcmRes.error;
+    }
+  }
+
+  return {
+    localShown,
+    ntfySent,
+    ...(ntfyError ? { ntfyError } : {}),
+    ...(fcmSent ? { fcmSent } : {}),
+    ...(fcmError ? { fcmError } : {}),
+  };
+}

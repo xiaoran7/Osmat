@@ -1,0 +1,12 @@
+{
+  "name": "@osmat/android-edge",
+  "version": "2.8.5",
+  "private": true,
+  "description": "Osmat Android Native Edge v2.0.0 (dev.tanner.osmat <= 2 MB, built-in Shizuku SDK Binder, POSIX Terminal, Termux RUN_COMMAND bridge, On-Device Agent Loop)",
+  "author": "Tanner",
+  "license": "MIT",
+  "scripts": {
+    "test:jvm": "gradlew.bat testArm64DebugUnitTest --no-daemon",
+    "assemble:release": "gradlew.bat assembleArm64Release assembleX86_64Release --no-daemon"
+  }
+}

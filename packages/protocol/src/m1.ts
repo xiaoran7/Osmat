@@ -1,0 +1,340 @@
+import type { HarnessDecision, SessionTreeEntry } from './harness.js';
+import type { ModelDescriptor, ReasoningEffort, WireProtocol } from './model.js';
+import type { OsmatDiyProfile } from './plugin.js';
+import type { CodemodeExecutionResult } from './round2.js';
+import type {
+  CompiledSystemPrompt,
+  DeclarativeMemoryState,
+  DeclarativeMemoryStorePort,
+  ExtendedHostToolHandlers,
+  FileCheckpointRecord,
+  ProductHostCapabilities,
+  PromptCachePort,
+  RunStreamSseEvent,
+  SkillDocument,
+  SkillsRegistryPort,
+  TodoChecklistItem,
+} from './v2-product.js';
+
+/**
+ * Osmat v0.4.0 (Milestone M1) Shared Contracts:
+ * 1. Multi-Protocol Wire Streaming (`/v1/messages`, `/v1/responses`, `/v1/chat/completions`)
+ * 2. Jailed Local Workspace `*Operations` (`readFile`, `writeFile`, `editFile`, `execShell`, `listFiles`)
+ * 3. Pluggable QuickJS-WASI Codemode Runner & Multi-Turn Adaptive Agent Loop
+ */
+
+export interface WireToolSchema {
+  name: string;
+  description: string;
+  inputSchema: {
+    type: 'object';
+    properties: Record<string, unknown>;
+    required?: string[];
+  };
+}
+
+export interface WireToolCall {
+  id: string;
+  name: string;
+  inputJson: string;
+  input: Record<string, unknown>;
+  parseError?: string;
+  thoughtSignature?: string;
+}
+
+export type WireThinkingBlock =
+  | { type: 'thinking'; thinking: string; signature?: string; thoughtSignature?: string }
+  | { type: 'redacted_thinking'; data: string };
+
+export interface WireImageAttachment {
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  dataBase64: string;
+  name?: string;
+}
+
+export type PermissionPolicy = 'auto' | 'full' | 'strict';
+
+export interface ToolApprovalRequest {
+  toolCallId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  code: string;
+  reason: string;
+  risk: 'medium' | 'high' | 'critical';
+}
+
+export interface ToolApprovalDecision {
+  approved: boolean;
+  allowInSession?: boolean;
+  reason?: string;
+}
+
+export type WireConversationMessage =
+  | { role: 'user'; content: string; images?: WireImageAttachment[] }
+  | {
+      role: 'assistant';
+      content: string;
+      thinking?: string;
+      thinkingSignature?: string;
+      redactedThinking?: string;
+      thinkingBlocks?: WireThinkingBlock[];
+      toolCalls?: WireToolCall[];
+    }
+  | {
+      role: 'tool_result';
+      toolCallId: string;
+      toolName: string;
+      content: string;
+      isError?: boolean;
+      images?: WireImageAttachment[];
+    };
+
+export type WireStopReason = 'end_turn' | 'tool_use' | 'length' | 'error';
+
+export interface WireTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export type WireStreamEvent =
+  | { type: 'thinking_delta'; delta: string }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_call_ready'; call: WireToolCall }
+  | { type: 'usage'; usage: WireTokenUsage }
+  | {
+      type: 'done';
+      stopReason: WireStopReason;
+      resolvedModel?: string;
+      resolvedProvider?: string;
+      ttftMs: number;
+      usage: WireTokenUsage;
+    }
+  | { type: 'error'; message: string; statusCode?: number };
+
+export interface WireTurnRequest {
+  endpointBase: string;
+  apiKey: string;
+  sessionId: string;
+  model: ModelDescriptor;
+  protocolOverride?: WireProtocol;
+  effort?: ReasoningEffort;
+  systemBlocks: string[];
+  messages: WireConversationMessage[];
+  tools: WireToolSchema[];
+  maxOutputTokens?: number;
+  extraHeaders?: Record<string, string>;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  onEvent?: (event: WireStreamEvent) => void;
+}
+
+export interface WireTurnResult {
+  ok: boolean;
+  protocolUsed: WireProtocol;
+  stopReason: WireStopReason;
+  text: string;
+  thinking: string;
+  thinkingSignature?: string;
+  redactedThinking?: string;
+  thinkingBlocks?: WireThinkingBlock[];
+  toolCalls: WireToolCall[];
+  resolvedModel: string;
+  resolvedProvider: string;
+  ttftMs: number;
+  usage: WireTokenUsage;
+  errorMessage?: string;
+}
+
+export type WireStreamFn = (request: WireTurnRequest) => Promise<WireTurnResult>;
+
+export interface WorkspaceFileEntry {
+  path: string;
+  sizeBytes: number;
+  updatedAt: string;
+  lineCount?: number;
+}
+
+export interface WorkspaceReadResult {
+  ok: boolean;
+  path: string;
+  content: string;
+  totalLines: number;
+  returnedLines: number;
+  startLine: number;
+  endLine: number;
+  truncated: boolean;
+  nextOffsetLine?: number;
+  lineEnding: 'LF' | 'CRLF';
+  readToken: string;
+  hashlineFormatted?: string;
+  error?: string;
+}
+
+export interface WorkspaceWriteResult {
+  ok: boolean;
+  path: string;
+  bytesWritten: number;
+  created: boolean;
+  lineEnding: 'LF' | 'CRLF';
+  diffStat: { additions: number; deletions: number; patch: string };
+  nextReadToken: string;
+  error?: string;
+}
+
+export interface WorkspaceEditHunk {
+  oldText: string;
+  newText: string;
+  replaceAll?: boolean;
+}
+
+export interface WorkspaceEditInput {
+  path: string;
+  oldText?: string;
+  newText?: string;
+  replaceAll?: boolean;
+  edits?: WorkspaceEditHunk[];
+  startAnchor?: string;
+  endAnchor?: string;
+  readToken?: string;
+}
+
+export interface WorkspaceEditResult {
+  ok: boolean;
+  path: string;
+  lineEndingPreserved: 'LF' | 'CRLF';
+  diffStat: { additions: number; deletions: number; patch: string };
+  nextReadToken?: string;
+  freshHashWindow?: string;
+  syntaxWarning?: string;
+  lineCountWarning?: string;
+  error?: string;
+}
+
+export interface WorkspaceShellResult {
+  ok: boolean;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  durationMs: number;
+  timedOut: boolean;
+  treeKilled: boolean;
+  windowsHideApplied: boolean;
+  error?: string;
+}
+
+export interface WorkspaceOperations {
+  readonly rootDir: string;
+  listFiles(subPath?: string, options?: { includeLineCounts?: boolean }): Promise<WorkspaceFileEntry[]>;
+  readFile(params: {
+    path: string;
+    offsetLine?: number;
+    limitLines?: number;
+    withHashlines?: boolean;
+    forCheckpoint?: boolean;
+  }): Promise<WorkspaceReadResult>;
+  writeFile(params: {
+    path: string;
+    content: string;
+    readToken?: string;
+  }): Promise<WorkspaceWriteResult>;
+  editFile(input: WorkspaceEditInput): Promise<WorkspaceEditResult>;
+  deleteFile?(params: {
+    path: string;
+    readToken?: string;
+  }): Promise<{
+    ok: boolean;
+    path: string;
+    existedBefore: boolean;
+    beforeContent: string;
+    checkpointSkipped?: boolean;
+    checkpointSkippedReason?: string;
+    error?: string;
+  }>;
+  execShell(params: {
+    command: string;
+    cwd?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onOutputDelta?: (stream: 'stdout' | 'stderr', chunk: string) => void;
+  }): Promise<WorkspaceShellResult>;
+}
+
+export type CodemodeSandboxRunner = (
+  code: string,
+  options?: { maxToolCalls?: number; timeoutMs?: number; simulateCrashReplay?: boolean; signal?: AbortSignal; productionOnly?: boolean },
+) => Promise<CodemodeExecutionResult>;
+
+export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
+  prompt: string;
+  images?: WireImageAttachment[];
+  sessionId: string;
+  runId?: string;
+  model: ModelDescriptor;
+  decision: HarnessDecision;
+  diy: OsmatDiyProfile;
+  streamTurn: WireStreamFn;
+  workspace: WorkspaceOperations;
+  codemodeRunner?: CodemodeSandboxRunner;
+  endpointBase?: string;
+  apiKey?: string;
+  maxTurns?: number;
+  priorEntries?: SessionTreeEntry[];
+  permissionPolicy?: PermissionPolicy;
+  subagentDepth?: number;
+  readonlySubagent?: boolean;
+  sessionAllowedTools?: string[];
+  onAllowToolInSession?: (toolName: string) => void;
+  availableModels?: ModelDescriptor[];
+  keepRecentTokens?: number;
+  activeLeafId?: string | null;
+  awaitToolApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalDecision>;
+  signal?: AbortSignal;
+  onEntry?: (entry: SessionTreeEntry) => void;
+  onStreamDelta?: (delta: { kind: 'thinking' | 'text'; text: string; turn: number }) => void;
+  onLoopEvent?: (event: RunStreamSseEvent) => void;
+  hostHandlers?: ExtendedHostToolHandlers;
+  hostCapabilities?: ProductHostCapabilities;
+  agentsMdContent?: string;
+  startInstruction?: string;
+  coordinationContext?: string;
+  conversationDate?: string;
+  promptCache?: PromptCachePort;
+  memoryStore?: DeclarativeMemoryStorePort;
+  initialMemory?: Partial<DeclarativeMemoryState>;
+  skillsRegistry?: SkillsRegistryPort;
+  initialSkills?: SkillDocument[];
+  initialTodos?: TodoChecklistItem[];
+  strengthProfile?: 'auto' | 'strong-pi' | 'weak-omo';
+  tieredTools?: boolean;
+  extraTools?: WireToolSchema[];
+  extraToolExecutor?: (call: WireToolCall) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+}
+
+export interface LiveAgentLoopResult {
+  ok: boolean;
+  usedLiveWire: boolean;
+  protocolUsed: WireProtocol;
+  turnsExecuted: number;
+  resolvedModel: string;
+  resolvedProvider: string;
+  ttftMs: number;
+  totalUsage: WireTokenUsage;
+  entries: SessionTreeEntry[];
+  compactionsTriggered: number;
+  guardsTriggered: string[];
+  workspaceFilesModified: string[];
+  errorMessage?: string;
+  compiledPrompt?: CompiledSystemPrompt;
+  todos?: TodoChecklistItem[];
+  checkpoints?: FileCheckpointRecord[];
+  memoryState?: DeclarativeMemoryState;
+  pausedForApproval?: {
+    toolCallId: string;
+    code: string;
+    reason: string;
+  };
+}

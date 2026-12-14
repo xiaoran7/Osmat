@@ -1,0 +1,698 @@
+/**
+ * Osmat v2.6.3 — AgentHub Latest Session Tree, Title Sanitization & Live Status Helpers (`agenthubSessionTree.ts`).
+ * Mirrors AgentHub Web v2.8.67 (`session-tree.ts` / `session-tree-helpers.ts`):
+ * - Merges `/hello` discovery candidates (`title`, `model`, `totalTokens`, `lastActivityAtMs`, `desktopActive`, `subagents`)
+ *   into bound sessions so real Chinese/English titles replace workspace-path placeholders immediately.
+ * - Sanitizes prompt XML wrappers / markdown heading noise from session titles.
+ * - Maps execution states cleanly to live dots + Text Shimmer (`正在工作` / `桌面端运行中`) + waiting badges,
+ *   never displaying raw `"unknown"`.
+ * Author: Tanner
+ */
+import type {
+  RemoteDiscoveryCandidate,
+  RemoteRunnerInfo,
+  RemoteSessionInfo,
+  RemoteSubagentInfo,
+} from './agenthubRemoteFold';
+import {
+  extractWorkspaceBasename,
+  isOpaqueWorkspaceId,
+  normalizeReadableWorkspacePath,
+} from './agenthubWorkspaceFormat';
+
+export interface AgentBrandMeta {
+  id: string;
+  label: string;
+  iconSrc: string | null;
+  mono: boolean;
+}
+
+export interface SessionLiveStatus {
+  dotClass: 'running' | 'waiting' | 'reconnecting' | 'idle';
+  badgeLabel: string;
+  badgeKind: 'shimmer' | 'waiting' | 'reconnecting' | 'none';
+}
+
+export interface AgentHubSidebarItem {
+  key: string;
+  kind: 'bound' | 'candidate';
+  runnerId: string;
+  runnerLabel: string;
+  runnerOnline: boolean;
+  hubSessionId?: string;
+  providerSessionId?: string;
+  title: string;
+  agent: string;
+  normalizedAgent: string;
+  workspacePath: string;
+  workspaceLeaf: string;
+  model?: string;
+  totalTokens?: number;
+  lastActivityAtMs?: number;
+  executionState: string;
+  controlConnected: boolean;
+  desktopActive: boolean;
+  canOpen: boolean;
+  pendingCount: number;
+  status: SessionLiveStatus;
+  subagents: RemoteSubagentInfo[];
+  boundSession?: RemoteSessionInfo;
+  candidate?: RemoteDiscoveryCandidate;
+}
+
+export interface AgentHubAgentOption {
+  id: string;
+  label: string;
+  iconSrc: string | null;
+  mono: boolean;
+  count: number;
+}
+
+const UUID_OR_HEX_RE = /^[0-9a-f]{6,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PLACEHOLDER_TITLE_RE = /^.+\s[·•-]\s[0-9a-f]{5,8}$/i;
+const LIVE_RUNNING_STATE_RE = /^(?:running|active|streaming|executing|thinking|working|busy|in_progress)$/i;
+const LIVE_WAITING_STATE_RE = /^(?:awaiting_permission|waiting_approval|awaiting_input|waiting_input)$/i;
+
+export function isLiveRunningExecutionState(raw: string | undefined): boolean {
+  return LIVE_RUNNING_STATE_RE.test((raw ?? '').trim());
+}
+
+export function isLiveWaitingExecutionState(raw: string | undefined): boolean {
+  return LIVE_WAITING_STATE_RE.test((raw ?? '').trim());
+}
+
+export function isAnyLiveExecutionState(raw: string | undefined): boolean {
+  return isLiveRunningExecutionState(raw) || isLiveWaitingExecutionState(raw);
+}
+
+function isTerminalExecutionState(state: string): boolean {
+  return /^(completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/u.test(state);
+}
+
+export function isCodexNativeThreadId(providerSessionId: string | undefined, provider?: string): boolean {
+  const pid = (providerSessionId ?? '').trim();
+  if (!pid) return false;
+  if (/^(?:claude|antigravity|acp|osmat|gemini|opencode|cursor|deepseek|qwen)[_:]/i.test(pid)) {
+    return false;
+  }
+  if (provider && normalizeAgentProviderId(provider) !== 'codex') return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pid);
+}
+
+export const REMOTE_WORKSPACE_ID_RE = /^ws-[A-Za-z0-9_-]{1,24}-[0-9a-f]{16}$/u;
+
+export function isValidRemoteWorkspaceId(raw: string | undefined): boolean {
+  return Boolean(raw && REMOTE_WORKSPACE_ID_RE.test(raw.trim()));
+}
+
+/**
+ * Resolves a wire-safe `workspace_path` for `connect` commands:
+ * 1) Preserves valid opaque `ws-*` IDs directly (required by Cloud Gateway `parseRemoteCommand`).
+ * 2) Reverse-maps readable paths (e.g. `D:/DemoSpace`) back to their `ws-*` ID via `runner.workspaceLabels`.
+ * 3) Falls back to the first advertised `ws-*` workspace ID instead of sending invalid `"."`.
+ */
+export function resolveWireWorkspaceId(
+  rawPath: string | undefined,
+  runner?: Pick<RemoteRunnerInfo, 'workspaces' | 'workspaceLabels'> | null,
+): string {
+  const clean = (rawPath ?? '').trim();
+  if (isValidRemoteWorkspaceId(clean)) return clean;
+  if (runner && clean && clean !== '.') {
+    const targetNorm = normalizeReadableWorkspacePath(clean).toLowerCase();
+    if (targetNorm) {
+      for (const [wsId, label] of Object.entries(runner.workspaceLabels ?? {})) {
+        if (!isValidRemoteWorkspaceId(wsId)) continue;
+        if (normalizeReadableWorkspacePath(label).toLowerCase() === targetNorm) {
+          return wsId.trim();
+        }
+      }
+    }
+  }
+  if (!clean || clean === '.') {
+    const firstValid = (runner?.workspaces ?? []).find((w) => isValidRemoteWorkspaceId(w));
+    if (firstValid) return firstValid.trim();
+  }
+  return clean || '.';
+}
+
+export interface CandidateConnectPlan {
+  kind: 'existing' | 'connect';
+  hubSessionId: string;
+  mode?: 'preview' | 'resume';
+  command?: Record<string, unknown>;
+}
+
+/**
+ * Aligns candidate click routing with AgentHub Web (`useRemoteLaunch.ts`):
+ * - Reuses any already-bound session for `(runner.id, cand.providerSessionId)` (avoids `native_session_already_bound`).
+ * - Prefers `preview` when `runner.universalPreview`, `codex_session_control` on Codex threads, or `cand.resumable === false`.
+ * - Omits `agent_type` on preview/resume and preserves Codex UUID as `hub_session_id`.
+ */
+export function resolveCandidateConnectPlan(params: {
+  runner: RemoteRunnerInfo;
+  candidate: RemoteDiscoveryCandidate;
+  sessions: ReadonlyArray<RemoteSessionInfo>;
+  makeFallbackHubId: () => string;
+}): CandidateConnectPlan {
+  const { runner, candidate, sessions, makeFallbackHubId } = params;
+  const pidLower = candidate.providerSessionId.trim().toLowerCase();
+  const existing = sessions.find(
+    (s) => s.runnerId === runner.id && s.providerSessionId?.trim().toLowerCase() === pidLower,
+  );
+  if (existing) {
+    return { kind: 'existing', hubSessionId: existing.hubSessionId };
+  }
+  const codexId = isCodexNativeThreadId(candidate.providerSessionId, candidate.provider);
+  const preferPreview = Boolean(
+    runner.universalPreview === true ||
+      (runner.codexSessionControl === true && codexId) ||
+      candidate.resumable === false ||
+      candidate.desktopActive ||
+      isLiveRunningExecutionState(candidate.executionState),
+  );
+  const mode: 'preview' | 'resume' = preferPreview ? 'preview' : 'resume';
+  const hubSessionId = codexId ? candidate.providerSessionId.trim() : makeFallbackHubId();
+  const wireWs = resolveWireWorkspaceId(candidate.workspacePath, runner);
+  return {
+    kind: 'connect',
+    hubSessionId,
+    mode,
+    command: {
+      action: 'connect',
+      mode,
+      workspace_path: wireWs,
+      provider_session_id: candidate.providerSessionId,
+      sandbox: 'read-only',
+      approval_policy: 'untrusted',
+    },
+  };
+}
+
+/**
+ * Builds a runner-compatible "Take Control" connect command:
+ * - Codex uses `mode: "take_control"`; non-Codex providers (Claude/Antigravity/etc.) use `mode: "resume"`.
+ * - Always includes `provider_session_id` when known to prevent `native_id_required`.
+ */
+export function buildTakeControlCommand(
+  session: Pick<RemoteSessionInfo, 'agent' | 'workspacePath' | 'providerSessionId'>,
+  runner?: Pick<RemoteRunnerInfo, 'workspaces' | 'workspaceLabels'> | null,
+): Record<string, unknown> {
+  const isCodex =
+    normalizeAgentProviderId(session.agent) === 'codex' ||
+    isCodexNativeThreadId(session.providerSessionId, session.agent);
+  const wireWs = resolveWireWorkspaceId(session.workspacePath, runner);
+  return {
+    action: 'connect',
+    mode: isCodex ? 'take_control' : 'resume',
+    workspace_path: wireWs,
+    ...(session.providerSessionId ? { provider_session_id: session.providerSessionId } : {}),
+  };
+}
+
+export function normalizeAgentProviderId(raw: string | undefined): string {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (!s || s === 'agent' || s === 'unknown') return 'codex';
+  if (s.includes('claude')) return 'claude';
+  if (s.includes('codex')) return 'codex';
+  if (s.includes('antigravity') || s === 'agy') return 'antigravity';
+  if (s.includes('gemini')) return 'gemini';
+  if (s.includes('opencode')) return 'opencode';
+  if (s.includes('deepseek')) return 'deepseek';
+  if (s.includes('qwen')) return 'qwen';
+  if (s.includes('kimi')) return 'kimi';
+  if (s.includes('grok')) return 'grok';
+  if (s.includes('cursor')) return 'cursor';
+  return s;
+}
+
+export function getAgentBrandMeta(rawAgent: string | undefined): AgentBrandMeta {
+  const id = normalizeAgentProviderId(rawAgent);
+  switch (id) {
+    case 'claude':
+      return { id: 'claude', label: 'Claude Code', iconSrc: './icons/models/claude-color.svg', mono: false };
+    case 'codex':
+      return { id: 'codex', label: 'Codex', iconSrc: './icons/models/codex-color.svg', mono: false };
+    case 'antigravity':
+      return { id: 'antigravity', label: 'Antigravity', iconSrc: './icons/models/antigravity-color.svg', mono: false };
+    case 'gemini':
+      return { id: 'gemini', label: 'Gemini CLI', iconSrc: './icons/models/gemini-color.svg', mono: false };
+    case 'deepseek':
+      return { id: 'deepseek', label: 'DeepSeek', iconSrc: './icons/models/deepseek-color.svg', mono: false };
+    case 'qwen':
+      return { id: 'qwen', label: 'Qwen Code', iconSrc: './icons/models/qwen-color.svg', mono: false };
+    case 'kimi':
+      return { id: 'kimi', label: 'Kimi', iconSrc: './icons/models/kimi.svg', mono: true };
+    case 'grok':
+      return { id: 'grok', label: 'Grok', iconSrc: './icons/models/grok.svg', mono: true };
+    case 'osmat':
+      return { id: 'osmat', label: 'Osmat', iconSrc: './icons/osma-icon-64.png', mono: false };
+    case 'opencode':
+      return { id: 'opencode', label: 'OpenCode', iconSrc: null, mono: true };
+    default:
+      return { id, label: rawAgent?.trim() || 'Agent', iconSrc: null, mono: true };
+  }
+}
+
+export function workspaceLeafLabel(rawPath: string | undefined, labels?: Record<string, string>): string {
+  const path = (rawPath ?? '').trim();
+  if (!path || path === '.') return '默认目录';
+  const mapped = labels && labels[path] ? labels[path]! : path;
+  const normalized = normalizeReadableWorkspacePath(mapped);
+  if (!normalized || isOpaqueWorkspaceId(normalized)) return '默认目录';
+  const base = extractWorkspaceBasename(normalized);
+  return base && !isOpaqueWorkspaceId(base) ? base : '默认目录';
+}
+
+export function isPlaceholderSessionTitle(raw: string | undefined): boolean {
+  const clean = (raw ?? '').trim();
+  if (!clean) return true;
+  if (UUID_OR_HEX_RE.test(clean)) return true;
+  if (PLACEHOLDER_TITLE_RE.test(clean)) return true;
+  if (/^ws-[a-z0-9-]+/i.test(clean)) return true;
+  if (/^[A-Za-z]:[/\\\s]/.test(clean) && clean.length < 48) return true;
+  return false;
+}
+
+/**
+ * Strips system/prompt XML tags and boilerplate instructions to recover a readable Chinese/English title.
+ */
+export function sanitizeSessionTitle(raw: string | undefined, fallback: string): string {
+  let text = (raw ?? '').trim();
+  if (!text) return fallback;
+  // Extract inner text if wrapped in <user_request>...</user_request>
+  const userReqMatch = /<user_request>([\s\S]*?)<\/user_request>/i.exec(text);
+  if (userReqMatch?.[1]?.trim()) {
+    text = userReqMatch[1].trim();
+  }
+  // Remove leading XML blocks such as <environment_context>...</environment_context> or <local-command-caveat>...
+  text = text
+    .replace(/<(?:environment_context|system_instruction|local-command-caveat|command-name|command-message|context_summary)[^>]*>[\s\S]*?<\/(?:environment_context|system_instruction|local-command-caveat|command-name|command-message|context_summary)>/gi, ' ')
+    .replace(/<\/?[a-z_][a-z0-9_-]*[^>]*>/gi, ' ')
+    .replace(/^\s*#+\s*/gm, '')
+    .replace(/^\s*AGENTS\.md instructions[^\n]*\n?/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || UUID_OR_HEX_RE.test(text)) return fallback;
+  return text.length > 84 ? `${text.slice(0, 83)}…` : text;
+}
+
+export function formatShortModelLabel(model: string | undefined): string {
+  const clean = (model ?? '').trim();
+  if (!clean) return '';
+  const tail = clean.includes('/') ? clean.slice(clean.lastIndexOf('/') + 1) : clean;
+  return tail
+    .replace(/^claude-/, '')
+    .replace(/^models-/, '')
+    .replace(/-202\d{5}$/, '')
+    .slice(0, 22);
+}
+
+export function formatSessionTokens(totalTokens: number | undefined): string {
+  if (!totalTokens || !Number.isFinite(totalTokens) || totalTokens <= 0) return '';
+  if (totalTokens >= 1_000_000) return `${(totalTokens / 1_000_000).toFixed(1)}M`;
+  if (totalTokens >= 1_000) return `${(totalTokens / 1_000).toFixed(totalTokens >= 100_000 ? 0 : 1)}k`;
+  return String(Math.round(totalTokens));
+}
+
+export function deriveAgentHubSessionStatus(params: {
+  executionState?: string;
+  controlConnected?: boolean;
+  desktopActive?: boolean;
+  online?: boolean;
+  pendingCount?: number;
+  isEn?: boolean;
+}): SessionLiveStatus {
+  const { executionState = '', controlConnected = false, desktopActive = false, online = true, pendingCount = 0, isEn = false } = params;
+  const st = executionState.trim().toLowerCase();
+
+  if (pendingCount > 0 || st === 'awaiting_permission' || st === 'waiting_approval') {
+    return { dotClass: 'waiting', badgeLabel: isEn ? 'Approval' : '待审批', badgeKind: 'waiting' };
+  }
+  if (st === 'awaiting_input' || st === 'waiting_input') {
+    return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
+  }
+  if (online && isLiveRunningExecutionState(st)) {
+    if (desktopActive && !controlConnected) {
+      return { dotClass: 'running', badgeLabel: isEn ? 'Running on PC' : '桌面端运行中', badgeKind: 'shimmer' };
+    }
+    return { dotClass: 'running', badgeLabel: isEn ? 'Working' : '正在工作', badgeKind: 'shimmer' };
+  }
+  if (online && desktopActive && !controlConnected && !isTerminalExecutionState(st)) {
+    return { dotClass: 'running', badgeLabel: isEn ? 'Running on PC' : '桌面端运行中', badgeKind: 'shimmer' };
+  }
+  if (st === 'releasing_control') {
+    return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Releasing' : '正在归还', badgeKind: 'reconnecting' };
+  }
+  if (st === 'reconnecting' || st === 'connecting') {
+    return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Syncing' : '连接中', badgeKind: 'reconnecting' };
+  }
+  return { dotClass: 'idle', badgeLabel: '', badgeKind: 'none' };
+}
+
+/**
+ * Hydrates bound `RemoteSessionInfo` entries with discovery metadata (`title`, `model`, `totalTokens`,
+ * `lastActivityAtMs`, `provider`, `desktopActive`, `subagents`) from each runner's `/hello` payload.
+ */
+export function enrichSessionsWithRunners(
+  sessions: ReadonlyArray<RemoteSessionInfo>,
+  runners: ReadonlyArray<RemoteRunnerInfo>,
+): RemoteSessionInfo[] {
+  if (sessions.length === 0) return [];
+  const runnerById = new Map<string, RemoteRunnerInfo>();
+  const candByKey = new Map<string, RemoteDiscoveryCandidate>();
+  for (const r of runners) {
+    runnerById.set(r.id, r);
+    for (const c of r.candidates ?? []) {
+      if (!c.providerSessionId) continue;
+      candByKey.set(`${r.id}/${c.providerSessionId.toLowerCase()}`, c);
+    }
+  }
+
+  return sessions.map((sess) => {
+    const runner = runnerById.get(sess.runnerId);
+    const pid = sess.providerSessionId;
+    const cand = pid
+      ? candByKey.get(`${sess.runnerId}/${pid.toLowerCase()}`)
+      : undefined;
+    const fallbackWs = workspaceLeafLabel(sess.workspacePath, runner?.workspaceLabels);
+    const fallbackTitle = `${fallbackWs} · ${sess.hubSessionId.slice(-6)}`;
+
+    let resolvedTitle = sess.title;
+    const candTitleClean = cand?.title ? sanitizeSessionTitle(cand.title, '') : '';
+    const existingIsPlaceholder = !sess.hasExplicitTitle && isPlaceholderSessionTitle(sess.title);
+    if (candTitleClean && !isPlaceholderSessionTitle(candTitleClean) && (existingIsPlaceholder || !sess.title.trim())) {
+      resolvedTitle = candTitleClean;
+    } else if (sess.title.trim()) {
+      resolvedTitle = sanitizeSessionTitle(sess.title, fallbackTitle);
+    } else {
+      resolvedTitle = fallbackTitle;
+    }
+
+    const staleBinding = runner?.hostGeneration && sess.hostGeneration && runner.hostGeneration !== sess.hostGeneration;
+    const controlConnected = !staleBinding && sess.controlConnected;
+    const currentTurnId = staleBinding ? null : sess.currentTurnId;
+    const rawState = staleBinding ? 'unknown' : sess.executionState.trim().toLowerCase();
+    const candState = (cand?.executionState || '').trim().toLowerCase();
+    const candidateAt = cand?.lastActivityAtMs;
+    const codexTurnKnown = cand?.provider === 'codex' && typeof cand.desktopActive === 'boolean';
+    const bindingAt = staleBinding ? undefined : sess.bindingStateAtMs ?? sess.lastActivityAtMs;
+    const candCanDriveStatus = !controlConnected && !currentTurnId;
+    const candIsNewer = bindingAt === undefined
+      ? !isTerminalExecutionState(rawState)
+      : candidateAt !== undefined && (candidateAt > bindingAt ||
+        (codexTurnKnown && sess.bindingStateAtMs === undefined && candidateAt === bindingAt && !isTerminalExecutionState(rawState)));
+    const candIsTerminal = isTerminalExecutionState(candState);
+    const candExplicitlySettled = candIsTerminal || cand?.desktopActive === false
+      || (candState === 'idle' && cand?.desktopActive !== true && cand?.provider === 'antigravity');
+    const candIsLive = !candExplicitlySettled && (isAnyLiveExecutionState(candState) || Boolean(cand?.desktopActive));
+    const runnerOffline = runner ? !runner.online : !sess.online;
+
+    let resolvedState = !rawState || rawState === 'unknown' ? 'idle' : sess.executionState;
+    if (candCanDriveStatus && candExplicitlySettled
+        && (candIsNewer || (!codexTurnKnown && isAnyLiveExecutionState(rawState) && (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0)))) {
+      resolvedState = candIsTerminal ? candState : 'idle';
+    } else if (candCanDriveStatus && candIsNewer && candIsLive) {
+      resolvedState = isAnyLiveExecutionState(candState) ? candState : 'running';
+    }
+    const resolvedDesktopActive = !runnerOffline && !controlConnected &&
+      (isLiveRunningExecutionState(resolvedState) || (!staleBinding && !candExplicitlySettled && rawState === 'unknown' && sess.desktopActive === true));
+
+    const resolvedAgent =
+      (!sess.agent || sess.agent === 'agent' || sess.agent === 'unknown') && cand?.provider
+        ? cand.provider
+        : sess.agent;
+
+    const resolvedLastActivityAtMs =
+      typeof sess.lastActivityAtMs === 'number' && typeof cand?.lastActivityAtMs === 'number'
+        ? Math.max(sess.lastActivityAtMs, cand.lastActivityAtMs)
+        : (sess.lastActivityAtMs ?? cand?.lastActivityAtMs);
+
+    return {
+      ...sess,
+      title: resolvedTitle,
+      agent: resolvedAgent,
+      online: !runnerOffline,
+      controlConnected,
+      currentTurnId,
+      executionState: resolvedState,
+      model: sess.model ?? cand?.model,
+      totalTokens: sess.totalTokens ?? cand?.totalTokens,
+      lastActivityAtMs: resolvedLastActivityAtMs,
+      desktopActive: resolvedDesktopActive,
+      subagents: sess.subagents ?? cand?.subagents,
+      hasExplicitTitle: Boolean(sess.hasExplicitTitle || (candTitleClean && !isPlaceholderSessionTitle(candTitleClean))),
+    };
+  });
+}
+
+function statusPriority(item: AgentHubSidebarItem): number {
+  if (item.status.dotClass === 'waiting') return 4;
+  if (item.status.dotClass === 'running') return 3;
+  if (item.controlConnected) return 2;
+  if (item.status.dotClass === 'reconnecting') return 1;
+  return 0;
+}
+
+export function buildAgentHubSidebarModel(params: {
+  runners: ReadonlyArray<RemoteRunnerInfo>;
+  sessions: ReadonlyArray<RemoteSessionInfo>;
+  selectedRunnerId: string;
+  selectedAgentId: string;
+  searchQuery: string;
+  pendingCountForSession: (runnerId: string, hubSessionId: string) => number;
+  activeTarget?: { runnerId: string; hubSessionId: string } | null;
+  isEn?: boolean;
+}): {
+  effectiveRunnerId: string;
+  activeRunner: RemoteRunnerInfo | null;
+  agentOptions: AgentHubAgentOption[];
+  items: AgentHubSidebarItem[];
+  activeCount: number;
+  totalUnfilteredCount: number;
+} {
+  const {
+    runners,
+    sessions,
+    selectedRunnerId,
+    selectedAgentId,
+    searchQuery,
+    pendingCountForSession,
+    activeTarget = null,
+    isEn = false,
+  } = params;
+  const onlineRunners = runners.filter((r) => r.online);
+  const runnerById = new Map(runners.map((r) => [r.id, r]));
+
+  const effectiveRunnerId =
+    selectedRunnerId === 'all' && runners.length > 1
+      ? 'all'
+      : selectedRunnerId && runnerById.has(selectedRunnerId)
+        ? selectedRunnerId
+        : runners.length > 1
+          ? 'all'
+          : (onlineRunners[0]?.id ?? runners[0]?.id ?? 'all');
+
+  const activeRunner = effectiveRunnerId !== 'all' ? (runnerById.get(effectiveRunnerId) ?? null) : null;
+
+  const combined: AgentHubSidebarItem[] = [];
+  const boundProviderKeys = new Set<string>();
+  const boundIdxByDedupKey = new Map<string, number>();
+  const archivedProviders = new Set<string>();
+  for (const runner of runners) {
+    for (const candidate of runner.candidates ?? []) {
+      if (candidate.archived && !candidate.desktopActive && !isAnyLiveExecutionState(candidate.executionState)) {
+        archivedProviders.add(`${runner.id}/${candidate.providerSessionId.trim().toLowerCase()}`);
+      }
+    }
+  }
+
+  const isBetterBoundItem = (candidateItem: AgentHubSidebarItem, existingItem: AgentHubSidebarItem): boolean => {
+    const candIsActive = Boolean(
+      activeTarget &&
+        candidateItem.runnerId === activeTarget.runnerId &&
+        candidateItem.hubSessionId === activeTarget.hubSessionId,
+    );
+    const existIsActive = Boolean(
+      activeTarget &&
+        existingItem.runnerId === activeTarget.runnerId &&
+        existingItem.hubSessionId === activeTarget.hubSessionId,
+    );
+    if (candIsActive !== existIsActive) return candIsActive;
+    const activityDiff = (candidateItem.lastActivityAtMs ?? 0) - (existingItem.lastActivityAtMs ?? 0);
+    if (activityDiff !== 0) return activityDiff > 0;
+    const priDiff = statusPriority(candidateItem) - statusPriority(existingItem);
+    if (priDiff !== 0) return priDiff > 0;
+    if (candidateItem.controlConnected !== existingItem.controlConnected) return candidateItem.controlConnected;
+    return (candidateItem.lastActivityAtMs ?? 0) > (existingItem.lastActivityAtMs ?? 0);
+  };
+
+  for (const sess of sessions) {
+    if (effectiveRunnerId !== 'all' && sess.runnerId !== effectiveRunnerId) continue;
+    const runner = runnerById.get(sess.runnerId);
+    const normPid = sess.providerSessionId?.trim().toLowerCase() ?? '';
+    const providerKey = normPid ? `${sess.runnerId}/${normPid}` : '';
+    const hubKey = `${sess.runnerId}::${sess.hubSessionId}`;
+    if (providerKey) {
+      boundProviderKeys.add(providerKey);
+    }
+    const pendingCount = pendingCountForSession(sess.runnerId, sess.hubSessionId);
+    if (archivedProviders.has(providerKey) && !pendingCount && !sess.desktopActive &&
+        !isAnyLiveExecutionState(sess.executionState) && !sess.currentTurnId) continue;
+    const normalizedAgent = normalizeAgentProviderId(sess.agent);
+    const status = deriveAgentHubSessionStatus({
+      executionState: sess.executionState,
+      controlConnected: sess.controlConnected,
+      desktopActive: sess.desktopActive,
+      online: sess.online,
+      pendingCount,
+      isEn,
+    });
+    const displayPath = normalizeReadableWorkspacePath(
+      (runner?.workspaceLabels?.[sess.workspacePath] || sess.workspacePath) ?? '',
+    );
+    const nextItem: AgentHubSidebarItem = {
+      key: `bound:${sess.runnerId}:${sess.hubSessionId}`,
+      kind: 'bound',
+      runnerId: sess.runnerId,
+      runnerLabel: runner?.deviceName || sess.runnerId,
+      runnerOnline: Boolean(runner?.online ?? sess.online),
+      hubSessionId: sess.hubSessionId,
+      providerSessionId: sess.providerSessionId,
+      title: sess.title,
+      agent: sess.agent,
+      normalizedAgent,
+      workspacePath: displayPath || sess.workspacePath,
+      workspaceLeaf: workspaceLeafLabel(sess.workspacePath, runner?.workspaceLabels),
+      model: sess.model,
+      totalTokens: sess.totalTokens,
+      lastActivityAtMs: sess.lastActivityAtMs,
+      executionState: sess.executionState,
+      controlConnected: sess.controlConnected,
+      desktopActive: Boolean(sess.desktopActive),
+      canOpen: true,
+      pendingCount,
+      status,
+      subagents: sess.subagents ?? [],
+      boundSession: sess,
+    };
+    const existingIdx =
+      boundIdxByDedupKey.get(hubKey) ??
+      (providerKey ? boundIdxByDedupKey.get(providerKey) : undefined);
+    if (existingIdx !== undefined) {
+      if (isBetterBoundItem(nextItem, combined[existingIdx]!)) {
+        combined[existingIdx] = nextItem;
+      }
+      boundIdxByDedupKey.set(hubKey, existingIdx);
+      if (providerKey) boundIdxByDedupKey.set(providerKey, existingIdx);
+      continue;
+    }
+    const nextIdx = combined.length;
+    combined.push(nextItem);
+    boundIdxByDedupKey.set(hubKey, nextIdx);
+    if (providerKey) boundIdxByDedupKey.set(providerKey, nextIdx);
+  }
+
+  for (const runner of runners) {
+    if (effectiveRunnerId !== 'all' && runner.id !== effectiveRunnerId) continue;
+    for (const cand of runner.candidates ?? []) {
+      const candIsLive = isAnyLiveExecutionState(cand.executionState) || Boolean(cand.desktopActive);
+      if (cand.archived === true && !candIsLive) continue;
+      const providerKey = `${runner.id}/${cand.providerSessionId.trim().toLowerCase()}`;
+      if (boundProviderKeys.has(providerKey)) continue;
+      const canPreview = Boolean(
+        runner.universalPreview ||
+          (runner.codexSessionControl && isCodexNativeThreadId(cand.providerSessionId, cand.provider)),
+      );
+      const canOpen = Boolean(canPreview || cand.resumable !== false);
+      // Never hide live/running desktop sessions (they often report `resumable: false` and open via preview)
+      if (!canOpen && !candIsLive) continue;
+      boundProviderKeys.add(providerKey);
+      const wsLeaf = workspaceLeafLabel(cand.workspacePath, runner.workspaceLabels);
+      const fallback = `${wsLeaf} · ${cand.providerSessionId.slice(-6)}`;
+      const normalizedAgent = normalizeAgentProviderId(cand.provider);
+      const desktopRunning = Boolean(cand.desktopActive || isLiveRunningExecutionState(cand.executionState));
+      const status = deriveAgentHubSessionStatus({
+        executionState: cand.executionState,
+        controlConnected: false,
+        desktopActive: desktopRunning,
+        online: runner.online,
+        pendingCount: 0,
+        isEn,
+      });
+      const displayPath = normalizeReadableWorkspacePath(
+        (runner.workspaceLabels?.[cand.workspacePath] || cand.workspacePath) ?? '',
+      );
+      combined.push({
+        key: `cand:${runner.id}:${cand.providerSessionId}`,
+        kind: 'candidate',
+        runnerId: runner.id,
+        runnerLabel: runner.deviceName || runner.id,
+        runnerOnline: runner.online,
+        providerSessionId: cand.providerSessionId,
+        title: sanitizeSessionTitle(cand.title, fallback),
+        agent: cand.provider,
+        normalizedAgent,
+        workspacePath: displayPath || cand.workspacePath,
+        workspaceLeaf: wsLeaf,
+        model: cand.model,
+        totalTokens: cand.totalTokens,
+        lastActivityAtMs: cand.lastActivityAtMs,
+        executionState: cand.executionState && cand.executionState !== 'unknown' ? cand.executionState : 'idle',
+        controlConnected: false,
+        desktopActive: desktopRunning,
+        canOpen,
+        pendingCount: 0,
+        status,
+        subagents: cand.subagents ?? [],
+        candidate: cand,
+      });
+    }
+  }
+
+  // Sort: live waiting/running sessions pinned strictly at top, then newest activity descending
+  combined.sort((a, b) => {
+    const priDiff = statusPriority(b) - statusPriority(a);
+    if (priDiff !== 0) return priDiff;
+    const actDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
+    if (actDiff !== 0) return actDiff;
+    if (a.kind !== b.kind) return a.kind === 'bound' ? -1 : 1;
+    return a.title.localeCompare(b.title);
+  });
+
+  // Build available Agent dropdown options with counts
+  const agentCounts = new Map<string, number>();
+  for (const item of combined) {
+    agentCounts.set(item.normalizedAgent, (agentCounts.get(item.normalizedAgent) ?? 0) + 1);
+  }
+  const agentOptions: AgentHubAgentOption[] = [
+    { id: 'all', label: isEn ? 'All Agents' : '全部 Agent', iconSrc: null, mono: false, count: combined.length },
+    ...Array.from(agentCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([id, count]) => {
+        const meta = getAgentBrandMeta(id);
+        return { id, label: meta.label, iconSrc: meta.iconSrc, mono: meta.mono, count };
+      }),
+  ];
+
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = combined.filter((item) => {
+    if (selectedAgentId !== 'all' && item.normalizedAgent !== selectedAgentId) return false;
+    if (!q) return true;
+    return `${item.title} ${item.workspaceLeaf} ${item.workspacePath} ${item.agent} ${item.model ?? ''} ${item.runnerLabel}`
+      .toLowerCase()
+      .includes(q);
+  });
+
+  const activeCount = filtered.filter(
+    (it) => it.status.dotClass === 'running' || it.status.dotClass === 'waiting',
+  ).length;
+
+  return {
+    effectiveRunnerId,
+    activeRunner,
+    agentOptions,
+    items: filtered,
+    activeCount,
+    totalUnfilteredCount: combined.length,
+  };
+}

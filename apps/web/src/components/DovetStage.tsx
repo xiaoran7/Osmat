@@ -1,0 +1,595 @@
+/**
+ * Osmat v2.5.2 — First-Class Built-in Dovet Cross-Device Transfer Stage (`DovetStage.tsx`).
+ * - Multi-room channel rail (`设备互传`, `Osmat`, custom / multi-agent meeting rooms) with live unread counts.
+ * - Drag-and-drop upload, Ctrl+V image/file paste, inline search, image lightbox, and 1-click "Pull to Chat" bridge.
+ * Author: Tanner
+ */
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import type { DovetMessageItem } from '@osmat/protocol';
+import { useI18n } from '../i18n/messages';
+import { buildDovetFileProxyUrl } from '../lib/dovetPluginClient';
+import type { DovetPluginStore } from '../state/useDovetPluginStore';
+import type { OsmatProductStore } from '../types/product';
+import { copyTextUniversal } from './MarkdownView';
+import { DovetConfirmDialog, DovetCreateChannelDialog, DovetLightboxDialog } from './DovetStageModals';
+import {
+  IconArrowUp,
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconDovet,
+  IconDownload,
+  IconFolder,
+  IconPlus,
+  IconRefresh,
+  IconSearch,
+  IconSliders,
+  IconSpark,
+  IconTrash,
+} from './Icons';
+
+export interface DovetStageProps {
+  store: OsmatProductStore;
+  dovetPlugin: DovetPluginStore;
+  isMobile: boolean;
+  onOpenSettings: () => void;
+  onBringToChat: (quoteLabel: string, quoteText: string, promptHint?: string) => void;
+}
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico)$/i;
+
+function formatBytes(bytes = 0): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatUnixTime(sec: number): string {
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (sameDay) return `${hh}:${mm}`;
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function resolveSenderLabel(item: DovetMessageItem): string {
+  if (item.senderName?.trim()) return item.senderName.trim();
+  const s = item.sender.toLowerCase();
+  if (s === 'osmat') return 'Osma';
+  if (s === 'phone') return '手机';
+  if (s === 'pc') return '电脑';
+  if (s === 'agy') return 'Antigravity';
+  if (s === 'claude') return 'Claude';
+  if (s === 'codex') return 'Codex';
+  return item.sender;
+}
+
+function resolveSenderTone(sender: string): string {
+  const s = sender.toLowerCase();
+  if (s === 'osmat') return 'osmanthus';
+  if (s === 'phone') return 'blue';
+  if (s === 'pc') return 'emerald';
+  if (s === 'agy' || s === 'claude' || s === 'codex') return 'violet';
+  return 'slate';
+}
+
+export const DovetStage = memo(function DovetStage({
+  store,
+  dovetPlugin,
+  isMobile,
+  onOpenSettings,
+  onBringToChat,
+}: DovetStageProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
+
+  const [draft, setDraft] = useState('');
+  const [search, setSearch] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [pullingId, setPullingId] = useState<number | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [lightboxItem, setLightboxItem] = useState<DovetMessageItem | null>(null);
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<string | null>(null);
+  const [confirmRevokeItem, setConfirmRevokeItem] = useState<DovetMessageItem | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const streamEndRef = useRef<HTMLDivElement | null>(null);
+  const lastCompEndRef = useRef<number | null>(null);
+  const prevCountRef = useRef<number>(0);
+
+  const activeRoom = dovetPlugin.activeRoom;
+  const activeChannel = useMemo(
+    () => dovetPlugin.channels.find((c) => c.room === activeRoom) ?? dovetPlugin.channels[0],
+    [dovetPlugin.channels, activeRoom],
+  );
+  const rawMessages = dovetPlugin.messagesByRoom[activeRoom] ?? [];
+  const hasMore = Boolean(dovetPlugin.hasMoreByRoom[activeRoom]);
+
+  const messages = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return rawMessages;
+    return rawMessages.filter((m) => {
+      const hay = [
+        m.text ?? '',
+        m.name ?? '',
+        m.sender,
+        m.senderName ?? '',
+        m.meta?.summary ?? '',
+        m.meta?.workspace ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [rawMessages, search]);
+
+  // Anchor to bottom on channel switch or new incoming message
+  useEffect(() => {
+    if (search.trim()) return;
+    const count = rawMessages.length;
+    if (count > 0 && count !== prevCountRef.current) {
+      streamEndRef.current?.scrollIntoView({ behavior: prevCountRef.current === 0 ? 'auto' : 'smooth', block: 'end' });
+    }
+    prevCountRef.current = count;
+  }, [rawMessages.length, activeRoom, search]);
+
+  useEffect(() => {
+    prevCountRef.current = 0;
+  }, [activeRoom]);
+
+  const handleSubmitText = async (e?: FormEvent) => {
+    e?.preventDefault();
+    const clean = draft.trim();
+    if (!clean || dovetPlugin.sending) return;
+    const prev = draft;
+    setDraft('');
+    const ok = await dovetPlugin.sendText(clean, { room: activeRoom });
+    if (!ok) setDraft(prev);
+  };
+
+  const handleComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
+    const composing =
+      native.isComposing ||
+      native.keyCode === 229 ||
+      (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50);
+    if (e.key === 'Enter' && !e.shiftKey && !composing) {
+      e.preventDefault();
+      void handleSubmitText();
+    }
+  };
+
+  const handleFilesSelected = useCallback(async (list: FileList | File[]) => {
+    const files = Array.from(list);
+    if (files.length === 0) return;
+    const ok = await dovetPlugin.uploadFiles(files, { room: activeRoom });
+    if (ok) {
+      store.pushToast(
+        isEn
+          ? `Delivered ${files.length} file(s) to ${activeChannel?.title || activeRoom || 'Dovet'}`
+          : `已将 ${files.length} 个文件发送到「${activeChannel?.title || activeRoom || '设备互传'}」`,
+      );
+    }
+  }, [dovetPlugin, activeRoom, activeChannel?.title, store, isEn]);
+
+  const handlePaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const pastedFiles: File[] = [];
+    for (const it of items) {
+      if (it.kind === 'file') {
+        const f = it.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void handleFilesSelected(pastedFiles);
+    }
+  };
+
+  const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer?.files?.length) {
+      void handleFilesSelected(e.dataTransfer.files);
+    }
+  };
+
+  const handlePullToChat = useCallback(async (item: DovetMessageItem) => {
+    if (item.type === 'text') {
+      const label = `Dovet · ${resolveSenderLabel(item)}`;
+      onBringToChat(label, (item.text ?? '').slice(0, 1200));
+      return;
+    }
+    setPullingId(item.id);
+    try {
+      const pulled = await dovetPlugin.pullMessageToWorkspace({
+        messageId: item.id,
+        room: item.room,
+        workspacePath: store.selectedWorkspacePath || undefined,
+      });
+      if (!pulled) return;
+      const previewBlock = pulled.textPreview
+        ? `\n\n预览片段:\n${pulled.textPreview.slice(0, 800)}`
+        : '';
+      const quoteBody = `文件已从 Dovet 拉取到工作区: ${pulled.relativePath} (${formatBytes(pulled.bytesWritten)})${previewBlock}`;
+      onBringToChat(`Dovet 文件 · ${pulled.fileName}`, quoteBody);
+      store.pushToast(
+        isEn
+          ? `Pulled ${pulled.fileName} to ${pulled.relativePath}`
+          : `已拉取「${pulled.fileName}」到工作区 ${pulled.relativePath}，可直接提问`,
+      );
+    } finally {
+      setPullingId(null);
+    }
+  }, [dovetPlugin, onBringToChat, store, isEn]);
+
+  const statusText =
+    dovetPlugin.streamState === 'live'
+      ? (isEn ? 'Live WS' : '实时已连')
+      : dovetPlugin.streamState === 'poll'
+        ? (isEn ? 'Connected' : '已连接')
+        : dovetPlugin.streamState === 'reconnecting'
+          ? (isEn ? 'Reconnecting…' : '重连中…')
+          : dovetPlugin.streamState === 'error'
+            ? (isEn ? 'Auth / Link Error' : '连接异常')
+            : (isEn ? 'Idle' : '待机');
+
+  return (
+    <div
+      className={`dovet-stage${dragging ? ' is-dragging' : ''}`}
+      onDragOver={(e) => { e.preventDefault(); if (!dragging) setDragging(true); }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragging(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {/* Left Channel Rail (Desktop) / Scrollable Pill Strip (Mobile) */}
+      <aside className="dovet-rail" aria-label={isEn ? 'Dovet channels' : 'Dovet 频道列表'}>
+        <div className="dovet-rail-head">
+          <div className="dovet-rail-brand">
+            <IconDovet size={16} />
+            <strong>Dovet</strong>
+            <span className={`dovet-live-pill is-${dovetPlugin.streamState}`}>
+              <span className="dovet-live-dot" aria-hidden="true" />
+              <span>{statusText}</span>
+            </span>
+          </div>
+          <div className="dovet-rail-head-actions">
+            <button
+              type="button"
+              className="remote-icon-btn"
+              title={isEn ? 'New channel / meeting room' : '新建频道 / 会议室'}
+              aria-label={isEn ? 'New channel' : '新建频道'}
+              onClick={() => setCreateOpen(true)}
+            >
+              <IconPlus size={15} />
+            </button>
+            <button
+              type="button"
+              className="remote-icon-btn"
+              title={isEn ? 'Dovet Settings' : 'Dovet 连接设置'}
+              aria-label={isEn ? 'Dovet Settings' : 'Dovet 设置'}
+              onClick={onOpenSettings}
+            >
+              <IconSliders size={15} />
+            </button>
+          </div>
+        </div>
+
+        <nav className="dovet-channel-list" aria-label={isEn ? 'Channels' : '互传对象'}>
+          {dovetPlugin.channels.map((ch) => {
+            const active = ch.room === activeRoom;
+            const unread = dovetPlugin.unreadByRoom[ch.room] ?? 0;
+            return (
+              <div key={ch.room || '_default'} className={`dovet-channel-item${active ? ' active' : ''}`}>
+                <button
+                  type="button"
+                  className="dovet-channel-btn"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => dovetPlugin.selectRoom(ch.room)}
+                >
+                  <span className={`dovet-channel-accent is-${ch.accent}`} aria-hidden="true" />
+                  <span className="dovet-channel-meta">
+                    <span className="dovet-channel-title">{ch.title}</span>
+                    {!isMobile && ch.subtitle ? <span className="dovet-channel-sub">{ch.subtitle}</span> : null}
+                  </span>
+                  {unread > 0 ? <span className="dovet-unread-badge tabular">{unread > 99 ? '99+' : unread}</span> : null}
+                </button>
+                {!ch.builtin ? (
+                  <button
+                    type="button"
+                    className="dovet-channel-del"
+                    title={isEn ? 'Remove channel' : '移除频道'}
+                    aria-label={isEn ? `Remove ${ch.title}` : `移除 ${ch.title}`}
+                    onClick={() => setConfirmDeleteRoom(ch.room)}
+                  >
+                    <IconTrash size={13} />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </nav>
+      </aside>
+
+      {/* Main Message Column */}
+      <section className="dovet-column" aria-label={activeChannel?.title || 'Dovet'}>
+        <header className="dovet-column-head">
+          <div className="dovet-column-title-wrap">
+            <h2>{activeChannel?.title || (activeRoom || '设备互传')}</h2>
+            {activeChannel?.subtitle ? <p>{activeChannel.subtitle}</p> : null}
+          </div>
+          <div className="dovet-column-tools">
+            <label className="dovet-search-box">
+              <IconSearch size={13} />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={isEn ? 'Search files or text…' : '搜索文本、文件名或标签…'}
+                aria-label={isEn ? 'Search Dovet messages' : '搜索 Dovet 消息'}
+              />
+              {search ? (
+                <button type="button" className="remote-search-clear" aria-label="Clear" onClick={() => setSearch('')}>
+                  <IconClose size={11} />
+                </button>
+              ) : null}
+            </label>
+            <button
+              type="button"
+              className="remote-icon-btn"
+              title={isEn ? 'Refresh' : '刷新消息'}
+              aria-label={isEn ? 'Refresh' : '刷新'}
+              onClick={() => void dovetPlugin.refreshRoom(activeRoom)}
+            >
+              <IconRefresh size={15} className={dovetPlugin.loadingRoom ? 'spin' : undefined} />
+            </button>
+          </div>
+        </header>
+
+        <div className="dovet-stream" role="log" aria-live="polite">
+          {hasMore ? (
+            <div className="dovet-load-more">
+              <button type="button" className="btn btn-compact btn-subtle" onClick={() => void dovetPlugin.loadOlderMessages(activeRoom)}>
+                {isEn ? 'Load earlier messages' : '加载更早记录'}
+              </button>
+            </div>
+          ) : null}
+
+          {dovetPlugin.loadingRoom && rawMessages.length === 0 ? (
+            <div className="dovet-skeleton-stack" aria-busy="true">
+              <div className="dovet-skeleton-card" />
+              <div className="dovet-skeleton-card is-short" />
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="dovet-empty">
+              <div className="dovet-empty-mark"><IconDovet size={26} /></div>
+              <h3>{search ? (isEn ? 'No matching items' : '未找到匹配记录') : (isEn ? 'Ready for Cross-Device Transfer' : '随时开始跨端互传')}</h3>
+              <p>
+                {activeRoom === 'osmat'
+                  ? (isEn
+                      ? 'Share screenshots or docs from your phone via Dovet -> Osmat, then pull them into any Osmat chat in one click.'
+                      : '在手机微信、相册或文件管理中点「分享 -> Dovet -> Osmat」，这里实时收到并可一键拉入 Osmat 对话分析。')
+                  : (isEn
+                      ? 'Drop files here, paste screenshots with Ctrl+V, or send concise text across your devices.'
+                      : '拖入文件、按 Ctrl+V 粘贴截图，或发送文本到当前频道，手机与电脑桌面端实时同步。')}
+              </p>
+            </div>
+          ) : (
+            messages.map((item) => {
+              const isSelf = item.sender === dovetPlugin.config.senderId;
+              const isImage = item.type === 'file' && Boolean(item.name && IMAGE_EXT_RE.test(item.name) && item.cache);
+              const previewSrc = isImage && item.cache && item.name ? buildDovetFileProxyUrl(item.cache, item.name, false) : '';
+              const downloadUrl = item.cache && item.name ? buildDovetFileProxyUrl(item.cache, item.name, true) : '';
+              const tone = resolveSenderTone(item.sender);
+              const pulling = pullingId === item.id;
+
+              return (
+                <article key={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
+                  <header className="dovet-msg-head">
+                    <span className={`dovet-sender-pill is-${tone}`}>{resolveSenderLabel(item)}</span>
+                    {item.meta?.summary ? <span className="dovet-meta-chip">{item.meta.summary}</span> : null}
+                    {item.meta?.workspace ? <span className="dovet-meta-chip is-muted">{item.meta.workspace}</span> : null}
+                    {item.meta?.round !== undefined ? <span className="dovet-meta-chip is-muted tabular">R{item.meta.round}</span> : null}
+                    <time className="dovet-msg-time tabular">{formatUnixTime(item.time)}</time>
+                  </header>
+
+                  {item.type === 'text' ? (
+                    <div className="dovet-msg-text">{item.text}</div>
+                  ) : (
+                    <div className="dovet-file-body">
+                      {isImage && previewSrc ? (
+                        <button
+                          type="button"
+                          className="dovet-thumb-btn"
+                          onClick={() => setLightboxItem(item)}
+                          title={isEn ? 'Open preview' : '点击查看大图'}
+                        >
+                          <img src={previewSrc} alt={item.name || 'Image'} loading="lazy" decoding="async" />
+                        </button>
+                      ) : null}
+                      <div className="dovet-file-info">
+                        <strong className="dovet-file-name" title={item.name}>{item.name}</strong>
+                        <span className="dovet-file-size tabular">{formatBytes(item.size)}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <footer className="dovet-msg-actions">
+                    <button
+                      type="button"
+                      className="dovet-act-btn is-primary"
+                      disabled={pulling}
+                      onClick={() => void handlePullToChat(item)}
+                    >
+                      <IconSpark size={13} />
+                      <span>
+                        {pulling
+                          ? (isEn ? 'Pulling…' : '拉取中…')
+                          : item.type === 'file'
+                            ? (isEn ? 'Pull to Chat' : '拉入对话分析')
+                            : (isEn ? 'Quote in Chat' : '引用到对话')}
+                      </span>
+                    </button>
+
+                    {item.type === 'text' ? (
+                      <button
+                        type="button"
+                        className="dovet-act-btn"
+                        onClick={() =>
+                          void copyTextUniversal(item.text ?? '').then((ok) => {
+                            if (!ok) return;
+                            setCopiedId(item.id);
+                            window.setTimeout(() => setCopiedId((cur) => (cur === item.id ? null : cur)), 1500);
+                          })
+                        }
+                      >
+                        {copiedId === item.id ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                        <span>{copiedId === item.id ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
+                      </button>
+                    ) : downloadUrl ? (
+                      <a className="dovet-act-btn" href={downloadUrl} download={item.name}>
+                        <IconDownload size={13} />
+                        <span>{isEn ? 'Download' : '下载'}</span>
+                      </a>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="dovet-act-btn is-danger"
+                      title={isEn ? 'Revoke' : '撤回此条'}
+                      onClick={() => setConfirmRevokeItem(item)}
+                    >
+                      <IconTrash size={13} />
+                      <span>{isEn ? 'Revoke' : '撤回'}</span>
+                    </button>
+                  </footer>
+                </article>
+              );
+            })
+          )}
+          <div ref={streamEndRef} />
+        </div>
+
+        {/* Bottom Composer */}
+        <form className="dovet-composer" onSubmit={(e) => void handleSubmitText(e)}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="visually-hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) void handleFilesSelected(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="dovet-attach-btn"
+            title={isEn ? 'Upload file(s)' : '选择文件发送'}
+            aria-label={isEn ? 'Upload file' : '上传文件'}
+            disabled={dovetPlugin.sending}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <IconFolder size={16} />
+          </button>
+          <textarea
+            rows={1}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
+            onKeyDown={handleComposerKeyDown}
+            onPaste={handlePaste}
+            placeholder={
+              isEn
+                ? `Send text or Ctrl+V screenshot to ${activeChannel?.title || 'Dovet'}…`
+                : `发送到「${activeChannel?.title || '设备互传'}」，支持 Ctrl+V 贴图或直接拖入文件…`
+            }
+          />
+          <button
+            type="submit"
+            className="dovet-send-btn"
+            disabled={dovetPlugin.sending || !draft.trim()}
+            aria-label={isEn ? 'Send' : '发送'}
+          >
+            <IconArrowUp size={16} />
+          </button>
+        </form>
+      </section>
+
+      {dragging ? (
+        <div className="dovet-drop-overlay" aria-hidden="true">
+          <div className="dovet-drop-card">
+            <IconDovet size={24} />
+            <strong>
+              {isEn
+                ? `Drop to send to "${activeChannel?.title || activeRoom || 'Device Pair'}"`
+                : `松手发送到「${activeChannel?.title || activeRoom || '设备互传'}」`}
+            </strong>
+            <span>{isEn ? 'Protected by security & final-artifact guardrails' : '已启用安全围栏与杂项拦截护栏'}</span>
+          </div>
+        </div>
+      ) : null}
+
+      <DovetCreateChannelDialog
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onCreate={dovetPlugin.createChannel}
+      />
+      <DovetConfirmDialog
+        open={confirmDeleteRoom !== null}
+        title={isEn ? 'Remove Channel?' : '移除自定义频道？'}
+        description={
+          isEn
+            ? `Remove channel "${confirmDeleteRoom}" from the Dovet channel list?`
+            : `确认从 Dovet 频道列表移除「${confirmDeleteRoom}」？内置频道不受影响。`
+        }
+        confirmLabel={isEn ? 'Remove' : '确认移除'}
+        onCancel={() => setConfirmDeleteRoom(null)}
+        onConfirm={async () => {
+          if (confirmDeleteRoom) await dovetPlugin.deleteChannel(confirmDeleteRoom);
+        }}
+      />
+      <DovetConfirmDialog
+        open={confirmRevokeItem !== null}
+        title={isEn ? 'Revoke Message?' : '撤回该条记录？'}
+        description={
+          confirmRevokeItem?.type === 'file'
+            ? (isEn ? `Revoke file "${confirmRevokeItem.name}" from all connected devices?` : `撤回文件「${confirmRevokeItem.name}」后，手机与电脑端将同步移除。`)
+            : (isEn ? 'Revoke this text message from all connected devices?' : '撤回该条文本后，手机与电脑端将同步移除。')
+        }
+        confirmLabel={isEn ? 'Revoke' : '确认撤回'}
+        onCancel={() => setConfirmRevokeItem(null)}
+        onConfirm={async () => {
+          if (confirmRevokeItem) await dovetPlugin.revokeMessage(confirmRevokeItem.id, confirmRevokeItem.room);
+        }}
+      />
+      <DovetLightboxDialog
+        item={lightboxItem}
+        onClose={() => setLightboxItem(null)}
+        onPullToChat={(item) => void handlePullToChat(item)}
+      />
+    </div>
+  );
+});

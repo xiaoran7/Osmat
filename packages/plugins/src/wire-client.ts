@@ -1,0 +1,701 @@
+import type {
+  WireConversationMessage,
+  WireImageAttachment,
+  WireProtocol,
+  WireTurnRequest,
+  WireTurnResult,
+} from '@osmat/protocol';
+import {
+  createEmptyWireUsage,
+  parseAnthropicMessagesSse,
+  parseOpenAiCompletionsSse,
+  parseOpenAiResponsesSse,
+} from './wire-sse-parsers.js';
+import {
+  buildGeminiGenerateContentBody,
+  parseGeminiGenerateContentSse,
+  resolveGeminiStreamUrl,
+} from './wire-gemini.js';
+import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } from './http-resilience.js';
+
+/**
+ * Multi-Protocol SSE Wire Client (`v2.8.5`):
+ * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
+ * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
+ * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
+ *
+ * @author Tanner
+ */
+
+const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
+const DEFAULT_CALLER_KEY = 'magpie-osmat';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.8.5';
+const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
+const WIRE_MAX_RETRIES = 2;
+const WIRE_RETRY_DELAYS_MS = [600, 1500];
+const WIRE_SSE_IDLE_TIMEOUT_MS = 90_000;
+const WIRE_HEADER_TIMEOUT_MS = 90_000;
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function isOpenAiCompatEndpointBase(endpointBase: string): boolean {
+  return /\/openai(?:\/|$)/i.test(endpointBase.trim());
+}
+
+function isGeminiEndpointBase(endpointBase: string): boolean {
+  const clean = endpointBase.trim().toLowerCase().replace(/\/+$/, '');
+  if (isOpenAiCompatEndpointBase(clean)) return false;
+  return clean.includes('generativelanguage.googleapis.com') || clean.endsWith('/v1beta');
+}
+
+function supportsOpenAiReasoningContentField(modelId: string, endpointBase: string): boolean {
+  if (isOpenAiCompatEndpointBase(endpointBase)) return false;
+  if (/(?:^|\/)gemini-/i.test(modelId)) return false;
+  try {
+    const host = new URL(endpointBase.trim() || DEFAULT_ENDPOINT_BASE).hostname.toLowerCase();
+    if (
+      host === 'api.openai.com' ||
+      host === 'generativelanguage.googleapis.com' ||
+      host.endsWith('.openai.azure.com')
+    ) {
+      return false;
+    }
+  } catch {
+    // Non-URL base string: fall through to allow Magpie / OpenAI-compatible gateways.
+  }
+  return true;
+}
+
+function isOpenAiReasoningModel(modelId: string, reasoningFlag: boolean): boolean {
+  if (reasoningFlag) return true;
+  const bare = modelId.includes('/') ? modelId.slice(modelId.indexOf('/') + 1) : modelId;
+  return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
+}
+
+function supportsAnthropicExtendedThinking(modelId: string): boolean {
+  return /claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])/i.test(modelId);
+}
+
+export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProtocol, modelId = ''): string {
+  const trimmed = (endpointBase.trim() || DEFAULT_ENDPOINT_BASE).replace(/\/+$/, '');
+  if (protocol === 'openai-completions' && /\/openai$/i.test(trimmed)) {
+    return `${trimmed}/chat/completions`;
+  }
+  const base =
+    trimmed
+      .replace(/\/v1beta$/i, '')
+      .replace(/\/v1$/i, '')
+      .replace(/\/+$/, '') || DEFAULT_ENDPOINT_BASE;
+  switch (protocol) {
+    case 'anthropic-messages':
+      return `${base}/v1/messages`;
+    case 'openai-responses':
+      return `${base}/v1/responses`;
+    case 'openai-completions':
+      return `${base}/v1/chat/completions`;
+    case 'gemini-generate-content':
+      return resolveGeminiStreamUrl(endpointBase.trim() || DEFAULT_ENDPOINT_BASE, modelId);
+  }
+}
+
+export function buildWireRequestHeaders(params: {
+  apiKey: string;
+  sessionId: string;
+  protocol: WireProtocol;
+  extraHeaders?: Record<string, string>;
+}): Record<string, string> {
+  const key = params.apiKey || DEFAULT_CALLER_KEY;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    'User-Agent': OSMAT_WIRE_USER_AGENT,
+    'X-Magpie-Session': params.sessionId,
+  };
+  if (params.protocol === 'gemini-generate-content') {
+    headers['x-goog-api-key'] = key;
+  } else {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  if (params.protocol === 'anthropic-messages') {
+    headers['anthropic-version'] = '2023-06-01';
+    headers['x-api-key'] = key;
+  }
+  if (params.extraHeaders) {
+    for (const [k, v] of Object.entries(params.extraHeaders)) {
+      if (v) headers[k] = v;
+    }
+  }
+  return headers;
+}
+
+function toAnthropicImageBlocks(images?: WireImageAttachment[]): Array<Record<string, unknown>> {
+  if (!images || images.length === 0) return [];
+  return images.map((img) => ({
+    type: 'image',
+    source: { type: 'base64', media_type: img.mediaType, data: img.dataBase64 },
+  }));
+}
+
+function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  if (Array.isArray(content)) return content;
+  return content.length > 0 ? [{ type: 'text', text: content }] : [];
+}
+
+function formatAnthropicMessages(
+  messages: WireConversationMessage[],
+): Array<Record<string, unknown>> {
+  const out: Array<{ role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> }> = [];
+
+  const pushOrMerge = (role: 'user' | 'assistant', content: string | Array<Record<string, unknown>>): void => {
+    if (Array.isArray(content) && content.length === 0) return;
+    if (role === 'assistant' && typeof content === 'string' && content.length === 0) return;
+
+    const prev = out[out.length - 1];
+    if (!prev || prev.role !== role) {
+      out.push({ role, content });
+      return;
+    }
+    const mergedBlocks = [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)];
+    if (mergedBlocks.length > 0) {
+      prev.content = mergedBlocks;
+    }
+  };
+
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i]!;
+    if (msg.role === 'tool_result') {
+      const blocks: Array<Record<string, unknown>> = [];
+      while (i < messages.length && messages[i]?.role === 'tool_result') {
+        const tr = messages[i] as Extract<WireConversationMessage, { role: 'tool_result' }>;
+        const imgBlocks = toAnthropicImageBlocks(tr.images);
+        blocks.push({
+          type: 'tool_result',
+          tool_use_id: tr.toolCallId,
+          content:
+            imgBlocks.length > 0
+              ? [...(tr.content.trim().length > 0 ? [{ type: 'text', text: tr.content }] : []), ...imgBlocks]
+              : tr.content,
+          is_error: Boolean(tr.isError),
+        });
+        i += 1;
+      }
+      pushOrMerge('user', blocks);
+    } else if (msg.role === 'user') {
+      const imgBlocks = toAnthropicImageBlocks(msg.images);
+      if (imgBlocks.length > 0) {
+        const userBlocks: Array<Record<string, unknown>> = [];
+        if (msg.content.trim().length > 0) userBlocks.push({ type: 'text', text: msg.content });
+        userBlocks.push(...imgBlocks);
+        pushOrMerge('user', userBlocks);
+      } else if (msg.content.length > 0 || out.length === 0) {
+        pushOrMerge('user', msg.content);
+      }
+      i += 1;
+    } else {
+      const replayThinkingBlocks: Array<Record<string, unknown>> = [];
+      if (Array.isArray(msg.thinkingBlocks) && msg.thinkingBlocks.length > 0) {
+        for (const tb of msg.thinkingBlocks) {
+          if (tb.type === 'thinking' && tb.thinking && tb.signature) {
+            replayThinkingBlocks.push({ type: 'thinking', thinking: tb.thinking, signature: tb.signature });
+          } else if (tb.type === 'redacted_thinking' && tb.data) {
+            replayThinkingBlocks.push({ type: 'redacted_thinking', data: tb.data });
+          }
+        }
+      } else {
+        if (msg.thinking && msg.thinkingSignature) {
+          replayThinkingBlocks.push({ type: 'thinking', thinking: msg.thinking, signature: msg.thinkingSignature });
+        }
+        if (msg.redactedThinking) {
+          replayThinkingBlocks.push({ type: 'redacted_thinking', data: msg.redactedThinking });
+        }
+      }
+      if ((msg.toolCalls && msg.toolCalls.length > 0) || replayThinkingBlocks.length > 0) {
+        const blocks: Array<Record<string, unknown>> = [...replayThinkingBlocks];
+        if (msg.content.length > 0) blocks.push({ type: 'text', text: msg.content });
+        for (const tc of msg.toolCalls ?? []) {
+          blocks.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.name,
+            input: tc.parseError ? {} : (tc.input ?? {}),
+          });
+        }
+        pushOrMerge('assistant', blocks);
+      } else if (msg.content.length > 0) {
+        pushOrMerge('assistant', msg.content);
+      }
+      i += 1;
+    }
+  }
+  return out;
+}
+
+interface CachedWireToolsEntry {
+  len: number;
+  sig: string;
+  wire: Array<Record<string, unknown>>;
+}
+
+function getOrBuildCachedWireTools(
+  cache: WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>,
+  tools: WireTurnRequest['tools'],
+  builder: (items: WireTurnRequest['tools']) => Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const sig = tools.map((t) => t.name).join(',');
+  const cached = cache.get(tools);
+  if (cached && cached.len === tools.length && cached.sig === sig) {
+    return cached.wire;
+  }
+  const wire = builder(tools);
+  cache.set(tools, { len: tools.length, sig, wire });
+  return wire;
+}
+
+const ANTHROPIC_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>();
+const OPENAI_RESPONSES_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>();
+const OPENAI_COMPLETIONS_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>();
+
+export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<string, unknown> {
+  const nonEmptySystem = request.systemBlocks.filter(Boolean);
+  const systemBlocks = nonEmptySystem.map((text, index) =>
+    index === 0 || (index === 1 && nonEmptySystem.length >= 3)
+      ? { type: 'text', text, cache_control: { type: 'ephemeral' } }
+      : { type: 'text', text },
+  );
+  const tools = getOrBuildCachedWireTools(ANTHROPIC_TOOLS_CACHE, request.tools, (items) =>
+    items.map((t, index) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.inputSchema,
+      ...(index === items.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+    })),
+  );
+  const modelMaxOut =
+    request.model.maxOutputTokens && request.model.maxOutputTokens > 0 ? request.model.maxOutputTokens : 64_000;
+  const requestedMax =
+    request.maxOutputTokens && request.maxOutputTokens > 0
+      ? request.maxOutputTokens
+      : Math.min(modelMaxOut, 8192);
+  let enableThinking = Boolean(
+    request.model.reasoning &&
+      request.effort &&
+      request.effort !== 'none' &&
+      supportsAnthropicExtendedThinking(request.model.id),
+  );
+  let budgetTokens =
+    request.effort === 'low' ? 2048 : request.effort === 'medium' ? 4096 : request.effort === 'xhigh' ? 16384 : 8192;
+  let safeMaxTokens = Math.min(requestedMax, modelMaxOut);
+  if (enableThinking) {
+    safeMaxTokens = Math.min(Math.max(safeMaxTokens, budgetTokens + 4096), modelMaxOut);
+    if (safeMaxTokens <= 1024) {
+      enableThinking = false;
+    } else if (budgetTokens >= safeMaxTokens) {
+      budgetTokens = Math.max(1024, safeMaxTokens - 1024);
+    }
+  }
+  return {
+    model: request.model.id,
+    max_tokens: safeMaxTokens,
+    stream: true,
+    ...(enableThinking ? { thinking: { type: 'enabled', budget_tokens: budgetTokens } } : {}),
+    ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
+    messages: formatAnthropicMessages(request.messages),
+    ...(tools.length > 0 ? { tools } : {}),
+  };
+}
+
+export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<string, unknown> {
+  const input: Array<Record<string, unknown>> = [];
+  let idx = 0;
+  while (idx < request.messages.length) {
+    const msg = request.messages[idx]!;
+    if (msg.role === 'user') {
+      if (msg.images && msg.images.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (msg.content.length > 0) parts.push({ type: 'input_text', text: msg.content });
+        for (const img of msg.images) {
+          parts.push({ type: 'input_image', image_url: `data:${img.mediaType};base64,${img.dataBase64}` });
+        }
+        input.push({ role: 'user', content: parts });
+      } else {
+        input.push({ role: 'user', content: msg.content });
+      }
+      idx += 1;
+    } else if (msg.role === 'assistant') {
+      if (msg.content.length > 0) input.push({ role: 'assistant', content: msg.content });
+      for (const tc of msg.toolCalls ?? []) {
+        input.push({
+          type: 'function_call',
+          call_id: tc.id,
+          name: tc.name,
+          arguments: !tc.parseError && tc.inputJson ? tc.inputJson : JSON.stringify(tc.input ?? {}),
+        });
+      }
+      idx += 1;
+    } else {
+      const deferredVisualParts: Array<Record<string, unknown>> = [];
+      while (idx < request.messages.length && request.messages[idx]?.role === 'tool_result') {
+        const tr = request.messages[idx] as Extract<WireConversationMessage, { role: 'tool_result' }>;
+        input.push({ type: 'function_call_output', call_id: tr.toolCallId, output: tr.content });
+        if (tr.images && tr.images.length > 0) {
+          deferredVisualParts.push({ type: 'input_text', text: `[Visual output from tool ${tr.toolName}]` });
+          for (const img of tr.images) {
+            deferredVisualParts.push({
+              type: 'input_image',
+              image_url: `data:${img.mediaType};base64,${img.dataBase64}`,
+            });
+          }
+        }
+        idx += 1;
+      }
+      if (deferredVisualParts.length > 0) {
+        input.push({ role: 'user', content: deferredVisualParts });
+      }
+    }
+  }
+
+  const effort = request.effort;
+  const useReasoning = request.model.reasoning && effort && request.model.supportedEfforts.includes(effort);
+  const tools = getOrBuildCachedWireTools(OPENAI_RESPONSES_TOOLS_CACHE, request.tools, (items) =>
+    items.map((t) => ({
+      type: 'function',
+      name: t.name,
+      description: t.description,
+      parameters: t.inputSchema,
+    })),
+  );
+
+  return {
+    model: request.model.id,
+    stream: true,
+    instructions: request.systemBlocks.filter(Boolean).join('\n\n'),
+    input,
+    ...(useReasoning ? { reasoning: effort === 'none' ? { effort } : { effort, summary: 'auto' } } : {}),
+    ...(tools.length > 0 ? { tools } : {}),
+    ...(request.maxOutputTokens !== undefined && request.maxOutputTokens > 0 ? { max_output_tokens: request.maxOutputTokens } : {}),
+  };
+}
+
+export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<string, unknown> {
+  const messages: Array<Record<string, unknown>> = [];
+  const systemContent = request.systemBlocks.filter(Boolean).join('\n\n');
+  if (systemContent.length > 0) messages.push({ role: 'system', content: systemContent });
+
+  let idx = 0;
+  while (idx < request.messages.length) {
+    const msg = request.messages[idx]!;
+    if (msg.role === 'user') {
+      if (msg.images && msg.images.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (msg.content.length > 0) parts.push({ type: 'text', text: msg.content });
+        for (const img of msg.images) {
+          parts.push({ type: 'image_url', image_url: { url: `data:${img.mediaType};base64,${img.dataBase64}` } });
+        }
+        messages.push({ role: 'user', content: parts });
+      } else {
+        messages.push({ role: 'user', content: msg.content });
+      }
+      idx += 1;
+    } else if (msg.role === 'assistant') {
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        const emitReasoningContent = supportsOpenAiReasoningContentField(request.model.id, request.endpointBase);
+        messages.push({
+          role: 'assistant',
+          content: msg.content || null,
+          ...(emitReasoningContent && msg.thinking ? { reasoning_content: msg.thinking } : {}),
+          tool_calls: msg.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: !tc.parseError && tc.inputJson ? tc.inputJson : JSON.stringify(tc.input ?? {}),
+            },
+          })),
+        });
+      } else {
+        messages.push({ role: 'assistant', content: msg.content });
+      }
+      idx += 1;
+    } else {
+      const deferredVisualParts: Array<Record<string, unknown>> = [];
+      while (idx < request.messages.length && request.messages[idx]?.role === 'tool_result') {
+        const tr = request.messages[idx] as Extract<WireConversationMessage, { role: 'tool_result' }>;
+        messages.push({ role: 'tool', tool_call_id: tr.toolCallId, content: tr.content });
+        if (tr.images && tr.images.length > 0) {
+          deferredVisualParts.push({ type: 'text', text: `[Visual output from tool ${tr.toolName}]` });
+          for (const img of tr.images) {
+            deferredVisualParts.push({
+              type: 'image_url',
+              image_url: { url: `data:${img.mediaType};base64,${img.dataBase64}` },
+            });
+          }
+        }
+        idx += 1;
+      }
+      if (deferredVisualParts.length > 0) {
+        messages.push({ role: 'user', content: deferredVisualParts });
+      }
+    }
+  }
+
+  const tools = getOrBuildCachedWireTools(OPENAI_COMPLETIONS_TOOLS_CACHE, request.tools, (items) =>
+    items.map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.inputSchema },
+    })),
+  );
+
+  const isReasoning = isOpenAiReasoningModel(request.model.id, request.model.reasoning);
+  const effort = request.effort;
+  const maxOut = request.maxOutputTokens !== undefined && request.maxOutputTokens > 0 ? request.maxOutputTokens : undefined;
+
+  return {
+    model: request.model.id,
+    stream: true,
+    stream_options: { include_usage: true },
+    messages,
+    ...(tools.length > 0 ? { tools } : {}),
+    ...(isReasoning && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
+    ...(maxOut !== undefined
+      ? (isReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
+      : {}),
+  };
+}
+
+export function buildWireRequestBody(
+  request: WireTurnRequest,
+  protocol: WireProtocol,
+): Record<string, unknown> {
+  if (protocol === 'anthropic-messages') return buildAnthropicMessagesBody(request);
+  if (protocol === 'openai-responses') return buildOpenAiResponsesBody(request);
+  if (protocol === 'gemini-generate-content') return buildGeminiGenerateContentBody(request);
+  return buildOpenAiCompletionsBody(request);
+}
+
+function extractHttpErrorDetail(rawText: string, statusText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return statusText || 'Upstream request failed';
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const errObj = parsed.error as Record<string, unknown> | string | undefined;
+    if (typeof errObj === 'string' && errObj) return errObj;
+    if (errObj && typeof errObj === 'object' && typeof errObj.message === 'string') return errObj.message;
+    if (typeof parsed.message === 'string' && parsed.message) return parsed.message;
+  } catch {
+    // Use plain text slice below
+  }
+  return trimmed.slice(0, 400);
+}
+
+function createErrorTurnResult(
+  protocol: WireProtocol,
+  resolvedModel: string,
+  resolvedProvider: string,
+  errorMessage: string,
+  ttftMs = 0,
+): WireTurnResult {
+  return {
+    ok: false,
+    protocolUsed: protocol,
+    stopReason: 'error',
+    text: '',
+    thinking: '',
+    toolCalls: [],
+    resolvedModel,
+    resolvedProvider,
+    ttftMs,
+    usage: createEmptyWireUsage(),
+    errorMessage,
+  };
+}
+
+function parseRetryAfterMs(headerVal: string | null, fallbackMs: number): number {
+  if (!headerVal) return fallbackMs;
+  const secs = Number(headerVal.trim());
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(5_000, Math.max(100, Math.round(secs * 1000)));
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) return Math.min(5_000, Math.max(100, dateMs - Date.now()));
+  return fallbackMs;
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isTransientWireNetworkError(err: unknown): boolean {
+  const info = describeFetchError(err);
+  const code = (info.code || '').toUpperCase();
+  if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' || code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+    return true;
+  }
+  return /socket|econnreset|etimedout|other side closed/i.test(info.detail);
+}
+
+export async function streamWireModelTurn(request: WireTurnRequest): Promise<WireTurnResult> {
+  const protocol: WireProtocol =
+    request.protocolOverride ??
+    (isOpenAiCompatEndpointBase(request.endpointBase)
+      ? 'openai-completions'
+      : isGeminiEndpointBase(request.endpointBase)
+        ? 'gemini-generate-content'
+        : request.model.preferredWireApi);
+  const url = resolveWireEndpointUrl(request.endpointBase, protocol, request.model.id);
+  const headers = buildWireRequestHeaders({
+    apiKey: request.apiKey,
+    sessionId: request.sessionId,
+    protocol,
+    extraHeaders: request.extraHeaders,
+  });
+  const body = buildWireRequestBody(request, protocol);
+  const bodyJson = JSON.stringify(body);
+  const fetchFn = request.fetchImpl ?? fetch;
+
+  const startedAt = nowMs();
+  let firstDeltaMs: number | undefined;
+  const markFirstDelta = (): void => {
+    if (firstDeltaMs === undefined) firstDeltaMs = Math.max(1, Math.round(nowMs() - startedAt));
+  };
+
+  for (let attempt = 0; attempt <= WIRE_MAX_RETRIES; attempt += 1) {
+    try {
+      if (request.signal?.aborted) {
+        const msg = 'Wire request aborted before dispatch';
+        request.onEvent?.({ type: 'error', message: msg });
+        return createErrorTurnResult(protocol, request.model.id, request.model.provider, msg);
+      }
+
+      const headerTimeoutSig = AbortSignal.timeout(WIRE_HEADER_TIMEOUT_MS);
+      const fetchSig = request.signal ? AbortSignal.any([request.signal, headerTimeoutSig]) : headerTimeoutSig;
+      const attemptInit: RequestInit & Record<symbol, unknown> = {
+        method: 'POST',
+        headers,
+        body: bodyJson,
+        redirect: 'manual',
+        signal: fetchSig,
+      };
+      if (attempt > 0) {
+        attemptInit[OSMAT_FRESH_SOCKET_SYMBOL] = true;
+      }
+      const res = await fetchFn(url, attemptInit);
+
+      const headerModel = res.headers.get('x-magpie-model') || res.headers.get('x-model');
+      const resolvedProvider = res.headers.get('x-magpie-provider') || request.model.provider;
+
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => undefined);
+        const errorMessage = `HTTP ${res.status} (${protocol}): Redirect blocked for security; configure the final API endpoint directly.`;
+        request.onEvent?.({ type: 'error', message: errorMessage, statusCode: res.status });
+        return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+      }
+
+      if (!res.ok) {
+        const rawErr = await res.text().catch(() => '');
+        if (RETRYABLE_WIRE_STATUS.has(res.status) && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
+          const delayMs = parseRetryAfterMs(res.headers.get('retry-after'), WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
+          const waited = await waitAbortable(delayMs, request.signal);
+          if (waited) continue;
+        }
+        const errorMessage = `HTTP ${res.status} (${protocol}): ${extractHttpErrorDetail(rawErr, res.statusText)}`;
+        request.onEvent?.({ type: 'error', message: errorMessage, statusCode: res.status });
+        return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+      }
+
+      if (!res.body) {
+        const errorMessage = `Empty response stream from ${sanitizeUrlForError(url)}`;
+        request.onEvent?.({ type: 'error', message: errorMessage });
+        return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+      }
+
+      const streamBody = res.body as ReadableStream<Uint8Array>;
+      const ctx = { markFirstDelta, onEvent: request.onEvent };
+      const outcome =
+        protocol === 'anthropic-messages'
+          ? await parseAnthropicMessagesSse(streamBody, ctx, request.signal, WIRE_SSE_IDLE_TIMEOUT_MS)
+          : protocol === 'openai-responses'
+            ? await parseOpenAiResponsesSse(streamBody, ctx, request.signal, WIRE_SSE_IDLE_TIMEOUT_MS)
+            : protocol === 'gemini-generate-content'
+              ? await parseGeminiGenerateContentSse(streamBody, ctx, request.signal, WIRE_SSE_IDLE_TIMEOUT_MS)
+              : await parseOpenAiCompletionsSse(streamBody, ctx, request.signal, WIRE_SSE_IDLE_TIMEOUT_MS);
+
+      const resolvedModel = headerModel || outcome.payloadModel || request.model.id;
+      const ttftMs = firstDeltaMs ?? Math.max(0, Math.round(nowMs() - startedAt));
+
+      if (outcome.streamError) {
+        request.onEvent?.({ type: 'error', message: outcome.streamError });
+        return {
+          ok: false,
+          protocolUsed: protocol,
+          stopReason: 'error',
+          text: outcome.text,
+          thinking: outcome.thinking,
+          ...(outcome.thinkingSignature ? { thinkingSignature: outcome.thinkingSignature } : {}),
+          ...(outcome.redactedThinking ? { redactedThinking: outcome.redactedThinking } : {}),
+          ...(outcome.thinkingBlocks ? { thinkingBlocks: outcome.thinkingBlocks } : {}),
+          toolCalls: outcome.toolCalls,
+          resolvedModel,
+          resolvedProvider,
+          ttftMs,
+          usage: outcome.usage,
+          errorMessage: outcome.streamError,
+        };
+      }
+
+      request.onEvent?.({
+        type: 'done',
+        stopReason: outcome.stopReason,
+        resolvedModel,
+        resolvedProvider,
+        ttftMs,
+        usage: outcome.usage,
+      });
+
+      return {
+        ok: true,
+        protocolUsed: protocol,
+        stopReason: outcome.stopReason,
+        text: outcome.text,
+        thinking: outcome.thinking,
+        ...(outcome.thinkingSignature ? { thinkingSignature: outcome.thinkingSignature } : {}),
+        ...(outcome.redactedThinking ? { redactedThinking: outcome.redactedThinking } : {}),
+        ...(outcome.thinkingBlocks ? { thinkingBlocks: outcome.thinkingBlocks } : {}),
+        toolCalls: outcome.toolCalls,
+        resolvedModel,
+        resolvedProvider,
+        ttftMs,
+        usage: outcome.usage,
+      };
+    } catch (err) {
+      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && isTransientWireNetworkError(err)) {
+        const waited = await waitAbortable(WIRE_RETRY_DELAYS_MS[attempt] ?? 1500, request.signal);
+        if (waited) continue;
+      }
+      const info = describeFetchError(err);
+      const errorMessage = request.signal?.aborted
+        ? `Wire request aborted: ${info.detail}`
+        : `Wire network error (${protocol}): ${info.detail}`;
+      request.onEvent?.({ type: 'error', message: errorMessage });
+      return createErrorTurnResult(
+        protocol,
+        request.model.id,
+        request.model.provider,
+        errorMessage,
+        firstDeltaMs ?? 0,
+      );
+    }
+  }
+  return createErrorTurnResult(protocol, request.model.id, request.model.provider, 'Wire request failed after retries.');
+}

@@ -1,0 +1,669 @@
+package dev.tanner.osmat
+
+import android.annotation.SuppressLint
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.Looper
+import android.view.HapticFeedbackConstants
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.fragment.app.FragmentActivity
+import dev.tanner.osmat.keepalive.LoopbackControlServer
+import dev.tanner.osmat.keepalive.OsmatKeepAliveService
+import dev.tanner.osmat.keepalive.OsmatNotificationHelper
+import dev.tanner.osmat.keepalive.OsmatProactivePermissionCoordinator
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
+import dev.tanner.osmat.keepalive.WebViewRecoveryHelper
+import dev.tanner.osmat.keepalive.WebViewSecurityPolicy
+import dev.tanner.osmat.push.OsmatPushManager
+import dev.tanner.osmat.privilege.NowPlayingController
+import dev.tanner.osmat.privilege.ShizukuBinderManager
+import dev.tanner.osmat.privilege.ShizukuController
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.ByteArrayInputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Primary Mint-Porcelain / Forest-Ink Android Edge v2.0.0 host activity.
+ * Starts and binds [OsmatKeepAliveService], enforces cookie-free WebView isolation,
+ * loads `http://127.0.0.1:<loopbackPort>/index.html?osmat_token=<token>` with packaged asset fallback,
+ * and exposes `@JavascriptInterface` [OsmatAndroidBridge].
+ *
+ * Author: Tanner
+ */
+class MainActivity : FragmentActivity() {
+
+    private var rootContainer: FrameLayout? = null
+    private var webView: WebView? = null
+    internal var keepAliveService: OsmatKeepAliveService? = null
+    private var serviceBound: Boolean = false
+    private var initialPageLoaded: Boolean = false
+    private var loadedLoopbackPort: Int = 0
+    @Volatile private var currentMainFrameUrl: String? = null
+    private var backPressedCallback: OnBackPressedCallback? = null
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    @Volatile private var safeTopDp: Int = 0
+    @Volatile private var safeBottomDp: Int = 0
+    @Volatile private var safeLeftDp: Int = 0
+    @Volatile private var safeRightDp: Int = 0
+    @Volatile private var imeVisible: Boolean = false
+    @Volatile private var isActivityResumed: Boolean = false
+    private var lastPausedAtMs: Long = 0L
+    private var lastRecoveryAtMs: Long = 0L
+    private var consecutiveRecoveries: Int = 0
+    private var shouldClearHistoryOnNextFinish: Boolean = false
+    private var requestedNotifPermThisLaunch: Boolean = false
+    private var lastKnownNotifGranted: Boolean = false
+    @Volatile private var pendingDeepLinkSessionKey: String? = null
+
+    internal val notifPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (OsmatNotificationHelper.onPermissionResult(this, granted)) pushNotifPermissionToWebView()
+            if (granted) pushFcmTokenReadyToWebView()
+        }
+
+    private val fileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val cb = pendingFileCallback
+            pendingFileCallback = null
+            if (cb == null) return@registerForActivityResult
+            val data = result.data
+            if (result.resultCode != RESULT_OK || data == null) {
+                cb.onReceiveValue(null)
+                return@registerForActivityResult
+            }
+            val uris = buildList {
+                data.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let(::add)
+                }
+                if (isEmpty()) data.data?.let(::add)
+            }
+            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        }
+
+    internal val secureStore by lazy { SecureConfigStore.getInstance(applicationContext) }
+    internal val nowPlayingController by lazy { NowPlayingController(applicationContext) }
+    internal val shizukuBinderManager by lazy { ShizukuBinderManager.getInstance(applicationContext) }
+    internal val shizukuController: ShizukuController
+        get() = shizukuBinderManager.controller
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val local = binder as? OsmatKeepAliveService.LocalBinder ?: return
+            keepAliveService = local.service
+            serviceBound = true
+            OsmatNotificationHelper.applyStartupKeepAlive(applicationContext, local.service)
+            val port = local.service.boundPort
+            val token = local.service.loopbackToken
+            val wv = webView
+            if (initialPageLoaded && wv != null &&
+                WebViewRecoveryHelper.shouldHotSyncTokenInsteadOfReload(port, loadedLoopbackPort, wv.url)
+            ) {
+                if (token.isNotBlank()) {
+                    wv.post { runCatching { wv.evaluateJavascript(WebViewRecoveryHelper.buildSyncLoopbackTokenJs(token), null) } }
+                }
+            } else if (WebViewSecurityPolicy.shouldReloadOnServiceConnected(port, loadedLoopbackPort, wv?.url) || !initialPageLoaded) {
+                loadWorkbenchSurface(port, token)
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            keepAliveService = null
+            serviceBound = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        configureEdgeToEdgeWindow()
+        requestedNotifPermThisLaunch = savedInstanceState?.getBoolean(STATE_NOTIF_PERM_REQUESTED, false) == true
+        lastKnownNotifGranted = OsmatNotificationHelper.isNotificationPermissionGranted(this)
+        pendingDeepLinkSessionKey = savedInstanceState?.getString(STATE_PENDING_DEEP_LINK)
+        if (savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            captureDeepLinkIntent(intent, dispatchNow = false)
+        }
+
+        OsmatNotificationHelper.applyStartupKeepAlive(applicationContext, keepAliveService)
+        OsmatPushManager.setOnTokenReadyListener { pushFcmTokenReadyToWebView() }
+        OsmatPushManager.initAndSyncAsync(applicationContext)
+        bindService(
+            Intent(this, OsmatKeepAliveService::class.java),
+            serviceConnection,
+            Context.BIND_AUTO_CREATE,
+        )
+
+        val configuredWebView = createConfiguredWebView()
+        webView = configuredWebView
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(OSMAT_MINT_BG_COLOR)
+            addView(
+                configuredWebView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+            safeTopDp = kotlin.math.ceil(sysBars.top / density).toInt().coerceAtLeast(0)
+            safeBottomDp = kotlin.math.ceil(sysBars.bottom / density).toInt().coerceAtLeast(0)
+            safeLeftDp = kotlin.math.ceil(sysBars.left / density).toInt().coerceAtLeast(0)
+            safeRightDp = kotlin.math.ceil(sysBars.right / density).toInt().coerceAtLeast(0)
+
+            // Draw full edge-to-edge under transparent status & gesture bars; pad bottom only while IME is open.
+            val imeLiftPx = if (ime.bottom > sysBars.bottom) ime.bottom else 0
+            imeVisible = imeLiftPx > 0
+            view.setPadding(0, 0, 0, imeLiftPx)
+            pushSafeAreaInsetsToWebView()
+            insets
+        }
+        rootContainer = container
+        setContentView(container)
+        ViewCompat.requestApplyInsets(container)
+
+        val callback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val wv = webView
+                if (wv == null) {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    return
+                }
+                wv.evaluateJavascript(
+                    "(function(){return window.__osmatHandleAndroidBack && window.__osmatHandleAndroidBack() ? '1' : '0';})()",
+                ) { result ->
+                    if (result == "\"1\"") {
+                        wv.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    } else if (wv.canGoBack()) {
+                        wv.goBack()
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        }
+        backPressedCallback = callback
+        onBackPressedDispatcher.addCallback(this, callback)
+
+        configuredWebView.postDelayed(
+            {
+                if (!initialPageLoaded) {
+                    loadWorkbenchSurface(keepAliveService?.boundPort ?: 0, keepAliveService?.loopbackToken)
+                }
+            },
+            350L,
+        )
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLinkIntent(intent, dispatchNow = true)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_NOTIF_PERM_REQUESTED, requestedNotifPermThisLaunch)
+        pendingDeepLinkSessionKey?.let { outState.putString(STATE_PENDING_DEEP_LINK, it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        OsmatNotificationHelper.isForegroundVisible = true
+        OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
+        backPressedCallback?.isEnabled = true
+        if (!serviceBound) {
+            runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+        }
+        OsmatNotificationHelper.applyStartupKeepAlive(applicationContext, keepAliveService)
+        val grantedNow = OsmatNotificationHelper.isNotificationPermissionGranted(this)
+        if (grantedNow && !lastKnownNotifGranted) OsmatPushManager.syncAfterPermissionGrantedAsync(applicationContext)
+        OsmatProactivePermissionCoordinator.onActivityResumed(this, notifPermLauncher, requestedNotifPermThisLaunch) {
+            requestedNotifPermThisLaunch = true
+        }
+        lastKnownNotifGranted = grantedNow
+        pushNotifPermissionToWebView()
+        val pausedAt = lastPausedAtMs
+        lastPausedAtMs = 0L
+        val wv = webView
+        if (wv != null) {
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+                wv.invalidate()
+                wv.postInvalidateOnAnimation()
+                wv.scrollBy(0, 0)
+                rootContainer?.requestLayout()
+            }
+            if (pausedAt > 0L && initialPageLoaded) {
+                val bgMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L)
+                WebViewRecoveryHelper.probeAfterResume(
+                    webView = wv,
+                    backgroundDurationMs = bgMs,
+                    onHealthy = { consecutiveRecoveries = 0; pushSafeAreaInsetsToWebView() },
+                    onNeedsRecovery = { recoverWebViewSurface(recreate = true) },
+                )
+            }
+        }
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        lastPausedAtMs = System.currentTimeMillis()
+        OsmatNotificationHelper.isForegroundVisible = false
+        OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, false)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        OsmatProactivePermissionCoordinator.onActivityDestroyed()
+        OsmatPushManager.setOnTokenReadyListener(null)
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
+        if (serviceBound) {
+            runCatching { unbindService(serviceConnection) }
+            serviceBound = false
+        }
+        webView?.apply {
+            removeJavascriptInterface(BRIDGE_NAME)
+            stopLoading()
+            destroy()
+        }
+        webView = null
+        super.onDestroy()
+    }
+
+    private fun configureEdgeToEdgeWindow() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        run {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            window.clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION,
+            )
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
+    }
+
+    private var lastPushedSafeInsets: String? = null
+
+    private fun pushSafeAreaInsetsToWebView() {
+        val wv = webView ?: return
+        val top = safeTopDp; val bottom = if (imeVisible) 0 else safeBottomDp
+        val left = safeLeftDp; val right = safeRightDp
+        val current = "$top,$bottom,$left,$right,$imeVisible"
+        if (current == lastPushedSafeInsets) return
+        lastPushedSafeInsets = current
+        val js = "(function(){var d=document.documentElement;if(!d)return;d.toggleAttribute('data-osmat-ime',$imeVisible);var s=d.style;s.setProperty('--osmat-safe-top','${top}px');s.setProperty('--osmat-safe-bottom','${bottom}px');s.setProperty('--osmat-safe-left','${left}px');s.setProperty('--osmat-safe-right','${right}px');})();"
+        wv.post { runCatching { wv.evaluateJavascript(js, null) } }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredWebView(): WebView {
+        val view = WebView(this)
+        view.setBackgroundColor(OSMAT_MINT_BG_COLOR)
+        view.isVerticalScrollBarEnabled = false
+        view.isHorizontalScrollBarEnabled = false
+        val webMeta = getSharedPreferences("osmat_web_meta", MODE_PRIVATE)
+        val verStamp = "${BuildConfig.VERSION_CODE}_${BuildConfig.WEB_ASSET_STAMP}"
+        if (webMeta.getString("assets_ver", null) != verStamp) {
+            runCatching { view.clearCache(true) }
+            webMeta.edit().putString("assets_ver", verStamp).apply()
+        }
+
+        CookieManager.getInstance().apply {
+            setAcceptCookie(false)
+            setAcceptThirdPartyCookies(view, false)
+            removeAllCookies(null)
+        }
+
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mediaPlaybackRequiresUserGesture = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+        }
+
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                wv: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val uri = request.url ?: return null
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                val host = uri.host?.lowercase().orEmpty()
+                val loopbackPort = keepAliveService?.boundPort?.takeIf { it > 0 } ?: LoopbackControlServer.DEFAULT_PORT
+                if (WebViewSecurityPolicy.shouldBlockSubframeRequest(
+                        isForMainFrame = request.isForMainFrame,
+                        scheme = scheme,
+                        host = host,
+                        port = uri.port,
+                        path = uri.path,
+                        loopbackPort = loopbackPort,
+                        headers = request.requestHeaders,
+                    )
+                ) {
+                    return WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        403,
+                        "Forbidden",
+                        mapOf("X-Frame-Options" to "DENY"),
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+                if (!request.method.equals("GET", ignoreCase = true)) return null
+                if (scheme != "http" || host != LoopbackControlServer.LOOPBACK_HOST || uri.port != loopbackPort) {
+                    return null
+                }
+                val rawPath = uri.path.orEmpty()
+                if (rawPath.startsWith("/v1/") || rawPath.startsWith("/v3/")) return null
+                val rel = rawPath.trimStart('/').ifEmpty { "index.html" }
+                if (rel.contains('\\') || rel.split('/').any { it == ".." || it == "." }) return null
+                val stream = runCatching { assets.open("web/$rel") }.getOrNull() ?: return null
+                val meta = WebViewSecurityPolicy.interceptedAssetMeta(rel)
+                return WebResourceResponse(meta.mimeType, meta.encoding, 200, "OK", meta.headers, stream)
+            }
+
+            override fun shouldOverrideUrlLoading(
+                wv: WebView,
+                request: WebResourceRequest,
+            ): Boolean {
+                val uri = request.url ?: return true
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                val host = uri.host?.lowercase().orEmpty()
+                val path = uri.path.orEmpty()
+                val loopbackPort = keepAliveService?.boundPort ?: LoopbackControlServer.DEFAULT_PORT
+                val isTrustedLoopback =
+                    scheme == "http" && host == LoopbackControlServer.LOOPBACK_HOST && uri.port == loopbackPort
+                val isTrustedAsset = WebViewSecurityPolicy.isTrustedAssetPath(scheme, path)
+                if (isTrustedLoopback || isTrustedAsset) {
+                    return false
+                }
+                if (scheme == "https" || scheme == "http" || scheme == "mailto") {
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+                return true
+            }
+
+            override fun onPageStarted(wv: WebView, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(wv, url, favicon)
+                currentMainFrameUrl = url
+            }
+
+            override fun onPageFinished(wv: WebView, url: String?) {
+                super.onPageFinished(wv, url)
+                currentMainFrameUrl = url
+                if (shouldClearHistoryOnNextFinish && url?.startsWith("http://") == true) {
+                    shouldClearHistoryOnNextFinish = false
+                    runCatching { wv.clearHistory() }
+                }
+                lastPushedSafeInsets = null
+                pushSafeAreaInsetsToWebView()
+            }
+
+            override fun onRenderProcessGone(wv: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (wv !== webView) return true
+                recoverWebViewSurface(recreate = true)
+                return true
+            }
+
+            override fun onReceivedError(wv: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame && request.url?.scheme == "http") {
+                    loadAssetFallback(wv)
+                }
+            }
+        }
+
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                wv: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = filePathCallback
+                val accept = fileChooserParams?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
+                val multiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                return runCatching {
+                    val intent = if (accept.singleOrNull() == "image/*") {
+                        val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        if (multiple) ActivityResultContracts.PickMultipleVisualMedia().createIntent(this@MainActivity, request)
+                        else ActivityResultContracts.PickVisualMedia().createIntent(this@MainActivity, request)
+                    } else Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = accept.singleOrNull() ?: "*/*"
+                        if (accept.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, accept.toTypedArray())
+                        if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    fileChooserLauncher.launch(intent)
+                    true
+                }.getOrElse {
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = null
+                    false
+                }
+            }
+        }
+
+        view.addJavascriptInterface(OsmatAndroidBridge(this), BRIDGE_NAME)
+        return view
+    }
+
+    private fun recoverWebViewSurface(recreate: Boolean) {
+        if (isFinishing || isDestroyed) return
+        val now = System.currentTimeMillis()
+        if (!WebViewRecoveryHelper.shouldAttemptAutoRecovery(now, lastRecoveryAtMs, consecutiveRecoveries)) return
+        lastRecoveryAtMs = now
+        consecutiveRecoveries += 1
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (recreate) {
+                val container = rootContainer ?: return@runOnUiThread
+                webView?.apply {
+                    runCatching { removeJavascriptInterface(BRIDGE_NAME); stopLoading() }
+                    runCatching { container.removeView(this) }
+                    runCatching { destroy() }
+                }
+                lastPushedSafeInsets = null
+                val fresh = createConfiguredWebView()
+                webView = fresh
+                container.addView(fresh, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+            shouldClearHistoryOnNextFinish = true
+            loadWorkbenchSurface(keepAliveService?.boundPort ?: loadedLoopbackPort, keepAliveService?.loopbackToken)
+        }
+    }
+
+    private fun loadWorkbenchSurface(loopbackPort: Int, loopbackToken: String? = null) {
+        val wv = webView ?: return
+        initialPageLoaded = true
+        if (loopbackPort > 0) {
+            if (loadedLoopbackPort == 0) shouldClearHistoryOnNextFinish = true
+            loadedLoopbackPort = loopbackPort
+            val bootUrl = WebViewSecurityPolicy.buildLoopbackBootUrl(boundPort = loopbackPort, loopbackToken = loopbackToken)
+            currentMainFrameUrl = bootUrl
+            wv.loadUrl(bootUrl)
+        } else {
+            loadAssetFallback(wv)
+        }
+    }
+
+    private fun loadAssetFallback(wv: WebView) {
+        loadedLoopbackPort = 0
+        val hasPackagedIndex = runCatching {
+            assets.open("web/index.html").use { true }
+        }.getOrDefault(false)
+        if (hasPackagedIndex) {
+            currentMainFrameUrl = ASSET_WORKBENCH_URL
+            wv.loadUrl(ASSET_WORKBENCH_URL)
+        } else {
+            currentMainFrameUrl = null
+            wv.loadDataWithBaseURL(
+                "http://127.0.0.1/",
+                FALLBACK_HTML,
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }
+    }
+
+    internal fun resolveTrustedLoopbackToken(): String {
+        val token = keepAliveService?.loopbackToken.orEmpty()
+        if (token.isEmpty()) return ""
+        val activeUrl = if (Looper.myLooper() == Looper.getMainLooper()) {
+            webView?.url ?: currentMainFrameUrl
+        } else {
+            val ref = AtomicReference<String?>(null)
+            val latch = CountDownLatch(1)
+            runOnUiThread {
+                ref.set(webView?.url)
+                latch.countDown()
+            }
+            if (latch.await(400L, TimeUnit.MILLISECONDS)) ref.get() ?: currentMainFrameUrl else currentMainFrameUrl
+        }
+        val port = keepAliveService?.boundPort?.takeIf { it > 0 } ?: loadedLoopbackPort
+        return if (WebViewSecurityPolicy.isTrustedBridgeOrigin(activeUrl, port)) token else ""
+    }
+
+    internal fun getSafeAreaInsetsJson(): String = buildJsonObject {
+        put("top", safeTopDp)
+        put("bottom", if (imeVisible) 0 else safeBottomDp)
+        put("left", safeLeftDp)
+        put("right", safeRightDp)
+    }.toString()
+
+    internal fun applySystemBarAppearance(isDarkTheme: Boolean, darkTopBackdrop: Boolean) {
+        runOnUiThread {
+            val bgColor = if (isDarkTheme || darkTopBackdrop) OSMAT_DARK_BG_COLOR else OSMAT_MINT_BG_COLOR
+            @Suppress("DEPRECATION")
+            run {
+                window.statusBarColor = Color.TRANSPARENT
+                window.navigationBarColor = Color.TRANSPARENT
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+            rootContainer?.setBackgroundColor(bgColor)
+            webView?.setBackgroundColor(bgColor)
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                isAppearanceLightStatusBars = !(isDarkTheme || darkTopBackdrop)
+                isAppearanceLightNavigationBars = !isDarkTheme
+            }
+        }
+    }
+
+    internal fun performWebViewHaptic(kind: String) {
+        runOnUiThread {
+            val feedback = when (kind) {
+                "confirm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.CONFIRM
+                } else {
+                    HapticFeedbackConstants.KEYBOARD_TAP
+                }
+                else -> HapticFeedbackConstants.CLOCK_TICK
+            }
+            webView?.performHapticFeedback(feedback)
+        }
+    }
+
+    internal fun consumePendingDeepLinkSession(): String {
+        val key = pendingDeepLinkSessionKey.orEmpty()
+        pendingDeepLinkSessionKey = null
+        return key
+    }
+
+    private fun pushNotifPermissionToWebView() {
+        val wv = webView ?: return
+        wv.post { runCatching { wv.evaluateJavascript(OsmatNotificationHelper.buildPermissionChangeJs(this), null) } }
+    }
+
+    private fun pushFcmTokenReadyToWebView() {
+        val wv = webView ?: return
+        wv.post { runCatching { wv.evaluateJavascript(OsmatNotificationHelper.buildFcmTokenReadyJs(), null) } }
+    }
+
+    private fun captureDeepLinkIntent(intent: Intent?, dispatchNow: Boolean) {
+        val key = OsmatNotificationHelper.extractSessionKey(intent) ?: return
+        pendingDeepLinkSessionKey = key
+        if (dispatchNow) {
+            val wv = webView ?: return
+            wv.post { runCatching { wv.evaluateJavascript(OsmatNotificationHelper.buildDeepLinkJs(key), null) } }
+        }
+    }
+
+    companion object {
+        const val BRIDGE_NAME = "OsmatAndroidBridge"
+        private const val STATE_NOTIF_PERM_REQUESTED = "osmat_notif_perm_requested"
+        private const val STATE_PENDING_DEEP_LINK = "osmat_pending_deep_link"
+        private const val ASSET_WORKBENCH_URL = "file:///android_asset/web/index.html"
+        private val OSMAT_MINT_BG_COLOR = 0xFFF7FAF8.toInt()
+        private val OSMAT_DARK_BG_COLOR = 0xFF0F1110.toInt()
+        private const val FALLBACK_HTML =
+            "<!doctype html><html style='color-scheme:light dark;background:#F7FAF8;color:#16221C;font-family:system-ui'>" +
+                "<body style='margin:24px'><h3>Osmat Edge v${LoopbackControlServer.SERVER_VERSION}</h3><p>正在启动本地服务…</p></body></html>"
+    }
+}

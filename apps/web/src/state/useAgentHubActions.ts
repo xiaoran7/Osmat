@@ -1,0 +1,686 @@
+/**
+ * Osmat — AgentHub Remote v3 Command, Launch, Optimistic Prompt & Intervention Write Actions (`useAgentHubActions.ts`).
+ * Extracted from `useAgentHubStore.ts` for clean separation of read/SSE synchronization and write-side command fencing.
+ * - Uses a ref counter (`cmdBusyCountRef`) so concurrent commands never clear `cmdBusy` prematurely.
+ * - Never resurrects already-resolved approvals on HTTP command error.
+ * Author: Tanner
+ */
+import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import {
+  dispatchRemoteCommand,
+  makeClientCmdId,
+  type RemoteDiscoveryCandidate,
+  type RemotePendingApproval,
+  type RemotePendingQuestion,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
+  type RemoteTranscriptItem,
+} from '../lib/agenthubRemoteClient';
+import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
+import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import type { createIdempotencyGuard } from '../utils/experienceContinuity';
+import type { createTimerBag } from './ephemeralStores';
+import {
+  remoteUserKey,
+  transitionControlFsm,
+  type AgentHubControlPhase,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+  type OptimisticRemotePrompt,
+} from './agentHubFsm';
+import { remotePermissionSettings, type ComposerPermission } from '../lib/composerPermissions';
+
+export interface ActiveRemoteTarget {
+  runnerId: string;
+  hubSessionId: string;
+}
+
+export interface LaunchWorkspaceOptions {
+  agentType?: string;
+  initialPrompt?: string;
+  onOpen?: (runnerId: string, hubSessionId: string) => void;
+  attachments?: SendRemotePromptOptions['attachments'];
+  model?: string;
+  effort?: string;
+  permissionMode?: ComposerPermission;
+}
+
+export interface SendRemotePromptOptions {
+  acquireControl?: boolean;
+  permissionMode?: ComposerPermission;
+  model?: string;
+  effort?: string;
+  attachments?: Array<{
+    name: string;
+    media_type: string;
+    encoding: 'base64' | 'utf8';
+    data: string;
+  }>;
+}
+
+export interface UseAgentHubActionsParams {
+  runners: RemoteRunnerInfo[];
+  sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
+  navigationEpochRef: MutableRefObject<number>;
+  activeSession: RemoteSessionInfo | null;
+  activeRunner: RemoteRunnerInfo | null;
+  canonicalItems: readonly RemoteTranscriptItem[];
+  optimisticPrompts: OptimisticRemotePrompt[];
+  setOptimisticPrompts: Dispatch<SetStateAction<OptimisticRemotePrompt[]>>;
+  setSessions: Dispatch<SetStateAction<RemoteSessionInfo[]>>;
+  setActiveTarget: Dispatch<SetStateAction<ActiveRemoteTarget | null>>;
+  setControlPhase: Dispatch<SetStateAction<AgentHubControlPhase>>;
+  setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
+  setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
+  refreshSnapshot: (opts?: { silent?: boolean }) => Promise<void>;
+  refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
+  idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
+  timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
+  onToastRef: MutableRefObject<(message: string) => void>;
+}
+
+export function useAgentHubActions(params: UseAgentHubActionsParams) {
+  const {
+    runners,
+    sessionsRef,
+    navigationEpochRef,
+    activeSession,
+    activeRunner,
+    canonicalItems,
+    optimisticPrompts,
+    setOptimisticPrompts,
+    setSessions,
+    setActiveTarget,
+    setControlPhase,
+    setGlobalApprovals,
+    setGlobalQuestions,
+    refreshSnapshot,
+    refreshActiveHistory,
+    idempotencyRef,
+    timersRef,
+    onToastRef,
+  } = params;
+
+  const [launchingKey, setLaunchingKey] = useState<string | null>(null);
+  const [cmdBusy, setCmdBusy] = useState<boolean>(false);
+  const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
+  const cmdBusyCountRef = useRef<number>(0);
+
+  const beginCmdBusy = useCallback(() => {
+    cmdBusyCountRef.current += 1;
+    if (cmdBusyCountRef.current === 1) setCmdBusy(true);
+  }, []);
+
+  const endCmdBusy = useCallback(() => {
+    cmdBusyCountRef.current = Math.max(0, cmdBusyCountRef.current - 1);
+    if (cmdBusyCountRef.current === 0) setCmdBusy(false);
+  }, []);
+
+  const launchWorkspaceSession = useCallback(
+    async (
+      runner: RemoteRunnerInfo,
+      workspacePath: string,
+      label: string,
+      opts?: LaunchWorkspaceOptions,
+    ) => {
+      if (!runner.hostGeneration) {
+        onToastRef.current('该 Runner 尚未就绪（缺少 host_generation）');
+        return null;
+      }
+      const guardKey = `launch:${runner.id}:${workspacePath}:${opts?.agentType ?? ''}`;
+      if (!idempotencyRef.current.tryAcquire(guardKey)) return null;
+      const navEpoch = ++navigationEpochRef.current;
+      const newHubId = `hub_${makeClientCmdId().replace(/-/g, '').slice(0, 12)}`;
+      const launchCmdId = makeClientCmdId();
+      const cleanPrompt = opts?.initialPrompt?.trim() ?? '';
+      const attachments = opts?.attachments?.length ? opts.attachments : undefined;
+      const cleanModel = opts?.model?.trim() ?? '';
+      const cleanEffort = opts?.effort?.trim() ?? '';
+      const cleanPerm = opts?.permissionMode ?? 'auto';
+      const permissions = remotePermissionSettings(cleanPerm);
+      const supportsAtomicInitialPrompt = runner.connectInitialPrompt !== false;
+      const explicitAgent = opts?.agentType && opts.agentType !== 'auto' ? opts.agentType : undefined;
+      const firstPrompt =
+        cleanPrompt || attachments
+          ? {
+              text: cleanPrompt,
+              ...(attachments ? { attachments } : {}),
+              ...(cleanModel ? { model: cleanModel } : {}),
+              ...(cleanEffort && cleanEffort !== 'default' ? { effort: cleanEffort } : {}),
+              permission_mode: permissions.permission_mode,
+            }
+          : undefined;
+      const resolvedWs = resolveWireWorkspaceId(workspacePath, runner);
+      setLaunchingKey(runner.id);
+      let succeeded = false;
+      try {
+        const command = {
+          action: 'connect',
+          mode: 'create',
+          workspace_path: resolvedWs,
+          ...permissions,
+          ...(cleanModel ? { model: cleanModel } : {}),
+          ...(explicitAgent ? { agent_type: explicitAgent } : {}),
+          ...(supportsAtomicInitialPrompt && firstPrompt ? { initial_prompt: firstPrompt } : {}),
+        };
+        const hostGeneration = runner.hostGeneration;
+        const firstId = supportsAtomicInitialPrompt ? launchCmdId : makeClientCmdId();
+        const open = () => {
+          if (navEpoch !== navigationEpochRef.current) return;
+          if (opts?.onOpen) opts.onOpen(runner.id, newHubId);
+          else setActiveTarget({ runnerId: runner.id, hubSessionId: newHubId });
+        };
+        const showPrompt = () => {
+          setOptimisticPrompts(prev => [...prev.slice(-15), {
+            id: `opt_${firstId}`, runnerId: runner.id, hubSessionId: newHubId,
+            text: cleanPrompt, rawText: cleanPrompt, clientCmdId: firstId, createdAt: Date.now(),
+            status: 'sending', acquireControl: true,
+            model: cleanModel, effort: cleanEffort, permissionMode: cleanPerm, attachments,
+            ...(supportsAtomicInitialPrompt ? { launch: { workspacePath, label, agentType: explicitAgent } } : {}),
+          }]);
+        };
+        const openedEarly = Boolean(firstPrompt && supportsAtomicInitialPrompt && opts?.onOpen);
+        if (openedEarly) {
+          showPrompt();
+          open();
+        }
+        const openedEpoch = navigationEpochRef.current;
+        const created = await dispatchRemoteCommand(runner.id, newHubId, hostGeneration, command, launchCmdId);
+        succeeded = created.ok || created.errorCode === 'command_outcome_unknown';
+        if (!openedEarly && !succeeded) {
+          triggerTactileFeedback('reject');
+          onToastRef.current(created.errorMessage ?? '远端新建会话失败');
+          return null;
+        }
+        if (!openedEarly) {
+          if (firstPrompt) showPrompt();
+          open();
+        }
+        if (firstPrompt) {
+          const separate = !supportsAtomicInitialPrompt && created.ok;
+          const promptCommand = separate ? { action: 'send_prompt', acquire_control: true, ...firstPrompt } : command;
+          const result = separate
+            ? await dispatchRemoteCommand(runner.id, newHubId, hostGeneration, promptCommand, firstId) : created;
+          setOptimisticPrompts(prev => prev.map(item => {
+            if (item.clientCmdId !== firstId || item.status !== 'sending') return item;
+            if (result.ok) return { ...item, status: 'sent', turnId: result.data?.receipt?.result?.turn?.id };
+            const retryCommand = result.errorCode === 'command_outcome_unknown' && (separate || supportsAtomicInitialPrompt)
+              ? { hostGeneration, command: promptCommand } : undefined;
+            return { ...item, status: 'failed', errorCode: result.errorCode, errorMessage: result.errorMessage, retryCommand };
+          }));
+        } else if (!created.ok) {
+          onToastRef.current(created.errorMessage ?? '未收到工作站回执');
+        }
+        triggerTactileFeedback(created.ok ? 'confirm' : 'reject');
+        if (openedEarly && succeeded && openedEpoch === navigationEpochRef.current) {
+          void refreshActiveHistory(true, { background: true });
+        }
+        timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
+        return newHubId;
+      } catch (err) {
+        onToastRef.current(err instanceof Error ? err.message : '远端新建会话失败，请重试');
+        return null;
+      } finally {
+        idempotencyRef.current.release(guardKey, succeeded);
+        setLaunchingKey(null);
+      }
+    },
+    [idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
+  );
+
+  const resumeCandidate = useCallback(
+    async (
+      runner: RemoteRunnerInfo,
+      cand: RemoteDiscoveryCandidate,
+      opts?: { onOptimisticOpen?: (runnerId: string, hubSessionId: string) => void },
+    ) => {
+      const plan = resolveCandidateConnectPlan({
+        runner,
+        candidate: cand,
+        sessions: sessionsRef.current,
+        makeFallbackHubId: () => makeClientCmdId(),
+      });
+      if (plan.kind === 'existing') {
+        navigationEpochRef.current += 1;
+        setActiveTarget({ runnerId: runner.id, hubSessionId: plan.hubSessionId });
+        opts?.onOptimisticOpen?.(runner.id, plan.hubSessionId);
+        return plan.hubSessionId;
+      }
+      if (!runner.hostGeneration) {
+        onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
+        return null;
+      }
+      const guardKey = `resume:${runner.id}:${cand.providerSessionId}`;
+      if (!idempotencyRef.current.tryAcquire(guardKey)) return null;
+      const navEpoch = ++navigationEpochRef.current;
+      const targetHubId = plan.hubSessionId;
+      const candPidLower = cand.providerSessionId.trim().toLowerCase();
+      setLaunchingKey(cand.providerSessionId);
+
+      // Immediately switch main stage into loading state (zero sidebar "正在打开…" delay)
+      const initialOptimisticSession: RemoteSessionInfo = {
+        hubSessionId: targetHubId,
+        runnerId: runner.id,
+        title: cand.title || targetHubId,
+        agent: cand.provider || 'agent',
+        workspacePath: resolveWireWorkspaceId(cand.workspacePath, runner),
+        executionState: cand.executionState || 'idle',
+        controlConnected: false,
+        hostGeneration: runner.hostGeneration || '',
+        online: runner.online,
+        providerSessionId: cand.providerSessionId,
+        model: cand.model,
+        totalTokens: cand.totalTokens,
+        lastActivityAtMs: cand.lastActivityAtMs ?? Date.now(),
+        desktopActive: Boolean(cand.desktopActive),
+        subagents: cand.subagents,
+      };
+      setSessions((prev) => {
+        const filtered = prev.filter(
+          (s) =>
+            !(
+              s.runnerId === runner.id &&
+              (s.hubSessionId === targetHubId ||
+                (candPidLower && s.providerSessionId?.trim().toLowerCase() === candPidLower))
+            ),
+        );
+        return [initialOptimisticSession, ...filtered];
+      });
+      setActiveTarget({ runnerId: runner.id, hubSessionId: targetHubId });
+      opts?.onOptimisticOpen?.(runner.id, targetHubId);
+
+      let succeeded = false;
+      try {
+        const res = await dispatchRemoteCommand(
+          runner.id,
+          targetHubId,
+          runner.hostGeneration,
+          plan.command ?? {
+            action: 'connect',
+            mode: 'preview',
+            workspace_path: resolveWireWorkspaceId(cand.workspacePath, runner),
+            provider_session_id: cand.providerSessionId,
+            sandbox: 'read-only',
+            approval_policy: 'untrusted',
+          },
+        );
+        if (res.ok) {
+          succeeded = true;
+          triggerTactileFeedback('confirm');
+          const receiptBinding = res.data?.receipt?.result?.binding;
+          const authoritativeHubId =
+            (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
+            (typeof res.data?.hub_session_id === 'string' && res.data.hub_session_id) ||
+            targetHubId;
+          // Reconcile optimistic placeholder cleanly with authoritative binding (deduped by providerSessionId)
+          setSessions((prev) => {
+            const cleaned = prev.filter(
+              (s) =>
+                !(
+                  s.runnerId === runner.id &&
+                  (s.hubSessionId === targetHubId ||
+                    s.hubSessionId === authoritativeHubId ||
+                    (candPidLower && s.providerSessionId?.trim().toLowerCase() === candPidLower))
+                ),
+            );
+            const resolvedSession: RemoteSessionInfo = {
+              ...initialOptimisticSession,
+              hubSessionId: authoritativeHubId,
+              workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
+              executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
+              controlConnected: Boolean(receiptBinding?.control_connected),
+            };
+            return [resolvedSession, ...cleaned];
+          });
+          // Guard against rapid-click races: only navigate if user hasn't clicked another session meanwhile
+          if (navEpoch !== navigationEpochRef.current) {
+            timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
+            return null;
+          }
+          if (authoritativeHubId !== targetHubId) {
+            setActiveTarget({ runnerId: runner.id, hubSessionId: authoritativeHubId });
+            opts?.onOptimisticOpen?.(runner.id, authoritativeHubId);
+          } else {
+            void refreshActiveHistory(false, { background: false });
+          }
+          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
+          return authoritativeHubId;
+        }
+        // Roll back temporary optimistic entry on failure
+        setSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
+        if (navEpoch === navigationEpochRef.current) {
+          setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
+        }
+        triggerTactileFeedback('reject');
+        onToastRef.current(res.errorMessage ?? '打开远端会话失败');
+        return null;
+      } finally {
+        idempotencyRef.current.release(guardKey, succeeded);
+        setLaunchingKey(null);
+      }
+    },
+    [idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setActiveTarget, setSessions, timersRef],
+  );
+
+  const sendSessionCommand = useCallback(
+    async (command: Record<string, unknown>, label: string, hostGenOverride?: string) => {
+      if (!activeSession) return false;
+      // Always prefer live runner host_generation over potentially stale bound session host_generation
+      const hostGen = hostGenOverride || activeRunner?.hostGeneration || activeSession.hostGeneration || '';
+      if (!hostGen) {
+        onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
+        return false;
+      }
+      const action = String(command.action ?? '');
+      const guardKey = `cmd:${activeSession.runnerId}:${activeSession.hubSessionId}:${action}`;
+      if (action !== 'send_prompt' && !idempotencyRef.current.tryAcquire(guardKey)) return false;
+
+      const isTakeControlConnect = action === 'connect' && (command.mode === 'take_control' || command.mode === 'resume');
+      if (isTakeControlConnect) {
+        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_ACQUIRE' }));
+      } else if (action === 'release_control') {
+        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_RELEASE' }));
+      } else if (action === 'interrupt') {
+        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_INTERRUPT' }));
+      }
+
+      beginCmdBusy();
+      let succeeded = false;
+      try {
+        const res = await dispatchRemoteCommand(activeSession.runnerId, activeSession.hubSessionId, hostGen, command);
+        if (res.ok) {
+          succeeded = true;
+          triggerTactileFeedback('confirm');
+          if (isTakeControlConnect && res.status !== 202) {
+            setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.runnerId === activeSession.runnerId && s.hubSessionId === activeSession.hubSessionId
+                  ? { ...s, controlConnected: true }
+                  : s,
+              ),
+            );
+          } else if (action === 'release_control') {
+            await refreshActiveHistory(false, { background: true });
+          } else if (action === 'interrupt') {
+            setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'interrupt' }));
+          }
+          if (action !== 'interrupt') onToastRef.current(`已发送：${label}`);
+          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
+          return true;
+        }
+        triggerTactileFeedback('reject');
+        setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: activeSession.controlConnected }));
+        onToastRef.current(res.errorMessage ?? `${label}失败`);
+        return false;
+      } finally {
+        if (action !== 'send_prompt') idempotencyRef.current.release(guardKey, succeeded);
+        endCmdBusy();
+      }
+    },
+    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setSessions, timersRef],
+  );
+
+  const sendOptimisticPrompt = useCallback(
+    async (rawText: string, acquireOrOpts: boolean | SendRemotePromptOptions = true) => {
+      const opts: SendRemotePromptOptions =
+        typeof acquireOrOpts === 'boolean' ? { acquireControl: acquireOrOpts } : acquireOrOpts;
+      const acquireControl = opts.acquireControl !== false;
+      const text = rawText.trim();
+      const hasAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
+      if ((!text && !hasAttachments) || !activeSession) return false;
+      const hostGen = activeRunner?.hostGeneration || activeSession.hostGeneration || '';
+      if (!hostGen) {
+        onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
+        return false;
+      }
+
+      const optId = `opt_${makeClientCmdId().replace(/-/g, '').slice(0, 10)}`;
+      const clientCmdId = makeClientCmdId();
+      const runnerId = activeSession.runnerId;
+      const hubSessionId = activeSession.hubSessionId;
+      const displayText = text || (hasAttachments ? `[附件 ${opts.attachments!.length} 项]` : '');
+      setOptimisticPrompts((prev) => [
+        ...prev.slice(-15),
+        {
+          id: optId,
+          runnerId,
+          hubSessionId,
+          text: displayText,
+          rawText: text,
+          clientCmdId,
+          createdAt: Date.now(),
+          status: 'sending',
+          acquireControl,
+          priorUserKeys: new Set(canonicalItems.filter(item => item.kind === 'user').map(remoteUserKey)),
+          ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
+          ...(opts.model ? { model: opts.model } : {}),
+          ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(hasAttachments ? { attachments: opts.attachments } : {}),
+        },
+      ]);
+      if (acquireControl && !activeSession.controlConnected) {
+        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_ACQUIRE' }));
+      }
+      triggerTactileFeedback('tick');
+      beginCmdBusy();
+      try {
+        const command = {
+          action: 'send_prompt',
+          text,
+          acquire_control: acquireControl,
+          permission_mode: remotePermissionSettings(opts.permissionMode).permission_mode,
+          ...(opts.model ? { model: opts.model } : {}),
+          ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(hasAttachments ? { attachments: opts.attachments } : {}),
+        };
+        const res = await dispatchRemoteCommand(runnerId, hubSessionId, hostGen, command, clientCmdId);
+        if (res.ok) {
+          triggerTactileFeedback('confirm');
+          const turnId = res.data?.receipt?.result?.turn?.id;
+          setOptimisticPrompts(prev => prev.map(item => item.id === optId && item.status === 'sending'
+            ? { ...item, status: 'sent', turnId } : item));
+          if (acquireControl && res.status !== 202) {
+            setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.runnerId === runnerId && s.hubSessionId === hubSessionId ? { ...s, controlConnected: true } : s,
+              ),
+            );
+          }
+          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
+          return true;
+        }
+        const errMsg = res.errorMessage ?? '发送远端指令失败';
+        triggerTactileFeedback('reject');
+        setOptimisticPrompts((prev) =>
+          prev.map((it) => (it.id === optId ? { ...it, status: 'failed', errorMessage: errMsg,
+            errorCode: res.errorCode, retryCommand: res.errorCode === 'command_outcome_unknown'
+              ? { hostGeneration: hostGen, command } : undefined } : it)),
+        );
+        if (res.errorCode === 'command_outcome_unknown') void refreshActiveHistory(true, { background: true });
+        setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: activeSession.controlConnected }));
+        onToastRef.current(errMsg);
+        return false;
+      } finally {
+        endCmdBusy();
+      }
+    },
+    [canonicalItems, activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+  );
+
+  const dismissOptimisticPrompt = useCallback(
+    (optimisticId: string) => {
+      setOptimisticPrompts((prev) => prev.filter((it) => it.id !== optimisticId));
+    },
+    [setOptimisticPrompts],
+  );
+
+  const retryOptimisticPrompt = useCallback(
+    async (optimisticId: string) => {
+      const found = optimisticPrompts.find((it) => it.id === optimisticId);
+      if (!found || found.status !== 'failed' || found.hubSessionId !== activeSession?.hubSessionId ||
+          found.runnerId !== activeSession.runnerId) return false;
+      if (found.errorCode === 'command_outcome_unknown' && found.retryCommand && found.clientCmdId) {
+        const { hostGeneration, command } = found.retryCommand;
+        beginCmdBusy();
+        try {
+          const result = await dispatchRemoteCommand(found.runnerId, found.hubSessionId, hostGeneration, command, found.clientCmdId);
+          setOptimisticPrompts(prev => prev.map(item => item.id === found.id ? {
+            ...item, status: result.ok ? 'sent' : 'failed', turnId: result.data?.receipt?.result?.turn?.id,
+            errorCode: result.errorCode, errorMessage: result.errorMessage,
+          } : item));
+          await refreshActiveHistory(true);
+          return result.ok;
+        } finally {
+          endCmdBusy();
+        }
+      }
+      if (found.launch && !activeSession.providerSessionId) {
+        const runner = runners.find((item) => item.id === found.runnerId && item.online);
+        if (!runner) return false;
+        const hubId = await launchWorkspaceSession(runner, found.launch.workspacePath, found.launch.label, {
+          agentType: found.launch.agentType, initialPrompt: found.rawText, model: found.model,
+          effort: found.effort, permissionMode: found.permissionMode, attachments: found.attachments,
+        });
+        if (hubId) dismissOptimisticPrompt(optimisticId);
+        return Boolean(hubId);
+      }
+      dismissOptimisticPrompt(optimisticId);
+      return sendOptimisticPrompt(found.rawText ?? found.text, {
+        acquireControl: found.acquireControl ?? true,
+        ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
+        ...(found.model ? { model: found.model } : {}),
+        ...(found.effort ? { effort: found.effort } : {}),
+        ...(found.attachments && found.attachments.length > 0 ? { attachments: found.attachments } : {}),
+      });
+    },
+    [activeSession, beginCmdBusy, dismissOptimisticPrompt, endCmdBusy, launchWorkspaceSession, optimisticPrompts,
+      refreshActiveHistory, runners, sendOptimisticPrompt, setOptimisticPrompts],
+  );
+
+  const resolveApproval = useCallback(
+    async (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string): Promise<'confirmed' | 'pending' | false> => {
+      const rid = runnerIdOverride || activeSession?.runnerId || '';
+      const runner = runners.find((r) => r.id === rid);
+      const hostGen = runner?.hostGeneration || activeRunner?.hostGeneration || approval.hostGeneration || activeSession?.hostGeneration || '';
+      if (!rid || !hostGen) {
+        onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
+        return false;
+      }
+      const guardKey = `approval:${rid}:${approval.hubSessionId}:${approval.approvalId}`;
+      if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
+
+      setResolvingIds((prev) => new Set(prev).add(approval.approvalId));
+      beginCmdBusy();
+      let succeeded = false;
+      try {
+        const res = await dispatchRemoteCommand(rid, approval.hubSessionId, hostGen, {
+          action: 'resolve_approval',
+          approval_id: approval.approvalId,
+          approved,
+        });
+        if (res.ok) {
+          succeeded = true;
+          timersRef.current.schedule('snap-hist', () => { void refreshSnapshot({ silent: true }); void refreshActiveHistory(false, { background: true }); }, 500);
+          if (res.data?.receipt?.status !== 'accepted') {
+            triggerTactileFeedback('tick');
+            return 'pending';
+          }
+          triggerTactileFeedback(approved ? 'confirm' : 'light');
+          setGlobalApprovals((prev) => {
+            if (!prev[approval.approvalId]) return prev;
+            const copy = { ...prev };
+            delete copy[approval.approvalId];
+            return copy;
+          });
+          onToastRef.current(approved ? '工作站已确认允许本次执行' : '工作站已确认拒绝本次执行');
+          return 'confirmed';
+        }
+        triggerTactileFeedback('reject');
+        onToastRef.current(res.errorMessage ?? '提交审批结果失败');
+        return false;
+      } finally {
+        idempotencyRef.current.release(guardKey, succeeded);
+        setResolvingIds((prev) => { const next = new Set(prev); next.delete(approval.approvalId); return next; });
+        endCmdBusy();
+      }
+    },
+    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
+  );
+
+  const answerQuestion = useCallback(
+    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => {
+      const rid = runnerIdOverride || activeSession?.runnerId || '';
+      const runner = runners.find((r) => r.id === rid);
+      const hostGen = runner?.hostGeneration || activeRunner?.hostGeneration || question.hostGeneration || activeSession?.hostGeneration || '';
+      if (!rid || !hostGen) {
+        onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
+        return false;
+      }
+      const guardKey = `question:${question.questionId}`;
+      if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
+
+      setResolvingIds((prev) => new Set(prev).add(question.questionId));
+      beginCmdBusy();
+      let succeeded = false;
+      try {
+        const res = await dispatchRemoteCommand(rid, question.hubSessionId, hostGen, {
+          action: 'answer_question',
+          question_id: question.questionId,
+          answer,
+        });
+        if (res.ok) {
+          succeeded = true;
+          triggerTactileFeedback('confirm');
+          setGlobalQuestions((prev) => {
+            if (!prev[question.questionId]) return prev;
+            const copy = { ...prev };
+            delete copy[question.questionId];
+            return copy;
+          });
+          onToastRef.current('已回复远端提问');
+          timersRef.current.schedule('snap-hist', () => { void refreshSnapshot({ silent: true }); void refreshActiveHistory(false, { background: true }); }, 500);
+          return true;
+        }
+        triggerTactileFeedback('reject');
+        onToastRef.current(res.errorMessage ?? '提交回复失败');
+        return false;
+      } finally {
+        idempotencyRef.current.release(guardKey, succeeded);
+        setResolvingIds((prev) => { const next = new Set(prev); next.delete(question.questionId); return next; });
+        endCmdBusy();
+      }
+    },
+    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalQuestions, timersRef],
+  );
+
+  const delegateOsmatToRunner = useCallback(
+    async (runner: RemoteRunnerInfo, workspacePath: string, label: string, handoffPrompt: string) => {
+      const cleanPrompt = handoffPrompt.trim();
+      const hubId = await launchWorkspaceSession(
+        runner,
+        workspacePath,
+        label,
+        cleanPrompt ? { initialPrompt: cleanPrompt } : undefined,
+      );
+      return Boolean(hubId);
+    },
+    [launchWorkspaceSession],
+  );
+
+  return {
+    launchingKey,
+    cmdBusy,
+    resolvingIds,
+    launchWorkspaceSession,
+    resumeCandidate,
+    sendSessionCommand,
+    sendOptimisticPrompt,
+    retryOptimisticPrompt,
+    dismissOptimisticPrompt,
+    resolveApproval,
+    answerQuestion,
+    delegateOsmatToRunner,
+  };
+}

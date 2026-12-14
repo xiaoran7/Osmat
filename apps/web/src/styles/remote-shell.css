@@ -1,0 +1,266 @@
+/* ==========================================================================
+   AgentHub 1:1 Single-Console Shell, Sidebar, Session Tree & Header Chrome
+   Author: Tanner — Zero bottom tab bar; left slide-over drawer <= 700px
+   ========================================================================== */
+
+.remote-console {
+  height: 100dvh;
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  position: relative;
+  background: var(--remote-bg);
+  color: var(--remote-ink);
+  font-family: var(--font-sans);
+}
+
+:where(.remote-console) :where(button, select, input, textarea) {
+  font: inherit;
+  color: inherit;
+}
+
+.remote-sidebar {
+  width: 280px;
+  flex-shrink: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: calc(12px + var(--safe-top)) 8px calc(10px + var(--safe-bottom)) calc(8px + var(--safe-left));
+  background: var(--remote-sidebar);
+  border-right: 1px solid var(--remote-line);
+  overflow: hidden;
+  transition: opacity 0.16s ease;
+}
+
+.remote-sidebar.collapsed {
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  padding: 0 !important;
+  border-right: 0 !important;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+body.is-resizing-sidebar { cursor: col-resize !important; user-select: none !important; }
+
+.remote-sidebar-resizer {
+  width: 4px;
+  margin-inline: -2px;
+  flex-shrink: 0;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 25;
+  background: transparent;
+  touch-action: none;
+  transition: background-color 0.15s ease;
+}
+.remote-sidebar-resizer:hover,
+.remote-sidebar-resizer:focus-visible,
+body.is-resizing-sidebar .remote-sidebar-resizer { background: var(--cds-clay); outline: none; }
+
+/* Sidebar Brand & Ghost Actions */
+.remote-sidebar-header { display: flex; align-items: center; justify-content: space-between; min-height: 38px; gap: 8px; padding: 0 2px; }
+.remote-brand {
+  font-weight: 600; font-size: 1.0625rem; letter-spacing: -0.015em; color: var(--remote-ink);
+  display: flex; align-items: center; gap: 9px; min-width: 0; background: transparent; border: 0; padding: 0; cursor: pointer;
+}
+.remote-header-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.remote-header-icon-btn {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  width: 36px; height: 36px; padding: 0; border-radius: 999px; border: 0;
+  background: transparent; color: var(--remote-secondary); cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, transform 0.14s var(--ease-out);
+}
+.remote-header-icon-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.remote-header-icon-btn:active { background: var(--cds-alpha-2); transform: scale(0.93); }
+.remote-header-icon-btn.active { background: var(--cds-clay-soft); color: var(--cds-clay-ink); }
+.remote-header-icon-btn:focus-visible, .remote-icon-btn:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+
+/* Compact Sidebar Search */
+.remote-sidebar-search-compact {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 34px; padding: 0 10px;
+  border-radius: 10px; border: 1px solid var(--cds-clay); background: var(--remote-surface); box-shadow: 0 0 0 2px var(--cds-clay-soft);
+}
+.remote-sidebar-search-input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13px; color: var(--remote-ink); }
+.remote-sidebar-search-input::placeholder { color: var(--remote-muted); }
+.remote-search-clear {
+  display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+  padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--remote-muted); cursor: pointer;
+}
+.remote-search-clear:hover { background: var(--remote-hover); color: var(--remote-ink); }
+
+/* Pending Hardware Approvals Queue */
+.remote-attention-queue {
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; padding: 10px 11px;
+  border-radius: 14px; background: var(--remote-surface); border: 1px solid var(--remote-line); box-shadow: var(--cds-shadow-sm);
+}
+.remote-attention-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.remote-attention-title { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--remote-secondary); }
+.remote-attention-count { font-size: 11.5px; font-weight: 600; color: var(--cds-clay-ink); font-variant-numeric: tabular-nums; }
+.remote-attention-item { display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border-radius: 10px; background: var(--cds-surface-1); border: 1px solid var(--remote-line); }
+.remote-attention-item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--remote-ink); line-height: 1.35; }
+.remote-attention-item-desc {
+  font-size: 11.5px; color: var(--remote-secondary); line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.remote-attention-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.remote-attention-approve, .remote-attention-decline {
+  min-height: 30px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.remote-attention-approve { border: 1px solid transparent; background: var(--cds-clay); color: var(--cds-on-clay); }
+.remote-attention-approve:hover { background: var(--cds-clay-hover); }
+.remote-attention-decline { border: 1px solid var(--remote-line-strong); background: var(--remote-surface); color: var(--remote-secondary); }
+.remote-attention-decline:hover { border-color: var(--remote-red); color: var(--remote-red); }
+
+/* 2-Row Compact Sidebar Selectors */
+.remote-sidebar-selectors { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+.remote-sidebar-selector-row { display: grid; grid-template-columns: 58px minmax(0, 1fr); align-items: center; gap: 6px; }
+.remote-sidebar-selector-label { font-size: 11.5px; font-weight: 500; color: var(--remote-muted); padding-left: 2px; white-space: nowrap; }
+.remote-sidebar-selector-row .cds-select-trigger { width: 100% !important; max-width: none !important; min-height: 34px !important; }
+
+/* Workspace-Grouped Session Tree */
+.remote-session-tree {
+  flex: 1 1 0%; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  scrollbar-gutter: stable; display: flex; flex-direction: column; gap: 8px; padding-right: 0;
+}
+.remote-workspace-group { display: flex; flex-direction: column; gap: 3px; }
+.remote-workspace-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-radius: 8px; }
+.remote-workspace-header:hover { background: var(--remote-hover); }
+.remote-workspace-title-btn {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0;
+  border: 0; background: transparent; color: var(--remote-ink); text-align: left; cursor: pointer;
+}
+.remote-tree-caret { display: inline-flex; color: var(--remote-muted); transition: transform 0.16s var(--ease-out); }
+.remote-tree-caret.collapsed { transform: rotate(-90deg); }
+.remote-workspace-name { font-size: 0.78125rem; font-weight: 600; color: var(--remote-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-workspace-quick-add {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--remote-muted); cursor: pointer; transition: background-color 0.14s ease, color 0.14s ease;
+}
+.remote-workspace-quick-add:hover { background: var(--cds-clay-soft); color: var(--cds-clay-ink); }
+.remote-node-sessions { display: flex; flex-direction: column; gap: 2px; margin-left: 8px; padding-left: 8px; border-left: 1.5px solid var(--remote-line); }
+.remote-workspace-empty-hint { font-size: 12px; color: var(--remote-muted); padding: 6px 8px; }
+
+.remote-session {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px;
+  padding: 6px 8px; border-radius: 10px; border: 1px solid transparent;
+  background: transparent; transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.remote-session:hover { background: var(--remote-hover); }
+.remote-session.selected { background: var(--remote-selected); border-color: color-mix(in oklab, var(--cds-clay) 26%, var(--remote-line)); }
+.remote-session-main { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
+.remote-session-main:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; border-radius: 4px; }
+.remote-session-title { width: 100%; font-size: 0.84375rem; font-weight: 500; color: var(--remote-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-session:hover .remote-session-title, .remote-session.selected .remote-session-title { color: var(--remote-ink); }
+.remote-session.selected .remote-session-title { font-weight: 600; }
+.remote-session-meta { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; font-size: 11px; color: var(--remote-muted); }
+.remote-session-badge { padding: 1px 5px; border-radius: 4px; background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-size: 10.5px; font-weight: 500; white-space: nowrap; }
+.remote-session-pill-tag { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 10px; }
+
+/* Sidebar Footer */
+.remote-sidebar-footer { margin-top: auto; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--remote-line); }
+.remote-runner-status { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--remote-secondary); }
+.remote-status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--remote-muted); }
+.remote-status-dot.online { background: var(--remote-green); box-shadow: 0 0 0 3px rgba(31, 122, 90, 0.16); }
+.remote-insights-entry-btn {
+  margin-left: auto; min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--remote-line);
+  background: var(--remote-surface); color: var(--cds-clay-ink); font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.remote-insights-entry-btn:hover { background: var(--cds-clay-soft); border-color: var(--cds-clay); }
+.remote-account-card { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 10px; background: var(--remote-surface); border: 1px solid var(--remote-line); }
+.remote-account-avatar {
+  width: 26px; height: 26px; border-radius: 50%; background: var(--cds-clay-soft); color: var(--cds-clay-ink);
+  font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.remote-account-name { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 500; color: var(--remote-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-account-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.remote-account-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 28px; padding: 0 8px;
+  border-radius: 7px; border: 1px solid var(--remote-line); background: var(--cds-surface-1); color: var(--remote-secondary);
+  font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.remote-account-btn:hover { background: var(--remote-hover); color: var(--remote-ink); border-color: var(--remote-line-strong); }
+
+/* Main Column & Full-Width Hard-Anchored Header (`ui-design` Rule 11) */
+.remote-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--remote-bg); overflow: hidden; }
+.remote-main > header {
+  width: 100%; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; min-block-size: calc(62px + var(--safe-top));
+  padding: calc(10px + var(--safe-top)) calc(24px + var(--safe-right)) 10px calc(24px + var(--safe-left));
+  border-bottom: 1px solid transparent; background: transparent;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+.remote-main > header[data-scrolled="true"] { border-bottom-color: var(--remote-line); }
+.remote-main > header .remote-icon-btn { color: var(--remote-ink); }
+.remote-header-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+.remote-header-title-wrap { min-width: 0; flex: 1; }
+.remote-main h1 { margin: 0; font-size: 1.08rem; font-weight: 600; letter-spacing: -0.015em; color: var(--remote-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-main > header p { margin: 2px 0 0; font-size: 0.82rem; color: var(--remote-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-icon-btn {
+  position: relative; display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; min-inline-size: 38px; min-block-size: 38px; padding: 0;
+  border-radius: 999px; border: 0; background: transparent; color: var(--remote-secondary); cursor: pointer; flex-shrink: 0;
+  transition: background-color 0.16s ease, color 0.16s ease, transform 0.14s var(--ease-out);
+}
+.remote-icon-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.remote-icon-btn:active { background: var(--cds-alpha-2); transform: scale(0.93); }
+.remote-icon-btn.active { background: var(--cds-clay-soft); color: var(--cds-clay-ink); }
+.remote-main-breadcrumb { display: flex; align-items: center; gap: 4px; margin-bottom: 2px; font-size: 12px; color: var(--remote-muted); }
+.remote-main-breadcrumb-root, .remote-main-breadcrumb-crumb {
+  padding: 1px 5px; border: 0; border-radius: 5px; background: transparent; color: var(--remote-muted);
+  font-size: 12px; cursor: pointer; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.remote-main-breadcrumb-root:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.remote-main-breadcrumb-crumb[data-current="true"] { color: var(--remote-secondary); font-weight: 500; cursor: default; }
+.remote-main-breadcrumb-sep { color: var(--remote-line-strong); user-select: none; }
+.remote-main-header-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.remote-header-copy-id {
+  display: inline-flex; align-items: center; gap: 5px; height: 34px; padding: 0 11px; border-radius: 9px;
+  border: 1px solid var(--remote-line); background: var(--remote-surface); color: var(--remote-secondary); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.remote-header-copy-id:hover { background: var(--remote-hover); color: var(--remote-ink); border-color: var(--remote-line-strong); }
+.remote-header-copy-id.copied { color: var(--remote-green); border-color: rgba(31, 122, 90, 0.36); background: var(--ok-tint); }
+.remote-mobile-menu-badge {
+  position: absolute; top: -5px; right: -5px; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 999px;
+  background: var(--cds-clay); color: var(--cds-on-clay); font-size: 10.5px; font-weight: 600; line-height: 18px; text-align: center; box-shadow: 0 0 0 2px var(--remote-bg);
+}
+.remote-mobile-attention-banner { display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: var(--cds-clay-soft); border-bottom: 1px solid color-mix(in oklab, var(--cds-clay) 26%, transparent); flex-shrink: 0; }
+.remote-mobile-attention-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--cds-clay); flex-shrink: 0; }
+.remote-mobile-attention-text { flex: 1; min-width: 0; font-size: 0.78125rem; font-weight: 500; color: var(--remote-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-mobile-attention-btn { height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid color-mix(in oklab, var(--cds-clay) 36%, transparent); background: var(--remote-surface); color: var(--cds-clay-ink); font-size: 0.75rem; font-weight: 600; cursor: pointer; }
+
+.remote-drawer-backdrop {
+  position: fixed; inset: 0; z-index: 100; background: rgba(10, 14, 12, 0.44);
+  backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); opacity: 0; pointer-events: none; transition: opacity 0.22s ease;
+}
+.remote-drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+
+/* Mobile <= 700px Slide-Over Drawer (Generous 25vw+ Right Live Dismiss Area, Zero Bottom Tab Bar) */
+@media (max-width: 700px) {
+  .remote-sidebar-resizer { display: none !important; }
+  .remote-sidebar {
+    position: fixed; top: 0; bottom: 0; left: 0; width: min(75vw, 292px) !important; max-width: 292px !important; min-width: 0 !important;
+    height: 100% !important; z-index: 101; border-radius: 0 20px 20px 0; background: var(--remote-sidebar);
+    padding: calc(14px + var(--safe-top)) 14px calc(16px + var(--safe-bottom)) calc(14px + var(--safe-left));
+    visibility: hidden; pointer-events: none; transform: translate3d(-105%, 0, 0); overscroll-behavior: contain;
+    transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0.25s;
+  }
+  .remote-sidebar.drawer-open {
+    visibility: visible; pointer-events: auto; transform: translate3d(0, 0, 0);
+    box-shadow: 12px 0 36px rgba(0, 0, 0, 0.26); transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0s;
+  }
+  .remote-main > header { gap: 8px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); min-block-size: calc(56px + var(--safe-top)); }
+  .remote-header-left, .remote-main-header-actions { gap: 6px; }
+  .header-remote-h1 .header-title-ellipsis {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    white-space: normal; overflow-wrap: anywhere; line-height: 1.3;
+  }
+  .remote-icon-btn { width: 38px; height: 38px; min-inline-size: 38px; min-block-size: 38px; }
+  .remote-header-copy-id span.copy-id-code { display: none; }
+}
