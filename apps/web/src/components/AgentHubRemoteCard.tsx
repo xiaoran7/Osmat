@@ -9,6 +9,7 @@
  */
 import { useMemo, useState } from 'react';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
@@ -132,9 +133,9 @@ export function AgentHubRemoteCard({
                 const key = `${s.runnerId}::${s.hubSessionId}`;
                 const pending = agentHub?.pendingCountForSession(s.runnerId, s.hubSessionId) ?? 0;
                 const runnerLabel = runnerNameById.get(s.runnerId) || s.runnerId;
-                const stateLabel = /run|work|stream|think|exec/i.test(s.executionState)
+                const stateLabel = isRemoteSessionRunning(s)
                   ? '运行中'
-                  : /wait|approv|question/i.test(s.executionState)
+                  : s.online && (pending > 0 || isLiveWaitingExecutionState(s.executionState))
                     ? '待确认'
                     : s.online
                       ? '在线'

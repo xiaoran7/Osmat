@@ -9,33 +9,40 @@
  */
 import {
   memo,
-  useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ClipboardEvent,
-  type CSSProperties,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
 } from 'react';
+import { MESSAGES } from '../i18n/messages';
+import { runningSendIntent } from '../lib/sendIntent';
+import type { RunningSendMode } from '../state/uiPreferences';
+import type { RemoteDraft } from '../state/useRemotePromptQueue';
+import type { RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
+import { RemoteContextButton } from './RemoteContextButton';
+import { useRemoteComposerPreferences } from '../state/useRemoteComposerPreferences';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isRasterImageAttachment } from '@xiaoran7/agenthub-remote-core/fold';
 import { isCodexGoalCommand, type NativeSlashCommand } from '../lib/agentSlashCommands';
 import {
   formatRemoteModelTriggerLabel,
-  resolveRemoteEffortChoices,
+  resolveRemoteAgentModelOptions,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
 import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
-import type { ProductEffortLevel } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { getActiveCssZoom } from '../utils/tauriHostBridge';
-import { computeComposerPopoverBounds } from './ComposerModelPopover';
+import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
-import { composerEffortLabel, effectiveComposerEffort } from './ComposerEffortOptions';
+import { ComposerEffortButton } from './ComposerEffortOptions';
+import { ComposerEffortPopover } from './ComposerToolsPopovers';
+import { ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
   RemoteModelPickerPopover,
@@ -50,49 +57,50 @@ import {
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { registerOverlayBackHandler } from './Primitives';
 import { RemoteMessageImages } from './RemoteMessageImages';
-import { composerPermission, type ComposerPermission } from '../lib/composerPermissions';
 
 export type RemoteAttachmentPayload = NonNullable<SendRemotePromptOptions['attachments']>[number];
 export const MAX_REMOTE_ATTACHMENT_BYTES = Math.floor(7.5 * 1024 * 1024);
 export const MAX_REMOTE_ATTACHMENTS = 4;
 import {
-  IconArrowUp,
+  IconChevronDown,
   IconClose,
   IconPaperclip,
   IconPlus,
-  IconSliders,
-  IconSpark,
-  IconStop,
 } from './Icons';
 
-export interface AgentHubComposerSubmitPayload {
-  prompt: string;
-  model?: string;
-  permissionMode?: ComposerPermission;
-  effort?: string;
-  attachments?: RemoteAttachmentPayload[];
-}
+export type AgentHubComposerSubmitPayload = RemoteDraft;
 
 export interface AgentHubComposerProps {
+  jumpToLatest?: ReactNode;
   session: RemoteSessionInfo;
   runnerLabel: string;
+  contextUsage?: RemoteContextUsage | null;
   modelOptions?: ReadonlyArray<RemoteAgentModelChoice>;
   codexGoal?: boolean;
   nativeCommands?: ReadonlyArray<NativeSlashCommand>;
   isMobile: boolean;
   isEn: boolean;
+  stageVisible?: boolean;
   isControlled?: boolean;
   isRemoteRunning: boolean;
   cmdBusy: boolean;
   browserOnline: boolean;
   canDeliverNow?: boolean;
+  canSteer?: boolean;
+  runningSend?: RunningSendMode;
+  queueLength?: number;
+  sendingQueued?: boolean;
+  queuedState?: 'waiting' | 'sending' | 'failed';
+  queueIndex?: number;
+  onQueueIndexChange?: (index: number) => void;
   canSendGoalNow?: boolean;
   promptDraft: string;
   queuedPrompt: string;
   queuedAttachmentCount?: number;
-  restoredAttachments?: { items: RemoteAttachmentPayload[]; seq: number } | null;
+  attachments: RemoteAttachmentPayload[];
+  setAttachments: Dispatch<SetStateAction<RemoteAttachmentPayload[]>>;
   onPromptDraftChange: (next: string) => void;
-  onSubmitPrompt: (payload: AgentHubComposerSubmitPayload) => Promise<void>;
+  onSubmitPrompt: (payload: AgentHubComposerSubmitPayload, queue?: boolean) => Promise<void>;
   onToggleControl?: (takeControl: boolean) => void;
   onInterrupt: () => void;
   onFlushQueuedNow: () => void;
@@ -145,6 +153,7 @@ export async function readFileAsRemoteAttachment(file: File): Promise<RemoteAtta
 }
 
 export const AgentHubComposer = memo(function AgentHubComposer({
+  jumpToLatest,
   session,
   codexGoal,
   nativeCommands,
@@ -152,16 +161,26 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   modelOptions = [],
   isMobile,
   isEn,
+  stageVisible = true,
   isControlled: _isControlled,
   isRemoteRunning,
   cmdBusy,
   browserOnline,
   canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning,
   canSendGoalNow = false,
+  contextUsage,
+  canSteer = false,
+  runningSend,
+  queueLength = 1,
+  sendingQueued = false,
+  queuedState,
+  queueIndex = 0,
+  onQueueIndexChange,
   promptDraft,
   queuedPrompt,
   queuedAttachmentCount = 0,
-  restoredAttachments = null,
+  attachments = [],
+  setAttachments,
   onPromptDraftChange,
   onSubmitPrompt,
   onToggleControl: _onToggleControl,
@@ -172,8 +191,15 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   onToast,
 }: AgentHubComposerProps) {
   const inputId = useId();
+  const locale = isEn ? 'en' : 'zh';
+  const copy = MESSAGES[locale];
   const formRef = useRef<HTMLFormElement | null>(null);
+  const submitting = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const voice = useComposerVoice(
+    stageVisible ? JSON.stringify([session.runnerId, session.hubSessionId, session.agent]) : null,
+    textareaRef, locale, onPromptDraftChange, onToast,
+  );
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -183,18 +209,29 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
 
-  const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'effort' | null>(null);
-  const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
-  const [selectedModel, setSelectedModel] = useState<string>('');
-  const [permissionMode, setPermissionMode] = useState<ComposerPermission>('auto');
-  const [effort, setEffort] = useState<ProductEffortLevel>('');
-  const effortChoices = useMemo(() => resolveRemoteEffortChoices(session.agent,
-    modelOptions.find((model) => model.id === (selectedModel || session.model))),
-  [modelOptions, selectedModel, session.agent, session.model]);
-  const effectiveEffort = effectiveComposerEffort(effort, effortChoices.supported);
-  const [attachments, setAttachments] = useState<RemoteAttachmentPayload[]>([]);
+  const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'effort' | 'context' | null>(null);
+  useEffect(() => {
+    if (!stageVisible) setOpenPopover(null);
+  }, [stageVisible]);
+  const popoverStyle = useComposerPopoverStyle({
+    open: openPopover === 'attach' || openPopover === 'perm',
+    anchorRef: openPopover === 'attach' ? plusBtnRef : permBtnRef,
+    composerCardRef: formRef,
+    isMobile,
+    desiredDesktopWidth: openPopover === 'attach' ? 216 : 228,
+  });
+  const {
+    selectedModel, setSelectedModel, permissionMode, setPermissionMode, effectiveEffort, setEffort, supportedEfforts,
+    modelOptions: effectiveModelOptions,
+  } = useRemoteComposerPreferences(
+    session, modelOptions.length > 0
+      ? modelOptions : resolveRemoteAgentModelOptions(null, session.agent, { isEn, currentModelId: session.model }),
+    stageVisible, () => onToast?.(isEn ? 'Saved here. Sync will retry later.' : '已保存在本机，稍后重试同步'),
+  );
   const isGoalDraft = Boolean(codexGoal && isCodexGoalCommand(promptDraft));
-  const willSendNow = canDeliverNow || (canSendGoalNow && isGoalDraft);
+  const allowSteer = canSteer && !promptDraft.trimStart().startsWith('/');
+  const queueDefault = runningSendIntent(runningSend) === 'queue';
+  const willSendNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueDefault);
   const attachmentPreviews = useMemo(() => attachments.flatMap((attachment, index) => (
     isRasterImageAttachment(attachment)
       ? [{ index, media_type: attachment.media_type, data: attachment.data }]
@@ -228,7 +265,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   useEffect(() => {
     if (dismissedSlashKey && slashTokenKey !== dismissedSlashKey) setDismissedSlashKey(null);
   }, [dismissedSlashKey, slashTokenKey]);
-  const slashMatch = slashTokenKey && slashTokenKey === dismissedSlashKey ? null : rawSlashMatch;
+  const slashMatch = voice.active || (slashTokenKey && slashTokenKey === dismissedSlashKey) ? null : rawSlashMatch;
 
   const syncCursor = (el?: HTMLTextAreaElement | null) => {
     const target = el ?? textareaRef.current;
@@ -252,83 +289,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   useEffect(() => {
-    setAttachments([]);
-    setSelectedModel('');
-    setOpenPopover(null);
-    setSlashIndex(0);
-    setDismissedSlashKey(null);
-  }, [session.hubSessionId, session.runnerId]);
-
-  useEffect(() => {
-    if (!restoredAttachments || restoredAttachments.seq <= 0 || restoredAttachments.items.length === 0) return;
-    setAttachments((prev) => [...prev, ...restoredAttachments.items].slice(0, MAX_REMOTE_ATTACHMENTS));
-  }, [restoredAttachments]);
-
-  const measurePopover = useCallback(() => {
-    if (!openPopover || openPopover === 'model' || typeof window === 'undefined') return;
-    const anchorEl =
-      openPopover === 'attach'
-        ? plusBtnRef.current
-        : openPopover === 'effort'
-          ? effortBtnRef.current
-          : permBtnRef.current;
-    const desiredDesktopWidth =
-      openPopover === 'effort' ? 316 : openPopover === 'attach' ? 216 : 228;
-    const bounds = computeComposerPopoverBounds({
-      vpW: Math.round(window.visualViewport?.width ?? window.innerWidth),
-      vpH: Math.round(window.visualViewport?.height ?? window.innerHeight),
-      windowInnerH: window.innerHeight,
-      isMobile,
-      triggerRect: anchorEl?.getBoundingClientRect() ?? null,
-      cardRect: formRef.current?.getBoundingClientRect() ?? null,
-      desiredDesktopWidth,
-      alignRight: openPopover === 'effort',
-      cssZoom: getActiveCssZoom(),
-    });
-    if (!bounds) return;
-    const next: CSSProperties = {
-      position: 'fixed',
-      left: `${bounds.left}px`,
-      right: bounds.right === 'auto' ? 'auto' : `${bounds.right}px`,
-      bottom: `${bounds.bottom}px`,
-      top: 'auto',
-      width: bounds.width === 'auto' ? 'auto' : `${bounds.width}px`,
-      ...(bounds.width === 'auto' ? { maxWidth: 'none' } : {}),
-      maxHeight: `${bounds.maxHeight}px`,
-    };
-    setPopoverStyle((prev) =>
-      prev &&
-      prev.left === next.left &&
-      prev.right === next.right &&
-      prev.bottom === next.bottom &&
-      prev.width === next.width &&
-      prev.maxHeight === next.maxHeight
-        ? prev
-        : next,
-    );
-  }, [isMobile, openPopover]);
-
-  useLayoutEffect(() => {
-    if (!openPopover) {
-      setPopoverStyle(null);
-      return;
-    }
-    measurePopover();
-  }, [measurePopover, openPopover]);
-
-  useEffect(() => {
     if (!openPopover) return;
-    let rafId: number | null = null;
-    const onReflow = (evt?: Event) => {
-      if (evt?.type === 'scroll' && evt.target instanceof Node && popoverRef.current?.contains(evt.target)) {
-        return;
-      }
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measurePopover();
-      });
-    };
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       const targetEl = target instanceof Element ? target : null;
@@ -346,30 +307,13 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       }
       setOpenPopover(null);
     };
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        setOpenPopover(null);
-      }
-    };
     const unregisterBack = registerOverlayBackHandler(() => setOpenPopover(null));
     document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKey);
-    window.addEventListener('resize', onReflow, { passive: true });
-    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', onReflow);
-    window.visualViewport?.addEventListener('scroll', onReflow);
     return () => {
       unregisterBack();
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
       document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', onReflow);
-      window.removeEventListener('scroll', onReflow, true);
-      window.visualViewport?.removeEventListener('resize', onReflow);
-      window.visualViewport?.removeEventListener('scroll', onReflow);
     };
-  }, [measurePopover, openPopover]);
+  }, [openPopover]);
 
   const addFiles = async (files: FileList | File[]) => {
     const fileArr = Array.from(files);
@@ -448,28 +392,28 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     }
   };
 
-  const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
+  const submit = (alternate = false) => {
+    if (voice.active || submitting.current) return;
     const text = promptDraft.trim();
     if (!text && attachments.length === 0) return;
     if (isGoalDraft && attachments.length) {
       onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
       return;
     }
-    if (!willSendNow && queuedPrompt && (text.startsWith('/') || queuedPrompt.startsWith('/'))) {
-      onToast?.(isEn ? 'Send or remove the pending message first.' : '请先发送或移除待发区中的消息');
-      return;
-    }
-    const pendingAttachments = attachments;
-    setAttachments([]);
+    submitting.current = true;
     setOpenPopover(null);
     void onSubmitPrompt({
       prompt: text || (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'),
       model: selectedModel || (session.agent === 'codex' ? session.model : undefined),
       permissionMode,
-      effort: effectiveEffort === 'xhigh' ? effortChoices.highest : (effectiveEffort || undefined),
-      attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
-    });
+      effort: effectiveEffort || undefined,
+      attachments: attachments.length > 0 ? attachments : undefined,
+    }, runningSendIntent(runningSend, alternate) === 'queue').finally(() => { submitting.current = false; });
+  };
+
+  const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    submit();
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -490,20 +434,14 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         return;
       }
     }
-    if (isMobile) return;
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if ((isMobile && !e.ctrlKey) || voice.active) return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      formRef.current?.requestSubmit();
+      if (!e.repeat) submit(e.ctrlKey);
     }
   };
 
   const canSend = Boolean(promptDraft.trim() || attachments.length > 0);
-  const currentPerm = composerPermission(permissionMode);
-  const effortLabel = composerEffortLabel(effectiveEffort, isEn);
-  const effectiveModelOptions: ReadonlyArray<RemoteAgentModelChoice> =
-    modelOptions.length > 0
-      ? modelOptions
-      : [{ id: '', displayName: isEn ? 'Default model' : '默认模型', isDefault: true }];
   const modelTriggerLabel = formatRemoteModelTriggerLabel(selectedModel, effectiveModelOptions, session.model, isEn);
 
   const openSlashMenu = () => {
@@ -531,7 +469,9 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         <div className="ah-queued-banner">
           <span className="ah-queued-text">
             <strong style={{ color: 'var(--cds-clay-ink)' }}>
-              {isEn ? 'Pending: ' : '待发区：'}
+              {queuedState === 'failed' ? (isEn ? 'Paused · delivery failed ' : '未送达 · 队列暂停 ')
+                : queuedState === 'sending' ? (isEn ? 'Sending ' : '发送中 ')
+                : isEn ? `Queued (${queueLength}) ` : `队列（${queueLength}）`}
             </strong>
             {queuedPrompt}
             {queuedAttachmentCount > 0 ? (
@@ -541,15 +481,21 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             ) : null}
           </span>
           <div className="ah-queued-actions">
-            {canDeliverNow ? (
+            {queueLength > 1 && onQueueIndexChange && (
+              <button type="button" className="remote-card-mini-copy" aria-label={isEn ? 'Next queued message' : '查看下一条排队消息'}
+                onClick={() => onQueueIndexChange((queueIndex + 1) % queueLength)}>
+                {queueIndex + 1}/{queueLength} <IconChevronDown size={12} />
+              </button>
+            )}
+            {canSteer && queuedState !== 'failed' && !queuedPrompt.startsWith('/') && !sendingQueued ? (
               <button type="button" className="remote-card-mini-copy" onClick={onFlushQueuedNow}>
                 <span>{isEn ? 'Send Now' : '立即发送'}</span>
               </button>
             ) : null}
-            <button type="button" className="remote-card-mini-copy" onClick={onEditQueued}>
+            <button type="button" disabled={sendingQueued || canSend} className="remote-card-mini-copy" onClick={onEditQueued}>
               <span>{isEn ? 'Edit' : '编辑'}</span>
             </button>
-            <button type="button" className="remote-card-mini-copy" onClick={onCancelQueued}>
+            <button type="button" disabled={sendingQueued} className="remote-card-mini-copy" onClick={onCancelQueued}>
               <span>{isEn ? 'Cancel' : '取消'}</span>
             </button>
           </div>
@@ -618,151 +564,109 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         ) : null}
 
         <label htmlFor={inputId} className="visually-hidden">
-          {isEn ? 'Message remote workstation' : '向远端工作站发送指令'}
+          {copy.messageWorkstation}
         </label>
-        <textarea
-          ref={textareaRef}
-          id={inputId}
-          className="ah-composer-textarea"
-          rows={1}
-          placeholder={
-            isRemoteRunning
-              ? (isEn ? 'Send when this turn finishes…' : '本轮结束后自动发送…')
-              : !browserOnline || !session.online
-                ? (isEn ? `Waiting for ${runnerLabel} · message will queue and auto-send…` : `等待 ${runnerLabel} 就绪 · 输入内容将暂存待发区…`)
-                : (isEn ? 'Message or type / for commands…' : '发送消息，输入 / 选择命令…')
-          }
-          value={promptDraft}
-          onChange={(e) => {
-            setSlashIndex(0);
-            onPromptDraftChange(e.target.value);
-            syncCursor(e.target);
-          }}
-          onSelect={(e) => syncCursor(e.currentTarget)}
-          onClick={(e) => syncCursor(e.currentTarget)}
-          onKeyUp={(e) => syncCursor(e.currentTarget)}
-          onPaste={handlePaste}
-          onCompositionEnd={(e) => {
-            lastCompEndRef.current = e.timeStamp;
-            syncCursor(e.currentTarget);
-          }}
-          onKeyDown={handleKeyDown}
-        />
+        <div className="remote-composer-input-wrapper">
+          <textarea
+            ref={textareaRef}
+            id={inputId}
+            rows={1}
+            placeholder={
+              isRemoteRunning
+                ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
+                : !browserOnline || !session.online
+                  ? copy.remoteOfflinePlaceholder
+                  : copy.composerPlaceholder
+            }
+            title={runnerLabel}
+            value={promptDraft}
+            onChange={(event) => {
+              setSlashIndex(0);
+              onPromptDraftChange(event.target.value);
+              syncCursor(event.target);
+            }}
+            onSelect={(event) => syncCursor(event.currentTarget)}
+            onClick={(event) => syncCursor(event.currentTarget)}
+            onKeyUp={(event) => syncCursor(event.currentTarget)}
+            onPaste={handlePaste}
+            onCompositionEnd={(event) => {
+              lastCompEndRef.current = event.timeStamp;
+              syncCursor(event.currentTarget);
+            }}
+            onKeyDown={handleKeyDown}
+          />
+          <RemoteContextButton usage={contextUsage} cumulative={session.totalTokens} model={session.model}
+            open={openPopover === 'context'} isEn={isEn} isMobile={isMobile} card={formRef}
+            toggle={() => setOpenPopover(prev => prev === 'context' ? null : 'context')} />
+        </div>
 
-        <div className="ah-composer-toolbar">
+        <ComposerToolbar voice={voice} jumpToLatest={jumpToLatest} canSend={canSend}
+          sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
+          alternate={allowSteer ? { label: queueDefault ? copy.steerBtn : copy.queueBtn, run: () => submit(true) } : undefined}
+          onStop={isRemoteRunning ? onInterrupt : undefined} stopDisabled={cmdBusy}
+          stopLabel={copy.stopBtn}>
           <button
             ref={plusBtnRef}
             type="button"
-            className={`ah-composer-plus-btn${attachMenuOpen ? ' is-active' : ''}`}
+            className={`composer-tool-btn is-icon-only is-add-plus${attachMenuOpen ? ' active' : ''}`}
             aria-expanded={attachMenuOpen}
-            aria-label={isEn ? 'Attach image or file' : '上传图片或文件'}
-            title={isEn ? 'Attach image, file or slash command' : '上传图片、文件附件或斜杠命令'}
+            aria-label={copy.attachFile}
+            title={copy.attachFileHint}
             onClick={() => setOpenPopover((prev) => (prev === 'attach' ? null : 'attach'))}
           >
-            <IconPlus size={15} />
+            <IconPlus size={20} />
           </button>
 
           <div className="ah-composer-tools-left">
-            <div className="ah-composer-menu-wrap">
+            <div className="composer-tier-wrap is-model-wrap">
               <button
                 ref={modelBtnRef}
                 type="button"
-                className={`ah-composer-pill-btn${modelMenuOpen || Boolean(selectedModel) ? ' is-active' : ''}`}
+                className="composer-tool-btn is-model"
                 aria-expanded={modelMenuOpen}
-                aria-label={isEn ? 'Select model' : '选择模型'}
+                aria-label={copy.selectModel}
+                aria-description={modelTriggerLabel}
                 title={selectedModel || session.model || modelTriggerLabel}
                 onClick={() => setOpenPopover((prev) => (prev === 'model' ? null : 'model'))}
               >
-                {selectedModel || session.model ? (
-                  <ModelVendorIcon modelId={selectedModel || session.model} displayName={modelTriggerLabel} size={12} />
-                ) : (
-                  <IconSpark size={12} />
-                )}
-                <span className="ah-composer-model-label">
-                  {modelTriggerLabel}
-                </span>
+                <ModelVendorIcon modelId={selectedModel || session.model} displayName={modelTriggerLabel} size={16} />
+                <span className="composer-model-label">{modelTriggerLabel}</span>
+                <IconChevronDown size={12} className="composer-tool-caret" />
               </button>
             </div>
 
-            <div className="ah-composer-menu-wrap">
-              <button
-                ref={permBtnRef}
-                type="button"
-                className={`ah-composer-pill-btn${permMenuOpen || permissionMode === 'bypassPermissions' ? ' is-active' : ''}`}
-                aria-expanded={permMenuOpen}
-                title={isEn ? currentPerm.en : currentPerm.zh}
-                onClick={() => setOpenPopover((prev) => (prev === 'perm' ? null : 'perm'))}
-              >
-                <IconSliders size={12} />
-                <span>{isEn ? (isMobile ? currentPerm.shortEn : currentPerm.en) : currentPerm.zh}</span>
-              </button>
+            <div className="composer-tier-wrap">
+              <ComposerEffortButton value={effectiveEffort} isEn={isEn} open={effortMenuOpen} buttonRef={effortBtnRef}
+                onClick={() => setOpenPopover(prev => prev === 'effort' ? null : 'effort')} />
             </div>
-
-            <div className="ah-composer-menu-wrap">
-              <button
-                ref={effortBtnRef}
-                type="button"
-                className={`ah-composer-pill-btn${effortMenuOpen || Boolean(effort) ? ' is-active' : ''}`}
-                aria-expanded={effortMenuOpen}
-                aria-label={isEn ? 'Thinking effort' : '思考强度'}
-                title={effortLabel}
-                onClick={() => setOpenPopover((prev) => (prev === 'effort' ? null : 'effort'))}
-              >
-                <IconSpark size={12} />
-                <span>{effortLabel}</span>
-              </button>
+            <div className="composer-tier-wrap">
+              <ComposerPermissionButton mode={permissionMode} buttonRef={permBtnRef} isEn={isEn} open={permMenuOpen}
+                onClick={() => setOpenPopover(prev => prev === 'perm' ? null : 'perm')} />
             </div>
           </div>
-
-          <div className="ah-composer-tools-right">
-            {isRemoteRunning ? (
-              <button
-                type="button"
-                className="ah-composer-send-btn is-stop"
-                disabled={cmdBusy}
-                aria-label={isEn ? 'Stop current turn' : '中断当前执行'}
-                title={isEn ? 'Stop' : '中断'}
-                onClick={onInterrupt}
-              >
-                <IconStop size={13} />
-              </button>
-            ) : null}
-            {!isRemoteRunning || canSend ? (
-              <button
-                type="submit"
-                className="ah-composer-send-btn"
-                disabled={!canSend}
-                aria-label={!willSendNow ? (isEn ? 'Add to pending queue' : '加入待发区') : (isEn ? 'Send prompt' : '发送指令')}
-                title={!willSendNow ? (isEn ? 'Pending queue' : '暂存待发区') : (isEn ? 'Send' : '发送')}
-              >
-                <IconArrowUp size={15} />
-              </button>
-            ) : null}
-          </div>
-        </div>
+        </ComposerToolbar>
       </form>
       <AgentHubComposerPopover
-        openPopover={openPopover && openPopover !== 'model' ? openPopover : null}
+        openPopover={attachMenuOpen || permMenuOpen ? openPopover : null}
         popoverRef={popoverRef}
         popoverStyle={popoverStyle}
         isEn={isEn}
         permissionMode={permissionMode}
-        effort={effectiveEffort}
-        supportedEfforts={effortChoices.supported}
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
-        onSelectEffort={(next) => {
-          setEffort(next);
-          triggerTactileFeedback('tick');
-        }}
         onClose={() => setOpenPopover(null)}
       />
+      {effortMenuOpen ? (
+        <ComposerEffortPopover value={effectiveEffort} supported={supportedEfforts} isEn={isEn} onSelect={setEffort}
+          isMobile={isMobile} anchorRef={effortBtnRef} composerCardRef={formRef}
+          modelLabel={modelTriggerLabel} onOpenModel={() => setOpenPopover('model')} />
+      ) : null}
       <RemoteModelPickerPopover
         open={modelMenuOpen}
         options={effectiveModelOptions}
-        selectedModelId={selectedModel}
+        selectedModelId={selectedModel || session.model || ''}
         agentLabel={session.agent || 'AgentHub'}
         isEn={isEn}
         isMobile={isMobile}

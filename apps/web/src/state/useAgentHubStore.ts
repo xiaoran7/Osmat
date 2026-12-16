@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clearAgentHubInsightsCache, preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
-import { enrichSessionsWithRunners, isLiveRunningExecutionState } from '../lib/agenthubSessionTree';
+import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteRunnerHello,
   fetchRemoteSessionDetail, fetchRemoteSessionsSnapshot, foldRemoteEvents, parseDirectSseBatch,
@@ -26,8 +26,9 @@ import {
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { syncPendingChoices } from './remoteSessionPreferences';
 import {
-  applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, countPendingInterventionsForSession,
+  applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt, countPendingInterventionsForSession,
   deriveGatewayPhase, extractInitialGlobalInterventions, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
   mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, readCachedAgentHubSnapshot,
   writeCachedAgentHubSnapshot, type AgentHubControlPhase, type AgentHubGatewayPhase, type GlobalRemoteApproval,
@@ -39,6 +40,11 @@ import {
 } from './agentHubPreload';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { getStoredGatewayBaseUrl } from './productApiClient';
+import { androidWorkBridge } from './notificationsBridge';
+import { useVisibleApprovals } from './useVisibleApprovals';
+import { useRemotePromptQueue } from './useRemotePromptQueue';
+import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
+import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import {
   useAgentHubActions, type ActiveRemoteTarget, type LaunchWorkspaceOptions, type SendRemotePromptOptions,
 } from './useAgentHubActions';
@@ -57,6 +63,10 @@ interface TaggedRemoteFrame {
 const HELLO_READY_THROTTLE_MS = 1_500;
 const HELLO_TTL_MS = 20_000;
 const VISIBLE_SYNC_INTERVAL_MS = 20_000;
+
+function inBackground(): boolean {
+  return (typeof document !== 'undefined' && document.hidden) || androidWorkBridge()?.isAppInForeground?.() === false;
+}
 
 export function useAgentHubStore(params: {
   gatewayBaseUrl?: string;
@@ -95,7 +105,7 @@ export function useAgentHubStore(params: {
   const globalCursorRef = useRef<number>(resolveInitialStreamAfterCursor(cached?.cachedAt, cached?.cursor));
   const snapshotCursorRef = useRef<number>(0);
   const snapshotSeqRef = useRef<number>(0);
-  const historySeqRef = useRef<number>(0);
+  const historyRequest = useRef<AbortController | null>(null);
   const navigationEpochRef = useRef<number>(0);
   const autoPreviewedKeysRef = useRef<Set<string>>(new Set());
   const backoffAttemptRef = useRef<number>(0);
@@ -186,17 +196,17 @@ export function useAgentHubStore(params: {
         runners: nextRunners,
         sessions: sessionsRef.current,
       });
-      setGlobalApprovals((prev) =>
-        reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-          (fresh.pendingApprovals ?? []).map((app) => [app.approvalId, { ...app, runnerId: fresh.id }]),
-        ),
-      );
-      setGlobalQuestions((prev) =>
-        reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-          (fresh.pendingQuestions ?? []).map((q) => [q.questionId, { ...q, runnerId: fresh.id }]),
-        ),
-      );
     }
+    setGlobalApprovals((prev) =>
+      reconcileRunnerInterventions(prev, updatedById, (fresh) =>
+        (fresh.pendingApprovals ?? []).map((app) => [app.approvalId, { ...app, runnerId: fresh.id }]),
+      ),
+    );
+    setGlobalQuestions((prev) =>
+      reconcileRunnerInterventions(prev, updatedById, (fresh) =>
+        (fresh.pendingQuestions ?? []).map((q) => [q.questionId, { ...q, runnerId: fresh.id }]),
+      ),
+    );
   }, []);
 
   const refreshSnapshot = useCallback(async (opts?: { silent?: boolean; forceHello?: boolean }) => {
@@ -213,6 +223,7 @@ export function useAgentHubStore(params: {
       setConfigured((prev) => (prev === snap.configured ? prev : snap.configured));
       const nextErr = snap.error ?? '';
       if (snap.configured && !nextErr) {
+        syncPendingChoices(snap.sessions);
         backoffAttemptRef.current = 0;
         setError((prev) => (prev === '' ? prev : ''));
         const merged = mergeSlimRunnersWithoutFlash(runnersRef.current, snap.runners);
@@ -223,6 +234,7 @@ export function useAgentHubStore(params: {
         const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions.map((session) => {
           const previous = previousByKey.get(remoteSessionCacheKey(session.runnerId, session.hubSessionId));
           if (!previous || previous.hostGeneration !== session.hostGeneration || previous.bindingStateAtMs === undefined) return session;
+          if (previous.bindingStateAtMs > snapshotStartedAt) return previous;
           return previous.executionState === session.executionState && previous.currentTurnId === session.currentTurnId
             ? { ...session, bindingStateAtMs: previous.bindingStateAtMs, desktopActive: false }
             : { ...session, bindingStateAtMs: snapshotStartedAt, desktopActive: false };
@@ -335,7 +347,11 @@ export function useAgentHubStore(params: {
   const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean }) => {
     const target = activeTargetRef.current;
     if (!target) return;
-    const seq = ++historySeqRef.current;
+    if (opts?.background && historyRequest.current) return;
+    historyRequest.current?.abort();
+    const request = new AbortController();
+    historyRequest.current = request;
+    const deadline = setTimeout(() => request.abort(), VISIBLE_SYNC_INTERVAL_MS);
     if (forceFull && !opts?.background) {
       void refreshSnapshot({ silent: true, forceHello: true });
     }
@@ -351,8 +367,8 @@ export function useAgentHubStore(params: {
     const eventsAtStart = activeEventsRef.current;
     let outcome: typeof historyState = 'failed';
     try {
-      const detailRes = await fetchRemoteSessionDetail(target.runnerId, target.hubSessionId).catch(() => null);
-      if (seq !== historySeqRef.current) return;
+      const detailRes = await fetchRemoteSessionDetail(target.runnerId, target.hubSessionId, request.signal).catch(() => null);
+      if (request.signal.aborted || activeTargetRef.current !== target) return;
       const detail = detailRes?.ok && detailRes.data ? detailRes.data : null;
 
       const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
@@ -369,13 +385,14 @@ export function useAgentHubStore(params: {
         (s) => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId,
       );
       const res = await fetchRemoteEvents(target.runnerId, target.hubSessionId, startCursor, {
+        signal: request.signal,
         existingEvents,
         epoch: detail?.replay_epoch,
         resume: detail?.resume,
         provider: detail?.provider || sessionHint?.agent,
         providerSessionId: detail?.binding?.provider_session_id || sessionHint?.providerSessionId,
       });
-      if (seq !== historySeqRef.current) return;
+      if (request.signal.aborted || activeTargetRef.current !== target) return;
 
       if (res.ok && res.data) {
         const merged = eventsAtStart !== activeEventsRef.current && !res.data.truncatedReset &&
@@ -446,7 +463,11 @@ export function useAgentHubStore(params: {
         }
       }
     } finally {
-      if (seq === historySeqRef.current && activeTargetRef.current === target) setHistoryState(outcome);
+      clearTimeout(deadline);
+      if (historyRequest.current === request) {
+        historyRequest.current = null;
+        if (activeTargetRef.current === target) setHistoryState(outcome);
+      }
     }
   }, [applyBindings, refreshSnapshot]);
 
@@ -483,7 +504,7 @@ export function useAgentHubStore(params: {
       pollTimer = setTimeout(() => {
         pollTimer = null;
         if (disposed) return;
-        if (typeof document !== 'undefined' && document.hidden) {
+        if (inBackground()) {
           scheduleNext();
           return;
         }
@@ -531,6 +552,11 @@ export function useAgentHubStore(params: {
       globalCursorRef.current,
       (frame) => {
         if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
+        if (frame.payload.receipt) {
+          const receipt = toCoreRemoteEvent(frame).payload.receipt;
+          setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
+        }
+        if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         applyGlobalStreamFrameToInterventions(
           frame,
           setGlobalApprovals,
@@ -600,7 +626,7 @@ export function useAgentHubStore(params: {
     );
 
     const onVisibilityOrOnline = () => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+      if (inBackground()) return;
       backoffAttemptRef.current = 0;
       reviveRemoteStreams(20_000);
       void refreshSnapshot({ silent: true, forceHello: true });
@@ -621,7 +647,6 @@ export function useAgentHubStore(params: {
   }, [applyBindings, configured, endpointKey, hydrateRunnerHello, network.online, refreshActiveHistory, refreshSnapshot]);
 
   useEffect(() => {
-    historySeqRef.current += 1;
     setHistoryOwner(activeTarget);
     pendingHistoryRetryRef.current = { key: '', count: 0 };
     if (!activeTarget) {
@@ -639,7 +664,8 @@ export function useAgentHubStore(params: {
     setActiveEvents(initialEvents);
     setActiveCommands(cachedHit ? cachedHit.commands : []);
     void refreshActiveHistory(false, { background: initialEvents.length > 0 });
-  }, [activeTarget, refreshActiveHistory]);
+    return () => { historyRequest.current?.abort(); historyRequest.current = null; };
+  }, [activeTarget, endpointKey, refreshActiveHistory]);
 
   const hydratedSessions = useMemo(() => includePendingLaunches(enrichSessionsWithRunners(sessions, runners),
     optimisticPrompts, runners), [runners, sessions, optimisticPrompts]);
@@ -658,24 +684,27 @@ export function useAgentHubStore(params: {
   const activeRunner = useMemo(() => (activeTarget ? runners.find((r) => r.id === activeTarget.runnerId) ?? null : null), [activeTarget, runners]);
 
   // Keep desktop-running preview sessions live-synced without clobbering incremental Cloud SSE state
-  const activeSessionRunning = Boolean(
-    activeSession?.online &&
-      (isLiveRunningExecutionState(activeSession.executionState) ||
-        (activeSession.desktopActive && !activeSession.controlConnected)),
-  );
+  const activeSessionRunning = isRemoteSessionRunning(activeSession);
   const activeRunnerLocalDirect = Boolean(activeRunner?.localDirect);
   useEffect(() => {
     if (!activeTarget || !activeSession?.online || !network.online) return;
     const needsCatchUp = activeSessionRunning && (!activeSession.controlConnected || streamState !== 'connected' || historyState === 'failed');
-    let inFlight = false;
     const id = window.setInterval(() => {
-      if (inFlight || (typeof document !== 'undefined' && document.hidden)) return;
-      inFlight = true;
-      void refreshActiveHistory(activeRunnerLocalDirect, { background: true }).finally(() => { inFlight = false; });
+      if (inBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
+      void refreshActiveHistory(activeRunnerLocalDirect, { background: true });
     }, needsCatchUp ? 3_500 : VISIBLE_SYNC_INTERVAL_MS);
     return () => window.clearInterval(id);
   }, [activeRunnerLocalDirect, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
 
+  const activeContext = useMemo(() => {
+    if (!activeSession) return null;
+    const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
+    const events = activeTarget && activeTarget === historyOwner ? activeEvents.map(toCoreRemoteEvent) : [];
+    return latestContextUsage(events, candidate ? {
+      provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
+      title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
+    } : null);
+  }, [activeEvents, activeRunner, activeSession, activeTarget, historyOwner]);
   const activeFolded = useMemo(
     () => (activeTarget && activeTarget === historyOwner ? foldRemoteEvents(activeEvents, activeTarget.hubSessionId, activeCommands, activeSession?.currentTurnId ?? null) : { items: [], pendingApprovals: [], pendingQuestions: [], planSteps: [], nativeCommands: undefined }),
     [activeCommands, activeEvents, activeSession?.currentTurnId, activeTarget, historyOwner],
@@ -715,11 +744,11 @@ export function useAgentHubStore(params: {
     return map;
   }, [hydratedSessions]);
 
-  const allPendingApprovals = useMemo(
+  const allPendingApprovals = useVisibleApprovals(useMemo(
     () => mergeGlobalPendingApprovals(globalApprovals, activeTarget, activeFolded.pendingApprovals, sessionTitleMap,
-      historyOwner === activeTarget ? activeCommands : []),
-    [activeFolded.pendingApprovals, activeTarget, globalApprovals, sessionTitleMap, historyOwner, activeCommands],
-  );
+      historyOwner === activeTarget ? activeCommands : [], hydratedSessions),
+    [activeFolded.pendingApprovals, activeTarget, globalApprovals, sessionTitleMap, historyOwner, activeCommands, hydratedSessions],
+  ));
   const allPendingQuestions = useMemo(
     () => mergeGlobalPendingQuestions(globalQuestions, activeTarget, activeFolded.pendingQuestions, sessionTitleMap),
     [activeFolded.pendingQuestions, activeTarget, globalQuestions, sessionTitleMap],
@@ -741,10 +770,13 @@ export function useAgentHubStore(params: {
     [activeItems],
   );
 
+  const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
+    activeSession, optimisticPrompts, pushToast);
   return useMemo<AgentHubGlobalStore>(() => ({
+    queue,
     configured, loading, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,
     lastSyncedAt, fromCache, runners, onlineRunners, sessions: hydratedSessions, activeTarget, activeSession, activeRunner,
-    activeItems, activePlanSteps: activeFolded.planSteps,
+    activeItems, activeContext, activePlanSteps: activeFolded.planSteps,
     activePendingApprovals: allPendingApprovals.filter(app => app.runnerId === activeTarget?.runnerId && app.hubSessionId === activeTarget.hubSessionId),
     activeNativeCommands: activeFolded.nativeCommands,
     activePendingQuestions: activeFolded.pendingQuestions, loadingHistory, historyFailed: !loadingHistory && historyState === 'failed', hasPendingOptimisticPrompt,
@@ -756,7 +788,7 @@ export function useAgentHubStore(params: {
     dismissOptimisticPrompt: actions.dismissOptimisticPrompt, resolveApproval: actions.resolveApproval,
     answerQuestion: actions.answerQuestion, delegateOsmatToRunner: actions.delegateOsmatToRunner, pushToast,
   }), [
-    actions, activeFolded, activeItems, activeRunner, activeSession, activeTarget, allPendingApprovals,
+    queue, actions, activeContext, activeFolded, activeItems, activeRunner, activeSession, activeTarget, allPendingApprovals,
     allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, gatewayPhase,
     hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState, network.online, onlineRunners,
     pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, runners, selectRemoteSession, streamState,

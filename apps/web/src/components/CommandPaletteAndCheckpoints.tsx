@@ -117,9 +117,9 @@ export function CommandPaletteModal({
         ? ([
             {
               id: 'ah-sidebar',
-              group: 'AgentHub',
-              label: '切换左侧栏至 AgentHub 会话列表',
-              badge: agentHub ? `${agentHub.onlineRunners.length} 在线` : 'Alt+2',
+              group: '会话',
+              label: '打开全部对话',
+              badge: 'Alt+1',
               keywords: 'agenthub workstation runner remote pc 工作站 电脑 远端 列表',
               run: () => { close(); onOpenAgentHubSidebar(); },
             },

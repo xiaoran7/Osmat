@@ -28,28 +28,44 @@ export function ToolGlyph({ category, size = 15 }: { category: ToolCategory; siz
   return <Glyph size={size} />;
 }
 
+function toolFilePath(name: string, detail: string) {
+  if (!/^(read_file|view_file|open_file|read|cat|edit_file|write_file|create_file|write|edit)$/i.test(name)) return '';
+  const path = detail.split(' · ', 1)[0]!.trim();
+  return /^(?:[a-z]:)?[^\s"<>|{}\[\]:]+\.[\w-]+$/i.test(path) ? path : '';
+}
+
+export function toolPreview(name: string, detail: string) {
+  return toolFilePath(name, detail).split(/[\\/]/).pop() || detail;
+}
+
 export function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
-  steps: ReadonlyArray<{ name: string; status?: string }>;
+  steps: ReadonlyArray<{ name: string; status?: string; detail?: string }>;
   expanded: boolean;
   isEn: boolean;
   onToggle: () => void;
 }) {
-  const labels = new Set<string>();
+  const labels = new Map<string, number>();
   let category: ToolCategory = 'other';
   for (const step of steps) {
     const kind = inferToolCategory(step.name);
     if (labels.size === 0) category = kind;
     const service = /^mcp__([^_].*?)__/i.exec(step.name)?.[1]?.replace(/[_-]+/g, ' ');
-    labels.add(service ? `${isEn ? 'Use' : '使用'} ${service}` : actions[kind][isEn ? 1 : 0]);
+    const label = service ? `${isEn ? 'Use' : '使用'} ${service}` : actions[kind][isEn ? 1 : 0];
+    labels.set(label, (labels.get(label) ?? 0) + 1);
   }
   const failed = steps.filter(step => step.status === 'failed' || step.status === 'blocked').length;
+  const files = category === 'read' && labels.size === 1 && steps.length > 1 && !failed
+    ? new Set(steps.map(step => toolFilePath(step.name, step.detail ?? '')).filter(Boolean)) : null;
+  const summary = files?.size === steps.length
+    ? (isEn ? `Read ${files.size} files` : `读取 ${files.size} 个文件`)
+    : Array.from(labels, ([label, count]) => count > 1 ? `${label} × ${count}` : label).join(' · ');
   return (
     <button type="button" className="ah-activity-unified-main" aria-expanded={expanded} onClick={onToggle}>
       <ToolGlyph category={category} size={16} />
       <span className="ah-activity-summary">
-        {Array.from(labels).join(' · ')}
-        {failed > 0 && (isEn ? ` · ${failed} unsuccessful` : ` · ${failed} 项未成功`)}
+        {summary}
       </span>
+      {failed > 0 && <span className="tool-failure-count">{isEn ? `${failed} unsuccessful` : `${failed} 项未成功`}</span>}
       <span className={`ah-activity-chev${expanded ? ' is-open' : ''}`}><IconChevronRight size={13} /></span>
     </button>
   );

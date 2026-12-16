@@ -18,7 +18,8 @@ import {
   IconCopy,
   IconFileText,
 } from './Icons';
-import { inferToolCategory, ToolActivitySummary, ToolGlyph, type ToolCategory } from './ToolActivitySummary';
+import { inferToolCategory, ToolActivitySummary, ToolGlyph, toolPreview, type ToolCategory } from './ToolActivitySummary';
+import { formatFriendlyToolLabel } from './AgentHubToolCard';
 import { copyTextUniversal } from './MarkdownView';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
@@ -41,8 +42,9 @@ export type TimelineBlock =
 
 function summarizeInput(input?: Record<string, unknown>): string {
   if (!input) return '';
-  for (const k of ['path', 'filePath', 'command', 'pattern', 'query', 'packageName', 'url', 'action']) {
-    if (typeof input[k] === 'string' && String(input[k]).trim()) return String(input[k]).trim().slice(0, 72);
+  for (const key of ['path', 'filePath', 'file_path', 'command', 'pattern', 'query', 'packageName', 'url', 'action']) {
+    const value = input[key];
+    if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 512);
   }
   return '';
 }
@@ -380,7 +382,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
       className={`ah-activity-unified${groupOpen ? ' is-open' : ''}${settled ? ' is-settled-turn' : ''}`}
     >
       <ToolActivitySummary
-        steps={visibleItems.map(item => ({ name: item.toolName, status: item.status }))}
+        steps={visibleItems.map(item => ({ name: item.toolName, status: item.status, detail: item.argSummary }))}
         expanded={groupOpen} isEn={isEn}
         onToggle={() => {
           if (groupOpen) {
@@ -450,7 +452,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
               ))}
             </div>
           ) : (
-            <div className="tool-group-stack">
+            <div className="ah-activity-tool-list">
               {mergedThinkingText ? (
                 <ThinkingBlock
                   title={
@@ -541,28 +543,29 @@ export const ToolGroupCard = memo(function ToolGroupCard({
                       const payload = patch || item.outputText || inputJson;
                       const isFailed = item.status === 'failed' || item.status === 'blocked';
                       return (
-                        <details key={item.id} className="remote-tool" data-tool={item.category}>
-                          <summary>
-                            <span className="remote-tool-header-left">
-                              <span className="remote-tool-glyph"><ToolGlyph category={item.category} /></span>
-                              <span className="remote-tool-title">{item.toolName}{item.argSummary ? ` · ${item.argSummary}` : ''}</span>
-                              {firstDiff ? (
-                                <span className="remote-diff-badge tabular">
-                                  {firstDiff.added > 0 ? <span className="diff-add">+{firstDiff.added}</span> : null}
-                                  {firstDiff.removed > 0 ? <span className="diff-del">-{firstDiff.removed}</span> : null}
-                                </span>
-                              ) : item.diffStat ? (
-                                <span className="remote-diff-badge tabular">
-                                  <span className="diff-add">+{item.diffStat.additions}</span><span className="diff-del">-{item.diffStat.deletions}</span>
-                                </span>
-                              ) : null}
-                            </span>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                              <span className={`remote-tool-status ${isFailed ? 'failed' : item.status}`}>
-                                {statusLabels[item.status]}
+                        <details key={item.id} className={`remote-tool ah-tool-card is-compact status-${isFailed ? 'failed' : item.status}`}>
+                          <summary className="ah-tool-head">
+                            <span className="ah-tool-icon"><ToolGlyph category={item.category} size={13} /></span>
+                            <span className="ah-tool-kind-chip" title={item.toolName}>{formatFriendlyToolLabel(item.toolName, isEn)}</span>
+                            <span className="ah-tool-cmd-preview mono" title={item.argSummary}>{toolPreview(item.toolName, item.argSummary)}</span>
+                            {firstDiff ? (
+                              <span className="remote-diff-badge tabular">
+                                {firstDiff.added > 0 ? <span className="diff-add">+{firstDiff.added}</span> : null}
+                                {firstDiff.removed > 0 ? <span className="diff-del">-{firstDiff.removed}</span> : null}
                               </span>
-                              <span className="remote-tool-chevron"><IconChevronRight size={13} /></span>
-                            </span>
+                            ) : item.diffStat ? (
+                              <span className="remote-diff-badge tabular">
+                                <span className="diff-add">+{item.diffStat.additions}</span><span className="diff-del">-{item.diffStat.deletions}</span>
+                              </span>
+                            ) : null}
+                            {item.status === 'completed' ? (
+                              <span className="ah-tool-state-icon is-done" aria-label={statusLabels.completed} title={statusLabels.completed}>
+                                <IconCheck size={13} />
+                              </span>
+                            ) : (
+                              <span className={`remote-tool-status ${isFailed ? 'failed' : item.status}`}>{statusLabels[item.status]}</span>
+                            )}
+                            <span className="ah-tool-chev"><IconChevronRight size={13} /></span>
                           </summary>
                           <div className="remote-tool-content">
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>

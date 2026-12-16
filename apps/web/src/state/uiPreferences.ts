@@ -45,7 +45,7 @@ export {
 export type SurfaceMaterialStyle = 'solid' | 'acrylic' | 'liquid';
 export type AccentPresetId = 'osmanthus' | 'forest' | 'teal' | 'blue' | 'violet' | 'amber' | 'rose';
 export type TextScaleStop = 'small' | 'default' | 'large' | 'largest';
-export type RunningSendMode = 'steer' | 'queue' | 'stop-and-send';
+export type RunningSendMode = 'steer' | 'queue';
 export type BackgroundMode = 'default' | 'none' | 'preset' | 'diy' | 'media';
 export type DynamicPresetId = 'aurora' | 'bokeh' | 'ocean' | 'sunset' | 'prism' | 'emerald';
 export type MotionSpeedKind = 'paused' | 'calm' | 'vivid';
@@ -53,7 +53,7 @@ export type BackdropStrengthKind = 'faint' | 'medium' | 'strong';
 
 export const DEFAULT_DESKTOP_WALLPAPER_URL = './wallpapers/osma-desktop.webp';
 export const DEFAULT_MOBILE_WALLPAPER_URL = './wallpapers/osma-mobile.webp';
-export const CURRENT_GLASS_SCHEMA_VER = 6;
+export const CURRENT_GLASS_SCHEMA_VER = 7;
 export const CURRENT_PALETTE_VER = 2;
 export const CURRENT_NOTIF_SCHEMA_VER = 2;
 export const CURRENT_CHAT_SCHEMA_VER = 2;
@@ -97,13 +97,14 @@ export interface OsmatNotificationPrefs {
 }
 
 export interface OsmatChatUiPrefs {
+  syncDrafts?: boolean;
   runningSend: RunningSendMode;
   showReasoning: boolean;
   chatSchemaVer?: number;
   showToolActivity: boolean;
   mergeAdjacentTools?: boolean;
   showTimestamps: boolean;
-  wrapCode: boolean;
+  wrapCode: 'auto' | 'always' | 'never';
   suggestedReplies: boolean;
   closeToTray: boolean;
   zoomPct: 90 | 100 | 110;
@@ -181,13 +182,13 @@ export const ACCENT_PALETTES: Record<
 
 export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
   locale: 'zh',
-  surfaceStyle: 'acrylic',
+  surfaceStyle: 'solid',
   accent: 'osmanthus',
   paletteVer: CURRENT_PALETTE_VER,
   pureBlack: false,
   textSize: 'default',
   background: {
-    mode: 'default',
+    mode: 'none',
     preset: 'sunset',
     diyColorA: '#d97757',
     diyColorB: '#e6a94e',
@@ -220,12 +221,13 @@ export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
   },
   chat: {
     runningSend: 'steer',
+    syncDrafts: false,
     showReasoning: false,
     chatSchemaVer: CURRENT_CHAT_SCHEMA_VER,
     showToolActivity: true,
     mergeAdjacentTools: true,
     showTimestamps: false,
-    wrapCode: false,
+    wrapCode: 'auto',
     suggestedReplies: false,
     closeToTray: true,
     zoomPct: 100,
@@ -313,37 +315,21 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       typeof rawBg.mediaExternalUrl === 'string' && isValidExternalMediaUrl(rawBg.mediaExternalUrl)
         ? rawBg.mediaExternalUrl.trim()
         : '';
-    const hasActiveCustomMedia =
-      rawBg.mode === 'media' && (Boolean(rawBg.hasStoredBlob) || Boolean(cleanMediaUrl));
-    const isCustomDiy = rawBg.mode === 'diy';
-    // v2.5.1 (schema v5): upgrade legacy blank/preset/failed-v4 installs cleanly to Osma default wallpaper + acrylic,
-    // while preserving active user-uploaded media/DIY setups and honoring explicit v5+ user choices.
-    const shouldUpgradeToOsmaDefault =
-      schemaVer < 5 && !hasActiveCustomMedia && !isCustomDiy;
-    const migratedMode: BackgroundMode = shouldUpgradeToOsmaDefault
-      ? 'default'
-      : rawBg.mode === 'default' || rawBg.mode === 'none' || rawBg.mode === 'preset' || rawBg.mode === 'diy' || rawBg.mode === 'media'
-        ? rawBg.mode
-        : 'default';
-    const surfaceStyle: SurfaceMaterialStyle = shouldUpgradeToOsmaDefault
-      ? (parsed.surfaceStyle === 'liquid' ? 'liquid' : 'acrylic')
-      : parsed.surfaceStyle === 'liquid'
-        ? 'liquid'
-        : parsed.surfaceStyle === 'acrylic'
-          ? 'acrylic'
-          : 'solid';
+    const oldDefault = schemaVer < 7 && rawBg.mode === 'default' && parsed.surfaceStyle === 'acrylic'
+      && (rawBg.glassAlpha ?? 0.72) === 0.72 && (rawBg.acrylicBlurPx ?? 22) === 22
+      && (rawBg.veilPct ?? 14) === 14 && (rawBg.specularPct ?? 64) === 64;
+    const migratedMode = !oldDefault && rawBg.mode && ['default', 'preset', 'diy', 'media'].includes(rawBg.mode)
+      ? rawBg.mode : 'none';
+    const surfaceStyle = !oldDefault && (parsed.surfaceStyle === 'liquid' || parsed.surfaceStyle === 'acrylic')
+      ? parsed.surfaceStyle : 'solid';
     // v2.5.4 (schema v6): lift overly transparent legacy glass (< 0.56 alpha) on upgrade,
     // while allowing full 0%–100% DIY transparency (`glassAlpha` 0.00–1.00) once on v6+.
     const rawAlpha = typeof rawBg.glassAlpha === 'number' ? rawBg.glassAlpha : DEFAULT_UI_PREFS.background.glassAlpha;
-    const migratedAlpha = shouldUpgradeToOsmaDefault
+    const migratedAlpha = schemaVer < 2 || (schemaVer < 6 && surfaceStyle !== 'solid' && rawAlpha < 0.56)
       ? DEFAULT_UI_PREFS.background.glassAlpha
-      : schemaVer < CURRENT_GLASS_SCHEMA_VER && surfaceStyle !== 'solid' && rawAlpha < 0.56
-        ? DEFAULT_UI_PREFS.background.glassAlpha
-        : schemaVer >= 2 && typeof rawBg.glassAlpha === 'number'
-          ? Math.min(1, Math.max(0, rawBg.glassAlpha))
-          : DEFAULT_UI_PREFS.background.glassAlpha;
+      : Math.min(1, Math.max(0, rawAlpha));
     const migratedBlur =
-      shouldUpgradeToOsmaDefault || (schemaVer < CURRENT_GLASS_SCHEMA_VER && surfaceStyle !== 'solid' && (typeof rawBg.acrylicBlurPx !== 'number' || rawBg.acrylicBlurPx < 18))
+      schemaVer < 6 && surfaceStyle !== 'solid' && (typeof rawBg.acrylicBlurPx !== 'number' || rawBg.acrylicBlurPx < 18)
         ? (surfaceStyle === 'liquid' ? 20 : DEFAULT_UI_PREFS.background.acrylicBlurPx)
         : (typeof rawBg.acrylicBlurPx === 'number' ? rawBg.acrylicBlurPx : DEFAULT_UI_PREFS.background.acrylicBlurPx);
     const rawNotif: Partial<OsmatNotificationPrefs> = parsed.notifications ?? {};
@@ -369,10 +355,12 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
           ? parsed.accent
           : 'osmanthus';
     const rawChat: Partial<OsmatChatUiPrefs> = parsed.chat ?? {};
+    const wrapCode: unknown = rawChat.wrapCode;
     const prevChatVer = typeof rawChat.chatSchemaVer === 'number' ? rawChat.chatSchemaVer : 0;
     const chat: OsmatChatUiPrefs = {
       ...DEFAULT_UI_PREFS.chat,
       ...rawChat,
+      wrapCode: wrapCode === true || wrapCode === 'always' ? 'always' : wrapCode === 'never' ? 'never' : 'auto',
       showReasoning: prevChatVer < CURRENT_CHAT_SCHEMA_VER ? false : rawChat.showReasoning === true,
       chatSchemaVer: CURRENT_CHAT_SCHEMA_VER,
     };
@@ -387,12 +375,12 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
         ...DEFAULT_UI_PREFS.background,
         ...rawBg,
         mode: migratedMode,
-        mediaExternalUrl: migratedMode === 'media' ? cleanMediaUrl : '',
-        hasStoredBlob: migratedMode === 'media' ? Boolean(rawBg.hasStoredBlob) : false,
+        mediaExternalUrl: cleanMediaUrl,
+        hasStoredBlob: Boolean(rawBg.hasStoredBlob && (migratedMode === 'media' || rawBg.mediaKind)),
         glassAlpha: migratedAlpha,
         acrylicBlurPx: migratedBlur,
-        veilPct: shouldUpgradeToOsmaDefault ? DEFAULT_UI_PREFS.background.veilPct : (typeof rawBg.veilPct === 'number' ? rawBg.veilPct : DEFAULT_UI_PREFS.background.veilPct),
-        specularPct: shouldUpgradeToOsmaDefault ? (surfaceStyle === 'liquid' ? 88 : DEFAULT_UI_PREFS.background.specularPct) : (typeof rawBg.specularPct === 'number' ? rawBg.specularPct : (surfaceStyle === 'liquid' ? 88 : 64)),
+        veilPct: typeof rawBg.veilPct === 'number' ? rawBg.veilPct : DEFAULT_UI_PREFS.background.veilPct,
+        specularPct: typeof rawBg.specularPct === 'number' ? rawBg.specularPct : (surfaceStyle === 'liquid' ? 88 : 64),
         glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
       },
       notifications,
@@ -444,7 +432,7 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
   root.dataset.pureBlack = prefs.pureBlack && prefs.background.mode === 'none' ? 'true' : 'false';
   root.dataset.hasBackdrop = prefs.background.mode !== 'none' ? 'true' : 'false';
   root.dataset.backdropKind = prefs.background.mode;
-  root.dataset.wrapCode = prefs.chat.wrapCode ? 'true' : 'false';
+  root.dataset.wrapCode = prefs.chat.wrapCode;
 
   const isDark = root.dataset.theme === 'dark';
   const clampedAlpha = Math.min(1, Math.max(0, prefs.background.glassAlpha));
@@ -645,7 +633,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
                     ...prev,
                     background: {
                       ...prev.background,
-                      mode: 'default',
+                      mode: 'none',
                       hasStoredBlob: false,
                       mediaKind: null,
                       glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,

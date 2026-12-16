@@ -4,7 +4,6 @@ import type {
   ModelCapabilityTier,
   ModelStrengthProfile,
   PluginCategory,
-  ReasoningEffort,
   ResolvedHarnessMode,
   SessionEntryKind,
   TaskCategory,
@@ -68,14 +67,6 @@ export const RISK_LEVEL_LABELS: Record<'low' | 'medium' | 'high' | 'critical', s
   medium: '常规写操作',
   high: '高敏权限',
   critical: '资金高危围栏'
-};
-
-export const EFFORT_LABELS: Record<ReasoningEffort, string> = {
-  none: '直出响应',
-  low: '轻量推理',
-  medium: '均衡推理',
-  high: '深度思考',
-  xhigh: '极限推演'
 };
 
 export const PLUGIN_CATEGORY_LABELS: Record<PluginCategory, string> = {
@@ -175,10 +166,6 @@ export function labelReplaySafety(safety: 'safe' | 'unsafe' | string): string {
 
 export function labelRiskLevel(risk: 'low' | 'medium' | 'high' | 'critical' | string): string {
   return (RISK_LEVEL_LABELS as Record<string, string>)[risk] ?? risk;
-}
-
-export function labelEffort(effort: ReasoningEffort | string): string {
-  return (EFFORT_LABELS as Record<string, string>)[effort] ?? effort;
 }
 
 export function labelPluginCategory(cat: PluginCategory | string): string {

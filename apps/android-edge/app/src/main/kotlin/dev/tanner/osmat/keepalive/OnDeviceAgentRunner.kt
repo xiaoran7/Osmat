@@ -440,11 +440,6 @@ class OnDeviceAgentRunner(
                     put("cacheReadTokens", usageObj.cacheReadTokens); put("cacheWriteTokens", usageObj.cacheWriteTokens)
                 })
             })
-            val previewSource = lastTurnText.ifBlank { fullAssistantReply.toString() }
-            if (context != null && !OsmatNotificationHelper.isForegroundVisible && OsmatNotificationHelper.isAlertsEnabled(context)) {
-                val preview = previewSource.replace(Regex("\\s+"), " ").trim().take(120).ifEmpty { "回复已完成，点击查看详情" }
-                OsmatNotificationHelper.postAlertNotification(context, "Osmat · 回复已完成", preview, params.sessionId)
-            }
             AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, usage = usageObj)
         } finally {
             flushPersistedMessages()

@@ -180,7 +180,7 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
     expect(composerHtml).not.toContain('旁观');
     expect(composerHtml).not.toContain('已接管');
     expect(composerHtml).not.toContain('自动接管');
-    expect(composerHtml).toContain('待发区：');
+    expect(composerHtml).toContain('队列（1）');
 
     const mainStageSrc = readFileSync(resolve(import.meta.dirname, '../src/components/AgentHubMainStage.tsx'), 'utf8');
     const headerSrc = readFileSync(resolve(import.meta.dirname, '../src/components/OsmatRemoteHeader.tsx'), 'utf8');

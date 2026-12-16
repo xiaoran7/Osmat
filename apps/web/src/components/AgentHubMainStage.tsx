@@ -17,7 +17,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { buildTurnRenderBlocks } from '../lib/agenthubTurnBlocks';
-import { buildTakeControlCommand, isLiveRunningExecutionState } from '../lib/agenthubSessionTree';
+import { buildTakeControlCommand, isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
 import {
   isOpaqueWorkspaceId,
@@ -29,23 +29,28 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import { useSharedDraft } from '../state/useSharedDraft';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { localPageUrl } from '../utils/externalLinks';
+import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { AgentHubActivityGroup } from './AgentHubActivityGroup';
 import {
   AgentHubComposer,
-  MAX_REMOTE_ATTACHMENTS,
   type AgentHubComposerSubmitPayload,
-  type RemoteAttachmentPayload,
 } from './AgentHubComposer';
 import { AgentHubMessageCard } from './AgentHubMessageCard';
 import { AgentHubSwarmPanel } from './AgentHubSwarmPanel';
 import { AgentHubApprovalCard } from './AgentHubApprovalCard';
 import { IconAlertFence, IconPlay } from './Icons';
 import { LiveTurnProgress } from './LiveTurnProgress';
+import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
+import { RemotePageDialog } from './RemotePageDialog';
+import { JumpToLatest } from './TimelineMessageActions';
 
 export interface AgentHubMainStageProps {
   agentHub: AgentHubGlobalStore;
+  stageVisible?: boolean;
   session: RemoteSessionInfo;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
@@ -57,6 +62,7 @@ export { buildTurnRenderBlocks };
 
 export const AgentHubMainStage = memo(function AgentHubMainStage({
   agentHub,
+  stageVisible,
   session,
   isMobile,
   chatPrefs,
@@ -66,16 +72,21 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const sessionScopeKey = `ah:${session.runnerId}::${session.hubSessionId}`;
+  const [pageUrl, setPageUrl] = useState('');
+  useEffect(() => setPageUrl(''), [sessionScopeKey, stageVisible]);
 
   const showReasoning = chatPrefs?.showReasoning === true;
   const showToolActivity = chatPrefs?.showToolActivity !== false;
   const mergeAdjacentTools = chatPrefs?.mergeAdjacentTools !== false;
 
   const [promptDraft, setPromptDraft] = useState<string>(() => readSessionDraft(sessionScopeKey));
-  const [bufferedPayload, setBufferedPayload] = useState<AgentHubComposerSubmitPayload | null>(null);
-  const bufferedPayloadRef = useRef<AgentHubComposerSubmitPayload | null>(null);
-  bufferedPayloadRef.current = bufferedPayload;
-  const [restoredAttachments, setRestoredAttachments] = useState<{ items: RemoteAttachmentPayload[]; seq: number } | null>(null);
+  const queued = agentHub.queue?.items ?? [];
+  const [queueIndex, setQueueIndex] = useState(0);
+  const selectedIndex = Math.max(0, Math.min(queueIndex, queued.length - 1));
+  const bufferedPayload = queued[selectedIndex];
+  const draftRef = useRef(promptDraft);
+  draftRef.current = promptDraft;
+  const sharedDraft = useSharedDraft(session, chatPrefs?.syncDrafts === true, promptDraft, setPromptDraft);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string[]>>({});
   const [questionCustom, setQuestionCustom] = useState<Record<string, string>>({});
   const [promptAnchorEpoch, setPromptAnchorEpoch] = useState<number>(0);
@@ -92,10 +103,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   } = agentHub;
 
   const isControlled = session.controlConnected;
-  const isRemoteRunning = Boolean(
-    session.online &&
-      (isLiveRunningExecutionState(session.executionState) || Boolean(session.desktopActive && !isControlled)),
-  );
+  const isRemoteRunning = isRemoteSessionRunning(session);
 
   const liveProgressItems = useMemo(
     () => (showToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool')),
@@ -145,6 +153,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     const timer = window.setTimeout(() => writeSessionDraft(sessionScopeKey, promptDraft), 180);
     return () => window.clearTimeout(timer);
   }, [promptDraft, sessionScopeKey]);
+  useEffect(() => () => writeSessionDraft(sessionScopeKey, draftRef.current), [sessionScopeKey]);
 
   const resolvedRunner =
     agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === session.runnerId) ?? null;
@@ -157,29 +166,26 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       !cmdBusy,
   );
   const releasing = session.executionState === 'releasing_control' || (cmdBusy && controlPhase === 'releasing');
-  const canDeliverNow = canSendToRunner && !isRemoteRunning && !releasing && !agentHub.hasPendingOptimisticPrompt;
+  const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
+  const canDeliverNow = !queued.length && canSendToRunner && !isRemoteRunning && !waiting && !releasing && !agentHub.hasPendingOptimisticPrompt;
+  const canSteer = Boolean(resolvedRunner?.codexTurnSteer && canSendToRunner && isRemoteRunning && !waiting && isControlled &&
+    session.agent === 'codex' && session.currentTurnId);
   const canSendGoalNow = codexGoal && session.controlConnected && canSendToRunner;
 
   const dispatchPayload = useCallback(
-    async (payload: AgentHubComposerSubmitPayload) => {
+    async (payload: AgentHubComposerSubmitPayload, steer = false) => {
       setPromptAnchorEpoch((n) => n + 1);
-      await agentHub.sendOptimisticPrompt(payload.prompt, {
-        acquireControl: true,
+      return agentHub.sendOptimisticPrompt(payload.prompt, {
+        acquireControl: !steer,
+        expectedTurnId: steer ? session.currentTurnId ?? undefined : undefined,
         model: payload.model,
         permissionMode: payload.permissionMode,
         effort: payload.effort,
         attachments: payload.attachments,
       });
     },
-    [agentHub],
+    [agentHub, session.currentTurnId],
   );
-
-  useEffect(() => {
-    if (!bufferedPayload || !canDeliverNow) return;
-    const next = bufferedPayload;
-    setBufferedPayload(null);
-    void dispatchPayload(next);
-  }, [bufferedPayload, canDeliverNow, dispatchPayload]);
 
   const handleStageScroll = useCallback(
     (event: UIEvent<HTMLDivElement>) => {
@@ -190,39 +196,22 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   );
 
   const handleComposerSubmit = useCallback(
-    async (payload: AgentHubComposerSubmitPayload) => {
-      setPromptDraft('');
-      writeSessionDraft(sessionScopeKey, '');
-      if (canSendGoalNow && isCodexGoalCommand(payload.prompt)) {
-        await dispatchPayload(payload);
-        return;
+    async (payload: AgentHubComposerSubmitPayload, queue = false) => {
+      const original = draftRef.current;
+      const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
+      const defer = !goal && !canDeliverNow && (!canSteer || queue || payload.prompt.startsWith('/'));
+      const accepted = defer ? await agentHub.queue.enqueue(payload) : await dispatchPayload(payload, !goal && canSteer);
+      if (!accepted) return;
+      if (defer) triggerTactileFeedback('confirm');
+      if (draftRef.current === original) {
+        draftRef.current = '';
+        setPromptDraft('');
+        if (readSessionDraft(sessionScopeKey) === original) writeSessionDraft(sessionScopeKey, '');
+        sharedDraft.clear();
       }
-      if (!canDeliverNow) {
-        const hadQueued = Boolean(bufferedPayloadRef.current);
-        setBufferedPayload((prev) => {
-          if (!prev) return payload;
-          const nextPrompt = [prev.prompt.trim(), payload.prompt.trim()].filter(Boolean).join('\n\n');
-          const mergedAttachments = [
-            ...(prev.attachments ?? []),
-            ...(payload.attachments ?? []),
-          ].slice(0, MAX_REMOTE_ATTACHMENTS);
-          return {
-            prompt: nextPrompt,
-            model: payload.model ?? prev.model,
-            permissionMode: payload.permissionMode ?? prev.permissionMode,
-            effort: payload.effort ?? prev.effort,
-            attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
-          };
-        });
-        if (hadQueued) {
-          agentHub.pushToast?.(isEn ? 'Appended to pending queue' : '已追加合并到待发区');
-        }
-        triggerTactileFeedback('tick');
-        return;
-      }
-      await dispatchPayload(payload);
+      if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
-    [agentHub, canDeliverNow, canSendGoalNow, dispatchPayload, isEn, sessionScopeKey],
+    [agentHub, canDeliverNow, canSendGoalNow, canSteer, dispatchPayload, sessionScopeKey, sharedDraft],
   );
 
   const toggleQuestionOption = (q: RemotePendingQuestion, label: string) => {
@@ -249,18 +238,21 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   };
 
   const runnerLabel = resolvedRunner?.deviceName || session.runnerId;
+  const sameDevice = resolvedRunner?.localDirect && typeof window !== 'undefined' &&
+    localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href);
+  const viewDesktop = onOpenDesktop && (() => onOpenDesktop({
+    deviceKey: session.runnerId, runnerId: session.runnerId, deviceName: runnerLabel,
+    online: session.online, runningTaskCount: agentHub.sessions.filter(item =>
+      item.runnerId === session.runnerId && isRemoteSessionRunning(item)).length,
+  }));
   const canRelease = isControlled && resolvedRunner?.sessionRelease !== false &&
     !isRemoteRunning && !session.currentTurnId && !activePendingApprovals.length && !activePendingQuestions.length;
   const release = () => void agentHub.sendSessionCommand({ action: 'release_control' }, isEn ? 'Release control' : '释放控制权');
   const writerRecovery = () => {
     if (releasing || !canSendToRunner || isRemoteRunning) return undefined;
     if (canRelease) return { label: isEn ? 'Release' : '释放控制权', run: release };
-    if (!resolvedRunner?.localDirect && onOpenDesktop) {
-      return { label: isEn ? 'Open desktop' : '去远控释放', run: () => onOpenDesktop({
-        deviceKey: session.runnerId, runnerId: session.runnerId, deviceName: runnerLabel,
-        online: session.online, runningTaskCount: agentHub.sessions.filter(item =>
-          item.runnerId === session.runnerId && isLiveRunningExecutionState(item.executionState)).length,
-      }) };
+    if (!resolvedRunner?.localDirect && viewDesktop) {
+      return { label: isEn ? 'Open desktop' : '去远控释放', run: viewDesktop };
     }
     if (!session.providerSessionId) return undefined;
     return { label: isEn ? 'Take control' : '尝试接管', run: () => void agentHub.sendSessionCommand(
@@ -325,7 +317,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   return (
     <div className="ah-stage-root">
+      {pageUrl && stageVisible !== false && <RemotePageDialog url={pageUrl} runnerId={session.runnerId}
+        deviceName={runnerLabel} online={session.online && agentHub.browserOnline}
+        onView={viewDesktop} onClose={() => setPageUrl('')} />}
       <div className="remote-session-view">
+        <RemoteLinkContext.Provider value={sameDevice ? null : setPageUrl}>
         <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={handleStageScroll}>
           <div className="ah-stage-inner" id="osmat-stage-heading" tabIndex={-1} role="region" aria-label={readableWsPath}>
             {showContext ? <div className="ah-context-strip is-unified">
@@ -461,6 +457,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             optimisticStatus={meta?.optimisticStatus}
                             optimisticId={meta?.optimisticId}
                             optimisticError={meta?.optimisticError}
+                            indeterminate={meta?.optimisticErrorCode === 'indeterminate'}
                             durationMs={meta?.durationMs}
                             recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecovery() : undefined}
                             onRetryOptimistic={(optId) => {
@@ -514,23 +511,14 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
             />
           ) : null}
         </div>
-
-        {viewportStage.showScrollToBottom && activeItems.length > 0 ? (
-          <button
-            type="button"
-            className="remote-scroll-bottom-btn"
-            onClick={viewportStage.scrollToBottom}
-          >
-            {isRemoteRunning ? <span className="remote-scroll-bottom-live-dot" aria-hidden="true" /> : null}
-            <span>{isEn ? 'Jump to latest' : '回到底部'}</span>
-          </button>
-        ) : null}
+        </RemoteLinkContext.Provider>
       </div>
 
       <div className="remote-composer-dock ah-composer-dock">
         <div className="ah-interventions">
           {activePendingApprovals.map(approval => (
-            <AgentHubApprovalCard key={approval.approvalId} approval={approval} session={session} agentHub={agentHub} isEn={isEn} />
+            <AgentHubApprovalCard key={`${approval.hostGeneration}:${approval.turnId}:${approval.approvalId}`}
+              approval={approval} session={session} agentHub={agentHub} isEn={isEn} />
           ))}
 
           {activePendingQuestions.map((q) => {
@@ -578,9 +566,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
             );
           })}
         </div>
+        {sharedDraft.conflict && (
+          <div className="ah-queued-banner" role="status">
+            <span className="ah-queued-text">{isEn ? 'Other draft' : '另一端的草稿'} · {sharedDraft.conflict.text || (isEn ? 'Cleared' : '已清空')}</span>
+            <div className="ah-queued-actions">
+              <button type="button" className="remote-card-mini-copy" onClick={sharedDraft.keepLocal}>{isEn ? 'Keep mine' : '保留本机'}</button>
+              <button type="button" className="remote-card-mini-copy" onClick={sharedDraft.useRemote}>{isEn ? 'Use other' : '使用另一端'}</button>
+            </div>
+          </div>
+        )}
         <AgentHubComposer
           session={session}
+          jumpToLatest={viewportStage.showScrollToBottom && activeItems.length > 0
+            ? <JumpToLatest isEn={isEn} running={isRemoteRunning} onClick={viewportStage.scrollToBottom} />
+            : null}
+          stageVisible={stageVisible}
           runnerLabel={runnerLabel}
+          contextUsage={agentHub.activeContext}
           modelOptions={sessionModelOptions}
           codexGoal={codexGoal}
           canSendGoalNow={canSendGoalNow}
@@ -591,28 +593,32 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           cmdBusy={cmdBusy}
           browserOnline={agentHub.browserOnline}
           canDeliverNow={canDeliverNow}
+          canSteer={canSteer}
+          runningSend={chatPrefs?.runningSend}
+          queueLength={queued.length}
+          sendingQueued={agentHub.queue.busy || bufferedPayload?.state === 'sending'}
+          queuedState={bufferedPayload?.state}
+          queueIndex={selectedIndex}
+          onQueueIndexChange={setQueueIndex}
           promptDraft={promptDraft}
-          queuedPrompt={bufferedPayload?.prompt ?? ''}
-          queuedAttachmentCount={bufferedPayload?.attachments?.length ?? 0}
-          restoredAttachments={restoredAttachments}
+          queuedPrompt={bufferedPayload?.command.text ?? ''}
+          queuedAttachmentCount={bufferedPayload?.command.attachments?.length ?? 0}
+          attachments={agentHub.queue.attachments}
+          setAttachments={agentHub.queue.setAttachments}
           onPromptDraftChange={setPromptDraft}
           onSubmitPrompt={handleComposerSubmit}
           onInterrupt={() => void agentHub.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')}
           onFlushQueuedNow={() => {
-            if (!bufferedPayload) return;
-            setBufferedPayload(null);
-            void dispatchPayload(bufferedPayload);
+            if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
           }}
-          onEditQueued={() => {
-            if (!bufferedPayload) return;
-            setPromptDraft(bufferedPayload.prompt);
-            const attachments = bufferedPayload.attachments;
-            if (attachments?.length) {
-              setRestoredAttachments(prev => ({ items: attachments, seq: (prev?.seq ?? 0) + 1 }));
-            }
-            setBufferedPayload(null);
+          onEditQueued={async () => {
+            if (!bufferedPayload || !await agentHub.queue.remove(bufferedPayload.id)) return;
+            const text = bufferedPayload.command.text;
+            setPromptDraft(current => current ? `${current}\n${text}` : text);
+            writeSessionDraft(sessionScopeKey, draftRef.current ? `${draftRef.current}\n${text}` : text);
+            agentHub.queue.setAttachments(files => [...files, ...bufferedPayload.command.attachments ?? []]);
           }}
-          onCancelQueued={() => setBufferedPayload(null)}
+          onCancelQueued={() => bufferedPayload && void agentHub.queue.remove(bufferedPayload.id)}
           onToast={(msg) => agentHub.pushToast?.(msg)}
         />
       </div>

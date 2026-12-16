@@ -115,7 +115,7 @@ export function SettingsAppearanceSection({
   const transparencyPct = Math.round((1 - prefs.background.glassAlpha) * 100);
   const bgValueSummary =
     prefs.surfaceStyle === 'solid'
-      ? t.surfaceSolid
+      ? ({ none: t.bgSummaryNone, default: t.bgSummaryDefault, media: t.bgSummaryMedia, diy: t.bgSummaryDiy, preset: t.bgSummaryPreset })[prefs.background.mode]
       : `${t.surfaceAcrylic} · ${transparencyPct}%`;
 
   return (
@@ -196,7 +196,7 @@ export function SettingsAppearanceSection({
         <SettingsSwitchRow
           icon={<IconMoon size={15} />}
           title={isMobile ? t.rowPureBlack : (isEn ? 'Pure Black Dark Mode (OLED)' : '纯黑深色背景 (OLED)')}
-          detail={isMobile ? t.rowPureBlackDetail : (isEn ? 'Use true #000000 canvas in Dark Mode when Blank Canvas is selected' : '深色模式搭配纯净空白画布时启用纯黑底色')}
+          detail={t.rowPureBlackDetail}
           checked={prefs.pureBlack}
           onChange={(on) => {
             updateUiPrefs((p) => ({ ...p, pureBlack: on }));
@@ -211,7 +211,7 @@ export function SettingsAppearanceSection({
         <SettingsNavRow
           icon={<IconSpark size={15} />}
           title={t.bgSheetTitle}
-          detail={isEn ? 'Custom wallpaper, solid/dynamic canvas, transparency and veil sliders' : '自定义壁纸、纯色或动态画布，自由调节通透度与遮罩'}
+          detail={t.rowBackgroundDetail}
           value={bgValueSummary}
           onClick={() => setSubView('background')}
         />

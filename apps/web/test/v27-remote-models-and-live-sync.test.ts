@@ -3,14 +3,17 @@
  * welcome-composer AgentHub model/effort/permission controls, and active-session model picker.
  * Author: Tanner
  */
+import { supportedReasoningEffort } from '@osmat/protocol';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
+import { parseSharedComposer } from '../src/lib/agenthubRemoteClient';
+import { syncSessionChoice } from '../src/state/remoteSessionPreferences';
 import { COMPOSER_PERMISSIONS } from '../src/lib/composerPermissions';
 import { ComposerEffortOptions } from '../src/components/ComposerEffortOptions';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
-import { I18nProvider } from '../src/i18n/messages';
+import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import {
   formatRemoteErrorCode,
   parseRunnerHelloData,
@@ -25,9 +28,17 @@ import {
 import {
   formatRemoteModelTriggerLabel,
   resolveRemoteAgentModelOptions,
+  resolveRemoteEffort,
   resolveRunnerRemoteAgents,
+  writeRememberedRemoteAgent,
 } from '../src/lib/agenthubWorkspaceFormat';
-import { mergeHelloRunners, mergeSlimRunnersWithoutFlash, type AgentHubGlobalStore } from '../src/state/agentHubDiff';
+import {
+  composerKey, localComposerDefaults, rememberLocalMode, rememberLocalModel,
+} from '../src/state/composerPreferences';
+import {
+  readRemoteChoice, readWelcomeTarget, rememberedFolderLaunch, rememberRemoteSession, resolveRemoteChoice, restoreRemoteTarget,
+} from '../src/state/useRemoteComposerPreferences';
+import { mergeHelloRunners, mergeSlimRunnersWithoutFlash, stabilizeSessions, type AgentHubGlobalStore } from '../src/state/agentHubDiff';
 import type { OsmatProductStore } from '../src/types/product';
 
 function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo {
@@ -73,6 +84,136 @@ function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo
     ...overrides,
   };
 }
+
+describe('New conversation preferences', () => {
+  const workspacePath = 'ws-demospace-12345678';
+  const scope = { runnerId: 'pc', workspacePath, agent: 'codex' };
+  const catalog = {
+    models: [{ id: 'base', supportedEfforts: ['high'] }, { id: 'chosen', supportedEfforts: ['high'] }],
+    agents: [{ id: 'osmat', available: true }, { id: 'other', available: true }],
+    settings: { defaultModelId: 'base', defaultHarnessMode: 'auto' },
+    hostCapabilities: { workspaceRoot: '/one' },
+    workspaces: [{ path: '/one' }, { path: '/two' }],
+  } as unknown as OsmatProductStore;
+
+  beforeEach(() => {
+    const storage = () => {
+      const data = new Map<string, string>();
+      return { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value) };
+    };
+    vi.stubGlobal('window', { localStorage: storage(), sessionStorage: storage(), location: new URL('http://localhost/') });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('keeps local agent, workspace, model and effort separate from history and project permissions', () => {
+    window.localStorage.setItem(composerKey('workspace'), '/two');
+    window.localStorage.setItem(composerKey('agent'), 'other');
+    rememberLocalModel('other', 'chosen', 'high');
+    rememberLocalMode('other', '/two', 'pi-sovereign', 'auto');
+    expect(localComposerDefaults(catalog)).toMatchObject({
+      workspacePath: '/two', agentId: 'other', modelId: 'chosen', effort: 'high', harnessMode: 'pi-sovereign',
+    });
+    expect(localComposerDefaults(catalog, 'other', '/one').harnessMode).toBe('auto');
+    expect(localComposerDefaults(catalog, 'osmat')).toMatchObject({ modelId: 'base', effort: '', harnessMode: 'auto' });
+    expect(localComposerDefaults({ ...catalog, models: catalog.models.slice(0, 1) })).toMatchObject({ modelId: 'base', effort: '' });
+  });
+
+  it('discards unknown permissions and invalid saved modes without changing the project default', () => {
+    window.localStorage.setItem(composerKey('mode', 'osmat', '/one'), 'legacy-mode');
+    window.localStorage.setItem(composerKey('profile', 'osmat', '/one'), 'legacy-profile');
+    window.localStorage.setItem(composerKey('permission', scope.runnerId, scope.agent, workspacePath), 'legacy-permission');
+    expect(localComposerDefaults({ ...catalog, settings: { ...catalog.settings, defaultHarnessMode: 'omo-guarded' } }))
+      .toMatchObject({ harnessMode: 'omo-guarded', strengthProfile: 'auto' });
+    expect(readRemoteChoice(scope).permissionMode).toBe('auto');
+  });
+
+  it('keeps the welcome draft on its selected agent before workstation discovery and after a preference change', () => {
+    const target = { runnerId: scope.runnerId, runnerName: 'PC', workspacePath, label: 'Project', agentType: 'codex' };
+    window.localStorage.setItem(composerKey('target'), JSON.stringify(target));
+    writeRememberedRemoteAgent(target.runnerId, 'claude_code');
+    expect(readWelcomeTarget()).toEqual(target);
+    expect(restoreRemoteTarget([makeRunner({ id: target.runnerId })], true)?.agentType).toBe(target.agentType);
+    window.localStorage.setItem(composerKey('target'), 'null');
+    expect(readWelcomeTarget()).toBeUndefined();
+  });
+
+  it('drops the steering capability when the workstation no longer advertises it', () => {
+    const modern = makeRunner({ codexTurnSteer: true });
+    const old = { ...modern, codexTurnSteer: false, hasFullDiscovery: false };
+    expect(mergeSlimRunnersWithoutFlash([modern], [old])[0]?.codexTurnSteer).toBe(false);
+    expect(mergeHelloRunners([modern], new Map([[modern.id, old]]))[0]?.codexTurnSteer).toBe(false);
+  });
+
+  it('restores a verified workstation target and never transfers permission to another project', () => {
+    const runner = makeRunner({ id: scope.runnerId, models: { agents: { codex: [
+      { id: 'next', displayName: 'Next', reasoningEfforts: ['unlisted'] },
+    ] } } });
+    writeRememberedRemoteAgent(runner.id, scope.agent);
+    window.localStorage.setItem(composerKey('target'), JSON.stringify(scope));
+    window.localStorage.setItem(composerKey('remote', runner.id, scope.agent), JSON.stringify({ model: 'next', effort: 'unlisted' }));
+    window.localStorage.setItem(composerKey('permission', runner.id, scope.agent, workspacePath), 'auto');
+    expect(restoreRemoteTarget([runner], true)).toMatchObject({ runnerId: 'pc', workspacePath, agentType: 'codex' });
+    const temporarilyUnavailable = { ...runner, availableAgents: runner.availableAgents!.map(agent =>
+      agent.id === 'codex' ? { ...agent, available: false, launchable: false } : agent) };
+    expect(restoreRemoteTarget([temporarilyUnavailable], true)?.agentType).toBe('codex');
+    expect(rememberedFolderLaunch(temporarilyUnavailable, workspacePath)).toBeUndefined();
+    expect(restoreRemoteTarget([{ ...runner, online: false }], true)).toBeNull();
+    expect(restoreRemoteTarget([{ ...runner, workspaces: [] }], true)).toBeNull();
+    expect(rememberedFolderLaunch(runner, workspacePath)).toEqual({
+      agentType: 'codex', model: 'next', effort: 'unlisted', permissionMode: 'auto',
+    });
+    expect(rememberedFolderLaunch(runner, 'different')?.permissionMode).toBe('bypassPermissions');
+    expect(rememberedFolderLaunch({ ...runner, id: 'different' }, workspacePath)).toBeUndefined();
+    expect(readRemoteChoice({ ...scope, agent: 'claude_code' })).toMatchObject({ model: '', effort: '', permissionMode: 'bypassPermissions' });
+    rememberRemoteSession('pc', 'new', readRemoteChoice(scope));
+    expect(readRemoteChoice({ ...scope, hubSessionId: 'new' }).effort).toBe('unlisted');
+    expect(readRemoteChoice({ ...scope, hubSessionId: 'old' })).toMatchObject({ model: '', effort: '', permissionMode: 'auto' });
+  });
+
+  it('restores a session after restart and merges only the edited field with a newer remote setting', async () => {
+    const shared = { revision: 4, permissionMode: 'auto' as const, model: 'next', effort: 'low' };
+    const session = { runnerId: 'pc', hubSessionId: 'hub', agent: 'codex', workspacePath: '/repo', composer: shared };
+    const patch = { effort: 'high' };
+    rememberRemoteSession('pc', 'hub', { ...readRemoteChoice(session), ...patch }, patch);
+    const updated = { ...shared, model: 'another', revision: 5 };
+    expect(readRemoteChoice({ ...session, composer: updated })).toMatchObject({ ...patch, model: 'another', permissionMode: 'auto' });
+    const fetch = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(
+      Response.json({ composer: { ...updated, ...patch, revision: 6 } }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const failed = vi.fn();
+    await syncSessionChoice({ ...session, composer: undefined }, failed);
+    expect(fetch).not.toHaveBeenCalled();
+    await syncSessionChoice(session, failed);
+    expect(failed).toHaveBeenCalledTimes(1);
+    await syncSessionChoice(session);
+    await syncSessionChoice(session);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetch.mock.calls[1]![1].body)).toEqual(patch);
+    expect(readRemoteChoice(session)).toMatchObject({ model: 'another', effort: 'high', permissionMode: 'auto' });
+    expect(readRemoteChoice({ ...session, composer: undefined })).toMatchObject({ model: 'another', effort: 'high' });
+    expect(readRemoteChoice({ ...session, runnerId: 'other', composer: null }).effort).toBe('');
+    expect(readRemoteChoice({ ...session, hubSessionId: 'other', composer: null }).effort).toBe('');
+  });
+
+  it('propagates preference-only revisions and ignores unknown permission modes and unrelated fields', () => {
+    const composer = parseSharedComposer({ revision: 1, effort: 'high', permissionMode: 'other', draft: 'private' });
+    expect(composer).toEqual({ revision: 1, effort: 'high' });
+    const first = { runnerId: 'pc', hubSessionId: 'hub', composer } as RemoteSessionInfo;
+    const next = { ...first, composer: { revision: 2, effort: 'medium' } };
+    expect(stabilizeSessions([first], [next])[0]).toBe(next);
+    expect(stabilizeSessions([first], [{ ...first, composer: { ...composer! } }])[0]).toBe(first);
+  });
+
+  it('rejects stale models and efforts, retaining explicitly typed model IDs', () => {
+    const choice = { model: 'gone', effort: 'high', permissionMode: 'auto' as const };
+    const options = [{ id: 'base', displayName: 'Base', isDefault: true, reasoningEfforts: ['high'] }];
+    expect(resolveRemoteChoice(choice, options)).toMatchObject({ selectedModel: '', effectiveEffort: '' });
+    expect(resolveRemoteChoice({ ...choice, custom: true }, options)).toMatchObject({ selectedModel: 'gone', effectiveEffort: '' });
+    expect(resolveRemoteChoice({ ...choice, model: '', effort: 'gone' }, options).effectiveEffort).toBe('');
+    expect(resolveRemoteChoice({ ...choice, model: '' }, options).effectiveEffort).toBe('high');
+  });
+});
 
 describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
   it('parses hello.models and preserves catalog across slim & hello merges', () => {
@@ -137,9 +278,107 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(osmatOpts.map((o) => o.id)).toEqual(['', 'anthropic/claude-opus-4-6']);
     expect(formatRemoteModelTriggerLabel('gpt-5.4', codexOpts)).toBe('GPT-5.4');
     expect(formatRemoteModelTriggerLabel('', codexOpts, 'o3')).toBe('o3');
-    const efforts = renderToStaticMarkup(createElement(ComposerEffortOptions, { value: '', isEn: false, onSelect: () => {} }));
-    expect(efforts.match(/role="radio"/g)).toHaveLength(5);
     expect(COMPOSER_PERMISSIONS.map((option) => option.id)).toEqual(['auto', 'bypassPermissions']);
+  });
+
+  it('keeps the model’s effort order and discards stale selections', () => {
+    const props = { modelLabel: 'GPT-5.4', isEn: false, onOpenModel: () => {}, onSelect: () => {} };
+    const slider = renderToStaticMarkup(createElement(ComposerEffortOptions, {
+      ...props, value: 'high', supported: ['low', 'high', 'xhigh'],
+    }));
+    expect(slider).toContain('type="range"');
+    expect(slider).toContain('max="3"');
+    expect(slider).toContain('value="2"');
+    expect(slider).toContain('aria-valuetext="深入"');
+    expect(slider).toContain('--effort-orbit:0');
+    const persistent = renderToStaticMarkup(createElement(ComposerEffortOptions, {
+      ...props, value: 'persistent', supported: ['low', 'high', 'persistent'],
+    }));
+    expect(persistent).toContain('--effort-orbit:1');
+    expect(persistent).toContain('--effort-progress:100%');
+    expect(slider).toContain('切换模型 · GPT-5.4');
+    const switched = renderToStaticMarkup(createElement(ComposerEffortOptions, {
+      ...props, value: 'high', supported: ['low'], isEn: true,
+    }));
+    expect(switched).toContain('aria-valuetext="Default"');
+    expect(switched).toContain('value="0"');
+    const fixed = renderToStaticMarkup(createElement(ComposerEffortOptions, { ...props, value: '', supported: [] }));
+    expect(fixed).not.toContain('type="range"');
+    expect(fixed).toContain('切换模型 · GPT-5.4');
+    expect(fixed).toContain(MESSAGES.zh.effortFixed);
+    const unknown = renderToStaticMarkup(createElement(ComposerEffortOptions, { ...props, value: 'high', supported: undefined }));
+    expect(unknown).not.toContain('type="range"');
+    expect(unknown).toContain(MESSAGES.zh.effortMissing);
+    expect(supportedReasoningEffort('high', undefined)).toBe('');
+    expect(supportedReasoningEffort('high', ['low'])).toBe('');
+  });
+
+  it('keeps distinct labels for default, off and all simultaneous advanced levels in both languages', () => {
+    const supported = ['none', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'custom'];
+    const render = (value: string, isEn = false) => renderToStaticMarkup(createElement(ComposerEffortOptions, {
+      value, supported, modelLabel: 'Test', isEn, onOpenModel: () => {}, onSelect: () => {},
+    }));
+    expect(render('')).toContain('aria-valuetext="默认"');
+    expect(render('none')).toContain('aria-valuetext="关闭"');
+    expect(render('persistent')).toContain('aria-valuetext="持续"');
+    expect(render('persistent', true)).toContain('aria-valuetext="Persistent"');
+    expect(render('custom')).toContain('aria-valuetext="custom"');
+    expect(Object.keys(MESSAGES.en.effortLevels)).toEqual(Object.keys(MESSAGES.zh.effortLevels));
+    for (const locale of ['zh', 'en'] as const) {
+      const labels = Object.values(MESSAGES[locale].effortLevels).map(([label]) => label);
+      expect(new Set(labels).size).toBe(labels.length);
+    }
+  });
+
+  it.each(['codex', 'claude_code', 'another_engine'])('uses only reported %s efforts, including on the default model', agent => {
+    const levels = ['none', 'low', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'custom'];
+    const parsed = parseRunnerHelloData({ models: { agents: { [agent]: [
+      { id: 'first', displayName: 'First', supported_reasoning_levels: [{ effort: 'low' }] },
+      { id: 'main', displayName: 'Primary' },
+      { id: 'MAIN', isDefault: true, supportedReasoningEfforts: [
+        ...levels.map(reasoningEffort => ({ reasoningEffort })), 'high', '', null, {}, 'default', 'bad value',
+      ] },
+      { id: 'fixed', supported_reasoning_levels: [] },
+      { id: 'FIXED', supportedReasoningEfforts: ['high'] },
+      { id: 'unknown', supports_reasoning: true },
+    ] } } });
+    const runner = makeRunner({ models: parsed.models, candidates: [] });
+    const options = resolveRemoteAgentModelOptions(runner, agent);
+    expect(options.map(option => option.id)).toEqual(['', 'first', 'main', 'fixed', 'unknown']);
+    expect(options[0]).toMatchObject({ id: '', displayName: '默认模型' });
+    expect(formatRemoteModelTriggerLabel('', options)).toBe('Primary');
+    expect(options[2]).toMatchObject({ isDefault: true, reasoningEfforts: levels });
+    expect(options[3]?.reasoningEfforts).toEqual([]);
+    for (const level of levels) {
+      expect(resolveRemoteEffort(runner, agent, '', level)).toBe(level);
+      expect(resolveRemoteEffort(runner, agent, 'MAIN', level)).toBe(level);
+    }
+    for (const model of ['first', 'fixed', 'unknown', 'absent']) {
+      expect(resolveRemoteEffort(runner, agent, model, 'max')).toBe('');
+    }
+    expect(resolveRemoteEffort(runner, agent, 'first', 'low')).toBe('low');
+    expect(resolveRemoteEffort(runner, agent, 'main', 'medium')).toBe('');
+    expect(resolveRemoteEffort(runner, agent, 'main', '')).toBe('');
+    expect(resolveRemoteEffort(runner, agent, 'main', 'default')).toBe('');
+  });
+
+  it('tracks default model changes without guessing from list order or another engine', () => {
+    const runnerFor = (id: string) => makeRunner({
+      models: parseRunnerHelloData({ models: { agents: { codex: [
+        { id: 'a', is_default: id === 'a', supported_reasoning_levels: ['low'] },
+        { id: 'b', is_default: id === 'b', supported_reasoning_levels: ['high'] },
+      ] }, data: [{ id: 'a', supported_reasoning_levels: ['max'] }] } }).models,
+    });
+    const original = runnerFor('a');
+    const next = runnerFor('b');
+    const [updated] = mergeHelloRunners([original], new Map([[next.id, next]]));
+    expect(resolveRemoteEffort(original, 'codex', '', 'low')).toBe('low');
+    expect(resolveRemoteEffort(updated, 'codex', '', 'low')).toBe('');
+    expect(resolveRemoteEffort(updated, 'codex', undefined, 'high')).toBe('high');
+    expect(resolveRemoteEffort(runnerFor(''), 'codex', '', 'low')).toBe('');
+    expect(resolveRemoteEffort(updated, 'claude_code', 'a', 'low')).toBe('');
+    expect(resolveRemoteEffort(updated, 'unknown', 'a', 'low')).toBe('');
+    expect(resolveRemoteEffort(updated, 'codex', 'a', 'max')).toBe('');
   });
 
   it('renders model, effort, and permission pickers alongside AgentHub agent selector on welcome composer', () => {
@@ -237,7 +476,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       ),
     );
 
-    expect(html).toContain('选择 AgentHub 启动引擎');
+    expect(html).toContain('选择 Agent');
     expect(html).toContain('选择 AgentHub 模型');
     expect(html).toContain('默认模型');
     expect(html).toContain('思考强度');

@@ -7,14 +7,17 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayClient } from './agenthub-client.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
+import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
@@ -51,6 +54,8 @@ async function resolveLiveOsmatModels(ctx: AgentHubRouteContext): Promise<Array<
         name: m.id,
         display_name: m.displayName || m.id,
         context_window: m.contextWindow,
+        is_default: m.id === settings.defaultModelId,
+        supported_reasoning_levels: m.supportedEfforts,
       }));
     }
   } catch { /* fall through */ }
@@ -694,7 +699,15 @@ export async function handleEmbeddedAgentHubRoute(
         proxied.body,
         osmatModels,
       );
-      sendJson(res, enriched.status, enriched.body);
+      const binding = runnerSidecar.hasConfirmedBindingFor(agentHubClient.getStatusSummary().baseUrl);
+      const local = (binding.bound && binding.deviceId === targetRunnerId) || await localDirect.matchesLocalRunnerId(targetRunnerId);
+      const body = local && enriched.status === 200 ? withLocalClaudeEfforts(
+        enriched.body,
+        readJsonFileSafe(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')),
+        resolveEffectiveUpstreamBase(ctx.productStore.getSettings().upstreamBaseUrl || ctx.magpieUrl),
+        osmatModels,
+      ) : enriched.body;
+      sendJson(res, enriched.status, body);
       return true;
     }
 
@@ -761,7 +774,8 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
-      const body = await readJsonBody(req);
+      const queueRequest = method === 'POST' && /^\/v3\/remote\/sessions\/[^/]+\/[^/]+\/queue$/.test(safePath);
+      const body = await readJsonBody(req, 30_000, queueRequest ? 10 * 1024 * 1024 : undefined);
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`, body);
       sendJson(res, proxied.status, proxied.body);
       return true;

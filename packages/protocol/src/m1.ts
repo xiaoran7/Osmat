@@ -8,6 +8,7 @@ import type {
   DeclarativeMemoryStorePort,
   ExtendedHostToolHandlers,
   FileCheckpointRecord,
+  ModelStrengthProfile,
   ProductHostCapabilities,
   PromptCachePort,
   RunStreamSseEvent,
@@ -308,7 +309,7 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   skillsRegistry?: SkillsRegistryPort;
   initialSkills?: SkillDocument[];
   initialTodos?: TodoChecklistItem[];
-  strengthProfile?: 'auto' | 'strong-pi' | 'weak-omo';
+  strengthProfile?: ModelStrengthProfile;
   tieredTools?: boolean;
   extraTools?: WireToolSchema[];
   extraToolExecutor?: (call: WireToolCall) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;

@@ -42,6 +42,7 @@ import {
   registerOverlayBackHandler,
 } from './Primitives';
 import { SettingsCrossDevicePanel } from './SettingsCrossDevicePanel';
+import { ClientUpdateRow } from './ClientUpdateRow';
 
 const MagpieTelemetrySheet = lazy(() =>
   import('./MagpieTelemetrySheet').then((m) => ({ default: m.MagpieTelemetrySheet })),
@@ -96,6 +97,7 @@ export function SettingsPluginsPanel({
   const [subView, setSubView] = useState<PluginSubView>(() =>
     isAndroidHost && initialSubView === 'runner' ? 'root' : (initialSubView ?? 'root'),
   );
+  const [runnerParent, setRunnerParent] = useState<PluginSubView>('root');
 
   useEffect(() => {
     if (!settingsOpen && subView !== 'root') {
@@ -105,6 +107,7 @@ export function SettingsPluginsPanel({
 
   useEffect(() => {
     if (initialSubView && initialSubViewSeq > 0) {
+      setRunnerParent('root');
       setSubView(isAndroidHost && initialSubView === 'runner' ? 'root' : initialSubView);
     }
   }, [initialSubView, initialSubViewSeq, isAndroidHost]);
@@ -118,9 +121,9 @@ export function SettingsPluginsPanel({
   useEffect(() => {
     if (!settingsOpen || subView === 'root') return;
     return registerOverlayBackHandler(() => {
-      setSubView((prev) => (prev === 'magpie-telemetry' ? 'magpie' : 'root'));
+      setSubView(subView === 'magpie-telemetry' ? 'magpie' : subView === 'runner' ? runnerParent : 'root');
     });
-  }, [settingsOpen, subView]);
+  }, [settingsOpen, subView, runnerParent]);
 
   if (subView === 'host-status') {
     return (
@@ -137,7 +140,7 @@ export function SettingsPluginsPanel({
           agentHub={agentHub}
           remoteDesktop={remoteDesktop}
           variant="spacious"
-          onOpenAgentHubRunner={!isAndroidHost ? () => setSubView('runner') : undefined}
+          onOpenAgentHubRunner={!isAndroidHost ? () => { setRunnerParent('host-status'); setSubView('runner'); } : undefined}
         />
       </div>
     );
@@ -160,9 +163,9 @@ export function SettingsPluginsPanel({
     return (
       <div className="settings-pane-stack">
         <div className="settings-sub-back-bar">
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => setSubView('root')}>
+          <button type="button" className="btn btn-compact btn-subtle" onClick={() => setSubView(runnerParent)}>
             <IconArrowLeft size={14} />
-            <span>{isEn ? 'Back to Plugins' : '返回插件与工作站'}</span>
+            <span>{runnerParent === 'host-status' ? (isEn ? 'Back to status' : '返回工作站状态') : (isEn ? 'Back to Plugins' : '返回插件与工作站')}</span>
           </button>
           <strong>{isEn ? 'Integrated Runner (osmat-runner)' : '本机执行器 (osmat-runner)'}</strong>
         </div>
@@ -278,7 +281,7 @@ export function SettingsPluginsPanel({
             title={isEn ? 'Integrated Runner (osmat-runner)' : '本机执行器 (osmat-runner)'}
             detail={isEn ? 'Reuses AgentHub login to host sessions, remote control and telemetry' : '复用 AgentHub 账号，一体化托管工作站会话、远程操控与遥测'}
             value={isEn ? 'Integrated' : '内置随启'}
-            onClick={() => setSubView('runner')}
+            onClick={() => { setRunnerParent('root'); setSubView('runner'); }}
           />
         ) : null}
         {!isAndroidHost && updateUiPrefs ? <SettingsDivider /> : null}
@@ -528,7 +531,7 @@ export function SettingsSystemPanel({
           value={store.osmatHome?.rootDir || '~/.Osmat'}
         />
         <SettingsDivider />
-        <SettingsInfoRow title={t.rowVersion} value={`Osmat v${store.serverVersion || '2.8.5'}`} />
+        <ClientUpdateRow isEn={isEn} />
       </SettingsSection>
     </div>
   );

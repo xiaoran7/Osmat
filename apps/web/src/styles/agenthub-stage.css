@@ -394,23 +394,7 @@
   color: var(--remote-secondary);
 }
 
-.ah-timeline-list {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.ah-turn-group {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  width: 100%;
-  flex-shrink: 0;
-}
 .ah-turn-group > .remote-live-progress { margin: 0; }
-.ah-turn-group.is-stage-active {
-  min-height: var(--chat-stage-min-h, 0px);
-  overflow-anchor: none;
-}
 .ah-msg-row.is-settled-turn {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 6lh;
@@ -432,18 +416,7 @@
   width: 100%;
   max-width: min(85%, 640px);
 }
-.ah-user-bubble {
-  max-width: min(85%, 640px);
-  padding: 12px 16px;
-  border-radius: 16px 16px 4px 16px;
-  background: var(--cds-clay-soft);
-  border: 1px solid rgba(38, 120, 97, 0.22);
-  color: var(--remote-ink);
-  font-size: 15px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
+.ah-user-text { white-space: pre-wrap; }
 .ah-msg-row.is-assistant {
   display: flex;
   flex-direction: column;
@@ -455,18 +428,9 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 0.8125rem;
   color: var(--remote-secondary);
 }
-.ah-assistant-host {
-  color: var(--remote-muted);
-}
-.ah-assistant-body {
-  font-size: 15px;
-  line-height: 1.68;
-  color: var(--remote-ink);
-}
-
 .ah-tool-card {
   border-radius: 12px;
   border: 1px solid var(--remote-line);
@@ -515,7 +479,7 @@
   border-radius: 9px;
   background: var(--remote-bg);
   border: 1px solid var(--remote-line);
-  font-size: 12.5px;
+  font-size: 0.84375rem;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -1,37 +1,175 @@
 /**
  * Osmat v2.6.3 — App-Level Notification & Desktop Alert Side-Effect Hook (`useAppNotifications.ts`).
- * Dispatches approval & reply completion alerts for local sessions and AgentHub workstations,
- * and bridges Tauri desktop alerts (`osmat-desktop-alert`) into the in-app toast queue.
+ * Dispatches approval & reply completion alerts for local sessions and AgentHub workstations.
  * Author: Tanner
  */
 import { useEffect, useRef } from 'react';
 import type { OsmatLocale } from '../i18n/messages';
+import type { RemoteSessionInfo } from '../lib/agenthubRemoteFold';
+import { getAgentBrandMeta, isLiveWaitingExecutionState, isRemoteSessionRunning, isTerminalExecutionState } from '../lib/agenthubSessionTree';
+import { collectCurrentTurnTools, extractLivePlanSteps, overlayToolLabel, resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
+import { androidWorkBridge } from './notificationsBridge';
+import { approvalKey } from './useVisibleApprovals';
+import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import type { OsmatNotificationPrefs } from './uiPreferences';
 import { dispatchOsmatNotification } from './uiPreferences';
 import type { AgentHubGlobalStore } from './useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
+
+export function remoteWorkState(session: RemoteSessionInfo): string {
+  if (!session.online) return 'workstation_offline';
+  if (isRemoteSessionRunning(session)) return 'running';
+  const state = session.executionState.trim().toLowerCase();
+  if (isLiveWaitingExecutionState(state)) return state.endsWith('_input') ? 'waiting_input' : 'waiting';
+  return state === 'idle' || isTerminalExecutionState(state) ? state : 'unknown';
+}
+
+type WorkStore = Pick<AgentHubGlobalStore, 'configured' | 'fromCache' | 'sessions' | 'activeSession' | 'activeItems' |
+  'activePlanSteps' | 'runners'> & Partial<Pick<AgentHubGlobalStore, 'allPendingApprovals'>>;
+
+const VISIBLE_STEPS = 4;
+
+function currentProgress(store: WorkStore, turnId: string, showTools: boolean, isEn: boolean) {
+  const { activeItems } = store;
+  const lastUser = activeItems.findLastIndex(item => item.kind === 'user');
+  const turn = activeItems.slice(lastUser + 1).filter(item => !turnId || !item.turnId || item.turnId === turnId);
+  const last = turn.at(-1);
+  const replying = last?.kind === 'assistant' && last.phase !== 'commentary' && last.text.trim();
+  const step = replying ? (isEn ? 'Replying' : '正在回复') : '';
+  const userTurn = activeItems[lastUser]?.turnId;
+  if (turnId && userTurn && turnId !== userTurn && !turn.some(item => item.turnId === turnId)) return {};
+  const plan = extractLivePlanSteps(showTools ? turn : [], store.activePlanSteps, true);
+  if (plan.length) {
+    const active = plan.findIndex(entry => entry.status === 'in_progress');
+    const focus = active >= 0 ? active : plan.findIndex(entry => entry.status === 'pending');
+    const from = Math.max(0, Math.min(focus < 0 ? plan.length : focus - 1, plan.length - VISIBLE_STEPS));
+    return {
+      step: plan[active]?.step ?? step,
+      completedSteps: plan.filter(entry => entry.status === 'completed').length,
+      totalSteps: plan.length,
+      steps: plan.slice(from, from + VISIBLE_STEPS).map((entry, index) => ({
+        id: String(from + index), label: entry.step, status: entry.status === 'in_progress' ? 'running' : entry.status,
+      })),
+    };
+  }
+  if (!showTools) return { step };
+  const tools = collectCurrentTurnTools(turn);
+  const current = tools.findLast(item => item.status === 'running' && !item.background);
+  return {
+    step: current ? overlayToolLabel(current.title, isEn) : step,
+    steps: tools.slice(-VISIBLE_STEPS).map((item, index) => ({
+      id: String(index), label: overlayToolLabel(item.title, isEn).replace(/^正在/, ''), status: item.status ?? 'unknown',
+    })),
+  };
+}
+
+interface TrackedWork {
+  notifyOnFinish: boolean;
+  runnerId: string;
+  hubSessionId: string;
+  desktopSessionId: string;
+  turnId: string;
+  startedAtMs: number;
+  state: string;
+  title: string;
+  deviceName: string;
+  agent: string;
+  activityAtMs: number;
+  progress: ReturnType<typeof currentProgress>;
+}
+
+export function syncAndroidWork(
+  agentHub: WorkStore,
+  tracked: Map<string, TrackedWork>,
+  send: (update: string) => void,
+  showTools = true,
+  isEn = false,
+  showAll = false,
+): void {
+  if (!agentHub.configured) {
+    if (tracked.size) send(JSON.stringify({ reset: true }));
+    tracked.clear();
+    return;
+  }
+  if (agentHub.fromCache) return;
+  const active = agentHub.activeSession;
+  const missing = new Set(tracked.keys());
+  for (const session of agentHub.sessions) {
+    const { runnerId, hubSessionId, title } = session;
+    const selected = runnerId === active?.runnerId && hubSessionId === active.hubSessionId;
+    const key = `ah:${runnerId}::${hubSessionId}`;
+    missing.delete(key);
+    const previous = tracked.get(key);
+    const pending = agentHub.allPendingApprovals?.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId &&
+      item.hostGeneration && item.hostGeneration === session.hostGeneration && item.turnId && item.turnId === session.currentTurnId);
+    if (!selected && !previous && !pending && !showAll) continue;
+    const approval = pending && pending.decision?.status !== 'pending' ? {
+      id: pending.approvalId, turnId: pending.turnId, generation: pending.hostGeneration,
+      tool: pending.toolName, reason: pending.description, target: pending.commandPreview || pending.path,
+      risk: pending.riskLevel, canApprove: pending.canApprove !== false, canDecline: pending.canDecline !== false,
+    } : undefined;
+    const state = pending && session.online ? 'waiting' : remoteWorkState(session);
+    const live = state === 'running' || state === 'waiting' || state === 'waiting_input';
+    const desktopSessionId = (live ? session.desktopSessionId : previous?.desktopSessionId) ?? '';
+    const turnId = desktopSessionId ? '' : session.currentTurnId || previous?.turnId || '';
+    if (!live && (state === 'idle' || isTerminalExecutionState(state))) {
+      resolveAnchoredRemoteTurnStart(key, turnId, false, session.lastActivityAtMs);
+      if (previous) send(JSON.stringify({ runnerId, hubSessionId, turnId, state }));
+      tracked.delete(key);
+      continue;
+    }
+    if (!previous && !live) continue;
+    const start = !previous || Boolean(live && ((turnId && previous.turnId && turnId !== previous.turnId) ||
+      (desktopSessionId && previous.turnId)));
+    const startedAtMs = start
+      ? resolveAnchoredRemoteTurnStart(key, turnId, true, session.lastActivityAtMs)!
+      : previous.startedAtMs;
+    const deviceName = agentHub.runners.find(runner => runner.id === runnerId)?.deviceName ?? previous?.deviceName ?? '';
+    const agent = session.agent && session.agent !== 'unknown' && session.agent !== 'agent' ? getAgentBrandMeta(session.agent).label : '';
+    const activityAtMs = session.lastActivityAtMs ?? 0;
+    const keepProgress = previous && !start && showTools && activityAtMs <= previous.activityAtMs;
+    const progress = selected && live ? currentProgress(agentHub, turnId, showTools, isEn)
+      : keepProgress ? previous.progress : {};
+    const notifyOnFinish = selected || !!pending || (!start && previous?.notifyOnFinish === true);
+    const sessionInfo = { runnerId, hubSessionId, desktopSessionId, turnId, startedAtMs, state, title, deviceName, agent, activityAtMs, approval, notifyOnFinish };
+    const update = { ...sessionInfo, progress };
+    if (previous && JSON.stringify(previous) === JSON.stringify(update)) continue;
+    tracked.set(key, update);
+    send(JSON.stringify({ ...sessionInfo, ...progress, start }));
+  }
+  for (const key of missing) {
+    const { runnerId, hubSessionId, turnId } = tracked.get(key)!;
+    resolveAnchoredRemoteTurnStart(key, turnId, false, null);
+    send(JSON.stringify({ runnerId, hubSessionId, turnId, state: 'stopped' }));
+    tracked.delete(key);
+  }
+}
 
 export function useAppNotifications(params: {
   store: OsmatProductStore;
   agentHub: AgentHubGlobalStore;
   locale: OsmatLocale;
   notifications: OsmatNotificationPrefs;
+  showToolActivity: boolean;
   onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
 }): void {
-  const { store, agentHub, locale, notifications, onOpenRemoteSession } = params;
-  const pushToastRef = useRef(store.pushToast);
-  pushToastRef.current = store.pushToast;
-
-  // Surface Tauri desktop alerts cleanly via in-app toast without browser permission blocks
+  const { store, agentHub, locale, notifications, showToolActivity, onOpenRemoteSession } = params;
+  const nativeTaskAlerts = store.connectionMode === 'android-standalone' && !!androidWorkBridge()?.setTaskAlerts;
+  const trackedWork = useRef(new Map<string, TrackedWork>());
   useEffect(() => {
-    const onDesktopAlert = (evt: Event) => {
-      const detail = (evt as CustomEvent<{ title?: string; body?: string }>).detail;
-      const msg = [detail?.title, detail?.body].filter(Boolean).join(' · ');
-      if (msg) pushToastRef.current(msg);
-    };
-    window.addEventListener('osmat-desktop-alert', onDesktopAlert);
-    return () => window.removeEventListener('osmat-desktop-alert', onDesktopAlert);
-  }, []);
+    androidWorkBridge()?.setTaskAlerts?.(notifications.enabled !== false, notifications.notifyReplies, notifications.notifyApprovals);
+  }, [notifications.enabled, notifications.notifyReplies, notifications.notifyApprovals]);
+
+  useEffect(() => {
+    androidWorkBridge()?.setOverlayToolActivity?.(showToolActivity);
+  }, [showToolActivity]);
+
+  useEffect(() => {
+    const bridge = androidWorkBridge();
+    if (bridge?.syncRemoteWork) syncAndroidWork(agentHub, trackedWork.current, update => bridge.syncRemoteWork!(update),
+      showToolActivity, locale === 'en', bridge.isWorkOverlayEnabled?.() === true);
+  }, [agentHub.configured, agentHub.fromCache, agentHub.sessions, agentHub.activeSession, agentHub.activeItems,
+    agentHub.activePlanSteps, agentHub.runners, agentHub.allPendingApprovals, showToolActivity, locale]);
 
   // Local Pending Approval Notification
   const prevApprovalIdRef = useRef<string | null>(null);
@@ -42,33 +180,39 @@ export function useAppNotifications(params: {
         locale === 'en' ? `Approval Needed: ${cur.toolName}` : `等待确认：${cur.toolName}`,
         cur.detail || cur.title,
         notifications,
+        false,
+        undefined,
+        nativeTaskAlerts,
       );
     }
     prevApprovalIdRef.current = cur?.id ?? null;
-  }, [store.pendingApproval, locale, notifications]);
+  }, [store.pendingApproval, locale, notifications, nativeTaskAlerts]);
 
   // Global AgentHub Remote Approval OS Notifications
   const seenRemoteApprovalsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const activeIds = new Set(agentHub.allPendingApprovals.map((a) => a.approvalId));
+    const activeIds = new Set(agentHub.allPendingApprovals.map(approvalKey));
     for (const id of Array.from(seenRemoteApprovalsRef.current)) {
       if (!activeIds.has(id)) seenRemoteApprovalsRef.current.delete(id);
     }
     if (!notifications.notifyApprovals) return;
     for (const app of agentHub.allPendingApprovals) {
-      if (seenRemoteApprovalsRef.current.has(app.approvalId)) continue;
-      seenRemoteApprovalsRef.current.add(app.approvalId);
+      const key = approvalKey(app);
+      if (seenRemoteApprovalsRef.current.has(key) || app.decision?.status === 'pending') continue;
+      seenRemoteApprovalsRef.current.add(key);
+      triggerTactileFeedback('warning');
       void dispatchOsmatNotification(
         locale === 'en'
-          ? `Workstation Approval: ${app.toolName || 'Remote Action'}`
-          : `电脑工作站待审批：${app.toolName || '远端操作'}`,
-        app.commandPreview || app.description || app.sessionTitle || app.runnerId,
-        notifications,
+          ? `Approval needed · ${app.toolName || 'Workstation'}`
+          : `需要确认 · ${app.toolName || '工作站操作'}`,
+        app.description || app.commandPreview || app.sessionTitle || (locale === 'en' ? 'Open conversation' : '打开对话查看详情'),
+        notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(app.runnerId, app.hubSessionId),
+        nativeTaskAlerts && notifications.agentHubFcmEnabled,
       );
     }
-  }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications]);
+  }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
 
   // Reply Completion Notification
   const prevRunRef = useRef<{ runId: string; sessionId: string } | null>(null);
@@ -84,6 +228,9 @@ export function useAppNotifications(params: {
             `Osmat · ${title}`,
             locale === 'en' ? 'Your task reply has finished.' : '智能体已完成本轮任务回复。',
             notifications,
+            false,
+            undefined,
+            nativeTaskAlerts,
           );
         }
       }
@@ -93,5 +240,5 @@ export function useAppNotifications(params: {
     if (curRun) {
       prevRunRef.current = { runId: curRun.runId, sessionId: curRun.sessionId };
     }
-  }, [store.streamingRun, store.lastRunAborted, store.sessions, locale, notifications]);
+  }, [store.streamingRun, store.lastRunAborted, store.sessions, nativeTaskAlerts, locale, notifications]);
 }

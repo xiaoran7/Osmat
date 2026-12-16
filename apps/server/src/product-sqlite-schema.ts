@@ -41,6 +41,7 @@ export interface SessionSummaryRow {
   workspacePath?: string;
   agentId: string;
   strengthProfile: PersistentChatSession['strengthProfile'];
+  effort?: PersistentChatSession['effort'];
   modelId: string;
   harnessMode: PersistentChatSession['harnessMode'];
   executionPlane: PersistentChatSession['executionPlane'];
@@ -142,6 +143,7 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     ...(typeof row.workspace_path === 'string' && row.workspace_path ? { workspacePath: row.workspace_path } : {}),
     agentId: String(row.agent_id ?? 'osmat'),
     strengthProfile: (row.strength_profile as PersistentChatSession['strengthProfile']) || 'auto',
+    effort: (row.effort as PersistentChatSession['effort']) || '',
     modelId: String(row.model_id ?? ''),
     harnessMode: (row.harness_mode as PersistentChatSession['harnessMode']) || 'auto',
     executionPlane: (row.execution_plane as PersistentChatSession['executionPlane']) || 'hybrid-auto',
@@ -193,6 +195,7 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     workspace_path TEXT,
     agent_id TEXT NOT NULL DEFAULT 'osmat',
     strength_profile TEXT NOT NULL DEFAULT 'auto',
+    effort TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT '',
     harness_mode TEXT NOT NULL DEFAULT 'auto',
     execution_plane TEXT NOT NULL DEFAULT 'hybrid-auto',
@@ -268,7 +271,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer === 4) {
+  if (userVer >= 5) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
@@ -277,6 +280,9 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   }
 
   db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
+  if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'effort')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''");
+  }
 
   let ftsMode: 'unicode61' | 'none' = 'none';
   try {
@@ -285,7 +291,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   } catch {
     ftsMode = 'none';
   }
-  db.exec('PRAGMA user_version = 4;');
+  db.exec('PRAGMA user_version = 5;');
   return ftsMode;
 }
 

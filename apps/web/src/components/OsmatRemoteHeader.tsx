@@ -6,7 +6,7 @@
  */
 import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useI18n } from '../i18n/messages';
-import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -77,7 +77,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const lastCompEndRef = useRef<number | null>(null);
   const cancellingRenameRef = useRef<boolean>(false);
 
-  const remoteSession = agentHub?.activeSession ?? null;
+  const remoteSession = primaryStage === 'local' ? agentHub?.activeSession ?? null : null;
   const inDovet = primaryStage === 'dovet' && !remoteSession;
   const inMagpie = primaryStage === 'magpie' && !remoteSession;
   const activeSession = remoteSession || inDovet || inMagpie ? null : store.activeSession;
@@ -162,12 +162,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
     }
   };
 
-  const isRemoteRunning = Boolean(
-    remoteSession &&
-      remoteSession.online &&
-      (/run|work|stream|think|exec/i.test(remoteSession.executionState) ||
-        (remoteSession.desktopActive && !remoteSession.controlConnected)),
-  );
+  const isRemoteRunning = isRemoteSessionRunning(remoteSession);
   const remoteHostName = remoteSession
     ? (agentHub?.activeRunner?.deviceName ||
       agentHub?.runners.find((r) => r.id === remoteSession.runnerId)?.deviceName ||
@@ -309,7 +304,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
               aria-current={inDovet ? 'page' : undefined}
               title={isEn ? 'Dovet Transfer (Alt+3)' : 'Dovet 跨端互传 (Alt+3)'}
               {...intentPreloadHandlers(preloadDovetStage)}
-              onClick={() => onSwitchStage(inDovet ? 'local' : 'dovet', { clearRemote: Boolean(remoteSession) })}
+              onClick={() => onSwitchStage(inDovet ? 'local' : 'dovet')}
             >
               <IconDovet size={16} />
               {dovetPlugin.totalUnread > 0 ? (
@@ -326,7 +321,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
               aria-current={inMagpie ? 'page' : undefined}
               title={isEn ? 'Magpie Gateway Console' : 'Magpie 网关控制台'}
               {...intentPreloadHandlers(preloadMagpieStage)}
-              onClick={() => onSwitchStage(inMagpie ? 'local' : 'magpie', { clearRemote: true })}
+              onClick={() => onSwitchStage(inMagpie ? 'local' : 'magpie')}
             >
               <IconMagpie size={17} />
               {magpiePlugin?.statusline?.ok || store.magpieConnected ? (

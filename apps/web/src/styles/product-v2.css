@@ -117,9 +117,9 @@ dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height
   border-radius: 12px; border: 1px dashed var(--remote-line-strong); background: var(--step-surface-1); color: var(--remote-secondary); font-size: 0.78rem; line-height: 1.56;
 }
 
-.sidebar-filter-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0; padding-top: 8px; border-top: 1px solid var(--remote-line); }
+.sidebar-filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0; padding-top: 8px; border-top: 1px solid var(--remote-line); }
 .sidebar-filter-pills { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 999px; background: var(--well-bg); border: 1px solid var(--remote-line); flex: 1; }
-.sidebar-filter-pill { flex: 1; min-block-size: 28px; padding: 3px 8px; border: 0; border-radius: 999px; background: transparent; color: var(--remote-muted); font-size: 0.78rem; font-weight: 500; cursor: pointer; }
+.sidebar-filter-pill { flex: 1; min-block-size: 28px; padding: 3px 8px; white-space: nowrap; border: 0; border-radius: 999px; background: transparent; color: var(--remote-muted); font-size: 0.78rem; font-weight: 500; cursor: pointer; }
 .sidebar-filter-pill:hover { color: var(--remote-ink); }
 .sidebar-filter-pill.active { background: var(--remote-surface); color: var(--remote-ink); font-weight: 600; box-shadow: var(--cds-shadow-sm); }
 .sidebar-section-heading { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: var(--remote-muted); padding: 4px 6px 2px; }
@@ -257,10 +257,9 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padd
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 .tool-group-pill:hover { background: var(--remote-surface); border-color: var(--remote-line-strong); color: var(--remote-ink); }
-.tool-group-stack { display: flex; flex-direction: column; gap: 7px; padding-left: 10px; border-left: 2px solid var(--remote-line); }
 .tool-bounded-scroll {
   max-height: 260px; overflow-y: auto; padding: 9px 12px; border-radius: 9px; background: var(--well-bg);
-  border: 1px solid var(--well-border); font-family: var(--font-mono); font-size: 0.775rem; line-height: 1.56;
+  border: 1px solid var(--well-border); font-family: var(--font-mono); font-size: 0.84375rem; line-height: 1.56;
   color: var(--well-ink); white-space: pre-wrap; overflow-wrap: break-word;
 }
 .compaction-checkpoint { border-radius: 11px; border: 1px dashed var(--remote-line-strong); background: var(--step-surface-1); overflow: hidden; }
@@ -269,15 +268,8 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padd
   min-block-size: 36px; padding: 4px 12px; font-size: 0.775rem; font-weight: 500; color: var(--remote-secondary); cursor: pointer;
 }
 .compaction-checkpoint > summary::-webkit-details-marker { display: none; }
-.msg-action-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-block-size: 26px; margin-top: 6px; opacity: 0.78; transition: opacity 0.14s ease; }
-.remote-message:hover .msg-action-row, .remote-message:focus-within .msg-action-row { opacity: 1; }
-.msg-action-btn {
-  display: inline-flex; align-items: center; gap: 4px; min-block-size: 26px; padding: 2px 8px; border: 0; border-radius: 6px;
-  background: transparent; color: var(--remote-muted); font-size: 0.75rem; font-weight: 500; cursor: pointer;
-}
-.msg-action-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
 @media (hover: none) {
-  .session-more-btn, .msg-action-row { opacity: 1; }
+  .session-more-btn { opacity: 1; }
 }
 .todo-progress-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 13px; border: 1px solid var(--remote-line); background: var(--remote-surface); box-shadow: var(--cds-shadow-sm); }
 .live-tool-shimmer {
@@ -317,9 +309,6 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padd
   display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; padding: 7px 12px;
   border-radius: 11px; border: 1px solid var(--remote-line); background: var(--step-surface-1); font-size: 0.8rem; color: var(--remote-secondary);
 }
-.composer-steer-btn, .composer-queue-btn { display: inline-flex; align-items: center; gap: 5px; min-block-size: 34px; padding: 4px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; cursor: pointer; }
-.composer-steer-btn { border: 1px solid transparent; background: var(--cds-clay); color: var(--cds-on-clay); }
-.composer-queue-btn { border: 1px solid var(--remote-line-strong); background: var(--remote-surface); color: var(--remote-ink); }
 
 /* Command Palette & Non-Blocking Toast Stack */
 .cmdk-search-row { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--remote-line); }

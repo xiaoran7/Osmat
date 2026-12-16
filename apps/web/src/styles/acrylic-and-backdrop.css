@@ -16,7 +16,7 @@
   }
 }
 
-/* 1. Pure Black OLED Dark Mode & Code Soft-Wrap */
+/* 1. Pure Black OLED Dark Mode */
 :root[data-theme="dark"][data-pure-black="true"] {
   --remote-bg: #000000;
   --remote-sidebar: #060505;
@@ -24,11 +24,6 @@
   --cds-surface-1: #0e0c0b;
   --remote-surface: #110f0d;
   --remote-card: #110f0d;
-}
-
-:root[data-wrap-code="true"] .md-code-card pre:not([data-unwrap="true"]) {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 /* 2. Fixed GPU-Composited Dynamic Backdrop Stage */
@@ -282,7 +277,7 @@
   .remote-main > header,
   .ht-settings-header
 ) {
-  background: linear-gradient(180deg, rgba(12, 16, 26, 0.42) 0%, rgba(12, 16, 26, 0.14) 76%, rgba(12, 16, 26, 0) 100%);
+  background: linear-gradient(180deg, rgba(12, 16, 26, 0.68) 0%, rgba(12, 16, 26, 0.56) 76%, rgba(12, 16, 26, 0) 100%);
   color: #f6faf8;
   text-shadow: 0 1px 4px rgba(8, 12, 22, 0.58);
 }
@@ -290,29 +285,28 @@
   .remote-main > header h1,
   .ht-settings-header,
   .ht-settings-header h1
-),
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-glass-active="true"]) :is(
-  .remote-main > header .remote-icon-btn,
-  .remote-main > header .win-caption-btn,
-  .ht-settings-header .remote-icon-btn,
-  .ht-settings-header .win-caption-btn
 ) {
   color: #f6faf8;
 }
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-glass-active="true"]) :is(
-  .remote-main > header .remote-icon-btn:hover,
-  .ht-settings-header .remote-icon-btn:hover,
-  .remote-main > header .win-caption-btn:hover,
-  .ht-settings-header .win-caption-btn:hover
+:root[data-has-backdrop="true"][data-surface="solid"] :is(
+  .header-glass-group, .mobile-menu-btn, .expand-btn, .ht-settings-header .remote-icon-btn,
+  .header-action-pill, .mp-header-icon-btn, .win-caption-btn, .composer-workspace-pill
 ) {
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  text-shadow: none;
+}
+:root[data-has-backdrop="true"][data-surface="solid"] :is(
+  .header-action-pill, .composer-workspace-pill
+):is(:hover, .active, .is-dirty) {
+  background: var(--remote-user-msg-bg);
+  color: var(--cds-clay-ink);
 }
 :root[data-backdrop-kind="default"]:not([data-theme="dark"]) :is(
   .remote-main > header[data-scrolled="true"],
   .ht-settings-header[data-scrolled="true"]
 ) {
-  background: linear-gradient(180deg, rgba(18, 24, 38, 0.30) 0%, rgba(18, 24, 38, 0.14) 100%);
+  background: rgba(18, 24, 38, 0.66);
   border-bottom-color: rgba(255, 255, 255, 0.10);
   backdrop-filter: blur(12px) saturate(140%);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
@@ -321,29 +315,8 @@
   .remote-main > header[data-scrolled="true"] h1,
   .ht-settings-header[data-scrolled="true"],
   .ht-settings-header[data-scrolled="true"] h1
-),
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-glass-active="true"]) :is(
-  .remote-main > header[data-scrolled="true"] .remote-icon-btn,
-  .remote-main > header[data-scrolled="true"] .win-caption-btn,
-  .ht-settings-header[data-scrolled="true"] .remote-icon-btn,
-  .ht-settings-header[data-scrolled="true"] .win-caption-btn
 ) {
-  color: #f6faf8;
   text-shadow: none;
-}
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-glass-active="true"]) .stage-switcher {
-  background: rgba(255, 255, 255, 0.82);
-  border-color: rgba(255, 255, 255, 0.72);
-  backdrop-filter: blur(14px) saturate(165%);
-  -webkit-backdrop-filter: blur(14px) saturate(165%);
-}
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-glass-active="true"]) .stage-switch-btn {
-  color: #1c2f27;
-  text-shadow: none;
-}
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-glass-active="true"]) .stage-switch-btn.active {
-  background: rgba(255, 255, 255, 0.96);
-  color: #0b1611;
 }
 :root[data-backdrop-kind="media"]:not([data-theme="dark"]) :is(
   .remote-main > header,
@@ -360,6 +333,10 @@
 :root[data-backdrop-kind="default"] :is(.remote-welcome h2, .ht-section-label) {
   color: #f8fbf9;
   text-shadow: 0 2px 14px rgba(10, 14, 24, 0.78), 0 1px 3px rgba(8, 12, 22, 0.86);
+}
+:root[data-has-backdrop="true"] .settings-sub-back-bar .btn-subtle {
+  background: var(--remote-surface);
+  color: var(--remote-ink);
 }
 :root:is([data-has-backdrop="true"], [data-glass-active="true"])[data-theme="dark"] :is(
   .remote-main > header,
@@ -434,8 +411,7 @@
   .dovet-composer,
   .mp-card,
   .mp-kpi-tile,
-  .mp-probe-box,
-  .remote-scroll-bottom-btn
+  .mp-probe-box
 ) {
   background: var(--glass-panel-bg);
   border-color: var(--glass-border);
@@ -454,7 +430,6 @@
 
 /* Repeating scrolling timeline / list rows omit per-item backdrop blur so 60/120fps scroll stays fluid */
 :root[data-glass-active="true"] :is(
-  details.remote-tool,
   .mp-ledger-row,
   .mp-mcp-row,
   .sidebar-ws-runner-row,
@@ -617,17 +592,17 @@
   border-color: rgba(255, 255, 255, 0.26);
 }
 
-:root[data-glass-active="true"] .remote-message.user {
-  background: color-mix(in oklab, var(--cds-clay) 18%, var(--glass-inner-bg));
-  border-color: var(--glass-border);
+:root[data-has-backdrop="true"] :is(.remote-message.assistant, .ah-msg-row.is-assistant) {
+  padding: 13px 16px 8px;
+  border-radius: 16px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
 }
 
-:root[data-glass-active="true"][data-has-backdrop="true"] .remote-message.assistant {
-  padding: 12px 16px;
-  border-radius: 16px;
-  border: 1px solid var(--glass-border);
-  background: var(--glass-panel-bg);
-  box-shadow: var(--glass-rim-shadow);
+@media (max-width: 700px) {
+  :root[data-has-backdrop="true"] :is(.remote-message.assistant, .ah-msg-row.is-assistant) {
+    padding: 11px 11px 5px;
+  }
 }
 
 :root[data-glass-active="true"][data-has-backdrop="true"] .welcome-gateway-banner {

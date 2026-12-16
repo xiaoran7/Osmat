@@ -244,6 +244,10 @@ export async function sendRunnerDesktopInput(
   return { ok: true, status: res.status, data: { applied: true } };
 }
 
+export async function openRunnerLocalPage(runnerId: string, url: string, signal: AbortSignal) {
+  return callRunnerDesktopRpc<{ opened: boolean }>(runnerId, { action: 'open_local_page', url }, signal);
+}
+
 export async function readRunnerDesktopClipboard(
   runnerId: string,
 ): Promise<RunnerDesktopRpcResult<{ text: string }>> {
@@ -259,11 +263,12 @@ export async function readRunnerDesktopClipboard(
 export async function writeRunnerDesktopClipboard(
   runnerId: string,
   text: string,
+  signal?: AbortSignal,
 ): Promise<RunnerDesktopRpcResult<{ written: boolean }>> {
   const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, {
     action: 'clipboard_set',
     text,
-  });
+  }, signal);
   if (!res.ok) return { ...res, data: undefined };
   return { ok: true, status: res.status, data: { written: Boolean(res.data?.written ?? true) } };
 }

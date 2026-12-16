@@ -85,8 +85,20 @@ export function isAnyLiveExecutionState(raw: string | undefined): boolean {
   return isLiveRunningExecutionState(raw) || isLiveWaitingExecutionState(raw);
 }
 
-function isTerminalExecutionState(state: string): boolean {
+export function isTerminalExecutionState(state: string): boolean {
   return /^(completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/u.test(state);
+}
+
+export function isRemoteSessionRunning(session: {
+  online: boolean;
+  executionState: string;
+  desktopActive?: boolean;
+  controlConnected?: boolean;
+} | null | undefined): boolean {
+  if (!session?.online) return false;
+  const state = session.executionState.trim().toLowerCase();
+  return isLiveRunningExecutionState(state) ||
+    (state === 'unknown' && !!session.desktopActive && !session.controlConnected);
 }
 
 export function isCodexNativeThreadId(providerSessionId: string | undefined, provider?: string): boolean {
@@ -331,14 +343,11 @@ export function deriveAgentHubSessionStatus(params: {
   if (st === 'awaiting_input' || st === 'waiting_input') {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
   }
-  if (online && isLiveRunningExecutionState(st)) {
+  if (isRemoteSessionRunning({ online, executionState: st, desktopActive, controlConnected })) {
     if (desktopActive && !controlConnected) {
       return { dotClass: 'running', badgeLabel: isEn ? 'Running on PC' : '桌面端运行中', badgeKind: 'shimmer' };
     }
     return { dotClass: 'running', badgeLabel: isEn ? 'Working' : '正在工作', badgeKind: 'shimmer' };
-  }
-  if (online && desktopActive && !controlConnected && !isTerminalExecutionState(st)) {
-    return { dotClass: 'running', badgeLabel: isEn ? 'Running on PC' : '桌面端运行中', badgeKind: 'shimmer' };
   }
   if (st === 'releasing_control') {
     return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Releasing' : '正在归还', badgeKind: 'reconnecting' };
@@ -405,13 +414,14 @@ export function enrichSessionsWithRunners(
     const candExplicitlySettled = candIsTerminal || cand?.desktopActive === false
       || (candState === 'idle' && cand?.desktopActive !== true && cand?.provider === 'antigravity');
     const candIsLive = !candExplicitlySettled && (isAnyLiveExecutionState(candState) || Boolean(cand?.desktopActive));
+    const livePreview = candCanDriveStatus && candIsNewer && candIsLive;
     const runnerOffline = runner ? !runner.online : !sess.online;
 
-    let resolvedState = !rawState || rawState === 'unknown' ? 'idle' : sess.executionState;
+    let resolvedState = staleBinding ? 'idle' : rawState || 'unknown';
     if (candCanDriveStatus && candExplicitlySettled
         && (candIsNewer || (!codexTurnKnown && isAnyLiveExecutionState(rawState) && (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0)))) {
       resolvedState = candIsTerminal ? candState : 'idle';
-    } else if (candCanDriveStatus && candIsNewer && candIsLive) {
+    } else if (livePreview) {
       resolvedState = isAnyLiveExecutionState(candState) ? candState : 'running';
     }
     const resolvedDesktopActive = !runnerOffline && !controlConnected &&
@@ -439,6 +449,7 @@ export function enrichSessionsWithRunners(
       totalTokens: sess.totalTokens ?? cand?.totalTokens,
       lastActivityAtMs: resolvedLastActivityAtMs,
       desktopActive: resolvedDesktopActive,
+      desktopSessionId: livePreview ? pid : undefined,
       subagents: sess.subagents ?? cand?.subagents,
       hasExplicitTitle: Boolean(sess.hasExplicitTitle || (candTitleClean && !isPlaceholderSessionTitle(candTitleClean))),
     };

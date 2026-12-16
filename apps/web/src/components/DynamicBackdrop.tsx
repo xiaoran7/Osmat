@@ -1,7 +1,5 @@
 /**
- * Osmat — Responsive Osma Default Wallpaper, Blank Canvas & Atmospheric Gradient Stage (`DynamicBackdrop.tsx`).
- * - Default (`mode === 'default'`): Osma Moonlight Osmanthus 2K wallpaper (landscape desktop / portrait mobile).
- * - Optional (`none`): pure clean blank canvas, zero orbs or rings.
+ * Osmat — Solid canvas, optional Osma wallpaper and gradients (`DynamicBackdrop.tsx`).
  * - Optional (`preset` / `diy`): smooth, subtle atmospheric gradient wash without floating circular blobs.
  * - Optional (`media`): user-selected local image or MP4/WebM wallpaper with adjustable softening veil.
  * Author: Tanner
@@ -67,7 +65,7 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
       ? customMediaObjectUrl || safeExternalUrl
       : '';
 
-  const isFallbackOsmaMedia = background.mode === 'media' && !mediaSrc;
+  if (background.mode === 'media' && !mediaSrc) return null;
   const isVideoMedia =
     background.mode === 'media' &&
     Boolean(mediaSrc) &&
@@ -84,7 +82,7 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
       data-preset={background.mode === 'preset' ? background.preset : background.mode}
       aria-hidden="true"
     >
-      {background.mode === 'default' || isFallbackOsmaMedia ? (
+      {background.mode === 'default' ? (
         <picture className="osmat-backdrop-picture">
           <source media="(orientation: portrait)" srcSet={DEFAULT_MOBILE_WALLPAPER_URL} />
           <img

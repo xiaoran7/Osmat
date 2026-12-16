@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { supportedReasoningEffort } from '@osmat/protocol';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
   ModelStrengthProfile, PermissionPolicy, PersistentChatSession, ProductHostCapabilities,
@@ -15,8 +16,8 @@ import type {
 } from '../types/product';
 import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
-  clearSessionQueueInRecord, getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
-  resolveAttachmentScopeKey, shiftSessionQueueHead,
+  getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
+  resolveAttachmentScopeKey, settleSessionQueue,
 } from './productSessionTree';
 import {
   createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
@@ -27,7 +28,7 @@ import {
   steerActiveProductRun, streamProductRun, syncAndroidSessionOverlay, truncateProductSessionEntries,
   type NormalizedRunStreamEvent,
 } from './productSseClient';
-import { resolveApprovalToastMessage, summarizeToolArgs } from './useProductStoreAux';
+import { summarizeToolArgs } from './useProductStoreAux';
 
 const mapHarnessToPermissionPolicy = (mode: HarnessMode): PermissionPolicy =>
   mode === 'omo-guarded' ? 'strict' : mode === 'pi-sovereign' ? 'full' : 'auto';
@@ -69,6 +70,7 @@ export interface ProductRunActionsDeps {
   setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   setActiveSessionId: (id: string) => void;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[]) => void;
+  removeQueuedPrompt: (id: string) => void;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
   refreshAgentHub: (force?: boolean) => Promise<void>;
   refreshBootstrap: () => Promise<void>;
@@ -83,7 +85,7 @@ export interface ProductRunActionsDeps {
   activeRunSettledRef: MutableRefObject<Promise<void> | null>;
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   sendPromptRef: MutableRefObject<
-    (overrideText?: string, targetSessionId?: string, opts?: { images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
+    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
   >;
 }
 
@@ -94,7 +96,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments,
     pendingApproval, setPendingApproval, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
-    setCompiledPrompt, setActiveSessionId, enqueuePrompt, pushToast, refreshAgentHub,
+    setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     refreshBootstrap, activeSessionIdRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef,
@@ -341,25 +343,18 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     };
   }, [deletedSessionIdsRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setPendingApproval, setSessions, setStreamingRun, streamingRunRef]);
 
-  const dequeueAndSendNext = useCallback((sid: string, wasAborted: boolean, myEpoch: number) => {
-    const { head: nextQueued, next: remainingQueue } = shiftSessionQueueHead(queuedBySessionRef.current, sid);
-    if (nextQueued && !wasAborted && myEpoch === runEpochRef.current && !deletedSessionIdsRef.current.has(nextQueued.sessionId)) {
-      queuedBySessionRef.current = remainingQueue;
-      setQueuedBySession(remainingQueue);
-      queueMicrotask(() => {
-        void sendPromptRef.current(
-          nextQueued.text,
-          nextQueued.sessionId,
-          nextQueued.images && nextQueued.images.length > 0 ? { images: nextQueued.images } : undefined,
-        );
-      });
-    }
-  }, [deletedSessionIdsRef, queuedBySessionRef, runEpochRef, sendPromptRef, setQueuedBySession]);
+  const dequeueAndSendNext = useCallback((sid: string, paused: boolean, myEpoch: number) => {
+    if (myEpoch !== runEpochRef.current || streamingRunRef.current) return;
+    const { queues, next } = settleSessionQueue(queuedBySessionRef.current, sid, paused);
+    queuedBySessionRef.current = queues;
+    setQueuedBySession(queues);
+    if (next) void sendPromptRef.current(next.text, next.sessionId, { images: next.images, queuedId: next.id });
+  }, [queuedBySessionRef, runEpochRef, sendPromptRef, streamingRunRef]);
 
   const sendPrompt = useCallback(async (
     overrideText?: string,
     targetSessionId?: string,
-    opts?: { images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
+    opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
   ) => {
     const initialSid = targetSessionId ?? activeSessionIdRef.current;
     const attachScope = resolveAttachmentScopeKey(initialSid);
@@ -410,7 +405,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         const created = await createProductSession({
           title: autoTitle, workspacePath: selectedWorkspacePath || undefined,
           agentId: selectedAgentId || 'osmat', strengthProfile,
-          modelId: selectedModelId, harnessMode, executionPlane,
+          modelId: selectedModelId, effort: effortLevel, harnessMode, executionPlane,
         });
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
@@ -498,8 +493,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
 
     const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
     const runModelId = targetSession?.modelId || selectedModelId;
-    const supportedEfforts = models.find((model) => model.id === runModelId)?.supportedEfforts;
-    const runEffort = !effortLevel || supportedEfforts?.includes(effortLevel) === false ? '' : effortLevel;
+    const runEffort = supportedReasoningEffort(targetSession?.effort ?? effortLevel, models.find(model => model.id === runModelId)?.supportedEfforts);
     const runAgentId = targetSession?.agentId || selectedAgentId || 'osmat';
     const runWsPath = targetSession?.workspacePath || selectedWorkspacePath || undefined;
     const runProfile = targetSession?.strengthProfile ?? strengthProfile;
@@ -519,7 +513,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         harnessMode: runHarness, permissionPolicy, executionPlane: runPlane, effort: runEffort,
         ...(!backendAlreadyTruncated && opts?.truncateBeforeEntryId ? { truncateBeforeEntryId: opts.truncateBeforeEntryId } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
-        settings, hostCapabilities, models, signal: abortCtrl.signal, onEvent: processor.handleEvent,
+        settings, hostCapabilities, models, signal: abortCtrl.signal, onEvent: event => {
+          if (opts?.queuedId && (event.type === 'run_start' || event.type === 'run_done')) {
+            removeQueuedPrompt(opts.queuedId);
+          }
+          processor.handleEvent(event);
+        },
       });
     } catch (err) {
       if (!abortCtrl.signal.aborted) {
@@ -574,7 +573,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         resolveRunSettled();
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
-      dequeueAndSendNext(sid, wasAborted, myEpoch);
+      const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
+      dequeueAndSendNext(sid, paused, myEpoch);
     }
   }, [
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath,
@@ -651,7 +651,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         signal: abortCtrl.signal,
         onEvent: processor.handleEvent,
       });
-    } catch { /* ignore aborted re-attach */ }
+    } catch { processor.appendErrorTextIfEmpty('连接中断'); }
     finally {
       processor.finalizeTail();
       if (myEpoch === runEpochRef.current) {
@@ -677,7 +677,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
-      dequeueAndSendNext(cleanId, wasAborted, myEpoch);
+      dequeueAndSendNext(cleanId, wasAborted || processor.getState().sawRunError, myEpoch);
     }
   }, [
     connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, harnessMode, refreshBootstrap, runAbortRef,
@@ -685,16 +685,17 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, activeRunSettledRef, manualAbortedRef,
   ]);
 
-  const steerActiveRun = useCallback(async (text: string) => {
+  const steerActiveRun = useCallback(async (text: string, queuedId?: string) => {
     const clean = text.trim();
     const cur = streamingRunRef.current;
     if (!clean || !cur) return;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
     const steered = await steerActiveProductRun(base, connectionMode, cur.runId, clean);
     if (steered) {
+      if (queuedId) removeQueuedPrompt(queuedId);
       pushToast('已补充要求并调整执行方向');
     } else {
-      enqueuePrompt(clean, cur.sessionId);
+      if (!queuedId) enqueuePrompt(clean, cur.sessionId);
       pushToast('当前模式不支持中途插话，已排入下一轮对话');
     }
   }, [connectionMode, enqueuePrompt, pushToast, streamingRunRef]);
@@ -704,9 +705,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const settling = activeRunSettledRef.current;
     manualAbortedRef.current = true;
     setLastRunAborted(true);
-    const nextQ = clearSessionQueueInRecord(queuedBySessionRef.current, cur?.sessionId);
-    queuedBySessionRef.current = nextQ;
-    setQueuedBySession(nextQ);
     setPendingApproval((prev) => (!cur || prev?.runId === cur.runId || prev?.sessionId === cur.sessionId ? null : prev));
     runAbortRef.current?.abort();
     if (cur) {
@@ -724,8 +722,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setPendingApproval(prev => prev?.id === cur.id ? { ...cur, submitting, failed: false } : prev);
     const ok = await resolveProductApproval(cur.approvalId ?? cur.id, approved, allowInSession).catch(() => false);
     setPendingApproval(prev => prev?.id !== cur.id ? prev : ok ? null : { ...cur, failed: true });
-    pushToast(ok && approved && allowInSession ? '本会话已允许此工具' : resolveApprovalToastMessage(approved, ok));
-  }, [pendingApproval, pushToast, setPendingApproval]);
+  }, [pendingApproval, setPendingApproval]);
 
   const regenerateFromEntry = useCallback(async (assistantEntryId: string) => {
     const sid = activeSessionIdRef.current;

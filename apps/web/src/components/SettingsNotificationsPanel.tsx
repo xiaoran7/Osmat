@@ -643,11 +643,11 @@ export function SettingsNotificationsPanel({
               detail={
                 overlayPermGranted
                   ? (isEn
-                      ? 'Automatically show a compact live progress & timer pill when switching apps while Osmat is working.'
-                      : '切屏离开时自动悬浮展示实时进度与读秒，免切回打断任务；截屏观察时自动避让。')
+                      ? 'Tap for details. Drag to either edge to tuck it away. Closing the overlay keeps tasks and alerts active.'
+                      : '轻点查看任务详情，拖到屏幕边缘只留把手。关闭悬浮窗不影响任务和通知。')
                   : (isEn
-                      ? 'Grant overlay permission so Osmat can display live progress over other apps while working.'
-                      : '开启后需授予「显示在其他应用上层」权限，切屏也能实时看 Agent 进度与随时停止。')
+                      ? 'Allow display over other apps to see task progress when you switch apps.'
+                      : '允许“显示在其他应用上层”后，切换应用也能查看任务进度。')
               }
               checked={workOverlayEnabled && overlayPermGranted}
               onChange={handleToggleWorkOverlay}

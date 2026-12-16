@@ -212,6 +212,12 @@ const FRIENDLY_TOOL_LABELS: Readonly<Record<string, { zh: string; en: string }>>
   todo_write: { zh: '正在更新任务清单', en: 'Updating checklist' },
 };
 
+export function overlayToolLabel(title: string | undefined, isEn: boolean): string {
+  const name = title?.split(/[:·]/, 1)[0]?.trim().toLowerCase() ?? '';
+  const known = FRIENDLY_TOOL_LABELS[name === '命令执行' ? 'run_command' : name === '文件修改' ? 'edit_file' : name];
+  return isEn ? known?.en ?? 'Using a tool' : known?.zh ?? '正在使用工具';
+}
+
 /**
  * Turns raw tool names or `Running <snake_case>` strings into concise, human-friendly status labels
  * while keeping already-formatted phrases intact.

@@ -144,59 +144,6 @@
   border-color: var(--cds-clay) !important;
   box-shadow: var(--cds-shadow-composer-focus) !important;
 }
-.remote-composer-left {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 4px;
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x pan-y;
-}
-.composer-tool-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  max-width: 210px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: color-mix(in oklab, var(--remote-ink) 5.5%, transparent);
-  color: var(--remote-secondary);
-  font: inherit;
-  font-size: 0.8125rem;
-  font-weight: 500;
-  line-height: 1.38;
-  white-space: nowrap;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
-}
-.composer-tool-btn .optical-icon {
-  transform: none;
-}
-.composer-tool-btn.is-icon-only {
-  width: 30px;
-  padding: 0;
-  justify-content: center;
-}
-.composer-tool-btn.is-add-plus svg {
-  transition: transform 0.22s var(--ease-out);
-  transform-box: fill-box;
-  transform-origin: center;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .composer-tool-btn.is-add-plus:hover svg,
-  .composer-tool-btn.is-add-plus.active svg {
-    transform: rotate(90deg);
-  }
-}
 .composer-add-menu {
   padding: 8px;
 }
@@ -208,21 +155,16 @@
 }
 
 /* Right-Aligned Claude Desktop-Style Context Usage Ring & Breakdown Chart */
-.composer-ctx-ring-slot {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-}
 .ctx-ring-wrap {
   position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
 }
 .ctx-ring-btn {
   position: relative;
-  width: 30px;
-  height: 30px;
+  width: var(--composer-control);
+  height: var(--composer-control);
   padding: 0;
   border: 1px solid transparent;
   border-radius: 999px;
@@ -237,7 +179,7 @@
 .ctx-ring-btn:hover {
   background: color-mix(in oklab, var(--remote-ink) 8%, transparent);
 }
-.ctx-ring-btn.active {
+.ctx-ring-btn[aria-expanded="true"] {
   background: var(--cds-clay-soft);
   border-color: color-mix(in oklab, var(--cds-clay) 36%, transparent);
 }
@@ -248,7 +190,7 @@
   display: block;
 }
 .ctx-ring-track {
-  stroke: color-mix(in oklab, var(--remote-ink) 18%, transparent);
+  stroke: var(--remote-muted);
 }
 .ctx-ring-fill {
   transition: stroke-dashoffset 0.35s var(--ease-out), stroke 0.2s ease;
@@ -287,10 +229,8 @@
   color: var(--cds-clay-ink);
   font-weight: 600;
 }
-.ctx-ring-popover {
-  padding: 14px 16px !important;
-  display: flex;
-  flex-direction: column;
+.composer-model-popover.ctx-ring-popover {
+  padding: 14px 16px;
   gap: 11px;
 }
 .ctx-ring-pop-head {
@@ -314,6 +254,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   font-size: 0.71875rem;
   color: var(--remote-muted);
   max-width: 185px;
@@ -342,23 +283,21 @@
 }
 .ctx-ring-bar {
   display: flex;
+  flex: none;
   align-items: stretch;
   width: 100%;
   height: 10px;
   border-radius: 999px;
   overflow: hidden;
-  gap: 1.5px;
   background: color-mix(in oklab, var(--remote-ink) 10%, transparent);
 }
 .ctx-ring-bar-seg {
   display: block;
   height: 100%;
-  min-width: 3px;
   transition: width 0.28s var(--ease-out);
 }
 .ctx-ring-legend {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 6px;
 }
 .ctx-ring-legend-row {
@@ -413,53 +352,14 @@
   font-size: 11.5px;
   color: var(--remote-muted);
 }
-.composer-tool-btn.is-model {
-  max-width: min(260px, 46vw);
-  flex-shrink: 1;
-  min-width: 0;
-  background: transparent;
-}
-.composer-tool-btn.is-permission,
-.composer-tool-btn.is-effort {
-  background: transparent;
-  padding: 0 9px;
-}
-.composer-tool-btn:hover {
-  background: color-mix(in oklab, var(--remote-ink) 10%, transparent);
-  color: var(--remote-ink);
-}
-:root[data-theme="dark"] .composer-tool-btn {
-  background: rgba(255, 248, 240, 0.08);
-  border-color: rgba(255, 248, 240, 0.11);
-  color: #ddd5cb;
-}
-:root[data-theme="dark"] .composer-tool-btn.is-model,
-:root[data-theme="dark"] .composer-tool-btn.is-permission,
-:root[data-theme="dark"] .composer-tool-btn.is-effort {
-  background: transparent;
-  border-color: transparent;
-}
-:root[data-theme="dark"] .composer-tool-btn:hover {
-  background: rgba(255, 248, 240, 0.14);
-  border-color: rgba(255, 248, 240, 0.2);
-  color: #faf6f0;
-}
-.composer-tool-btn.active,
-:root[data-theme="dark"] .composer-tool-btn.active {
-  background: var(--cds-clay-soft);
-  border-color: color-mix(in oklab, var(--cds-clay) 40%, transparent);
-  color: var(--cds-clay-ink);
-  font-weight: 600;
-}
-.composer-tool-btn:active {
-  transform: scale(0.96);
-}
-.composer-tool-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  line-height: 1.4;
-  padding-block: 1px;
+.ctx-ring-pop-foot button { flex: none; min-height: 34px; }
+@media (pointer: coarse) and (min-width: 620px) and (max-height: 500px) {
+  .ctx-ring-legend {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 28px;
+    align-items: center;
+  }
+  .ctx-ring-legend-row.is-free { padding-top: 0; border: 0; }
 }
 .composer-ctx-head {
   display: flex;
@@ -673,8 +573,8 @@
 }
 .field-shell :is(input, textarea, select):focus,
 .field-shell :is(input, textarea, select):focus-visible,
-.remote-composer-input-wrapper textarea:focus,
-.remote-composer-input-wrapper textarea:focus-visible {
+.remote-composer-card textarea:focus,
+.remote-composer-card textarea:focus-visible {
   outline: 2px solid transparent !important;
   box-shadow: none !important;
 }
@@ -759,27 +659,4 @@
   .settings-md-detail { padding: 14px calc(14px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(14px + var(--safe-left)); }
   .settings-two-col { grid-template-columns: 1fr; }
   .remote-scroll-area.is-welcome-centered { padding-bottom: 4dvh; }
-  .composer-workspace-pill { max-width: 100%; }
-  .remote-composer-left, .remote-composer-actions { gap: 4px; }
-  .composer-tool-btn { height: 28px; padding: 0 8px; gap: 4px; font-size: 0.75rem; flex-shrink: 0; }
-  .composer-tool-btn.is-icon-only { width: 28px; padding: 0; }
-  .composer-tool-btn.is-permission, .composer-tool-btn.is-effort { padding: 0 7px; }
-  .composer-tool-btn.is-model { flex: 0 0 auto; max-width: 148px; padding: 0 8px; }
-  .ctx-ring-btn { width: 27px; height: 27px; }
-}
-@media (max-width: 480px) {
-  .composer-tool-caret { display: none; }
-  .composer-tool-btn { padding: 0 7px; gap: 3.5px; font-size: 0.74rem; }
-  .composer-tool-btn.is-model { flex: 0 0 auto; min-width: auto; max-width: 144px; }
-  .ctx-ring-btn { width: 26px; height: 26px; }
-}
-@media (max-width: 400px) {
-  .remote-composer-card { padding: 6px 8px 6px; }
-  .remote-composer-toolbar, .remote-composer-left, .remote-composer-actions { gap: 3.5px; }
-  .composer-tool-btn { height: 28px; padding: 0 7px; gap: 3px; font-size: 0.73rem; }
-  .composer-tool-btn.is-icon-only { width: 28px; height: 28px; padding: 0; }
-  .composer-tool-btn.is-model { min-width: auto; max-width: 136px; padding: 0 7px; }
-  .composer-tool-btn.is-permission, .composer-tool-btn.is-effort { padding: 0 6.5px; }
-  .ctx-ring-btn { width: 25px; height: 25px; }
-  .remote-send-btn { width: 30px; height: 30px; min-width: 30px; min-height: 30px; }
 }

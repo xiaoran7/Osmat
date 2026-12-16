@@ -231,6 +231,10 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     expect(liveBody.models[0]?.tier).toBe('frontier');
     expect(liveBody.models[1]?.tier).toBe('fast_weak');
 
+    const catalog = await (await fetch(`${started.url}/v1/osmat-runner/models`)).json();
+    expect(catalog.models[0].supported_reasoning_levels).toEqual(['high', 'xhigh']);
+    expect(catalog.models[1].supported_reasoning_levels).toEqual([]);
+
     // Simulate non-200 / offline -> honest empty model list (zero fake catalog fallback)
     mockStatus = 503;
     const fallbackRes = await fetch(`${started.url}/v1/magpie/discover`);

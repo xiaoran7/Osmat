@@ -5,9 +5,10 @@
  * Author: Tanner
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { getSessionActiveBranchEntries, getSiblingBranchesForEntry } from '../state/productSessionTree';
+import { buildSiblingBranchIndex, getSessionActiveBranchEntries } from '../state/productSessionTree';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -19,6 +20,7 @@ import { IconChevronRight, IconClose } from './Icons';
 import { LiveTurnProgress, TurnDuration } from './LiveTurnProgress';
 import { MarkdownView } from './MarkdownView';
 import { RemoteMessageImages } from './RemoteMessageImages';
+import { JumpToLatest } from './TimelineMessageActions';
 import {
   buildContextualFollowups,
   buildTimelineBlocks,
@@ -40,12 +42,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   dovetPlugin: _dovetPlugin,
   isMobile,
   chatPrefs,
+  jumpSlot,
 }: {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
   dovetPlugin?: DovetPluginStore;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  jumpSlot?: HTMLDivElement | null;
 }) {
   const { locale, t } = useI18n();
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -64,6 +68,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const session = store.activeSession;
   const sessionId = session?.sessionId ?? '';
   const allEntries = session?.entries ?? [];
+  const siblingBranches = useMemo(() => buildSiblingBranchIndex(allEntries), [allEntries]);
   const entries = useMemo(
     () => getSessionActiveBranchEntries(allEntries, session?.activeLeafId),
     [allEntries, session?.activeLeafId],
@@ -147,7 +152,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     sessionScopeKey,
     isMobile,
     hasItems: turns.length > 0 || isStreamingSession,
-    isLoading: false,
+    isLoading: store.sessionHistory === 'loading' && !entries.length,
     isStreaming: isStreamingSession,
     isSearchActive: Boolean(findQuery),
     contentVersion,
@@ -248,9 +253,10 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               quoteLabel={locale === 'en' ? 'User' : '用户消息'}
               entryId={entry.id}
               align="end"
+              compact={isMobile || siblingBranches.has(entry.id)}
               timestampLabel={formatEntryTime(entry.timestamp)}
               retryDisabled={isStreamingSession}
-              branchSiblingInfo={getSiblingBranchesForEntry(allEntries, entry.id)}
+              branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
               onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
               onRetry={store.editUserEntryAndRerun && text.trim() ? () => void store.editUserEntryAndRerun?.(entry.id, text) : undefined}
             />
@@ -290,11 +296,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
     return (
       <article key={entry.id} className={`remote-message assistant${isSettledOffscreenCandidate ? ' is-settled-turn' : ''}`}>
-        {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
         {timeText ? (
-          <div className="remote-turn-tag is-minimal">
-            <small>{modelName} · {timeText}</small>
-          </div>
+          <div className="remote-turn-tag">{modelName} · {timeText}</div>
         ) : null}
         <div className="remote-message-body">
           {showInlineThinking && entry.thinking ? (
@@ -311,23 +314,26 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               {locale === 'en' ? 'Changes verified automatically' : '修改已通过自动核验'}
             </div>
           ) : null}
-          <MessageActionRow
-            content={bodyText}
-            quoteLabel={modelName}
-            entryId={entry.id}
-            timestampLabel={formatEntryTime(entry.timestamp)}
-            modelLabel={modelName}
-            retryDisabled={isStreamingSession}
-            branchSiblingInfo={getSiblingBranchesForEntry(allEntries, entry.id)}
-            onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
-            onRetry={
-              store.regenerateFromEntry
-                ? () => void store.regenerateFromEntry?.(entry.id)
-                : isLatestAssistant && store.retryLastTurn
-                  ? () => void store.retryLastTurn?.()
-                  : undefined
-            }
-          />
+          <footer className="message-footer">
+            <MessageActionRow
+              content={bodyText}
+              quoteLabel={modelName}
+              entryId={entry.id}
+              timestampLabel={formatEntryTime(entry.timestamp)}
+              modelLabel={modelName}
+              retryDisabled={isStreamingSession}
+              branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
+              onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
+              onRetry={
+                store.regenerateFromEntry
+                  ? () => void store.regenerateFromEntry?.(entry.id)
+                  : isLatestAssistant && store.retryLastTurn
+                    ? () => void store.retryLastTurn?.()
+                    : undefined
+              }
+            />
+            {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
+          </footer>
           {showSuggestedReplies && isLatestAssistant && !findQuery ? (
             <div className="timeline-followup-row">
               {buildContextualFollowups(bodyText, locale, t.suggestedFollowups).map((chip) => (
@@ -373,6 +379,19 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   return (
     <>
       <div ref={timelineRef} className="remote-timeline" aria-label="Timeline">
+        {!entries.length && !liveRun && store.sessionHistory === 'loading' ? (
+          <div className="ah-rendering-stage" role="status" aria-busy="true">
+            <span className="osmat-text-shimmer is-inline">{locale === 'en' ? 'Loading conversation…' : '正在加载对话…'}</span>
+          </div>
+        ) : null}
+        {!liveRun && store.sessionHistory === 'failed' ? (
+          <div className="ah-rendering-stage" role="alert">
+            <span>{locale === 'en' ? 'Could not load the conversation.' : '对话加载失败'}</span>
+            <button type="button" className="btn btn-subtle" onClick={() => store.selectSession(sessionId)}>
+              {locale === 'en' ? 'Retry' : '重新加载'}
+            </button>
+          </div>
+        ) : null}
         {store.findInChatOpen ? (
           <div className="timeline-find-bar" role="search" aria-label={t.findInChat}>
             <input
@@ -445,11 +464,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         <div className={`chat-bottom-cushion${viewportStage.useInitialScrollTarget ? ' is-initial-scroll-target' : ''}`} aria-hidden="true" />
       ) : null}
 
-      {viewportStage.showScrollToBottom && entries.length > 0 ? (
-        <button type="button" className="remote-scroll-bottom-btn" onClick={viewportStage.scrollToBottom}>
-          {isStreamingSession ? <span className="remote-scroll-bottom-live-dot" aria-hidden="true" /> : null}
-          <span>{locale === 'en' ? 'Scroll to bottom' : '回到底部'}</span>
-        </button>
+      {jumpSlot && viewportStage.showScrollToBottom && entries.length > 0 ? createPortal(
+        <JumpToLatest isEn={locale === 'en'} running={isStreamingSession} onClick={viewportStage.scrollToBottom} />,
+        jumpSlot,
       ) : null}
     </>
   );

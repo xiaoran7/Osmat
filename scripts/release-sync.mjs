@@ -126,12 +126,6 @@ function bumpAllVersions(nextVersion) {
     'packages/plugins/src/magpie-cloud-client.ts',
     readLf('packages/plugins/src/magpie-cloud-client.ts').replace(/'User-Agent': 'osmat-magpie-plugin\/\d+\.\d+\.\d+'/, `'User-Agent': 'osmat-magpie-plugin/${nextVersion}'`),
   );
-  for (const uiRel of [
-    'apps/web/src/components/OsmatSettingsPage.tsx',
-    'apps/web/src/components/SettingsPluginsAndSystemPanels.tsx',
-  ]) {
-    writeLf(uiRel, readLf(uiRel).replace(/store\.serverVersion \|\| '\d+\.\d+\.\d+'/g, `store.serverVersion || '${nextVersion}'`));
-  }
 
   console.log(`[OK] Updated all version files to v${nextVersion}. Remember to add "## [${nextVersion}]" to CHANGELOG.md.`);
 }

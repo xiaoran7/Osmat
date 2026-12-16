@@ -3,7 +3,9 @@ package dev.tanner.osmat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.webkit.JavascriptInterface
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
@@ -29,7 +31,30 @@ class OsmatAndroidBridge(
         get() = activity.applicationContext
 
     @JavascriptInterface
+    fun startDictation(id: String, language: String) {
+        activity.runOnUiThread { activity.startDictation(id, language) }
+    }
+
+    @JavascriptInterface
+    fun finishDictation(id: String, cancel: Boolean) {
+        activity.runOnUiThread { activity.dictation.finish(id, cancel) }
+    }
+
+    @JavascriptInterface
     fun getLoopbackToken(): String = activity.resolveTrustedLoopbackToken()
+
+    @JavascriptInterface
+    fun openExternalLink(url: String, choose: Boolean): Boolean {
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase()
+        if (scheme !in setOf("https", "http", "mailto") || url.any { it.isISOControl() } ||
+            (scheme != "mailto" && uri.host.isNullOrBlank())) return false
+        val view = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+        return runCatching {
+            activity.startActivity(if (choose) Intent.createChooser(view, null) else view)
+            true
+        }.getOrDefault(false)
+    }
 
     @JavascriptInterface
     fun setRemoteLandscape(enabled: Boolean) {
@@ -232,6 +257,8 @@ class OsmatAndroidBridge(
     @JavascriptInterface fun canDrawOverlays(): Boolean = OsmatWorkOverlayManager.isOverlayPermissionGranted(appContext)
     @JavascriptInterface fun requestOverlayPermission(): Boolean = OsmatWorkOverlayManager.requestOverlayPermission(activity)
     @JavascriptInterface fun isWorkOverlayEnabled(): Boolean = OsmatWorkOverlayManager.isEnabled(appContext)
+    @JavascriptInterface fun releaseAbi(): String = BuildConfig.FLAVOR
+    @JavascriptInterface fun isAppInForeground(): Boolean = OsmatNotificationHelper.isForegroundVisible
 
     @JavascriptInterface
     fun setWorkOverlayEnabled(enabled: Boolean): Boolean {
@@ -240,8 +267,18 @@ class OsmatAndroidBridge(
     }
 
     @JavascriptInterface
-    fun updateRemoteWorkOverlay(active: Boolean, title: String, step: String, startedAtMs: Long) {
-        OsmatWorkOverlayManager.updateRemoteWorkStatus(appContext, active, title, step, startedAtMs)
+    fun syncRemoteWork(update: String) = OsmatWorkOverlayManager.syncRemoteWork(update)
+
+    @JavascriptInterface
+    fun isRemoteWorkVisible(runnerId: String, hubSessionId: String): Boolean =
+        OsmatWorkOverlayManager.isRemoteWorkVisible(runnerId, hubSessionId)
+
+    @JavascriptInterface
+    fun setOverlayToolActivity(enabled: Boolean) = OsmatWorkOverlayManager.setToolActivity(enabled)
+
+    @JavascriptInterface
+    fun setTaskAlerts(enabled: Boolean, replies: Boolean, approvals: Boolean) {
+        OsmatNotificationHelper.setTaskAlerts(appContext, enabled, replies, approvals)
     }
 
     @JavascriptInterface

@@ -64,11 +64,9 @@ export function extractDisplayMathBody(block: string): string | null {
  * Inline `$...$` matcher rejecting currency literals like `$10`, `$50.00`, or escaped `\$`
  * even when followed later on the same line by real math `$f^*(x)$`.
  */
-export const INLINE_MATH_TOKEN_SOURCE =
-  '(?<!\\\\)\\$(?!\\s)(?!\\d[\\d,.]*(?:[,.;:!?)}\\]]?(?:\\s+[a-zA-Z\\u4e00-\\u9fff]|\\s*$)))(?:\\\\.|[^$\\n])+?(?<!\\s)(?<!\\\\)\\$(?!\\d)';
-
 const INLINE_MATH_RE =
-  /(?<!\\)\$(?!\s)(?!\d[\d,.]*(?:[,.;:!?)}\]]?(?:\s+[a-zA-Z\u4e00-\u9fff]|\s*$)))((?:\\.|[^$\n])+?)(?<!\s)(?<!\\)\$(?!\d)/g;
+  /(?<!\\)\$(?!\s)(?!\d[\d,.]*(?:[,.;:!?)}\]]?(?:\s+[a-zA-Z\u4e00-\u9fff]|\s*$)))(?:\\.|[^$\\\n])+?(?<!\s)(?<!\\)\$(?!\d)/g;
+export const INLINE_MATH_TOKEN_SOURCE = INLINE_MATH_RE.source;
 
 export function splitInlineMathSegments(
   text: string,
@@ -79,7 +77,7 @@ export function splitInlineMathSegments(
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = INLINE_MATH_RE.exec(text)) !== null) {
-    const body = match[1]?.trim() ?? '';
+    const body = match[0].slice(1, -1).trim();
     // Reject obvious currency / empty spans like "$10 and $20"
     if (!body || /^\d[\d,.\s]*$/.test(body)) continue;
     if (match.index > lastIndex) {

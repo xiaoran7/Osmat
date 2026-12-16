@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { buildAgentHubSidebarModel } from '../src/lib/agenthubSessionTree';
+import { buildAgentHubSidebarModel, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import type { PersistentChatSession } from '@osmat/protocol';
+import { combineConversations, filterConversations } from '../src/lib/conversationList';
+import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/lib/agenthubWorkspaceFormat';
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
@@ -8,10 +11,177 @@ import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { readFileAsRemoteAttachment } from '../src/components/AgentHubComposer';
 import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
 import { remotePermissionSettings } from '../src/lib/composerPermissions';
+import { applyPromptReceipt } from '../src/state/agentHubFsm';
+import { runningSendIntent } from '../src/lib/sendIntent';
+import { canStartQueuedTurn, queueCommand, remoteQueuePath } from '../src/state/useRemotePromptQueue';
+import { draftAction } from '../src/state/useSharedDraft';
+import { settleSessionQueue } from '../src/state/productSessionTree';
+import { externalLinkUrl, localPageUrl } from '../src/utils/externalLinks';
 
 describe('Remote session recovery', () => {
-  it('sends only supported permission values and never defaults to bypass', () => {
-    expect(remotePermissionSettings()).toEqual({
+  it('routes only local web pages to the session device', () => {
+    expect(localPageUrl('http://LOCALHOST:3000/path?query=ok#top')).toBe('http://localhost:3000/path?query=ok#top');
+    expect(localPageUrl('http://0.0.0.0:8000')).toBe('http://127.0.0.1:8000/');
+    expect(localPageUrl('https://[::1]:4100/')).toBe('https://[::1]:4100/');
+    expect(localPageUrl('http://127.1/')).toBe('http://127.0.0.1/');
+    for (const url of ['https://localhost.example.com', 'https://user@localhost', 'https://localhost@site.test',
+      'https://example.com/localhost', 'mailto:example@localhost', 'javascript:alert(1)', 'file:///tmp/demo']) {
+      expect(localPageUrl(url)).toBeNull();
+    }
+  });
+
+  it('keeps matching IDs on different devices, merges this device’s mirror and shares live state and search', () => {
+    const session = { sessionId: 'example', title: 'Draft', workspaceLabel: 'folder' } as PersistentChatSession;
+    const mirror = {
+      kind: 'candidate', key: 'mirror', title: 'Draft', runnerId: 'pc', providerSessionId: 'osmat_example',
+      agent: 'osmat', normalizedAgent: 'osmat', status: { dotClass: 'running' }, pendingCount: 0,
+    } as AgentHubSidebarItem;
+    const other = { ...mirror, key: 'other', runnerId: 'other', status: { ...mirror.status, dotClass: 'idle' as const } };
+    const items = combineConversations([session], [other, mirror], { id: 'pc', localDirect: true } as RemoteRunnerInfo, undefined, undefined, false);
+    expect(items.map(item => item.key)).toEqual(['local:example', 'other']);
+    expect(items[0]!.status.dotClass).toBe('running');
+    expect(filterConversations(items, 'all', 'osmat', 'folder', false).items).toEqual([items[0]]);
+    expect(filterConversations(items, 'other', 'all', 'Draft', false).items).toEqual([other]);
+    expect(combineConversations([session], [], undefined, 'example', undefined, false)[0]?.status.badgeKind).toBe('shimmer');
+    expect(combineConversations([session], [], undefined, 'example', 'example', false)[0]?.status.badgeKind).toBe('waiting');
+  });
+
+  it('retains unavailable agents in the picker without inventing launch support', () => {
+    const runner = { id: 'pc', availableAgents: [
+      { id: 'antigravity', label: 'Antigravity', available: false, launchable: false, reason: 'runtime_not_found' },
+    ] } as RemoteRunnerInfo;
+    expect(resolveRunnerRemoteAgents(runner, { includeUnavailable: true })).toMatchObject([
+      { id: 'antigravity', reason: 'runtime_not_found', launchable: false },
+    ]);
+    expect(resolveRunnerRemoteAgents(runner)).toEqual([]);
+    expect(resolveEffectiveRemoteAgent('antigravity', runner)).toBe('');
+    expect(resolveRunnerRemoteAgents(null)).toEqual([]);
+    const ready = { ...runner, availableAgents: [{ ...runner.availableAgents![0]!, available: true, launchable: true }] };
+    expect(resolveEffectiveRemoteAgent('agy', ready)).toBe('antigravity');
+  });
+
+  it('pauses cancelled local work without losing it or resuming it from another conversation', () => {
+    const item = { id: 'a', text: 'next', sessionId: 'one', createdAt: 1 };
+    const other = { ...item, id: 'b', sessionId: 'two', createdAt: 2 };
+    const paused = settleSessionQueue({ one: [item], two: [other] }, 'one', true);
+    expect(paused.next).toBeUndefined();
+    expect(settleSessionQueue(paused.queues, 'three', false).next).toEqual(other);
+    expect(settleSessionQueue(paused.queues, 'one', false).next?.id).toBe('a');
+  });
+
+  it('freezes delivery settings and keeps conflicting drafts separate', () => {
+    expect(remoteQueuePath({ runnerId: 'x/y', hubSessionId: 'a#b' })).toBe('/sessions/x%2Fy/a%23b/queue');
+    expect(queueCommand({ prompt: 'one', model: 'm', effort: 'high', permissionMode: 'auto' })).toMatchObject({
+      action: 'send_prompt', text: 'one', model: 'm', effort: 'high', permission_mode: 'acceptEdits', acquire_control: true,
+    });
+    const remote = { text: 'saved', revision: 4 };
+    expect(draftAction('local', remote, null)).toBe('conflict');
+    expect(draftAction('', remote, null)).toBe('pull');
+    expect(draftAction('', remote, { revision: 4, dirty: true })).toBe('push');
+    expect(draftAction('old', remote, { revision: 3, dirty: false })).toBe('pull');
+    expect(draftAction('edit', remote, { revision: 3, dirty: true })).toBe('conflict');
+  });
+
+  it('keeps Enter and Ctrl+Enter complementary while excluding stale and waiting sessions from the queue', () => {
+    expect([runningSendIntent(undefined), runningSendIntent(undefined, true)]).toEqual(['steer', 'queue']);
+    expect([runningSendIntent('queue'), runningSendIntent('queue', true)]).toEqual(['queue', 'steer']);
+    const idle = { executionState: 'idle', online: true } as RemoteSessionInfo;
+    expect(canStartQueuedTurn(idle)).toBe(true);
+    for (const patch of [{ online: false }, { currentTurnId: 'another' }, { desktopActive: true },
+      { executionState: 'awaiting_permission' }, { executionState: 'unknown' }]) {
+      expect(canStartQueuedTurn({ ...idle, ...patch })).toBe(false);
+    }
+  });
+
+  it('does not allow shell protocols, internal anchors or downloads to escape through the external link bridge', () => {
+    expect(externalLinkUrl('https://example.org/a?q=1&x=2')).toBe('https://example.org/a?q=1&x=2');
+    expect(externalLinkUrl('mailto:help@example.org')).toBe('mailto:help@example.org');
+    for (const value of ['#part', '/download', 'file:///test', 'javascript:foo', 'ms-settings:', 'https://a\nb']) {
+      expect(externalLinkUrl(value)).toBeNull();
+    }
+  });
+
+  it('replays a steered turn without replacing its original user prompt or duplicating the follow-up', () => {
+    const frame = (cursor: number, kind: string, params: object) => ({
+      cursor, runner_id: 'pc', payload: { type: 'event', event: { kind, raw: { params } } },
+    });
+    const command = (id: string, text: string, steer = false) => ({
+      command: { client_cmd_id: id, hub_session_id: 'hub', host_generation: 'g',
+        command: { action: 'send_prompt' as const, text, ...(steer ? { expected_turn_id: 'turn' } : {}) } },
+      receipt: { status: 'accepted', result: { turn: { id: 'turn' } } },
+    });
+    const commands = [command('first', '原始要求'), command('second', '补充要求', true)];
+    const events = [frame(1, 'turn/started', { turn: { id: 'turn' } }),
+      frame(2, 'item/completed', { turnId: 'turn', item: { id: 'original', type: 'userMessage', text: '原始要求' } })];
+    const opt: OptimisticRemotePrompt = {
+      id: 'opt', clientCmdId: 'second', runnerId: 'pc', hubSessionId: 'hub', expectedTurnId: 'turn',
+      status: 'sending', createdAt: 0, text: '补充要求',
+    };
+    const ack = { client_cmd_id: 'second', ...commands[1]!.receipt };
+    const sent = applyPromptReceipt([opt], 'pc', ack);
+    const before = foldRemoteEvents(events, 'hub', commands, 'turn').items;
+    expect(mergeOptimisticTranscript(before, sent, 'pc', 'hub', commands).map(item => item.text))
+      .toEqual(['原始要求', '补充要求']);
+    events.push(frame(3, 'item/completed', { turnId: 'turn', item: { id: 'additional', type: 'userMessage', text: '补充要求' } }));
+    const after = foldRemoteEvents(events, 'hub', commands, 'turn').items;
+    expect(after.map(item => item.text)).toEqual(['原始要求', '补充要求']);
+    expect(pruneReconciledOptimisticPrompts(sent, after, 'pc', 'hub', commands)).toHaveLength(0);
+    expect(applyPromptReceipt([opt], 'other', ack)[0]).toBe(opt);
+  });
+
+  it('retains separate same-text follow-ups and merges only a repeat of the same message', () => {
+    const ids = ['user:turn', 'second', 'third'];
+    const commands = ids.map((id, index) => ({
+      command: { client_cmd_id: id, hub_session_id: 'hub', host_generation: 'g',
+        command: { action: 'send_prompt' as const, text: '继续', ...(index ? { expected_turn_id: 'turn' } : {}) } },
+      receipt: { status: 'accepted', result: { turn: { id: 'turn' } } },
+    }));
+    const users = ids.map(id => ({ id, turnId: 'turn', kind: 'user' as const, text: '继续' }));
+    const images = [{ media_type: 'image/png', data: 'AQ==' }];
+    const replay = dedupeAdjacentReplayUserItems([...users, { ...users[1]!, images }], commands);
+    expect(replay.map(item => item.id)).toEqual(ids);
+    expect(replay[1]?.images).toEqual(images);
+    const opt: OptimisticRemotePrompt = { id: 'opt', runnerId: 'pc', hubSessionId: 'hub', text: '继续',
+      clientCmdId: 'third', createdAt: 1, status: 'sent', expectedTurnId: 'turn', priorUserKeys: new Set(ids.slice(0, 2)) };
+    expect(pruneReconciledOptimisticPrompts([opt], replay, 'pc', 'hub', commands)).toEqual([]);
+  });
+
+  it('attaches the delayed preview to the original user message when the turn id arrives later', () => {
+    const pending = { id: 'pending', kind: 'user' as const, text: '检查' };
+    const confirmed = { ...pending, id: 'user:turn', turnId: 'turn' };
+    const answer = { id: 'response', kind: 'assistant' as const, text: '好的', turnId: 'turn' };
+    const images = [{ media_type: 'image/png', data: 'AQ==' }];
+    expect(dedupeAdjacentReplayUserItems([pending, confirmed, answer, { ...confirmed, images }]))
+      .toEqual([{ ...pending, turnId: 'turn', images }, answer]);
+  });
+
+  it('makes indeterminate deliveries actionable through stream, history and direct receipts', async () => {
+    const session = { runnerId: 'pc', hubSessionId: 'hub', executionState: 'idle', online: true } as RemoteSessionInfo;
+    const opt: OptimisticRemotePrompt = { id: 'opt', runnerId: 'pc', hubSessionId: 'hub', text: '检查',
+      clientCmdId: 'first', createdAt: 1, status: 'sent' };
+    const receipt = { client_cmd_id: 'first', status: 'indeterminate', code: 'host_lost' };
+    const command = { client_cmd_id: 'first', hub_session_id: 'hub', host_generation: 'g',
+      command: { action: 'send_prompt' as const, text: opt.text } };
+    const pending = applyPromptReceipt([opt], 'pc', receipt);
+    expect(pending[0]).toMatchObject({ status: 'failed', errorCode: 'indeterminate' });
+    expect(pruneReconciledOptimisticPrompts([opt], [], 'pc', 'hub', [{ command, receipt }])).toEqual(pending);
+    expect(canStartQueuedTurn(session, pending)).toBe(false);
+    expect(canStartQueuedTurn({ ...session, hubSessionId: 'other' }, pending)).toBe(true);
+    expect(canStartQueuedTurn(session, applyPromptReceipt([opt], 'pc', { ...receipt, status: 'rejected' }))).toBe(true);
+    expect(pruneReconciledOptimisticPrompts(pending, [{ id: 'first', kind: 'user', text: opt.text }], 'pc', 'hub')).toEqual([]);
+    const original = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({ receipt });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'g', command.command, 'first'))
+        .toMatchObject({ ok: false, errorCode: 'indeterminate' });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('defaults new sessions to bypass and keeps explicit auto mode', () => {
+    expect(remotePermissionSettings()).toEqual(remotePermissionSettings('bypassPermissions'));
+    expect(remotePermissionSettings('auto')).toEqual({
       permission_mode: 'acceptEdits', sandbox: 'workspace-write', approval_policy: 'on-request',
     });
     expect(remotePermissionSettings('bypassPermissions')).toEqual({
@@ -122,6 +292,10 @@ describe('Remote session recovery', () => {
     expect(actions('rejected')[0]?.decision?.status).toBe('failed');
     expect(actions('accepted')).toHaveLength(0);
     expect(actions('accepted', 'other')).toHaveLength(1);
+    expect(mergeGlobalPendingApprovals({}, target, [approval], new Map())).toHaveLength(0);
+    expect(mergeGlobalPendingApprovals({ id: approval }, target, [], new Map(), [], [
+      { ...target, currentTurnId: 'new-turn', executionState: 'running' } as RemoteSessionInfo,
+    ])).toHaveLength(0);
   });
 
   it('keeps a delayed stop warning on its own session until the next command', () => {

@@ -153,9 +153,10 @@ internal object SessionStoreSupport {
             messages = trimmedMsgs,
             pinned = current?.pinned ?: false,
             archived = current?.archived ?: false,
-            harnessMode = current?.harnessMode ?: "auto",
+            harnessMode = current?.harnessMode ?: "pi-sovereign",
             executionPlane = current?.executionPlane ?: "phone-direct-api",
             strengthProfile = current?.strengthProfile.orEmpty(),
+            effort = current?.effort.orEmpty(),
             todos = todos ?: current?.todos.orEmpty(),
         )
         if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
@@ -175,6 +176,7 @@ internal object SessionStoreSupport {
         executionPlane: String? = null,
         strengthProfile: String? = null,
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
+        effort: String? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
         val now = System.currentTimeMillis()
         val mutable = existing.toMutableList()
@@ -195,6 +197,7 @@ internal object SessionStoreSupport {
             harnessMode = harnessMode?.trim()?.ifEmpty { base.harnessMode } ?: base.harnessMode,
             executionPlane = executionPlane?.trim()?.ifEmpty { base.executionPlane } ?: base.executionPlane,
             strengthProfile = strengthProfile?.trim() ?: base.strengthProfile,
+            effort = effort ?: base.effort,
             todos = todos ?: base.todos,
         )
         if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
@@ -368,6 +371,7 @@ internal object SessionStoreSupport {
             harnessMode = source.harnessMode,
             executionPlane = source.executionPlane,
             strengthProfile = source.strengthProfile,
+            effort = source.effort,
             todos = source.todos,
         )
         val mutable = existing.toMutableList()
@@ -423,6 +427,7 @@ internal object SessionStoreSupport {
         put("id", record.id); put("sessionId", record.id); put("title", record.title); put("modelId", record.modelId)
         put("createdAt", record.createdAt); put("updatedAt", record.updatedAt); put("pinned", record.pinned); put("archived", record.archived)
         put("harnessMode", record.harnessMode); put("executionPlane", record.executionPlane); put("strengthProfile", record.strengthProfile)
+        put("effort", record.effort)
         put("messageCount", record.messages.size)
         put("todos", buildJsonArray {
             record.todos.forEach { t -> add(buildJsonObject { put("id", t.id); put("title", t.title); put("status", t.status) }) }

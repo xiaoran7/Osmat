@@ -1,10 +1,3 @@
-/**
- * Osmat v2.7.4 — Dedicated AgentHub Mode Left Sidebar (`SidebarAgentHubPanel.tsx`).
- * - Full-width visually aligned controls (device select, agent select, search, archive/batch bar).
- * - Non-destructive persistent session archive & batch archive (files untouched on disk).
- * - Clean separation between active running sessions and the currently selected session.
- * Author: Tanner
- */
 import { memo, useMemo, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
@@ -12,6 +5,8 @@ import {
   type AgentHubSidebarItem,
 } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
+import { combineConversations, filterConversations, LOCAL_DEVICE, type Conversation } from '../lib/conversationList';
+import { LocalSessionActions, SessionRenameInput } from './LocalSessionActions';
 import { useArchivedRemoteSessions } from '../state/archivedSessionsStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
@@ -27,7 +22,6 @@ import {
   IconRestore,
   IconSearch,
   IconShieldKey,
-  IconSliders,
 } from './Icons';
 
 const PAGE_SIZE = 24;
@@ -41,6 +35,7 @@ export interface SidebarAgentHubPanelProps {
   store: OsmatProductStore;
   agentHub: AgentHubGlobalStore;
   isMobile?: boolean;
+  onOpenLocalSession?: (sessionId: string) => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
 }
 
@@ -48,20 +43,24 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   store,
   agentHub,
   isMobile = false,
+  onOpenLocalSession,
   onOpenRemoteSession,
 }: SidebarAgentHubPanelProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isEn = locale === 'en';
-  const [selectedRunnerId, setSelectedRunnerId] = useState<string>('');
+  const [selectedRunnerId, setSelectedRunnerId] = useState('all');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const searchQuery = store.sessionSearchQuery ?? '';
+  const setSearchQuery = store.setSessionSearchQuery;
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const resetPagination = () => {
     setVisibleCount(PAGE_SIZE);
     setExpandClicks(0);
   };
-  const [showArchived, setShowArchived] = useState<boolean>(false);
+  const showArchived = store.sessionFilter === 'archived';
+  const showPinned = store.sessionFilter === 'pinned';
   const [batchMode, setBatchMode] = useState<boolean>(false);
   const [batchSelectedKeys, setBatchSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -76,45 +75,54 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [agentHub.runners],
   );
 
-  const model = useMemo(
+  const remote = useMemo(
     () =>
       buildAgentHubSidebarModel({
         runners: sortedRunners,
         sessions: agentHub.sessions,
-        selectedRunnerId,
-        selectedAgentId,
-        searchQuery,
+        selectedRunnerId: 'all',
+        selectedAgentId: 'all',
+        searchQuery: '',
         pendingCountForSession: agentHub.pendingCountForSession,
         activeTarget: agentHub.activeTarget,
         isEn,
       }),
-    [agentHub.activeTarget, agentHub.pendingCountForSession, agentHub.sessions, isEn, searchQuery, selectedAgentId, selectedRunnerId, sortedRunners],
+    [agentHub.activeTarget, agentHub.pendingCountForSession, agentHub.sessions, isEn, sortedRunners],
   );
-
-  const { activeItemsList, archivedItemsList } = useMemo(() => {
-    const active: AgentHubSidebarItem[] = [];
-    const archived: AgentHubSidebarItem[] = [];
+  const localRunner = sortedRunners.find(runner => runner.localDirect);
+  const conversations = useMemo(() => combineConversations(store.sessions ?? [], remote.items, localRunner,
+    store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn),
+  [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn]);
+  const hasSeparateLocal = !localRunner && Boolean(store.sessions?.length);
+  const deviceCount = sortedRunners.length + Number(hasSeparateLocal);
+  const device = deviceCount > 1 && (sortedRunners.some(runner => runner.id === selectedRunnerId) ||
+    (hasSeparateLocal && selectedRunnerId === LOCAL_DEVICE)) ? selectedRunnerId : 'all';
+  const model = useMemo(() => filterConversations(conversations, device, selectedAgentId, searchQuery, isEn),
+    [conversations, device, selectedAgentId, searchQuery, isEn]);
+  const { activeItemsList, archivedItemsList, pinnedItems } = useMemo(() => {
+    const active: Conversation[] = [];
+    const archived: Conversation[] = [];
     for (const item of model.items) {
-      if (archiveStore.isArchived(item)) archived.push(item);
+      if (item.kind === 'local' ? item.session.archived : archiveStore.isArchived(item)) archived.push(item);
       else active.push(item);
     }
-    return { activeItemsList: active, archivedItemsList: archived };
+    return { activeItemsList: active, archivedItemsList: archived, pinnedItems: active.filter(item => item.kind === 'local' && item.session.pinned) };
   }, [archiveStore, model.items]);
 
-  const displayedPool = showArchived ? archivedItemsList : activeItemsList;
+  const displayedPool = showArchived ? archivedItemsList : showPinned ? pinnedItems : activeItemsList;
 
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
-    if (sortedRunners.length > 1) {
+    if (deviceCount > 1) {
       const anyOnline = agentHub.onlineRunners.length > 0;
       opts.push({
         value: 'all',
-        label: isEn
-          ? `All Workstations (${agentHub.onlineRunners.length}/${sortedRunners.length})`
-          : `全部工作站 (${agentHub.onlineRunners.length}/${sortedRunners.length})`,
+        label: isEn ? 'All devices' : '全部设备',
+        badge: `${agentHub.onlineRunners.length}/${sortedRunners.length}`,
         icon: <span className={`remote-status-dot ${anyOnline ? 'online' : ''}`} />,
       });
     }
+    if (hasSeparateLocal) opts.push({ value: LOCAL_DEVICE, label: isEn ? 'This device' : '本机', icon: <IconMonitor size={14} /> });
     for (const r of sortedRunners) {
       const name = r.deviceName || r.id;
       const stateLabel = r.online ? (isEn ? 'Online' : '在线') : (isEn ? 'Offline' : '离线');
@@ -126,14 +134,15 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       });
     }
     return opts;
-  }, [agentHub.onlineRunners.length, isEn, sortedRunners]);
+  }, [agentHub.onlineRunners.length, isEn, sortedRunners, hasSeparateLocal, deviceCount]);
 
   const agentSelectOptions = useMemo<CdsSelectOption[]>(
     () =>
       model.agentOptions.map((opt) => ({
         value: opt.id,
-        label: `${opt.label} (${opt.count})`,
-        icon: opt.id === 'all' ? <IconMonitor size={14} /> : <AgentHubBrandIcon agent={opt.id} size={14} />,
+        label: opt.label,
+        badge: String(opt.count),
+        icon: opt.id === 'all' ? undefined : <AgentHubBrandIcon agent={opt.id} size={14} />,
       })),
     [model.agentOptions],
   );
@@ -152,7 +161,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   };
 
-  const handleOpenItem = async (item: AgentHubSidebarItem) => {
+  const handleOpenItem = async (item: Conversation) => {
     if (batchMode) {
       triggerTactileFeedback('tick');
       toggleBatchKey(item.key);
@@ -160,6 +169,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     }
     if (!item.canOpen) return;
     triggerTactileFeedback('tick');
+    if (item.kind === 'local') {
+      if (onOpenLocalSession) onOpenLocalSession(item.session.sessionId);
+      else store.selectSession(item.session.sessionId);
+      return;
+    }
     if (item.kind === 'bound' && item.hubSessionId) {
       if (onOpenRemoteSession) onOpenRemoteSession(item.runnerId, item.hubSessionId);
       else agentHub.selectRemoteSession(item.runnerId, item.hubSessionId);
@@ -190,54 +204,26 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     }
   };
 
-  const handleApplyBatchArchive = () => {
+  const handleApplyBatchArchive = async () => {
     const picked = displayedPool.filter((it) => batchSelectedKeys.has(it.key));
     if (picked.length === 0) return;
     triggerTactileFeedback('confirm');
-    if (showArchived) {
-      const count = archiveStore.unarchiveMany(picked);
-      store.pushToast(isEn ? `Restored ${count} session(s)` : `已批量恢复 ${count} 个会话`);
-    } else {
-      const count = archiveStore.archiveMany(picked);
-      store.pushToast(
-        isEn ? `Archived ${count} session(s) (files untouched)` : `已批量归档 ${count} 个会话（原文件未改动）`,
-      );
-    }
     setBatchSelectedKeys(new Set());
     setBatchMode(false);
+    const remoteItems = picked.filter(item => item.kind !== 'local');
+    const count = showArchived ? archiveStore.unarchiveMany(remoteItems) : archiveStore.archiveMany(remoteItems);
+    if (count) store.pushToast(showArchived
+      ? (isEn ? `Restored ${count} conversations` : `已恢复 ${count} 个对话`)
+      : (isEn ? `Archived ${count} conversations` : `已归档 ${count} 个对话`));
+    for (const item of picked) {
+      if (item.kind === 'local') await store.archiveSession(item.session.sessionId, !showArchived);
+    }
   };
-
-  if (!agentHub.configured) {
-    return (
-      <div className="ah-sb-panel">
-        <div className="ah-sb-empty-card">
-          <div className="ah-sb-empty-icon"><IconMonitor size={20} /></div>
-          <strong>{isEn ? 'Connect AgentHub Gateway' : '绑定 AgentHub 网关'}</strong>
-          <p>
-            {isEn
-              ? 'Link your AgentHub Gateway to browse PC Claude Code, Codex & Antigravity sessions right here.'
-              : '绑定 AgentHub 网关后，可在此直接管理多台电脑上的 Claude Code、Codex 与 Antigravity 会话。'}
-          </p>
-          <button
-            type="button"
-            className="btn btn-compact btn-primary"
-            onClick={() => {
-              if (isMobile) store.setDrawerOpen(false);
-              store.setSettingsOpen(true);
-            }}
-          >
-            <IconSliders size={13} />
-            <span>{isEn ? 'Configure Gateway' : '前往配置网关'}</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
 
   const visibleItems = displayedPool.slice(0, visibleCount);
   const remaining = Math.max(0, displayedPool.length - visibleItems.length);
   const firstPendingApproval = agentHub.allPendingApprovals?.[0] ?? null;
-  const showDeviceTagOnRow = model.effectiveRunnerId === 'all' && sortedRunners.length > 1;
+  const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
   const selectedBatchCount = visibleItems.reduce((acc, it) => acc + (batchSelectedKeys.has(it.key) ? 1 : 0), 0);
   const allVisibleSelected = visibleItems.length > 0 && selectedBatchCount === visibleItems.length;
 
@@ -245,23 +231,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     <div className="ah-sb-panel">
       {/* 1. Full-Width Symmetrical Filter Controls */}
       <div className="ah-sb-controls">
-        <div className="ah-sb-device-bar">
-          {sortedRunners.length === 0 ? (
-            <div className="ah-sb-single-device">
-              <span className="remote-status-dot" />
-              <span className="ah-sb-device-name">
-                {agentHub.loading
-                  ? (isEn ? 'Syncing workstations…' : '正在同步工作站…')
-                  : (isEn ? 'No workstation connected' : '暂无已连接工作站')}
-              </span>
-            </div>
-          ) : (
+        {deviceCount > 1 ? (
+          <div className="ah-sb-device-bar">
             <div className="ah-sb-device-select">
               <CdsSelect
-                label={isEn ? 'Select workstation' : '选择工作站'}
+                label={isEn ? 'Filter by device' : '按设备筛选'}
                 variant="compact"
-                matchTriggerWidth
-                value={model.effectiveRunnerId}
+                value={device}
                 options={deviceOptions}
                 onChange={(val) => {
                   setSelectedRunnerId(val);
@@ -271,15 +247,14 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 }}
               />
             </div>
-          )}
-        </div>
+          </div>
+        ) : null}
 
         {model.agentOptions.length > 2 ? (
           <div className="ah-sb-agent-select">
             <CdsSelect
               label={isEn ? 'Filter by Agent' : '按 Agent 筛选'}
               variant="compact"
-              matchTriggerWidth
               value={model.agentOptions.some((o) => o.id === selectedAgentId) ? selectedAgentId : 'all'}
               options={agentSelectOptions}
               onChange={(val) => {
@@ -301,16 +276,17 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             onChange={(e) => {
               setSearchQuery(e.target.value);
               resetPagination();
+              setBatchSelectedKeys(new Set());
             }}
             placeholder={isEn ? 'Filter sessions, agent, folder…' : '筛选会话、Agent 或目录…'}
-            aria-label={isEn ? 'Filter AgentHub sessions' : '筛选 AgentHub 会话'}
+            aria-label={isEn ? 'Search conversations' : '搜索对话'}
           />
           {searchQuery ? (
             <button
               type="button"
               className="remote-search-clear"
               aria-label={isEn ? 'Clear search' : '清空搜索'}
-              onClick={() => setSearchQuery('')}
+              onClick={() => { setSearchQuery(''); resetPagination(); setBatchSelectedKeys(new Set()); }}
             >
               <IconClose size={11} />
             </button>
@@ -323,31 +299,36 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             <button
               type="button"
               role="tab"
-              aria-selected={!showArchived}
-              className={`ah-sb-archive-tab${!showArchived ? ' active' : ''}`}
+              aria-selected={!showArchived && !showPinned}
+              className={`ah-sb-archive-tab${!showArchived && !showPinned ? ' active' : ''}`}
               onClick={() => {
-                setShowArchived(false);
+                store.setSessionFilter('all');
                 setBatchSelectedKeys(new Set());
                 resetPagination();
               }}
             >
-              <span>{isEn ? 'Active' : '全部'}</span>
+              <span>{t.filterAll}</span>
               <span className="tabular">{activeItemsList.length}</span>
             </button>
+            {pinnedItems.length || showPinned ? (
+              <button type="button" role="tab" aria-selected={showPinned}
+                className={`ah-sb-archive-tab${showPinned ? ' active' : ''}`}
+                onClick={() => { store.setSessionFilter('pinned'); resetPagination(); setBatchSelectedKeys(new Set()); }}>
+                <span>{t.filterPinned}</span>
+              </button>
+            ) : null}
             <button
               type="button"
               role="tab"
               aria-selected={showArchived}
               className={`ah-sb-archive-tab${showArchived ? ' active' : ''}`}
               onClick={() => {
-                setShowArchived(true);
+                store.setSessionFilter('archived');
                 setBatchSelectedKeys(new Set());
                 resetPagination();
               }}
             >
-              <IconArchive size={11} />
-              <span>{isEn ? 'Archived' : '已归档'}</span>
-              {archivedItemsList.length > 0 ? <span className="tabular">{archivedItemsList.length}</span> : null}
+              <span>{t.filterArchived}</span>
             </button>
           </div>
 
@@ -428,7 +409,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       ) : null}
 
       {/* 3. Scrollable Session Tree */}
-      <nav className="remote-session-tree ah-sb-tree" aria-label="AgentHub 会话列表">
+      <nav className="remote-session-tree ah-sb-tree" aria-label={isEn ? 'Conversations' : '对话列表'}>
+        {store.sessionsUnavailable ? (
+          <button type="button" className="btn btn-compact btn-subtle" onClick={() => void store.refreshBootstrap()}>
+            {t.retrySessions}
+          </button>
+        ) : null}
         {bannerError ? (
           <div className="sidebar-ws-error ah-sb-error-card" role="alert">
             <span className="ah-sb-error-summary">{bannerError.summary}</span>
@@ -441,7 +427,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           </div>
         ) : null}
 
-        {agentHub.loading && model.items.length === 0 ? (
+        {agentHub.loading && conversations.length === 0 ? (
           <div className="ah-sb-loading-hint">
             <span className="remote-session-shimmer-label">
               {isEn ? 'Loading workstation sessions…' : '正在同步工作站会话…'}
@@ -449,33 +435,23 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           </div>
         ) : visibleItems.length === 0 ? (
           <div className="remote-workspace-empty-hint" style={{ padding: '14px 8px', lineHeight: 1.6 }}>
-            {showArchived
-              ? (isEn ? 'No archived sessions yet. Archived items stay hidden here without modifying local files.' : '暂无已归档会话。归档仅在前端隐藏，不会改动原文件。')
-              : model.totalUnfilteredCount === 0
-                ? (isEn
-                    ? 'No remote sessions yet. Click "New Chat" above and pick a workstation in the composer.'
-                    : '暂无远端会话，点击上方「新建对话」并在输入框顶部选择电脑工作站发起。')
-                : (isEn ? 'No sessions match current filter.' : '当前筛选条件下没有匹配的会话。')}
+            {conversations.length === 0 ? t.emptySessions : t.noFilteredSessions}
           </div>
         ) : (
           <div className="ah-sb-list">
             {visibleItems.map((item) => {
               const activeSess = agentHub.activeSession;
-              const isSelected = Boolean(
-                !batchMode &&
-                  ((item.kind === 'bound' &&
-                    item.hubSessionId &&
-                    agentHub.activeTarget?.runnerId === item.runnerId &&
-                    agentHub.activeTarget?.hubSessionId === item.hubSessionId) ||
-                    (item.providerSessionId &&
-                      activeSess?.runnerId === item.runnerId &&
-                      activeSess?.providerSessionId &&
-                      activeSess.providerSessionId.toLowerCase() === item.providerSessionId.toLowerCase())),
-              );
+              const source = item.kind === 'local' ? item.mirror : item;
+              const isSelected = !batchMode && (agentHub.activeTarget
+                ? source?.runnerId === agentHub.activeTarget.runnerId &&
+                  (source.hubSessionId === agentHub.activeTarget.hubSessionId ||
+                    (!!source.providerSessionId && activeSess?.providerSessionId?.toLowerCase() === source.providerSessionId.toLowerCase()))
+                : item.kind === 'local' && item.session.sessionId === store.activeSessionId);
               const isChecked = batchMode && batchSelectedKeys.has(item.key);
               const isRunning = !showArchived && item.status.dotClass === 'running';
               const isLiveItem = !showArchived && (item.status.dotClass === 'running' || item.status.dotClass === 'waiting');
-              const showMetaRow =
+              const pinned = item.kind === 'local' && item.session.pinned;
+              const showMetaRow = pinned ||
                 item.status.badgeKind === 'waiting' ||
                 item.status.badgeKind === 'reconnecting' ||
                 showDeviceTagOnRow;
@@ -484,9 +460,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                   <div
                     className={`ah-tree-row${isSelected ? ' selected' : ''}${isChecked ? ' is-batch-checked' : ''}${isLiveItem ? ' is-live-active' : ''}${item.pendingCount > 0 ? ' has-pending' : ''}`}
                   >
+                    {item.kind === 'local' && renamingId === item.session.sessionId ? (
+                      <SessionRenameInput session={item.session} store={store} onClose={() => setRenamingId(null)} />
+                    ) : (
                     <button
                       type="button"
                       className="ah-tree-row-main"
+                      aria-current={isSelected ? 'page' : undefined}
                       disabled={!batchMode && !item.canOpen}
                       aria-pressed={batchMode ? isChecked : undefined}
                       title={!batchMode && !item.canOpen ? (isEn ? 'Active on PC (preview unavailable)' : '电脑端运行中（暂不支持预览）') : undefined}
@@ -511,6 +491,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                         </span>
                         {showMetaRow ? (
                           <span className="ah-tree-meta">
+                            {pinned ? <span className="ah-tree-tag">{t.filterPinned}</span> : null}
                             {item.status.badgeKind === 'waiting' ? (
                               <span className="ah-tree-badge is-waiting">{item.status.badgeLabel}</span>
                             ) : item.status.badgeKind === 'reconnecting' ? (
@@ -523,8 +504,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                         ) : null}
                       </span>
                     </button>
+                    )}
 
-                    {!batchMode ? (
+                    {!batchMode && item.kind === 'local' ? (
+                      <LocalSessionActions session={item.session} store={store} onRename={() => setRenamingId(item.session.sessionId)} />
+                    ) : !batchMode && item.kind !== 'local' ? (
                       <div className="ah-tree-trailing">
                         {item.pendingCount > 0 ? (
                           <span className="ah-tree-pending-dot tabular" title={isEn ? 'Needs attention' : '待处理'}>

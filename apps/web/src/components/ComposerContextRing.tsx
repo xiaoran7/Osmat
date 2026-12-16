@@ -1,16 +1,16 @@
 /**
  * Osmat v2.5.5 — Claude Desktop-Style Context Usage Ring & Breakdown Popover (`ComposerContextRing.tsx`).
- * - Placed on the right side of the composer toolbar next to Send.
+ * - Shared context indicator aligned with the first input line.
  * - Hover shows compact `XXXk / XXXk · XX%` tooltip.
  * - Click opens a portaled stacked-bar breakdown chart with real session, prompt, memory & attachment token metrics.
  * Author: Tanner
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useMemo, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
 import { getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
 import type { OsmatProductStore } from '../types/product';
-import { getActiveCssZoom } from '../utils/tauriHostBridge';
+import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { IconClose } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
 
@@ -45,6 +45,7 @@ function estimateTextTokens(text: string | undefined): number {
 
 export function formatTokensCompactK(tokens: number): string {
   const safe = Math.max(0, Math.round(tokens));
+  if (safe < 1_000) return String(safe);
   if (safe < 10_000) return `${(safe / 1000).toFixed(1)}k`;
   if (safe < 1_000_000) return `${Math.round(safe / 1000)}k`;
   return `${(safe / 1_000_000).toFixed(2)}M`;
@@ -214,57 +215,82 @@ function useThrottledStreamingTokens(sessionId: string | undefined, isRunning: b
   return tokens;
 }
 
-export interface ContextPopoverRectInput {
-  vpW: number;
-  vpH: number;
-  windowInnerH: number;
+export function ContextUsageButton({
+  open, onToggle, isEn, isMobile, card, value, pct, model, icon, hasQuotes, footnote, children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  isEn: boolean;
   isMobile: boolean;
-  triggerRect: { left: number; right: number; top: number; width: number } | null;
-  cardRect: { left: number; right: number; top: number; width: number } | null;
-  cssZoom?: number;
-}
-
-export function computeContextPopoverStyle(input: ContextPopoverRectInput): CSSProperties {
-  const z = input.cssZoom && Number.isFinite(input.cssZoom) && input.cssZoom > 0.1 ? input.cssZoom : 1;
-  const vpW = Math.round(input.vpW / z);
-  const vpH = Math.round(input.vpH / z);
-  const innerH = input.windowInnerH / z;
-  const trigTop = input.triggerRect ? input.triggerRect.top / z : input.cardRect ? input.cardRect.top / z : vpH - 72;
-  // Anchor directly above the ring button so the breakdown card overlaps the composer cleanly instead of floating far away
-  const bottomPx = Math.max(12, Math.round(innerH - trigTop + 8));
-  const maxHeight = Math.max(200, Math.min(420, Math.floor(trigTop - 20)));
-
-  if (input.isMobile || vpW <= 640) {
-    return {
-      position: 'fixed',
-      left: '12px',
-      right: '12px',
-      bottom: `${bottomPx}px`,
-      top: 'auto',
-      width: 'auto',
-      maxWidth: 'none',
-      maxHeight: `${maxHeight}px`,
-    };
-  }
-
-  const desiredW = Math.min(352, vpW - 24);
-  const rightEdge = input.triggerRect
-    ? input.triggerRect.right / z
-    : input.cardRect
-      ? input.cardRect.right / z
-      : vpW - 16;
-  const rawRightPx = Math.round(vpW - rightEdge);
-  const maxRightPx = Math.max(12, vpW - desiredW - 12);
-  const rightPx = Math.max(12, Math.min(maxRightPx, rawRightPx));
-  return {
-    position: 'fixed',
-    left: 'auto',
-    right: `${rightPx}px`,
-    bottom: `${bottomPx}px`,
-    top: 'auto',
-    width: `${desiredW}px`,
-    maxHeight: `${maxHeight}px`,
-  };
+  card: RefObject<HTMLElement | null>;
+  value: string;
+  pct: number | null;
+  model?: string;
+  icon?: ReactNode;
+  hasQuotes?: boolean;
+  footnote: string;
+  children: ReactNode;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const style = useComposerPopoverStyle({
+    open, anchorRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
+  });
+  const title = isEn ? 'Context window' : '上下文占用';
+  const percentage = pct === null ? '' : `${pct < 10 ? pct.toFixed(1) : Math.round(pct)}%`;
+  return (
+    <div className="ctx-ring-wrap">
+      <button
+        type="button" className="ctx-ring-btn" data-composer-popover="context-trigger"
+        aria-haspopup="dialog" aria-expanded={open} aria-label={[title, value, percentage].filter(Boolean).join(' · ')}
+        onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
+        onPointerLeave={() => setHovered(false)}
+        onFocus={event => setHovered(event.currentTarget.matches(':focus-visible'))}
+        onBlur={() => setHovered(false)}
+        onClick={() => { setHovered(false); onToggle(); }}
+      >
+        <svg className="ctx-ring-svg" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+          <circle className="ctx-ring-track" cx="11" cy="11" r="7.5" fill="none" strokeWidth="2.3"
+            pathLength="100" strokeDasharray={pct === null ? '5 5' : undefined} />
+          {pct !== null && pct > 0 && (
+            <circle className="ctx-ring-fill" cx="11" cy="11" r="7.5" fill="none"
+              stroke={pct >= 85 ? 'var(--remote-red)' : pct >= 65 ? 'var(--remote-amber)' : 'var(--cds-clay)'}
+              strokeWidth="2.3" strokeLinecap="round" pathLength="100" strokeDasharray="100"
+              strokeDashoffset={100 - pct} transform="rotate(-90 11 11)" />
+          )}
+        </svg>
+        {hasQuotes && <span className="ctx-ring-dot" aria-hidden="true" />}
+      </button>
+      {hovered && !open && (
+        <div className="ctx-ring-hover-tip tabular" role="tooltip">
+          {value}
+          {percentage && <span className="ctx-ring-hover-pct">{percentage}</span>}
+        </div>
+      )}
+      {open && style && createPortal(
+        <div data-composer-popover="context" role="dialog" aria-label={title}
+          className="composer-model-popover is-portaled ctx-ring-popover" style={style}>
+          <div className="ctx-ring-pop-head">
+            <div className="ctx-ring-pop-title">
+              <strong>{title}</strong>
+              {model && <span className="ctx-ring-pop-model">
+                {icon}
+                <span className="ctx-ring-pop-model-text" title={model}>{model}</span>
+              </span>}
+            </div>
+            <div className="ctx-ring-pop-total tabular">
+              <strong>{value}</strong>
+              {percentage && <span>{percentage}</span>}
+            </div>
+          </div>
+          {children}
+          <div className="ctx-ring-pop-foot">
+            <span>{footnote}</span>
+            <button type="button" className="remote-card-mini-copy" onClick={onToggle}>{isEn ? 'Close' : '收起'}</button>
+          </div>
+        </div>, document.body,
+      )}
+    </div>
+  );
 }
 
 export function ComposerContextRing({
@@ -272,7 +298,6 @@ export function ComposerContextRing({
   composerDraft,
   open,
   onToggle,
-  onClose,
   isMobile,
   composerCardRef,
 }: {
@@ -280,16 +305,11 @@ export function ComposerContextRing({
   composerDraft: string;
   open: boolean;
   onToggle: () => void;
-  onClose: () => void;
   isMobile: boolean;
   composerCardRef: RefObject<HTMLElement | null>;
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const [hovered, setHovered] = useState(false);
-  const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
 
   const isStreamingActive = Boolean(
     store.streamingRun && store.activeSession && store.streamingRun.sessionId === store.activeSession.sessionId,
@@ -309,255 +329,92 @@ export function ComposerContextRing({
   );
 
   const compactLabel = `${formatTokensCompactK(summary.usedTokens)} / ${formatTokensCompactK(summary.maxTokens)}`;
-  const pctDisplay = summary.pct < 10 ? summary.pct.toFixed(1) : String(Math.round(summary.pct));
-  const ringTone = summary.pct >= 85 ? 'var(--remote-red)' : summary.pct >= 65 ? 'var(--remote-amber)' : 'var(--cds-clay)';
-
-  // SVG circular gauge geometry (r = 7.5, circumference ~= 47.124)
-  const radius = 7.5;
-  const circumference = 2 * Math.PI * radius;
-  const visualPct = Math.max(summary.usedTokens > 0 ? 4 : 0, Math.min(100, summary.pct));
-  const dashOffset = circumference * (1 - visualPct / 100);
 
   const activeModel = useMemo(
     () => store.models.find((m) => m.id === store.selectedModelId) ?? store.models[0],
     [store.models, store.selectedModelId],
   );
 
-  const measure = useCallback(() => {
-    if (!open || typeof window === 'undefined') return;
-    const rawCard = composerCardRef.current?.getBoundingClientRect() ?? null;
-    const rawTrig = triggerRef.current?.getBoundingClientRect() ?? null;
-    setBoxStyle(
-      computeContextPopoverStyle({
-        vpW: Math.round(window.visualViewport?.width ?? window.innerWidth),
-        vpH: Math.round(window.visualViewport?.height ?? window.innerHeight),
-        windowInnerH: window.innerHeight,
-        isMobile,
-        triggerRect: rawTrig ? { left: rawTrig.left, right: rawTrig.right, top: rawTrig.top, width: rawTrig.width } : null,
-        cardRect: rawCard ? { left: rawCard.left, right: rawCard.right, top: rawCard.top, width: rawCard.width } : null,
-        cssZoom: getActiveCssZoom(),
-      }),
-    );
-  }, [composerCardRef, isMobile, open]);
-
-  useLayoutEffect(() => {
-    measure();
-  }, [measure, store.quotes.length]);
-
-  useEffect(() => {
-    if (!open) return;
-    let rafId: number | null = null;
-    const onReflow = (evt?: Event) => {
-      if (evt?.type === 'scroll' && evt.target instanceof Node && panelRef.current?.contains(evt.target)) {
-        return;
-      }
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measure();
-      });
-    };
-    window.addEventListener('resize', onReflow, { passive: true });
-    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', onReflow);
-    window.visualViewport?.addEventListener('scroll', onReflow);
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', onReflow);
-      window.removeEventListener('scroll', onReflow, true);
-      window.visualViewport?.removeEventListener('resize', onReflow);
-      window.visualViewport?.removeEventListener('scroll', onReflow);
-    };
-  }, [measure, open]);
-
-  const barDenom = Math.max(summary.maxTokens, summary.usedTokens, 1);
+  const footnote = summary.pct >= 75
+    ? isEn ? 'Near the context limit. Older messages may be compressed.' : '接近上下文上限，系统可能会压缩较早的消息。'
+    : isEn ? 'Estimated usage. Long conversations are compacted automatically.' : '用量为估算值。对话过长时会自动压缩上下文。';
 
   return (
-    <div
-      className="ctx-ring-wrap"
-      onPointerEnter={(e) => {
-        if (e.pointerType !== 'touch') setHovered(true);
-      }}
-      onPointerLeave={() => setHovered(false)}
-    >
-      <button
-        ref={triggerRef}
-        type="button"
-        className={`ctx-ring-btn${open ? ' active' : ''}`}
-        aria-expanded={open}
-        aria-label={isEn ? `Context usage ${compactLabel} (${pctDisplay}%)` : `上下文用量 ${compactLabel}（${pctDisplay}%）`}
-        onFocus={(e) => {
-          try {
-            if (e.currentTarget.matches(':focus-visible')) setHovered(true);
-          } catch { /* ignore */ }
-        }}
-        onBlur={() => setHovered(false)}
-        onClick={() => {
-          setHovered(false);
-          onToggle();
-        }}
-      >
-        <svg className="ctx-ring-svg" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
-          <circle
-            className="ctx-ring-track"
-            cx="11"
-            cy="11"
-            r={radius}
-            fill="none"
-            strokeWidth="2.3"
-          />
-          <circle
-            className="ctx-ring-fill"
-            cx="11"
-            cy="11"
-            r={radius}
-            fill="none"
-            stroke={ringTone}
-            strokeWidth="2.3"
-            strokeLinecap="round"
-            strokeDasharray={circumference}
-            strokeDashoffset={dashOffset}
-            transform="rotate(-90 11 11)"
-          />
-        </svg>
-        {store.quotes.length > 0 ? <span className="ctx-ring-dot" aria-hidden="true" /> : null}
-      </button>
+    <ContextUsageButton open={open} onToggle={onToggle} isEn={isEn} isMobile={isMobile} card={composerCardRef}
+      value={compactLabel} pct={summary.pct} hasQuotes={store.quotes.length > 0} footnote={footnote}
+      model={summary.modelLabel} icon={<ModelVendorIcon modelId={activeModel?.id || store.selectedModelId}
+        provider={activeModel?.provider} displayName={summary.modelLabel} size={13} />}>
+      <ContextBreakdown store={store} summary={summary} isEn={isEn} />
+    </ContextUsageButton>
+  );
+}
 
-      {hovered && !open ? (
-        <div className="ctx-ring-hover-tip" role="tooltip">
-          <span className="tabular">{compactLabel}</span>
-          <span className="ctx-ring-hover-pct tabular">{pctDisplay}%</span>
+function ContextBreakdown({ store, summary, isEn }: {
+  store: OsmatProductStore;
+  summary: ContextUsageSummary;
+  isEn: boolean;
+}) {
+  const capacity = Math.max(summary.maxTokens, summary.usedTokens);
+  return (
+    <>
+      <div className="ctx-ring-bar" aria-hidden="true">
+        {summary.segments.map(segment => segment.tokens > 0 && (
+          <span key={segment.id} className="ctx-ring-bar-seg"
+            style={{ width: `${segment.tokens / capacity * 100}%`, background: segment.color }}
+            title={`${isEn ? segment.labelEn : segment.labelZh}: ${formatTokensCompactK(segment.tokens)}`} />
+        ))}
+      </div>
+      <div className="ctx-ring-legend">
+        {summary.segments.map(segment => {
+          const sharePct = segment.tokens / summary.maxTokens * 100;
+          return (
+            <div key={segment.id} className="ctx-ring-legend-row">
+              <span className="ctx-ring-legend-left">
+                <span className="ctx-ring-swatch" style={{ background: segment.color }} aria-hidden="true" />
+                <span>{isEn ? segment.labelEn : segment.labelZh}</span>
+              </span>
+              <span className="ctx-ring-legend-val tabular">
+                <span>{formatTokensCompactK(segment.tokens)}</span>
+                <small>{sharePct < 0.1 && segment.tokens > 0 ? '<0.1%' : `${sharePct.toFixed(1)}%`}</small>
+              </span>
+            </div>
+          );
+        })}
+        <div className="ctx-ring-legend-row is-free">
+          <span className="ctx-ring-legend-left">
+            <span className="ctx-ring-swatch is-free" aria-hidden="true" />
+            <span>{isEn ? 'Available' : '剩余可用空间'}</span>
+          </span>
+          <span className="ctx-ring-legend-val tabular">
+            <span>{formatTokensCompactK(summary.freeTokens)}</span>
+            <small>{(100 - summary.pct).toFixed(1)}%</small>
+          </span>
         </div>
-      ) : null}
-
-      {open && typeof document !== 'undefined'
-        ? createPortal(
-            <div
-              ref={panelRef}
-              data-composer-popover="context"
-              className="composer-model-popover is-portaled ctx-ring-popover"
-              role="dialog"
-              aria-label={isEn ? 'Context window breakdown' : '上下文占用明细'}
-              style={boxStyle ?? { position: 'fixed', right: 16, bottom: 88, width: 348, visibility: 'hidden' }}
-            >
-              <div className="ctx-ring-pop-head">
-                <div className="ctx-ring-pop-title">
-                  <strong>{isEn ? 'Context Window' : '上下文占用'}</strong>
-                  <span className="ctx-ring-pop-model">
-                    <ModelVendorIcon
-                      modelId={activeModel?.id || store.selectedModelId}
-                      provider={activeModel?.provider}
-                      displayName={summary.modelLabel}
-                      size={13}
-                    />
-                    <span className="ctx-ring-pop-model-text">{summary.modelLabel}</span>
-                  </span>
-                </div>
-                <div className="ctx-ring-pop-total tabular">
-                  <strong>{compactLabel}</strong>
-                  <span>{pctDisplay}%</span>
-                </div>
-              </div>
-
-              {/* Stacked Horizontal Proportion Chart */}
-              <div className="ctx-ring-bar" role="img" aria-label={`${compactLabel} (${pctDisplay}%)`}>
-                {summary.segments.map((seg) => {
-                  const segPct = (seg.tokens / barDenom) * 100;
-                  if (seg.tokens <= 0) return null;
-                  return (
-                    <span
-                      key={seg.id}
-                      className="ctx-ring-bar-seg"
-                      style={{
-                        width: `${Math.max(1.2, segPct)}%`,
-                        background: seg.color,
-                      }}
-                      title={`${isEn ? seg.labelEn : seg.labelZh}: ${formatTokensCompactK(seg.tokens)}`}
-                    />
-                  );
-                })}
-              </div>
-
-              {/* Detailed Breakdown Legend */}
-              <div className="ctx-ring-legend">
-                {summary.segments.map((seg) => {
-                  const sharePct = (seg.tokens / summary.maxTokens) * 100;
-                  return (
-                    <div key={seg.id} className="ctx-ring-legend-row">
-                      <span className="ctx-ring-legend-left">
-                        <span className="ctx-ring-swatch" style={{ background: seg.color }} aria-hidden="true" />
-                        <span>{isEn ? seg.labelEn : seg.labelZh}</span>
-                      </span>
-                      <span className="ctx-ring-legend-val tabular">
-                        <span>{formatTokensCompactK(seg.tokens)}</span>
-                        <small>{sharePct < 0.1 && seg.tokens > 0 ? '<0.1%' : `${sharePct.toFixed(1)}%`}</small>
-                      </span>
-                    </div>
-                  );
-                })}
-                <div className="ctx-ring-legend-row is-free">
-                  <span className="ctx-ring-legend-left">
-                    <span className="ctx-ring-swatch is-free" aria-hidden="true" />
-                    <span>{isEn ? 'Available Free Space' : '剩余可用空间'}</span>
-                  </span>
-                  <span className="ctx-ring-legend-val tabular">
-                    <span>{formatTokensCompactK(summary.freeTokens)}</span>
-                    <small>{Math.max(0, 100 - summary.pct).toFixed(1)}%</small>
-                  </span>
-                </div>
-              </div>
-
-              {store.quotes.length > 0 ? (
-                <>
-                  <div className="remote-attach-menu-divider" />
-                  <div className="composer-ctx-head">
-                    <span className="composer-tier-section-label" style={{ padding: 0 }}>
-                      {isEn ? `Attached (${store.quotes.length})` : `已附文件与引用（${store.quotes.length}）`}
-                    </span>
-                    <button
-                      type="button"
-                      className="remote-card-mini-copy"
-                      onClick={() => store.clearQuotes()}
-                    >
-                      {isEn ? 'Clear all' : '清空已附'}
-                    </button>
-                  </div>
-                  <div className="composer-ctx-quotes">
-                    {store.quotes.map((q) => (
-                      <div key={q.id} className="composer-ctx-quote-row">
-                        <span className="composer-ctx-quote-label">{q.label}</span>
-                        <button
-                          type="button"
-                          className="remote-search-clear"
-                          aria-label={`Remove ${q.label}`}
-                          onClick={() => store.removeQuote(q.id)}
-                        >
-                          <IconClose size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              ) : null}
-
-              <div className="ctx-ring-pop-foot">
-                <span>
-                  {summary.pct >= 75
-                    ? isEn
-                      ? 'Approaching context limit; Osmat auto-compacts cleanly.'
-                      : '接近上下文上限，系统将在阈值处自动无损压缩。'
-                    : isEn
-                      ? 'Auto-compaction protects long sessions automatically.'
-                      : '长对话到达阈值时会自动触发上下文压缩保护。'}
-                </span>
-                <button type="button" className="remote-card-mini-copy" onClick={onClose}>
-                  {isEn ? 'Done' : '收起'}
+      </div>
+      {store.quotes.length > 0 && (
+        <>
+          <div className="remote-attach-menu-divider" />
+          <div className="composer-ctx-head">
+            <span className="composer-tier-section-label" style={{ padding: 0 }}>
+              {isEn ? `Attached (${store.quotes.length})` : `已附文件与引用（${store.quotes.length}）`}
+            </span>
+            <button type="button" className="remote-card-mini-copy" onClick={() => store.clearQuotes()}>
+              {isEn ? 'Clear all' : '清空已附'}
+            </button>
+          </div>
+          <div className="composer-ctx-quotes">
+            {store.quotes.map(quote => (
+              <div key={quote.id} className="composer-ctx-quote-row">
+                <span className="composer-ctx-quote-label">{quote.label}</span>
+                <button type="button" className="remote-search-clear"
+                  aria-label={isEn ? `Remove ${quote.label}` : `移除${quote.label}`} onClick={() => store.removeQuote(quote.id)}>
+                  <IconClose size={12} />
                 </button>
               </div>
-            </div>,
-            document.body,
-          )
-        : null}
-    </div>
+            ))}
+          </div>
+        </>
+      )}
+    </>
   );
 }

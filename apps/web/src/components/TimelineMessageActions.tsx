@@ -3,7 +3,7 @@
  * Split from `TimelineToolGroupCard.tsx` for strict single-file hygiene (< 650 lines).
  * Author: Tanner
  */
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { TodoChecklistItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
@@ -12,7 +12,9 @@ import { useStreamingDeltaForSession } from '../state/ephemeralStores';
 import type { BranchSiblingInfo } from '../state/productSessionTree';
 import type { ActiveStreamingRun } from '../types/product';
 import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
+import { getActiveCssZoom } from '../utils/tauriHostBridge';
 import {
+  IconArrowDown,
   IconCheck,
   IconCopy,
   IconMoreHorizontal,
@@ -26,15 +28,42 @@ function mapLiveTodosToPlanSteps(todos: ReadonlyArray<TodoChecklistItem>): PlanS
   return todos.map((it) => ({ step: it.title, status: normalizePlanStepStatus(it.status) }));
 }
 
-export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, modelLabel, retry, retryDisabled }: {
+export function JumpToLatest({ isEn, running, onClick }: { isEn: boolean; running: boolean; onClick: () => void }) {
+  const label = isEn ? 'Jump to latest' : '回到底部';
+  return (
+    <button type="button" className="remote-scroll-bottom-btn" onClick={onClick} aria-label={label} title={label}>
+      <IconArrowDown size={18} />
+      {running ? <span className="remote-scroll-bottom-live-dot" aria-hidden="true" /> : null}
+    </button>
+  );
+}
+
+function messageMenuStyle(anchor: DOMRect, align: 'start' | 'end') {
+  const zoom = getActiveCssZoom();
+  const viewportWidth = window.innerWidth / zoom;
+  const width = Math.min(210, viewportWidth - 24);
+  const left = align === 'end' ? anchor.right / zoom - width : anchor.left / zoom;
+  const spaceAbove = anchor.top / zoom;
+  const spaceBelow = (window.innerHeight - anchor.bottom) / zoom;
+  return {
+    width,
+    left: Math.max(12, Math.min(viewportWidth - width - 12, left)),
+    ...(spaceAbove > spaceBelow ? { bottom: (window.innerHeight - anchor.top) / zoom + 6 } : { top: anchor.bottom / zoom + 6 }),
+    maxHeight: Math.max(spaceAbove, spaceBelow) - 18,
+  };
+}
+
+export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, modelLabel, retry, retryDisabled, children }: {
   isEn: boolean; align: 'start' | 'end'; buttonClass: string; timestampLabel?: string; modelLabel?: string;
   retry?: () => void; retryDisabled?: boolean;
+  children?: ReactNode;
 }) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!anchor) return;
+    menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     const close = () => setAnchor(null);
     const outside = (event: Event) => {
       if (!menu.current?.contains(event.target as Node) && !button.current?.contains(event.target as Node)) close();
@@ -56,28 +85,27 @@ export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, mode
       window.removeEventListener('resize', close);
     };
   }, [anchor]);
-  const above = anchor && anchor.top > window.innerHeight - anchor.bottom;
-  const width = anchor ? Math.min(210, window.innerWidth - 24) : 0;
   return (
     <div className="msg-more-wrap">
       <button ref={button} type="button" className={`${buttonClass}${anchor ? ' is-active' : ''}`}
         aria-label={isEn ? 'More message actions' : '更多消息操作'} aria-expanded={Boolean(anchor)}
         onClick={event => setAnchor(anchor ? null : event.currentTarget.getBoundingClientRect())}>
-        <IconMoreHorizontal size={14} />
+        <IconMoreHorizontal size={17} />
       </button>
       {anchor && createPortal(
         <div ref={menu} className="msg-more-menu" role="group" aria-label={isEn ? 'Message actions' : '消息操作'}
-          style={{
-            width, left: Math.max(12, Math.min(window.innerWidth - width - 12, align === 'end' ? anchor.right - width : anchor.left)),
-            ...(above ? { bottom: window.innerHeight - anchor.top + 6 } : { top: anchor.bottom + 6 }),
-            maxHeight: (above ? anchor.top : window.innerHeight - anchor.bottom) - 18,
-          }}>
+          onBlur={event => {
+            const next = event.relatedTarget;
+            if (next !== button.current && !(next instanceof Node && event.currentTarget.contains(next))) setAnchor(null);
+          }}
+          style={messageMenuStyle(anchor, align)}>
           {timestampLabel || modelLabel ? (
             <div className="msg-more-meta">
               {timestampLabel ? <span className="tabular">{timestampLabel}</span> : null}
               {modelLabel ? <span>{modelLabel}</span> : null}
             </div>
           ) : null}
+          {children}
           {retry ? (
             <button type="button" className="msg-more-item" disabled={retryDisabled} onClick={() => { setAnchor(null); retry(); }}>
               <IconRefresh size={13} /><span>{isEn ? 'Retry' : '重试'}</span>
@@ -91,7 +119,7 @@ export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, mode
 export const MessageActionRow = memo(function MessageActionRow({
   content, quoteLabel: _quoteLabel, entryId: _entryId, onQuote: _onQuote, onBranchEntry: _onBranchEntry,
   onSendToDovet: _onSendToDovet, onRegenerate, onEditResend: _onEditResend, onRetry,
-  branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false,
+  branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
 }: {
   content: string; quoteLabel: string; entryId: string;
   onQuote?: (label: string, text: string) => void;
@@ -103,6 +131,7 @@ export const MessageActionRow = memo(function MessageActionRow({
   branchSiblingInfo?: BranchSiblingInfo | null;
   onSwitchBranch?: (leafId: string) => void;
   align?: 'start' | 'end';
+  compact?: boolean;
   timestampLabel?: string;
   modelLabel?: string;
   retryDisabled?: boolean;
@@ -114,10 +143,9 @@ export const MessageActionRow = memo(function MessageActionRow({
   const hasContent = /\S/.test(content);
   const retryHandler = onRetry ?? onRegenerate;
   const hasMeta = Boolean(timestampLabel || modelLabel);
-  const showMoreMenu = Boolean(retryHandler || hasMeta);
-
-  return (
-    <div className={`msg-action-row${align === 'end' ? ' is-align-end' : ''}`}>
+  const showMoreMenu = Boolean(retryHandler || hasMeta || compact);
+  const actions = (
+    <>
       {branchSiblingInfo && branchSiblingInfo.total > 1 && onSwitchBranch ? (
         <span
           className="msg-branch-pager tabular"
@@ -149,17 +177,25 @@ export const MessageActionRow = memo(function MessageActionRow({
       {hasContent ? (
         <button
           type="button"
-          className={`msg-action-btn is-icon-only${copied ? ' is-copied' : ''}`}
+          className={compact ? 'msg-more-item' : `msg-action-btn is-icon-only${copied ? ' is-copied' : ''}`}
           aria-label={copied ? t.copiedBtn : t.copyBtn}
           title={copied ? t.copiedBtn : t.copyBtn}
           onClick={() => void copyTextUniversal(content).then((ok) => { if (ok) { setCopied(true); window.setTimeout(() => setCopied(false), 1500); } })}
         >
-          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+          {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
+          {compact && (copied ? t.copiedBtn : t.copyBtn)}
         </button>
       ) : null}
+    </>
+  );
+  return (
+    <div className={`msg-action-row${align === 'end' ? ' is-align-end' : ''}`}>
+      {!compact && actions}
       {showMoreMenu ? (
         <MessageMoreMenu isEn={isEn} align={align} buttonClass="msg-action-btn is-icon-only"
-          timestampLabel={timestampLabel} modelLabel={modelLabel} retry={retryHandler} retryDisabled={retryDisabled} />
+          timestampLabel={timestampLabel} modelLabel={modelLabel} retry={retryHandler} retryDisabled={retryDisabled}>
+          {compact && actions}
+        </MessageMoreMenu>
       ) : null}
     </div>
   );

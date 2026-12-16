@@ -1,8 +1,7 @@
 /**
  * Osmat v2.6.3 — Platform-Aware Notification, Haptics & Remote Push Bridge (`notificationsBridge.ts`).
  * - Android (`OsmatAndroidBridge`): enforces OS runtime notification permission + native heads-up alerts + haptics.
- * - Windows/Desktop Tauri (`isTauriDesktopHost`): treats desktop alerts as ready without bogus WebView2 site-permission blocks,
- *   emitting in-app/desktop alert events gracefully when Web `Notification.permission` is unavailable.
+ * - Windows/Desktop Tauri (`isTauriDesktopHost`): delegates notification delivery to the native host.
  * - Standard Web Browser: respects `window.Notification.permission` without Android-specific copy.
  * Author: Tanner
  */
@@ -38,6 +37,17 @@ interface NativeNotifyBridge {
   requestIgnoreBatteryOptimizations?: () => boolean;
   openPowerWhitelistSettings?: () => boolean;
   openAutoStartSettings?: () => boolean;
+  syncRemoteWork?: (update: string) => void;
+  isWorkOverlayEnabled?: () => boolean;
+  isRemoteWorkVisible?: (runnerId: string, hubSessionId: string) => boolean;
+  isAppInForeground?: () => boolean;
+  setTaskAlerts?: (enabled: boolean, replies: boolean, approvals: boolean) => void;
+  setOverlayToolActivity?: (enabled: boolean) => void;
+}
+
+export function androidWorkBridge(): NativeNotifyBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
 }
 
 let cachedHapticsEnabled = true;
@@ -174,6 +184,7 @@ export async function dispatchOsmatNotification(
   notifPrefs: OsmatNotificationDispatchPrefs,
   forceEvenIfFocused = false,
   onClick?: () => void,
+  nativeAlreadyHandlesAlert = false,
 ): Promise<{ localShown: boolean; ntfySent: boolean; ntfyError?: string; fcmSent?: boolean; fcmError?: string }> {
   if (notifPrefs.enabled === false && !forceEvenIfFocused) {
     return { localShown: false, ntfySent: false };
@@ -189,10 +200,12 @@ export async function dispatchOsmatNotification(
   const inTauri = isTauriDesktopHost();
 
   const isUnfocused = typeof document === 'undefined' ? true : (document.hidden || !document.hasFocus());
-  if (typeof window !== 'undefined' && (forceEvenIfFocused || isUnfocused)) {
+  if (!nativeAlreadyHandlesAlert && typeof window !== 'undefined' && (forceEvenIfFocused || isUnfocused)) {
     const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
     if (bridge?.postAlertNotification) {
       localShown = Boolean(bridge.postAlertNotification(title, body));
+    } else if (inTauri) {
+      localShown = await notifyDesktopNative(title, body);
     } else if ('Notification' in window && Notification.permission === 'granted') {
       try {
         const notif = new Notification(title, {
@@ -214,12 +227,6 @@ export async function dispatchOsmatNotification(
           onClick?.();
           notif.close();
         };
-        localShown = true;
-      } catch { /* ignore */ }
-    } else if (inTauri) {
-      try {
-        window.dispatchEvent(new CustomEvent('osmat-desktop-alert', { detail: { title, body } }));
-        void notifyDesktopNative(title, body);
         localShown = true;
       } catch { /* ignore */ }
     }

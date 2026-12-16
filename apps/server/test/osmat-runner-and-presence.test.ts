@@ -246,11 +246,11 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     const missingSidecar = new AgentHubRunnerSidecarManager({
       defaultWorkspaceRoot: wsDir,
       port: 0,
-      runnerBinPath: join(wsDir, 'missing-runner.exe'),
       osmatRunnerDir: join(wsDir, '.osmat-missing-runner'),
       agentHubHomeDir: join(wsDir, '.ah-missing'),
       fetchImpl: offlineFetch,
     });
+    vi.spyOn(missingSidecar, 'resolveBinaryPath').mockReturnValue(null);
     const missRes = await missingSidecar.autoStartIfAvailable(wsDir);
     expect(missRes.running).toBe(false);
     expect(missRes.state).toBe('binary_missing');

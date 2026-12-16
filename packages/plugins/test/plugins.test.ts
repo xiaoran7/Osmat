@@ -10,6 +10,18 @@ import {
 } from '../src/index.js';
 
 describe('@osmat/plugins', () => {
+  it('only offers declared, locally supported effort levels even for reasoning models', () => {
+    const model = { id: 'example', reasoning: true };
+    expect(classifyMagpieModel(model).supportedEfforts).toEqual([]);
+    expect(classifyMagpieModel({ id: 'example' }).supportedEfforts).toEqual([]);
+    expect(classifyMagpieModel({ ...model, supported_reasoning_levels: [], supportedEfforts: ['high'] }).supportedEfforts).toEqual([]);
+    expect(classifyMagpieModel({ ...model, supported_reasoning_levels: [
+      { effort: 'xhigh' }, 'none', 'low', 'low', 'custom',
+    ] }).supportedEfforts).toEqual(['none', 'low', 'xhigh']);
+    expect(classifyMagpieModel({ ...model, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }).supportedEfforts).toEqual(['medium']);
+    expect(classifyMagpieModel({ ...model, supportedEfforts: ['high'] }).supportedEfforts).toEqual(['high']);
+  });
+
   it('classifies all 6 builtin models into their target capability tiers & wire APIs', () => {
     const catalog = getBuiltinModelCatalog();
     expect(catalog).toHaveLength(6);

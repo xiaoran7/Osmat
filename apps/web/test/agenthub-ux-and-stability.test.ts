@@ -353,6 +353,10 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(mergedSameGen[0]?.connectInitialPrompt).toBe(true);
     expect(stabilizeRunners(prevRunners, mergedSameGen)).toBe(prevRunners);
 
+    const awaitingHello = mergeSlimRunnersWithoutFlash(prevRunners, [{ ...slimIncoming, hostGeneration: '' }]);
+    expect(awaitingHello[0]?.candidates).toEqual(fullRunner.candidates);
+    expect(awaitingHello[0]?.hasFullDiscovery).toBe(false);
+
     // Slim refresh with NEW hostGeneration still preserves visible candidates & capability flags while allowing background /hello
     const slimNewGen = { ...slimIncoming, hostGeneration: 'gen-live-3' };
     const mergedNewGen = mergeSlimRunnersWithoutFlash(prevRunners, [slimNewGen]);
@@ -465,7 +469,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         }),
       ),
     );
-    expect(panelHtml).toContain('全部工作站 (1/2)');
+    expect(panelHtml).toContain('全部设备');
     expect(panelHtml).toContain('ah-sb-error-card');
     expect(panelHtml).toContain('ah-sb-error-details');
     expect(panelHtml).toContain('is-running-shimmer');
@@ -482,7 +486,6 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         createElement(OsmatRemoteSidebar, {
           store: createStubStore(),
           agentHub: stubHub,
-          sidebarTab: 'agenthub',
           isMobile: false,
         }),
       ),
@@ -566,7 +569,6 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(pickerHtml.match(/class="composer-ws-item(?:"|\s)/g)?.length).toBe(2); // exactly 2 deduplicated workspace rows
     expect(pickerHtml.match(/<strong>AgentHub-QA-20250101<\/strong>/g)?.length).toBe(1);
 
-    // Main composer bar displays unmistakable Agent feedback on top pill, placeholder, and toolbar button
     const composerHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -588,7 +590,9 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
       ),
     );
     expect(composerHtml).toContain('demo-pc · Example-App');
-    expect(composerHtml).toContain('在 demo-pc · Example-App 使用 Claude 发起会话…');
+    expect(composerHtml).toContain('placeholder="输入消息，按 / 查看命令"');
+    expect(composerHtml).toContain('aria-label="语音输入"');
+    expect(composerHtml).toContain('>Claude</span>');
     expect(composerHtml).toContain('is-remote-agent-trigger');
     expect(composerHtml).not.toContain('Codex Business Fast');
     expect(composerHtml).not.toContain('ws-Example-App-870b3dfdb01eb9c7');

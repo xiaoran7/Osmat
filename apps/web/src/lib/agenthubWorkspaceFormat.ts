@@ -7,7 +7,9 @@
  * - Formats Gateway error strings into concise summaries with safe expandable details.
  * Author: Tanner
  */
-import { REASONING_EFFORTS } from '@osmat/protocol';
+import { supportedReasoningEffort } from '@osmat/protocol';
+import { MESSAGES } from '../i18n/messages';
+import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import type { RemoteRunnerInfo } from './agenthubRemoteFold';
 import { getAgentBrandMeta, normalizeAgentProviderId } from './agenthubSessionTree';
 
@@ -29,6 +31,7 @@ export interface RemoteAgentChoice {
   shortLabel: string;
   available: boolean;
   launchable: boolean;
+  reason?: string;
 }
 
 export interface RemoteAgentModelChoice {
@@ -40,13 +43,18 @@ export interface RemoteAgentModelChoice {
   reasoningEfforts?: ReadonlyArray<string>;
 }
 
-export function resolveRemoteEffortChoices(agentId: string, model?: RemoteAgentModelChoice) {
-  const brand = normalizeAgentProviderId(agentId);
-  const values = model?.reasoningEfforts
-    ?? (brand === 'codex' ? ['low', 'medium', 'high', 'xhigh']
-      : brand === 'claude' ? ['low', 'medium', 'high', 'max'] : []);
-  const supported = REASONING_EFFORTS.filter((effort) => values.includes(effort) || (effort === 'xhigh' && values.includes('max')));
-  return { supported, highest: values.includes('xhigh') ? 'xhigh' : 'max' };
+export function findRemoteModel(options: readonly RemoteAgentModelChoice[], modelId?: string) {
+  const key = modelId?.trim().toLowerCase() ?? '';
+  if (!key) return options.find(model => model.isDefault);
+  return options.find(model => model.id.toLowerCase() === key);
+}
+
+export function resolveRemoteEffort(
+  runner: RemoteRunnerInfo | null | undefined, agent: string | undefined, modelId: string | undefined, effort: string | undefined,
+) {
+  if (!effort || !agent) return '';
+  const model = findRemoteModel(resolveRemoteAgentModelOptions(runner, agent), modelId);
+  return supportedReasoningEffort(effort, model?.reasoningEfforts);
 }
 
 export interface FormattedBannerError {
@@ -58,13 +66,6 @@ const LS_REMOTE_AGENT_KEY = 'osmat.v26.remote-launch-agent';
 const OPAQUE_WS_ID_RE = /^ws-(?:[a-z0-9_.-]+-[0-9a-f]{8,}|\d{4}-\d{2}-\d{2}-[a-z0-9_-]+|[0-9a-f]{8,})$/i;
 const SYNTHETIC_WS_ID_RE = /^ws-(?:\d{4}-\d{2}-\d{2}-new-chat|_?tmp|temp|agenthub-native|outputs-)/i;
 const SYNTHETIC_TEMP_PATH_RE = /(?:^|\/)(?:appdata\/local\/temp|tmp|var\/folders|\.osmat-tmp)(?:\/|$)/i;
-
-export const DEFAULT_REMOTE_AGENT_CHOICES: ReadonlyArray<RemoteAgentChoice> = [
-  { id: 'claude_code', brandId: 'claude', label: 'Claude Code', shortLabel: 'Claude', available: true, launchable: true },
-  { id: 'codex', brandId: 'codex', label: 'Codex', shortLabel: 'Codex', available: true, launchable: true },
-  { id: 'antigravity', brandId: 'antigravity', label: 'Antigravity', shortLabel: 'Antigravity', available: true, launchable: true },
-  { id: 'osmat', brandId: 'osmat', label: 'Osmat', shortLabel: 'Osmat', available: true, launchable: true },
-];
 
 const AGENT_SORT_ORDER: ReadonlyArray<string> = ['claude', 'codex', 'antigravity', 'osmat', 'gemini', 'opencode'];
 
@@ -190,36 +191,20 @@ export function buildCleanRunnerWorkspaces(
     .map(([, entry]) => entry.item);
 }
 
-/**
- * Resolves the concrete launchable remote Agents for a runner. Never includes `auto`.
- * Pass `excludeOsmat: true` on desktop when targeting THIS local PC (where top tab "本机 Osmat"
- * already launches local Osmat directly without an ACP round-trip).
- */
 export function resolveRunnerRemoteAgents(
   runner: RemoteRunnerInfo | null | undefined,
-  opts?: { excludeOsmat?: boolean },
+  opts?: { excludeOsmat?: boolean; includeUnavailable?: boolean },
 ): RemoteAgentChoice[] {
   const excludeOsmat = opts?.excludeOsmat === true;
-  const fallbackChoices = () =>
-    excludeOsmat
-      ? DEFAULT_REMOTE_AGENT_CHOICES.filter((c) => c.brandId !== 'osmat')
-      : [...DEFAULT_REMOTE_AGENT_CHOICES];
-
-  const reported = runner?.availableAgents;
-  if (!reported || reported.length === 0) {
-    return fallbackChoices();
-  }
-
-  const seenBrands = new Set<string>();
+  const seenIds = new Set<string>();
   const choices: RemoteAgentChoice[] = [];
-  for (const agent of reported) {
+  for (const agent of runner?.availableAgents ?? []) {
     const id = (agent.id ?? '').trim();
-    if (!id || id.toLowerCase() === 'auto') continue;
-    if (!agent.available || !agent.launchable) continue;
+    if (!id || id.toLowerCase() === 'auto' || seenIds.has(id)) continue;
+    if (!opts?.includeUnavailable && (!agent.available || !agent.launchable)) continue;
     const brandId = normalizeAgentProviderId(id);
     if (excludeOsmat && brandId === 'osmat') continue;
-    if (seenBrands.has(brandId)) continue;
-    seenBrands.add(brandId);
+    seenIds.add(id);
     const meta = getAgentBrandMeta(id);
     const shortLabel = brandId === 'claude' ? 'Claude' : (agent.label?.trim() || meta.label);
     choices.push({
@@ -227,13 +212,10 @@ export function resolveRunnerRemoteAgents(
       brandId,
       label: agent.label?.trim() || meta.label,
       shortLabel,
-      available: true,
-      launchable: true,
+      available: agent.available,
+      launchable: agent.available && agent.launchable,
+      reason: agent.reason,
     });
-  }
-
-  if (choices.length === 0) {
-    return fallbackChoices();
   }
 
   choices.sort((a, b) => {
@@ -250,7 +232,7 @@ export function resolveRunnerRemoteAgents(
 
 export function formatRemoteAgentDisplayName(agentId: string | undefined, runner?: RemoteRunnerInfo | null): string {
   const raw = (agentId ?? '').trim();
-  if (!raw || raw.toLowerCase() === 'auto') return 'Claude';
+  if (!raw || raw.toLowerCase() === 'auto') return 'Agent';
   const choices = resolveRunnerRemoteAgents(runner);
   const direct = choices.find((c) => c.id === raw || c.brandId === normalizeAgentProviderId(raw));
   if (direct) return direct.shortLabel;
@@ -260,24 +242,15 @@ export function formatRemoteAgentDisplayName(agentId: string | undefined, runner
   return getAgentBrandMeta(raw).label;
 }
 
-export function readRememberedRemoteAgent(): string {
-  if (typeof window === 'undefined') return '';
-  try {
-    const val = (window.localStorage.getItem(LS_REMOTE_AGENT_KEY) ?? '').trim();
-    return val && val.toLowerCase() !== 'auto' ? val : '';
-  } catch {
-    return '';
-  }
+export function readRememberedRemoteAgent(runnerId: string): string {
+  const agent = safeGetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`)?.trim();
+  return agent && agent.toLowerCase() !== 'auto' ? agent : '';
 }
 
-export function writeRememberedRemoteAgent(agentId: string): void {
+export function writeRememberedRemoteAgent(runnerId: string, agentId: string): void {
   const clean = agentId.trim();
-  if (!clean || clean.toLowerCase() === 'auto' || typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(LS_REMOTE_AGENT_KEY, clean);
-  } catch {
-    /* ignore quota errors */
-  }
+  if (!clean || clean.toLowerCase() === 'auto') return;
+  safeSetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`, clean);
 }
 
 /**
@@ -289,7 +262,7 @@ export function resolveEffectiveRemoteAgent(
   opts?: { excludeOsmat?: boolean },
 ): string {
   const choices = resolveRunnerRemoteAgents(runner, opts);
-  const candidates = [preferred, readRememberedRemoteAgent()];
+  const candidates = [preferred, runner && readRememberedRemoteAgent(runner.id)];
   for (const raw of candidates) {
     const clean = (raw ?? '').trim();
     if (!clean || clean.toLowerCase() === 'auto') continue;
@@ -298,7 +271,7 @@ export function resolveEffectiveRemoteAgent(
     const byBrand = choices.find((c) => c.brandId === normalizeAgentProviderId(clean));
     if (byBrand) return byBrand.id;
   }
-  return choices[0]?.id ?? 'claude_code';
+  return choices[0]?.id ?? '';
 }
 
 /**
@@ -312,74 +285,41 @@ export function resolveRemoteAgentModelOptions(
   opts?: {
     isEn?: boolean;
     currentModelId?: string;
-    fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string; supportedEfforts?: ReadonlyArray<string> }>;
+    fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string }>;
   },
 ): RemoteAgentModelChoice[] {
-  const isEn = opts?.isEn === true;
-  const defaultLabel = isEn ? 'Default model' : '默认模型';
+  const defaultLabel = MESSAGES[opts?.isEn ? 'en' : 'zh'].defaultModel;
   const rawAgent = (agentType ?? '').trim();
   const brand = normalizeAgentProviderId(rawAgent);
-  const seen = new Set<string>();
-  const list: RemoteAgentModelChoice[] = [];
-
-  const pushModel = (id?: string | null, displayName?: string | null, source: RemoteAgentModelChoice['source'] = 'runner', reasoningEfforts?: ReadonlyArray<string>) => {
-    const clean = id?.trim();
+  const models = new Map<string, RemoteAgentModelChoice>();
+  const pushModel = (item: RemoteAgentModelChoice) => {
+    const clean = item.id.trim();
     if (!clean || clean === '<synthetic>') return;
     const lower = clean.toLowerCase();
-    if (seen.has(lower)) return;
-    seen.add(lower);
-    list.push({
-      id: clean,
-      displayName: displayName?.trim() || clean.replace(/^models\//u, ''),
-      source,
-      ...(reasoningEfforts ? { reasoningEfforts } : {}),
-    });
+    if (models.has(lower)) return;
+    models.set(lower, { ...item, id: clean, displayName: item.displayName?.trim() || clean.replace(/^models\//u, '') });
   };
 
   const catalog = runner?.models;
-  const candidateKeys: string[] = [];
-  if (rawAgent) candidateKeys.push(rawAgent);
-  if (brand === 'claude') {
-    if (!candidateKeys.includes('claude_code')) candidateKeys.push('claude_code');
-    if (!candidateKeys.includes('claude')) candidateKeys.push('claude');
-  } else if (brand && !candidateKeys.includes(brand)) {
-    candidateKeys.push(brand);
+  const entries = catalog?.agents?.[rawAgent]
+    ?? (rawAgent === 'claude' ? catalog?.agents?.claude_code : undefined)
+    ?? (rawAgent === 'claude_code' ? catalog?.agents?.claude : undefined)
+    ?? (rawAgent === 'codex' && !catalog?.agents ? catalog?.data : undefined);
+  for (const item of entries ?? []) pushModel({ ...item, source: 'runner' });
+
+  if (brand === 'osmat') {
+    for (const item of opts?.fallbackOsmatModels ?? []) pushModel({ id: item.id, displayName: item.displayName ?? item.id, source: 'osmat' });
   }
 
-  for (const key of candidateKeys) {
-    const entries = catalog?.agents?.[key];
-    if (entries && entries.length > 0) {
-      for (const item of entries) pushModel(item.id, item.displayName, 'runner', item.reasoningEfforts);
-    }
-  }
-
-  if (list.length === 0 && brand === 'codex') {
-    for (const item of catalog?.data ?? []) {
-      pushModel(item.id, item.displayName, 'runner', item.reasoningEfforts);
-    }
-  }
-
-  if (brand === 'osmat' && opts?.fallbackOsmatModels && opts.fallbackOsmatModels.length > 0) {
-    for (const item of opts.fallbackOsmatModels) {
-      pushModel(item.id, item.displayName ?? item.id, 'osmat', item.supportedEfforts);
-    }
-  }
-
-  if (runner?.candidates && runner.candidates.length > 0 && brand) {
-    for (const cand of runner.candidates) {
-      if (!cand.model) continue;
-      if (normalizeAgentProviderId(cand.provider) === brand) {
-        pushModel(cand.model, cand.model, 'candidate');
-      }
+  for (const cand of runner?.candidates ?? []) {
+    if (cand.model && normalizeAgentProviderId(cand.provider) === brand) {
+      pushModel({ id: cand.model, displayName: cand.model, source: 'candidate' });
     }
   }
 
   const currentClean = opts?.currentModelId?.trim() ?? '';
-  if (currentClean) {
-    pushModel(currentClean, currentClean, 'candidate');
-  }
-
-  return [{ id: '', displayName: defaultLabel, isDefault: true }, ...list];
+  if (currentClean) pushModel({ id: currentClean, displayName: currentClean, source: 'candidate' });
+  return [{ id: '', displayName: defaultLabel }, ...models.values()];
 }
 
 export function formatRemoteModelTriggerLabel(
@@ -388,17 +328,8 @@ export function formatRemoteModelTriggerLabel(
   fallbackModelId?: string,
   isEn = false,
 ): string {
-  const clean = selectedModelId.trim();
-  if (clean) {
-    const found = options.find((opt) => opt.id === clean);
-    return found?.displayName || clean.replace(/^models\//u, '');
-  }
-  const active = (fallbackModelId ?? '').trim();
-  if (active) {
-    const found = options.find((opt) => opt.id === active);
-    return found?.displayName || active.replace(/^models\//u, '');
-  }
-  return isEn ? 'Default model' : '默认模型';
+  const active = selectedModelId.trim() || fallbackModelId?.trim() || '';
+  return findRemoteModel(options, active)?.displayName || active.replace(/^models\//u, '') || MESSAGES[isEn ? 'en' : 'zh'].defaultModel;
 }
 
 /**

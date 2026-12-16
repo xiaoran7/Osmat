@@ -82,6 +82,7 @@ internal class LoopbackSessionAndRunRoutes(
                         harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
                         executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
                         strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
+                        effort = body["effort"].strOrNull()?.trim().orEmpty(),
                     ),
                 )
                 respond(200, buildJsonObject { put("ok", true); put("session", saved.toJson()) }.toString())
@@ -189,6 +190,7 @@ internal class LoopbackSessionAndRunRoutes(
                         harnessMode = body["harnessMode"].strOrNull(),
                         executionPlane = body["executionPlane"].strOrNull(),
                         strengthProfile = body["strengthProfile"].strOrNull(),
+                        effort = body["effort"].strOrNull()?.trim(),
                         todos = todosList,
                     )
                     respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())

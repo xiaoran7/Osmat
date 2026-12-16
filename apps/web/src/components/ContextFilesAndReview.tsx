@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { registerOverlayBackHandler } from './Primitives';
 import { fetchSessionFiles, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import {
   isOpaqueWorkspaceId,
@@ -554,11 +555,20 @@ export function ContextWorkspaceFilesPanel({
   };
 
   const goParent = () => {
+    previewRequest.current?.abort();
+    if (preview) {
+      setPreview(null);
+      return;
+    }
     const parts = subPath.split(/[\\/]/).filter(Boolean);
     parts.pop();
     setSubPath(parts.join('/'));
-    setPreview(null);
   };
+  useEffect(() => {
+    if (store.rightSidebarOpen && store.rightSidebarTab === 'files' && !store.settingsOpen && (preview || subPath)) {
+      return registerOverlayBackHandler(goParent);
+    }
+  }, [store.rightSidebarOpen, store.rightSidebarTab, store.settingsOpen, preview, subPath]);
 
   return (
     <div className="ctx-panel-stack">
@@ -567,7 +577,7 @@ export function ContextWorkspaceFilesPanel({
           {workspaceName || '当前目录'}
           {subPath ? ` / ${subPath}` : ''}
         </span>
-        {subPath ? (
+        {subPath || preview ? (
           <button type="button" className="remote-card-mini-copy" onClick={goParent}>
             <span>上一级</span>
           </button>

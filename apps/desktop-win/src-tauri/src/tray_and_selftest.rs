@@ -90,7 +90,7 @@ pub(crate) fn spawn_embedded_runner_tray_suppressor(child_pid: u32) {
 
 /// Opens or focuses the main workbench immediately (<10ms) and ensures the local Hub (:4390)
 /// is also woken off-thread — critical when the host was booted with `--headless-tray`.
-fn wake_workbench_and_hub(app_handle: AppHandle) {
+pub(crate) fn wake_workbench_and_hub(app_handle: AppHandle) {
     thread::spawn(move || {
         let _ = open_or_focus_main_window(&app_handle, true);
     });

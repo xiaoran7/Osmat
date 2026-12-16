@@ -158,6 +158,7 @@ class SecureConfigStore private constructor(
         val executionPlane: String = "phone-direct-api",
         val strengthProfile: String = "",
         val todos: List<StoredTodoItem> = emptyList(),
+        val effort: String = "",
     ) {
         fun toJson(): JsonObject = SessionStoreSupport.sessionRecordToJson(this)
     }
@@ -418,10 +419,11 @@ class SecureConfigStore private constructor(
         executionPlane: String? = null,
         strengthProfile: String? = null,
         todos: List<StoredTodoItem>? = null,
+        effort: String? = null,
     ): StoredSessionRecord = synchronized(fileLock) {
         val (updated, all) = SessionStoreSupport.patchMetadataInList(
             listSessions(), sessionId, getGatewayConfig().defaultModel,
-            title, pinned, archived, modelId, harnessMode, executionPlane, strengthProfile, todos,
+            title, pinned, archived, modelId, harnessMode, executionPlane, strengthProfile, todos, effort,
         )
         persistSessions(all)
         updated

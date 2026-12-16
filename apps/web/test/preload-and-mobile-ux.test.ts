@@ -7,7 +7,6 @@ import type { WorkspaceDirectoryEntry } from '@osmat/protocol';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { computeContextPopoverStyle } from '../src/components/ComposerContextRing';
 import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
 import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
 import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
@@ -85,19 +84,18 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     expect(desktopRight!.left + (desktopRight!.width as number)).toBeLessThanOrEqual(1440 - 12);
     expect(desktopRight!.left).toBeGreaterThanOrEqual(12);
 
-    // Context Ring popover anchors directly 8px above trigger top (overlapping composer), right-aligned
-    const ctxStyle = computeContextPopoverStyle({
+    const ctxStyle = computeComposerPopoverBounds({
       vpW: 1280,
       vpH: 800,
       windowInnerH: 800,
       isMobile: false,
-      triggerRect: { left: 860, right: 894, top: 718, width: 34 },
-      cardRect: { left: 260, right: 940, top: 610, width: 680 },
+      triggerRect: { left: 260, right: 940, top: 610, width: 680 },
+      cardRect: null,
+      desiredDesktopWidth: 352,
+      align: 'end',
       cssZoom: 1,
     });
-    expect(ctxStyle.bottom).toBe(`${800 - 718 + 8}px`);
-    expect(ctxStyle.right).toBe(`${1280 - 894}px`);
-    expect(ctxStyle.left).toBe('auto');
+    expect(ctxStyle).toMatchObject({ left: 940 - 352, width: 352, bottom: 800 - 610 + 10 });
 
     const permBounds = computeComposerPopoverBounds({
       vpW: 1280,
@@ -107,11 +105,46 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
       triggerRect: { left: 760, right: 850, top: 718, width: 90 },
       cardRect: { left: 260, right: 940, top: 610, width: 680 },
       desiredDesktopWidth: 264,
-      alignRight: true,
+      align: 'end',
     });
     expect(permBounds).not.toBeNull();
     expect(permBounds!.left).toBe(850 - 264);
     expect(permBounds!.bottom).toBe(800 - 718 + 10);
+  });
+
+  it('centers the effort picker on its button while clearing the card and viewport edges', () => {
+    const desktop = {
+      vpW: 1440, vpH: 900, windowInnerH: 900, isMobile: false, cssZoom: 1.25,
+      cardRect: { left: 300, top: 750, width: 950 },
+      triggerRect: { left: 720, top: 820, width: 100 },
+      desiredDesktopWidth: 264, align: 'center' as const,
+    };
+    expect(computeComposerPopoverBounds(desktop)).toMatchObject({ left: 484, width: 264, bottom: 130 });
+    const mobile = { ...desktop, vpW: 390, isMobile: true, cssZoom: 1, cardRect: { left: 12, top: 750, width: 366 } };
+    for (const [buttonLeft, left] of [[16, 12], [185, 73], [310, 114]] as const) {
+      const triggerRect = { left: buttonLeft, top: 820, width: 40 };
+      expect(computeComposerPopoverBounds({ ...mobile, triggerRect })).toMatchObject({ left, width: 264, bottom: 158 });
+    }
+  });
+
+  it('keeps the menu inside a shifted visual viewport while the keyboard is moving', () => {
+    const viewport = {
+      vpW: 390, vpH: 400, vpOffsetTop: 90, windowInnerH: 844, isMobile: true,
+      triggerRect: null, cardRect: { left: 12, top: 380, width: 366 },
+    };
+    const aboveCard = computeComposerPopoverBounds(viewport)!;
+    expect(aboveCard.bottom).toBe(844 - 380 + 8);
+    expect(aboveCard.maxHeight).toBe(380 - 90 - 64 - 8);
+    const behindKeyboard = computeComposerPopoverBounds({
+      ...viewport, cardRect: { ...viewport.cardRect, top: 720 },
+    })!;
+    expect(behindKeyboard.bottom).toBe(844 - (90 + 400) + 8);
+    expect(behindKeyboard.maxHeight).toBe(400 - 64 - 8);
+    const short = computeComposerPopoverBounds({
+      ...viewport, vpH: 240, cardRect: { ...viewport.cardRect, top: 128 },
+    })!;
+    expect(short.bottom).toBe(844 - (90 + 240) + 8);
+    expect(short.maxHeight).toBe(220);
   });
 
   it('exempts buttons and interactive controls inside sheet headers from BottomSheet pointer drag capture', () => {

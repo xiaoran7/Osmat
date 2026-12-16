@@ -6,6 +6,7 @@
 import type { SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
 
 export interface QueuedFollowUpItem {
+  paused?: boolean;
   id: string;
   sessionId: string;
   text: string;
@@ -78,64 +79,47 @@ export function getSessionActiveBranchEntries(
  * Computes `< index+1 / total >` sibling branch navigation targets for a user or assistant entry
  * when multiple non-destructive branches share the same `parentId`.
  */
-export function getSiblingBranchesForEntry(
+export function buildSiblingBranchIndex(
   entries: ReadonlyArray<SessionTreeEntry>,
-  entryId: string,
-): BranchSiblingInfo | null {
-  if (entries.length < 2 || !entryId) return null;
-  const hasAnyParentLink = entries.some((e) => e.parentId !== null && e.parentId !== undefined && e.parentId !== '');
-  const isFlatLegacyTranscript = !hasAnyParentLink && entries.some((e) => !e.parentId && e.kind !== 'user');
-  if (isFlatLegacyTranscript) return null;
-
-  const byId = new Map<string, SessionTreeEntry>();
-  const childrenByParent = new Map<string, SessionTreeEntry[]>();
-  for (let i = 0; i < entries.length; i += 1) {
-    const e = entries[i]!;
-    byId.set(e.id, e);
-    const key = e.parentId ?? '__root__';
-    let list = childrenByParent.get(key);
-    if (!list) {
-      list = [];
-      childrenByParent.set(key, list);
-    }
-    list.push(e);
+): Map<string, BranchSiblingInfo> {
+  const index = new Map<string, BranchSiblingInfo>();
+  if (entries.length < 2 || (!entries.some(entry => entry.parentId) && entries.some(entry => entry.kind !== 'user'))) {
+    return index;
   }
-
-  const target = byId.get(entryId);
-  if (!target || (target.kind !== 'user' && target.kind !== 'assistant')) return null;
-
-  const parentKey = target.parentId ?? '__root__';
-  const rawSiblings = childrenByParent.get(parentKey) ?? [];
-  const siblings = rawSiblings.filter((e) => e.kind === target.kind);
-  if (siblings.length <= 1) return null;
-
+  const lastChild = new Map<string, string>();
+  const groups = new Map<string, string[]>();
+  for (const entry of entries) {
+    if (entry.parentId) lastChild.set(entry.parentId, entry.id);
+    if (entry.kind !== 'user' && entry.kind !== 'assistant') continue;
+    const key = `${entry.kind}:${entry.parentId ?? ''}`;
+    const group = groups.get(key);
+    if (group) group.push(entry.id);
+    else groups.set(key, [entry.id]);
+  }
+  const leaves = new Map<string, string>();
   const resolveDeepestLeafId = (startId: string): string => {
-    let curId = startId;
-    const seen = new Set<string>([curId]);
-    while (true) {
-      const kids = childrenByParent.get(curId);
-      if (!kids || kids.length === 0) return curId;
-      const next = kids[kids.length - 1]!;
-      if (seen.has(next.id)) return curId;
-      seen.add(next.id);
-      curId = next.id;
+    let current = startId;
+    const seen = new Set<string>();
+    while (!leaves.has(current) && lastChild.has(current)) {
+      seen.add(current);
+      const next = lastChild.get(current)!;
+      if (seen.has(next)) return current;
+      current = next;
     }
+    const leaf = leaves.get(current) ?? current;
+    for (const ancestor of seen) leaves.set(ancestor, leaf);
+    return leaf;
   };
-
-  const targets: BranchSiblingTarget[] = siblings.map((sib) => ({
-    entryId: sib.id,
-    leafId: resolveDeepestLeafId(sib.id),
-  }));
-  const index = targets.findIndex((t) => t.entryId === entryId);
-  if (index === -1) return null;
-
-  return {
-    index,
-    total: targets.length,
-    prevLeafId: index > 0 ? targets[index - 1]!.leafId : null,
-    nextLeafId: index + 1 < targets.length ? targets[index + 1]!.leafId : null,
-    siblings: targets,
-  };
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const siblings = group.map(entryId => ({ entryId, leafId: resolveDeepestLeafId(entryId) }));
+    siblings.forEach(({ entryId }, position) => index.set(entryId, {
+      index: position, total: siblings.length, siblings,
+      prevLeafId: siblings[position - 1]?.leafId ?? null,
+      nextLeafId: siblings[position + 1]?.leafId ?? null,
+    }));
+  }
+  return index;
 }
 
 /**
@@ -224,4 +208,14 @@ export function shiftSessionQueueHead(
   if (rest.length > 0) next[sessionId] = rest;
   else delete next[sessionId];
   return { head: head ?? null, next };
+}
+
+export function settleSessionQueue(queues: Record<string, QueuedFollowUpItem[]>, sid: string, paused: boolean) {
+  const pending = queues[sid];
+  if (paused && pending?.length) {
+    return { queues: { ...queues, [sid]: pending.map(item => ({ ...item, paused: true })) }, next: undefined };
+  }
+  const heads = Object.values(queues).flatMap(items => items[0] && !items[0].paused ? [items[0]] : []);
+  const next = pending?.[0] ?? heads.sort((left, right) => left.createdAt - right.createdAt)[0];
+  return { queues, next: paused ? undefined : next };
 }

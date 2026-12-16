@@ -1,6 +1,6 @@
 import type { CompactionPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
 import type { WireTokenUsage } from './m1.js';
-import type { ExecutionPlane } from './model.js';
+import type { ExecutionPlane, ReasoningEffort } from './model.js';
 
 /**
  * Osmat v2.0.0 Production Core Contracts:
@@ -21,7 +21,12 @@ export interface CompiledPromptLayer {
   cachePinned: boolean;
 }
 
-export type ModelStrengthProfile = 'auto' | 'strong-pi' | 'weak-omo';
+export const MODEL_STRENGTH_PROFILES = ['auto', 'strong-pi', 'weak-omo'] as const;
+export type ModelStrengthProfile = (typeof MODEL_STRENGTH_PROFILES)[number];
+
+export function isModelStrengthProfile(value: unknown): value is ModelStrengthProfile {
+  return MODEL_STRENGTH_PROFILES.some(profile => profile === value);
+}
 
 export type PromptTierArchitecture = 'pi-strong' | 'omo-weak';
 
@@ -130,6 +135,7 @@ export interface PersistentChatSession {
   agentId?: string;
   strengthProfile?: ModelStrengthProfile;
   modelId: string;
+  effort?: ReasoningEffort | '';
   harnessMode: HarnessMode;
   executionPlane: ExecutionPlane;
   createdAt: string;

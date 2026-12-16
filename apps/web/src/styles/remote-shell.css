@@ -241,20 +241,21 @@ body.is-resizing-sidebar .remote-sidebar-resizer { background: var(--cds-clay); 
 }
 .remote-drawer-backdrop.open { opacity: 1; pointer-events: auto; }
 
-/* Mobile <= 700px Slide-Over Drawer (Generous 25vw+ Right Live Dismiss Area, Zero Bottom Tab Bar) */
+.remote-sidebar.is-drawer {
+  position: fixed; inset: 0 auto 0 0; width: min(75vw, 18.25rem); z-index: 101;
+  border-radius: 0 20px 20px 0; overflow-y: auto;
+  padding: calc(14px + var(--safe-top)) 14px calc(16px + var(--safe-bottom)) calc(14px + var(--safe-left));
+  visibility: hidden; pointer-events: none; transform: translate3d(-105%, 0, 0); overscroll-behavior: contain;
+  transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0.25s;
+}
+.remote-sidebar.drawer-open {
+  visibility: visible; pointer-events: auto; transform: translate3d(0, 0, 0);
+  box-shadow: 12px 0 36px rgba(0, 0, 0, 0.26); transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0s;
+}
+@media (orientation: landscape) {
+  .remote-sidebar.is-drawer .remote-session-tree { flex: 1 0 auto; overflow: visible; }
+}
 @media (max-width: 700px) {
-  .remote-sidebar-resizer { display: none !important; }
-  .remote-sidebar {
-    position: fixed; top: 0; bottom: 0; left: 0; width: min(75vw, 292px) !important; max-width: 292px !important; min-width: 0 !important;
-    height: 100% !important; z-index: 101; border-radius: 0 20px 20px 0; background: var(--remote-sidebar);
-    padding: calc(14px + var(--safe-top)) 14px calc(16px + var(--safe-bottom)) calc(14px + var(--safe-left));
-    visibility: hidden; pointer-events: none; transform: translate3d(-105%, 0, 0); overscroll-behavior: contain;
-    transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0.25s;
-  }
-  .remote-sidebar.drawer-open {
-    visibility: visible; pointer-events: auto; transform: translate3d(0, 0, 0);
-    box-shadow: 12px 0 36px rgba(0, 0, 0, 0.26); transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0s;
-  }
   .remote-main > header { gap: 8px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); min-block-size: calc(56px + var(--safe-top)); }
   .remote-header-left, .remote-main-header-actions { gap: 6px; }
   .header-remote-h1 .header-title-ellipsis {

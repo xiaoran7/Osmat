@@ -1,10 +1,12 @@
 /**
  * Regression tests for:
- * 1) UI Preferences schema migrations (v3/v4/v5->v6, paletteVer, glass blur, opt-in crossDevice default)
+ * 1) UI Preferences schema migrations (backdrop, palette, glass blur, opt-in crossDevice default)
  * 2) Notification permission & dispatch state machine (Tauri Windows desktop, Android bridge, mute guard)
  * 3) Local integration discovery fingerprint & AgentHub live turn progress (`liveTurnProgress.ts` + `foldRemoteEvents`)
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import type { LocalIntegrationCandidate } from '@osmat/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeUnconnectedFingerprint } from '../src/components/LocalIntegrationPromptDialog';
@@ -56,35 +58,47 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     vi.restoreAllMocks();
   });
 
-  it('migrates legacy blank, stale-blob, preset, failed-v4, and low-alpha v5 installs to Osma acrylic v6', () => {
-    const cases = [
-      {
-        name: 'v3 solid+none',
-        raw: { surfaceStyle: 'solid', background: { mode: 'none', glassSchemaVer: 3, hasStoredBlob: false, mediaExternalUrl: '' } },
-      },
-      {
-        name: 'v3 solid+none with stale hasStoredBlob',
-        raw: { surfaceStyle: 'solid', background: { mode: 'none', glassSchemaVer: 3, hasStoredBlob: true, mediaExternalUrl: '' } },
-      },
-      {
-        name: 'v3 solid+preset',
-        raw: { surfaceStyle: 'solid', background: { mode: 'preset', preset: 'aurora', glassSchemaVer: 3 } },
-      },
-      {
-        name: 'v4 failed migration stuck on solid+none',
-        raw: { surfaceStyle: 'solid', background: { mode: 'none', glassSchemaVer: 4, hasStoredBlob: true } },
-      },
-    ];
-
-    for (const tc of cases) {
-      withMockLocalStorage({ 'osmat.v24.ui-prefs': JSON.stringify(tc.raw) }, () => {
-        const prefs = readStoredUiPrefs();
-        expect(prefs.background.mode, tc.name).toBe('default');
-        expect(prefs.surfaceStyle, tc.name).toBe('acrylic');
-        expect(prefs.background.glassSchemaVer, tc.name).toBe(CURRENT_GLASS_SCHEMA_VER);
-        expect(prefs.background.hasStoredBlob, tc.name).toBe(false);
+  it.each([
+    [undefined, 'solid', 'none'],
+    [{ surfaceStyle: 'solid', background: { mode: 'none', glassSchemaVer: 3, hasStoredBlob: true } }, 'solid', 'none'],
+    [{ surfaceStyle: 'solid', background: { mode: 'preset', preset: 'aurora', glassSchemaVer: 3 } }, 'solid', 'preset'],
+    [{ surfaceStyle: 'acrylic', background: { mode: 'diy', glassSchemaVer: 5 } }, 'acrylic', 'diy'],
+    [{ surfaceStyle: 'acrylic', background: { ...DEFAULT_UI_PREFS.background, mode: 'default', glassSchemaVer: 6 } }, 'solid', 'none'],
+    [{ surfaceStyle: 'acrylic', background: { mode: 'default', glassSchemaVer: 6, veilPct: 0 } }, 'acrylic', 'default'],
+    [{ surfaceStyle: 'acrylic', background: { mode: 'default', glassSchemaVer: 6, glassAlpha: 0 } }, 'acrylic', 'default'],
+    [{ surfaceStyle: 'solid', background: { mode: 'default', glassSchemaVer: 6 } }, 'solid', 'default'],
+    [{ surfaceStyle: 'acrylic', background: { mode: 'default', glassSchemaVer: CURRENT_GLASS_SCHEMA_VER } }, 'acrylic', 'default'],
+  ] as const)('keeps first paint and saved wallpaper choices in sync for %j', (raw, surface, mode) => {
+    const boot = readFileSync(new URL('../public/theme-boot.js', import.meta.url), 'utf8');
+    withMockLocalStorage(raw ? { 'osmat.v24.ui-prefs': JSON.stringify(raw) } : {}, () => {
+      const prefs = readStoredUiPrefs();
+      const dataset = {};
+      runInNewContext(boot, {
+        window: { location: { search: '' } }, localStorage: window.localStorage, URLSearchParams,
+        document: { documentElement: { dataset, style: { setProperty() {} } }, querySelector: () => null },
       });
-    }
+      expect(dataset).toMatchObject({ surface, backdropKind: mode, hasBackdrop: String(mode !== 'none') });
+      expect(prefs.surfaceStyle).toBe(surface);
+      expect(prefs.background.mode).toBe(mode);
+      expect(prefs.background.glassSchemaVer).toBe(CURRENT_GLASS_SCHEMA_VER);
+      expect(prefs.background.hasStoredBlob).toBe(false);
+    });
+  });
+
+  it.each([
+    { mediaKind: 'image', hasStoredBlob: true, mediaExternalUrl: '' },
+    { mediaKind: 'video', hasStoredBlob: false, mediaExternalUrl: 'https://example.com/wallpaper.mp4' },
+  ])('remembers an inactive wallpaper without enabling it on reload', media => {
+    const background = { ...DEFAULT_UI_PREFS.background, ...media, mode: 'none' };
+    withMockLocalStorage({ 'osmat.v24.ui-prefs': JSON.stringify({ background }) }, () => {
+      expect(readStoredUiPrefs().background).toMatchObject({ mode: 'none', ...media });
+    });
+  });
+
+  it.each([[true, 'always'], [false, 'auto'], ['never', 'never'], ['auto', 'auto']] as const)('preserves wrap choice %s', (wrapCode, expected) => {
+    withMockLocalStorage({ 'osmat.v24.ui-prefs': JSON.stringify({ chat: { wrapCode } }) }, () => {
+      expect(readStoredUiPrefs().chat.wrapCode).toBe(expected);
+    });
   });
 
   it('preserves active custom media/DIY and respects explicit v5 solid+none choice', () => {
@@ -231,7 +245,7 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
   it('handles Tauri desktop & Android notification permission FSMs, mute gating, and local integration fingerprints', async () => {
     const dispatched: CustomEvent[] = [];
     vi.stubGlobal('window', {
-      __TAURI_INTERNALS__: { invoke: vi.fn(async () => undefined) },
+      __TAURI_INTERNALS__: { invoke: vi.fn(async () => true) },
       dispatchEvent: (ev: CustomEvent) => {
         dispatched.push(ev);
         return true;
@@ -251,8 +265,8 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
       false,
     );
     expect(desktopRes.localShown).toBe(true);
-    expect(dispatched).toHaveLength(1);
-    expect(dispatched[0]?.type).toBe('osmat-desktop-alert');
+    expect(dispatched).toHaveLength(0);
+    expect(window.__TAURI_INTERNALS__.invoke).toHaveBeenCalledWith('osmat_notify_desktop', expect.objectContaining({ title: '任务已完成' }));
 
     const requestMock = vi.fn(() => false);
     vi.stubGlobal('window', {
@@ -369,6 +383,16 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(resolveLiveActivityLabel(items, null)).toBe('Editing LiveTurnProgress.tsx');
     expect(resolveLiveActivityLabel(items, 'Reconnecting…')).toBe('Reconnecting…');
     expect(extractLivePlanSteps(items, parsedSteps, true)).toHaveLength(3);
+  });
+
+  it('keeps an earlier turn plan out of a new turn in the same session', () => {
+    const events: RemoteEventEnvelope[] = [{
+      cursor: 1, runner_id: 'r1',
+      payload: { event: { kind: 'turn/plan/updated', binding: { hub_session_id: 'plan-owner' },
+        raw: { params: { turnId: 'first', plan: [{ step: 'Review', status: 'in_progress' }] } } } },
+    }];
+    expect(foldRemoteEvents(events, 'plan-owner', [], 'first').planSteps).toHaveLength(1);
+    expect(foldRemoteEvents(events, 'plan-owner', [], 'second').planSteps).toEqual([]);
   });
 
   it('folds turn/plan/updated and preserves background tasks across turn/completed', () => {

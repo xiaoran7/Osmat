@@ -6,7 +6,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { isReasoningEffort } from '@osmat/protocol';
+import { supportedReasoningEffort } from '@osmat/protocol';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile,
@@ -33,16 +33,21 @@ import {
 } from './productApiClient';
 import { abortActiveProductRun, fetchActiveProductRuns, setDesktopHubToken } from './productSseClient';
 import { useProductRunActions } from './productRunActions';
+import { safeSetStorage } from '../utils/experienceContinuity';
+import {
+  composerKey, localComposerDefaults, readLocalMode, rememberLocalMode, rememberLocalModel,
+} from './composerPreferences';
 import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   RIGHT_SIDEBAR_OPEN_KEY, RIGHT_SIDEBAR_WIDTH_KEY, SIDEBAR_COLLAPSED_KEY, SIDEBAR_WIDTH_KEY,
   clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, readInitialRightSidebarOpen,
   readInitialRightSidebarWidth, readInitialSidebarCollapsed, readInitialSidebarWidth,
-  resolveActiveQueuedPrompt, resolveApprovalToastMessage, upsertDeduplicatedToast,
+  resolveActiveQueuedPrompt, upsertDeduplicatedToast,
   useProductStoreAux,
 } from './useProductStoreAux';
+import { useVisibleApprovals } from './useVisibleApprovals';
 
-export { resolveActiveQueuedPrompt, resolveApprovalToastMessage };
+export { resolveActiveQueuedPrompt };
 
 export function useProductStore(): OsmatProductStore {
   const [activePageState, setActivePageState] = useState<MainPageId>('chat');
@@ -87,6 +92,7 @@ export function useProductStore(): OsmatProductStore {
     initialBootCacheRef.current = readCachedProductBootstrap();
   }
   const initialBoot = initialBootCacheRef.current;
+  const [initialComposer] = useState(() => initialBoot && localComposerDefaults(initialBoot));
 
   const [serverVersion, setServerVersion] = useState<string>(initialBoot?.serverVersion ?? '');
   const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialBoot?.connectionMode ?? 'browser-local');
@@ -96,43 +102,35 @@ export function useProductStore(): OsmatProductStore {
   const [osmatHome, setOsmatHome] = useState<OsmatHomeMetadata | null>(initialBoot?.osmatHome ?? null);
   const [models, setModels] = useState<ModelDescriptor[]>(initialBoot?.models ?? []);
   const [magpieConnected, setMagpieConnected] = useState<boolean>(initialBoot?.magpieConnected ?? false);
-  const [selectedAgentId, setSelectedAgentIdState] = useState<string>('osmat');
-  const [selectedWorkspacePath, setSelectedWorkspacePathState] = useState<string>(
-    initialBoot?.workspaces[0]?.path || initialBoot?.hostCapabilities.workspaceRoot || '',
-  );
+  const [selectedAgentId, setSelectedAgentIdState] = useState(initialComposer?.agentId ?? 'osmat');
+  const [selectedWorkspacePath, setSelectedWorkspacePathState] = useState(initialComposer?.workspacePath ?? '');
 
   const [sessions, setSessions] = useState<PersistentChatSession[]>(initialBoot?.sessions ?? []);
+  const [sessionsUnavailable, setSessionsUnavailable] = useState(false);
+  const [history, setHistory] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
   const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? DEFAULT_PRODUCT_SETTINGS);
-  const [selectedModelId, setSelectedModelIdState] = useState<string>(
-    initialBoot?.settings.defaultModelId || initialBoot?.models[0]?.id || DEFAULT_PRODUCT_SETTINGS.defaultModelId,
-  );
-  const [strengthProfile, setStrengthProfileState] = useState<ModelStrengthProfile>(() => {
-    try {
-      const saved = window.localStorage.getItem('osmat.v24.strengthProfile');
-      return saved === 'strong-pi' || saved === 'weak-omo' ? saved : 'auto';
-    } catch { return 'auto'; }
-  });
-  const [harnessMode, setHarnessModeState] = useState<HarnessMode>(DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
+  const [selectedModelId, setSelectedModelIdState] = useState(initialComposer?.modelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId);
+  const [strengthProfile, setStrengthProfileState] = useState<ModelStrengthProfile>(initialComposer?.strengthProfile ?? 'auto');
+  const [harnessMode, setHarnessModeState] = useState<HarnessMode>(initialComposer?.harnessMode ?? DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
   const [executionPlane, setExecutionPlaneState] = useState<ExecutionPlane>(DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane);
-  const [effortLevel, setEffortLevelState] = useState<ProductEffortLevel>(() => {
-    try {
-      const saved = window.localStorage.getItem('osmat.v24.effortLevel');
-      return saved === '' || isReasoningEffort(saved) ? saved : 'high';
-    } catch { return 'high'; }
-  });
-  const setEffortLevel = useCallback((next: ProductEffortLevel) => {
-    setEffortLevelState(next);
-    try { window.localStorage.setItem('osmat.v24.effortLevel', next); } catch { /* ignore */ }
+  const [effortLevel, setEffortLevelState] = useState<ProductEffortLevel>(initialComposer?.effort ?? '');
+  const restoreComposer = useCallback((next: ReturnType<typeof localComposerDefaults>) => {
+    setSelectedAgentIdState(next.agentId);
+    setSelectedModelIdState(next.modelId);
+    setEffortLevelState(next.effort);
+    setHarnessModeState(next.harnessMode);
+    setStrengthProfileState(next.strengthProfile);
   }, []);
   const [quotesByScope, setQuotesByScope] = useState<Record<string, QuotedSnippet[]>>({});
   const [imagesByScope, setImagesByScope] = useState<Record<string, ComposerImageAttachment[]>>({});
   const [streamingRun, setStreamingRun] = useState<ActiveStreamingRun | null>(null);
   const [lastRunAborted, setLastRunAborted] = useState<boolean>(false);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedFollowUpItem[]>>({});
-  const [pendingApproval, setPendingApproval] = useState<PendingRuntimeApproval | null>(null);
+  const [requestedApproval, setPendingApproval] = useState<PendingRuntimeApproval | null>(null);
+  const pendingApproval = useVisibleApprovals(requestedApproval ? [requestedApproval] : [])[0] ?? null;
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
   const [compiledPrompt, setCompiledPrompt] = useState<CompiledSystemPrompt | null>(null);
   const [toasts, setToasts] = useState<ProductToast[]>([]);
@@ -159,7 +157,7 @@ export function useProductStore(): OsmatProductStore {
   const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
-    (overrideText?: string, targetSessionId?: string, opts?: { images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
+    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
   >(async () => {});
   const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
 
@@ -211,11 +209,11 @@ export function useProductStore(): OsmatProductStore {
 
   const addQuote = useCallback((label: string, text: string) => {
     const clean = text.trim();
-    if (!clean) return;
-    const scope = resolveAttachmentScopeKey(activeSessionIdRef.current);
+    if (!clean || deletedSessionIdsRef.current.has(activeAttachmentScope)) return;
+    const scope = activeAttachmentScope;
     const nextItem: QuotedSnippet = { id: `qt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, label: label.trim() || '引用片段', text: clean };
     setQuotesByScope((prev) => ({ ...prev, [scope]: [...(prev[scope] ?? []), nextItem] }));
-  }, []);
+  }, [activeAttachmentScope]);
   const removeQuote = useCallback((id: string) => {
     const scope = resolveAttachmentScopeKey(activeSessionIdRef.current);
     setQuotesByScope((prev) => ({ ...prev, [scope]: (prev[scope] ?? []).filter((q) => q.id !== id) }));
@@ -225,14 +223,14 @@ export function useProductStore(): OsmatProductStore {
     setQuotesByScope((prev) => { if (!(scope in prev)) return prev; const next = { ...prev }; delete next[scope]; return next; });
   }, []);
   const addImageAttachments = useCallback((images: ComposerImageAttachment[]) => {
-    if (!images.length) return;
-    const scope = resolveAttachmentScopeKey(activeSessionIdRef.current);
+    if (!images.length || deletedSessionIdsRef.current.has(activeAttachmentScope)) return;
+    const scope = activeAttachmentScope;
     setImagesByScope((prev) => ({ ...prev, [scope]: [...(prev[scope] ?? []), ...images].slice(0, 4) }));
-  }, []);
+  }, [activeAttachmentScope]);
   const removeImageAttachment = useCallback((id: string) => {
-    const scope = resolveAttachmentScopeKey(activeSessionIdRef.current);
+    const scope = activeAttachmentScope;
     setImagesByScope((prev) => ({ ...prev, [scope]: (prev[scope] ?? []).filter((img) => img.id !== id) }));
-  }, []);
+  }, [activeAttachmentScope]);
   const clearImageAttachments = useCallback((scopeSessionId?: string) => {
     const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);
     setImagesByScope((prev) => { if (!(scope in prev)) return prev; const next = { ...prev }; delete next[scope]; return next; });
@@ -250,6 +248,12 @@ export function useProductStore(): OsmatProductStore {
     setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
+  useEffect(() => {
+    if (activeSessionId) return;
+    const mode = readLocalMode(selectedAgentId, selectedWorkspacePath, settings.defaultHarnessMode);
+    setHarnessModeState(mode.harnessMode);
+    setStrengthProfileState(mode.strengthProfile);
+  }, [activeSessionId, selectedAgentId, selectedWorkspacePath, settings.defaultHarnessMode]);
 
   const setSidebarWidth = useCallback((width: number) => {
     const clamped = Math.min(400, Math.max(248, Math.round(width))); setSidebarWidthState(clamped);
@@ -266,52 +270,60 @@ export function useProductStore(): OsmatProductStore {
     try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next)); } catch { /* ignore */ }
   }, []);
 
+  const loadHistory = useCallback(async (id: string) => {
+    const seq = ++selectSessionSeqRef.current;
+    setHistory({ id, state: 'loading' });
+    const fresh = await fetchProductSession(id).catch(() => null);
+    if (seq !== selectSessionSeqRef.current || activeSessionIdRef.current !== id || deletedSessionIdsRef.current.has(id)) return;
+    if (!fresh || fresh.sessionId !== id || !Array.isArray(fresh.entries)) {
+      setHistory({ id, state: 'failed' });
+      return;
+    }
+    setHistory(null);
+    setSessions(previous => sortSessionsList(previous.map(session => {
+      if (session.sessionId !== id) return session;
+      return streamingRunRef.current?.sessionId === id
+        ? { ...fresh, entries: mergeSessionEntriesPreservingLive(fresh.entries, session.entries) } : fresh;
+    })));
+  }, []);
+
   const refreshBootstrap = useCallback(async () => {
     const boot = await fetchProductBootstrap();
     setServerVersion(boot.serverVersion);
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
-    setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
+    setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
+    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
     setMemory(boot.memory); setSkills(boot.skills);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
     setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
-    const defaultWs = boot.workspaces[0]?.path || boot.hostCapabilities.workspaceRoot || '';
+    const defaults = localComposerDefaults(boot);
+    const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
-    setSelectedModelIdState((prev) => {
-      if (prev && boot.models.some((m) => m.id === prev)) return prev;
-      if (boot.settings.defaultModelId && (boot.models.length === 0 || boot.models.some((m) => m.id === boot.settings.defaultModelId))) {
-        return boot.settings.defaultModelId;
-      }
-      return boot.models[0]?.id ?? prev;
-    });
+    setSelectedModelIdState(prev => boot.models.some(model => model.id === prev) ? prev : defaults.modelId);
     if (!bootstrappedOnceRef.current) {
       bootstrappedOnceRef.current = true;
-      setHarnessModeState(boot.settings.defaultHarnessMode);
+      restoreComposer(defaults);
       setExecutionPlaneState(boot.settings.defaultExecutionPlane);
-      if (defaultWs) setSelectedWorkspacePathState(defaultWs);
+      setSelectedWorkspacePathState(defaultWs);
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
       try {
         const qSession = new URLSearchParams(window.location.search).get('session')?.trim();
         const found = qSession ? boot.sessions.find((s) => s.sessionId === qSession) : undefined;
         if (found) {
           setActiveSessionId(found.sessionId);
+          setEffortLevelState(found.effort ?? '');
           if (found.modelId) setSelectedModelIdState(found.modelId);
           setHarnessModeState(found.harnessMode);
           setExecutionPlaneState(found.executionPlane);
-          setSelectedAgentIdState('osmat');
+          setSelectedAgentIdState(found.agentId || 'osmat');
           setStrengthProfileState(found.strengthProfile ?? 'auto');
           if (found.workspacePath) {
             setSelectedWorkspacePathState(found.workspacePath);
             setTerminalCwd(found.workspacePath);
           }
-          if (found.entries.length === 0) {
-            const seq = ++selectSessionSeqRef.current;
-            void fetchProductSession(found.sessionId).then((fresh) => {
-              if (!fresh || seq !== selectSessionSeqRef.current || deletedSessionIdsRef.current.has(found.sessionId) || streamingRunRef.current?.sessionId === found.sessionId) return;
-              setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === found.sessionId ? fresh : s))));
-            });
-          }
+          if (found.entries.length === 0) void loadHistory(found.sessionId);
         } else if (boot.connectionMode === 'android-standalone' || boot.connectionMode === 'server-hub') {
           const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
           void fetchActiveProductRuns(base).then((runs) => {
@@ -333,21 +345,23 @@ export function useProductStore(): OsmatProductStore {
               if (liveSession.modelId) setSelectedModelIdState(liveSession.modelId);
               setHarnessModeState(liveSession.harnessMode);
               setExecutionPlaneState(liveSession.executionPlane);
-              setSelectedAgentIdState('osmat');
+              setSelectedAgentIdState(liveSession.agentId || 'osmat');
               setStrengthProfileState(liveSession.strengthProfile ?? 'auto');
               if (liveSession.workspacePath) {
                 setSelectedWorkspacePathState(liveSession.workspacePath);
                 setTerminalCwd(liveSession.workspacePath);
               }
             }
+            setEffortLevelState(liveSession?.effort ?? '');
             setActiveSessionId(live.sessionId);
+            if (!liveSession?.entries.length) void loadHistory(live.sessionId);
           });
         }
       } catch { /* ignore */ }
     } else if (defaultWs && !workspaceExplicitlyClearedRef.current) {
       setSelectedWorkspacePathState((prev) => prev || defaultWs);
     }
-  }, [setActiveSessionId]);
+  }, [loadHistory, restoreComposer, setActiveSessionId]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useEffect(() => {
     if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
@@ -389,14 +403,14 @@ export function useProductStore(): OsmatProductStore {
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 
   const selectSession = useCallback((id: string) => {
-    const seq = ++selectSessionSeqRef.current;
     setActiveSessionId(id); setActivePageState('chat'); setDrawerOpen(false);
     const found = sessionsRef.current.find((s) => s.sessionId === id);
     if (found) {
       setSelectedModelIdState(found.modelId);
+      setEffortLevelState(found.effort ?? '');
       setHarnessModeState(found.harnessMode);
       setExecutionPlaneState(found.executionPlane);
-      setSelectedAgentIdState('osmat');
+      setSelectedAgentIdState(found.agentId || 'osmat');
       setStrengthProfileState(found.strengthProfile ?? 'auto');
       if (found.workspacePath) {
         workspaceExplicitlyClearedRef.current = false;
@@ -407,25 +421,18 @@ export function useProductStore(): OsmatProductStore {
         setSelectedWorkspacePathState('');
       }
     }
-    void fetchProductSession(id).then((fresh) => {
-      if (!fresh || seq !== selectSessionSeqRef.current || activeSessionIdRef.current !== id || deletedSessionIdsRef.current.has(id)) return;
-      setSessions((prev) =>
-        sortSessionsList(
-          prev.map((s) => {
-            if (s.sessionId !== id) return s;
-            if (streamingRunRef.current?.sessionId === id) {
-              return { ...fresh, entries: mergeSessionEntriesPreservingLive(fresh.entries, s.entries) };
-            }
-            return fresh;
-          }),
-        ),
-      );
-    });
+    void loadHistory(id);
     void reattachActiveSessionRunRef.current(id);
-  }, [setActiveSessionId, setDrawerOpen]);
+  }, [loadHistory, setActiveSessionId, setDrawerOpen]);
 
   const openWelcome = useCallback(() => {
     selectSessionSeqRef.current += 1;
+    const defaults = localComposerDefaults({ agents, models, workspaces, hostCapabilities, settings });
+    restoreComposer(defaults);
+    setExecutionPlaneState(settings.defaultExecutionPlane);
+    setSelectedWorkspacePathState(defaults.workspacePath);
+    workspaceExplicitlyClearedRef.current = !defaults.workspacePath;
+    if (defaults.workspacePath) setTerminalCwd(defaults.workspacePath);
     setActiveSessionId(''); setActivePageState('chat'); setDrawerOpen(false);
     // Only auto-focus on desktop pointer devices; never force the soft keyboard up on mobile New Chat.
     const isTouchOrNarrow =
@@ -435,30 +442,47 @@ export function useProductStore(): OsmatProductStore {
     if (!isTouchOrNarrow) {
       window.requestAnimationFrame(() => { document.getElementById('osmat-remote-prompt')?.focus(); });
     }
-  }, [setActiveSessionId, setDrawerOpen]);
+  }, [agents, models, workspaces, hostCapabilities, settings, restoreComposer, setActiveSessionId, setDrawerOpen]);
 
-  const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
+  const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
     setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
     void updateProductSession(sid, patch);
   }, []);
 
-  const setSelectedModelId = useCallback((modelId: string) => { setSelectedModelIdState(modelId); syncActiveSessionConfig({ modelId }); }, [syncActiveSessionConfig]);
-  const setSelectedAgentId = useCallback((agentId: string) => { setSelectedAgentIdState(agentId || 'osmat'); syncActiveSessionConfig({ agentId: agentId || 'osmat' }); }, [syncActiveSessionConfig]);
+  const setEffortLevel = useCallback((effort: ProductEffortLevel) => {
+    setEffortLevelState(effort);
+    rememberLocalModel(selectedAgentId, selectedModelId, effort);
+    syncActiveSessionConfig({ effort });
+  }, [selectedAgentId, selectedModelId, syncActiveSessionConfig]);
+  const setSelectedModelId = useCallback((modelId: string) => {
+    const effort = supportedReasoningEffort(effortLevel, models.find(model => model.id === modelId)?.supportedEfforts);
+    rememberLocalModel(selectedAgentId, modelId, effort);
+    setEffortLevelState(effort);
+    setSelectedModelIdState(modelId);
+    syncActiveSessionConfig({ modelId, effort });
+  }, [selectedAgentId, models, effortLevel, syncActiveSessionConfig]);
+  const setSelectedAgentId = useCallback((agentId: string) => {
+    const next = localComposerDefaults({ agents, models, workspaces, hostCapabilities, settings }, agentId, selectedWorkspacePath);
+    safeSetStorage('local', composerKey('agent'), next.agentId);
+    restoreComposer(next);
+    const { modelId, harnessMode, strengthProfile } = next;
+    syncActiveSessionConfig({ agentId: next.agentId, modelId, effort: next.effort, harnessMode, strengthProfile });
+  }, [agents, models, workspaces, hostCapabilities, settings, selectedWorkspacePath, restoreComposer, syncActiveSessionConfig]);
   const setStrengthProfile = useCallback((profile: ModelStrengthProfile) => {
     setStrengthProfileState(profile);
-    try { window.localStorage.setItem('osmat.v24.strengthProfile', profile); } catch { /* ignore */ }
     const nextMode: HarnessMode = profile === 'strong-pi' ? 'pi-sovereign' : profile === 'weak-omo' ? 'omo-guarded' : 'auto';
+    rememberLocalMode(selectedAgentId, selectedWorkspacePath, nextMode, profile);
     setHarnessModeState(nextMode);
     syncActiveSessionConfig({ strengthProfile: profile, harnessMode: nextMode });
-  }, [syncActiveSessionConfig]);
+  }, [selectedAgentId, selectedWorkspacePath, syncActiveSessionConfig]);
   const setHarnessMode = useCallback((mode: HarnessMode) => {
     setHarnessModeState(mode);
     setStrengthProfileState('auto');
-    try { window.localStorage.setItem('osmat.v24.strengthProfile', 'auto'); } catch { /* ignore */ }
+    rememberLocalMode(selectedAgentId, selectedWorkspacePath, mode, 'auto');
     syncActiveSessionConfig({ harnessMode: mode, strengthProfile: 'auto' });
-  }, [syncActiveSessionConfig]);
+  }, [selectedAgentId, selectedWorkspacePath, syncActiveSessionConfig]);
   const setExecutionPlane = useCallback((plane: ExecutionPlane) => { setExecutionPlaneState(plane); syncActiveSessionConfig({ executionPlane: plane }); }, [syncActiveSessionConfig]);
 
   const queuedPrompts = useMemo(() => (activeSessionId ? (queuedBySession[activeSessionId] ?? []) : []), [queuedBySession, activeSessionId]);
@@ -503,7 +527,7 @@ export function useProductStore(): OsmatProductStore {
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments,
     pendingApproval, setPendingApproval, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
-    setCompiledPrompt, setActiveSessionId, enqueuePrompt, pushToast, refreshAgentHub,
+    setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     refreshBootstrap, activeSessionIdRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef,
@@ -511,16 +535,18 @@ export function useProductStore(): OsmatProductStore {
 
   const promoteQueuedPromptToSteer = useCallback(async (itemId: string) => {
     const target = Object.values(queuedBySessionRef.current).flat().find((it) => it.id === itemId);
-    if (!target) return;
+    if (!target || activeSessionIdRef.current !== target.sessionId) return;
+    const running = streamingRunRef.current;
+    if (!running) {
+      await sendPromptRef.current(target.text, target.sessionId, { queuedId: itemId, images: target.images });
+      return;
+    }
+    if (running.sessionId !== target.sessionId) return;
     if (target.images && target.images.length > 0) {
       pushToast('含图片附件的排队消息将在本轮结束后自动发送');
       return;
     }
-    const { next, removed } = removeQueuedItemFromRecord(queuedBySessionRef.current, itemId);
-    if (!removed) return;
-    queuedBySessionRef.current = next;
-    setQueuedBySession(next);
-    await steerActiveRun(removed.text);
+    await steerActiveRun(target.text, itemId);
   }, [pushToast, steerActiveRun]);
 
   sendPromptRef.current = sendPrompt;
@@ -555,6 +581,7 @@ export function useProductStore(): OsmatProductStore {
       workspacePath: opts?.workspacePath ?? (selectedWorkspacePath || undefined),
       agentId: opts?.agentId ?? (selectedAgentId || 'osmat'),
       strengthProfile: opts?.strengthProfile ?? strengthProfile,
+      effort: effortLevel,
       modelId: opts?.modelId ?? selectedModelId, harnessMode: opts?.harnessMode ?? harnessMode, executionPlane: opts?.executionPlane ?? executionPlane,
     });
     deletedSessionIdsRef.current.delete(created.sessionId);
@@ -580,7 +607,7 @@ export function useProductStore(): OsmatProductStore {
     setActiveSessionId(created.sessionId); setActivePageState('chat'); setDrawerOpen(false);
     if (opts?.initialPrompt?.trim()) void sendPromptRef.current(opts.initialPrompt.trim(), created.sessionId);
     return created.sessionId;
-  }, [selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, harnessMode, executionPlane, setActiveSessionId, setDrawerOpen]);
+  }, [selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, effortLevel, harnessMode, executionPlane, setActiveSessionId, setDrawerOpen]);
 
   const renameSession = useCallback(async (id: string, title: string) => {
     const clean = title.trim(); if (!clean) return;
@@ -703,7 +730,8 @@ export function useProductStore(): OsmatProductStore {
     hostCapabilities, osmatHome, models, magpieConnected, refreshBootstrap, agents, selectedAgentId, setSelectedAgentId,
     workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     refreshAgentHub,
-    sessions, activeSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
+    sessions, sessionsUnavailable, activeSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
+    sessionHistory: history?.id === activeSessionId ? history.state : undefined,
     setSessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession,
     archiveSession, deleteSession, branchFromEntry, switchSessionBranchLeaf, exportSessionMarkdown, selectedModelId, setSelectedModelId,
     strengthProfile, setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane,
@@ -727,7 +755,7 @@ export function useProductStore(): OsmatProductStore {
     connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl, hostCapabilities, osmatHome, models, magpieConnected, refreshBootstrap,
     agents, selectedAgentId, setSelectedAgentId, workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit,
     browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
-    sessions, activeSessionId, activeSession, sessionFilter,
+    sessions, sessionsUnavailable, activeSessionId, activeSession, sessionFilter, history,
     sessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession, archiveSession,
     deleteSession, branchFromEntry, switchSessionBranchLeaf, exportSessionMarkdown, selectedModelId, setSelectedModelId, strengthProfile,
     setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane, effortLevel,

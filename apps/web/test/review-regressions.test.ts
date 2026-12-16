@@ -57,7 +57,6 @@ import { DynamicBackdrop } from '../src/components/DynamicBackdrop';
 import { resolveInsightsOutputSpeed } from '../src/components/AgentHubInsightsPanel';
 import {
   resolveActiveQueuedPrompt,
-  resolveApprovalToastMessage,
 } from '../src/state/useProductStore';
 import type { ProductSettingsState } from '../src/types/product';
 import { formatLocalizedConnectionLabel } from '../src/utils/copyLabels';
@@ -178,15 +177,12 @@ describe('@osmat/web code-review regressions', () => {
     expect(cssVars.get('--cds-on-clay')).toBe('#0b1410');
   });
 
-  it('scopes queued prompts strictly to their originating session and reports honest approval failures', () => {
+  it('scopes queued prompts strictly to their originating session', () => {
     const queued = { sessionId: 'sess_alpha', text: 'Run tests next' };
     expect(resolveActiveQueuedPrompt(queued, 'sess_alpha')).toBe('Run tests next');
     expect(resolveActiveQueuedPrompt(queued, 'sess_beta')).toBeNull();
     expect(resolveActiveQueuedPrompt(queued, '')).toBeNull();
 
-    expect(resolveApprovalToastMessage(true, false)).toContain('未生效');
-    expect(resolveApprovalToastMessage(true, true)).toBe('已允许本次执行');
-    expect(resolveApprovalToastMessage(false, true)).toBe('已拒绝该操作');
   });
 
   it('blocks file:///, protocol-relative //host, and /\\host links while preventing nested <a> tags', () => {
@@ -219,6 +215,17 @@ describe('@osmat/web code-review regressions', () => {
     expect(isValidExternalMediaUrl('javascript:alert(1)')).toBe(false);
     expect(isValidExternalMediaUrl('file:///C:/bg.png')).toBe(false);
     expect(isValidExternalMediaUrl('//evil.example.com/bg.png')).toBe(false);
+  });
+
+  it('renders incomplete spans containing repeated Windows paths as plain text', () => {
+    const path = String.raw`C:\projects\work\notes\archive`.repeat(6);
+    for (const marker of ['**', '__', '~~', '==', '$']) {
+      const message = `${marker}unfinished ${path}`;
+      expect(renderInlineMarkdown(message, '', 'paths')).toEqual([message]);
+    }
+    const html = renderToStaticMarkup(createElement('div', null, renderInlineMarkdown('**see `a*b` and \\* here**', '', 'paths')));
+    expect(html).toContain('<strong>');
+    expect(html).toContain('a*b</code>');
   });
 
   it('keeps incremental streaming Markdown cache identical to full split across nested 4-backtick fences with blank lines', () => {
@@ -548,12 +555,19 @@ describe('@osmat/web code-review regressions', () => {
     expect(floorOnly.value).toBe('≥50.0 tok/s');
   });
 
-  it('renders Osma default responsive wallpaper + acrylic backdrop by default', () => {
-    expect(DEFAULT_UI_PREFS.surfaceStyle).toBe('acrylic');
-    expect(DEFAULT_UI_PREFS.background.mode).toBe('default');
+  it('only loads the responsive Osma wallpaper when selected', () => {
+    expect(DEFAULT_UI_PREFS.surfaceStyle).toBe('solid');
+    expect(DEFAULT_UI_PREFS.background.mode).toBe('none');
+    for (const mode of ['none', 'media'] as const) {
+      const prefs = { ...DEFAULT_UI_PREFS, background: { ...DEFAULT_UI_PREFS.background, mode } };
+      expect(renderToStaticMarkup(createElement(DynamicBackdrop, { prefs, customMediaObjectUrl: '' }))).toBe('');
+    }
 
     const backdropHtml = renderToStaticMarkup(
-      createElement(DynamicBackdrop, { prefs: DEFAULT_UI_PREFS, customMediaObjectUrl: '' }),
+      createElement(DynamicBackdrop, {
+        prefs: { ...DEFAULT_UI_PREFS, background: { ...DEFAULT_UI_PREFS.background, mode: 'default' } },
+        customMediaObjectUrl: '',
+      }),
     );
     expect(backdropHtml).toContain(DEFAULT_DESKTOP_WALLPAPER_URL);
     expect(backdropHtml).toContain(DEFAULT_MOBILE_WALLPAPER_URL);

@@ -105,14 +105,14 @@ export class ProductSqliteEngine {
     this.stUpsertSession = this.db.prepare(`
       INSERT INTO sessions (
         session_id, title, pinned, archived, workspace_label, workspace_path,
-        agent_id, strength_profile, model_id, harness_mode, execution_plane,
+        agent_id, strength_profile, effort, model_id, harness_mode, execution_plane,
         created_at, updated_at, parent_session_id, branched_from_entry_id,
         todos_json, entry_count, last_preview
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
         workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
-        agent_id=excluded.agent_id, strength_profile=excluded.strength_profile,
+        agent_id=excluded.agent_id, strength_profile=excluded.strength_profile, effort=excluded.effort,
         model_id=excluded.model_id, harness_mode=excluded.harness_mode,
         execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
         todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview
@@ -304,7 +304,7 @@ export class ProductSqliteEngine {
     this.stUpsertSession.run(
       s.sessionId, s.title, s.pinned ? 1 : 0, s.archived ? 1 : 0,
       s.workspaceLabel, s.workspacePath ?? null,
-      s.agentId ?? 'osmat', s.strengthProfile ?? 'auto',
+      s.agentId ?? 'osmat', s.strengthProfile ?? 'auto', s.effort ?? '',
       s.modelId, s.harnessMode, s.executionPlane,
       s.createdAt, s.updatedAt,
       s.parentSessionId ?? null, s.branchedFromEntryId ?? null,
@@ -397,7 +397,7 @@ export class ProductSqliteEngine {
       this.stUpsertSession.run(
         snap.sessionId, snap.title, snap.pinned ? 1 : 0, snap.archived ? 1 : 0,
         snap.workspaceLabel, snap.workspacePath ?? null,
-        snap.agentId, snap.strengthProfile ?? 'auto',
+        snap.agentId, snap.strengthProfile ?? 'auto', snap.effort ?? '',
         snap.modelId, snap.harnessMode, snap.executionPlane,
         snap.createdAt, snap.updatedAt,
         snap.parentSessionId ?? null, snap.branchedFromEntryId ?? null,

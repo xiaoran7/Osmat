@@ -175,6 +175,7 @@ async function handleRequest(req) {
   const id = req.id ?? null;
   const method = req.method;
   const params = req.params && typeof req.params === 'object' ? req.params : {};
+  const modelId = typeof params._meta?.model === 'string' ? params._meta.model.trim() : '';
 
   if (method === 'initialized' || method === 'notifications/initialized') return;
   if (method === 'initialize') {
@@ -243,7 +244,6 @@ async function handleRequest(req) {
   }
   if (method === 'session/new') {
     const cwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : undefined;
-    const modelId = typeof params.model === 'string' && params.model.trim() ? params.model.trim() : undefined;
     if (cwd) {
       await hubFetch('/v1/workspaces/select', {
         method: 'POST',
@@ -283,6 +283,7 @@ async function handleRequest(req) {
   if (method === 'session/prompt') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
     const prompt = extractPromptText(params);
+    const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
     const cwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : undefined;
     if (cwd) {
@@ -304,8 +305,8 @@ async function handleRequest(req) {
           sessionId: sid,
           prompt,
           agentId: 'osmat',
-          ...(typeof params.model === 'string' && params.model.trim() ? { modelId: params.model.trim() } : {}),
-          ...(typeof params.effort === 'string' && ['low', 'medium', 'high'].includes(params.effort) ? { effort: params.effort } : {}),
+          ...(modelId ? { modelId } : {}),
+          ...(effort ? { effort } : {}),
           ...(cwd ? { workspacePath: cwd } : {}),
         }),
         signal: ac.signal,

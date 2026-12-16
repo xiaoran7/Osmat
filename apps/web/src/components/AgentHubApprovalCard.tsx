@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { RemotePendingApproval, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { IconCheck, IconClose, IconShieldKey } from './Icons';
@@ -14,8 +14,7 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
 }) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const decision = approval.decision;
-  const status = feedback?.status === 'submitting' || feedback?.status === 'confirmed'
-    ? feedback.status : decision?.status ?? feedback?.status;
+  const status = feedback?.status === 'pending' ? decision?.status ?? 'pending' : feedback?.status ?? decision?.status;
   const choice = feedback?.choice ?? (decision?.approved ? 'allow' : 'decline');
   const busy = status === 'submitting' || agentHub.cmdBusy || agentHub.resolvingIds.has(approval.approvalId);
   const offline = !agentHub.browserOnline || !session.online;
@@ -36,11 +35,17 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
     setFeedback({ choice: next, status: result || 'failed' });
   };
 
-  if (status === 'confirmed') {
-    return <div className="ah-approval-desc" role="status">
-      {choice === 'allow' ? (isEn ? 'Allowed once' : '已允许本次执行') : (isEn ? 'Declined' : '已拒绝本次执行')}
-    </div>;
-  }
+  const { refreshSnapshot, refreshActiveHistory } = agentHub;
+  useEffect(() => {
+    if (offline || status !== 'pending') return;
+    const timer = setInterval(() => {
+      void refreshSnapshot({ silent: true, forceHello: true });
+      void refreshActiveHistory(false, { background: true });
+    }, 3000);
+    const deadline = setTimeout(() => setFeedback({ choice, status: 'failed' }), 15000);
+    return () => { clearInterval(timer); clearTimeout(deadline); };
+  }, [choice, offline, status, refreshSnapshot, refreshActiveHistory]);
+  if (status === 'confirmed' || stale) return null;
 
   const negative = cancel ? (isEn ? 'Cancel turn' : '取消本轮') : (isEn ? 'Decline' : '拒绝执行');
   const positive = isEn ? 'Allow once' : '允许一次';
@@ -60,15 +65,12 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
         {preview ? <pre className="ah-code-pre mono">{preview}</pre> : null}
         {approval.diff ? <details><summary>{isEn ? 'View changes' : '查看修改内容'}</summary><pre className="ah-output-pre mono">{approval.diff}</pre></details> : null}
       </div>
-      {offline || stale || status === 'pending' ? (
+      {offline || status === 'pending' ? (
         <div className="ah-approval-actions">
           <span role="status" className={status === 'pending' && !offline ? 'osmat-text-shimmer is-inline' : ''}>
             {offline ? (isEn ? 'Waiting for connection' : '等待工作站重新连接')
-              : stale ? (isEn ? 'This turn has changed' : '当前轮次已变更')
-                : (isEn ? `${action} · Awaiting confirmation` : `${action} · 等待工作站确认`)}
+              : (isEn ? 'Sending decision…' : '正在同步决定…')}
           </span>
-          <button type="button" className="btn btn-subtle" disabled={busy || offline}
-            onClick={() => void agentHub.refreshActiveHistory(true)}>{isEn ? 'Refresh' : '重新核对'}</button>
         </div>
       ) : (
         <>

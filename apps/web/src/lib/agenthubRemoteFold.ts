@@ -5,7 +5,9 @@
  * to `@xiaoran7/agenthub-remote-core/fold` — zero hand-written protocol forks.
  * Author: Tanner
  */
+import { readReasoningEfforts } from '@osmat/protocol';
 import { readNativeSlashCommands } from './agentSlashCommands';
+import { commandsForTranscript, replayUserSlots } from './remoteFollowUps';
 import { codexDisplayItem, isCodexInterruptContext } from './codexTranscript';
 import {
   conversationItems,
@@ -104,6 +106,9 @@ const OSMAT_EXTRA_REMOTE_ERROR_MAP: Readonly<Record<string, string>> = {
   stale_host_generation: '工作站刚刚重启，正在自动刷新状态，请重试',
   local_runner_error: '本机 osmat-runner 执行异常，请重试',
   command_rejected: '工作站拒绝执行该指令，请检查会话与工作区状态',
+  steer_not_supported: '此会话暂不支持立即补充，可以加入队列',
+  turn_changed: '原任务已结束，这条补充没有发送',
+  indeterminate: '工作站未能确认执行结果，请先核对对话，避免重复发送。',
 };
 
 export function formatRemoteErrorCode(code?: string, fallbackMessage?: string): string {
@@ -127,6 +132,7 @@ export interface RemoteModelOption {
   displayName: string;
   description?: string;
   contextWindow?: number;
+  isDefault?: boolean;
   reasoningEfforts?: string[];
 }
 
@@ -147,6 +153,7 @@ export interface RemoteRunnerInfo {
   connectInitialPrompt?: boolean;
   universalPreview?: boolean;
   codexSessionControl?: boolean;
+  codexTurnSteer?: boolean;
   codexGoal?: boolean;
   sessionRelease?: boolean;
   attachRunning?: boolean;
@@ -173,6 +180,8 @@ export interface RemoteDiscoveryCandidate {
   provider: string;
   model?: string;
   totalTokens?: number;
+  contextUsed?: number;
+  contextWindow?: number;
   executionState?: string;
   lastActivityAtMs?: number;
   resumable?: boolean;
@@ -183,6 +192,7 @@ export interface RemoteDiscoveryCandidate {
 
 export interface RemoteSessionInfo {
   hubSessionId: string;
+  composer?: import('./composerPermissions').SharedComposer | null;
   runnerId: string;
   title: string;
   agent: string;
@@ -199,6 +209,7 @@ export interface RemoteSessionInfo {
   lastActivityAtMs?: number;
   hasExplicitTitle?: boolean;
   desktopActive?: boolean;
+  desktopSessionId?: string;
   subagents?: RemoteSubagentInfo[];
 }
 
@@ -347,8 +358,7 @@ export function mapCoreQuestion(
 
 function normalizeModelOptionList(rawList: unknown): RemoteModelOption[] {
   if (!Array.isArray(rawList)) return [];
-  const seen = new Set<string>();
-  const out: RemoteModelOption[] = [];
+  const models = new Map<string, RemoteModelOption>();
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
@@ -361,8 +371,14 @@ function normalizeModelOptionList(rawList: unknown): RemoteModelOption[] {
     const id = rawId.trim();
     if (!id || id === '<synthetic>') continue;
     const lower = id.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
+    const reasoningEfforts = readReasoningEfforts(rec);
+    const isDefault = (rec.isDefault ?? rec.is_default) === true;
+    const existing = models.get(lower);
+    if (existing) {
+      if (isDefault) existing.isDefault = true;
+      if (reasoningEfforts) existing.reasoningEfforts ??= reasoningEfforts;
+      continue;
+    }
     const rawDisplay =
       typeof rec.display_name === 'string'
         ? rec.display_name
@@ -378,15 +394,9 @@ function normalizeModelOptionList(rawList: unknown): RemoteModelOption[] {
         : typeof rec.contextWindow === 'number'
           ? rec.contextWindow
           : undefined;
-    const rawEfforts = rec.supportedReasoningEfforts ?? rec.supported_reasoning_levels;
-    const reasoningEfforts = Array.isArray(rawEfforts) ? rawEfforts.flatMap((option: unknown) => {
-      const value = typeof option === 'string' ? option
-        : option && typeof option === 'object' ? ('reasoningEffort' in option ? option.reasoningEffort : 'effort' in option ? option.effort : undefined)
-          : undefined;
-      return typeof value === 'string' ? [value] : [];
-    }) : undefined;
-    out.push({
+    models.set(lower, {
       id,
+      ...(isDefault ? { isDefault } : {}),
       ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
       displayName,
       ...(typeof rec.description === 'string' && rec.description.trim()
@@ -396,7 +406,7 @@ function normalizeModelOptionList(rawList: unknown): RemoteModelOption[] {
       ...(reasoningEfforts ? { reasoningEfforts } : {}),
     });
   }
-  return out;
+  return [...models.values()];
 }
 
 function parseRunnerModelsCatalog(raw: unknown): RemoteRunnerModelsCatalog | undefined {
@@ -537,6 +547,8 @@ export function parseRunnerHelloData(hello: Record<string, unknown> | null): {
           provider: String(c.provider ?? 'codex'),
           model: typeof c.model === 'string' ? c.model : undefined,
           totalTokens: typeof c.total_tokens === 'number' ? c.total_tokens : undefined,
+          contextUsed: typeof c.context_used_tokens === 'number' ? c.context_used_tokens : undefined,
+          contextWindow: typeof c.context_window_tokens === 'number' ? c.context_window_tokens : undefined,
           executionState: typeof c.execution_state === 'string' ? c.execution_state : undefined,
           lastActivityAtMs: typeof c.last_activity_at_ms === 'number' ? c.last_activity_at_ms : undefined,
           resumable: typeof c.resumable === 'boolean' ? c.resumable : undefined,
@@ -591,9 +603,7 @@ function commandPrompt(record: RemoteCommandRecord) {
   return command?.action === 'send_prompt' ? command : command?.action === 'connect' ? command.initial_prompt : undefined;
 }
 
-function normalizeUserCompareText(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ');
-}
+const normalizeUserCompareText = (raw: string) => raw.trim().replace(/\s+/g, ' ');
 
 export function sameTranscriptImages(left?: MessageImage[], right?: MessageImage[]): boolean {
   if (left === right) return true;
@@ -622,7 +632,7 @@ export function dedupeAdjacentReplayUserItems(
   }
 
   const out: RemoteTranscriptItem[] = [];
-  const byTurn = new Map<string, number>();
+  const replaySlot = replayUserSlots(commands);
   let previousText = '';
   let adjacentCount = 0;
   for (const item of items) {
@@ -634,18 +644,20 @@ export function dedupeAdjacentReplayUserItems(
     if (!item.images?.length && isCodexInterruptContext(item.text)) continue;
     const text = normalizeUserCompareText(codexDisplayItem(item).text);
     const turnId = item.turnId || commandTurns.get(item.id);
-    const index = turnId ? byTurn.get(turnId) : undefined;
-    const adjacent = text && text === previousText && adjacentCount >= (commandIds.get(text)?.size ?? 1);
-    const slot = index ?? (adjacent ? out.length - 1 : -1);
+    const matches = (slot: number) => {
+      const prior = out[slot];
+      return prior?.kind === 'user' && normalizeUserCompareText(codexDisplayItem(prior).text) === text &&
+        (!prior.images?.length || !item.images?.length || sameTranscriptImages(prior.images, item.images));
+    };
+    const adjacent = (!turnId || !out.at(-1)?.turnId) && text && text === previousText &&
+      adjacentCount >= (commandIds.get(text)?.size ?? 1) && matches(out.length - 1);
+    const position = adjacent ? out.length - 1 : out.length;
+    const slot = turnId ? replaySlot(item, turnId, position, matches) : position;
     const prior = out[slot];
-    if (prior && (!turnId || !prior.turnId || prior.turnId === turnId) &&
-        (index === undefined || normalizeUserCompareText(codexDisplayItem(prior).text) === text) &&
-        (!prior.images?.length || !item.images?.length || sameTranscriptImages(prior.images, item.images))) {
-      if (turnId) byTurn.set(turnId, slot);
+    if (prior) {
       out[slot] = { ...prior, turnId: prior.turnId || turnId, images: prior.images?.length ? prior.images : item.images };
       continue;
     }
-    if (turnId) byTurn.set(turnId, out.length);
     out.push(turnId && !item.turnId ? { ...item, turnId } : item);
     adjacentCount = previousText === text ? adjacentCount + 1 : 1;
     previousText = text;
@@ -667,6 +679,7 @@ export function foldRemoteEvents(
 } {
   const coreEvents: RemoteEvent[] = [];
   let rawNativeCommands: unknown;
+  let planTurnId: string | undefined;
   let history: Array<{ role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
   const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase'>>();
   const lastAnswer = new Map<string, string>();
@@ -680,6 +693,7 @@ export function foldRemoteEvents(
       const params = native.raw?.params;
       const entries = params?.items;
       const turnId = params && extractEventTurnId(params);
+      if (native.kind === 'turn/plan/updated') planTurnId = turnId;
       if (native.kind === 'history/snapshot' && Array.isArray(entries) && entries.length) {
         history = entries;
         messageMeta.clear();
@@ -724,12 +738,9 @@ export function foldRemoteEvents(
       durations.set(id, entry.duration_ms);
     }
   });
-  const rawItems = settledConversationItems(
-    conversationItems(coreEvents, [...commands], scope, activeTurnId),
-    coreEvents,
-    [...commands],
-    activeTurnId,
-  );
+  const transcriptCommands = commandsForTranscript(coreEvents, commands);
+  const rawItems = settledConversationItems(conversationItems(coreEvents, transcriptCommands, scope, activeTurnId),
+    coreEvents, transcriptCommands, activeTurnId);
   const items: RemoteTranscriptItem[] = dedupeAdjacentReplayUserItems(
     rawItems.map(item => {
       if (notices.has(item.id)) return { id: item.id, kind: 'system', status: notices.get(item.id), text: item.text };
@@ -782,7 +793,7 @@ export function foldRemoteEvents(
     items,
     pendingApprovals: approvals,
     pendingQuestions: questions,
-    planSteps: latestPlanStepsForScope(scope),
+    planSteps: activeTurnId && planTurnId && activeTurnId !== planTurnId ? [] : latestPlanStepsForScope(scope),
     ...(rawNativeCommands ? { nativeCommands: readNativeSlashCommands(rawNativeCommands) } : {}),
   };
 }

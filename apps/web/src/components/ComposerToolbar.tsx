@@ -1,0 +1,189 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Mic, ShieldOff } from 'lucide-react';
+import { MESSAGES, type OsmatLocale } from '../i18n/messages';
+import { composerPermission, type ComposerPermission } from '../lib/composerPermissions';
+import { dictationLanguage, insertDictation, startDictation, type DictationPhase, type DictationSession } from '../utils/dictation';
+import { IconArrowUp, IconCheck, IconChevronDown, IconClose, IconShieldKey, IconStop } from './Icons';
+import { registerOverlayBackHandler } from './Primitives';
+
+function voiceError(code: string) {
+  switch (code) {
+    case 'not-allowed': case 'service-not-allowed': return 'denied';
+    case 'audio-capture': return 'missing';
+    case 'network': return 'network';
+    case 'no-speech': return 'empty';
+    case 'language-not-supported': return 'language';
+    case 'unsupported': return 'unavailable';
+    default: return 'failed';
+  }
+}
+
+export function useComposerVoice(
+  scope: string | null, textareaRef: RefObject<HTMLTextAreaElement | null>, locale: OsmatLocale,
+  onChange: (value: string) => void, onToast?: (message: string) => void,
+) {
+  const copy = MESSAGES[locale].dictation;
+  const session = useRef<DictationSession | null>(null);
+  const previewRef = useRef<HTMLSpanElement | null>(null);
+  const [phase, setPhase] = useState<DictationPhase | null>(null);
+  const [preview, setPreview] = useState('');
+  const active = phase !== null;
+
+  const reset = useCallback(() => {
+    const current = session.current;
+    session.current = null;
+    setPhase(null);
+    setPreview('');
+    return current;
+  }, []);
+  const cancel = useCallback(() => reset()?.cancel(), [reset]);
+  useLayoutEffect(() => cancel, [scope, locale, cancel]);
+  useLayoutEffect(() => {
+    const label = previewRef.current;
+    if (label) label.scrollLeft = label.scrollWidth;
+  }, [preview]);
+  useEffect(() => {
+    if (!active) return;
+    const back = registerOverlayBackHandler(cancel);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.target === textareaRef.current && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      }
+    };
+    const onVisibility = () => { if (document.hidden) cancel(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('pagehide', cancel);
+    return () => {
+      back();
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('pagehide', cancel);
+    };
+  }, [active, cancel, textareaRef]);
+
+  const start = () => {
+    if (!scope || session.current) return;
+    setPhase('starting');
+    try {
+      const current = startDictation(dictationLanguage(locale, navigator.languages), event => {
+        if (session.current !== current) return;
+        if (event.phase === 'partial') {
+          setPreview(event.text);
+        } else if (event.phase === 'final' || event.phase === 'error') {
+          reset();
+          if (event.phase === 'error') {
+            if (event.text === 'unsupported') textareaRef.current?.focus();
+            if (event.text !== 'aborted') onToast?.(copy[voiceError(event.text)]);
+            return;
+          }
+          const field = textareaRef.current;
+          if (!field || !event.text.trim()) {
+            onToast?.(copy.empty);
+            return;
+          }
+          const { value, cursor } = insertDictation(field.value, field.selectionEnd, event.text);
+          onChange(value);
+          requestAnimationFrame(() => {
+            if (textareaRef.current !== field || field.value !== value) return;
+            if (window.matchMedia('(pointer: fine)').matches) field.focus({ preventScroll: true });
+            field.setSelectionRange(cursor, cursor);
+          });
+        } else {
+          setPhase(event.phase);
+        }
+      });
+      session.current = current;
+    } catch (error) {
+      reset();
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'unsupported') textareaRef.current?.focus();
+      onToast?.(copy[voiceError(code)]);
+    }
+  };
+  const finish = () => {
+    setPhase('processing');
+    session.current?.stop();
+  };
+  const controls = phase ? (
+    <div className="composer-dictation">
+      <button type="button" className="composer-tool-btn is-icon-only" onClick={cancel} aria-label={copy.cancel} title={copy.cancel}>
+        <IconClose />
+      </button>
+      <span className="composer-voice-status" role="status">
+        <Mic size={16} aria-hidden="true" />
+        <span ref={previewRef}>{preview || copy[phase]}</span>
+      </span>
+      <button type="button" className="remote-send-btn" disabled={phase !== 'listening'} onClick={finish}
+        aria-label={copy.finish} title={copy.finish}>
+        <IconCheck />
+      </button>
+    </div>
+  ) : (
+    <button type="button" className="composer-tool-btn is-icon-only composer-mic" onClick={start} disabled={!scope}
+      aria-label={copy.start} title={copy.start}>
+      <Mic size={18} strokeWidth={1.85} aria-hidden="true" />
+    </button>
+  );
+  return { active, controls };
+}
+
+export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef }: {
+  mode: ComposerPermission;
+  isEn: boolean;
+  open: boolean;
+  onClick: () => void;
+  buttonRef?: RefObject<HTMLButtonElement | null>;
+}) {
+  const item = composerPermission(mode);
+  const label = isEn ? item.en : item.zh;
+  return (
+    <button ref={buttonRef} type="button" className="composer-tool-btn is-permission" aria-expanded={open}
+      aria-label={MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} aria-description={label} title={label} onClick={onClick}>
+      {mode === 'auto' ? <IconShieldKey size={17} /> : <ShieldOff size={17} strokeWidth={1.85} aria-hidden="true" />}
+      <span className="composer-tool-label">{isEn ? item.shortEn : item.zh}</span>
+      <IconChevronDown size={12} className="composer-tool-caret" />
+    </button>
+  );
+}
+
+export function ComposerToolbar({
+  voice, children, jumpToLatest, canSend, sendLabel, onStop, stopDisabled, stopLabel, alternate,
+}: {
+  voice: ReturnType<typeof useComposerVoice>;
+  children: ReactNode;
+  jumpToLatest?: ReactNode;
+  canSend: boolean;
+  sendLabel: string;
+  onStop?: () => void;
+  stopDisabled?: boolean;
+  stopLabel: string;
+  alternate?: { label: string; run: () => void };
+}) {
+  return (
+    <div className="remote-composer-toolbar">
+      {!voice.active && children}
+      {jumpToLatest}
+      {!voice.active && alternate && canSend ? (
+        <button type="button" className="composer-queue-action" onClick={alternate.run}
+          title={`${alternate.label} · Ctrl+Enter`} aria-label={alternate.label}>{alternate.label}</button>
+      ) : voice.controls}
+      {!voice.active && (!onStop || canSend) && (
+        <button type="submit" className="remote-send-btn" disabled={!canSend} aria-label={sendLabel} title={sendLabel}>
+          <IconArrowUp size={19} strokeWidth={2.2} />
+        </button>
+      )}
+      {onStop && (
+        <button type="button" className="remote-interrupt-btn" disabled={stopDisabled} onClick={onStop}
+          aria-label={stopLabel} title={stopLabel}>
+          <IconStop size={14} fill="currentColor" />
+        </button>
+      )}
+    </div>
+  );
+}

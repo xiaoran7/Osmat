@@ -25,8 +25,8 @@ try {
   }
 
   // Pre-paint backdrop, glass & font-scale boot so first frame never flashes
-  var bgMode = "default";
-  var surfaceStyle = "acrylic";
+  var bgMode = "none";
+  var surfaceStyle = "solid";
   var fontScaleMap = { small: "0.8750", default: "1.0000", large: "1.1250", largest: "1.2500" };
   var fontScale = "1.0000";
   try {
@@ -38,18 +38,14 @@ try {
       }
       var bg = parsed && parsed.background ? parsed.background : {};
       var ver = typeof bg.glassSchemaVer === "number" ? bg.glassSchemaVer : 0;
-      var hasMedia = bg.mode === "media" && (Boolean(bg.hasStoredBlob) || Boolean(bg.mediaExternalUrl));
-      var isDiy = bg.mode === "diy";
-      if (ver >= 5 || hasMedia || isDiy) {
-        if (bg.mode === "default" || bg.mode === "none" || bg.mode === "preset" || bg.mode === "diy" || bg.mode === "media") {
-          bgMode = bg.mode;
-        }
-        if (parsed.surfaceStyle === "solid" || parsed.surfaceStyle === "acrylic" || parsed.surfaceStyle === "liquid") {
-          surfaceStyle = parsed.surfaceStyle;
-        }
-      } else if (parsed.surfaceStyle === "liquid") {
-        surfaceStyle = "liquid";
+      var oldDefault = ver < 7 && bg.mode === "default" && parsed.surfaceStyle === "acrylic"
+        && (bg.glassAlpha ?? 0.72) === 0.72 && (bg.acrylicBlurPx ?? 22) === 22
+        && (bg.veilPct ?? 14) === 14 && (bg.specularPct ?? 64) === 64;
+      if (!oldDefault) {
+        if (["default", "preset", "diy", "media"].includes(bg.mode)) bgMode = bg.mode;
+        if (parsed.surfaceStyle === "acrylic" || parsed.surfaceStyle === "liquid") surfaceStyle = parsed.surfaceStyle;
       }
+      root.dataset.pureBlack = parsed.pureBlack && bgMode === "none" ? "true" : "false";
     }
   } catch {}
   root.style.setProperty("--osmat-font-scale", fontScale);

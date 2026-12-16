@@ -5,15 +5,15 @@
  * - Permissions for the local composer
  * Author: Tanner
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useState, type ComponentProps, type RefObject } from 'react';
+import { registerOverlayBackHandler } from './Primitives';
 import { createPortal } from 'react-dom';
-import type { ReasoningEffort, WorkspaceTreeFileItem } from '@osmat/protocol';
-import { COMPOSER_PERMISSIONS } from '../lib/composerPermissions';
+import type { WorkspaceTreeFileItem } from '@osmat/protocol';
+import { COMPOSER_PERMISSIONS, localComposerPermission } from '../lib/composerPermissions';
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
-import type { OsmatProductStore, ProductEffortLevel } from '../types/product';
-import { getActiveCssZoom } from '../utils/tauriHostBridge';
-import { computeComposerPopoverBounds } from './ComposerModelPopover';
+import type { OsmatProductStore } from '../types/product';
+import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { ComposerEffortOptions } from './ComposerEffortOptions';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import {
@@ -27,83 +27,6 @@ import {
   IconPaperclip,
   IconSpark,
 } from './Icons';
-
-function useAnchoredPopoverStyle(
-  anchorRef: RefObject<HTMLElement | null>,
-  composerCardRef: RefObject<HTMLElement | null>,
-  panelRef: RefObject<HTMLDivElement | null>,
-  isMobile: boolean,
-  desiredDesktopWidth: number,
-  depsKey: string,
-  alignRight = false,
-): CSSProperties | null {
-  const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
-
-  const measure = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    const bounds = computeComposerPopoverBounds({
-      vpW: Math.round(window.visualViewport?.width ?? window.innerWidth),
-      vpH: Math.round(window.visualViewport?.height ?? window.innerHeight),
-      windowInnerH: window.innerHeight,
-      isMobile,
-      triggerRect: anchorRef.current?.getBoundingClientRect() ?? null,
-      cardRect: composerCardRef.current?.getBoundingClientRect() ?? null,
-      desiredDesktopWidth,
-      alignRight,
-      cssZoom: getActiveCssZoom(),
-    });
-    if (!bounds) return;
-    const next: CSSProperties = {
-      position: 'fixed',
-      left: `${bounds.left}px`,
-      right: bounds.right === 'auto' ? 'auto' : `${bounds.right}px`,
-      bottom: `${bounds.bottom}px`,
-      top: 'auto',
-      width: bounds.width === 'auto' ? 'auto' : `${bounds.width}px`,
-      ...(bounds.width === 'auto' ? { maxWidth: 'none' } : {}),
-      maxHeight: `${bounds.maxHeight}px`,
-    };
-    setBoxStyle((prev) =>
-      prev &&
-      prev.left === next.left &&
-      prev.right === next.right &&
-      prev.bottom === next.bottom &&
-      prev.width === next.width &&
-      prev.maxHeight === next.maxHeight
-        ? prev
-        : next,
-    );
-  }, [alignRight, anchorRef, composerCardRef, desiredDesktopWidth, isMobile]);
-
-  useLayoutEffect(() => {
-    measure();
-  }, [measure, depsKey]);
-
-  useEffect(() => {
-    let rafId: number | null = null;
-    const onReflow = (evt?: Event) => {
-      if (evt?.type === 'scroll' && evt.target instanceof Node && panelRef.current?.contains(evt.target)) {
-        return;
-      }
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measure();
-      });
-    };
-    window.addEventListener('resize', onReflow, { passive: true });
-    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', onReflow);
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', onReflow);
-      window.removeEventListener('scroll', onReflow, true);
-      window.visualViewport?.removeEventListener('resize', onReflow);
-    };
-  }, [measure, panelRef]);
-
-  return boxStyle;
-}
 
 export function ComposerAddMenuPopover({
   store,
@@ -133,17 +56,14 @@ export function ComposerAddMenuPopover({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const [subView, setSubView] = useState<'overview' | 'files' | 'dovet'>('overview');
+  useEffect(() => {
+    if (subView !== 'overview') return registerOverlayBackHandler(() => setSubView('overview'));
+  }, [subView]);
   const [files, setFiles] = useState<WorkspaceTreeFileItem[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const boxStyle = useAnchoredPopoverStyle(
-    anchorRef,
-    composerCardRef,
-    panelRef,
-    isMobile,
-    subView === 'overview' ? 276 : 348,
-    `${subView}:${store.quotes.length}:${files.length}`,
-  );
+  const boxStyle = useComposerPopoverStyle({
+    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: subView === 'overview' ? 276 : 348,
+  });
 
   const openWorkspaceFiles = () => {
     setSubView('files');
@@ -175,7 +95,6 @@ export function ComposerAddMenuPopover({
 
   return createPortal(
     <div
-      ref={panelRef}
       data-composer-popover="add"
       className="composer-model-popover is-portaled composer-add-menu"
       role="dialog"
@@ -336,45 +255,38 @@ export function ComposerPermissionPopover({
   composerCardRef: RefObject<HTMLElement | null>;
   onClose: () => void;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isEn = locale === 'en';
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const boxStyle = useAnchoredPopoverStyle(
-    anchorRef,
-    composerCardRef,
-    panelRef,
-    isMobile,
-    264,
-    `${store.harnessMode}`,
-    true,
-  );
+  const permission = localComposerPermission(store.harnessMode);
+  const boxStyle = useComposerPopoverStyle({
+    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 264, align: 'end',
+  });
 
   if (typeof document === 'undefined') return null;
 
   return createPortal(
     <div
-      ref={panelRef}
       data-composer-popover="permission"
       className="composer-model-popover is-portaled"
       role="dialog"
-      aria-label={isEn ? 'Permissions' : '权限'}
+      aria-label={t.permissionsLabel}
       style={boxStyle ?? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' }}
     >
       <div className="composer-tier-section-label">
-        {isEn ? 'Permissions' : '权限'}
+        {t.permissionsLabel}
       </div>
       <div className="composer-tier-list">
         {COMPOSER_PERMISSIONS.map((mode) => {
-          const bypass = mode.id === 'bypassPermissions';
-          const selected = (store.harnessMode === 'pi-sovereign') === bypass;
+          const selected = permission.id === mode.id;
           return (
             <button
               key={mode.id}
+              data-permission={mode.id}
               type="button"
               aria-pressed={selected}
-              className={`composer-tier-option${selected ? ' selected' : ''}`}
+              className="composer-tier-option"
               onClick={() => {
-                store.setHarnessMode(bypass ? 'pi-sovereign' : 'auto');
+                store.setHarnessMode(mode.harnessMode);
                 onClose();
               }}
             >
@@ -392,46 +304,26 @@ export function ComposerPermissionPopover({
   );
 }
 
-export function ComposerEffortPopover({
-  value,
-  supported,
-  onSelect,
-  isMobile,
-  anchorRef,
-  composerCardRef,
-  onClose,
-}: {
-  value: ProductEffortLevel;
-  supported?: ReasoningEffort[];
-  onSelect: (effort: ProductEffortLevel) => void;
+export function ComposerEffortPopover<Level extends string>({
+  isMobile, anchorRef, composerCardRef, ...options
+}: ComponentProps<typeof ComposerEffortOptions<Level>> & {
   isMobile: boolean;
   anchorRef: RefObject<HTMLElement | null>;
   composerCardRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
 }) {
-  const { locale } = useI18n();
-  const isEn = locale === 'en';
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const boxStyle = useAnchoredPopoverStyle(
-    anchorRef,
-    composerCardRef,
-    panelRef,
-    isMobile,
-    316,
-    value,
-    false,
-  );
+  const boxStyle = useComposerPopoverStyle({
+    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 264, align: 'center',
+  });
 
-  if (typeof document === 'undefined') return null;
+  if (!boxStyle) return null;
 
   return createPortal(
     <div
-      ref={panelRef}
       data-composer-popover="effort"
       className="composer-model-popover ah-effort-bar is-portaled"
-      style={boxStyle ?? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' }}
+      style={boxStyle}
     >
-      <ComposerEffortOptions value={value} supported={supported} isEn={isEn} onSelect={(next) => { onSelect(next); onClose(); }} />
+      <ComposerEffortOptions key={options.supported?.join()} {...options} />
     </div>,
     document.body,
   );

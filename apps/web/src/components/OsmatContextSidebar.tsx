@@ -17,6 +17,7 @@ import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore, RightSidebarTabId } from '../types/product';
 import { HostTelemetryModal } from './HostTelemetryModal';
+import { consumeTopOverlayBack } from './Primitives';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { getActiveCssZoom, isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreloader';
@@ -287,7 +288,7 @@ export function OsmatContextSidebar({
             <button
               type="button"
               className="ctx-back-btn"
-              onClick={() => store.setRightSidebarTab('overview')}
+              onClick={() => { if (tab !== 'files' || !consumeTopOverlayBack()) store.setRightSidebarTab('overview'); }}
             >
               <IconArrowLeft size={15} />
               <strong>{tabTitles[tab]}</strong>

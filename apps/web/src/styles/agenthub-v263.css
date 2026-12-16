@@ -4,29 +4,8 @@
    Author: Tanner
    ========================================================================== */
 
-/* 1. Left Sidebar Mode Switcher (`对话 | AgentHub | optional Dovet`) */
-.stage-switcher.is-sidebar-switcher {
-  display: flex;
-  width: 100%;
-  padding: 3px;
-  gap: 2px;
-  border-radius: 12px;
-  background: var(--well-bg);
-  border: 1px solid var(--remote-line);
-  flex-shrink: 0;
-}
-.stage-switcher.is-sidebar-switcher .stage-switch-btn {
-  flex: 1 1 0%;
-  min-width: 0;
-  justify-content: center;
-  min-height: 32px;
-  padding: 4px 8px;
-  border-radius: 9px;
-  font-size: 0.8125rem;
-}
-
-/* 2. AgentHub Dedicated Left Sidebar Panel (`SidebarAgentHubPanel`) */
 .ah-sb-panel {
+  container: conversation-sidebar / inline-size;
   flex: 1 1 0%;
   min-height: 0;
   display: flex;
@@ -35,42 +14,21 @@
   overflow: hidden;
 }
 .ah-sb-controls {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
   flex-shrink: 0;
+}
+.ah-sb-controls > * { grid-column: 1 / -1; }
+.ah-sb-controls:has(.ah-sb-device-bar):has(.ah-sb-agent-select) > :is(.ah-sb-device-bar, .ah-sb-agent-select) {
+  grid-column: auto;
+  min-width: 0;
 }
 .ah-sb-device-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-}
-.ah-sb-single-device {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 32px;
-  padding: 0 9px;
-  border-radius: 9px;
-  border: 1px solid var(--remote-line);
-  background: var(--remote-surface);
-  font-size: 12.5px;
-}
-.ah-sb-device-name {
-  font-weight: 600;
-  color: var(--remote-ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ah-sb-device-state {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--remote-muted);
-  flex-shrink: 0;
 }
 .ah-sb-device-select,
 .ah-sb-agent-select {
@@ -94,6 +52,11 @@
 .ah-sb-controls .cds-select-trigger.cds-select-compact:hover:not(:disabled) {
   background: var(--remote-hover);
   border-color: var(--remote-line-strong);
+}
+@container conversation-sidebar (max-width: 232px) {
+  .ah-sb-controls .cds-select-trigger.cds-select-compact { gap: 3px; padding-inline: 7px; }
+  .ah-sb-controls .cds-select-icon-slot { display: none; }
+  .ah-sb-archive-bar .ah-sb-batch-toggle { padding-inline: 6px; }
 }
 
 .ah-sb-search-box {
@@ -228,9 +191,12 @@
 .ah-tree-row.has-pending {
   border-color: var(--danger-border);
 }
+.ah-tree-row:has(.session-menu-popover) { overflow: visible; z-index: 2; }
+.ah-tree-row:has(.session-menu-popover) .ah-tree-copy-btn { opacity: 1; }
 .ah-tree-row-main {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  min-height: 28px;
   gap: 8px;
   min-width: 0;
   max-width: 100%;
@@ -327,21 +293,22 @@
   color: var(--remote-muted);
 }
 
-/* Flowing Title Text Shimmer for live running AgentHub sessions — single-line shimmer only (opt-in motion) */
 .ah-tree-title.is-running-shimmer {
+  width: fit-content;
+  max-width: 100%;
   color: var(--cds-clay-ink);
   font-weight: 500;
 }
 .ah-tree-row.selected .ah-tree-title.is-running-shimmer {
   font-weight: 600;
 }
-@media (prefers-reduced-motion: no-preference) {
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .ah-tree-title.is-running-shimmer {
     background-image: linear-gradient(
       90deg,
       var(--cds-clay-ink) 0%,
       var(--cds-clay-ink) 36%,
-      color-mix(in oklab, var(--cds-clay-ink) 28%, #ffffff) 50%,
+      var(--remote-ink) 50%,
       var(--cds-clay-ink) 64%,
       var(--cds-clay-ink) 100%
     );
@@ -351,7 +318,7 @@
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-    animation: ah-text-shimmer 2.2s linear infinite;
+    animation: ah-text-shimmer 1.9s linear infinite;
   }
 }
 
@@ -472,6 +439,10 @@
 .ah-tree-row:hover .ah-tree-copy-btn,
 .ah-tree-row:focus-within .ah-tree-copy-btn { opacity: 1; }
 .ah-tree-copy-btn:hover { background: var(--remote-surface); color: var(--remote-ink); }
+@media (pointer: coarse) {
+  .ah-tree-copy-btn { width: 34px; height: 34px; opacity: 1; }
+  .ah-tree-row-main { min-height: 34px; }
+}
 
 .ah-sb-more-btn {
   margin-top: 4px;
@@ -610,7 +581,7 @@
 }
 
 .ah-tool-icon { display: inline-flex; color: var(--remote-muted); flex-shrink: 0; }
-.ah-tool-desc-copy { margin: 0; font-size: 12.5px; color: var(--remote-secondary); line-height: 1.5; }
+.ah-tool-desc-copy { margin: 0; font-size: 0.84375rem; color: var(--remote-secondary); line-height: 1.5; overflow-wrap: anywhere; }
 .ah-tool-foot-actions { display: flex; justify-content: flex-end; }
 .ah-mini-copy-btn {
   display: inline-flex;
@@ -683,34 +654,6 @@
 .ah-diff-file-summary:hover { background: var(--remote-hover); }
 .ah-diff-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--remote-ink); }
 
-.ah-assistant-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.ah-assistant-lead { display: inline-flex; align-items: center; gap: 7px; }
-.ah-msg-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--remote-muted);
-  font-size: 11.5px;
-  opacity: 0;
-  cursor: pointer;
-  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
-}
-.ah-msg-row.is-assistant:hover .ah-msg-copy-btn,
-.ah-msg-row.is-assistant:focus-within .ah-msg-copy-btn { opacity: 1; }
-.ah-msg-copy-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
-@media (hover: none), (max-width: 700px) {
-  .ah-msg-copy-btn { opacity: 1; }
-}
 
 /* Glass parity for AgentHub v2.6.3 surfaces */
 :root[data-glass-active="true"] :is(.ah-minimal-welcome, .ah-diff-rollup, .ah-sb-empty-card) {
@@ -720,7 +663,7 @@
   backdrop-filter: var(--mg-blur);
   -webkit-backdrop-filter: var(--mg-blur);
 }
-:root[data-glass-active="true"] :is(.ah-sb-single-device, .ah-sb-controls .cds-select-trigger.cds-select-compact, .ah-sb-search-box, .ah-activity-toggle) {
+:root[data-glass-active="true"] :is(.ah-sb-controls .cds-select-trigger.cds-select-compact, .ah-sb-search-box, .ah-activity-toggle) {
   background: var(--mg-control-bg);
   border-color: var(--mg-border-soft);
 }

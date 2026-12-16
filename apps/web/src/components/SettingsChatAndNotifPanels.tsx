@@ -229,12 +229,18 @@ export function SettingsChatPanel({
             onChange={(on) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, showTimestamps: on } }))}
           />
           <SettingsDivider />
-          <SettingsSwitchRow
-            title={t.rowWrapCode}
-            detail={t.rowWrapCodeDetail}
-            checked={prefs.chat.wrapCode}
-            onChange={(on) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, wrapCode: on } }))}
-          />
+          <SettingsFieldRow title={t.rowWrapCode} detail={t.rowWrapCodeDetail}>
+            <SegmentedControl<OsmatUiPreferences['chat']['wrapCode']>
+              ariaLabel={t.rowWrapCode}
+              value={prefs.chat.wrapCode}
+              onChange={(wrapCode) => updateUiPrefs((prev) => ({ ...prev, chat: { ...prev.chat, wrapCode } }))}
+              options={[
+                { value: 'auto', label: isEn ? 'Auto' : '自动' },
+                { value: 'always', label: isEn ? 'Wrap' : '换行' },
+                { value: 'never', label: isEn ? 'Scroll' : '横滚' },
+              ]}
+            />
+          </SettingsFieldRow>
           <SettingsDivider />
           <SettingsSwitchRow
             title={t.rowSuggestions}
@@ -251,7 +257,7 @@ export function SettingsChatPanel({
   const enabledSkills = visibleSkills.filter((s) => s.enabled).length;
   const readingEnabledCount = [
     prefs.chat.showTimestamps,
-    prefs.chat.wrapCode,
+    prefs.chat.wrapCode !== 'never',
     prefs.chat.suggestedReplies,
   ].filter(Boolean).length;
 
@@ -293,15 +299,21 @@ export function SettingsChatPanel({
       </SettingsSection>
 
       <SettingsSection title={isEn ? 'Conversation & Sending' : '对话与发送'}>
+        <SettingsSwitchRow
+          title={isEn ? 'Sync remote drafts' : '跨设备同步远程草稿'}
+          detail={isEn ? 'Save unsent text to your gateway. Attachments stay on this device.' : '将远程会话的未发送文字保存在网关，附件仅留在本机'}
+          checked={prefs.chat.syncDrafts === true}
+          onChange={on => updateUiPrefs(p => ({ ...p, chat: { ...p.chat, syncDrafts: on } }))}
+        />
+        <SettingsDivider />
         <SettingsFieldRow title={t.rowRunningSend} detail={t.rowRunningSendDetail}>
           <SegmentedControl<RunningSendMode>
             ariaLabel={t.rowRunningSend}
-            value={prefs.chat.runningSend}
+            value={prefs.chat.runningSend === 'queue' ? 'queue' : 'steer'}
             onChange={(v) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, runningSend: v } }))}
             options={[
               { value: 'steer', label: t.sendSteer },
               { value: 'queue', label: t.sendQueue },
-              { value: 'stop-and-send', label: t.sendStopAndSend },
             ]}
           />
         </SettingsFieldRow>

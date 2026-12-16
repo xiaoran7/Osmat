@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { classifyMagpieModel, type RawMagpieModel } from '@osmat/plugins';
+import { isHarnessMode, isModelStrengthProfile, isReasoningEffort } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus,
@@ -21,6 +22,7 @@ export interface ProductBootstrapPayload {
   connectionMode: ConnectionRuntimeMode;
   connectionLabel: string;
   sessions: PersistentChatSession[];
+  sessionsUnavailable?: boolean;
   memory: DeclarativeMemoryState;
   skills: SkillDocument[];
   checkpoints: FileCheckpointRecord[];
@@ -299,10 +301,7 @@ export function withAndroidLoopbackAuth(url: string, init: RequestInit = {}): Re
   return init;
 }
 
-const VALID_HARNESS_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
-const VALID_RESOLVED_MODES = new Set<ResolvedHarnessMode>(['pi-sovereign', 'omo-guarded', 'omo-dag']);
 const VALID_EXEC_PLANES = new Set<ExecutionPlane>(['phone-direct-api', 'cloud-hub', 'workstation-remote', 'hybrid-auto']);
-const VALID_STRENGTH_PROFILES = new Set<ModelStrengthProfile>(['auto', 'strong-pi', 'weak-omo']);
 const VALID_ENTRY_KINDS = new Set<SessionEntryKind>([
   'system_delta', 'user', 'assistant', 'tool_call', 'tool_result',
   'compaction', 'context_edit', 'mode_handoff', 'approval_gate',
@@ -329,8 +328,8 @@ function parseAndroidStructuredEntries(rawEntries: unknown, sessionId: string, f
         ? (rawKind as SessionEntryKind)
         : 'assistant';
     const harnessMode: ResolvedHarnessMode =
-      typeof rec.harnessMode === 'string' && VALID_RESOLVED_MODES.has(rec.harnessMode as ResolvedHarnessMode)
-        ? (rec.harnessMode as ResolvedHarnessMode)
+      isHarnessMode(rec.harnessMode) && rec.harnessMode !== 'auto'
+        ? rec.harnessMode
         : 'pi-sovereign';
     const toolStatus =
       rec.toolStatus === 'running' || rec.toolStatus === 'completed' || rec.toolStatus === 'blocked' || rec.toolStatus === 'failed'
@@ -412,10 +411,15 @@ export function mapAndroidRecordToSession(
   const updatedMs = typeof raw.updatedAt === 'number' ? raw.updatedAt : createdMs;
 
   const structuredEntries = parseAndroidStructuredEntries(raw.entries, sessionId, updatedMs);
-  const rawMsgs = Array.isArray(raw.messages) ? (raw.messages as Array<Record<string, unknown>>) : [];
+  const rawMsgs = !structuredEntries.length && Array.isArray(raw.messages)
+    ? raw.messages.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object') : [];
+  const messageId = (index: number) => {
+    const id = rawMsgs[index]?.entryId;
+    return typeof id === 'string' && id ? id : `${sessionId}_msg_${index}`;
+  };
   const legacyEntries: SessionTreeEntry[] = rawMsgs.map((m, idx) => ({
-    id: typeof m.entryId === 'string' && m.entryId ? m.entryId : `${sessionId}_msg_${idx}`,
-    parentId: idx > 0 ? `${sessionId}_msg_${idx - 1}` : null,
+    id: messageId(idx),
+    parentId: idx > 0 ? messageId(idx - 1) : null,
     timestamp: toIsoTimestamp(m.timestampMs, updatedMs),
     kind: m.role === 'user' ? 'user' : 'assistant',
     harnessMode: 'pi-sovereign',
@@ -442,12 +446,10 @@ export function mapAndroidRecordToSession(
 
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
   const modelId = (typeof meta.modelId === 'string' && meta.modelId.trim()) || rawModelId;
-  const rawHarness = typeof raw.harnessMode === 'string' && VALID_HARNESS_MODES.has(raw.harnessMode as HarnessMode)
-    ? (raw.harnessMode as HarnessMode) : undefined;
+  const rawHarness = isHarnessMode(raw.harnessMode) ? raw.harnessMode : undefined;
   const rawPlane = typeof raw.executionPlane === 'string' && VALID_EXEC_PLANES.has(raw.executionPlane as ExecutionPlane)
     ? (raw.executionPlane as ExecutionPlane) : undefined;
-  const rawProfile = typeof raw.strengthProfile === 'string' && VALID_STRENGTH_PROFILES.has(raw.strengthProfile as ModelStrengthProfile)
-    ? (raw.strengthProfile as ModelStrengthProfile) : undefined;
+  const rawProfile = isModelStrengthProfile(raw.strengthProfile) ? raw.strengthProfile : undefined;
   const strengthProfile = rawProfile ?? meta.strengthProfile;
   const workspacePath =
     (typeof raw.workspacePath === 'string' && raw.workspacePath.trim()) ||
@@ -466,6 +468,7 @@ export function mapAndroidRecordToSession(
     ...(typeof raw.branchedFromEntryId === 'string' && raw.branchedFromEntryId ? { branchedFromEntryId: raw.branchedFromEntryId } : {}),
     modelId,
     harnessMode: rawHarness ?? meta.harnessMode ?? 'auto',
+    effort: isReasoningEffort(raw.effort) ? raw.effort : '',
     executionPlane: rawPlane ?? meta.executionPlane ?? 'phone-direct-api',
     createdAt: toIsoTimestamp(raw.createdAt, createdMs),
     updatedAt: toIsoTimestamp(raw.updatedAt, updatedMs),

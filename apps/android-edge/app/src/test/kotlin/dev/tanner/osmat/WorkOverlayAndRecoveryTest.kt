@@ -1,14 +1,23 @@
 package dev.tanner.osmat
 
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayView
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayView.Dock
+import dev.tanner.osmat.keepalive.RemoteWork
+import dev.tanner.osmat.keepalive.RemoteWorkMonitor
+import dev.tanner.osmat.keepalive.WorkApproval
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager.OverlaySnapshot
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager.RunPhase
 import dev.tanner.osmat.keepalive.WebViewRecoveryHelper
+import dev.tanner.osmat.keepalive.WorkOverlayControls
+import dev.tanner.osmat.security.SessionStoreSupport
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -16,6 +25,264 @@ import kotlin.test.assertTrue
  * Author: Tanner
  */
 class WorkOverlayAndRecoveryTest {
+    @Test
+    fun resizeRespectsInsetsEvenWhenKeyboardLeavesLessThanMinimum() {
+        assertEquals(268, WorkOverlayControls.fitDimension(24, 268, 360))
+        assertEquals(360, WorkOverlayControls.fitDimension(560, 268, 360))
+        assertEquals(150, WorkOverlayControls.fitDimension(310, 268, 150))
+        assertEquals(1, WorkOverlayControls.fitDimension(310, 268, -1))
+    }
+
+    @Test
+    fun switchingWorkKeepsBothSessionsAndDoesNotSubscribeToExtraNotifications() {
+        val monitor = RemoteWorkMonitor({}, { error("Unobserved task must stay silent") })
+        val first = RemoteWork(runnerId = "one", hubSessionId = "a", turnId = "t", state = "running",
+            start = true, startedAtMs = 1)
+        val second = first.copy(runnerId = "two", notifyOnFinish = false)
+        monitor.update(first)
+        monitor.update(second)
+        assertEquals(listOf(first, second), monitor.visibleWork())
+        monitor.setBackground(true)
+        monitor.update(second.copy(state = "completed"))
+        assertEquals(listOf(first), monitor.visibleWork())
+    }
+
+    @Test
+    fun sessionPreferencesSurviveUnrelatedChangesAndCanResetEffort() {
+        val (_, sessions) = SessionStoreSupport.patchMetadataInList(
+            emptyList(), "one", "base", modelId = "next", harnessMode = "auto", effort = "high",
+        )
+        val (updated, all) = SessionStoreSupport.patchMetadataInList(sessions, "one", "base", pinned = true)
+        assertEquals("next", updated.modelId)
+        assertEquals("auto", updated.harnessMode)
+        assertEquals("high", updated.effort)
+        val (reset, _) = SessionStoreSupport.patchMetadataInList(all, "one", "base", effort = "")
+        assertEquals("", reset.effort)
+    }
+
+    @Test
+    fun closingOneApprovalImmediatelyShowsTheNextAndKeepsMonitoringBoth() {
+        val dismissed = mutableSetOf<String>()
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, { error("No task finished") }, dismissed)
+        val first = RemoteWork(runnerId = "pc", hubSessionId = "one", turnId = "turn", startedAtMs = 1,
+            start = true, state = "waiting", approval = WorkApproval("request-one"))
+        val second = first.copy(hubSessionId = "two", approval = WorkApproval("request-two"))
+        monitor.update(first)
+        monitor.update(second)
+        assertEquals(first, current)
+        dismissed.add(first.overlayId)
+        monitor.publish()
+        assertEquals(second, current)
+        dismissed.add(second.overlayId)
+        monitor.publish()
+        assertNull(current)
+        assertTrue(monitor.isWatching(first.overlayId))
+        assertTrue(monitor.isWatching(second.overlayId))
+        val next = first.copy(turnId = "next", startedAtMs = 2)
+        monitor.update(next)
+        assertEquals(next, current)
+    }
+
+    @Test
+    fun `only the active generation and turn can be approved in the overlay`() {
+        val work = RemoteWork("pc", "hub", "turn", 100, state = "running", start = true)
+        val snapshot = """{"runners":[{"runner_id":"pc","hello":{"pending_approvals":[
+          {"hub_session_id":"hub","turn_id":"old","host_generation":"g","approval_id":"stale"},
+          {"hub_session_id":"hub","turn_id":"turn","host_generation":"g","approval_id":"live",
+            "command_preview":"echo hello","can_decline":false}]}}],
+          "sessions":[{"runner_id":"pc","binding":{"hub_session_id":"hub","current_turn_id":"turn",
+          "host_generation":"g","execution_state":"awaiting_permission"}}]}"""
+        val waiting = RemoteWorkMonitor.reconcile(mapOf(work.key to work), snapshot).single()
+        val approval = requireNotNull(waiting.approval)
+        assertEquals("live", approval.id)
+        assertEquals("echo hello", approval.target)
+        assertFalse(approval.canDecline)
+        assertTrue(approval.command("hub", true).contains("\"approval_id\":\"live\""))
+        val replaced = RemoteWorkMonitor.reconcile(mapOf(work.key to waiting), snapshot.replace("live", "next")).single()
+        assertEquals("next", replaced.approval?.id)
+        val wrongHost = snapshot.replace("\"host_generation\":\"g\",\"approval_id\"", "\"host_generation\":\"other\",\"approval_id\"")
+        assertNull(RemoteWorkMonitor.reconcile(mapOf(work.key to waiting), wrongHost).single().approval)
+        val receipt = """{"receipt":{"status":"accepted","result":{"approval_id":"live","response_sent":true}}}"""
+        assertTrue(WorkApproval.accepted(receipt, "live"))
+        assertFalse(WorkApproval.accepted(receipt, "next"))
+        assertFalse(WorkApproval.accepted(receipt.replace("true", "false"), "live"))
+        assertFalse(WorkApproval.accepted("""{"ok":true}""", "live"))
+    }
+
+    @Test
+    fun `both edges tuck the actual measured window and dragging away restores it`() {
+        assertEquals(Dock.LEFT, OsmatWorkOverlayView.resolveDock(4, 300, 900, 12, -80, Dock.NONE))
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(590, 300, 900, 12, 110, Dock.NONE))
+        assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(450, 40, 900, 12, -410, Dock.RIGHT))
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(860, 40, 900, 12, 3, Dock.RIGHT))
+        assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(8, 884, 900, 12, 3, Dock.NONE))
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(12, 884, 900, 12, 45, Dock.NONE))
+        assertEquals(64 to 180, OsmatWorkOverlayManager.clampOverlayPosition(
+            0, 1000, 320, 220, 400, 408, 24, 8, leftMinPx = 56,
+        ))
+    }
+
+    @Test
+    fun `remote completion only finishes the matching turn once and never restores a closed run from a late step`() {
+        val finished = mutableListOf<RemoteWork>()
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, { finished.add(it) })
+        monitor.setBackground(true)
+        val first = RemoteWork("pc", "one", "turn1", 100, state = "running", start = true)
+        val second = first.copy(hubSessionId = "two", turnId = "turn2", startedAtMs = 200)
+        monitor.update(first)
+        monitor.update(second)
+        monitor.finishFromPush(second.key, first.turnId, 250)
+        monitor.finishFromPush(second.key, "", 150)
+        assertEquals(second, current)
+        monitor.update(first.copy(state = "completed", start = false))
+        assertEquals(second, current)
+        monitor.update(first.copy(state = "idle", start = false))
+        monitor.update(first.copy(step = "late", start = false))
+        assertEquals(listOf(first.key), finished.map { it.key })
+        monitor.finishFromPush(second.key, second.turnId, 260)
+        monitor.update(second.copy(state = "idle", start = false))
+        assertNull(current)
+        assertEquals(1, finished.size)
+    }
+
+    @Test
+    fun `resyncing the same turn keeps the hidden overlay identity and original timer`() {
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, { error("No task finished") })
+        val task = RemoteWork("pc", "one", "turn", 100, state = "running", start = true)
+        monitor.update(task)
+        monitor.update(task.copy(startedAtMs = 300, step = "new step"))
+        assertEquals(task.overlayId, current?.overlayId)
+        assertEquals("new step", current?.step)
+        monitor.update(task.copy(turnId = "next", startedAtMs = 400))
+        assertFalse(monitor.isWatching(task.overlayId))
+        assertEquals(400L, current?.startedAtMs)
+    }
+
+    @Test
+    fun `a missing network response pauses the timer without reporting success and a real result can still arrive`() {
+        val finished = mutableListOf<RemoteWork>()
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, { finished.add(it) })
+        monitor.setBackground(true)
+        val task = RemoteWork("pc", "one", "turn", 123, state = "running", start = true)
+        val requested = mapOf(task.key to task)
+        monitor.update(task)
+        val lost = RemoteWorkMonitor.reconcile(requested, null).single()
+        monitor.update(lost)
+        assertEquals("offline", current?.state)
+        assertFalse(current!!.running)
+        assertTrue(finished.isEmpty())
+        fun snapshot(state: String, turn: String) =
+            """{"sessions":[{"runner_id":"pc","online":true,"binding":{"hub_session_id":"one","current_turn_id":$turn,"execution_state":"$state"}}]}"""
+        val recovered = RemoteWorkMonitor.reconcile(mapOf(task.key to lost), snapshot("running", "\"turn\"")).single()
+        monitor.update(recovered, fromSnapshot = true)
+        assertEquals(task.startedAtMs, current?.startedAtMs)
+        assertTrue(current!!.running)
+        assertTrue(RemoteWorkMonitor.reconcile(requested, snapshot("running", "\"new\"")).single().stopped)
+        monitor.update(RemoteWorkMonitor.reconcile(requested, snapshot("idle", "null")).single())
+        assertTrue(finished.single().completed)
+        assertNull(current)
+        monitor.update(task.copy(turnId = "next"))
+        monitor.update(task.copy(turnId = "next", state = "cancelled", start = false))
+        assertTrue(finished.single().completed)
+        assertNull(current)
+    }
+
+    @Test
+    fun `network loss and pending prompts keep the last verified turn without stale ticking or duplicate replies`() {
+        val task = Json.decodeFromString<RemoteWork>(
+            """{"runnerId":"pc","hubSessionId":"one","turnId":"turn","startedAtMs":123,"activityAtMs":120,
+                "state":"running","start":true,"step":"review","deviceName":"Studio","agent":"Codex","totalSteps":2,
+                "steps":[{"id":"1","label":"review","status":"running"}]}""",
+        )
+        var current: RemoteWork? = null
+        val finished = mutableListOf<RemoteWork>()
+        val monitor = RemoteWorkMonitor({ current = it }, { finished.add(it) })
+        monitor.setBackground(true)
+        monitor.update(task)
+        monitor.setNetworkAvailable(false)
+        assertEquals("network_lost", current?.state)
+        monitor.setNetworkAvailable(true)
+        monitor.update(task.copy(start = false))
+        assertEquals("unknown", current?.state)
+        fun checkState(state: String, activity: Long = 120) {
+            val payload = """{"sessions":[{"runner_id":"pc","hub_session_id":"one","last_activity_at_ms":$activity,"execution_state":"$state"}]}"""
+            val next = RemoteWorkMonitor.reconcile(mapOf(task.key to current!!), payload).single()
+            monitor.update(next, fromSnapshot = true)
+        }
+        checkState("running")
+        assertEquals("review", current?.step)
+        assertEquals("Studio", current?.deviceName)
+        checkState("awaiting_permission")
+        assertEquals("waiting", current?.state)
+        checkState("awaiting_input")
+        assertEquals("waiting_input", current?.state)
+        assertFalse(current!!.running)
+        checkState("running", 140)
+        assertEquals(123L, current?.startedAtMs)
+        assertEquals("", current?.step)
+        assertEquals("previous", current?.steps?.single()?.status)
+        assertTrue(finished.isEmpty())
+        checkState("completed", 141)
+        monitor.update(task.copy(start = false, state = "idle"))
+        assertEquals(1, finished.size)
+        assertNull(current)
+    }
+
+    @Test
+    fun `only a complete snapshot can remove a missing task without a completion alert`() {
+        val task = RemoteWork("pc", "one", "turn", 123, state = "running", start = true)
+        val requested = mapOf(task.key to task)
+        for (payload in listOf("""{"sessions":[],"has_more":true}""", """{"ok":false,"sessions":[]}""", "invalid")) {
+            assertEquals("offline", RemoteWorkMonitor.reconcile(requested, payload).single().state)
+        }
+        val missing = RemoteWorkMonitor.reconcile(requested, """{"ok":true,"sessions":[]}""").single()
+        assertTrue(missing.stopped)
+        val monitor = RemoteWorkMonitor({}, { error("A missing session must not trigger an alert") })
+        monitor.setBackground(true)
+        monitor.update(task)
+        monitor.setNetworkAvailable(false)
+        assertTrue(monitor.isWatching(task.overlayId))
+        monitor.setNetworkAvailable(true)
+        monitor.update(missing)
+        assertFalse(monitor.isWatching(task.overlayId))
+    }
+
+    @Test
+    fun `desktop previews share runner discovery and never finish from an idle control binding alone`() {
+        val task = RemoteWork("pc", "one", startedAtMs = 123, state = "running", desktopSessionId = "native")
+        val other = task.copy(hubSessionId = "two", desktopSessionId = "other")
+        val requested = mapOf(task.key to task, other.key to other)
+        val sessions = """{"sessions":[{"runner_id":"pc","hub_session_id":"one","execution_state":"idle"},
+            {"runner_id":"pc","hub_session_id":"two","execution_state":"unknown"}]}"""
+        var requests = 0
+        fun lookup(active: Boolean): String {
+            requests++
+            return """{"hello":{"discovery":{"candidates":[{"provider_session_id":"native","desktop_active":$active,"execution_state":"idle"},
+                {"provider_session_id":"other","desktop_active":true}]}}}"""
+        }
+        assertTrue(RemoteWorkMonitor.reconcile(requested, sessions) { lookup(true) }.isEmpty())
+        assertEquals(1, requests)
+        val done = RemoteWorkMonitor.reconcile(requested, sessions) { lookup(false) }.single()
+        assertEquals(task.key, done.key)
+        assertTrue(done.completed)
+        assertTrue(RemoteWorkMonitor.reconcile(requested, sessions).all { it.state == "unknown" })
+    }
+
+    @Test
+    fun `offline runner and unknown status cannot turn a task into a successful reply`() {
+        val task = RemoteWork("pc", "one", "turn", 123, state = "running", start = true)
+        val requested = mapOf(task.key to task)
+        val offline = """{"runners":[{"runner_id":"pc","online":false}],"sessions":[{"runner_id":"pc","hub_session_id":"one","execution_state":"idle"}]}"""
+        assertEquals("workstation_offline", RemoteWorkMonitor.reconcile(requested, offline).single().state)
+        val error = """{"ok":false,"sessions":[{"runner_id":"pc","hub_session_id":"one","execution_state":"idle"}]}"""
+        assertEquals("offline", RemoteWorkMonitor.reconcile(requested, error).single().state)
+        val unknown = """{"sessions":[{"runner_id":"pc","desktop_active":true,"binding":{"hub_session_id":"one","execution_state":"unknown","control_connected":true}}]}"""
+        assertEquals("unknown", RemoteWorkMonitor.reconcile(requested, unknown).single().state)
+    }
 
     @Test
     fun `same-port service reconnect hot-syncs token instead of triggering white-screen full reload`() {
@@ -75,11 +342,14 @@ class WorkOverlayAndRecoveryTest {
         var snap = OverlaySnapshot(
             phase = RunPhase.RUNNING,
             activeRunId = "run_1",
+            sessionId = "local-chat",
             title = "Osmat 正在工作",
             statusLabel = "正在思考",
             startedAtMs = 1_700_000_000_000L,
         )
 
+        snap = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "run_start", buildJsonObject { put("modelId", "model") })
+        assertEquals("model", snap.source)
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
             "run_1",
@@ -104,6 +374,7 @@ class WorkOverlayAndRecoveryTest {
             },
         )
         assertEquals("completed", snap.steps[0].status)
+        assertTrue(snap.statusLabel.isBlank())
 
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
@@ -112,18 +383,28 @@ class WorkOverlayAndRecoveryTest {
             buildJsonObject { put("delta", "已读取当前学习通页面内容") },
         )
         assertTrue(snap.previewSnippet.contains("已读取当前学习通页面内容"))
+        assertTrue(snap.statusLabel.isBlank())
 
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
             "run_1",
             "approval_needed",
-            buildJsonObject { put("toolName", "phone_act") },
+            buildJsonObject { put("toolName", "phone_act"); put("approvalId", "approval"); put("reason", "请确认操作") },
         )
         assertEquals(RunPhase.APPROVAL, snap.phase)
         assertTrue(snap.statusLabel.contains("需确认"))
         assertTrue(snap.statusLabel.contains("操作手机界面"))
+        assertEquals("请确认操作", snap.approval?.reason)
+        assertEquals("local-chat", snap.sessionId)
+        val concurrent = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "text_delta",
+            buildJsonObject { put("delta", "更新") })
+        assertEquals(RunPhase.APPROVAL, concurrent.phase)
+        assertEquals(snap.approval, concurrent.approval)
+        assertEquals(snap, OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "approval_resolved",
+            buildJsonObject { put("approvalId", "other") }))
 
         snap = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "approval_resolved", null)
+        assertNull(snap.approval)
         assertEquals(RunPhase.RUNNING, snap.phase)
 
         val done = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "run_done", null)

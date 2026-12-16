@@ -51,32 +51,6 @@
   background-image: linear-gradient(90deg, var(--cds-surface-1) 0%, var(--cds-surface-1) 36%, color-mix(in oklab, var(--cds-clay) 8%, var(--remote-surface)) 50%, var(--cds-surface-1) 64%, var(--cds-surface-1) 100%);
 }
 
-/* 4. Top-Bar Primary Stage Switcher (Chat <-> Built-in AgentHub) */
-.stage-switcher {
-  display: inline-flex; align-items: center; gap: 2px; padding: 2.5px; flex-shrink: 0;
-  border-radius: 999px; border: 1px solid var(--remote-line); background: var(--well-bg);
-}
-.stage-switch-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  height: 28px; min-block-size: 28px; padding: 0 11px; border: 1px solid transparent; border-radius: 999px;
-  background: transparent; color: var(--remote-secondary); font-size: 0.8rem; font-weight: 500;
-  line-height: 1.35; letter-spacing: 0.005em; white-space: nowrap; cursor: pointer;
-  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.14s ease-out;
-}
-.stage-switch-btn:hover:not(.active) { color: var(--remote-ink); background: color-mix(in oklab, var(--remote-ink) 5%, transparent); }
-.stage-switch-btn:active { transform: scale(0.965); }
-.stage-switch-btn.active {
-  background: var(--remote-surface); border-color: var(--remote-line); color: var(--remote-ink);
-  font-weight: 600; box-shadow: var(--cds-shadow-sm);
-}
-.stage-switch-badge {
-  display: inline-flex; align-items: center; gap: 4px; min-block-size: 18px; padding: 0 6px;
-  border-radius: 999px; font-size: 0.7rem; font-weight: 600; line-height: 1.2;
-}
-.stage-switch-badge.is-online { background: var(--ok-tint); color: var(--remote-green); }
-.stage-switch-badge.is-urgent { background: var(--danger-ink); color: #ffffff; }
-.stage-live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--remote-green); }
-
 .header-remote-h1 { display: flex; align-items: center; gap: 8px; }
 .header-title-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .header-subtle-title { color: var(--remote-secondary) !important; font-weight: 500 !important; }
@@ -122,10 +96,10 @@
 }
 @media (prefers-contrast: more) {
   :root { --remote-line: var(--remote-line-strong); }
-  .stage-switcher, .ah-hub-hero, .ah-session-card, .ah-runner-card { border-width: 1.5px; }
+  .ah-hub-hero, .ah-session-card, .ah-runner-card { border-width: 1.5px; }
 }
 @media (forced-colors: active) {
-  .stage-switch-btn.active, .ah-facet-chip.active { outline: 2px solid Highlight; border-color: Highlight !important; }
+  .ah-facet-chip.active { outline: 2px solid Highlight; border-color: Highlight !important; }
   .ah-hub-hero, .ah-runner-card, .ah-session-card {
     background: Canvas !important; color: CanvasText !important; border: 1px solid ButtonBorder !important;
   }
@@ -191,8 +165,6 @@
 .ctx-embedded-page .terminal-clear-text { display: none; }
 
 @media (max-width: 700px) {
-  .stage-switcher { padding: 2px; gap: 1.5px; }
-  .stage-switch-btn { height: 26px; min-block-size: 26px; padding: 0 10px; gap: 4px; font-size: 0.77rem; }
   .ah-hub-tabs-wrap .ht-seg-btn { min-block-size: 38px; padding: 6px 8px; font-size: 0.82rem; }
   .ah-hub-hero-actions .btn { min-block-size: 42px; }
 }
@@ -206,20 +178,6 @@
     gap: 6px;
     min-width: 0;
     overflow: hidden;
-  }
-  .stage-switcher {
-    padding: 2px;
-    max-width: 100%;
-  }
-  .stage-switch-btn {
-    height: 25px;
-    min-block-size: 25px;
-    padding: 0 9px;
-    gap: 4px;
-    font-size: 0.75rem;
-  }
-  .stage-switch-btn > svg {
-    display: none;
   }
   .remote-main-header-actions {
     gap: 4px !important;

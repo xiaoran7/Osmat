@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import dev.tanner.osmat.MainActivity
+import dev.tanner.osmat.R
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
 
 /**
  * Unified FCM data-only payload dispatcher supporting both Osmat native Hub pushes
@@ -70,6 +72,21 @@ internal object AgentHubFcmPayloadHandler {
         while (seenEventIds.size > DEDUP_MAX_ENTRIES) {
             val firstKey = seenEventIds.entries.firstOrNull()?.key ?: break
             seenEventIds.remove(firstKey)
+        }
+        return false
+    }
+
+    @Synchronized
+    fun duplicateCompletion(key: String, turnId: String, sentAtMs: Long? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val observedKey = "observed:$key"
+        if (sentAtMs != null && turnId.isBlank()) {
+            val observed = seenEventIds[observedKey] ?: return false
+            return sentAtMs > 0 && sentAtMs <= observed && nowMs - sentAtMs <= DEDUP_TTL_MS
+        }
+        if (turnId.isNotBlank() && shouldDropDuplicate("turn:$key:$turnId", nowMs)) return true
+        if (sentAtMs == null) {
+            seenEventIds.remove(observedKey)
+            shouldDropDuplicate(observedKey, nowMs)
         }
         return false
     }
@@ -171,8 +188,17 @@ internal object AgentHubFcmPayloadHandler {
         data: Map<String, String>,
         fallbackTitle: String? = null,
         fallbackBody: String? = null,
+        sentAtMs: Long = 0L,
     ): Boolean {
-        val action = parsePayload(data, fallbackTitle, fallbackBody)
+        val type = data["type"]?.trim()?.lowercase()
+        val completion = type == "reply" || type == "desktop_idle" || type == "error"
+        val body = fallbackBody?.takeIf { it.isNotBlank() } ?: when (type) {
+            "reply", "desktop_idle" -> context.getString(R.string.work_done)
+            "error" -> context.getString(R.string.work_failed)
+            else -> null
+        }
+        val action = parsePayload(data, fallbackTitle, body)
+        val turnId = data["turn_id"]?.trim().orEmpty()
         return when (action) {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
@@ -183,11 +209,18 @@ internal object AgentHubFcmPayloadHandler {
                 }.getOrDefault(false)
             }
             is ParsedAction.Post -> {
-                val isTest = data["type"]?.trim()?.lowercase() == "test"
-                if (!isTest && OsmatNotificationHelper.isForegroundVisible) return false
-                if (!OsmatNotificationHelper.isAlertsEnabled(context)) return false
-                if (!OsmatNotificationHelper.isNotificationPermissionGranted(context)) return false
+                if (completion && action.sessionKey != null) {
+                    OsmatWorkOverlayManager.onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
+                }
+                val allowed = when (type) {
+                    "reply", "desktop_idle", "error" -> OsmatNotificationHelper.shouldNotifyTask(context)
+                    "approval", "question" -> OsmatNotificationHelper.shouldNotifyTask(context, approval = true)
+                    else -> (type == "test" || !OsmatNotificationHelper.isForegroundVisible) &&
+                        OsmatNotificationHelper.isAlertsEnabled(context) && OsmatNotificationHelper.isNotificationPermissionGranted(context)
+                }
+                if (!allowed) return false
                 if (shouldDropDuplicate(action.eventId)) return false
+                if (completion && action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
                 runCatching {
                     val nm = OsmatNotificationHelper.ensureAlertChannel(context) ?: return false
                     val tapIntent = Intent(context, MainActivity::class.java).apply {

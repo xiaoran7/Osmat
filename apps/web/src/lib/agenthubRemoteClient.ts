@@ -50,6 +50,7 @@ import {
   type UsagePeriod,
 } from './agenthubRemoteFold';
 import { sanitizeSessionTitle } from './agenthubSessionTree';
+import type { SharedComposer } from './composerPermissions';
 
 export * from './agenthubRemoteFold';
 export {
@@ -143,6 +144,19 @@ export async function requestRemoteV3Json<T>(
   return res.data;
 }
 
+export function parseSharedComposer(value: unknown): SharedComposer | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1) return;
+  return {
+    revision: raw.revision,
+    ...(typeof raw.model === 'string' ? { model: raw.model, custom: raw.custom === true } : {}),
+    ...(typeof raw.effort === 'string' ? { effort: raw.effort } : {}),
+    ...(raw.permissionMode === 'auto' || raw.permissionMode === 'bypassPermissions' ? { permissionMode: raw.permissionMode } : {}),
+  };
+}
+
 export async function fetchRemoteSessionsSnapshot(): Promise<RemoteSessionsSnapshot> {
   const res = await fetchRemoteJson<Record<string, unknown>>('/v3/remote/sessions');
   if (!res.ok || !res.data) {
@@ -176,6 +190,7 @@ export async function fetchRemoteSessionsSnapshot(): Promise<RemoteSessionsSnaps
         workspaces: parsedHello.workspaces,
         workspaceLabels: parsedHello.workspaceLabels,
         remoteFsSupported: r.remote_fs !== false,
+        codexTurnSteer: r.codex_turn_steer === true,
         ...(parsedHello.connectInitialPrompt !== undefined
           ? { connectInitialPrompt: parsedHello.connectInitialPrompt }
           : typeof r.connect_initial_prompt === 'boolean'
@@ -230,6 +245,7 @@ export async function fetchRemoteSessionsSnapshot(): Promise<RemoteSessionsSnaps
     const rawExec = String(binding?.execution_state ?? s.execution_state ?? s.executionState ?? 'unknown');
     sessions.push({
       hubSessionId,
+      composer: parseSharedComposer(s.composer),
       runnerId,
       title,
       hasExplicitTitle: Boolean(explicitRaw),
@@ -288,6 +304,7 @@ export async function fetchRemoteRunnerHello(runnerId: string, signal?: AbortSig
       workspaces: parsed.workspaces,
       workspaceLabels: parsed.workspaceLabels,
       remoteFsSupported: raw.remote_fs !== false,
+      codexTurnSteer: raw.codex_turn_steer === true,
       ...(parsed.connectInitialPrompt !== undefined
         ? { connectInitialPrompt: parsed.connectInitialPrompt }
         : typeof raw.connect_initial_prompt === 'boolean'
@@ -398,6 +415,9 @@ export async function dispatchRemoteCommand(
       errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。' };
   }
   const receipt = result.data?.receipt;
+  if (receipt?.status === 'indeterminate') {
+    return { ...result, ok: false, errorCode: 'indeterminate', errorMessage: formatRemoteErrorCode('indeterminate') };
+  }
   if (receipt?.status === 'rejected' || receipt?.status === 'failed' ||
       (command.action === 'resolve_approval' && receipt?.result?.response_sent === false)) {
     const errorCode = receipt.code || 'command_rejected';

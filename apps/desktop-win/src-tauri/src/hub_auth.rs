@@ -4,19 +4,13 @@
 use crate::host_runtime::{ensure_local_hub_online, generate_csprng_hex_token, is_local_hub_healthy};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static HUB_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
-static NOTIFY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-const STATIC_NOTIFY_PS_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(4500, $env:OSMAT_NOTIFY_TITLE, $env:OSMAT_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 4800; $n.Dispose()";
 
 pub fn local_hub_api_token() -> &'static str {
     static TOKEN: OnceLock<String> = OnceLock::new();
@@ -148,82 +142,6 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
         });
 }
 
-fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .map(|c| match c {
-            '\0' | '\r' | '\n' => ' ',
-            other => other,
-        })
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(max_chars)
-        .collect()
-}
-
-struct NotifyInFlightGuard;
-
-impl Drop for NotifyInFlightGuard {
-    fn drop(&mut self) {
-        NOTIFY_IN_FLIGHT.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Native Windows notification (taskbar attention flash + single-flight env-bound balloon toast with zero PowerShell interpolation).
-pub fn notify_desktop_native(app: &AppHandle, title: &str, body: &str) -> bool {
-    let clean_title = sanitize_notification_text(title, 80);
-    let clean_body = sanitize_notification_text(body, 220);
-    if clean_title.is_empty() && clean_body.is_empty() {
-        return false;
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.request_user_attention(Some(tauri::UserAttentionType::Informational));
-    }
-    if NOTIFY_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return true;
-    }
-    let env_title = if clean_title.is_empty() { "Osmat".to_string() } else { clean_title };
-    let env_body = clean_body;
-    if thread::Builder::new()
-        .name("osmat-notify".to_string())
-        .spawn(move || {
-            let _guard = NotifyInFlightGuard;
-            if let Ok(mut child) = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", STATIC_NOTIFY_PS_SCRIPT])
-                .env("OSMAT_NOTIFY_TITLE", &env_title)
-                .env("OSMAT_NOTIFY_BODY", &env_body)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-            {
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) => {
-                            if std::time::Instant::now() >= deadline {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(200));
-                        }
-                    }
-                }
-            }
-        })
-        .is_err()
-    {
-        NOTIFY_IN_FLIGHT.store(false, Ordering::SeqCst);
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,19 +160,6 @@ mod tests {
         assert_eq!(s1.len(), 32);
         assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(s1.bytes().all(|b| b.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn notify_uses_static_env_script_and_sanitizes_control_chars_without_injection() {
-        assert!(STATIC_NOTIFY_PS_SCRIPT.contains("$env:OSMAT_NOTIFY_TITLE"));
-        assert!(STATIC_NOTIFY_PS_SCRIPT.contains("$env:OSMAT_NOTIFY_BODY"));
-        assert!(!STATIC_NOTIFY_PS_SCRIPT.contains('{'));
-        let curly_payload = "Alert \u{2019}; calc.exe #\r\nNext\0Line";
-        let sanitized = sanitize_notification_text(curly_payload, 80);
-        assert!(!sanitized.contains('\r'));
-        assert!(!sanitized.contains('\n'));
-        assert!(!sanitized.contains('\0'));
-        assert!(sanitized.contains('\u{2019}'));
     }
 
     #[test]

@@ -376,7 +376,6 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
       '.mp-tablist',
       '.product-tablist',
       '.ht-seg-track.is-scrollable',
-      '.ah-effort-strip',
       '.ah-runner-ribbon',
     ];
     const cascaded = new Map<string, { overflowX?: string; overscrollX?: string; touchAction?: string }>();
@@ -425,6 +424,8 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
     expect(gestureSrc).toContain('.ht-seg-track');
     expect(gestureSrc).toContain('.dovet-channel-list');
     expect(gestureSrc).toContain('.ah-effort-strip');
+    const composerCss = readFileSync(resolve(process.cwd(), 'apps/web/src/styles/remote-timeline-composer.css'), 'utf8');
+    expect(composerCss).toMatch(/\.ah-effort-strip input\s*\{[^}]*touch-action:\s*pan-y;/);
     expect(gestureSrc).toContain('node.scrollWidth > node.clientWidth + 2');
   });
 });

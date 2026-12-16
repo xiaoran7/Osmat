@@ -109,8 +109,7 @@ expectMatch('packages/plugins/src/agenthub-plugin.ts', /id:\s*'osmat',[\s\S]*?ve
 expectMatch('packages/plugins/src/agenthub-plugin.ts', /id:\s*'agenthub-remote-v3',[\s\S]*?version:\s*'([^']+)'/, version, 'agenthub-plugin.ts manifest version');
 expectMatch('packages/plugins/src/magpie-cloud-client.ts', /'User-Agent':\s*'osmat-magpie-plugin\/([^']+)'/, version, 'magpie-cloud-client.ts User-Agent');
 
-expectMatch('apps/web/src/components/OsmatSettingsPage.tsx', /store\.serverVersion \|\| '([^']+)'/, version, 'OsmatSettingsPage.tsx fallback');
-expectMatch('apps/web/src/components/SettingsPluginsAndSystemPanels.tsx', /store\.serverVersion \|\| '([^']+)'/, version, 'SettingsPluginsAndSystemPanels.tsx fallback');
+expectMatch('apps/web/src/lib/clientRelease.ts', /import \{ version \} from '([^']+)'/, '../../package.json', 'client release version source');
 
 expectMatch('CHANGELOG.md', /^## \[(\d+\.\d+\.\d+)\]/m, version, 'CHANGELOG.md top heading');
 

@@ -29,9 +29,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AndroidRunRegistry(
     private val streamHub: GatewayStreamHub? = null,
     private val onApprovalDismissed: ((String) -> Unit)? = null,
-    private val onRunStarted: ((runId: String, startedAtMs: Long) -> Unit)? = null,
+    private val onRunStarted: ((runId: String, sessionId: String, startedAtMs: Long) -> Unit)? = null,
     private val onRunEvent: ((runId: String, event: String, dataJson: String) -> Unit)? = null,
-    private val onRunFinished: ((runId: String, cancelled: Boolean) -> Unit)? = null,
+    private val onRunFinished: ((runId: String) -> Unit)? = null,
 ) : AutoCloseable {
 
     data class BufferedRunEvent(
@@ -263,7 +263,7 @@ class AndroidRunRegistry(
         }
 
         val startedAtMs = System.currentTimeMillis()
-        runCatching { onRunStarted?.invoke(cleanRunId, startedAtMs) }
+        runCatching { onRunStarted?.invoke(cleanRunId, cleanSessionId, startedAtMs) }
 
         val handle = RunHandle(entry)
         val job = scope.launch {
@@ -312,11 +312,11 @@ class AndroidRunRegistry(
                     )
                 }
             } finally {
-                finishRun(entry)
                 onWakeRelease?.invoke()
             }
         }
         entry.job = job
+        job.invokeOnCompletion { finishRun(entry) }
         return cleanRunId
     }
 
@@ -390,14 +390,6 @@ class AndroidRunRegistry(
         return true
     }
 
-    fun abortAllActiveRuns(): Int {
-        val targets = synchronized(lock) { activeRuns.values.toList() }
-        for (target in targets) {
-            cancelEntryExecution(target, "Run aborted by user from overlay.")
-        }
-        return targets.size
-    }
-
     fun resolveApproval(
         approvalIdOrToolCallId: String,
         approved: Boolean,
@@ -448,6 +440,7 @@ class AndroidRunRegistry(
     private fun publishEventInternal(entry: ActiveRunEntry, event: String, dataJson: String): Long {
         val frame: BufferedRunEvent
         synchronized(lock) {
+            if (entry.finished || entry.terminalEmitted) return entry.lastSeq
             entry.lastSeq += 1L
             frame = BufferedRunEvent(seq = entry.lastSeq, event = event, dataJson = dataJson)
             if (entry.events.size >= MAX_BUFFERED_EVENTS_PER_RUN) {
@@ -463,7 +456,9 @@ class AndroidRunRegistry(
             }
         }
         streamHub?.publish(event, dataJson)
-        runCatching { onRunEvent?.invoke(entry.runId, event, dataJson) }
+        if (synchronized(lock) { activeRuns[entry.runId] === entry }) {
+            runCatching { onRunEvent?.invoke(entry.runId, event, dataJson) }
+        }
         for (sub in entry.subscribers) {
             runCatching { sub(frame) }
         }
@@ -518,7 +513,7 @@ class AndroidRunRegistry(
             if (activeRunsBySession[entry.sessionId] === entry) {
                 activeRunsBySession.remove(entry.sessionId)
             }
-            recentFinished[entry.runId] = entry
+            if (entry.runId !in activeRuns) recentFinished[entry.runId] = entry
             pruneRecentFinishedLocked()
         }
         if (pending != null) {
@@ -526,7 +521,9 @@ class AndroidRunRegistry(
             pending.deferred.complete(ApprovalDecision(approved = false, reason = "Run finished."))
         }
         entry.subscribers.clear()
-        runCatching { onRunFinished?.invoke(entry.runId, entry.cancelled.get()) }
+        if (synchronized(lock) { entry.runId !in activeRuns }) {
+            runCatching { onRunFinished?.invoke(entry.runId) }
+        }
     }
 
     private fun dismissApprovalNotification(approvalId: String) {

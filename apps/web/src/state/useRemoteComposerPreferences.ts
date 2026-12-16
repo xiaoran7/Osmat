@@ -1,0 +1,144 @@
+import { useLayoutEffect, useMemo, useState } from 'react';
+import { supportedReasoningEffort } from '@osmat/protocol';
+import type { RemoteLaunchTarget } from '../components/ComposerRemoteTargetPicker';
+import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import {
+  buildCleanRunnerWorkspaces, findRemoteModel, readRememberedRemoteAgent, resolveEffectiveRemoteAgent,
+  resolveRemoteAgentModelOptions, resolveRunnerRemoteAgents, writeRememberedRemoteAgent,
+  type RemoteAgentModelChoice,
+} from '../lib/agenthubWorkspaceFormat';
+import { composerPermission, type ComposerPermission, type RemoteComposerChoice as RemoteChoice, type SharedComposer } from '../lib/composerPermissions';
+import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
+import { composerKey } from './composerPreferences';
+import { readLocalJson, writeLocalJson } from './productAndroidBridge';
+import { rememberRemoteSession, sessionChoice, syncSessionChoice } from './remoteSessionPreferences';
+
+export { rememberRemoteSession };
+
+const targetKey = composerKey('target');
+
+export function readWelcomeTarget(): RemoteLaunchTarget | undefined {
+  const saved = readLocalJson<RemoteLaunchTarget | null>(targetKey, null);
+  return saved?.runnerId && saved.agentType && typeof saved.workspacePath === 'string' && saved.label
+    ? saved : undefined;
+}
+
+export function restoreRemoteTarget(runners: readonly RemoteRunnerInfo[], desktop: boolean): RemoteLaunchTarget | null {
+  const saved = readLocalJson<Partial<RemoteLaunchTarget> | null>(targetKey, null);
+  if (!saved || typeof saved.workspacePath !== 'string') return null;
+  const runner = runners.find(item => item.id === saved.runnerId && item.online);
+  if (!runner) return null;
+  const workspace = buildCleanRunnerWorkspaces(runner).find(item =>
+    item.wireWorkspaceId === saved.workspacePath || item.displayPath === saved.workspacePath);
+  if (!workspace) return null;
+  const remembered = saved.agentType ?? readRememberedRemoteAgent(runner.id);
+  const options = { excludeOsmat: desktop && runner.localDirect };
+  const agentType = remembered
+    ? resolveRunnerRemoteAgents(runner, { ...options, includeUnavailable: true }).find(agent => agent.id === remembered)?.id
+    : resolveEffectiveRemoteAgent(undefined, runner, options);
+  if (!agentType) return null;
+  return {
+    runnerId: runner.id, runnerName: runner.deviceName || runner.id,
+    workspacePath: workspace.wireWorkspaceId, displayPath: workspace.displayPath, label: workspace.name,
+    agentType,
+  };
+}
+
+export function useRemoteLaunchTarget(
+  initial: RemoteLaunchTarget | null, runners: readonly RemoteRunnerInfo[] | undefined,
+  canRestore: boolean, desktop: boolean,
+) {
+  const [target, setTarget] = useState<RemoteLaunchTarget | null | undefined>(() => initial ?? readWelcomeTarget());
+  useLayoutEffect(() => {
+    if (!canRestore || target !== undefined || !runners?.length) return;
+    const restored = restoreRemoteTarget(runners, desktop);
+    if (restored) setTarget(restored);
+  }, [canRestore, desktop, runners, target]);
+
+  const selectTarget = (next: RemoteLaunchTarget | null) => {
+    setTarget(next);
+    if (next) writeRememberedRemoteAgent(next.runnerId, next.agentType);
+    writeLocalJson(targetKey, next);
+  };
+  return [target ?? null, selectTarget] as const;
+}
+
+interface RemoteScope {
+  runnerId: string;
+  agent: string;
+  workspacePath: string;
+  hubSessionId?: string;
+  model?: string;
+  composer?: SharedComposer | null;
+}
+
+export function readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer }: RemoteScope): RemoteChoice {
+  const choice = hubSessionId
+    ? sessionChoice({ runnerId, hubSessionId, composer })
+    : readLocalJson<Partial<RemoteChoice>>(composerKey('remote', runnerId, agent), {});
+  const permission = (hubSessionId && choice?.permissionMode) ||
+    (workspacePath && safeGetStorage('local', composerKey('permission', runnerId, agent, workspacePath)));
+  return {
+    model: typeof choice?.model === 'string' ? choice.model : '',
+    custom: choice?.custom === true,
+    effort: typeof choice?.effort === 'string' ? choice.effort : '',
+    permissionMode: composerPermission(permission).id,
+  };
+}
+
+export function resolveRemoteChoice(choice: RemoteChoice, options: readonly RemoteAgentModelChoice[], sessionModel?: string) {
+  const selectedModel = choice.custom || !choice.model ? choice.model : findRemoteModel(options, choice.model)?.id ?? '';
+  const supportedEfforts = findRemoteModel(options, selectedModel || sessionModel)?.reasoningEfforts;
+  const effectiveEffort = choice.model && !selectedModel ? '' : supportedReasoningEffort(choice.effort, supportedEfforts);
+  return { selectedModel, supportedEfforts, effectiveEffort };
+}
+
+export function rememberedFolderLaunch(runner: RemoteRunnerInfo, workspacePath: string) {
+  const agentType = readRememberedRemoteAgent(runner.id);
+  if (!agentType || !resolveRunnerRemoteAgents(runner).some(item => item.id === agentType)) return;
+  const choice = readRemoteChoice({ runnerId: runner.id, agent: agentType, workspacePath });
+  const { selectedModel, effectiveEffort } = resolveRemoteChoice(choice, resolveRemoteAgentModelOptions(runner, agentType));
+  return { agentType, model: selectedModel, effort: effectiveEffort, permissionMode: choice.permissionMode };
+}
+
+export function useRemoteComposerPreferences(
+  scope: RemoteScope, options: readonly RemoteAgentModelChoice[], visible = true, onSyncFailure?: () => void,
+) {
+  const { runnerId, agent, workspacePath, hubSessionId, composer } = scope;
+  const [choice, setChoice] = useState(() => readRemoteChoice(scope));
+  useLayoutEffect(() => {
+    if (visible) setChoice(readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer }));
+  }, [runnerId, agent, workspacePath, hubSessionId, visible, composer]);
+
+  const { selectedModel, supportedEfforts, effectiveEffort } = resolveRemoteChoice(choice, options, scope.model);
+  const modelOptions = useMemo(() =>
+    selectedModel && !findRemoteModel(options, selectedModel)
+      ? [...options, { id: selectedModel, displayName: selectedModel }] : options,
+  [options, selectedModel]);
+
+  const update = (patch: Partial<RemoteChoice>) => {
+    const next = { ...choice, ...patch };
+    setChoice(next);
+    if (hubSessionId) {
+      rememberRemoteSession(runnerId, hubSessionId, next, patch);
+      void syncSessionChoice({ runnerId, hubSessionId, composer }, onSyncFailure);
+    } else if (patch.permissionMode) {
+      if (workspacePath && workspacePath !== '.') {
+        safeSetStorage('local', composerKey('permission', runnerId, agent, workspacePath), patch.permissionMode);
+      }
+    } else {
+      writeLocalJson(composerKey('remote', runnerId, agent), { model: next.model, custom: next.custom, effort: next.effort });
+    }
+  };
+
+  return {
+    selectedModel, modelOptions, supportedEfforts, effectiveEffort, permissionMode: choice.permissionMode,
+    setSelectedModel: (model: string) => {
+      const selected = findRemoteModel(options, model || scope.model);
+      const effort = supportedReasoningEffort(effectiveEffort, selected?.reasoningEfforts);
+      update({ model, custom: Boolean(model && !selected), ...(effort !== choice.effort ? { effort } : {}) });
+    },
+    setPermissionMode: (permissionMode: ComposerPermission) => update({ permissionMode }),
+    setEffort: (effort: string) => update({ effort }),
+  };
+}

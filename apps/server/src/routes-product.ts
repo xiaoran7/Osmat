@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import type {
   EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, SkillCategory, WireStreamFn,
 } from '@osmat/protocol';
+import { isReasoningEffort } from '@osmat/protocol';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
@@ -486,6 +487,7 @@ export async function handleOsmatProductRoute(
       workspacePath: validatedWorkspacePath,
       agentId: typeof body.agentId === 'string' ? body.agentId : undefined,
       strengthProfile: typeof body.strengthProfile === 'string' ? (body.strengthProfile as ModelStrengthProfile) : undefined,
+      effort: isReasoningEffort(body.effort) ? body.effort : '',
       modelId: typeof body.modelId === 'string' ? body.modelId : undefined,
       harnessMode: typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : undefined,
       executionPlane: typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : undefined,
@@ -568,6 +570,7 @@ export async function handleOsmatProductRoute(
         ...(clearWorkspace ? { workspacePath: '', workspaceLabel: '' } : validatedWorkspacePath ? { workspacePath: validatedWorkspacePath } : {}),
         ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
         ...(typeof body.strengthProfile === 'string' ? { strengthProfile: body.strengthProfile as ModelStrengthProfile } : {}),
+        ...(body.effort === '' || isReasoningEffort(body.effort) ? { effort: body.effort } : {}),
         ...(typeof body.modelId === 'string' ? { modelId: body.modelId } : {}),
         ...(typeof body.harnessMode === 'string' ? { harnessMode: body.harnessMode as HarnessMode } : {}),
         ...(typeof body.executionPlane === 'string' ? { executionPlane: body.executionPlane as ExecutionPlane } : {}),

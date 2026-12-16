@@ -50,6 +50,7 @@ function createMinimalStore(overrides: Partial<OsmatProductStore> = {}): OsmatPr
   return {
     activePage: 'chat',
     sidebarCollapsed: false,
+    sidebarWidth: 268,
     drawerOpen: false,
     sessions: [
       {
@@ -201,7 +202,20 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(panelHtml).not.toContain('D: Demospace · cf1041');
   });
 
-  it('extracts ThinkingAccordion, scrubs [local_path_redacted], groups adjacent tools, and isolates sidebar tabs', () => {
+  it('keeps expanded tool details readable and avoids empty actions for redacted fields', () => {
+    const render = (description: string) => renderToStaticMarkup(createElement(AgentHubToolCard, {
+      item: { id: 'tool', kind: 'tool', title: 'read_file', text: '', command: '[local_path_redacted]', description },
+      compact: true, defaultOpen: true,
+    }));
+    expect(render('[local_path_redacted]')).not.toContain('ah-tool-body');
+    const details = render('src/notes/list.ts');
+    expect(details).toContain('>list.ts</span>');
+    expect(details).toContain('>src/notes/list.ts</p>');
+    expect(details).not.toContain('[local_path_redacted]');
+    expect(details).toContain('复制详情');
+  });
+
+  it('groups adjacent tools and shows local and workstation sessions in one list', () => {
     const msgHtml = renderToStaticMarkup(
       createElement(AgentHubMessageCard, {
         item: {
@@ -241,7 +255,7 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
         createElement(AgentHubActivityGroup, { entries: grouped[0].entries, isEn: false }),
       );
       expect(actHtml).toContain('ah-activity-unified');
-      expect(actHtml).toContain('读取文件');
+      expect(actHtml).toContain('读取 2 个文件');
       expect(actHtml).toContain('aria-expanded="false"');
     }
 
@@ -279,8 +293,6 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
         createElement(OsmatRemoteSidebar, {
           store,
           agentHub: stubHub,
-          sidebarTab: 'osmat',
-          onSelectSidebarTab: () => {},
           onOpenRemoteSession: () => {},
           onOpenSettings: () => {},
           inTauriHost: false,
@@ -288,25 +300,9 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
       ),
     );
     expect(chatSidebar).toContain('本地对话测试');
-    expect(chatSidebar).not.toContain('远端工作站会话');
-
-    const hubSidebar = renderToStaticMarkup(
-      createElement(
-        I18nProvider,
-        { locale: 'zh', setLocale: () => {} },
-        createElement(OsmatRemoteSidebar, {
-          store,
-          agentHub: stubHub,
-          sidebarTab: 'agenthub',
-          onSelectSidebarTab: () => {},
-          onOpenRemoteSession: () => {},
-          onOpenSettings: () => {},
-          inTauriHost: false,
-        }),
-      ),
-    );
-    expect(hubSidebar).toContain('远端工作站会话');
-    expect(hubSidebar).not.toContain('本地对话测试');
+    expect(chatSidebar).toContain('远端工作站会话');
+    expect(chatSidebar).not.toContain('is-sidebar-switcher');
+    expect(chatSidebar.match(/class="ah-sb-search-box"/g)).toHaveLength(1);
   });
 
   it('shows the Codex prompt and missing image count without exposing clipboard paths', () => {
@@ -542,6 +538,7 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
       ],
       activePlanSteps: [],
       activePendingApprovals: [],
+      queue: { items: [], attachments: [], setAttachments: () => {} },
       activePendingQuestions: [],
       resolvingIds: new Set<string>(),
       refreshActiveHistory: async () => {},
@@ -575,7 +572,7 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
         }),
       ),
     );
-    expect(offlineStageHtml).not.toContain('ah-composer-send-btn is-stop');
+    expect(offlineStageHtml).not.toContain('remote-interrupt-btn');
     expect(offlineStageHtml).not.toContain('npm run build');
 
     expect(validateRemoteAttachmentSize(0)).toBe('empty');

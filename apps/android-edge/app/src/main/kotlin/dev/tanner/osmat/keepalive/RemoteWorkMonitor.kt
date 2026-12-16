@@ -1,0 +1,310 @@
+package dev.tanner.osmat.keepalive
+
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.agenthub.MobileNodeRelayWorker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+
+@Serializable
+internal data class RemoteWork(
+    val runnerId: String = "",
+    val hubSessionId: String = "",
+    val turnId: String = "",
+    val startedAtMs: Long = 0,
+    val title: String = "",
+    val step: String = "",
+    val state: String = "",
+    val start: Boolean = false,
+    val reset: Boolean = false,
+    val desktopSessionId: String = "",
+    val deviceName: String = "",
+    val agent: String = "",
+    val steps: List<OsmatWorkOverlayManager.OverlayStep> = emptyList(),
+    val completedSteps: Int = 0,
+    val totalSteps: Int = 0,
+    val activityAtMs: Long = 0,
+    val approval: WorkApproval? = null,
+    val submitting: Boolean = false,
+    val approvalFailed: Boolean = false,
+    val notifyOnFinish: Boolean = true,
+) {
+    val key get() = "ah:$runnerId::$hubSessionId"
+    val overlayId get() = "$key:$startedAtMs"
+    val waiting get() = state == "waiting" || state == "waiting_input"
+    val running get() = state == "running"
+    val active get() = running || waiting
+    val completed get() = state in setOf("idle", "completed", "done")
+    val failed get() = state == "error" || state == "failed"
+    val stopped get() = state in setOf("interrupted", "stopped", "cancelled", "canceled", "exited", "terminated")
+
+    fun matchesTurn(otherTurn: String) = turnId.isBlank() || otherTurn.isBlank() || turnId == otherTurn
+}
+
+internal class RemoteWorkMonitor(
+    private val onChange: (RemoteWork?) -> Unit,
+    private val onFinish: (RemoteWork) -> Unit,
+    private val dismissed: Set<String> = emptySet(),
+) {
+    private val watching = linkedMapOf<String, RemoteWork>()
+    private var checkJob: Job? = null
+    private var client: AgentHubGatewayClient? = null
+    private var background = false
+    private var networkAvailable = true
+    private var slowCheck = false
+
+    fun isWatching(id: String) = watching.values.any { it.overlayId == id }
+
+    fun decide(key: String, request: WorkApproval, approved: Boolean) {
+        val work = watching[key] ?: return
+        val gateway = client ?: return
+        if (!background || !networkAvailable || work.submitting || !work.waiting || work.approval != request ||
+            request.turnId.isBlank() || work.turnId != request.turnId || request.generation.isBlank() ||
+            !(if (approved) request.canApprove else request.canDecline)) return
+        watching[key] = work.copy(submitting = true, approvalFailed = false)
+        publish()
+        CoroutineScope(Dispatchers.Main).launch {
+            val runner = MobileNodeRelayWorker.encodeSegment(work.runnerId)
+            val path = "/v3/remote/runners/$runner"
+            val response = withContext(Dispatchers.IO) {
+                gateway.proxyJson("POST", "$path/commands", request.command(work.hubSessionId, approved))
+            }
+            val accepted = response.ok && WorkApproval.accepted(response.bodyJson, request.id)
+            if (!accepted && response.status == 202) delay(STATUS_CHECK_MS * 2)
+            val latest = watching[key] ?: return@launch
+            if (client !== gateway || latest.overlayId != work.overlayId || latest.approval != request) return@launch
+            watching[key] = if (accepted) latest.copy(approval = null, submitting = false, state = "running")
+                else latest.copy(submitting = false, approvalFailed = true)
+            publish()
+        }
+    }
+
+    fun bind(gateway: AgentHubGatewayClient?) {
+        client = gateway
+        networkAvailable = true
+        if (gateway == null) watching.clear()
+        sync()
+    }
+
+    fun setNetworkAvailable(available: Boolean) {
+        networkAvailable = available
+        if (!available) watching.replaceAll { _, work -> work.copy(state = "unknown", start = false) }
+        sync()
+    }
+
+    fun setBackground(value: Boolean) {
+        background = value
+        sync()
+    }
+
+    fun update(work: RemoteWork, fromSnapshot: Boolean = false) {
+        if (work.reset) {
+            watching.clear()
+        } else {
+            if (work.runnerId.isBlank() || work.hubSessionId.isBlank()) return
+            val previous = watching[work.key]
+            val sameTurn = previous != null && previous.matchesTurn(work.turnId) &&
+                !(work.desktopSessionId.isNotBlank() && previous.turnId.isNotBlank())
+            if (work.start && work.active && work.startedAtMs > 0 && !sameTurn) {
+                watching.remove(work.key)
+                watching[work.key] = work
+            } else {
+                if (previous == null || !sameTurn) return
+                if (work.completed || work.failed || work.stopped) {
+                    watching.remove(work.key)
+                    if (background && previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
+                } else {
+                    val sameRequest = work.approval != null && work.approval == previous.approval
+                    watching[work.key] = work.copy(
+                        turnId = work.turnId.ifBlank { previous.turnId },
+                        startedAtMs = previous.startedAtMs,
+                        title = work.title.takeUnless { it.isBlank() || it == work.hubSessionId } ?: previous.title,
+                        deviceName = work.deviceName.ifBlank { previous.deviceName },
+                        agent = work.agent.ifBlank { previous.agent },
+                        state = if (!fromSnapshot && background && work.running) previous.state else work.state,
+                        submitting = sameRequest && previous.submitting,
+                        approvalFailed = sameRequest && previous.approvalFailed,
+                    )
+                }
+            }
+        }
+        sync()
+    }
+
+    fun finishFromPush(key: String, turnId: String, sentAtMs: Long) {
+        val work = watching[key] ?: return
+        if (!work.matchesTurn(turnId) || (sentAtMs > 0 && sentAtMs < work.startedAtMs)) return
+        watching.remove(key)
+        sync()
+    }
+
+    fun visibleWork() = watching.values.filterNot { it.overlayId in dismissed }.map { work ->
+        when {
+            !networkAvailable -> work.copy(state = "network_lost")
+            slowCheck && work.active -> work.copy(state = "syncing")
+            else -> work
+        }
+    }
+
+    fun publish() {
+        val visible = visibleWork()
+        onChange(visible.firstOrNull { it.waiting && it.approval != null }
+            ?: visible.lastOrNull { it.active && it.notifyOnFinish } ?: visible.lastOrNull { it.active } ?: visible.lastOrNull())
+    }
+
+    private fun sync() {
+        val gateway = client
+        if (!background || !networkAvailable || watching.isEmpty() || gateway == null) {
+            checkJob?.cancel()
+            checkJob = null
+            slowCheck = false
+            publish()
+            return
+        }
+        publish()
+        if (checkJob?.isActive == true) return
+        checkJob = CoroutineScope(Dispatchers.Main).launch {
+            var interval = STATUS_CHECK_MS
+            while (isActive && watching.isNotEmpty()) {
+                val requested = watching.toMap()
+                val watchdog = launch {
+                    delay(STATUS_CHECK_MS)
+                    slowCheck = true
+                    publish()
+                }
+                val (status, updates) = withContext(Dispatchers.IO) {
+                    val response = gateway.proxyJson("GET", "/v3/remote/sessions", null, STATUS_CHECK_MS.toInt())
+                    response.status to reconcile(requested, if (response.ok) response.bodyJson else null) { runner ->
+                        val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runner)}/hello"
+                        gateway.proxyJson("GET", path, null, STATUS_CHECK_MS.toInt()).takeIf { it.ok }?.bodyJson
+                    }
+                }
+                watchdog.cancel()
+                val slow = slowCheck
+                slowCheck = false
+                if (status == 401 || status == 403) {
+                    watching.replaceAll { _, work -> work.copy(state = "auth", start = false) }
+                    publish()
+                    break
+                }
+                for (work in updates) {
+                    val latest = watching[work.key] ?: continue
+                    if (latest.overlayId != work.overlayId || !latest.matchesTurn(work.turnId)) continue
+                    if (latest.approval != requested[work.key]?.approval && work.active) continue
+                    val next = if (latest === requested[work.key]) work else latest.copy(state = work.state, approval = work.approval)
+                    update(next, fromSnapshot = true)
+                }
+                if (watching.isEmpty()) break
+                if (slow) publish()
+                interval = if (watching.values.any { it.active }) STATUS_CHECK_MS else (interval * 2).coerceAtMost(MAX_RETRY_MS)
+                delay(interval)
+            }
+        }
+    }
+
+    companion object {
+        private const val STATUS_CHECK_MS = 5_000L
+        private const val MAX_RETRY_MS = 60_000L
+
+        private fun JsonObject.text(name: String) = (get(name) as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
+        private fun JsonObject.flag(name: String) = (get(name) as? JsonPrimitive)?.booleanOrNull
+
+        private fun parseObject(payload: String?) = payload?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+
+        private fun executionState(raw: String) = when (val state = raw.lowercase()) {
+            "running", "active", "streaming", "executing", "thinking", "working", "busy", "in_progress" -> "running"
+            "awaiting_permission", "waiting_approval" -> "waiting"
+            "awaiting_input", "waiting_input" -> "waiting_input"
+            "" -> "unknown"
+            else -> state
+        }
+
+        private fun desktopState(hello: JsonObject, id: String): String {
+            val discovery = hello["discovery"] as? JsonObject ?: return "unknown"
+            val sessions = discovery["candidates"] as? JsonArray ?: return "unknown"
+            val candidate = sessions.filterIsInstance<JsonObject>().firstOrNull {
+                it.text("provider_session_id").equals(id, ignoreCase = true)
+            } ?: return "unknown"
+            val state = executionState(candidate.text("execution_state"))
+            return when {
+                state != "idle" && state != "unknown" && state != "running" -> state
+                candidate.flag("desktop_active") == false -> "idle"
+                candidate.flag("desktop_active") == true -> "running"
+                else -> state
+            }
+        }
+
+        internal fun reconcile(
+            requested: Map<String, RemoteWork>,
+            payload: String?,
+            fetchHello: (String) -> String? = { null },
+        ): List<RemoteWork> {
+            val snapshot = parseObject(payload)?.takeIf { it.flag("ok") != false }
+            val sessions = snapshot?.get("sessions") as? JsonArray
+            val complete = sessions != null && snapshot.flag("has_more") != true
+            val runners = (snapshot?.get("runners") as? JsonArray).orEmpty()
+                .filterIsInstance<JsonObject>().associateBy { it.text("runner_id").ifBlank { it.text("id") } }
+            val previews = mutableMapOf<String, JsonObject>()
+            val changes = mutableMapOf<String, RemoteWork>()
+            for (item in sessions.orEmpty()) {
+                val session = item as? JsonObject ?: continue
+                val binding = session["binding"] as? JsonObject ?: session
+                val key = "ah:${session.text("runner_id")}::${binding.text("hub_session_id")}"
+                val work = requested[key] ?: continue
+                val turn = binding.text("current_turn_id")
+                val runner = runners[work.runnerId]
+                val raw = executionState(binding.text("execution_state").ifBlank { session.text("execution_state") })
+                val preview = turn.isBlank() && binding.flag("control_connected") != true
+                val state = when {
+                    session.flag("online") == false || runner?.flag("online") == false -> "workstation_offline"
+                    !work.matchesTurn(turn) -> "stopped"
+                    preview && work.desktopSessionId.isNotBlank() && (raw == "idle" || raw == "unknown" || raw == "running") -> {
+                        val hello = previews.getOrPut(work.runnerId) {
+                            (runner?.get("hello") as? JsonObject)?.takeIf { it["discovery"] is JsonObject }
+                                ?: (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject)
+                                ?: JsonObject(emptyMap())
+                        }
+                        desktopState(hello, work.desktopSessionId)
+                    }
+                    preview && raw == "unknown" && session.flag("desktop_active") != null ->
+                        if (session.flag("desktop_active") == true) "running" else "idle"
+                    else -> raw
+                }
+                val activity = session.text("last_activity_at_ms").toLongOrNull()
+                    ?: binding.text("last_activity_at_ms").toLongOrNull() ?: work.activityAtMs
+                val stale = activity > maxOf(work.startedAtMs, work.activityAtMs) || work.waiting
+                val approval = if (state == "waiting") {
+                    val hello = (runner?.get("hello") as? JsonObject)?.takeIf { it["pending_approvals"] is JsonArray }
+                        ?: previews.getOrPut(work.runnerId) {
+                            (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject) ?: JsonObject(emptyMap())
+                        }
+                    val generation = binding.text("host_generation").ifBlank { hello.text("host_generation") }
+                    WorkApproval.remote(hello, work.hubSessionId, turn, generation)
+                } else null
+                changes[key] = work.copy(
+                    state = state, turnId = work.turnId.ifBlank { turn }, start = false,
+                    approval = approval,
+                    activityAtMs = activity,
+                    step = if (stale) "" else work.step,
+                    steps = if (stale) work.steps.map { if (it.status == "running") it.copy(status = "previous") else it } else work.steps,
+                )
+            }
+            return requested.mapNotNull { (key, work) ->
+                val next = changes[key] ?: work.copy(state = if (complete) "stopped" else "offline", start = false)
+                next.takeIf { it.state != work.state || it.turnId != work.turnId || it.activityAtMs != work.activityAtMs ||
+                    it.approval != work.approval }
+            }
+        }
+    }
+}

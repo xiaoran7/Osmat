@@ -144,20 +144,10 @@ class LoopbackControlServer(
             onApprovalDismissed?.invoke(approvalId)
             OsmatKeepAliveService.cancelInlineApproval(context, approvalId)
         },
-        onRunStarted = { runId, startedAtMs ->
-            if (context != null) OsmatWorkOverlayManager.onLocalRunStarted(context, runId, startedAtMs)
-        },
-        onRunEvent = { runId, event, dataJson ->
-            if (context != null) OsmatWorkOverlayManager.onLocalRunEvent(context, runId, event, dataJson)
-        },
-        onRunFinished = { runId, cancelled ->
-            if (context != null) OsmatWorkOverlayManager.onLocalRunFinished(context, runId, cancelled)
-        },
-    ).also { reg ->
-        if (context != null) {
-            OsmatWorkOverlayManager.setAbortHandler { reg.abortAllActiveRuns() }
-        }
-    }
+        onRunStarted = context?.let { OsmatWorkOverlayManager::onLocalRunStarted },
+        onRunEvent = context?.let { OsmatWorkOverlayManager::onLocalRunEvent },
+        onRunFinished = context?.let { OsmatWorkOverlayManager::onLocalRunFinished },
+    )
     private val magpieRoutes = LoopbackMagpieRoutes(json = json, configStore = configStore, magpieClient = magpieClient)
     private val dovetRoutes = LoopbackDovetRoutes(json = json, dovetClient = dovetClient, workspaceRootProvider = { posixShell.workspaceRoot })
     private val agentRunner = OnDeviceAgentRunner(
@@ -243,6 +233,7 @@ class LoopbackControlServer(
     }
 
     fun notifyNetworkAvailability(available: Boolean, networkChanged: Boolean = false) {
+        if (context != null) OsmatWorkOverlayManager.onNetworkChanged(available)
         nativeAgentHubStream.setNetworkAvailable(available, forceRefresh = networkChanged)
         crossDeviceBridge.setNetworkAvailable(available)
     }
@@ -715,7 +706,7 @@ class LoopbackControlServer(
         private const val LOG_TAG = "OsmatLoopback"
         const val LOOPBACK_HOST = "127.0.0.1"
         const val DEFAULT_PORT = 4391
-        const val SERVER_VERSION = "2.8.5"
+        const val SERVER_VERSION = "2.9.0"
         private const val MAX_STORED_RUNS = 200
         private const val MAX_KEEPALIVE_REQUESTS = 100
         private const val KEEPALIVE_IDLE_TIMEOUT_MS = 12_000

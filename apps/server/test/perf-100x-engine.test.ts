@@ -269,7 +269,7 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
       engine1.close();
 
       const rawDb = new sqliteMod.DatabaseSync(join(ftsDir, 'osmat-product.db'));
-      rawDb.exec('DROP TABLE IF EXISTS session_fts; PRAGMA user_version = 4;');
+      rawDb.exec('DROP TABLE IF EXISTS session_fts; ALTER TABLE sessions DROP COLUMN effort; PRAGMA user_version = 4;');
       rawDb.close();
 
       const engine2 = new ProductSqliteEngine(ftsDir, { debounceMs: 10 });
@@ -344,7 +344,9 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
       expect(existsSync(join(dataDir, 'product-sessions.json'))).toBe(false);
       expect(store1.deleteSession('sess_legacy_delete_me')).toBe(true);
 
-      store1.createSession({ sessionId: 'sess_CaseCollide', title: 'Upper' });
+      store1.createSession({ sessionId: 'sess_CaseCollide', title: 'Upper', effort: 'low' });
+      store1.updateSession('sess_CaseCollide', { effort: 'high', harnessMode: 'auto' });
+      expect(store1.getSession('sess_CaseCollide')?.effort).toBe('high');
       store1.createSession({ sessionId: 'sess_casecollide', title: 'Lower' });
       store1.createSession({ sessionId: 'ns/alpha', title: 'Slash' });
       store1.createSession({ sessionId: 'ns:alpha', title: 'Colon' });
@@ -359,6 +361,8 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
     try {
       expect(store2.getSession('sess_legacy_delete_me')).toBeUndefined();
       expect(store2.getSession('sess_CaseCollide')?.title).toBe('Upper');
+      expect(store2.getSession('sess_CaseCollide')?.effort).toBe('high');
+      expect(store2.getSession('sess_casecollide')?.effort).toBe('');
       expect(store2.getSession('sess_casecollide')?.title).toBe('Lower');
       expect(store2.getSession('ns/alpha')?.title).toBe('Slash');
       expect(store2.getSession('ns:alpha')?.title).toBe('Colon');

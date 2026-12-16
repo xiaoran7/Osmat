@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
+import { isHarnessMode } from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -55,11 +56,10 @@ function loadHarness(): Promise<HarnessModule> {
 }
 
 const VALID_PAGES = new Set<MainPageId>(['chat', 'terminal', 'prompts', 'devices']);
-const VALID_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
 const VALID_PLANES = new Set<ExecutionPlane>(['phone-direct-api', 'cloud-hub', 'workstation-remote', 'hybrid-auto']);
 
 export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
-  startInstruction: '', defaultModelId: '', defaultHarnessMode: 'auto',
+  startInstruction: '', defaultModelId: '', defaultHarnessMode: 'pi-sovereign',
   defaultExecutionPlane: 'hybrid-auto', upstreamBaseUrl: '', upstreamApiKey: '',
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
@@ -185,8 +185,8 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
   return {
     startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : (saved.startInstruction ?? ''),
     defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, saved.defaultModelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId),
-    defaultHarnessMode: typeof src.defaultHarnessMode === 'string' && VALID_MODES.has(src.defaultHarnessMode as HarnessMode)
-      ? (src.defaultHarnessMode as HarnessMode) : (saved.defaultHarnessMode ?? 'auto'),
+    defaultHarnessMode: isHarnessMode(src.defaultHarnessMode) ? src.defaultHarnessMode
+      : isHarnessMode(saved.defaultHarnessMode) ? saved.defaultHarnessMode : DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode,
     defaultExecutionPlane: typeof src.defaultExecutionPlane === 'string' && VALID_PLANES.has(src.defaultExecutionPlane as ExecutionPlane)
       ? (src.defaultExecutionPlane as ExecutionPlane) : (saved.defaultExecutionPlane ?? 'hybrid-auto'),
     upstreamBaseUrl: pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, saved.upstreamBaseUrl ?? DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl),

@@ -5,8 +5,10 @@
  * - Syncs per-block code wrap toggle cleanly with `:root[data-wrap-code]` without `!important` deadlocks
  * Author: Tanner
  */
-import { memo, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useI18n } from '../i18n/messages';
+import { localPageUrl } from '../utils/externalLinks';
+import { IconMonitor } from './Icons';
 import {
   EXTENDED_LANG_LABELS,
   MarkdownSafeImage,
@@ -94,6 +96,24 @@ export function highlightFind(text: string, query: string, keyBase: string): Rea
   );
 }
 
+export const RemoteLinkContext = createContext<((url: string) => void) | null>(null);
+
+function SessionLink({ href, children }: { href: string; children: ReactNode }) {
+  const showRemotePage = useContext(RemoteLinkContext);
+  const { locale } = useI18n();
+  const local = localPageUrl(href);
+  if (local && showRemotePage) {
+    return (
+      <button type="button" className="md-link md-device-link" aria-haspopup="dialog"
+        title={locale === 'en' ? 'Local page on the session computer' : '会话电脑上的本地网页'}
+        onClick={() => showRemotePage(local)}>
+        {children}<IconMonitor size={13} />
+      </button>
+    );
+  }
+  return <a href={local ?? href} target="_blank" rel="noopener noreferrer" className="md-link">{children}</a>;
+}
+
 export function isSafeHref(rawHref: string): boolean {
   const trimmed = rawHref.trim();
   if (!trimmed) return false;
@@ -109,8 +129,11 @@ export function isSafeImageSrc(rawSrc: string): boolean {
 
 const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
-const INLINE_SPAN_ATOM = '(?:`[^`\\n]+`|\\\\.|[^*\\n])';
-const INLINE_UNDERSCORE_ATOM = '(?:`[^`\\n]+`|\\\\.|[^_\\n])';
+function inlineSpanAtom(delimiter: string) {
+  return '(?:`[^`\\n]+`|`(?![^`\\n]+`)|\\\\.|[^`\\\\\\n' + delimiter + '])';
+}
+const INLINE_SPAN_ATOM = inlineSpanAtom('*');
+const INLINE_UNDERSCORE_ATOM = inlineSpanAtom('_');
 
 const INLINE_TOKEN_SOURCE = [
   '(`{2,})([^\\n]+?)\\1',
@@ -126,8 +149,8 @@ const INLINE_TOKEN_SOURCE = [
   `(?<![A-Za-z0-9_])___${INLINE_UNDERSCORE_ATOM}+?___(?![A-Za-z0-9_])`,
   `\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*`,
   `(?<![A-Za-z0-9_])__${INLINE_UNDERSCORE_ATOM}+?__(?![A-Za-z0-9_])`,
-  '~~(?:`[^`\\n]+`|\\\\.|[^~\\n])+?~~',
-  '==(?:`[^`\\n]+`|\\\\.|[^=\\n])+?==',
+  `~~${inlineSpanAtom('~')}+?~~`,
+  `==${inlineSpanAtom('=')}+?==`,
   MD_LINK_TOKEN_SOURCE,
   '<((?:https?:\\/\\/|mailto:)[^\\s<>]+)>',
   `(?<!\\*)\\*(?!\\s)${INLINE_SPAN_ATOM}+?(?<!\\s)\\*(?!\\*)`,
@@ -142,7 +165,18 @@ const INLINE_TOKEN_POOL: readonly RegExp[] = [
   new RegExp(INLINE_TOKEN_SOURCE, 'g'),
 ];
 
-const FILE_BADGE_RE = /^(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?$/;
+const FILE_BADGE_RE = /^(?:[a-z]:)?[\\/]?(?:[\w.-]+[\\/])+[\w.-]+\.[a-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?$/i;
+
+function inlineCode(text: string, query: string, key: string) {
+  const path = FILE_BADGE_RE.test(text);
+  return (
+    <code key={key} className={path ? 'md-inline-code md-path-pill' : 'md-inline-code'}>
+      {path && !query
+        ? text.split(/(?<=[\\/])/).map((part, index) => index ? [<wbr key={index} />, part] : part)
+        : highlightFind(text, query, key)}
+    </code>
+  );
+}
 
 export function renderInlineMarkdown(
   text: string,
@@ -173,20 +207,9 @@ export function renderInlineMarkdown(
       if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^\s]/.test(inner)) {
         inner = inner.slice(1, -1);
       }
-      const isPath = FILE_BADGE_RE.test(inner);
-      nodes.push(
-        <code key={`${keyPrefix}-cm-${seq++}`} className={isPath ? 'md-inline-code md-path-pill' : 'md-inline-code'}>
-          {highlightFind(inner, findQuery, `${keyPrefix}-cmf-${seq}`)}
-        </code>,
-      );
+      nodes.push(inlineCode(inner, findQuery, `${keyPrefix}-cm-${seq++}`));
     } else if (raw.startsWith('`') && raw.endsWith('`') && raw.length >= 2) {
-      const inner = raw.slice(1, -1);
-      const isPath = FILE_BADGE_RE.test(inner);
-      nodes.push(
-        <code key={`${keyPrefix}-c-${seq++}`} className={isPath ? 'md-inline-code md-path-pill' : 'md-inline-code'}>
-          {highlightFind(inner, findQuery, `${keyPrefix}-cf-${seq}`)}
-        </code>,
-      );
+      nodes.push(inlineCode(raw.slice(1, -1), findQuery, `${keyPrefix}-c-${seq++}`));
     } else if (match[3] !== undefined) {
       const escapedChar = match[3];
       const k = `${keyPrefix}-esc-${seq++}`;
@@ -244,9 +267,9 @@ export function renderInlineMarkdown(
       const href = match[10];
       if (!inLink && isSafeHref(href)) {
         nodes.push(
-          <a key={`${keyPrefix}-a-${seq++}`} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
+          <SessionLink key={`${keyPrefix}-a-${seq++}`} href={href}>
             {renderInlineMarkdown(label, findQuery, `${keyPrefix}-ai-${seq}`, depth + 1, true)}
-          </a>,
+          </SessionLink>,
         );
       } else {
         nodes.push(
@@ -260,9 +283,9 @@ export function renderInlineMarkdown(
       const label = href.replace(/^mailto:/i, '');
       if (!inLink && isSafeHref(href)) {
         nodes.push(
-          <a key={`${keyPrefix}-al-${seq++}`} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
+          <SessionLink key={`${keyPrefix}-al-${seq++}`} href={href}>
             {highlightFind(label, findQuery, `${keyPrefix}-alf-${seq}`)}
-          </a>,
+          </SessionLink>,
         );
       } else {
         nodes.push(<span key={`${keyPrefix}-als-${seq++}`}>{highlightFind(label, findQuery, `${keyPrefix}-alsf-${seq}`)}</span>);
@@ -276,9 +299,9 @@ export function renderInlineMarkdown(
     } else if (/^https?:\/\//i.test(raw)) {
       if (!inLink && isSafeHref(raw)) {
         nodes.push(
-          <a key={`${keyPrefix}-u-${seq++}`} href={raw} target="_blank" rel="noopener noreferrer" className="md-link">
+          <SessionLink key={`${keyPrefix}-u-${seq++}`} href={raw}>
             {highlightFind(raw, findQuery, `${keyPrefix}-uf-${seq}`)}
-          </a>,
+          </SessionLink>,
         );
       } else {
         nodes.push(<span key={`${keyPrefix}-us-${seq++}`}>{highlightFind(raw, findQuery, `${keyPrefix}-usf-${seq}`)}</span>);
@@ -300,9 +323,11 @@ export function renderInlineMarkdown(
 /* Shared singleton observer for `:root[data-wrap-code]` */
 const wrapSubscribers = new Set<() => void>();
 let wrapObserver: MutationObserver | null = null;
+const narrowScreen = typeof window !== 'undefined' ? window.matchMedia?.('(max-width: 700px)') : undefined;
 
 function subscribeGlobalWrapCode(cb: () => void): () => void {
   wrapSubscribers.add(cb);
+  narrowScreen?.addEventListener('change', cb);
   if (!wrapObserver && typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
     wrapObserver = new MutationObserver(() => {
       for (const fn of wrapSubscribers) fn();
@@ -314,6 +339,7 @@ function subscribeGlobalWrapCode(cb: () => void): () => void {
   }
   return () => {
     wrapSubscribers.delete(cb);
+    narrowScreen?.removeEventListener('change', cb);
     if (wrapSubscribers.size === 0 && wrapObserver) {
       wrapObserver.disconnect();
       wrapObserver = null;
@@ -321,12 +347,9 @@ function subscribeGlobalWrapCode(cb: () => void): () => void {
   };
 }
 
-function getGlobalWrapCodeSnapshot(): boolean {
-  return typeof document !== 'undefined' && document.documentElement.dataset?.wrapCode === 'true';
-}
-
-function useGlobalWrapCode(): boolean {
-  return useSyncExternalStore(subscribeGlobalWrapCode, getGlobalWrapCodeSnapshot, () => false);
+function getGlobalWrapCodeSnapshot() {
+  const mode = document.documentElement.dataset.wrapCode;
+  return mode === 'always' || mode === 'never' ? mode : narrowScreen?.matches ? 'narrow' : 'wide';
 }
 
 function countLinesFast(text: string): number {
@@ -352,7 +375,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   findQuery: string;
 }) {
   const { locale, t } = useI18n();
-  const globalWrap = useGlobalWrapCode();
+  const globalWrap = useSyncExternalStore(subscribeGlobalWrapCode, getGlobalWrapCodeSnapshot, () => 'wide');
   const [copied, setCopied] = useState(false);
   const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
 
@@ -360,7 +383,6 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
     setWrapOverride(null);
   }, [globalWrap]);
 
-  const wrapped = wrapOverride ?? globalWrap;
   const cleanLang = lang.trim().toLowerCase().split(/\s+/)[0] ?? '';
   const displayLang = EXTENDED_LANG_LABELS[cleanLang] ?? (cleanLang || (locale === 'en' ? 'Text' : '文本'));
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
@@ -370,6 +392,9 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
     [isDiff, findQuery, code, cleanLang],
   );
   const lineCount = diffLines ? diffLines.length : countLinesFast(code);
+  const autoWrap = globalWrap === 'narrow' && !isDiff && !/^(logs?|csv|tsv|console|output)$/.test(cleanLang)
+    && lineCount <= 16 && code.length <= 1200 && !/\t|[^\n]{241}/.test(code);
+  const wrapped = wrapOverride ?? (globalWrap === 'always' || autoWrap);
   const [expandedLong, setExpandedLong] = useState(false);
   const isLongCode = !unclosed && lineCount > 36;
   const linesLabel =
@@ -399,7 +424,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
             type="button"
             className="remote-card-mini-copy"
             aria-pressed={wrapped}
-            onClick={() => setWrapOverride((prev) => !(prev ?? globalWrap))}
+            onClick={() => setWrapOverride(!wrapped)}
           >
             <span>{wrapped ? t.unwrapBtn : t.wrapBtn}</span>
           </button>
@@ -414,7 +439,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
           </button>
         </span>
       </div>
-      <pre className={wrapped ? 'is-wrapped' : undefined} data-unwrap={!wrapped ? 'true' : undefined}>
+      <pre className={wrapped ? 'is-wrapped' : undefined}>
         <code>
           {diffLines
             ? diffLines.map((ln, idx) => {

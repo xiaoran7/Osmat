@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -13,10 +14,29 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ensureOsmatAcpPluginInstalled } from '../src/osmat-acp-plugin-bridge.js';
+import { withLocalClaudeEfforts } from '../src/local-runner-merge.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & ACP Plugin', () => {
+  it('matches Claude Code capabilities to the same upstream and preserves explicit Runner levels', () => {
+    const base = 'https://models.example';
+    const settings = { model: 'main', env: {
+      ANTHROPIC_BASE_URL: `${base}/`, CLAUDE_CODE_MODEL_CAPABILITIES: 'main=effort,xhigh_effort,max_effort;basic=effort;fixed=effort',
+    } };
+    const entries = [{ id: 'main' }, { id: 'basic' }, { id: 'fixed', supportedReasoningEfforts: [] }, { id: 'other' }];
+    const response = { hello: { models: { agents: { claude_code: entries, codex: [{ id: 'main' }] } } } };
+    const live = entries.map(({ id }) => ({ id, supported_reasoning_levels: ['low', 'high', 'xhigh'] }));
+    expect(withLocalClaudeEfforts(response, settings, 'https://other.example', live)).toBe(response);
+    const enriched = withLocalClaudeEfforts(response, settings, base, live);
+    expect(enriched).toEqual({ hello: { models: { agents: { codex: [{ id: 'main' }], claude_code: [
+      { id: 'main', is_default: true, supported_reasoning_levels: ['low', 'high', 'xhigh', 'max'] },
+      { id: 'basic', supported_reasoning_levels: ['low', 'high'] },
+      entries[2], entries[3],
+    ] } } } });
+    expect(entries[0]).toEqual({ id: 'main' });
+  });
+
   const tempDirs: string[] = [];
   const servers: OsmatServerHandle[] = [];
   const rawServers: Array<ReturnType<typeof createServer>> = [];
@@ -191,6 +211,11 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
         res.end(JSON.stringify({
           type: 'discovery',
           result: {
+            codex_turn_steer: true,
+            available_agents: [
+              { id: 'antigravity', label: 'Antigravity', available: true, launchable: true },
+              { id: 'codex', label: 'Codex', available: false, launchable: false, reason: 'binary_not_found' },
+            ],
             candidates: [
               {
                 provider: 'antigravity',
@@ -277,6 +302,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(sessBody.runners[0]?.runner_id).toBe(localDeviceId);
     expect(sessBody.runners[0]?.online).toBe(true);
     expect(sessBody.runners[0]?.host_generation).toBe(liveHostGen);
+    expect(sessBody.runners[0]).toMatchObject({ codex_turn_steer: true });
     expect(sessBody.sessions[0]?.execution_state).toBe('running');
 
     // 2. /v3/remote/runners/:id/hello returns LIVE running candidate + live models + Osmat agent
@@ -291,9 +317,12 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       };
     };
     expect(helloBody.local_direct).toBe(true);
+    expect(helloBody).toMatchObject({ codex_turn_steer: true });
     expect(helloBody.hello.discovery.candidates.some((c) => c.provider_session_id === 'ag_live_running_1' && c.execution_state === 'running')).toBe(true);
     expect(helloBody.hello.models.agents.codex?.[0]?.id).toBe('gpt-5.4');
     expect(helloBody.hello.available_agents.some((a) => a.id === 'osmat')).toBe(true);
+    expect(helloBody.hello.available_agents).toContainEqual(expect.objectContaining({ id: 'antigravity', launchable: true }));
+    expect(helloBody.hello.available_agents).toContainEqual(expect.objectContaining({ id: 'codex', launchable: false }));
 
     // 3. POST /v3/remote/runners/:id/commands dispatches DIRECTLY to local osmat-runner (/api/execute)
     const cmdRes = await fetch(`${url}/v3/remote/runners/${encodeURIComponent(localDeviceId)}/commands`, {
@@ -322,6 +351,38 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(executedLocally[0]?.csrf).toBe(localCsrf);
     expect(executedLocally[0]?.origin).toBe(`http://127.0.0.1:${runnerPort}`);
     expect((executedLocally[0]?.body.command as { model?: string })?.model).toBe('gpt-5.4');
+  });
+
+  it('forwards Runner ACP model and effort metadata to the Hub without overriding the default', async () => {
+    const root = makeTempDir('osmat-acp-effort-');
+    const plugin = ensureOsmatAcpPluginInstalled({ version: 'test', dataDir: root, pluginRoot: join(root, 'plugins') });
+    const received: Record<string, unknown>[] = [];
+    const hub = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      received.push(JSON.parse(body));
+      res.end(req.url === '/v1/sessions' ? JSON.stringify({ session: { sessionId: 'test' } }) : '');
+    });
+    rawServers.push(hub);
+    await new Promise<void>(resolve => hub.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(hub.address() as AddressInfo).port}`;
+    const requests = [
+      { method: 'session/new', params: { _meta: { model: 'initial' } } },
+      ...['none', 'xhigh', undefined].map(effort => ({
+        method: 'session/prompt', params: { sessionId: 'test', prompt: [{ type: 'text', text: 'Check' }], _meta: { model: 'chosen', effort } },
+      })),
+    ];
+    await new Promise<void>((resolve, reject) => {
+      const child = execFile(process.execPath, [join(plugin.pluginDir, 'index.mjs')], {
+        env: { ...process.env, OSMAT_LOCAL_HUB_URL: url, OSMAT_LOCAL_HUB_TOKEN: 'test' }, timeout: 5000, windowsHide: true,
+      }, error => error ? reject(error) : resolve());
+      child.stdin!.end(requests.map((request, id) => JSON.stringify({ jsonrpc: '2.0', id, ...request })).join('\n'));
+    });
+    expect(received).toHaveLength(4);
+    expect(received[0]?.modelId).toBe('initial');
+    expect(received[1]).toMatchObject({ modelId: 'chosen', effort: 'none' });
+    expect(received[2]).toMatchObject({ modelId: 'chosen', effort: 'xhigh' });
+    expect(received[3]).not.toHaveProperty('effort');
   });
 
   it('registers built-in Osmat ACP plugin cleanly without clobbering sibling plugins or explicit disable', () => {

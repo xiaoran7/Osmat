@@ -1,6 +1,8 @@
 // Author: Tanner
 // Osmat v2.4.4 — Lightweight Tauri v2 + WebView2 Host (Single-Instance Wakeup, Hub Auto-Boot, SW_SHOWNORMAL Reveal)
 
+mod dictation;
+mod desktop_actions;
 pub mod host_runtime;
 pub mod hub_auth;
 pub mod runner_runtime;
@@ -457,7 +459,7 @@ fn osmat_get_local_hub_token() -> String {
 
 #[tauri::command]
 fn osmat_notify_desktop(app: AppHandle, title: String, body: String) -> bool {
-    hub_auth::notify_desktop_native(&app, &title, &body)
+    desktop_actions::notify(&app, &title, &body).unwrap_or(false)
 }
 
 #[tauri::command]
@@ -551,7 +553,11 @@ pub fn run_desktop_host() {
     };
 
     let app = tauri::Builder::default()
+        .manage(dictation::Dictation::default())
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+                window.state::<dictation::Dictation>().cancel();
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if QUIT_REQUESTED.load(Ordering::SeqCst) {
                     return;
@@ -568,6 +574,8 @@ pub fn run_desktop_host() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            dictation::osmat_start_dictation,
+            dictation::osmat_finish_dictation,
             osmat_first_frame_ready,
             osmat_set_close_to_tray,
             osmat_update_caption_hit_rects,
@@ -588,6 +596,7 @@ pub fn run_desktop_host() {
             osmat_ensure_local_hub,
             osmat_get_local_hub_token,
             osmat_notify_desktop,
+            desktop_actions::osmat_open_external,
             osmat_runner_status,
             osmat_runner_start,
             osmat_runner_stop,

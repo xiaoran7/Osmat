@@ -192,18 +192,20 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(styleMock.fontSize).toBe('');
     // Font scale must NOT double-scale by zoomPct (zoom is applied once via WebView2 set_zoom / html.style.zoom)
     expect(Number(cssVars.get('--osmat-font-scale'))).toBeCloseTo(1.125, 3);
+    expect(datasetMock.ultraGlass).toBe('false');
+    expect(datasetMock.hasBackdrop).toBe('false');
 
     // Ultra-glass activates on low alpha + low veil, and automatically turns off when light veil >= 35%
     applyUiPrefsToDom({
       ...DEFAULT_UI_PREFS,
       surfaceStyle: 'acrylic',
-      background: { ...DEFAULT_UI_PREFS.background, glassAlpha: 0.15, veilPct: 8 },
+      background: { ...DEFAULT_UI_PREFS.background, mode: 'default', glassAlpha: 0.15, veilPct: 8 },
     });
     expect(datasetMock.ultraGlass).toBe('true');
     applyUiPrefsToDom({
       ...DEFAULT_UI_PREFS,
       surfaceStyle: 'acrylic',
-      background: { ...DEFAULT_UI_PREFS.background, glassAlpha: 0.15, veilPct: 40 },
+      background: { ...DEFAULT_UI_PREFS.background, mode: 'default', glassAlpha: 0.15, veilPct: 40 },
     });
     expect(datasetMock.ultraGlass).toBe('false');
 
@@ -224,12 +226,10 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
 
     writePersistedStageState({
       stage: 'local',
-      sidebarTab: 'agenthub',
       lastRemoteTarget: { runnerId: 'pc-1', hubSessionId: 'hub-9' },
     });
     expect(readPersistedStageState()).toEqual({
       stage: 'local',
-      sidebarTab: 'agenthub',
       lastRemoteTarget: { runnerId: 'pc-1', hubSessionId: 'hub-9' },
     });
     writePersistedStageState({ stage: 'magpie', hubSubView: 'workstations', lastRemoteTarget: null });

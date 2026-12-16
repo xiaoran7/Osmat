@@ -6,21 +6,20 @@
  *   and syncs Agent choices immediately into the composer bar with unmistakable feedback.
  * Author: Tanner
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
   buildCleanRunnerWorkspaces,
   resolveEffectiveRemoteAgent,
   resolveRunnerRemoteAgents,
-  writeRememberedRemoteAgent,
   type RemoteAgentChoice,
 } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
-import { getActiveCssZoom, isMobilePlatformContext } from '../utils/tauriHostBridge';
+import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
-import { computeComposerPopoverBounds } from './ComposerModelPopover';
+import { useComposerPopoverStyle } from './ComposerModelPopover';
 import {
   IconCheck,
   IconClose,
@@ -94,21 +93,21 @@ export function ComposerRemoteTargetPicker({
   const excludeOsmat = shouldExcludeOsmat(activeRunner);
 
   const agentChoices = useMemo<RemoteAgentChoice[]>(
-    () => resolveRunnerRemoteAgents(activeRunner, { excludeOsmat }),
+    () => resolveRunnerRemoteAgents(activeRunner, { excludeOsmat, includeUnavailable: true }),
     [activeRunner, excludeOsmat],
   );
 
   const [pickedAgent, setPickedAgent] = useState<string>(
-    () => resolveEffectiveRemoteAgent(currentTarget?.agentType, activeRunner, { excludeOsmat }),
+    () => currentTarget?.agentType || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
   );
 
   const effectiveAgent = useMemo(
-    () => resolveEffectiveRemoteAgent(pickedAgent, activeRunner, { excludeOsmat }),
+    () => pickedAgent || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
     [activeRunner, excludeOsmat, pickedAgent],
   );
 
   const effectiveAgentChoice = useMemo(
-    () => agentChoices.find((c) => c.id === effectiveAgent) ?? agentChoices[0]!,
+    () => agentChoices.find((choice) => choice.id === effectiveAgent && choice.launchable),
     [agentChoices, effectiveAgent],
   );
 
@@ -177,28 +176,12 @@ export function ComposerRemoteTargetPicker({
     setPickedRunnerId(runner.id);
     setWsSearch('');
     const excl = shouldExcludeOsmat(runner);
-    const nextAgentId = resolveEffectiveRemoteAgent(effectiveAgent, runner, { excludeOsmat: excl });
+    const nextAgentId = resolveEffectiveRemoteAgent(undefined, runner, { excludeOsmat: excl });
     setPickedAgent(nextAgentId);
-    if (runner.online && currentTarget) {
-      const nextWs = buildCleanRunnerWorkspaces(runner)[0];
-      if (nextWs) {
-        const nextChoice = resolveRunnerRemoteAgents(runner, { excludeOsmat: excl }).find((c) => c.id === nextAgentId);
-        onSelectTarget({
-          runnerId: runner.id,
-          runnerName: runner.deviceName || runner.id,
-          workspacePath: nextWs.wireWorkspaceId,
-          displayPath: nextWs.displayPath,
-          label: nextWs.name,
-          agentType: nextAgentId,
-          agentLabel: nextChoice?.shortLabel ?? nextAgentId,
-        });
-      }
-    }
   };
 
   const handleSelectAgent = (choice: RemoteAgentChoice) => {
     setPickedAgent(choice.id);
-    writeRememberedRemoteAgent(choice.id);
     if (!activeRunner.online) return;
     if (currentTarget && currentTarget.runnerId === activeRunner.id) {
       onSelectTarget({
@@ -208,7 +191,7 @@ export function ComposerRemoteTargetPicker({
       });
       return;
     }
-    const defaultWs = workspaces[0];
+    const defaultWs = workspaces.length === 1 ? workspaces[0] : undefined;
     if (defaultWs) {
       onSelectTarget({
         runnerId: activeRunner.id,
@@ -240,11 +223,12 @@ export function ComposerRemoteTargetPicker({
               type="button"
               role="radio"
               aria-checked={active}
-              className={`composer-remote-chip${active ? ' active' : ''}${!runner.online ? ' is-offline' : ''}`}
+              className={`composer-remote-chip${!runner.online ? ' is-offline' : ''}`}
               onClick={() => handleSelectDevice(runner)}
             >
               <span className={`remote-status-dot ${runner.online ? 'online' : ''}`} />
               <span>{runner.deviceName || runner.id}</span>
+              {active ? <IconCheck size={13} /> : null}
               {!runner.online ? (
                 <span className="composer-remote-chip-state">{isEn ? 'Offline' : '离线'}</span>
               ) : null}
@@ -255,8 +239,8 @@ export function ComposerRemoteTargetPicker({
 
       {/* 2. Explicit Concrete Agent Selector (No "Auto" button) */}
       <div className="composer-remote-section-label">
-        <span>{isEn ? 'Launch Agent' : '启动引擎'}</span>
-        <span className="composer-remote-active-agent-hint">{effectiveAgentChoice.label}</span>
+        <span>Agent</span>
+        <span className="composer-remote-active-agent-hint">{effectiveAgentChoice?.label}</span>
       </div>
       <div className="composer-remote-agent-bar" role="radiogroup" aria-label={isEn ? 'Remote agent' : '远端启动引擎'}>
         {agentChoices.map((choice) => {
@@ -267,15 +251,23 @@ export function ComposerRemoteTargetPicker({
               type="button"
               role="radio"
               aria-checked={active}
-              className={`composer-remote-agent-pill${active ? ' active' : ''}`}
+              className="composer-remote-agent-pill"
+              disabled={!activeRunner.online || !choice.launchable}
+              title={unavailableReason(choice, isEn)}
               onClick={() => handleSelectAgent(choice)}
             >
               <AgentHubBrandIcon agent={choice.brandId} size={15} />
               <span>{choice.shortLabel}</span>
+              {active ? <IconCheck size={13} /> : null}
             </button>
           );
         })}
       </div>
+      {activeRunner.online && !effectiveAgentChoice ? (
+        <div className="composer-remote-offline-note">
+          {isEn ? 'No agent is ready on this device.' : '这台设备暂时没有可启动的 Agent。'}
+        </div>
+      ) : null}
 
       {/* 3. Offline Notice or Clean Human-Readable Workspaces */}
       {!activeRunner.online ? (
@@ -329,12 +321,12 @@ export function ComposerRemoteTargetPicker({
               <button
                 key={ws.wireWorkspaceId}
                 type="button"
-                disabled={!activeRunner.online}
-                className={`composer-ws-item${selected ? ' active' : ''}`}
+                disabled={!activeRunner.online || !effectiveAgentChoice}
+                className="composer-ws-item"
+                aria-pressed={selected}
                 title={ws.displayPath}
                 onClick={() => {
-                  if (!activeRunner.online) return;
-                  writeRememberedRemoteAgent(effectiveAgent);
+                  if (!activeRunner.online || !effectiveAgentChoice) return;
                   onSelectTarget({
                     runnerId: activeRunner.id,
                     runnerName,
@@ -365,10 +357,9 @@ export function ComposerRemoteTargetPicker({
         <button
           type="button"
           className="composer-ws-footer-btn"
-          disabled={!activeRunner.online}
+          disabled={!activeRunner.online || !effectiveAgentChoice}
           onClick={() => {
             if (!activeRunner.online) return;
-            writeRememberedRemoteAgent(effectiveAgent);
             onClose();
             onBrowseRemoteFolder(activeRunner, effectiveAgent);
           }}
@@ -381,70 +372,54 @@ export function ComposerRemoteTargetPicker({
   );
 }
 
-/**
- * Compact viewport-clamped popover for switching the explicit remote Agent directly from the composer toolbar.
- */
+function unavailableReason(choice: RemoteAgentChoice, isEn: boolean) {
+  if (choice.launchable) return undefined;
+  if (choice.brandId === 'antigravity' && choice.reason === 'runtime_not_found') {
+    return isEn ? 'Open Antigravity on this computer or install the agy CLI.' : '在这台电脑上打开 Antigravity，或安装 agy 命令行工具。';
+  }
+  if (choice.reason === 'binary_not_found') return isEn ? 'Not detected on this device' : '这台设备上未检测到该 Agent';
+  return isEn ? 'Unavailable for new chats' : '暂时无法新建对话';
+}
+
 export function ComposerRemoteAgentPopover({
-  runner,
+  runners,
+  localAgents,
+  currentRunnerId,
   currentAgentId,
-  excludeOsmat = false,
+  desktop,
   isEn,
   isMobile,
   anchorRef,
-  composerCardRef,
-  onSelectAgent,
-  onClose,
+  onSelectRemote,
+  onSelectLocal,
 }: {
-  runner: RemoteRunnerInfo | null;
+  runners: readonly RemoteRunnerInfo[];
+  localAgents: OsmatProductStore['agents'];
+  currentRunnerId?: string;
   currentAgentId: string;
-  excludeOsmat?: boolean;
+  desktop: boolean;
   isEn: boolean;
   isMobile: boolean;
   anchorRef: RefObject<HTMLElement | null>;
-  composerCardRef: RefObject<HTMLElement | null>;
-  onSelectAgent: (choice: RemoteAgentChoice) => void;
-  onClose: () => void;
+  onSelectRemote: (runner: RemoteRunnerInfo, choice: RemoteAgentChoice) => void;
+  onSelectLocal: (id: string) => void;
 }) {
-  const choices = useMemo(() => resolveRunnerRemoteAgents(runner, { excludeOsmat }), [excludeOsmat, runner]);
-  const resolvedId = resolveEffectiveRemoteAgent(currentAgentId, runner, { excludeOsmat });
-  const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
-
-  const measure = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    const z = getActiveCssZoom();
-    const rawTrigger = anchorRef.current?.getBoundingClientRect();
-    const rawCard = composerCardRef.current?.getBoundingClientRect();
-    const bounds = computeComposerPopoverBounds({
-      vpW: Math.round(window.visualViewport?.width ?? window.innerWidth),
-      vpH: Math.round(window.visualViewport?.height ?? window.innerHeight),
-      windowInnerH: window.innerHeight,
-      isMobile,
-      triggerRect: rawTrigger ? { left: rawTrigger.left, top: rawTrigger.top, width: rawTrigger.width, right: rawTrigger.right } : null,
-      cardRect: rawCard ? { left: rawCard.left, top: rawCard.top, width: rawCard.width, right: rawCard.right } : null,
-      desiredDesktopWidth: 236,
-      cssZoom: z,
-    });
-    if (!bounds) return;
-    setBoxStyle({
-      position: 'fixed',
-      left: `${bounds.left}px`,
-      right: bounds.right !== undefined ? `${bounds.right}px` : 'auto',
-      bottom: `${bounds.bottom}px`,
-      top: 'auto',
-      width: bounds.width === 'auto' ? 'auto' : `${bounds.width}px`,
-      maxHeight: `${bounds.maxHeight}px`,
-    });
-  }, [anchorRef, composerCardRef, isMobile]);
-
-  useLayoutEffect(() => {
-    measure();
-  }, [measure]);
-
-  useEffect(() => {
-    const onResize = () => measure();
-    window.addEventListener('resize', onResize, { passive: true });
-    return () => window.removeEventListener('resize', onResize);
-  }, [measure]);
+  const boxStyle = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: 298 });
+  const devices = [...runners].sort((left, right) =>
+    Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
+  const option = (id: string, label: string, reason: string | undefined, select: () => void, runnerId?: string) => {
+    const selected = runnerId === currentRunnerId && currentAgentId === id;
+    return (
+      <button key={id} type="button" role="option" aria-selected={selected} disabled={!!reason}
+        className="composer-tier-option" onClick={select}>
+        <span className="composer-tier-option-main is-model-row">
+          <AgentHubBrandIcon agent={id} size={16} />
+          <span className="composer-agent-copy"><strong>{label}</strong>{reason ? <small>{reason}</small> : null}</span>
+        </span>
+        {selected ? <IconCheck size={14} /> : null}
+      </button>
+    );
+  };
 
   const panel = (
     <div
@@ -452,33 +427,23 @@ export function ComposerRemoteAgentPopover({
       className={`composer-model-popover composer-remote-agent-popover${typeof document !== 'undefined' ? ' is-portaled' : ''}`}
       style={boxStyle ?? (typeof document !== 'undefined' ? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' } : undefined)}
       role="listbox"
-      aria-label={isEn ? 'Choose launch agent' : '选择启动引擎'}
+      aria-label={isEn ? 'Choose agent' : '选择 Agent'}
     >
-      <div className="composer-tier-section-label">
-        {isEn ? 'AgentHub Launch Agent' : '选择 AgentHub 启动引擎'}
-      </div>
       <div className="composer-tier-list">
-        {choices.map((choice) => {
-          const selected = choice.id === resolvedId;
+        <div className="composer-tier-section-label">{isEn ? 'This device' : '本机'}</div>
+        {localAgents.map(agent => option(agent.id, agent.label,
+          agent.available ? undefined : (isEn ? 'Unavailable' : '暂不可用'), () => onSelectLocal(agent.id)))}
+        {devices.map(runner => {
+          const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });
+          if (!choices.length && runner.localDirect) return null;
+          const offline = !runner.online ? (isEn ? 'Device offline' : '设备离线') : undefined;
           return (
-            <button
-              key={choice.id}
-              type="button"
-              role="option"
-              aria-selected={selected}
-              className={`composer-tier-option${selected ? ' selected' : ''}`}
-              onClick={() => {
-                writeRememberedRemoteAgent(choice.id);
-                onSelectAgent(choice);
-                onClose();
-              }}
-            >
-              <span className="composer-tier-option-main is-model-row">
-                <AgentHubBrandIcon agent={choice.brandId} size={15} />
-                <strong>{choice.label}</strong>
-              </span>
-              {selected ? <IconCheck size={14} /> : null}
-            </button>
+            <div key={runner.id} role="group" aria-label={runner.deviceName}>
+              {!runner.localDirect ? <div className="composer-tier-section-label">{runner.deviceName || runner.id}</div> : null}
+              {choices.map(choice => option(choice.id, choice.label, offline ?? unavailableReason(choice, isEn),
+                () => onSelectRemote(runner, choice), runner.id))}
+              {!choices.length ? <div className="composer-ctx-empty">{offline ?? (isEn ? 'No agents reported' : '尚未获取到 Agent 列表')}</div> : null}
+            </div>
           );
         })}
       </div>

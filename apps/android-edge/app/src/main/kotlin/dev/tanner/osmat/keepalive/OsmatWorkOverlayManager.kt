@@ -1,19 +1,23 @@
 package dev.tanner.osmat.keepalive
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import dev.tanner.osmat.R
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import kotlinx.coroutines.delay
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -31,11 +35,11 @@ object OsmatWorkOverlayManager {
     private const val KEY_POS_X = "overlay_pos_x"
     private const val KEY_POS_Y = "overlay_pos_y"
     private const val MAX_STEPS = 8
-    private const val FINISH_DISPLAY_MS = 4_500L
     private const val TICK_INTERVAL_MS = 1_000L
 
-    enum class RunPhase { IDLE, RUNNING, APPROVAL, COMPLETED, FAILED }
+    enum class RunPhase { IDLE, RUNNING, APPROVAL, SYNCING, COMPLETED, FAILED }
 
+    @Serializable
     data class OverlayStep(
         val id: String,
         val label: String,
@@ -51,39 +55,108 @@ object OsmatWorkOverlayManager {
         val startedAtMs: Long = 0L,
         val steps: List<OverlayStep> = emptyList(),
         val isRemote: Boolean = false,
+        val source: String = "",
+        val progress: String = "",
+        val remoteKey: String? = null,
+        val sessionId: String? = null,
+        val approval: WorkApproval? = null,
+        val submitting: Boolean = false,
+        val approvalFailed: Boolean = false,
     )
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val stateLock = Any()
     private val mainHandler: Handler? by lazy { runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull() }
     private val stealthHideDepth = AtomicInteger(0)
-    private val tickerRunning = AtomicBoolean(false)
+    private var appContext: Context? = null
+    private var appInForeground = true
+    private var expandedRun: String? = null
+    private var showTools = true
+    private var onAbortCallback: ((String) -> Unit)? = null
+    private var runRegistry: AndroidRunRegistry? = null
+    private val localRuns = linkedMapOf<String, OverlaySnapshot>()
+    private var selectedRun: String? = null
+    private val dismissedRuns = mutableSetOf<String>()
+    private var displayedRun: String? = null
+    @Volatile private var visibleRemoteKey: String? = null
+    private fun remoteSnapshot(ctx: Context, work: RemoteWork) = OverlaySnapshot(
+                phase = when {
+                    work.waiting -> RunPhase.APPROVAL
+                    work.running -> RunPhase.RUNNING
+                    else -> RunPhase.SYNCING
+                },
+                activeRunId = work.overlayId,
+                title = work.title.takeUnless { it.isBlank() || it == work.hubSessionId } ?: ctx.getString(R.string.work_remote),
+                statusLabel = when (work.state) {
+                    "waiting" -> ctx.getString(R.string.work_waiting)
+                    "waiting_input" -> ctx.getString(R.string.work_input)
+                    "network_lost" -> ctx.getString(R.string.work_no_network)
+                    "workstation_offline" -> ctx.getString(R.string.work_pc_offline)
+                    "auth" -> ctx.getString(R.string.work_sign_in)
+                    "offline" -> ctx.getString(R.string.work_reconnecting)
+                    "running" -> work.step.ifBlank { ctx.getString(R.string.work_remote_running) }
+                    else -> ctx.getString(R.string.work_syncing)
+                },
+                source = listOf(work.deviceName, work.agent).filter(String::isNotBlank).joinToString(" · "),
+                progress = if (work.totalSteps > 0) ctx.getString(R.string.work_plan_progress, work.completedSteps, work.totalSteps) else "",
+                steps = work.steps,
+                startedAtMs = work.startedAtMs,
+                isRemote = true,
+                remoteKey = work.key,
+                approval = work.approval.takeIf { work.waiting },
+                submitting = work.submitting,
+                approvalFailed = work.approvalFailed,
+            )
 
-    @Volatile private var appContext: Context? = null
-    @Volatile private var appInForeground: Boolean = true
-    @Volatile private var expanded: Boolean = false
-    @Volatile private var onAbortCallback: (() -> Unit)? = null
-
-    private var localState = OverlaySnapshot()
-    private var remoteState = OverlaySnapshot()
-    private var finishDismissTask: Runnable? = null
+    private var suggestedRun: String? = null
+    private val remote = RemoteWorkMonitor(
+        dismissed = dismissedRuns,
+        onChange = { work ->
+            suggestedRun = work?.overlayId
+            syncVisibility()
+        },
+        onFinish = { work ->
+            appContext?.let { ctx ->
+                if (OsmatNotificationHelper.shouldNotifyTask(ctx) &&
+                    !AgentHubFcmPayloadHandler.duplicateCompletion(work.key, work.turnId)) {
+                    OsmatNotificationHelper.postAlertNotification(
+                        ctx, work.title.ifBlank { ctx.getString(R.string.work_remote) },
+                        ctx.getString(if (work.failed) R.string.work_failed else R.string.work_done), work.key,
+                    )
+                }
+            }
+        },
+    )
 
     private val viewHost = OsmatWorkOverlayView(
         prefsName = PREFS_NAME,
         keyPosX = KEY_POS_X,
         keyPosY = KEY_POS_Y,
-        onAbort = { onAbortCallback?.invoke() },
+        onAbort = { runId -> onAbortCallback?.invoke(runId) },
+        onDecision = ::decide,
+        onSelect = { id ->
+            selectedRun = id
+            expandedRun = id
+            syncVisibility()
+        },
+        onClose = {
+            displayedRun?.let(dismissedRuns::add)
+            expandedRun = null
+            remote.publish()
+        },
         onToggleExpand = {
-            expanded = !expanded
-            renderOverlayOnMain()
+            expandedRun = displayedRun.takeUnless { it == expandedRun }
+            if (expandedRun != null) selectedRun = expandedRun
+            syncVisibility()
         },
     )
 
     private val tickRunnable = object : Runnable {
         override fun run() {
-            if (!tickerRunning.get()) return
-            renderOverlayOnMain()
-            mainHandler?.postDelayed(this, TICK_INTERVAL_MS)
+            if (!viewHost.isAttached) return
+            if (!appInForeground && appContext?.let(::isOverlayPermissionGranted) == true) {
+                viewHost.updateTimer()
+                mainHandler?.postDelayed(this, TICK_INTERVAL_MS)
+            } else detachOverlayOnMain()
         }
     }
 
@@ -96,13 +169,12 @@ object OsmatWorkOverlayManager {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         val ctx = context.applicationContext
-        appContext = ctx
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_ENABLED, enabled).apply()
-        if (!enabled) {
-            mainHandler?.post { detachOverlayOnMain() }
-        } else {
-            syncVisibility()
+        mainHandler?.post {
+            appContext = ctx
+            if (enabled) dismissedRuns.clear()
+            remote.publish()
         }
     }
 
@@ -115,101 +187,126 @@ object OsmatWorkOverlayManager {
         true
     }.getOrDefault(false)
 
-    fun setAbortHandler(handler: (() -> Unit)?) {
-        onAbortCallback = handler
+    internal fun bind(context: Context, gateway: AgentHubGatewayClient, registry: AndroidRunRegistry) {
+        appContext = context.applicationContext
+        runRegistry = registry
+        onAbortCallback = { runId -> registry.abortRun(runId) }
+        remote.bind(gateway)
+    }
+
+    internal fun release() {
+        runRegistry = null
+        onAbortCallback = null
+        localRuns.clear()
+        remote.bind(null)
+        dismissedRuns.clear()
+        detachOverlayOnMain()
+    }
+
+    private fun decide(snapshot: OverlaySnapshot, approved: Boolean) {
+        val ctx = appContext ?: return
+        val id = snapshot.activeRunId ?: return
+        val request = snapshot.approval ?: return
+        if (id != displayedRun || expandedRun != id || appInForeground || snapshot.submitting) return
+        val locked = ctx.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
+        if (approved && ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_APPROVE, locked)) return
+        if (snapshot.remoteKey != null) {
+            remote.decide(snapshot.remoteKey, request, approved)
+        } else {
+            val current = localRuns[id] ?: return
+            if (current.approval != request || current.submitting) return
+            val found = runRegistry?.resolveApproval(request.id, approved)?.found == true
+            localRuns[id] = current.copy(submitting = found, approvalFailed = !found)
+            syncVisibility()
+        }
     }
 
     fun onAppForegroundChanged(context: Context, inForeground: Boolean) {
         appContext = context.applicationContext
         appInForeground = inForeground
-        if (inForeground) {
-            expanded = false
-            mainHandler?.post { detachOverlayOnMain() }
-        } else {
+        remote.setBackground(!inForeground)
+    }
+
+    fun setToolActivity(enabled: Boolean) {
+        mainHandler?.post {
+            showTools = enabled
             syncVisibility()
         }
     }
 
-    fun onLocalRunStarted(context: Context?, runId: String, startedAtMs: Long = System.currentTimeMillis()) {
-        if (context != null) appContext = context.applicationContext
-        cancelFinishDismiss()
-        synchronized(stateLock) {
-            localState = OverlaySnapshot(
+    fun onLocalRunStarted(runId: String, sessionId: String, startedAtMs: Long) {
+        mainHandler?.post {
+            localRuns[runId] = OverlaySnapshot(
                 phase = RunPhase.RUNNING,
                 activeRunId = runId,
-                title = "Osmat 正在工作",
+                sessionId = sessionId,
+                title = appContext?.getString(R.string.work_local).orEmpty(),
                 statusLabel = "正在思考",
                 startedAtMs = startedAtMs,
             )
+            syncVisibility()
         }
-        syncVisibility()
     }
 
-    fun onLocalRunEvent(context: Context?, runId: String, event: String, dataJson: String) {
-        if (context != null) appContext = context.applicationContext
+    fun onLocalRunEvent(runId: String, event: String, dataJson: String) {
         val obj = runCatching { json.parseToJsonElement(dataJson) as? JsonObject }.getOrNull()
-        var scheduleDismiss = false
-        synchronized(stateLock) {
-            val next = reduceLocalEvent(localState, runId, event, obj)
-            localState = next
-            if (next.phase == RunPhase.COMPLETED || next.phase == RunPhase.FAILED) scheduleDismiss = true
+        mainHandler?.post {
+            val current = localRuns[runId] ?: return@post
+            val next = reduceLocalEvent(current, runId, event, obj)
+            if (next == current) return@post
+            if (next.phase == RunPhase.COMPLETED || next.phase == RunPhase.FAILED) {
+                localRuns.remove(runId)
+                val ctx = appContext
+                if (ctx != null && obj?.get("code")?.jsonPrimitive?.contentOrNull != "RUN_ABORTED" &&
+                    OsmatNotificationHelper.shouldNotifyTask(ctx)) {
+                    val preview = obj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
+                        .replace(Regex("\\s+"), " ").trim().take(120)
+                    val failed = next.phase == RunPhase.FAILED
+                    OsmatNotificationHelper.postAlertNotification(
+                        ctx, ctx.getString(if (failed) R.string.app_name else R.string.work_reply),
+                        if (failed) ctx.getString(R.string.work_failed) else preview.ifBlank { ctx.getString(R.string.work_done) },
+                        next.sessionId,
+                    )
+                }
+            } else localRuns[runId] = next
+            syncVisibility()
         }
-        if (scheduleDismiss) scheduleFinishDismiss(runId)
-        syncVisibility()
     }
 
-    fun onLocalRunFinished(context: Context?, runId: String, cancelled: Boolean) {
-        if (context != null) appContext = context.applicationContext
-        var shouldDismiss = false
-        synchronized(stateLock) {
-            if (localState.activeRunId == runId && localState.phase != RunPhase.COMPLETED && localState.phase != RunPhase.FAILED) {
-                localState = localState.copy(
-                    phase = if (cancelled) RunPhase.FAILED else RunPhase.COMPLETED,
-                    statusLabel = if (cancelled) "已停止" else "已完成",
-                )
-                shouldDismiss = true
-            }
+    fun onLocalRunFinished(runId: String) {
+        mainHandler?.post {
+            if (localRuns.remove(runId) != null) syncVisibility()
         }
-        if (shouldDismiss) scheduleFinishDismiss(runId)
-        syncVisibility()
     }
 
-    fun updateRemoteWorkStatus(
-        context: Context,
-        active: Boolean,
-        title: String,
-        step: String,
-        startedAtMs: Long,
-    ) {
-        appContext = context.applicationContext
-        synchronized(stateLock) {
-            remoteState = if (active) {
-                OverlaySnapshot(
-                    phase = RunPhase.RUNNING,
-                    title = title.trim().ifEmpty { "工作站任务" },
-                    statusLabel = step.trim().ifEmpty { "工作站执行中" },
-                    startedAtMs = if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis(),
-                    isRemote = true,
-                )
-            } else {
-                OverlaySnapshot()
-            }
-        }
-        syncVisibility()
+    fun syncRemoteWork(update: String) {
+        val work = runCatching { json.decodeFromString<RemoteWork>(update) }.getOrNull() ?: return
+        mainHandler?.post { remote.update(work) }
+    }
+
+    fun isRemoteWorkVisible(runnerId: String, hubSessionId: String) =
+        visibleRemoteKey == "ah:$runnerId::$hubSessionId"
+
+    fun onRemotePushFinished(key: String, turnId: String, sentAtMs: Long) {
+        mainHandler?.post { remote.finishFromPush(key, turnId, sentAtMs) }
+    }
+
+    fun onNetworkChanged(available: Boolean) {
+        mainHandler?.post { remote.setNetworkAvailable(available) }
     }
 
     suspend fun <T> runWithOverlayHidden(block: suspend () -> T): T {
         val depth = stealthHideDepth.incrementAndGet()
         val hadOverlay = viewHost.isAttached
-        if (depth == 1 && hadOverlay) {
-            setStealthHiddenSync(true)
-            delay(65L)
-        }
         return try {
+            if (depth == 1 && hadOverlay) {
+                setStealthHiddenSync(true)
+                delay(65L)
+            }
             block()
         } finally {
             val remaining = stealthHideDepth.decrementAndGet().coerceAtLeast(0)
-            if (remaining == 0 && hadOverlay) setStealthHiddenSync(false)
+            if (remaining == 0) setStealthHiddenSync(false)
         }
     }
 
@@ -221,12 +318,13 @@ object OsmatWorkOverlayManager {
     ): OverlaySnapshot {
         val started = if (cur.startedAtMs > 0L) cur.startedAtMs else System.currentTimeMillis()
         val steps = cur.steps.toMutableList()
-        return when (event) {
+        val next = when (event) {
             "run_start" -> cur.copy(
                 phase = RunPhase.RUNNING,
                 activeRunId = runId,
                 startedAtMs = started,
                 statusLabel = "正在思考",
+                source = payload?.get("modelId")?.jsonPrimitive?.contentOrNull.orEmpty(),
             )
             "tool_start" -> {
                 val toolName = payload?.get("toolName")?.jsonPrimitive?.contentOrNull
@@ -238,26 +336,36 @@ object OsmatWorkOverlayManager {
                     steps.add(OverlayStep(callId, friendly, "running"))
                     while (steps.size > MAX_STEPS) steps.removeAt(0)
                 }
-                cur.copy(phase = RunPhase.RUNNING, activeRunId = runId, startedAtMs = started, statusLabel = friendly, steps = steps)
+                cur.copy(phase = RunPhase.RUNNING, activeRunId = runId, startedAtMs = started,
+                    statusLabel = friendly, steps = steps, previewSnippet = "")
             }
             "tool_end" -> {
                 val callId = payload?.get("toolCallId")?.jsonPrimitive?.contentOrNull.orEmpty()
                 val status = payload?.get("status")?.jsonPrimitive?.contentOrNull ?: "completed"
                 val idx = steps.indexOfLast { it.id == callId }
                 if (idx >= 0) steps[idx] = steps[idx].copy(status = status)
-                cur.copy(steps = steps)
+                val active = steps.lastOrNull { it.status == "running" }
+                cur.copy(steps = steps, statusLabel = active?.label.orEmpty())
             }
             "text_delta" -> {
                 val delta = payload?.get("delta")?.jsonPrimitive?.contentOrNull.orEmpty()
                 val nextSnippet = (cur.previewSnippet + delta).replace(Regex("\\s+"), " ").trim().takeLast(96)
-                val nextStatus = if (cur.statusLabel == "正在思考" || cur.statusLabel.isBlank()) "正在回复" else cur.statusLabel
+                val nextStatus = steps.lastOrNull { it.status == "running" }?.label.orEmpty()
                 cur.copy(phase = RunPhase.RUNNING, statusLabel = nextStatus, previewSnippet = nextSnippet)
             }
             "approval_needed" -> {
                 val toolName = payload?.get("toolName")?.jsonPrimitive?.contentOrNull ?: "操作"
-                cur.copy(phase = RunPhase.APPROVAL, statusLabel = "需确认 · ${humanizeOverlayTool(toolName)}")
+                cur.copy(phase = RunPhase.APPROVAL, statusLabel = "需确认 · ${humanizeOverlayTool(toolName)}",
+                    approval = WorkApproval.local(payload), submitting = false, approvalFailed = false,
+                    sessionId = cur.sessionId ?: payload?.get("sessionId")?.jsonPrimitive?.contentOrNull, previewSnippet = "")
             }
-            "approval_resolved" -> cur.copy(phase = RunPhase.RUNNING, statusLabel = "继续执行中")
+            "approval_resolved" -> {
+                val resolved = payload?.get("approvalId")?.jsonPrimitive?.contentOrNull
+                if (resolved != null && cur.approval?.id != resolved) cur else cur.copy(
+                    phase = RunPhase.RUNNING, statusLabel = "继续执行中",
+                    approval = null, submitting = false, approvalFailed = false,
+                )
+            }
             "run_done" -> cur.copy(phase = RunPhase.COMPLETED, statusLabel = "已完成")
             "run_error" -> {
                 val code = payload?.get("code")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -265,6 +373,9 @@ object OsmatWorkOverlayManager {
             }
             else -> cur
         }
+        return if (cur.approval != null && next.phase == RunPhase.RUNNING && next.approval != null) {
+            next.copy(phase = RunPhase.APPROVAL, statusLabel = cur.statusLabel)
+        } else next
     }
 
     internal fun humanizeOverlayTool(raw: String): String = when (raw.trim().lowercase()) {
@@ -301,8 +412,9 @@ object OsmatWorkOverlayManager {
         screenHeightPx: Int,
         topMinPx: Int,
         edgeMarginPx: Int,
+        leftMinPx: Int = 0,
     ): Pair<Int, Int> {
-        val minX = edgeMarginPx.coerceAtLeast(0)
+        val minX = leftMinPx + edgeMarginPx.coerceAtLeast(0)
         val maxX = (screenWidthPx - viewWidthPx - edgeMarginPx).coerceAtLeast(minX)
         val minY = topMinPx.coerceAtLeast(0)
         val maxY = (screenHeightPx - viewHeightPx - edgeMarginPx).coerceAtLeast(minY)
@@ -320,71 +432,37 @@ object OsmatWorkOverlayManager {
         runCatching { latch.await(150L, TimeUnit.MILLISECONDS) }
     }
 
-    private fun currentEffectiveSnapshot(): OverlaySnapshot = synchronized(stateLock) {
-        if (localState.phase != RunPhase.IDLE) localState else remoteState
-    }
-
-    private fun scheduleFinishDismiss(runId: String) {
-        cancelFinishDismiss()
-        val task = Runnable {
-            synchronized(stateLock) {
-                if (localState.activeRunId == runId && (localState.phase == RunPhase.COMPLETED || localState.phase == RunPhase.FAILED)) {
-                    localState = OverlaySnapshot()
-                }
-            }
-            syncVisibility()
-        }
-        finishDismissTask = task
-        mainHandler?.postDelayed(task, FINISH_DISPLAY_MS)
-    }
-
-    private fun cancelFinishDismiss() {
-        finishDismissTask?.let { mainHandler?.removeCallbacks(it) }
-        finishDismissTask = null
-    }
-
     private fun syncVisibility() {
         val ctx = appContext ?: return
-        val snap = currentEffectiveSnapshot()
-        val shouldShow = !appInForeground &&
-            snap.phase != RunPhase.IDLE &&
-            isEnabled(ctx) &&
-            isOverlayPermissionGranted(ctx)
-
-        mainHandler?.post {
-            if (!shouldShow) {
-                detachOverlayOnMain()
-            } else {
-                viewHost.ensureAttached(ctx, stealthHideDepth.get() > 0)
-                renderOverlayOnMain()
-                if (snap.phase == RunPhase.RUNNING || snap.phase == RunPhase.APPROVAL) startTickerOnMain() else stopTickerOnMain()
-            }
-        }
-    }
-
-    private fun startTickerOnMain() {
-        if (tickerRunning.compareAndSet(false, true)) {
-            mainHandler?.postDelayed(tickRunnable, TICK_INTERVAL_MS)
-        }
-    }
-
-    private fun stopTickerOnMain() {
-        tickerRunning.set(false)
-        mainHandler?.removeCallbacks(tickRunnable)
-    }
-
-    private fun renderOverlayOnMain() {
-        val ctx = appContext ?: return
-        val snap = currentEffectiveSnapshot()
-        if (snap.phase == RunPhase.IDLE) {
+        dismissedRuns.removeAll { it !in localRuns && !remote.isWatching(it) }
+        val candidates = localRuns.values.reversed().filterNot { it.activeRunId in dismissedRuns } +
+            remote.visibleWork().map { remoteSnapshot(ctx, it) }
+        val selected = candidates.firstOrNull { it.activeRunId == selectedRun }
+        if (selected == null) selectedRun = null
+        val snap = selected ?: candidates.firstOrNull { it.approval != null } ?: candidates.firstOrNull { !it.isRemote }
+            ?: candidates.firstOrNull { it.activeRunId == suggestedRun } ?: candidates.firstOrNull()
+        if (expandedRun != null) expandedRun = snap?.activeRunId
+        if (appInForeground || snap == null ||
+            !isEnabled(ctx) || !isOverlayPermissionGranted(ctx)) {
             detachOverlayOnMain()
             return
         }
-        viewHost.render(ctx, snap, expanded)
+        displayedRun = snap.activeRunId
+        val attached = viewHost.isAttached
+        viewHost.ensureAttached(ctx, stealthHideDepth.get() > 0)
+        visibleRemoteKey = snap.remoteKey.takeIf { viewHost.isAttached && snap.phase == RunPhase.RUNNING }
+        val visible = if (snap.isRemote || showTools) snap else snap.copy(
+            statusLabel = if (snap.phase == RunPhase.APPROVAL) ctx.getString(R.string.work_waiting) else "",
+            steps = emptyList(),
+        )
+        viewHost.render(ctx, visible, expandedRun != null, candidates)
+        if (!attached && viewHost.isAttached) mainHandler?.postDelayed(tickRunnable, TICK_INTERVAL_MS)
     }
 
     private fun detachOverlayOnMain() {
-        stopTickerOnMain()
+        visibleRemoteKey = null
+        mainHandler?.removeCallbacks(tickRunnable)
+        displayedRun = null
         viewHost.detach()
     }
 }

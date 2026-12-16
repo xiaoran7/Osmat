@@ -7,6 +7,7 @@
  */
 import { Suspense, lazy, useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
 import { DynamicBackdrop } from './components/DynamicBackdrop';
+import { bindExternalLinks } from './utils/externalLinks';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
@@ -24,7 +25,6 @@ import {
   type OsmatThemeMode,
 } from './components/Primitives';
 import { I18nProvider, type OsmatLocale } from './i18n/messages';
-import { humanizeToolStatusLabel, resolveAnchoredRemoteTurnStart, resolveLiveActivityLabel } from './lib/liveTurnProgress';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
 import { applyUiPrefsToDom, dispatchOsmatNotification, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
@@ -38,7 +38,6 @@ import {
   readPersistedStageState,
   writePersistedStageState,
   type PrimaryStageId,
-  type SidebarTabId,
 } from './utils/experienceContinuity';
 import { createHysteresisLatch, triggerTactileFeedback } from './utils/interactionPhysics';
 import {
@@ -48,7 +47,7 @@ import {
   syncDesktopWindowZoom,
   useTauriDesktopLifecycle,
 } from './utils/tauriHostBridge';
-import { useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
+import { MOBILE_LAYOUT_QUERY, useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
 import {
   isSettingsChunkReady,
   preloadAgentHubMain,
@@ -107,7 +106,7 @@ function SettingsLoadingShell({ open }: { open: boolean }) {
 export function App() {
   const initialStageRef = useRef(readPersistedStageState());
   const [primaryStage, setPrimaryStage] = useState<PrimaryStageId>(initialStageRef.current.stage);
-  const [sidebarTab, setSidebarTab] = useState<SidebarTabId>(initialStageRef.current.sidebarTab);
+  const stageTrail = useRef<Array<{ stage: PrimaryStageId; plugin?: string }>>([]);
   const [settingsNavTarget, setSettingsNavTarget] = useState<SettingsExternalNavTarget | null>(null);
   const settingsNavSeqRef = useRef(0);
 
@@ -126,7 +125,7 @@ export function App() {
   });
   const dovetPlugin = useDovetPluginStore({
     connectionMode: store.connectionMode,
-    isDovetStageActive: primaryStage === 'dovet' && !agentHub.activeSession,
+    isDovetStageActive: primaryStage === 'dovet',
     onToast: store.pushToast,
     onIncomingOsmatItem: (item) => {
       if (!prefsRef.current.notifications.notifyReplies) return;
@@ -142,7 +141,7 @@ export function App() {
   const remoteDesktop = useRemoteDesktopStore();
 
   const [isMobile, setIsMobile] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(max-width: 700px)').matches : false,
+    typeof window !== 'undefined' && window.matchMedia(MOBILE_LAYOUT_QUERY).matches,
   );
   const [isCompactOverlay, setIsCompactOverlay] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 1120px)').matches : false,
@@ -154,6 +153,7 @@ export function App() {
   const themeModeRef = useRef<OsmatThemeMode>(themeMode);
   themeModeRef.current = themeMode;
   const [composerFolded, setComposerFolded] = useState<boolean>(false);
+  const [jumpSlot, setJumpSlot] = useState<HTMLDivElement | null>(null);
   const [settingsWarmed, setSettingsWarmed] = useState<boolean>(isSettingsChunkReady);
   const [dovetStageMounted, setDovetStageMounted] = useState<boolean>(() => initialStageRef.current.stage === 'dovet');
   const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStageRef.current.stage === 'magpie');
@@ -175,7 +175,17 @@ export function App() {
     [updateUiPrefs],
   );
 
-  useMobileGesturesAndViewport(store, isMobile);
+  const backStage = () => {
+    if (primaryStage === 'local') return false;
+    const origin = stageTrail.current.pop();
+    setPrimaryStage(origin?.stage ?? 'local');
+    if (origin?.plugin) openSettingsAt('plugins', origin.plugin);
+    return true;
+  };
+  useMobileGesturesAndViewport(store, isMobile, backStage);
+  useEffect(() => bindExternalLinks(() => store.pushToast(
+    prefs.locale === 'en' ? 'Could not open this link.' : '无法打开此链接，请检查默认应用',
+  )), [prefs.locale, store.pushToast]);
 
   // Idle preload lazy route chunks + pre-render Settings off-screen (`content-visibility: hidden`) for <16ms first click
   useEffect(() => {
@@ -194,9 +204,7 @@ export function App() {
   useEffect(() => {
     if (!magpiePlugin.sheetOpen) return;
     magpiePlugin.setSheetOpen(false);
-    setMagpieStageMounted(true);
-    setPrimaryStage('magpie');
-    agentHub.clearRemoteTarget();
+    switchPrimaryStage('magpie');
     store.setSettingsOpen(false);
   }, [agentHub, magpiePlugin.sheetOpen, magpiePlugin.setSheetOpen, store.setSettingsOpen]);
 
@@ -205,19 +213,17 @@ export function App() {
     if (primaryStage === 'magpie') setMagpieStageMounted(true);
   }, [primaryStage]);
 
-  // Persist primary stage, sidebar tab & active remote target for instant cold-start resumption
   useEffect(() => {
     writePersistedStageState({
       stage: primaryStage,
-      sidebarTab,
       lastRemoteTarget: agentHub.activeTarget,
     });
-  }, [primaryStage, sidebarTab, agentHub.activeTarget]);
+  }, [primaryStage, agentHub.activeTarget]);
 
   // Dynamic document title reflecting current stage (`accessibility` guide: SPA titles)
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    if (agentHub.activeSession) {
+    if (primaryStage === 'local' && agentHub.activeSession) {
       document.title = `${agentHub.activeSession.title} · AgentHub | Osmat`;
     } else if (primaryStage === 'dovet') {
       document.title = 'Dovet 跨端互传 | Osmat';
@@ -246,19 +252,26 @@ export function App() {
   const switchPrimaryStage = useCallback(
     (nextStage: PrimaryStageId, opts?: { clearRemote?: boolean }) => {
       triggerTactileFeedback('tick');
+      if (nextStage === 'local' && !opts?.clearRemote && backStage()) return;
+      if (nextStage === 'local') stageTrail.current = [];
+      else if (nextStage !== primaryStage) {
+        stageTrail.current = stageTrail.current.filter(entry => entry.stage !== nextStage);
+        stageTrail.current.push({ stage: primaryStage, plugin: store.settingsOpen ? nextStage : undefined });
+      }
       if (nextStage === 'dovet') setDovetStageMounted(true);
       if (nextStage === 'magpie') setMagpieStageMounted(true);
       setPrimaryStage(nextStage);
-      if (opts?.clearRemote || nextStage === 'dovet' || nextStage === 'magpie') {
+      if (opts?.clearRemote && nextStage === 'local') {
         agentHub.clearRemoteTarget();
       }
       if (isMobile) store.setDrawerOpen(false);
     },
-    [agentHub, isMobile, store],
+    [agentHub, isMobile, store, primaryStage],
   );
 
   const openRemoteSessionWithTransition = useCallback(
     (runnerId: string, hubSessionId: string) => {
+      stageTrail.current = [];
       setPrimaryStage('local');
       agentHub.selectRemoteSession(runnerId, hubSessionId);
       if (isMobile) store.setDrawerOpen(false);
@@ -267,13 +280,12 @@ export function App() {
   );
 
   const openAgentHubSidebar = useCallback(() => {
-    setSidebarTab('agenthub');
     if (isMobile) store.setDrawerOpen(true);
     else if (store.sidebarCollapsed) store.toggleSidebarCollapsed();
   }, [isMobile, store]);
 
   useEffect(() => {
-    const mq = window.matchMedia('(max-width: 700px)');
+    const mq = window.matchMedia(MOBILE_LAYOUT_QUERY);
     const compactMq = window.matchMedia('(max-width: 1120px)');
     const onChange = (evt: MediaQueryListEvent) => setIsMobile(evt.matches);
     const onCompactChange = (evt: MediaQueryListEvent) => setIsCompactOverlay(evt.matches);
@@ -324,7 +336,7 @@ export function App() {
       }
       const qPage = params.get('page');
       if (qPage === 'agenthub' || qPage === 'workstations') {
-        setSidebarTab('agenthub');
+        openAgentHubSidebar();
       } else if (qPage === 'insights') {
         openSettingsAt('usage');
       } else if (qPage === 'runner') {
@@ -348,6 +360,7 @@ export function App() {
     agentHub,
     locale: prefs.locale,
     notifications: prefs.notifications,
+    showToolActivity: prefs.chat.showToolActivity,
     onOpenRemoteSession: openRemoteSessionWithTransition,
   });
 
@@ -403,6 +416,8 @@ export function App() {
   const storeRef = useRef(store);
   storeRef.current = store;
   const switchStageRef = useRef(switchPrimaryStage);
+  const stageBackRef = useRef(backStage);
+  stageBackRef.current = backStage;
   switchStageRef.current = switchPrimaryStage;
   const dovetEnabledRef = useRef(dovetPlugin.config.enabled);
   dovetEnabledRef.current = dovetPlugin.config.enabled;
@@ -414,7 +429,7 @@ export function App() {
       const key = event.key.toLowerCase();
 
       if (event.key === 'Escape') {
-        if (event.defaultPrevented) return;
+        if (event.defaultPrevented || event.isComposing) return;
         if (consumeTopOverlayBack()) {
           event.preventDefault();
           return;
@@ -436,11 +451,12 @@ export function App() {
           s.setFindInChatOpen(false);
         } else if ((isMobile || isCompactOverlay) && s.rightSidebarOpen) {
           event.preventDefault();
-          s.setRightSidebarOpen(false);
+          if (s.rightSidebarTab !== 'overview') s.setRightSidebarTab('overview');
+          else s.setRightSidebarOpen(false);
         } else if (isMobile && s.drawerOpen) {
           event.preventDefault();
           s.setDrawerOpen(false);
-        }
+        } else if (stageBackRef.current()) event.preventDefault();
         return;
       }
 
@@ -448,19 +464,16 @@ export function App() {
         return;
       }
 
-      if (event.altKey && !mod && key === '1') {
+      if (event.altKey && !mod && (key === '1' || key === '2')) {
         event.preventDefault();
-        setSidebarTab('osmat');
-        return;
-      }
-      if (event.altKey && !mod && key === '2') {
-        event.preventDefault();
-        setSidebarTab('agenthub');
+        if (isMobile) s.setDrawerOpen(true);
+        else if (s.sidebarCollapsed) s.toggleSidebarCollapsed();
+        window.requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.ah-sb-search-box input')?.focus());
         return;
       }
       if (event.altKey && !mod && key === '3' && dovetEnabledRef.current) {
         event.preventDefault();
-        switchStageRef.current('dovet', { clearRemote: true });
+        switchStageRef.current('dovet');
         window.requestAnimationFrame(() => document.getElementById('osmat-main-content')?.focus({ preventScroll: true }));
         return;
       }
@@ -501,13 +514,13 @@ export function App() {
   );
 
   const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
-  const showRemoteSession = agentHub.activeSession !== null;
+  const showRemoteSession = primaryStage === 'local' && agentHub.activeSession !== null;
   const showDovetStage = !showRemoteSession && primaryStage === 'dovet' && dovetPlugin.config.enabled;
   const showMagpieStage = !showRemoteSession && primaryStage === 'magpie';
   const isLocalStageVisible = !showRemoteSession && !showDovetStage && !showMagpieStage && !store.settingsOpen;
   const handleBringDovetToChat = useCallback((label: string, text: string) => {
     store.addQuote(label, text);
-    switchPrimaryStage('local');
+    switchPrimaryStage('local', { clearRemote: true });
   }, [store, switchPrimaryStage]);
 
   useAndroidPushAndDeepLink({
@@ -534,23 +547,6 @@ export function App() {
     return () => window.removeEventListener('osmat:android-resumed', onAndroidResumed);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const bridge = (window as unknown as { OsmatAndroidBridge?: { updateRemoteWorkOverlay?: (active: boolean, title: string, step: string, startedAtMs: number) => void } }).OsmatAndroidBridge;
-    if (!bridge?.updateRemoteWorkOverlay) return;
-    const rs = agentHub.activeSession;
-    const remoteWorking = Boolean(rs && rs.online && (/run|work|stream|think|exec/i.test(rs.executionState) || (rs.desktopActive && !rs.controlConnected)));
-    if (remoteWorking && rs) {
-      const host = agentHub.activeRunner?.deviceName || rs.runnerId;
-      const scopeKey = `ah:${rs.runnerId}::${rs.hubSessionId}`;
-      const started = resolveAnchoredRemoteTurnStart(scopeKey, rs.currentTurnId || '', true, rs.lastActivityAtMs) ?? Date.now();
-      const step = humanizeToolStatusLabel(resolveLiveActivityLabel(agentHub.activeItems, null), false);
-      bridge.updateRemoteWorkOverlay(true, rs.title || host, `${host} · ${step}`, started);
-    } else {
-      bridge.updateRemoteWorkOverlay(false, '', '', 0);
-    }
-  }, [agentHub.activeItems, agentHub.activeRunner?.deviceName, agentHub.activeSession]);
-
   return (
     <I18nProvider locale={prefs.locale} setLocale={setLocale}>
       <a href="#osmat-main-content" className="skip-link visually-hidden">
@@ -569,10 +565,7 @@ export function App() {
         <OsmatRemoteSidebar
           store={store}
           agentHub={agentHub}
-          dovetPlugin={dovetPlugin}
           primaryStage={primaryStage}
-          sidebarTab={sidebarTab}
-          onSidebarTabChange={setSidebarTab}
           onSwitchStage={switchPrimaryStage}
           onOpenRemoteSession={openRemoteSessionWithTransition}
           isMobile={isMobile}
@@ -606,6 +599,7 @@ export function App() {
               inert={((isMobile || isCompactOverlay) && store.rightSidebarOpen) || undefined}
             >
               {agentHub.activeSession ? (
+                <div className={`osmat-stage-pane${showRemoteSession ? '' : ' is-cached-hidden'}`} inert={!showRemoteSession || undefined} aria-hidden={!showRemoteSession}>
                 <OsmatErrorBoundary scope="agenthub-stage">
                   <Suspense
                     fallback={
@@ -618,8 +612,8 @@ export function App() {
                   >
                     <AgentHubMainStage
                       key={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
-                      agentHub={agentHub}
-                      session={agentHub.activeSession}
+                      stageVisible={showRemoteSession && !store.settingsOpen}
+                      agentHub={agentHub} session={agentHub.activeSession}
                       onOpenDesktop={remoteDesktop.openRemoteDesktop}
                       isMobile={isMobile}
                       chatPrefs={prefs.chat}
@@ -627,6 +621,7 @@ export function App() {
                     />
                   </Suspense>
                 </OsmatErrorBoundary>
+                </div>
               ) : null}
 
               {dovetStageMounted && dovetPlugin.config.enabled ? (
@@ -657,7 +652,7 @@ export function App() {
                     <MagpieStage
                       store={store}
                       magpiePlugin={magpiePlugin}
-                      onBackToChat={() => switchPrimaryStage('local', { clearRemote: true })}
+                      onBackToChat={backStage}
                       onScroll={handleChatScroll}
                     />
                   </Suspense>
@@ -683,7 +678,7 @@ export function App() {
                             agentHub={agentHub}
                             magpiePlugin={magpiePlugin}
                             dovetPlugin={dovetPlugin}
-                            onOpenDovetStage={() => switchPrimaryStage('dovet', { clearRemote: true })}
+                            onOpenDovetStage={() => switchPrimaryStage('dovet')}
                             onOpenGatewaySettings={() => openSettingsAt('connection', 'agenthub')}
                             onOpenRemoteSession={openRemoteSessionWithTransition}
                             isMobile={isMobile}
@@ -694,7 +689,7 @@ export function App() {
                         }
                       />
                     ) : (
-                      <OsmatRemoteTimeline store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} />
+                      <OsmatRemoteTimeline store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} jumpSlot={jumpSlot} />
                     )}
                   </div>
                 </div>
@@ -706,12 +701,13 @@ export function App() {
                       agentHub={agentHub}
                       magpiePlugin={magpiePlugin}
                       dovetPlugin={dovetPlugin}
-                      onOpenDovetStage={() => switchPrimaryStage('dovet', { clearRemote: true })}
+                      onOpenDovetStage={() => switchPrimaryStage('dovet')}
                       onOpenGatewaySettings={() => openSettingsAt('connection', 'agenthub')}
                       onOpenRemoteSession={openRemoteSessionWithTransition}
                       isMobile={isMobile}
                       stageVisible={isLocalStageVisible}
                       folded={composerFolded}
+                      jumpSlotRef={setJumpSlot}
                       runningSend={prefs.chat.runningSend}
                       onExpandFolded={() => setComposerFolded(false)}
                     />
@@ -769,7 +765,7 @@ export function App() {
             magpiePlugin={magpiePlugin}
             dovetPlugin={dovetPlugin}
             remoteDesktop={remoteDesktop}
-            onOpenDovetStage={() => switchPrimaryStage('dovet', { clearRemote: true })}
+            onOpenDovetStage={() => switchPrimaryStage('dovet')}
             isMobile={isMobile}
             inTauriHost={inTauriHost}
             themeMode={themeMode}

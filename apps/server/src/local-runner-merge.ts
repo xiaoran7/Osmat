@@ -4,6 +4,7 @@
  * opaque `ws-*` workspace IDs with raw OS paths (which Cloud `parseRemoteCommand` rejects with `400 invalid_field`).
  * Author: Tanner
  */
+import { readReasoningEfforts } from '@osmat/protocol';
 import type { ProductStore } from './product-store.js';
 
 export const REMOTE_WORKSPACE_ID_RE = /^ws-[A-Za-z0-9_-]{1,24}-[0-9a-f]{16}$/u;
@@ -103,6 +104,44 @@ export function normalizeModelsPayload(raw: unknown): Record<string, unknown> | 
     ...(agents ? { agents: { ...agents } } : {}),
     ...(data ? { data } : {}),
   };
+}
+
+export function withLocalClaudeEfforts(
+  body: Record<string, unknown>,
+  settings: Record<string, unknown> | null,
+  upstreamBase: string,
+  upstreamModels: readonly Record<string, unknown>[],
+) {
+  const hello = asObj(body.hello);
+  const models = asObj(hello?.models);
+  const agents = asObj(models?.agents);
+  const entries = agents?.claude_code;
+  const env = asObj(settings?.env);
+  const capabilities = env?.CLAUDE_CODE_MODEL_CAPABILITIES;
+  const base = env?.ANTHROPIC_BASE_URL;
+  if (!Array.isArray(entries) || typeof capabilities !== 'string' || typeof base !== 'string'
+    || !upstreamBase || base.trim().replace(/\/+$/, '') !== upstreamBase) return body;
+
+  const flagsById = new Map<string, Set<string>>();
+  for (const entry of capabilities.split(';')) {
+    const [id, flags] = entry.split('=');
+    if (id && flags) flagsById.set(id.trim(), new Set(flags.split(',').map(flag => flag.trim())));
+  }
+  const upstream = new Map(upstreamModels.map(model => [model.id, readReasoningEfforts(model)]));
+  const hasDefault = entries.some(model => (model?.isDefault ?? model?.is_default) === true);
+  const claude = entries.map(entry => {
+    const model = asObj(entry);
+    if (!model || typeof model.id !== 'string') return entry;
+    const flags = flagsById.get(model.id);
+    const levels = upstream.get(model.id);
+    const marked = !hasDefault && settings?.model === model.id && model.isDefault == null && model.is_default == null
+      ? { ...model, is_default: true } : model;
+    if (readReasoningEfforts(model) || !flags?.has('effort') || !levels?.length) return marked;
+    const efforts = levels.filter(level => level !== 'none' && (level !== 'xhigh' || flags.has('xhigh_effort')));
+    if (efforts.length && flags.has('max_effort')) efforts.push('max');
+    return { ...marked, supported_reasoning_levels: efforts };
+  });
+  return { ...body, hello: { ...hello, models: { ...models, agents: { ...agents, claude_code: claude } } } };
 }
 
 export function mergeModelCatalogs(

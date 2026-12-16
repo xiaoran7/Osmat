@@ -87,38 +87,6 @@
   border-radius: var(--osmat-btn-radius-pill);
 }
 
-/* Unified Composer Controls (Local Osmat + AgentHub Remote) */
-.composer-tool-btn,
-.ah-composer-pill-btn {
-  height: var(--osmat-btn-h-sm);
-  min-block-size: var(--osmat-btn-h-sm);
-  padding: 0 9px;
-  gap: 4.5px;
-  border-radius: var(--osmat-btn-radius-pill);
-  font-size: 0.78rem;
-  font-weight: 500;
-  line-height: 1.25;
-  transition: var(--osmat-btn-transition);
-}
-
-.composer-tool-btn.is-icon-only,
-.ah-composer-pill-btn:has(> svg:only-child) {
-  width: var(--osmat-btn-h-sm);
-  min-width: var(--osmat-btn-h-sm);
-  padding: 0;
-  justify-content: center;
-}
-
-.remote-send-btn,
-.ah-composer-send-btn {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
-  border-radius: var(--osmat-btn-radius-pill);
-  transition: var(--osmat-btn-transition);
-}
-
 /* Unified Mini Action Controls */
 .remote-card-mini-copy,
 .ah-mini-copy-btn,
@@ -177,159 +145,85 @@
     min-width: 28px;
     min-height: 28px;
   }
-  .composer-tool-btn,
-  .ah-composer-pill-btn {
-    height: 28px;
-    min-block-size: 28px;
-    padding: 0 7px;
-    gap: 3.5px;
-    font-size: 0.74rem;
-  }
-  .composer-tool-btn.is-icon-only,
-  .ah-composer-pill-btn:has(> svg:only-child) {
-    width: 28px;
-    min-width: 28px;
-    padding: 0;
-  }
-  .remote-send-btn,
-  .ah-composer-send-btn {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
-    min-height: 30px;
-  }
-}
-
-/* 2. Sidebar Switcher (`Osmat | AgentHub`) — Proportional Fit, Concentric Radii, Zero Overflow */
-.stage-switcher.is-sidebar-switcher {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  padding: 3px;
-  gap: 3px;
-  border-radius: 11px;
-  box-sizing: border-box;
-  overflow: hidden;
-}
-
-.stage-switcher.is-sidebar-switcher .stage-switch-btn {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 34px;
-  min-block-size: 34px;
-  padding: 0 10px;
-  gap: 5px;
-  border-radius: 8px;
-  font-size: 0.8125rem;
-  line-height: 1.25;
-  overflow: hidden;
-}
-
-.stage-switcher.is-sidebar-switcher .stage-switch-btn > svg {
-  display: inline-flex !important;
-  flex-shrink: 0;
-}
-
-.stage-switcher.is-sidebar-switcher .stage-switch-badge {
-  height: 18px;
-  min-block-size: 18px;
-  padding: 0 5px;
-  gap: 3px;
-  font-size: 0.6875rem;
-  flex-shrink: 0;
 }
 
 /* 3. Minimalist Chat Timeline & Quiet Overflow Actions */
 .remote-user-row {
   display: flex;
-  flex-direction: column;
+  flex-flow: row-reverse wrap;
   align-items: flex-end;
-  gap: 3px;
+  gap: 8px 6px;
   width: 100%;
 }
 
+.remote-user-row .user-msg-media-row {
+  flex-basis: 100%;
+  max-width: 100%;
+}
+
 .remote-user-row .remote-message.user {
-  padding: 10px 15px;
-  border-radius: 18px 18px 5px 18px;
-  font-size: 0.95rem;
-  line-height: 1.6;
+  max-width: min(86%, 620px, calc(100% - 76px));
 }
 
-.remote-message.assistant {
-  border-left: 0;
-  padding: 2px 0;
-  font-size: 0.95rem;
-  line-height: 1.68;
+.remote-user-row:has(.msg-action-row > :only-child) .remote-message.user {
+  max-width: min(86%, 620px, calc(100% - 46px));
 }
 
-.remote-turn-tag.is-minimal {
-  margin-bottom: 4px;
-  font-size: 11px;
-  color: var(--remote-muted);
+.message-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
 }
 
 .msg-action-row {
-  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  min-block-size: 26px;
-  margin-top: 4px;
-  opacity: 0;
-  transition: opacity 0.14s ease;
 }
 
 .msg-action-row.is-align-end {
-  justify-content: flex-end;
-  margin-top: 1px;
-  margin-right: 2px;
+  align-self: flex-end;
+  margin-block-end: 2px;
+  border-radius: 14px;
 }
 
-.remote-user-row:hover .msg-action-row,
-.remote-user-row:focus-within .msg-action-row,
-.remote-message:hover .msg-action-row,
-.remote-message:focus-within .msg-action-row,
-.msg-action-row:has([aria-expanded="true"]) {
-  opacity: 1;
+:root[data-has-backdrop="true"] .msg-action-row.is-align-end {
+  background: var(--remote-surface);
+  box-shadow: var(--cds-shadow-sm);
 }
 
-@media (hover: none) {
-  .msg-action-row {
-    opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .remote-user-row:not(:hover, :focus-within, :has([aria-expanded="true"])) .msg-action-row {
+    opacity: 0;
   }
 }
 
-.msg-action-btn {
+.msg-action-btn, .ah-msg-copy-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 26px;
-  min-block-size: 26px;
-  padding: 0 7px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
   border: 0;
   border-radius: var(--osmat-btn-radius-sm);
   background: transparent;
-  color: var(--remote-muted);
-  font-size: 0.74rem;
-  font-weight: 500;
+  color: var(--remote-secondary);
   cursor: pointer;
   transition: var(--osmat-btn-transition);
 }
 
-.msg-action-btn.is-icon-only,
-.ah-msg-copy-btn {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  min-block-size: 28px;
-  padding: 0;
-  border-radius: var(--osmat-btn-radius-sm);
+@media (pointer: coarse), (max-width: 700px) {
+  .msg-action-btn, .ah-msg-copy-btn { width: 40px; height: 40px; }
+  .msg-more-menu .msg-more-item { min-height: 40px; }
 }
 
 .msg-action-btn:hover,
 .msg-action-btn.is-active,
-.ah-msg-copy-btn:hover {
+.ah-msg-copy-btn:hover,
+.ah-msg-copy-btn.is-active {
   background: var(--remote-hover);
   color: var(--remote-ink);
 }
@@ -347,7 +241,7 @@
 }
 
 .msg-branch-count {
-  font-size: 11px;
+  font-size: 0.8125rem;
   font-weight: 500;
   color: var(--remote-secondary);
   padding: 0 2px;
@@ -384,7 +278,7 @@
   border-radius: 8px;
   background: transparent;
   color: var(--remote-ink);
-  font-size: 0.79rem;
+  font-size: 0.875rem;
   font-weight: 500;
   text-align: left;
   white-space: nowrap;
@@ -406,7 +300,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 5px 10px 4px;
-  font-size: 0.72rem;
+  font-size: 0.8125rem;
   color: var(--remote-muted);
   line-height: 1.35;
 }
@@ -498,7 +392,12 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 10px;
-  padding-block: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  color: var(--remote-ink);
+  background: var(--remote-surface);
 }
 
 .ah-idle-empty-hint {
@@ -506,14 +405,6 @@
   text-align: center;
   font-size: 0.85rem;
   color: var(--remote-muted);
-}
-
-.ah-composer-toolbar {
-  gap: 4px;
-}
-
-.ah-composer-tools-left {
-  gap: 3px;
 }
 
 /* 5. Mobile Workspace Picker Bottom Sheet (IME-Safe, Never Covers Header) */
@@ -565,7 +456,7 @@
   background: var(--well-bg); border: 1px solid var(--remote-line); min-width: 0; box-sizing: border-box; flex: 1 1 auto;
 }
 .ah-sb-archive-tab {
-  flex: 1 1 0%; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 8px;
+  flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 4px;
   border: 0; border-radius: 7px; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500;
   cursor: pointer; white-space: nowrap;
 }

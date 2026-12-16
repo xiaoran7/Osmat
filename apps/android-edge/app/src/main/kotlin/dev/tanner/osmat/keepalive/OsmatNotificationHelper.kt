@@ -28,6 +28,7 @@ import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
 import dev.tanner.osmat.push.OsmatPushManager
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.concurrent.atomic.AtomicInteger
 
 internal enum class StartupNotificationPromptAction {
     NONE,
@@ -111,6 +112,8 @@ internal object OsmatNotificationHelper {
     private const val KEY_NOTIF_PERM_ATTEMPTS = "notif_perm_attempts_v3"
     private const val KEY_NOTIF_PERM_PERMANENTLY_DENIED = "notif_perm_permanently_denied_v3"
     private const val KEY_ALERTS_ENABLED = "alerts_master_enabled"
+    private const val KEY_REPLIES = "notify_replies"
+    private const val KEY_APPROVALS = "notify_approvals"
     private const val KEY_AUTO_BATTERY_PROMPTED_V1 = "auto_battery_prompted_v1"
     private const val KEY_OEM_FLOAT_CONFIRMED_V3 = "oem_float_confirmed_v3"
     const val OSMA_ACCENT_COLOR = 0xFFD99A3B.toInt()
@@ -169,6 +172,20 @@ internal object OsmatNotificationHelper {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_ALERTS_ENABLED, true)
     }.getOrDefault(true)
+
+    fun setTaskAlerts(context: Context, enabled: Boolean, replies: Boolean, approvals: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ALERTS_ENABLED, enabled)
+            .putBoolean(KEY_REPLIES, replies)
+            .putBoolean(KEY_APPROVALS, approvals)
+            .apply()
+    }
+
+    fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
+        !isForegroundVisible && isAlertsEnabled(context) &&
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(if (approval) KEY_APPROVALS else KEY_REPLIES, true) &&
+            isNotificationPermissionGranted(context)
 
     fun setAlertsEnabled(context: Context, enabled: Boolean): Boolean {
         runCatching {
@@ -590,6 +607,7 @@ internal object OsmatNotificationHelper {
     }
 
     const val EXTRA_SESSION_ID = "osmat_session_id"
+    private val alertSequence = AtomicInteger((System.currentTimeMillis() % 100_000).toInt())
 
     fun postAlertNotification(
         context: Context,
@@ -630,7 +648,7 @@ internal object OsmatNotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()
-        nm.notify((System.currentTimeMillis() % 100000).toInt() + 4000, notification)
+        nm.notify(alertSequence.incrementAndGet() + 4000, notification)
         playFallbackSoundIfChannelMuted(context, nm)
         true
     }.getOrDefault(false)

@@ -5,6 +5,8 @@
  * Author: Tanner
  */
 import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { composerKey } from './composerPreferences';
+import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
   DeclarativeMemoryState,
   EmbeddedAgentDescriptor,
@@ -116,11 +118,6 @@ export function resolveActiveQueuedPrompt(
   return entry.text;
 }
 
-export function resolveApprovalToastMessage(approved: boolean, resolvedOk: boolean): string {
-  if (!resolvedOk) return '确认请求未生效，可能已超时或连接中断';
-  return approved ? '已允许本次执行' : '已拒绝该操作';
-}
-
 export function upsertDeduplicatedToast(
   prev: readonly ProductToast[],
   incoming: ProductToast,
@@ -229,6 +226,7 @@ export function useProductStoreAux(params: {
     if (!clean) {
       if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
       setSelectedWorkspacePathState('');
+      safeSetStorage('local', composerKey('workspace'), '');
       const sid = activeSessionIdRef.current;
       if (sid) {
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
@@ -241,6 +239,7 @@ export function useProductStoreAux(params: {
     if (!res.ok || !res.workspace) { pushToast(res.error ?? '目录不可用'); return; }
     if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
     setSelectedWorkspacePathState(res.workspace.path);
+    safeSetStorage('local', composerKey('workspace'), res.workspace.path);
     setTerminalCwd(res.workspace.path);
     if (res.workspaces) setWorkspaces(res.workspaces);
     const sid = activeSessionIdRef.current;

@@ -18,6 +18,8 @@ declare global {
   }
 }
 
+export const MOBILE_LAYOUT_QUERY = '(max-width: 700px), (pointer: coarse) and (max-height: 700px)';
+
 export function triggerOsmatHaptic(kind: 'light' | 'confirm' = 'light'): void {
   triggerTactileFeedback(kind);
 }
@@ -56,7 +58,9 @@ export function isInsideHorizontalScroller(target: EventTarget | null): boolean 
   return false;
 }
 
-export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile: boolean): void {
+export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile: boolean, backStage?: () => boolean): void {
+  const stageBack = useRef(backStage);
+  stageBack.current = backStage;
   const storeRef = useRef(store);
   const mobileRef = useRef(isMobile);
   storeRef.current = store;
@@ -70,18 +74,12 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
       document.documentElement.style.removeProperty('--vvh');
       return;
     }
-    let rafId: number | null = null;
     const syncViewportHeight = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
-      });
+      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
     };
     syncViewportHeight();
     vv.addEventListener('resize', syncViewportHeight);
     return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
       vv.removeEventListener('resize', syncViewportHeight);
       document.documentElement.style.removeProperty('--vvh');
     };
@@ -108,7 +106,7 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
         s.setDrawerOpen(false);
         return true;
       }
-      return false;
+      return stageBack.current?.() ?? false;
     };
     return () => {
       delete window.__osmatHandleAndroidBack;

@@ -32,6 +32,7 @@ export interface AgentHubMessageCardProps {
   optimisticStatus?: 'sending' | 'sent' | 'failed';
   optimisticId?: string;
   optimisticError?: string;
+  indeterminate?: boolean;
   durationMs?: number;
   recoveryAction?: { label: string; run: () => void };
   onRetryOptimistic?: (optimisticId: string) => void;
@@ -55,6 +56,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   optimisticStatus,
   optimisticId,
   optimisticError,
+  indeterminate,
   durationMs,
   recoveryAction,
   onRetryOptimistic,
@@ -97,7 +99,9 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                   <span className="osmat-text-shimmer is-inline">{isEn ? 'Sending to PC…' : '正在送达工作站…'}</span>
                 ) : (
                   <>
-                    <span className="ah-opt-failed">{optimisticError || (isEn ? 'Delivery failed' : '发送失败')}</span>
+                    <span className="ah-opt-failed">{indeterminate
+                      ? (isEn ? 'Delivery unconfirmed. Check the conversation before resending.' : '执行结果未知，请核对对话后再决定是否重发。')
+                      : optimisticError || (isEn ? 'Delivery failed' : '发送失败')}</span>
                     {optimisticId ? (
                       <span className="ah-opt-actions">
                         {recoveryAction ? (
@@ -106,7 +110,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                           </button>
                         ) : null}
                         <button type="button" className="btn btn-compact btn-subtle" disabled={retryDisabled} onClick={() => onRetryOptimistic?.(optimisticId)}>
-                          {isEn ? 'Retry' : '重试'}
+                          {indeterminate ? (isEn ? 'Send again' : '重新发送') : (isEn ? 'Retry' : '重试')}
                         </button>
                         <button type="button" className="btn btn-compact btn-subtle" onClick={() => onDismissOptimistic?.(optimisticId)}>
                           {isEn ? 'Dismiss' : '移除'}
@@ -140,7 +144,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   };
 
   const actionButtons = (
-    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+    <div className="msg-action-row">
       {parsed.cleanText.trim() ? (
         <button
           type="button"
@@ -149,11 +153,11 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           title={copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}
           onClick={() => void handleCopy()}
         >
-          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+          {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
         </button>
       ) : null}
       {onRetryPrompt ? (
-        <MessageMoreMenu isEn={isEn} align="end" buttonClass="ah-msg-copy-btn"
+        <MessageMoreMenu isEn={isEn} align="start" buttonClass="ah-msg-copy-btn"
           modelLabel={brand.label} retry={onRetryPrompt} retryDisabled={retryDisabled} />
       ) : null}
     </div>
@@ -163,16 +167,12 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
     <article className={`ah-msg-row is-assistant${isContinuation ? ' is-continuation' : ''}${settled ? ' is-settled-turn' : ''}`}>
       {!isContinuation ? (
         <div className="ah-assistant-head">
-          <span className="ah-assistant-lead">
-            <AgentHubBrandIcon agent={agent} size={14} />
-            <strong>{brand.label}</strong>
-          </span>
-          {actionButtons}
+          <AgentHubBrandIcon agent={agent} size={14} />
+          <strong>{brand.label}</strong>
         </div>
       ) : null}
 
       <div className="ah-assistant-body">
-        {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={isEn} /> : null}
         {visibleThinking ? (
           <AgentHubThinkingAccordion text={visibleThinking} isLive={parsed.isThinkingLive} isEn={isEn} />
         ) : null}
@@ -184,8 +184,11 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           />
         ) : null}
         <RemoteMessageImages images={item.images} align="assistant" isEn={isEn} />
-        {isContinuation && showFooterActions ? (
-          <div className="ah-assistant-foot-actions">{actionButtons}</div>
+        {!isContinuation || showFooterActions || durationMs !== undefined ? (
+          <footer className="message-footer">
+            {(!isContinuation || showFooterActions) && actionButtons}
+            {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={isEn} /> : null}
+          </footer>
         ) : null}
       </div>
     </article>

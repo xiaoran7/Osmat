@@ -144,10 +144,12 @@ describe('Osmat v2.7.7 UX Feedback & Latest-First Sync Regressions', () => {
       }),
     );
 
-    const plusIdx = html.indexOf('ah-composer-plus-btn');
+    const plusIdx = html.indexOf('is-add-plus');
     const scrollTrackIdx = html.indexOf('ah-composer-tools-left');
     expect(plusIdx).toBeGreaterThan(-1);
     expect(scrollTrackIdx).toBeGreaterThan(plusIdx);
+    expect(html.indexOf('composer-mic')).toBeGreaterThan(scrollTrackIdx);
+    expect(html.indexOf('remote-send-btn')).toBeGreaterThan(html.indexOf('composer-mic'));
     expect(html).toContain('aria-label="上传图片或文件"');
     expect(html).toContain('aria-label="思考强度"');
     expect(html).toContain('accept="image/*"');
@@ -211,7 +213,7 @@ describe('Osmat v2.7.7 UX Feedback & Latest-First Sync Regressions', () => {
     );
     expect(contHtml).not.toContain('ah-assistant-head');
     expect(contHtml).toContain('is-continuation');
-    expect(contHtml).toContain('ah-assistant-foot-actions');
+    expect(contHtml).toMatch(/<footer class="message-footer">[\s\S]*复制回复/);
   });
 
   it('humanizes compact tool rows, removes double vertical rails, and fixes clipped status dot overflow', () => {

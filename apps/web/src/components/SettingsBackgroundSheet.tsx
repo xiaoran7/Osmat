@@ -219,7 +219,7 @@ export function SettingsBackgroundSheet({
       ...prev,
       background: {
         ...prev.background,
-        mode: 'default',
+        mode: 'none',
         mediaKind: null,
         hasStoredBlob: false,
         mediaExternalUrl: '',
@@ -317,8 +317,8 @@ export function SettingsBackgroundSheet({
         {activeSurface === 'solid' ? (
           <div className="bg-studio-solid-hint">
             {locale === 'en'
-              ? 'Solid mode keeps crisp opaque surfaces with zero blur overhead. You can still pair any background canvas below.'
-              : '纯粹实体模式保持不透明清晰卡片与最低渲染开销，仍可在下方自由搭配壁纸与画布。'}
+              ? 'Panels stay opaque. You can still choose a wallpaper below.'
+              : '面板保持不透明，仍可在下方选择壁纸。'}
           </div>
         ) : (
           <RangeSliderRow
@@ -365,8 +365,8 @@ export function SettingsBackgroundSheet({
           value={bg.mode}
           onChange={handleModeChange}
           options={[
-            { value: 'default', label: t.bgModeDefault },
             { value: 'none', label: t.bgModeNone },
+            { value: 'default', label: t.bgModeDefault },
             { value: 'preset', label: t.bgModePreset },
             { value: 'diy', label: t.bgModeDiy },
             { value: 'media', label: t.bgModeMedia },
@@ -386,8 +386,8 @@ export function SettingsBackgroundSheet({
             <div className="bg-source-centered">
               <div className="bg-studio-solid-hint">
                 {locale === 'en'
-                  ? 'Pure minimalist canvas synchronized with light/dark theme for maximum focus and battery savings.'
-                  : '纯净无图画布，随深浅主题自动同步底色，专注高效且更省电。'}
+                  ? 'The background follows your light or dark theme.'
+                  : '背景色跟随深浅主题，不显示壁纸。'}
               </div>
             </div>
           ) : bg.mode === 'preset' ? (

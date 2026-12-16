@@ -18,6 +18,27 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return REASONING_EFFORTS.some((effort) => effort === value);
 }
 
+export function readReasoningEfforts(model: {
+  supportedReasoningEfforts?: unknown;
+  supported_reasoning_levels?: unknown;
+  supportedEfforts?: unknown;
+}): string[] | undefined {
+  const raw = model.supportedReasoningEfforts ?? model.supported_reasoning_levels ?? model.supportedEfforts;
+  if (!Array.isArray(raw)) return undefined;
+  const levels = new Set<string>();
+  for (const option of raw) {
+    const value = typeof option === 'string' ? option : option?.reasoningEffort ?? option?.effort;
+    if (typeof value !== 'string') continue;
+    const level = value.trim();
+    if (level !== 'default' && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(level)) levels.add(level);
+  }
+  return [...levels];
+}
+
+export function supportedReasoningEffort<Level extends string>(value: Level | '' | undefined, levels: readonly Level[] | undefined): Level | '' {
+  return value && levels?.includes(value) ? value : '';
+}
+
 export type ExecutionPlane =
   | 'phone-direct-api'   // Native phone direct HTTPS SSE to Magpie / LLM API + on-device tools
   | 'cloud-hub'          // Self-hosted Osmat / Hermes cloud agent runtime

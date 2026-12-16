@@ -16,7 +16,7 @@ import {
   appendQueuedItemToRecord,
   createQueuedFollowUpItem,
   getSessionActiveBranchEntries,
-  getSiblingBranchesForEntry,
+  buildSiblingBranchIndex,
   shiftSessionQueueHead,
 } from '../src/state/productSessionTree';
 import {
@@ -166,9 +166,10 @@ describe('@osmat/web desktop agent UI parity', () => {
     expect(getSessionActiveBranchEntries(tree).map((e) => e.id)).toEqual(['u1', 'a1', 'u2b', 'a2b']);
     expect(getSessionActiveBranchEntries(tree, 'a2a').map((e) => e.id)).toEqual(['u1', 'a1', 'u2a', 'a2a']);
 
-    const sib2 = getSiblingBranchesForEntry(tree, 'u2b');
+    const branches = buildSiblingBranchIndex(tree);
+    const sib2 = branches.get('u2b');
     expect(sib2).toMatchObject({ index: 1, total: 2, prevLeafId: 'a2a', nextLeafId: null });
-    const sib1 = getSiblingBranchesForEntry(tree, 'u2a');
+    const sib1 = branches.get('u2a');
     expect(sib1).toMatchObject({ index: 0, total: 2, prevLeafId: null, nextLeafId: 'a2b' });
 
     // Flat legacy fixtures (all parentId === null) remain untouched
@@ -286,13 +287,13 @@ describe('@osmat/web desktop agent UI parity', () => {
     ];
     expect(getSessionActiveBranchEntries(flatPlusLinked, 'a2').map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2']);
     // Pure flat legacy transcript does NOT show bogus root sibling switcher
-    expect(getSiblingBranchesForEntry(flatPlusLinked.slice(0, 2), 'u1')).toBeNull();
+    expect(buildSiblingBranchIndex(flatPlusLinked.slice(0, 2)).size).toBe(0);
     // Root-branched user entries DO show < 1/2 > even before assistant replies arrive
     const rootUsers: SessionTreeEntry[] = [
       { id: 'ru1', parentId: null, timestamp: '2026-12-10T00:00:01Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Root V1' },
       { id: 'ru2', parentId: null, timestamp: '2026-12-10T00:00:02Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Root V2' },
     ];
-    expect(getSiblingBranchesForEntry(rootUsers, 'ru2')).toMatchObject({ index: 1, total: 2, prevLeafId: 'ru1' });
+    expect(buildSiblingBranchIndex(rootUsers).get('ru2')).toMatchObject({ index: 1, total: 2, prevLeafId: 'ru1' });
 
     // 2. Mid-text cursor @dir/ replacement preserves trailing text and advances caret accurately
     const files: WorkspaceTreeFileItem[] = [

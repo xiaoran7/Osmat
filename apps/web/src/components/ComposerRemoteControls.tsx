@@ -4,131 +4,19 @@
  * whenever an AgentHub workstation/agent target is selected — matching AgentHub Web parity.
  * Author: Tanner
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import type { ReasoningEffort } from '@osmat/protocol';
-import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
   formatRemoteModelTriggerLabel,
-  type RemoteAgentChoice,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
-import { getActiveCssZoom } from '../utils/tauriHostBridge';
-import type { ProductEffortLevel } from '../types/product';
-import { AgentHubBrandIcon } from './AgentHubBrandIcon';
-import { computeComposerPopoverBounds } from './ComposerModelPopover';
-import { composerEffortLabel, ComposerEffortOptions } from './ComposerEffortOptions';
-import { ComposerRemoteAgentPopover } from './ComposerRemoteTargetPicker';
-import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconShieldKey, IconSlash, IconSpark } from './Icons';
+import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { ComposerEffortButton } from './ComposerEffortOptions';
+import { ComposerEffortPopover } from './ComposerToolsPopovers';
+import { IconCheck, IconChevronDown, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, IconSpark } from './Icons';
+import { ComposerPermissionButton } from './ComposerToolbar';
 import { ModelVendorIcon } from './ModelVendorIcon';
-import { COMPOSER_PERMISSIONS, composerPermission, type ComposerPermission } from '../lib/composerPermissions';
-
-export type RemoteLaunchOpenMenu =
-  | 'remote-agent'
-  | 'remote-model'
-  | 'remote-effort'
-  | 'remote-permission'
-  | null;
-
-function useRemotePopoverStyle(
-  open: boolean,
-  anchorRef: RefObject<HTMLElement | null>,
-  composerCardRef: RefObject<HTMLElement | null>,
-  panelRef: RefObject<HTMLDivElement | null>,
-  isMobile: boolean,
-  desiredDesktopWidth: number,
-  alignRight = false,
-): CSSProperties | null {
-  const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
-
-  const measure = useCallback(() => {
-    if (!open || typeof window === 'undefined') return;
-    const bounds = computeComposerPopoverBounds({
-      vpW: Math.round(window.visualViewport?.width ?? window.innerWidth),
-      vpH: Math.round(window.visualViewport?.height ?? window.innerHeight),
-      windowInnerH: window.innerHeight,
-      isMobile,
-      triggerRect: anchorRef.current?.getBoundingClientRect() ?? null,
-      cardRect: composerCardRef.current?.getBoundingClientRect() ?? null,
-      desiredDesktopWidth,
-      alignRight,
-      cssZoom: getActiveCssZoom(),
-    });
-    if (!bounds) return;
-    const next: CSSProperties = {
-      position: 'fixed',
-      left: `${bounds.left}px`,
-      right: bounds.right === 'auto' ? 'auto' : `${bounds.right}px`,
-      bottom: `${bounds.bottom}px`,
-      top: 'auto',
-      width: bounds.width === 'auto' ? 'auto' : `${bounds.width}px`,
-      ...(bounds.width === 'auto' ? { maxWidth: 'none' } : {}),
-      maxHeight: `${bounds.maxHeight}px`,
-    };
-    setBoxStyle((prev) =>
-      prev &&
-      prev.left === next.left &&
-      prev.right === next.right &&
-      prev.bottom === next.bottom &&
-      prev.width === next.width &&
-      prev.maxHeight === next.maxHeight
-        ? prev
-        : next,
-    );
-  }, [alignRight, anchorRef, composerCardRef, desiredDesktopWidth, isMobile, open]);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setBoxStyle(null);
-      return;
-    }
-    measure();
-  }, [measure, open]);
-
-  useEffect(() => {
-    if (!open) return;
-    let rafId: number | null = null;
-    const onReflow = (evt?: Event) => {
-      if (evt?.type === 'scroll' && evt.target instanceof Node && panelRef.current?.contains(evt.target)) return;
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measure();
-      });
-    };
-    window.addEventListener('resize', onReflow, { passive: true });
-    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', onReflow);
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', onReflow);
-      window.removeEventListener('scroll', onReflow, true);
-      window.visualViewport?.removeEventListener('resize', onReflow);
-    };
-  }, [measure, open, panelRef]);
-
-  return boxStyle;
-}
-
-function CaretIcon({ size = 10 }: { size?: number }) {
-  return (
-    <svg
-      className="composer-tool-caret"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      style={{ flexShrink: 0, opacity: 0.65 }}
-    >
-      <polyline points="6 9 12 15 18 9" />
-    </svg>
-  );
-}
+import { COMPOSER_PERMISSIONS, type ComposerPermission } from '../lib/composerPermissions';
 
 export function RemoteModelPickerPopover({
   open,
@@ -154,9 +42,8 @@ export function RemoteModelPickerPopover({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
-  const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const boxStyle = useRemotePopoverStyle(open, anchorRef, composerCardRef, panelRef, isMobile, 286, false);
+  const boxStyle = useComposerPopoverStyle({ open, anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 286 });
 
   useEffect(() => {
     if (!open) {
@@ -187,7 +74,6 @@ export function RemoteModelPickerPopover({
 
   return createPortal(
     <div
-      ref={panelRef}
       data-composer-popover="remote-model"
       className="remote-attach-popover composer-ws-popover is-portaled"
       role="menu"
@@ -206,13 +92,11 @@ export function RemoteModelPickerPopover({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === 'Enter' && trimmed) {
               e.preventDefault();
               const pick = filtered[0]?.id ?? trimmed;
               onSelectModel(pick);
-              onClose();
-            } else if (e.key === 'Escape') {
-              e.preventDefault();
               onClose();
             }
           }}
@@ -232,7 +116,9 @@ export function RemoteModelPickerPopover({
             <button
               key={opt.id || '__default__'}
               type="button"
-              className={`composer-ws-item${active ? ' active' : ''}`}
+              role="menuitemradio"
+              aria-checked={active}
+              className="composer-ws-item"
               onClick={() => {
                 onSelectModel(opt.id);
                 onClose();
@@ -286,10 +172,7 @@ export function RemoteModelPickerPopover({
 }
 
 export function ComposerRemoteLaunchToolbarLeft({
-  runner,
-  agentId,
   agentLabel,
-  excludeOsmat = false,
   selectedModelId,
   effort,
   supportedEfforts,
@@ -299,91 +182,44 @@ export function ComposerRemoteLaunchToolbarLeft({
   isMobile,
   composerCardRef,
   onToggleMenu,
-  onSelectAgent,
   onSelectModel,
   onSelectEffort,
   onCloseMenu,
 }: {
-  runner: RemoteRunnerInfo | null;
-  agentId: string;
   agentLabel: string;
-  excludeOsmat?: boolean;
   selectedModelId: string;
-  effort: ProductEffortLevel;
-  supportedEfforts: ReasoningEffort[];
+  effort: string;
+  supportedEfforts: readonly string[] | undefined;
   modelOptions: ReadonlyArray<RemoteAgentModelChoice>;
   openMenu: string | null;
   isEn: boolean;
   isMobile: boolean;
   composerCardRef: RefObject<HTMLElement | null>;
-  onToggleMenu: (menu: Exclude<RemoteLaunchOpenMenu, null>) => void;
-  onSelectAgent: (choice: RemoteAgentChoice) => void;
+  onToggleMenu: (menu: 'remote-model' | 'remote-effort') => void;
   onSelectModel: (modelId: string) => void;
-  onSelectEffort: (nextEffort: ProductEffortLevel) => void;
+  onSelectEffort: (nextEffort: string) => void;
   onCloseMenu: () => void;
 }) {
-  const agentWrapRef = useRef<HTMLDivElement | null>(null);
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
   const effortWrapRef = useRef<HTMLDivElement | null>(null);
-  const effortPanelRef = useRef<HTMLDivElement | null>(null);
 
   const modelLabel = formatRemoteModelTriggerLabel(selectedModelId, modelOptions, undefined, isEn);
-  const effortLabel = composerEffortLabel(effort, isEn);
-  const effortBoxStyle = useRemotePopoverStyle(
-    openMenu === 'remote-effort',
-    effortWrapRef,
-    composerCardRef,
-    effortPanelRef,
-    isMobile,
-    312,
-    false,
-  );
 
   return (
     <>
-      <div ref={agentWrapRef} className="composer-tier-wrap" style={{ minWidth: 0 }} data-composer-popover="remote-agent-trigger">
+      <div ref={modelWrapRef} className="composer-tier-wrap is-model-wrap" data-composer-popover="remote-model-trigger">
         <button
           type="button"
-          className={`composer-tool-btn is-model is-remote-agent-trigger${openMenu === 'remote-agent' ? ' active' : ''}`}
-          aria-expanded={openMenu === 'remote-agent'}
-          aria-label={isEn ? 'Select AgentHub launch agent' : '选择 AgentHub 启动引擎'}
-          onClick={() => onToggleMenu('remote-agent')}
-        >
-          <AgentHubBrandIcon agent={agentId} size={15} />
-          <span className="composer-model-label">{agentLabel}</span>
-          <CaretIcon size={11} />
-        </button>
-        {openMenu === 'remote-agent' ? (
-          <ComposerRemoteAgentPopover
-            runner={runner}
-            currentAgentId={agentId}
-            excludeOsmat={excludeOsmat}
-            isEn={isEn}
-            isMobile={isMobile}
-            anchorRef={agentWrapRef}
-            composerCardRef={composerCardRef}
-            onSelectAgent={onSelectAgent}
-            onClose={onCloseMenu}
-          />
-        ) : null}
-      </div>
-
-      <div ref={modelWrapRef} className="composer-tier-wrap" style={{ minWidth: 0 }} data-composer-popover="remote-model-trigger">
-        <button
-          type="button"
-          className={`composer-tool-btn is-model${openMenu === 'remote-model' ? ' active' : ''}`}
+          className="composer-tool-btn is-model"
           aria-expanded={openMenu === 'remote-model'}
           aria-label={isEn ? 'Select AgentHub model' : '选择 AgentHub 模型'}
+          aria-description={modelLabel}
           title={selectedModelId || modelLabel}
           onClick={() => onToggleMenu('remote-model')}
         >
-          {selectedModelId ? (
-            <ModelVendorIcon modelId={selectedModelId} displayName={modelLabel} size={14} />
-          ) : (
-            <IconSpark size={13} className="optical-icon" />
-          )}
+          <ModelVendorIcon modelId={selectedModelId} displayName={modelLabel} size={16} />
           <span className="composer-model-label">{modelLabel}</span>
-          <CaretIcon size={11} />
+          <IconChevronDown size={12} className="composer-tool-caret" />
         </button>
         <RemoteModelPickerPopover
           open={openMenu === 'remote-model'}
@@ -400,31 +236,13 @@ export function ComposerRemoteLaunchToolbarLeft({
       </div>
 
       <div ref={effortWrapRef} className="composer-tier-wrap" data-composer-popover="remote-effort-trigger">
-        <button
-          type="button"
-          className={`composer-tool-btn is-effort${openMenu === 'remote-effort' || Boolean(effort) ? ' active' : ''}`}
-          aria-expanded={openMenu === 'remote-effort'}
-          aria-label={isEn ? 'Thinking Effort' : '思考强度'}
-          title={effortLabel}
-          onClick={() => onToggleMenu('remote-effort')}
-        >
-          <IconSpark size={13} className="optical-icon" />
-          <span className="composer-tool-label">{effortLabel}</span>
-          <CaretIcon size={10} />
-        </button>
-        {openMenu === 'remote-effort' && typeof document !== 'undefined'
-          ? createPortal(
-              <div
-                ref={effortPanelRef}
-                data-composer-popover="remote-effort"
-                className="remote-attach-popover ah-effort-bar is-portaled"
-                style={effortBoxStyle ?? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' }}
-              >
-                <ComposerEffortOptions value={effort} supported={supportedEfforts} isEn={isEn} onSelect={(next) => { onSelectEffort(next); onCloseMenu(); }} />
-              </div>,
-              document.body,
-            )
-          : null}
+        <ComposerEffortButton value={effort} isEn={isEn} open={openMenu === 'remote-effort'}
+          onClick={() => onToggleMenu('remote-effort')} />
+        {openMenu === 'remote-effort' ? (
+          <ComposerEffortPopover value={effort} supported={supportedEfforts} isEn={isEn} onSelect={onSelectEffort}
+            isMobile={isMobile} anchorRef={effortWrapRef} composerCardRef={composerCardRef}
+            modelLabel={modelLabel} onOpenModel={() => onToggleMenu('remote-model')} />
+        ) : null}
       </div>
     </>
   );
@@ -450,36 +268,18 @@ export function ComposerRemoteLaunchPermissionControl({
   onCloseMenu: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const currentPerm = composerPermission(permissionMode);
-  const boxStyle = useRemotePopoverStyle(
-    openMenu === 'remote-permission',
-    wrapRef,
-    composerCardRef,
-    panelRef,
-    isMobile,
-    252,
-    true,
-  );
+  const boxStyle = useComposerPopoverStyle({
+    open: openMenu === 'remote-permission', anchorRef: wrapRef, composerCardRef,
+    isMobile, desiredDesktopWidth: 252, align: 'end',
+  });
 
   return (
     <div ref={wrapRef} className="composer-tier-wrap" data-composer-popover="remote-perm-trigger">
-      <button
-        type="button"
-        className={`composer-tool-btn is-permission${openMenu === 'remote-permission' || permissionMode === 'bypassPermissions' ? ' active' : ''}`}
-        aria-expanded={openMenu === 'remote-permission'}
-        aria-label={isEn ? 'Permissions' : '权限'}
-        title={isEn ? currentPerm.en : currentPerm.zh}
-        onClick={() => onToggleMenu('remote-permission')}
-      >
-        <IconShieldKey size={13} className="optical-icon" />
-        <span className="composer-tool-label">{isEn ? currentPerm.shortEn : currentPerm.zh}</span>
-        <CaretIcon size={10} />
-      </button>
+      <ComposerPermissionButton mode={permissionMode} isEn={isEn} open={openMenu === 'remote-permission'}
+        onClick={() => onToggleMenu('remote-permission')} />
       {openMenu === 'remote-permission' && typeof document !== 'undefined'
         ? createPortal(
             <div
-              ref={panelRef}
               data-composer-popover="remote-permission"
               className="remote-attach-popover composer-ws-popover is-portaled"
               role="menu"
@@ -495,7 +295,7 @@ export function ComposerRemoteLaunchPermissionControl({
                       type="button"
                       role="menuitemradio"
                       aria-checked={active}
-                      className={`composer-ws-item${active ? ' active' : ''}`}
+                      className="composer-ws-item"
                       onClick={() => {
                         onSelectPermission(opt.id);
                         onCloseMenu();
@@ -526,27 +326,21 @@ export function AgentHubComposerPopover({
   popoverStyle,
   isEn,
   permissionMode,
-  effort,
-  supportedEfforts,
   onUploadImages,
   onUploadFiles,
   onOpenSlash,
   onSelectPermission,
-  onSelectEffort,
   onClose,
 }: {
-  openPopover: 'attach' | 'perm' | 'effort' | null;
+  openPopover: 'attach' | 'perm' | null;
   popoverRef: RefObject<HTMLDivElement | null>;
   popoverStyle: CSSProperties | null;
   isEn: boolean;
   permissionMode: ComposerPermission;
-  effort: ProductEffortLevel;
-  supportedEfforts: ReasoningEffort[];
   onUploadImages: () => void;
   onUploadFiles: () => void;
   onOpenSlash: () => void;
   onSelectPermission: (next: ComposerPermission) => void;
-  onSelectEffort: (next: ProductEffortLevel) => void;
   onClose: () => void;
 }) {
   if (!openPopover || typeof document === 'undefined') return null;
@@ -575,15 +369,6 @@ export function AgentHubComposerPopover({
           <span>{isEn ? 'Native slash commands (/)' : '原生斜杠命令 (/)'}</span>
         </button>
       </div>
-    ) : openPopover === 'effort' ? (
-      <div
-        ref={popoverRef}
-        data-ah-composer-popover="effort"
-        className="ah-composer-popover ah-effort-bar is-portaled"
-        style={popoverStyle ?? fallbackPos}
-      >
-        <ComposerEffortOptions value={effort} supported={supportedEfforts} isEn={isEn} onSelect={(next) => { onSelectEffort(next); onClose(); }} />
-      </div>
     ) : (
       <div
         ref={popoverRef}
@@ -601,7 +386,7 @@ export function AgentHubComposerPopover({
               type="button"
               role="menuitemradio"
               aria-checked={active}
-              className={`ah-composer-popover-item${active ? ' active' : ''}`}
+              className="ah-composer-popover-item"
               onClick={() => {
                 onSelectPermission(opt.id);
                 onClose();

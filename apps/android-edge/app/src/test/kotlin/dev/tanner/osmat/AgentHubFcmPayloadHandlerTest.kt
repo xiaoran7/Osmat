@@ -17,6 +17,23 @@ class AgentHubFcmPayloadHandlerTest {
     }
 
     @Test
+    fun `native completion and push share one alert per workstation session and turn`() {
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:runner::one", "turn"))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah:runner::one", "turn"))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:runner::one", "next"))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:runner::two", "turn"))
+    }
+
+    @Test
+    fun `delayed push without a turn cannot duplicate a snapshot or mute a later reply`() {
+        val key = "ah:runner::one"
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "one", nowMs = 500))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 450, nowMs = 600))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 550, nowMs = 600))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "two", sentAtMs = 490, nowMs = 600))
+    }
+
+    @Test
     fun `maps approval and cancel_approval to identical deterministic notification id`() {
         val post = AgentHubFcmPayloadHandler.parsePayload(
             mapOf(

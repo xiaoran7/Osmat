@@ -6,10 +6,11 @@
  * Author: Tanner
  */
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  useCallback, useEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { registerOverlayBackHandler } from './Primitives';
 import type { WorkspaceBrowseResult, WorkspaceDirectoryEntry } from '@osmat/protocol';
 import {
   ensureDesktopLocalHub, getActiveCssZoom, isMobilePlatformContext, isTauriDesktopHost,
@@ -22,7 +23,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { DovetComposerPicker } from './DovetComposerPicker';
-import { computeWorkspacePopoverLayout } from './ComposerModelPopover';
+import { computeWorkspacePopoverLayout, useComposerReflow } from './ComposerModelPopover';
 import { ComposerRemoteTargetPicker, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import {
   IconBranch, IconCheck, IconChevronRight, IconClose, IconDovet, IconFileText,
@@ -85,6 +86,8 @@ export function ComposerWorkspaceMenu({
     allowRemoteCreate && remoteLaunchTarget ? 'agenthub' : 'local',
   );
   const [browseState, setBrowseState] = useState<WorkspaceBrowseResult | null>(null);
+  const [browsePath, setBrowsePath] = useState<string>();
+  const [runnerParent, setRunnerParent] = useState<'menu' | 'workspaces'>('menu');
   const [customPathInput, setCustomPathInput] = useState<string>(currentWsPath);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [highlightIdx, setHighlightIdx] = useState<number>(0);
@@ -93,7 +96,6 @@ export function ComposerWorkspaceMenu({
   const [refreshingGit, setRefreshingGit] = useState<boolean>(false);
   const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
   const [isMobileSheet, setIsMobileSheet] = useState<boolean>(isMobile);
-  const panelRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -102,14 +104,21 @@ export function ComposerWorkspaceMenu({
 
   useEffect(() => {
     if (dirMode === 'browse') {
-      void store.browseWorkspaceDir(currentWsPath || undefined).then((res) => {
+      let active = true;
+      void store.browseWorkspaceDir(browsePath).then((res) => {
+        if (!active) return;
         setBrowseState(res);
         if (res.currentPath) setCustomPathInput(res.currentPath);
       });
+      return () => { active = false; };
     } else if (dirMode === 'workspaces' && !isMobile) {
       window.requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
     }
-  }, [dirMode, currentWsPath, isMobile, store]);
+  }, [dirMode, browsePath, isMobile, store.browseWorkspaceDir]);
+  useEffect(() => {
+    if (dirMode === initialMode) return;
+    return registerOverlayBackHandler(() => setDirMode(dirMode === 'browse' ? 'workspaces' : dirMode === 'runners' ? runnerParent : 'menu'));
+  }, [dirMode, initialMode, runnerParent]);
 
   const filteredWorkspaces = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -166,48 +175,11 @@ export function ComposerWorkspaceMenu({
     );
   }, [anchorRef, composerCardRef, dirMode, isMobile]);
 
-  useLayoutEffect(() => {
-    measure();
-  }, [measure]);
-
-  useEffect(() => {
-    let rafId: number | null = null;
-    const onReflow = (evt?: Event) => {
-      if (evt?.type === 'scroll' && evt.target instanceof Node && panelRef.current?.contains(evt.target)) {
-        return;
-      }
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measure();
-      });
-    };
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => onReflow());
-      if (composerCardRef?.current) ro.observe(composerCardRef.current);
-      if (anchorRef?.current) ro.observe(anchorRef.current);
-    }
-    window.addEventListener('resize', onReflow, { passive: true });
-    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', onReflow);
-    window.visualViewport?.addEventListener('scroll', onReflow);
-    return () => {
-      ro?.disconnect();
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', onReflow);
-      window.removeEventListener('scroll', onReflow, true);
-      window.visualViewport?.removeEventListener('resize', onReflow);
-      window.visualViewport?.removeEventListener('scroll', onReflow);
-    };
-  }, [anchorRef, composerCardRef, measure]);
+  useComposerReflow(true, anchorRef, composerCardRef, measure);
 
   const loadBrowseDir = (targetPath?: string) => {
     setDirMode('browse');
-    void store.browseWorkspaceDir(targetPath).then((res) => {
-      setBrowseState(res);
-      if (res.currentPath) setCustomPathInput(res.currentPath);
-    });
+    setBrowsePath(targetPath);
   };
 
   const handleReconnectLocalHub = async () => {
@@ -267,7 +239,6 @@ export function ComposerWorkspaceMenu({
 
   const panel = (
     <div
-      ref={panelRef}
       data-composer-popover="workspace"
       className={`remote-attach-popover composer-ws-popover${canPortal ? ' is-portaled' : ''}${isMobileSheet ? ' is-mobile-sheet' : ''}`}
       style={boxStyle ?? fallbackStyle}
@@ -337,6 +308,7 @@ export function ComposerWorkspaceMenu({
                 if (agentHub.onlineRunners.length === 1) {
                   onDelegateToRunner(agentHub.onlineRunners[0]!);
                 } else {
+                  setRunnerParent('menu');
                   setDirMode('runners');
                 }
               }}
@@ -359,7 +331,7 @@ export function ComposerWorkspaceMenu({
         <div className="composer-ws-browser">
           <div className="composer-ws-head">
             <strong>{isEn ? 'Choose PC Workstation' : '选择在线电脑工作站'}</strong>
-            <button type="button" className="remote-card-mini-copy" onClick={() => setDirMode('menu')}>
+            <button type="button" className="remote-card-mini-copy" onClick={() => setDirMode(runnerParent)}>
               <span>{t.backToList}</span>
             </button>
           </div>
@@ -517,7 +489,8 @@ export function ComposerWorkspaceMenu({
             <div className="composer-ws-list">
               <button
                 type="button"
-                className={`composer-ws-item${!remoteLaunchTarget ? ' active' : ''}`}
+                className="composer-ws-item"
+                aria-pressed={!remoteLaunchTarget}
                 onClick={() => {
                   onSelectRemoteLaunchTarget?.(null);
                   onClose();
@@ -540,6 +513,7 @@ export function ComposerWorkspaceMenu({
                     if (agentHub.onlineRunners.length === 1) {
                       onDelegateToRunner(agentHub.onlineRunners[0]!);
                     } else {
+                      setRunnerParent('workspaces');
                       setDirMode('runners');
                     }
                   }}
@@ -624,7 +598,8 @@ export function ComposerWorkspaceMenu({
                       <button
                         key={ws.id}
                         type="button"
-                        className={`composer-ws-item${selected ? ' active' : ''}${idx === safeHighlightIdx && (keyboardNavActive || Boolean(searchQuery)) ? ' is-highlighted' : ''}`}
+                        aria-pressed={selected}
+                        className={`composer-ws-item${idx === safeHighlightIdx && (keyboardNavActive || Boolean(searchQuery)) ? ' is-highlighted' : ''}`}
                         title={ws.path}
                         onMouseEnter={() => {
                           setHighlightIdx(idx);

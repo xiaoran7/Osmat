@@ -52,7 +52,9 @@ export interface LocalRunnerLiveSnapshot {
   pendingApprovals: Array<Record<string, unknown>>;
   pendingQuestions: Array<Record<string, unknown>>;
   candidates: Array<Record<string, unknown>>;
+  availableAgents: Array<Record<string, unknown>>;
   codexGoal: boolean;
+  codexTurnSteer: boolean;
   models: Record<string, unknown> | null;
   cursor: number;
 }
@@ -315,6 +317,9 @@ export class LocalOsmatRunnerDirectClient {
     const candidates = Array.isArray(discoverObj.candidates)
       ? discoverObj.candidates.map((c) => asObj(c)).filter((c): c is Record<string, unknown> => Boolean(c))
       : [];
+    const availableAgents = Array.isArray(discoverObj.available_agents)
+      ? discoverObj.available_agents.map(asObj).filter((agent): agent is Record<string, unknown> => typeof agent?.id === 'string')
+      : [];
 
     const runnerId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
     const deviceName = status.deviceName?.trim() || '本机 osmat-runner';
@@ -332,7 +337,9 @@ export class LocalOsmatRunnerDirectClient {
       pendingApprovals,
       pendingQuestions,
       candidates,
+      availableAgents,
       codexGoal: discoverObj.codex_goal === true,
+      codexTurnSteer: discoverObj.codex_turn_steer === true,
       models: normalizeModelsPayload(modelsRes.json),
       cursor: typeof snapObj.cursor === 'number' ? snapObj.cursor : 0,
     };
@@ -432,7 +439,11 @@ export class LocalOsmatRunnerDirectClient {
         local_direct: true,
         host_generation: live.hostGeneration,
         device_name: prev.device_name ?? live.deviceName,
-        ...(prevHello ? { hello: { ...prevHello, host_generation: live.hostGeneration } } : {}),
+        codex_turn_steer: live.codexTurnSteer,
+        hello: {
+          ...prevHello, host_generation: live.hostGeneration,
+          ...(live.availableAgents.length ? { available_agents: live.availableAgents } : {}),
+        },
       };
     } else {
       baseRunners.unshift({
@@ -445,6 +456,7 @@ export class LocalOsmatRunnerDirectClient {
         connect_initial_prompt: true,
         universal_preview: true,
         codex_session_control: true,
+        codex_turn_steer: live.codexTurnSteer,
         session_release: true,
         attach_running: true,
         hello: {
@@ -452,6 +464,7 @@ export class LocalOsmatRunnerDirectClient {
           device_name: live.deviceName,
           workspaces: live.workspaces,
           workspace_labels: live.workspaceLabels,
+          available_agents: live.availableAgents,
           pending_approvals: live.pendingApprovals,
           pending_questions: live.pendingQuestions,
         },
@@ -515,7 +528,7 @@ export class LocalOsmatRunnerDirectClient {
     const cloudAgents = Array.isArray(cloudHello.available_agents)
       ? cloudHello.available_agents.map((a) => asObj(a)).filter((a): a is Record<string, unknown> => Boolean(a))
       : [];
-    const availableAgents = [...cloudAgents];
+    const availableAgents = live.availableAgents.length ? [...live.availableAgents] : cloudAgents;
     if (!availableAgents.some((a) => String(a.id ?? '').toLowerCase() === 'osmat')) {
       availableAgents.push({
         id: 'osmat',
@@ -544,6 +557,7 @@ export class LocalOsmatRunnerDirectClient {
         connect_initial_prompt: true,
         universal_preview: true,
         codex_session_control: true,
+        codex_turn_steer: live.codexTurnSteer,
         session_release: true,
         attach_running: true,
         hello: {

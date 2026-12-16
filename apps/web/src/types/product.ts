@@ -181,6 +181,8 @@ export interface OsmatProductStore {
 
   // Sessions
   sessions: PersistentChatSession[];
+  sessionsUnavailable?: boolean;
+  sessionHistory?: 'loading' | 'failed';
   activeSessionId: string;
   activeSession: PersistentChatSession | null;
   sessionFilter: SessionFilterKind;

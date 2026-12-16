@@ -185,14 +185,13 @@ async function resolveModelDescriptor(params: {
   fetchImpl?: typeof fetch;
 }): Promise<ModelDescriptor> {
   const diy = params.store.getDiyProfile();
-  const builtin = getBuiltinModelCatalog(diy.tierOverrides);
-  const directHit = builtin.find((m) => m.id === params.requestedModelId);
-  if (directHit) return directHit;
-
   if (params.probeLiveMagpie) {
     const discovered = await discoverMagpieModelsReadOnly(params.store, params.upstreamBaseUrl, params.upstreamApiKey, params.fetchImpl);
     const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
     if (liveHit) return liveHit;
+  } else {
+    const builtin = getBuiltinModelCatalog(diy.tierOverrides).find((m) => m.id === params.requestedModelId);
+    if (builtin) return builtin;
   }
   return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
 }

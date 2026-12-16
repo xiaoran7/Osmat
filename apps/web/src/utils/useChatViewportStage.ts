@@ -96,10 +96,15 @@ export function useOsmatChatViewportStage({
     if (!host) return;
     syncStageCssVars(host);
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => syncStageCssVars(host));
+    const ro = new ResizeObserver(() => {
+      syncStageCssVars(host);
+      if (!isSearchActive && scrollModeRef.current === 'follow' && !isProgrammaticRef.current && !userInteractedRef.current) {
+        host.scrollTop = host.scrollHeight;
+      }
+    });
     ro.observe(host);
     return () => ro.disconnect();
-  }, [getScrollHost, sessionScopeKey, syncStageCssVars]);
+  }, [getScrollHost, sessionScopeKey, syncStageCssVars, isSearchActive]);
 
   // User wheel/touch/pointer gesture immediately cancels any programmatic scroll lock.
   useEffect(() => {
@@ -432,6 +437,7 @@ export function useOsmatChatViewportStage({
     const behavior: ScrollBehavior = prefersReducedMotion() ? 'instant' : 'smooth';
     void scrollToAsync(host, { top: host.scrollHeight, behavior }).then(() => {
       if (programmaticTokenRef.current !== token) return;
+      host.scrollTop = host.scrollHeight;
       isProgrammaticRef.current = false;
       prevScrollTopRef.current = host.scrollTop;
       if (sessionScopeKey) saveScrollPosition(sessionScopeKey, host.scrollTop);

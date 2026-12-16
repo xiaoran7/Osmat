@@ -17,6 +17,7 @@ import {
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
 import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
+import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
@@ -28,7 +29,12 @@ import {
   type GlobalRemoteQuestion,
   type OptimisticRemotePrompt,
 } from './agentHubFsm';
-import { remotePermissionSettings, type ComposerPermission } from '../lib/composerPermissions';
+import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission } from '../lib/composerPermissions';
+import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
+
+function retainUnreconciled(prompts: OptimisticRemotePrompt[]) {
+  return prompts.filter((prompt, index) => index >= prompts.length - 15 || prompt.status !== 'sent' || !prompt.turnId);
+}
 
 export interface ActiveRemoteTarget {
   runnerId: string;
@@ -47,6 +53,7 @@ export interface LaunchWorkspaceOptions {
 
 export interface SendRemotePromptOptions {
   acquireControl?: boolean;
+  expectedTurnId?: string;
   permissionMode?: ComposerPermission;
   model?: string;
   effort?: string;
@@ -72,7 +79,7 @@ export interface UseAgentHubActionsParams {
   setControlPhase: Dispatch<SetStateAction<AgentHubControlPhase>>;
   setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
   setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
-  refreshSnapshot: (opts?: { silent?: boolean }) => Promise<void>;
+  refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
   refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
   idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
   timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
@@ -121,7 +128,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       runner: RemoteRunnerInfo,
       workspacePath: string,
       label: string,
-      opts?: LaunchWorkspaceOptions,
+      opts: LaunchWorkspaceOptions | undefined = rememberedFolderLaunch(runner, workspacePath),
     ) => {
       if (!runner.hostGeneration) {
         onToastRef.current('该 Runner 尚未就绪（缺少 host_generation）');
@@ -135,8 +142,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const cleanPrompt = opts?.initialPrompt?.trim() ?? '';
       const attachments = opts?.attachments?.length ? opts.attachments : undefined;
       const cleanModel = opts?.model?.trim() ?? '';
-      const cleanEffort = opts?.effort?.trim() ?? '';
-      const cleanPerm = opts?.permissionMode ?? 'auto';
+      const cleanEffort = resolveRemoteEffort(runner, opts?.agentType, cleanModel, opts?.effort);
+      const cleanPerm = opts?.permissionMode ?? DEFAULT_PERMISSION;
       const permissions = remotePermissionSettings(cleanPerm);
       const supportsAtomicInitialPrompt = runner.connectInitialPrompt !== false;
       const explicitAgent = opts?.agentType && opts.agentType !== 'auto' ? opts.agentType : undefined;
@@ -146,7 +153,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
               text: cleanPrompt,
               ...(attachments ? { attachments } : {}),
               ...(cleanModel ? { model: cleanModel } : {}),
-              ...(cleanEffort && cleanEffort !== 'default' ? { effort: cleanEffort } : {}),
+              ...(cleanEffort ? { effort: cleanEffort } : {}),
               permission_mode: permissions.permission_mode,
             }
           : undefined;
@@ -167,11 +174,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const firstId = supportsAtomicInitialPrompt ? launchCmdId : makeClientCmdId();
         const open = () => {
           if (navEpoch !== navigationEpochRef.current) return;
+          const custom = Boolean(cleanModel && explicitAgent &&
+            !findRemoteModel(resolveRemoteAgentModelOptions(runner, explicitAgent), cleanModel));
+          rememberRemoteSession(runner.id, newHubId, { model: cleanModel, custom, effort: cleanEffort, permissionMode: cleanPerm });
           if (opts?.onOpen) opts.onOpen(runner.id, newHubId);
           else setActiveTarget({ runnerId: runner.id, hubSessionId: newHubId });
         };
         const showPrompt = () => {
-          setOptimisticPrompts(prev => [...prev.slice(-15), {
+          setOptimisticPrompts(prev => [...retainUnreconciled(prev), {
             id: `opt_${firstId}`, runnerId: runner.id, hubSessionId: newHubId,
             text: cleanPrompt, rawText: cleanPrompt, clientCmdId: firstId, createdAt: Date.now(),
             status: 'sending', acquireControl: true,
@@ -422,14 +432,15 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   );
 
   const sendOptimisticPrompt = useCallback(
-    async (rawText: string, acquireOrOpts: boolean | SendRemotePromptOptions = true) => {
+    async (rawText: string, acquireOrOpts: boolean | SendRemotePromptOptions = true, target = activeSession) => {
       const opts: SendRemotePromptOptions =
         typeof acquireOrOpts === 'boolean' ? { acquireControl: acquireOrOpts } : acquireOrOpts;
-      const acquireControl = opts.acquireControl !== false;
+      const acquireControl = !opts.expectedTurnId && opts.acquireControl !== false;
       const text = rawText.trim();
       const hasAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
-      if ((!text && !hasAttachments) || !activeSession) return false;
-      const hostGen = activeRunner?.hostGeneration || activeSession.hostGeneration || '';
+      if ((!text && !hasAttachments) || !target) return false;
+      const runner = runners.find(item => item.id === target.runnerId);
+      const hostGen = runner?.hostGeneration || target.hostGeneration || '';
       if (!hostGen) {
         onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
         return false;
@@ -437,11 +448,13 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
       const optId = `opt_${makeClientCmdId().replace(/-/g, '').slice(0, 10)}`;
       const clientCmdId = makeClientCmdId();
-      const runnerId = activeSession.runnerId;
-      const hubSessionId = activeSession.hubSessionId;
+      const runnerId = target.runnerId;
+      const hubSessionId = target.hubSessionId;
+      const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
+      const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
       const displayText = text || (hasAttachments ? `[附件 ${opts.attachments!.length} 项]` : '');
       setOptimisticPrompts((prev) => [
-        ...prev.slice(-15),
+        ...retainUnreconciled(prev),
         {
           id: optId,
           runnerId,
@@ -452,14 +465,16 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           createdAt: Date.now(),
           status: 'sending',
           acquireControl,
-          priorUserKeys: new Set(canonicalItems.filter(item => item.kind === 'user').map(remoteUserKey)),
+          expectedTurnId: opts.expectedTurnId,
+          priorUserKeys: selected ? new Set(canonicalItems.filter(item => item.kind === 'user')
+            .map(item => opts.expectedTurnId ? item.id : remoteUserKey(item))) : undefined,
           ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
           ...(opts.model ? { model: opts.model } : {}),
-          ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(effort ? { effort } : {}),
           ...(hasAttachments ? { attachments: opts.attachments } : {}),
         },
       ]);
-      if (acquireControl && !activeSession.controlConnected) {
+      if (selected && acquireControl && !target.controlConnected) {
         setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_ACQUIRE' }));
       }
       triggerTactileFeedback('tick');
@@ -469,9 +484,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           action: 'send_prompt',
           text,
           acquire_control: acquireControl,
-          permission_mode: remotePermissionSettings(opts.permissionMode).permission_mode,
-          ...(opts.model ? { model: opts.model } : {}),
-          ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(opts.expectedTurnId ? { expected_turn_id: opts.expectedTurnId } : {
+            permission_mode: remotePermissionSettings(opts.permissionMode).permission_mode,
+            ...(opts.model ? { model: opts.model } : {}),
+            ...(effort ? { effort } : {}),
+          }),
           ...(hasAttachments ? { attachments: opts.attachments } : {}),
         };
         const res = await dispatchRemoteCommand(runnerId, hubSessionId, hostGen, command, clientCmdId);
@@ -481,10 +498,13 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           setOptimisticPrompts(prev => prev.map(item => item.id === optId && item.status === 'sending'
             ? { ...item, status: 'sent', turnId } : item));
           if (acquireControl && res.status !== 202) {
-            setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+            if (selected) setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
             setSessions((prev) =>
               prev.map((s) =>
-                s.runnerId === runnerId && s.hubSessionId === hubSessionId ? { ...s, controlConnected: true } : s,
+                s.runnerId === runnerId && s.hubSessionId === hubSessionId ? {
+                  ...s, controlConnected: true,
+                  ...(turnId && !s.currentTurnId ? { executionState: 'running', currentTurnId: turnId, bindingStateAtMs: Date.now() } : {}),
+                } : s,
               ),
             );
           }
@@ -494,19 +514,19 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const errMsg = res.errorMessage ?? '发送远端指令失败';
         triggerTactileFeedback('reject');
         setOptimisticPrompts((prev) =>
-          prev.map((it) => (it.id === optId ? { ...it, status: 'failed', errorMessage: errMsg,
+          prev.map((it) => (it.id === optId && it.status === 'sending' ? { ...it, status: 'failed', errorMessage: errMsg,
             errorCode: res.errorCode, retryCommand: res.errorCode === 'command_outcome_unknown'
               ? { hostGeneration: hostGen, command } : undefined } : it)),
         );
         if (res.errorCode === 'command_outcome_unknown') void refreshActiveHistory(true, { background: true });
-        setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: activeSession.controlConnected }));
+        if (selected) setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: target.controlConnected }));
         onToastRef.current(errMsg);
         return false;
       } finally {
         endCmdBusy();
       }
     },
-    [canonicalItems, activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+    [canonicalItems, runners, activeSession, beginCmdBusy, endCmdBusy, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const dismissOptimisticPrompt = useCallback(
@@ -549,6 +569,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       dismissOptimisticPrompt(optimisticId);
       return sendOptimisticPrompt(found.rawText ?? found.text, {
         acquireControl: found.acquireControl ?? true,
+        expectedTurnId: found.expectedTurnId,
         ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
         ...(found.model ? { model: found.model } : {}),
         ...(found.effort ? { effort: found.effort } : {}),
@@ -563,9 +584,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     async (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string): Promise<'confirmed' | 'pending' | false> => {
       const rid = runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
-      const hostGen = runner?.hostGeneration || activeRunner?.hostGeneration || approval.hostGeneration || activeSession?.hostGeneration || '';
-      if (!rid || !hostGen) {
-        onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
+      const hostGen = runner?.hostGeneration || approval.hostGeneration;
+      if (!rid || !hostGen || (approval.hostGeneration && hostGen !== approval.hostGeneration)) {
+        void refreshSnapshot({ silent: true, forceHello: true });
         return false;
       }
       const guardKey = `approval:${rid}:${approval.hubSessionId}:${approval.approvalId}`;
@@ -580,25 +601,27 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           approval_id: approval.approvalId,
           approved,
         });
-        if (res.ok) {
+        timersRef.current.schedule(`approval:${rid}`, () => {
+          void refreshSnapshot({ silent: true, forceHello: true });
+          void refreshActiveHistory(false, { background: true });
+        }, 500);
+        if (res.ok || res.errorCode === 'approval_not_pending' || res.errorCode === 'command_outcome_unknown') {
           succeeded = true;
-          timersRef.current.schedule('snap-hist', () => { void refreshSnapshot({ silent: true }); void refreshActiveHistory(false, { background: true }); }, 500);
-          if (res.data?.receipt?.status !== 'accepted') {
+          if (res.errorCode !== 'approval_not_pending' && res.data?.receipt?.status !== 'accepted') {
             triggerTactileFeedback('tick');
             return 'pending';
           }
           triggerTactileFeedback(approved ? 'confirm' : 'light');
           setGlobalApprovals((prev) => {
-            if (!prev[approval.approvalId]) return prev;
+            const current = prev[approval.approvalId];
+            if (current?.runnerId !== rid || current.hubSessionId !== approval.hubSessionId || current.turnId !== approval.turnId) return prev;
             const copy = { ...prev };
             delete copy[approval.approvalId];
             return copy;
           });
-          onToastRef.current(approved ? '工作站已确认允许本次执行' : '工作站已确认拒绝本次执行');
           return 'confirmed';
         }
         triggerTactileFeedback('reject');
-        onToastRef.current(res.errorMessage ?? '提交审批结果失败');
         return false;
       } finally {
         idempotencyRef.current.release(guardKey, succeeded);
@@ -606,7 +629,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         endCmdBusy();
       }
     },
-    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
+    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
   );
 
   const answerQuestion = useCallback(
@@ -662,7 +685,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         runner,
         workspacePath,
         label,
-        cleanPrompt ? { initialPrompt: cleanPrompt } : undefined,
+        { initialPrompt: cleanPrompt },
       );
       return Boolean(hubId);
     },

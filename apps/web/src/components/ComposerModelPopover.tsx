@@ -5,12 +5,12 @@
  *   above the virtual keyboard when `更多偏好` is expanded.
  * Author: Tanner
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
-import type { OsmatProductStore, ProductEffortLevel } from '../types/product';
+import type { OsmatProductStore } from '../types/product';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { IconCheck, IconChevronRight, IconSliders } from './Icons';
@@ -25,7 +25,6 @@ export interface ComposerModelPopoverProps {
   advOpen: boolean;
   onAdvOpenChange: (next: boolean) => void;
   strengthItems: ReadonlyArray<{ value: ModelStrengthProfile; label: string; desc: string }>;
-  effortItems?: ReadonlyArray<{ value: ProductEffortLevel; label: string }>;
   onSelectAgent: (agentId: string) => void;
   onClose: () => void;
 }
@@ -35,12 +34,13 @@ const VIEWPORT_GUTTER = 12;
 export interface PopoverRectInput {
   vpW: number;
   vpH: number;
+  vpOffsetTop?: number;
   windowInnerH: number;
   isMobile: boolean;
   triggerRect: { left: number; top: number; width: number; right?: number } | null;
   cardRect: { left: number; top: number; width: number; right?: number } | null;
   desiredDesktopWidth?: number;
-  alignRight?: boolean;
+  align?: 'start' | 'center' | 'end';
   cssZoom?: number;
 }
 
@@ -63,16 +63,21 @@ export function computeComposerPopoverBounds(input: PopoverRectInput): {
           right: (r.right ?? r.left + r.width) / z,
         }
       : null;
-  const trig = scaleRect(input.triggerRect);
   const card = scaleRect(input.cardRect);
-  const refRect = input.isMobile ? (card ?? trig) : (trig ?? card);
-  if (!refRect) return null;
+  const trigger = scaleRect(input.triggerRect) ?? card;
+  if (!trigger) return null;
+  const centered = input.align === 'center';
   const gap = input.isMobile ? 8 : 10;
-  const availAbove = Math.floor(refRect.top - 64 - gap);
-  const maxHeight = Math.min(520, Math.max(120, availAbove));
-  const bottom = Math.max(VIEWPORT_GUTTER, Math.round(windowInnerH - refRect.top + gap));
+  const viewportTop = (input.vpOffsetTop ?? 0) / z;
+  const top = (input.isMobile || centered) && card ? card.top : trigger.top;
+  const viewportBottom = viewportTop + input.vpH / z;
+  const constrained = top - viewportTop - 64 - gap < 136;
+  const anchorTop = constrained ? viewportBottom : Math.min(top, viewportBottom);
+  const availAbove = Math.floor(anchorTop - viewportTop - (constrained ? VIEWPORT_GUTTER : 64) - gap);
+  const maxHeight = Math.min(520, Math.max(0, availAbove));
+  const bottom = Math.max(VIEWPORT_GUTTER, Math.round(windowInnerH - anchorTop + gap));
 
-  if (input.isMobile || vpW <= 700) {
+  if ((input.isMobile || vpW <= 700) && !centered) {
     return {
       left: VIEWPORT_GUTTER,
       right: VIEWPORT_GUTTER,
@@ -82,13 +87,10 @@ export function computeComposerPopoverBounds(input: PopoverRectInput): {
     };
   }
 
-  const desiredW = input.desiredDesktopWidth ?? 320;
-  const width = Math.min(desiredW, Math.max(180, Math.floor(vpW - VIEWPORT_GUTTER * 2)));
-  const idealLeft = input.alignRight
-    ? (trig ? trig.right : refRect.right) - width
-    : trig
-      ? trig.left
-      : refRect.left;
+  const width = Math.min(input.desiredDesktopWidth ?? 320, Math.floor(vpW - VIEWPORT_GUTTER * 2));
+  const idealLeft = centered
+    ? trigger.left + (trigger.width - width) / 2
+    : input.align === 'end' ? trigger.right - width : trigger.left;
   const left = Math.max(VIEWPORT_GUTTER, Math.min(Math.round(idealLeft), Math.floor(vpW - width - VIEWPORT_GUTTER)));
   return {
     left,
@@ -202,6 +204,80 @@ export function computeWorkspacePopoverLayout(
   };
 }
 
+type AnchorRef = RefObject<HTMLElement | null>;
+
+export function useComposerReflow(
+  open: boolean,
+  anchorRef: AnchorRef | undefined,
+  composerCardRef: AnchorRef | undefined,
+  measure: () => void,
+) {
+  useLayoutEffect(() => {
+    if (!open) return;
+    const anchor = anchorRef?.current;
+    const card = composerCardRef?.current;
+    const origin = anchor ?? card;
+    const viewport = window.visualViewport;
+    measure();
+
+    let rafId: number | null = null;
+    const onReflow = (event: Event) => {
+      if (event.target instanceof Element && !event.target.contains(origin ?? null)) return;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    const containers = ['.remote-composer-shell', '.remote-composer-dock', '.remote-console'];
+    for (const element of [anchor, card, ...containers.map(selector => origin?.closest(selector))]) {
+      if (element) observer?.observe(element, { box: 'border-box' });
+    }
+    window.addEventListener('resize', onReflow, { passive: true });
+    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
+    viewport?.addEventListener('resize', onReflow);
+    viewport?.addEventListener('scroll', onReflow);
+    return () => {
+      observer?.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onReflow);
+      window.removeEventListener('scroll', onReflow, true);
+      viewport?.removeEventListener('resize', onReflow);
+      viewport?.removeEventListener('scroll', onReflow);
+    };
+  }, [open, anchorRef, composerCardRef, measure]);
+}
+
+export function useComposerPopoverStyle({
+  open = true, anchorRef, composerCardRef, isMobile, desiredDesktopWidth, align,
+}: Pick<PopoverRectInput, 'isMobile' | 'desiredDesktopWidth' | 'align'> & {
+  open?: boolean;
+  anchorRef: AnchorRef;
+  composerCardRef?: AnchorRef;
+}): CSSProperties | null {
+  const [style, setStyle] = useState<CSSProperties | null>(null);
+  const measure = useCallback(() => {
+    const viewport = window.visualViewport;
+    const bounds = computeComposerPopoverBounds({
+      vpW: viewport?.width ?? window.innerWidth,
+      vpH: viewport?.height ?? window.innerHeight,
+      vpOffsetTop: viewport?.offsetTop ?? 0,
+      windowInnerH: window.innerHeight,
+      triggerRect: anchorRef.current?.getBoundingClientRect() ?? null,
+      cardRect: composerCardRef?.current?.getBoundingClientRect() ?? null,
+      isMobile, desiredDesktopWidth, align, cssZoom: getActiveCssZoom(),
+    });
+    if (!bounds) return;
+    setStyle(previous => previous && previous.left === bounds.left && previous.right === bounds.right &&
+      previous.bottom === bounds.bottom && previous.width === bounds.width && previous.maxHeight === bounds.maxHeight
+      ? previous
+      : { ...bounds, position: 'fixed', top: 'auto', maxWidth: bounds.width === 'auto' ? 'none' : undefined });
+  }, [anchorRef, composerCardRef, isMobile, desiredDesktopWidth, align]);
+  useComposerReflow(open, anchorRef, composerCardRef, measure);
+  return open ? style : null;
+}
+
 export function ComposerModelPopover({
   store,
   magpiePlugin,
@@ -215,87 +291,12 @@ export function ComposerModelPopover({
   onClose,
 }: ComposerModelPopoverProps) {
   const { locale, t } = useI18n();
-  const popoverRef = useRef<HTMLDivElement | null>(null);
-  const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
-
-  const measure = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    const bounds = computeComposerPopoverBounds({
-      vpW: Math.round(window.visualViewport?.width ?? window.innerWidth),
-      vpH: Math.round(window.visualViewport?.height ?? window.innerHeight),
-      windowInnerH: window.innerHeight,
-      isMobile,
-      triggerRect: anchorRef.current?.getBoundingClientRect() ?? null,
-      cardRect: composerCardRef.current?.getBoundingClientRect() ?? null,
-      cssZoom: getActiveCssZoom(),
-    });
-    if (!bounds) return;
-    setBoxStyle((prev) => {
-      const next: CSSProperties = {
-        position: 'fixed',
-        left: `${bounds.left}px`,
-        right: bounds.right === 'auto' ? 'auto' : `${bounds.right}px`,
-        bottom: `${bounds.bottom}px`,
-        top: 'auto',
-        width: bounds.width === 'auto' ? 'auto' : `${bounds.width}px`,
-        ...(bounds.width === 'auto' ? { maxWidth: 'none' } : {}),
-        maxHeight: `${bounds.maxHeight}px`,
-      };
-      if (
-        prev &&
-        prev.left === next.left &&
-        prev.right === next.right &&
-        prev.bottom === next.bottom &&
-        prev.width === next.width &&
-        prev.maxHeight === next.maxHeight
-      ) {
-        return prev;
-      }
-      return next;
-    });
-  }, [anchorRef, composerCardRef, isMobile]);
-
-  useLayoutEffect(() => {
-    measure();
-  }, [measure, advOpen, store.models.length]);
-
-  useEffect(() => {
-    let rafId: number | null = null;
-    const onReflow = (evt?: Event) => {
-      if (evt?.type === 'scroll' && evt.target instanceof Node && popoverRef.current?.contains(evt.target)) {
-        return;
-      }
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measure();
-      });
-    };
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => onReflow());
-      if (composerCardRef.current) ro.observe(composerCardRef.current);
-      if (anchorRef.current) ro.observe(anchorRef.current);
-    }
-    window.addEventListener('resize', onReflow, { passive: true });
-    window.addEventListener('scroll', onReflow, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', onReflow);
-    window.visualViewport?.addEventListener('scroll', onReflow);
-    return () => {
-      ro?.disconnect();
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', onReflow);
-      window.removeEventListener('scroll', onReflow, true);
-      window.visualViewport?.removeEventListener('resize', onReflow);
-      window.visualViewport?.removeEventListener('scroll', onReflow);
-    };
-  }, [anchorRef, composerCardRef, measure]);
+  const boxStyle = useComposerPopoverStyle({ anchorRef, composerCardRef, isMobile });
 
   if (typeof document === 'undefined') return null;
 
   return createPortal(
     <div
-      ref={popoverRef}
       data-composer-popover="model"
       className="composer-model-popover is-portaled"
       role="dialog"
@@ -311,7 +312,8 @@ export function ComposerModelPopover({
               <button
                 key={m.id}
                 type="button"
-                className={`composer-tier-option${selected ? ' selected' : ''}`}
+                className="composer-tier-option"
+                aria-pressed={selected}
                 onClick={() => {
                   store.setSelectedModelId(m.id);
                   onClose();
@@ -368,10 +370,12 @@ export function ComposerModelPopover({
                       key={ag.id}
                       type="button"
                       disabled={!ag.available}
-                      className={`ctx-agent-pill${active ? ' active' : ''}`}
+                      className="ctx-agent-pill"
+                      aria-pressed={active}
                       onClick={() => onSelectAgent(ag.id)}
                     >
                       <span>{ag.id === 'osmat' ? t.osmatDefault : ag.label}</span>
+                      {active ? <IconCheck size={13} /> : null}
                     </button>
                   );
                 })}
@@ -388,7 +392,8 @@ export function ComposerModelPopover({
                   <button
                     key={item.value}
                     type="button"
-                    className={`composer-tier-option${selected ? ' selected' : ''}`}
+                    className="composer-tier-option"
+                    aria-pressed={selected}
                     onClick={() => store.setStrengthProfile(item.value)}
                   >
                     <span className="composer-tier-option-main">
@@ -410,10 +415,12 @@ export function ComposerModelPopover({
               <div className="ctx-agent-chips">
                 <button
                   type="button"
-                  className={`ctx-agent-pill${!magpiePlugin.config.pinnedAccount ? ' active' : ''}`}
+                  className="ctx-agent-pill"
+                  aria-pressed={!magpiePlugin.config.pinnedAccount}
                   onClick={() => void magpiePlugin.saveConfig({ pinnedAccount: '' })}
                 >
                   <span>{locale === 'en' ? 'Auto Route' : '网关自动路由'}</span>
+                  {!magpiePlugin.config.pinnedAccount ? <IconCheck size={13} /> : null}
                 </button>
                 {(magpiePlugin.dashboard?.accounts ?? []).slice(0, 6).map((acc) => {
                   const pinned = magpiePlugin.config.pinnedAccount === acc.id || magpiePlugin.config.pinnedAccount === acc.label;
@@ -421,10 +428,12 @@ export function ComposerModelPopover({
                     <button
                       key={acc.id}
                       type="button"
-                      className={`ctx-agent-pill${pinned ? ' active' : ''}`}
+                      className="ctx-agent-pill"
+                      aria-pressed={pinned}
                       onClick={() => void magpiePlugin.saveConfig({ pinnedAccount: acc.id })}
                     >
                       <span>{acc.label}</span>
+                      {pinned ? <IconCheck size={13} /> : null}
                     </button>
                   );
                 })}

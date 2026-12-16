@@ -1,6 +1,6 @@
 import {
-  Archive, ArchiveRestore, ArrowLeft, ArrowUp, Bell, Blocks, ChartNoAxesColumnIncreasing,
-  Check, ChevronRight, CircleQuestionMark, Copy, Cpu, Download, Ellipsis,
+  Archive, ArchiveRestore, ArrowDown, ArrowLeft, ArrowUp, Bell, Blocks, ChartNoAxesColumnIncreasing,
+  Check, ChevronDown, ChevronRight, CircleQuestionMark, Copy, Cpu, Download, Ellipsis,
   FileText, Folder, FolderPlus, FolderX, GitBranch, Globe, HardDrive, Hash, Image,
   Layers, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
   Network, OctagonAlert, PanelLeftClose, PanelLeftOpen, PanelRight,
@@ -19,6 +19,7 @@ function icon(Glyph: LucideIcon) {
 
 export const IconAlertFence = icon(OctagonAlert);
 export const IconArchive = icon(Archive);
+export const IconArrowDown = icon(ArrowDown);
 export const IconArrowLeft = icon(ArrowLeft);
 export const IconArrowUp = icon(ArrowUp);
 export const IconBarChart = icon(ChartNoAxesColumnIncreasing);
@@ -28,6 +29,7 @@ export const IconCartFence = icon(ShoppingCart);
 export const IconChat = icon(MessageSquareText);
 export const IconCheck = icon(Check);
 export const IconCheckSquare = icon(SquareCheck);
+export const IconChevronDown = icon(ChevronDown);
 export const IconChevronRight = icon(ChevronRight);
 export const IconClose = icon(X);
 export const IconCodeLab = icon(SquareCode);

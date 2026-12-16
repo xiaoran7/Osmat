@@ -17,7 +17,9 @@ import {
 } from '../src/state/productAndroidBridge';
 import {
   DEFAULT_PRODUCT_SETTINGS,
+  createProductSession,
   fetchProductBootstrap,
+  readCachedProductBootstrap,
   resolveProductApproval,
   updateProductSession,
 } from '../src/state/productApiClient';
@@ -74,6 +76,34 @@ afterEach(() => {
 });
 
 describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
+  it('keeps the last successful list after an Android read failure, but accepts an empty response', async () => {
+    (globalThis as { window?: unknown }).window = {
+      location: new URL('http://127.0.0.1:4391/'),
+      localStorage: createMockStorage(),
+    };
+    const session = { id: 'existing', title: 'Existing' };
+    let list = makeJsonResponse({ ok: true, sessions: [session] });
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/android/status')) return makeJsonResponse({ ok: true, config: {} });
+      if (url.endsWith('/v1/sessions')) {
+        if (init?.method === 'POST') return makeJsonResponse({ ok: true, session });
+        return list;
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    expect((await fetchProductBootstrap()).sessions[0]?.sessionId).toBe(session.id);
+    const created = await createProductSession({ sessionId: session.id, workspacePath: '/project' });
+    expect(created.workspacePath).toBe('/project');
+    list = makeJsonResponse({ ok: false }, 503);
+    expect((await fetchProductBootstrap()).sessionsUnavailable).toBe(true);
+    expect(readCachedProductBootstrap()?.sessions[0]?.sessionId).toBe(session.id);
+    list = makeJsonResponse({ ok: true, sessions: [] });
+    expect(await fetchProductBootstrap()).toMatchObject({ sessionsUnavailable: false, sessions: [] });
+    expect(readCachedProductBootstrap()?.sessions).toEqual([]);
+  });
+
   it('caches OsmatAndroidBridge & URL token, scrubs ?osmat_token= preserving other query/hash, and scopes header injection', () => {
     const replaceState = vi.fn();
     const getToken = vi.fn(() => 'tok_android_bridge_64hex');
@@ -116,6 +146,14 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     expect(new Headers(authed.headers).get('X-Osmat-Token')).toBe('tok_android_bridge_64hex');
     const external = withAndroidLoopbackAuth('https://api.example.com/v1/models');
     expect(new Headers(external.headers).get('X-Osmat-Token')).toBeNull();
+  });
+
+  it('links older Android messages to their actual parent IDs and skips malformed rows', () => {
+    const mapped = mapAndroidRecordToSession({ id: 'history', messages: [
+      { entryId: 'first', role: 'user', content: 'Hello' }, null, { role: 'assistant', content: 'Hi' },
+      { entryId: 'third', role: 'user', content: 'Next' },
+    ] }, {});
+    expect(mapped.entries.map(entry => entry.parentId)).toEqual([null, 'first', mapped.entries[1]!.id]);
   });
 
   it('preserves structured entries, todos, pinned/archived & modelId in mapAndroidRecordToSession and never fabricates approval on CashierHardFence', () => {

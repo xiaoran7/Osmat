@@ -515,6 +515,7 @@ export class ProductStore {
       workspacePath: source.workspacePath,
       agentId: source.agentId,
       strengthProfile: source.strengthProfile,
+      effort: source.effort,
       modelId: source.modelId,
       harnessMode: source.harnessMode,
       executionPlane: source.executionPlane,

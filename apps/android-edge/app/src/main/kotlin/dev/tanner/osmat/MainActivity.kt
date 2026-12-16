@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -65,6 +66,7 @@ class MainActivity : FragmentActivity() {
 
     private var rootContainer: FrameLayout? = null
     private var webView: WebView? = null
+    private var webViewDensity = 0
     internal var keepAliveService: OsmatKeepAliveService? = null
     private var serviceBound: Boolean = false
     private var initialPageLoaded: Boolean = false
@@ -77,7 +79,6 @@ class MainActivity : FragmentActivity() {
     @Volatile private var safeLeftDp: Int = 0
     @Volatile private var safeRightDp: Int = 0
     @Volatile private var imeVisible: Boolean = false
-    @Volatile private var isActivityResumed: Boolean = false
     private var lastPausedAtMs: Long = 0L
     private var lastRecoveryAtMs: Long = 0L
     private var consecutiveRecoveries: Int = 0
@@ -85,6 +86,18 @@ class MainActivity : FragmentActivity() {
     private var requestedNotifPermThisLaunch: Boolean = false
     private var lastKnownNotifGranted: Boolean = false
     @Volatile private var pendingDeepLinkSessionKey: String? = null
+    internal val dictation = OsmatDictation(this) { payload ->
+        val view = webView
+        if (view != null && WebViewSecurityPolicy.isTrustedBridgeOrigin(view.url, loadedLoopbackPort)) {
+            view.evaluateJavascript("window.dispatchEvent(new CustomEvent('osmat-dictation',{detail:$payload}))", null)
+        }
+    }
+
+    internal fun startDictation(id: String, language: String) {
+        if (WebViewSecurityPolicy.isTrustedBridgeOrigin(webView?.url, loadedLoopbackPort)) {
+            dictation.start(id, language)
+        }
+    }
 
     internal val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -231,6 +244,21 @@ class MainActivity : FragmentActivity() {
         )
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        webView?.let { view ->
+            view.settings.textZoom = (newConfig.fontScale * 100).toInt()
+            if (webViewDensity != newConfig.densityDpi) {
+                webViewDensity = newConfig.densityDpi
+                view.post {
+                    view.layout(0, 0, 0, 0)
+                    view.requestLayout()
+                }
+            }
+        }
+        rootContainer?.requestApplyInsets()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -245,7 +273,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        isActivityResumed = true
         OsmatNotificationHelper.isForegroundVisible = true
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
         backPressedCallback?.isEnabled = true
@@ -285,14 +312,20 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onPause() {
-        isActivityResumed = false
+        dictation.onPause()
         lastPausedAtMs = System.currentTimeMillis()
         OsmatNotificationHelper.isForegroundVisible = false
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, false)
         super.onPause()
     }
 
+    override fun onStop() {
+        dictation.cancel()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        dictation.cancel()
         OsmatProactivePermissionCoordinator.onActivityDestroyed()
         OsmatPushManager.setOnTokenReadyListener(null)
         pendingFileCallback?.onReceiveValue(null)
@@ -357,6 +390,7 @@ class MainActivity : FragmentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun createConfiguredWebView(): WebView {
         val view = WebView(this)
+        webViewDensity = resources.configuration.densityDpi
         view.setBackgroundColor(OSMAT_MINT_BG_COLOR)
         view.isVerticalScrollBarEnabled = false
         view.isHorizontalScrollBarEnabled = false
@@ -449,6 +483,7 @@ class MainActivity : FragmentActivity() {
 
             override fun onPageStarted(wv: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(wv, url, favicon)
+                dictation.cancel()
                 currentMainFrameUrl = url
             }
 
@@ -521,6 +556,7 @@ class MainActivity : FragmentActivity() {
             if (isFinishing || isDestroyed) return@runOnUiThread
             if (recreate) {
                 val container = rootContainer ?: return@runOnUiThread
+                dictation.cancel()
                 webView?.apply {
                     runCatching { removeJavascriptInterface(BRIDGE_NAME); stopLoading() }
                     runCatching { container.removeView(this) }

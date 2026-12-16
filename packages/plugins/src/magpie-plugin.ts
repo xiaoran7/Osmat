@@ -1,3 +1,4 @@
+import { REASONING_EFFORTS, readReasoningEfforts } from '@osmat/protocol';
 import type {
   MagpieRouteHop,
   MagpieRouteTelemetry,
@@ -5,7 +6,6 @@ import type {
   ModelDescriptor,
   ModelPricePerMillion,
   OsmatPluginManifest,
-  ReasoningEffort,
   WireProtocol,
 } from '@osmat/protocol';
 
@@ -14,7 +14,9 @@ export interface RawMagpieModel {
   display_name?: string;
   owned_by?: string;
   reasoning?: boolean;
-  supported_reasoning_levels?: Array<{ effort: string }>;
+  supported_reasoning_levels?: Array<string | { effort: string }>;
+  supportedReasoningEfforts?: Array<string | { reasoningEffort: string }>;
+  supportedEfforts?: string[];
   context_window?: number;
   max_output_tokens?: number;
   native_endpoints?: string[];
@@ -32,7 +34,6 @@ export interface RawMagpieModel {
   };
 }
 
-const VALID_EFFORTS = new Set<ReasoningEffort>(['none', 'low', 'medium', 'high', 'xhigh']);
 const VALID_INPUT_MODALITIES = new Set<'text' | 'image' | 'pdf' | 'audio'>(['text', 'image', 'pdf', 'audio']);
 const VALID_OUTPUT_MODALITIES = new Set<'text' | 'image'>(['text', 'image']);
 
@@ -60,20 +61,6 @@ function resolveWireProtocol(endpoints: string[] | undefined, provider: string, 
   if (provider === 'anthropic') return 'anthropic-messages';
   if (provider === 'google' || provider === 'gemini') return 'gemini-generate-content';
   return 'openai-completions';
-}
-
-function normalizeEfforts(raw: RawMagpieModel): ReasoningEffort[] {
-  const collected: ReasoningEffort[] = [];
-  for (const item of raw.supported_reasoning_levels ?? []) {
-    const normalized = item.effort.toLowerCase() as ReasoningEffort;
-    if (VALID_EFFORTS.has(normalized) && !collected.includes(normalized)) {
-      collected.push(normalized);
-    }
-  }
-  if (collected.length === 0) {
-    return raw.reasoning ? ['low', 'medium', 'high'] : ['none'];
-  }
-  return collected;
 }
 
 function normalizePrice(rawPrice: RawMagpieModel['magpie_price']): ModelPricePerMillion | undefined {
@@ -136,7 +123,8 @@ export function classifyMagpieModel(
   }
 
   // Signal 2: Reasoning capability & effort ceiling
-  const supportedEfforts = normalizeEfforts(raw);
+  const declared = readReasoningEfforts(raw)?.map(level => level.toLowerCase());
+  const supportedEfforts = REASONING_EFFORTS.filter(level => declared?.includes(level));
   const reasoning = Boolean(
     raw.reasoning || supportedEfforts.some((effort) => effort !== 'none'),
   );

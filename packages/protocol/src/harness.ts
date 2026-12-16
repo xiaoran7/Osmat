@@ -4,13 +4,19 @@ import type { WireImageAttachment, WireThinkingBlock, WireToolCall } from './m1.
 /**
  * Adaptive Harness modes uniting Pi's Sovereign Minimalism with OMO's Heavy Guardrails & DAG.
  */
-export type HarnessMode =
-  | 'auto'           // Adaptive Router picks mode from (ModelCapabilityTier x TaskProfile)
-  | 'pi-sovereign'   // Frontier minimal prompt, 4 core tools + model self-compaction (`context_checkpoint`)
-  | 'omo-guarded'    // Weak/fast model stabilization: lean prompt + Hashline + Read-Lock + Circuit Breaker + Receipt
-  | 'omo-dag';       // Complex multi-stage orchestration: Planner + Category Workers + Frontier DAG + Receipt Gate
+export const HARNESS_MODES = [
+  'auto',           // Adaptive Router picks mode from (ModelCapabilityTier x TaskProfile)
+  'pi-sovereign',   // Frontier minimal prompt, 4 core tools + model self-compaction (`context_checkpoint`)
+  'omo-guarded',    // Weak/fast model stabilization: lean prompt + Hashline + Read-Lock + Circuit Breaker + Receipt
+  'omo-dag',        // Complex multi-stage orchestration: Planner + Category Workers + Frontier DAG + Receipt Gate
+] as const;
 
+export type HarnessMode = (typeof HARNESS_MODES)[number];
 export type ResolvedHarnessMode = Exclude<HarnessMode, 'auto'>;
+
+export function isHarnessMode(value: unknown): value is HarnessMode {
+  return HARNESS_MODES.some(mode => mode === value);
+}
 
 export type TaskCategory =
   | 'quick'

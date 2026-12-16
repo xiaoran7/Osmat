@@ -5,7 +5,7 @@
  * - Single unified frameless header with drag support & Windows 11 caption controls on desktop.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
 import type { OsmatUiPreferences } from '../state/uiPreferences';
@@ -30,8 +30,9 @@ import {
   IconShieldKey,
   IconSpark,
 } from './Icons';
-import { registerOverlayBackHandler, type OsmatThemeMode } from './Primitives';
+import { consumeTopOverlayBack, registerOverlayBackHandler, type OsmatThemeMode } from './Primitives';
 import { SettingsAppearanceSection } from './SettingsAppearanceSection';
+import { clientVersion } from '../lib/clientRelease';
 import { SettingsChatPanel, SettingsNotificationsPanel } from './SettingsChatAndNotifPanels';
 import { SettingsConnectionPanel } from './SettingsConnectionPanel';
 import { SettingsPluginsPanel, SettingsSystemPanel, type PluginSubView } from './SettingsPluginsAndSystemPanels';
@@ -103,6 +104,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const [connSubTarget, setConnSubTarget] = useState<{ view?: 'root' | 'model' | 'agenthub' | 'gateway'; seq: number }>({ seq: 0 });
   const [mobileDrillOpen, setMobileDrillOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const searchOrigin = useRef('');
   const [headerScrolled, setHeaderScrolled] = useState<boolean>(false);
   const pageRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -127,6 +129,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
       setPluginSubTarget({ seq: 0 });
       setUsageView('root');
       setSearchQuery('');
+      searchOrigin.current = '';
       setMobileDrillOpen(false);
       setHeaderScrolled(false);
       const restoreTarget = prevFocusRef.current;
@@ -165,18 +168,24 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
   }, []);
-  const goBack = () => {
-    if (usageDetail) navigateUsage('root');
+  const back = useRef<() => void>(() => {});
+  back.current = () => {
+    if (searchQuery) setSearchQuery('');
+    else if (usageDetail) navigateUsage('root');
+    else if (searchOrigin.current) {
+      setSearchQuery(searchOrigin.current);
+      searchOrigin.current = '';
+      setMobileDrillOpen(false);
+    }
     else if (isMobile && mobileDrillOpen) setMobileDrillOpen(false);
     else store.setSettingsOpen(false);
   };
-  useEffect(() => {
-    if (isOpen && usageDetail) return registerOverlayBackHandler(() => navigateUsage('root'));
-    if (!isOpen || !isMobile || !mobileDrillOpen) return;
-    return registerOverlayBackHandler(() => setMobileDrillOpen(false));
-  }, [isMobile, isOpen, mobileDrillOpen, navigateUsage, usageDetail]);
+  useLayoutEffect(() => {
+    if (isOpen) return registerOverlayBackHandler(() => back.current());
+  }, [isOpen]);
 
   const handleSelectCategory = useCallback((id: SettingsCategoryId) => {
+    searchOrigin.current = searchQuery;
     setActiveCategory(id);
     setConnSubTarget({ seq: 0 });
     setPluginSubTarget({ seq: 0 });
@@ -185,7 +194,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     if (isMobile) setMobileDrillOpen(true);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
-  }, [isMobile]);
+  }, [isMobile, searchQuery]);
 
   const handleScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
     const next = e.currentTarget.scrollTop > 8;
@@ -252,11 +261,11 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
         label: showMobileOnly
           ? (isEn ? 'Device & About' : '设备与关于')
           : (isEn ? 'Desktop & About' : '桌面与关于'),
-        summary: `v${store.serverVersion || '2.8.5'}`,
+        summary: `v${clientVersion}`,
         icon: <IconMonitor size={16} />,
         keywords: showMobileOnly
-          ? 'device 设备 version 版本 reset 重置 android shizuku termux 保活'
-          : 'desktop 桌面 tray 托盘 zoom 缩放 version 版本 reset 重置 自启',
+          ? 'device 设备 version 版本 update 检查更新 reset 重置 android shizuku termux 保活'
+          : 'desktop 桌面 tray 托盘 zoom 缩放 version 版本 update 检查更新 reset 重置 自启',
       },
     ],
     [agentHub?.configured, isEn, localizedConn, onlineRunnersCount, prefs.notifications.ntfyEnabled, prefs.surfaceStyle, showMobileOnly, store.serverVersion, store.settings.hasAgentHubAuth, t],
@@ -378,8 +387,8 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             <button
               type="button"
               className="remote-icon-btn"
-              aria-label={usageDetail ? (isEn ? 'Back to usage' : '返回用量统计') : isMobile && mobileDrillOpen ? (isEn ? 'Back to settings' : '返回设置分类') : (isEn ? 'Back to chat' : '返回对话')}
-              onClick={goBack}
+              aria-label={usageDetail ? (isEn ? 'Back to usage' : '返回用量统计') : (isEn ? 'Back' : '返回上一级')}
+              onClick={consumeTopOverlayBack}
             >
               <IconArrowLeft size={18} />
             </button>

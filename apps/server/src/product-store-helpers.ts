@@ -5,6 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
+import { isReasoningEffort } from '@osmat/protocol';
 import type {
   ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision,
@@ -88,14 +89,14 @@ export interface ProductStoreOptions {
 export type CreateSessionInput = Partial<Pick<
   PersistentChatSession,
   'sessionId' | 'title' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
-  | 'modelId' | 'harnessMode' | 'executionPlane'
+  | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane'
   | 'pinned' | 'archived' | 'entries' | 'todos' | 'parentSessionId' | 'branchedFromEntryId'
 >>;
 
 export type UpdateSessionPatch = Partial<Pick<
   PersistentChatSession,
   'title' | 'pinned' | 'archived' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
-  | 'modelId' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'
+  | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'
 >>;
 
 export type PersistentChatSessionSummary = PersistentChatSession & {
@@ -172,6 +173,7 @@ export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow
     ...(s.workspacePath ? { workspacePath: s.workspacePath } : {}),
     agentId: s.agentId ?? 'osmat',
     strengthProfile: s.strengthProfile ?? 'auto',
+    effort: s.effort ?? '',
     modelId: s.modelId,
     harnessMode: s.harnessMode,
     executionPlane: s.executionPlane,
@@ -201,6 +203,7 @@ export function summaryRowToSession(
     ...(meta.workspacePath ? { workspacePath: meta.workspacePath } : {}),
     agentId: meta.agentId,
     strengthProfile: meta.strengthProfile,
+    effort: meta.effort,
     modelId: meta.modelId,
     harnessMode: meta.harnessMode,
     executionPlane: meta.executionPlane,
@@ -305,7 +308,7 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
     defaultSettings: {
       startInstruction: '',
       defaultModelId: '',
-      defaultHarnessMode: 'auto',
+      defaultHarnessMode: 'pi-sovereign',
       defaultExecutionPlane: 'hybrid-auto',
       upstreamBaseUrl: defaultUpstreamBaseUrl,
       upstreamApiKey: stripCredentialCrLf(process.env.MAGPIE_API_KEY ?? ''),
@@ -390,6 +393,7 @@ export function buildNewSessionRecord(
     ...(cleanWsPath ? { workspacePath: resolve(cleanWsPath) } : {}),
     agentId: input.agentId?.trim() || 'osmat',
     strengthProfile: input.strengthProfile && VALID_STRENGTH_PROFILES.has(input.strengthProfile) ? input.strengthProfile : 'auto',
+    effort: isReasoningEffort(input.effort) ? input.effort : '',
     modelId: input.modelId?.trim() || defaults.settings.defaultModelId,
     harnessMode: input.harnessMode && VALID_MODES.has(input.harnessMode) ? input.harnessMode : defaults.settings.defaultHarnessMode,
     executionPlane: input.executionPlane && VALID_PLANES.has(input.executionPlane) ? input.executionPlane : defaults.settings.defaultExecutionPlane,
@@ -444,6 +448,9 @@ export function applySessionMetaPatch(
   if (typeof patch.modelId === 'string' && patch.modelId.trim() && patch.modelId.trim() !== meta.modelId) {
     meta.modelId = patch.modelId.trim(); invalidateCache = true; changed = true;
   }
+  if ((patch.effort === '' || isReasoningEffort(patch.effort)) && patch.effort !== meta.effort) {
+    meta.effort = patch.effort; changed = true;
+  }
   if (patch.harnessMode && VALID_MODES.has(patch.harnessMode) && patch.harnessMode !== meta.harnessMode) {
     meta.harnessMode = patch.harnessMode; invalidateCache = true; changed = true;
   }
@@ -477,7 +484,7 @@ export function applySessionMetaPatch(
       hot.workspaceLabel = meta.workspaceLabel;
       if (meta.workspacePath) hot.workspacePath = meta.workspacePath;
       else delete hot.workspacePath;
-      hot.agentId = meta.agentId; hot.strengthProfile = meta.strengthProfile;
+      hot.agentId = meta.agentId; hot.strengthProfile = meta.strengthProfile; hot.effort = meta.effort;
       hot.modelId = meta.modelId; hot.harnessMode = meta.harnessMode;
       hot.executionPlane = meta.executionPlane; hot.todos = meta.todos;
       if (meta.activeLeafId !== undefined) hot.activeLeafId = meta.activeLeafId;

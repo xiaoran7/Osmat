@@ -7,11 +7,9 @@
 @import "@xiaoran7/agenthub-remote-core/styles/primitives.css";
 
 .turn-duration {
-  display: block;
-  color: var(--remote-secondary);
+  color: var(--remote-muted);
   font-size: 0.8125rem;
   line-height: 1.5;
-  margin-bottom: 6px;
 }
 .remote-timeline-bottom-cushion {
   flex: 0 0 auto;

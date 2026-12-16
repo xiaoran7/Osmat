@@ -23,6 +23,7 @@ import {
   IconTerminal,
 } from './Icons';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
+import { toolPreview } from './ToolActivitySummary';
 
 export type { ParsedDiffStats };
 
@@ -182,6 +183,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   const totalAdded = allDiffs.reduce((acc, d) => acc + d.added, 0);
   const totalRemoved = allDiffs.reduce((acc, d) => acc + d.removed, 0);
   const cleanDetail = detail || (diffStats && diffStats.filePath !== 'file' ? diffStats.filePath : '');
+  const preview = compact ? toolPreview(label, cleanDetail) : cleanDetail;
   const status = item.status ?? 'completed';
   const statusLabel =
     status === 'running'
@@ -190,18 +192,19 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
         ? (isEn ? 'Failed' : '失败')
         : (isEn ? 'Done' : '已完成');
 
-  const hasBody = Boolean(
-    diffStats ||
-      (item.command && !isRedactedPathOnly(item.command)) ||
-      item.output?.trim() ||
-      item.description?.trim(),
-  );
+  const command = !isRedactedPathOnly(item.command) ? item.command : undefined;
+  const description = !diffStats && !isRedactedPathOnly(item.description) && item.description !== command ? item.description : undefined;
+  const fullDetail = !diffStats && preview !== cleanDetail && cleanDetail !== command && cleanDetail !== description ? cleanDetail : '';
+  const hasBody = Boolean(diffStats || fullDetail || command || item.output?.trim() || description);
 
   const handleCopyOutput = async () => {
     const payload = [
-      item.command,
+      command,
+      fullDetail,
+      description,
       item.output,
       diffSource === 'text' ? item.text : '',
+      diffSource === 'diff' || diffSource === 'rawInput' ? allDiffs.map(diff => diff.patch).join('\n') : '',
     ].filter(Boolean).join('\n\n');
     if (!payload) return;
     try {
@@ -221,7 +224,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
       >
         <span className="ah-tool-icon" aria-hidden="true">{resolveToolIcon(label)}</span>
         <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{displayLabel}</span>
-        {cleanDetail ? <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{cleanDetail}</span> : null}
+        {cleanDetail ? <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{preview}</span> : null}
         {allDiffs.length > 0 ? (
           <span className="ah-diff-stat-pair tabular">
             {totalAdded > 0 ? <span className="ah-diff-add">+{totalAdded}</span> : null}
@@ -248,8 +251,8 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
         <div className="ah-tool-body">
           {allDiffs.length > 0 ? (
             <>
-              {diffSource !== 'command' && item.command && !isRedactedPathOnly(item.command) ? (
-                <pre className="ah-code-pre mono">$ {item.command}</pre>
+              {diffSource !== 'command' && command ? (
+                <pre className="ah-code-pre mono">$ {command}</pre>
               ) : null}
               {allDiffs.length === 1 ? (
                 <UnifiedDiffViewer
@@ -284,12 +287,9 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
             </>
           ) : (
             <>
-              {item.command && !isRedactedPathOnly(item.command) ? (
-                <pre className="ah-code-pre mono">$ {item.command}</pre>
-              ) : null}
-              {item.description && !isRedactedPathOnly(item.description) && item.description !== detail ? (
-                <p className="ah-tool-desc-copy">{item.description}</p>
-              ) : null}
+              {command && <pre className="ah-code-pre mono">$ {command}</pre>}
+              {fullDetail && <p className="ah-tool-desc-copy">{fullDetail}</p>}
+              {description && <p className="ah-tool-desc-copy">{description}</p>}
             </>
           )}
 

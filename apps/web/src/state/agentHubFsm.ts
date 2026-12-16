@@ -6,8 +6,9 @@
  * live title-preserving binding updates.
  * Author: Tanner
  */
-import { extractCommandAttachmentImages } from '@xiaoran7/agenthub-remote-core/fold';
+import { extractCommandAttachmentImages, type RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import { codexDisplayItem } from '../lib/codexTranscript';
+import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import {
   formatRemoteErrorCode,
@@ -77,6 +78,7 @@ export interface OptimisticRemotePrompt {
   retryCommand?: { hostGeneration: string; command: Record<string, unknown> };
   errorMessage?: string;
   acquireControl?: boolean;
+  expectedTurnId?: string;
   permissionMode?: ComposerPermission;
   model?: string;
   effort?: string;
@@ -222,6 +224,30 @@ export function remoteUserKey(item: RemoteTranscriptItem): string {
   return item.turnId ? `user:${item.turnId}` : item.id;
 }
 
+function promptWithReceipt(item: OptimisticRemotePrompt, receipt: NonNullable<RemoteCommandRecord['receipt']>): OptimisticRemotePrompt {
+  if (receipt.status === 'accepted') {
+    const turnId = receipt.result?.turn?.id ?? item.turnId;
+    return item.status === 'sent' && item.turnId === turnId ? item : {
+      ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: undefined,
+    };
+  }
+  if (!['failed', 'rejected', 'indeterminate'].includes(receipt.status)) return item;
+  const errorCode = receipt.status === 'indeterminate' ? 'indeterminate' : receipt.code ?? undefined;
+  if (item.status === 'failed' && item.errorCode === errorCode) return item;
+  return { ...item, status: 'failed', errorCode, retryCommand: undefined,
+    errorMessage: formatRemoteErrorCode(errorCode, '远端工作站拒绝了消息') };
+}
+
+export function applyPromptReceipt(
+  prompts: OptimisticRemotePrompt[], runnerId: string, receipt: RemoteEvent['payload']['receipt'],
+): OptimisticRemotePrompt[] {
+  if (!receipt?.client_cmd_id) return prompts;
+  const target = prompts.find(item => item.runnerId === runnerId && item.clientCmdId === receipt.client_cmd_id);
+  if (!target) return prompts;
+  const updated = promptWithReceipt(target, receipt);
+  return updated === target ? prompts : prompts.map(item => item === target ? updated : item);
+}
+
 function resolveReconciledOptimisticIds(
   canonical: ReadonlyArray<RemoteTranscriptItem>,
   scoped: ReadonlyArray<OptimisticRemotePrompt>,
@@ -234,17 +260,17 @@ function resolveReconciledOptimisticIds(
 
   const claimedCanonicalUserSlots = new Set<number>();
   for (const opt of scoped) {
-    if (opt.status === 'failed' && opt.errorCode !== 'command_outcome_unknown') continue;
+    if (opt.status === 'failed' && opt.errorCode !== 'command_outcome_unknown' && opt.errorCode !== 'indeterminate') continue;
     const normOpt = normalizeOptimisticMatchText(opt.rawText ?? opt.text);
     const receipt = opt.clientCmdId ? commands?.find(({ command }) => command.client_cmd_id === opt.clientCmdId)?.receipt : null;
     const turnId = receipt?.status === 'accepted' ? receipt.result?.turn?.id ?? opt.turnId : opt.turnId;
     let matchedSlot = canonicalUsers.findIndex((user, index) =>
       !claimedCanonicalUserSlots.has(index) && (user.id === opt.clientCmdId ||
-        Boolean(turnId && remoteUserKey(user) === `user:${turnId}`)));
+        Boolean(!opt.expectedTurnId && turnId && remoteUserKey(user) === `user:${turnId}`)));
     if (matchedSlot < 0 && normOpt) {
       matchedSlot = canonicalUsers.findIndex((user, index) =>
-        !opt.priorUserKeys?.has(remoteUserKey(user)) && !claimedCanonicalUserSlots.has(index) &&
-        !(turnId && (user.turnId || user.id.startsWith('user:'))) &&
+        !opt.priorUserKeys?.has(opt.expectedTurnId ? user.id : remoteUserKey(user)) && !claimedCanonicalUserSlots.has(index) &&
+        (opt.expectedTurnId ? !user.turnId || user.turnId === opt.expectedTurnId : !(turnId && (user.turnId || user.id.startsWith('user:')))) &&
         normalizeOptimisticMatchText(codexDisplayItem(user).text) === normOpt);
     }
     if (matchedSlot >= 0) {
@@ -262,22 +288,18 @@ export function pruneReconciledOptimisticPrompts(
   hubSessionId: string,
   commands?: ReadonlyArray<RemoteCommandRecord>,
 ): OptimisticRemotePrompt[] {
-  const failures = commands?.filter(({ receipt }) => receipt?.status === 'rejected' || receipt?.status === 'failed');
-  const updated = failures?.length ? optimisticList.map((item) => {
-    if (item.runnerId !== runnerId || item.hubSessionId !== hubSessionId || !item.clientCmdId ||
-        (item.status === 'failed' && item.errorCode !== 'command_outcome_unknown')) return item;
-    const failure = failures.find(({ command }) => command.client_cmd_id === item.clientCmdId);
-    if (!failure) return item;
-    const errorCode = failure.receipt?.code ?? undefined;
-    return { ...item, status: 'failed' as const, errorCode, retryCommand: undefined,
-      errorMessage: formatRemoteErrorCode(errorCode, '远端工作站拒绝了消息') };
+  const updated = commands?.length ? optimisticList.map(item => {
+    if (item.runnerId !== runnerId || item.hubSessionId !== hubSessionId || !item.clientCmdId) return item;
+    const receipt = commands?.find(({ command }) => command.client_cmd_id === item.clientCmdId)?.receipt;
+    return receipt ? promptWithReceipt(item, receipt) : item;
   }) : optimisticList;
   const scoped = updated.filter(
     (item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId,
   );
   if (scoped.length === 0) return optimisticList as OptimisticRemotePrompt[];
   const reconciled = resolveReconciledOptimisticIds(canonical, scoped, commands);
-  if (reconciled.size === 0) return updated as OptimisticRemotePrompt[];
+  if (reconciled.size === 0) return (updated.every((item, index) => item === optimisticList[index])
+    ? optimisticList : updated) as OptimisticRemotePrompt[];
   const pending = new Set(commands?.filter(command => !command.receipt).map(({ command }) => command.client_cmd_id));
   return updated.filter(item => !reconciled.has(item.id) || (item.clientCmdId && pending.has(item.clientCmdId)));
 }
@@ -448,7 +470,6 @@ export function applyGlobalStreamFrameToInterventions(
   if (kind === 'approval_requested' && native.approval && typeof native.approval === 'object') {
     const parsed = parseRawApproval(native.approval as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
-      onWarnHaptic();
       setApprovals((prev) => ({ ...prev, [parsed.approvalId]: parsed }));
     }
   } else if (kind === 'approval_resolved' && typeof native.approval_id === 'string') {
@@ -545,7 +566,7 @@ export function applyBindingUpdatesToSessions(
     const idx = list.findIndex((s) => s.runnerId === upd.runnerId && s.hubSessionId === hubSid);
     const runner = runners.find((r) => r.id === upd.runnerId);
     const nextWs = upd.binding.workspace_path || '';
-    const nextExec = upd.binding.execution_state || 'idle';
+    const nextExec = upd.binding.execution_state || 'unknown';
     const nextCtrl = Boolean(upd.binding.control_connected);
     const rawHostGen = (upd.binding as unknown as { host_generation?: string }).host_generation;
     if (rawHostGen && runner?.hostGeneration && rawHostGen !== runner.hostGeneration) continue;
@@ -583,7 +604,7 @@ export function applyBindingUpdatesToSessions(
     const nextAgent = upd.provider || cur.agent;
     const nextTitle = incomingTitle || cur.title;
     const resolvedProviderSid = nextProviderSid || cur.providerSessionId;
-    const resolvedExec = nextExec === 'unknown' && nextHostGen === cur.hostGeneration &&
+    const resolvedExec = nextExec === 'unknown' && nextTurnId && nextTurnId === cur.currentTurnId && nextHostGen === cur.hostGeneration &&
       cur.executionState !== 'releasing_control' ? cur.executionState : nextExec;
     const stateChanged = cur.executionState !== resolvedExec || (cur.currentTurnId ?? null) !== nextTurnId
       || cur.controlConnected !== nextCtrl || cur.hostGeneration !== nextHostGen;
@@ -625,9 +646,14 @@ export function mergeGlobalPendingApprovals(
   activePendingApprovals: ReadonlyArray<RemotePendingApproval>,
   sessionTitleMap: ReadonlyMap<string, string>,
   commands: readonly RemoteCommandRecord[] = [],
+  sessions: readonly RemoteSessionInfo[] = [],
 ): GlobalRemoteApproval[] {
   const merged = new Map<string, GlobalRemoteApproval>();
   for (const app of Object.values(globalApprovals)) {
+    const session = sessions.find(item => item.runnerId === app.runnerId && item.hubSessionId === app.hubSessionId);
+    if (session && ((session.currentTurnId && app.turnId && session.currentTurnId !== app.turnId) ||
+      (session.hostGeneration && app.hostGeneration && session.hostGeneration !== app.hostGeneration) ||
+      isTerminalExecutionState(session.executionState) || session.executionState === 'idle')) continue;
     merged.set(app.approvalId, {
       ...app,
       sessionTitle: sessionTitleMap.get(`${app.runnerId}::${app.hubSessionId}`),
@@ -635,17 +661,18 @@ export function mergeGlobalPendingApprovals(
   }
   if (activeTarget) {
     for (const app of activePendingApprovals) {
-      merged.set(app.approvalId, {
-        ...app,
-        runnerId: activeTarget.runnerId,
-        sessionTitle: sessionTitleMap.get(`${activeTarget.runnerId}::${app.hubSessionId}`),
-      });
+      const live = merged.get(app.approvalId);
+      if (live && live.runnerId === activeTarget.runnerId && live.hubSessionId === app.hubSessionId &&
+          live.turnId === app.turnId && live.hostGeneration === app.hostGeneration) {
+        merged.set(app.approvalId, { ...app, ...live });
+      }
     }
     for (const { command, receipt } of commands) {
       const action = command.command;
       if (action.action !== 'resolve_approval' || command.hub_session_id !== activeTarget.hubSessionId) continue;
       const app = merged.get(action.approval_id);
-      if (!app || app.runnerId !== activeTarget.runnerId || app.hubSessionId !== command.hub_session_id) continue;
+      if (!app || app.runnerId !== activeTarget.runnerId || app.hubSessionId !== command.hub_session_id ||
+        (command.host_generation && app.hostGeneration && command.host_generation !== app.hostGeneration)) continue;
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
         merged.delete(app.approvalId);
       } else {

@@ -13,7 +13,7 @@ import {
   type ParsedDiffStats,
 } from '../lib/universalDiffParser';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
-import { AgentHubToolCard } from './AgentHubToolCard';
+import { AgentHubToolCard, formatCleanToolHeader } from './AgentHubToolCard';
 import { IconFileText } from './Icons';
 import { ToolActivitySummary } from './ToolActivitySummary';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
@@ -120,7 +120,10 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   return (
     <div className={`ah-activity-unified${expanded ? ' is-open' : ''}`}>
       <ToolActivitySummary
-        steps={toolEntries.map(({ item }) => ({ name: item.title?.split(':', 1)[0]?.trim() ?? '', status: item.status }))}
+        steps={toolEntries.map(({ item }) => {
+          const { label, detail } = formatCleanToolHeader(item);
+          return { name: label, detail, status: item.status };
+        })}
         expanded={expanded} isEn={isEn} onToggle={handleToggleMain}
       />
 

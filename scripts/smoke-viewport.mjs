@@ -8,7 +8,7 @@
  *   1. Zero uncaught page errors
  *   2. Zero horizontal page overflow (`scrollWidth <= innerWidth + 1`)
  *   3. Header buttons stay in-viewport, non-zero, and unoccluded (`elementFromPoint`)
- *   4. Sidebar `Osmat | AgentHub` switcher fits cleanly inside its track without overflow
+ *   4. Unified conversation list and agent picker are reachable without choosing a workspace
  *   5. Composer & Send button stay in-viewport and unoccluded
  *   6. Mobile workspace picker opens as `.is-mobile-sheet` below header and inside viewport
  *   7. Real seeded conversation renders minimalist assistant message, merged thinking/tools & WCAG-safe text
@@ -200,7 +200,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, sessionId);
     }
 
-    // Seed theme + acrylic glass default preferences before React boots
+    // Start with the selected theme and fresh appearance preferences.
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `
         localStorage.setItem('osmat-theme', ${JSON.stringify(spec.theme)});
@@ -221,16 +221,16 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       failures.push(`[${spec.name}] App failed to mount header & composer within 6s.`);
       return;
     }
-    await delay(500);
-
     // Dismiss optional first-run local-integration discovery modal if auto-opened
-    await cdp.eval(sessionId, `(() => {
-      for (const dlg of document.querySelectorAll('dialog[open]')) {
-        const closeBtn = dlg.querySelector('button[aria-label*="关闭"], button[aria-label*="Close"], .btn-subtle, .remote-icon-btn');
-        if (closeBtn) closeBtn.click();
-        else if (typeof dlg.close === 'function') dlg.close();
+    await cdp.eval(sessionId, `(async () => {
+      const discovery = '/v1/local-integrations/discover';
+      for (let attempt = 0; attempt < 45; attempt++) {
+        if (performance.getEntriesByType('resource').some(entry => entry.name.endsWith(discovery))) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
       }
-      return true;
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      document.querySelector('dialog.local-int-dialog[open] .remote-search-clear')?.click();
     })()`);
     await delay(180);
 
@@ -265,9 +265,12 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       const theme = document.documentElement.dataset.theme || 'light';
       const glassActive = document.documentElement.dataset.glassActive || 'false';
       const bodyColor = getComputedStyle(document.body).color;
-      return { overflowX, headerIssues, composerClipped, sendOk, theme, glassActive, bodyColor, headerBottom: headerRect ? Math.round(headerRect.bottom) : 0 };
+      const solid = document.documentElement.dataset.surface === 'solid' && glassActive === 'false' &&
+        document.documentElement.dataset.backdropKind === 'none' && !document.querySelector('.osmat-dynamic-backdrop');
+      return { overflowX, headerIssues, composerClipped, sendOk, theme, glassActive, solid, bodyColor, headerBottom: headerRect ? Math.round(headerRect.bottom) : 0 };
     })()`);
 
+    if (!audit.solid) failures.push(`[${spec.name}] Expected a solid theme without wallpaper on first launch`);
     if (audit.overflowX > 1) failures.push(`[${spec.name}] Horizontal overflow: +${audit.overflowX}px`);
     if (audit.headerIssues.length > 0) failures.push(`[${spec.name}] Header button issues: ${audit.headerIssues.join(', ')}`);
     if (audit.composerClipped) failures.push(`[${spec.name}] Composer clipped outside viewport`);
@@ -353,7 +356,8 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       permission.click();
       await wait();
       const modes = document.querySelectorAll('[data-composer-popover="permission"] .composer-tier-option');
-      const permissionsOk = modes.length === 2 && modes[0].getAttribute('aria-pressed') === 'true';
+      const selected = Array.from(modes).filter(mode => mode.getAttribute('aria-pressed') === 'true');
+      const permissionsOk = modes.length === 2 && selected.length === 1 && selected[0].dataset.permission === 'bypassPermissions';
       permission.click();
       await wait();
       const input = form.querySelector(mobile ? 'input[accept="image/*"]' : 'input[type=file]');
@@ -371,6 +375,19 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       const thumbnails = Array.from(form.querySelectorAll('.composer-image-thumbnail'));
       const top = thumbnails[0]?.getBoundingClientRect().top;
       const singleRow = thumbnails.length === 4 && thumbnails.every(tile => tile.getBoundingClientRect().top === top);
+      const ring = form.querySelector('.ctx-ring-btn')?.getBoundingClientRect();
+      const send = form.querySelector('.remote-send-btn').getBoundingClientRect();
+      const add = form.querySelector('.is-add-plus').getBoundingClientRect();
+      const card = form.getBoundingClientRect();
+      const textarea = form.querySelector('textarea');
+      const field = textarea.getBoundingClientRect();
+      const style = getComputedStyle(textarea);
+      const firstLine = field.top + parseFloat(style.paddingTop) + parseFloat(style.lineHeight) / 2;
+      const center = rect => rect.left + rect.width / 2;
+      const aligned = ring && Math.abs(center(ring) - center(send)) <= 1 &&
+        Math.abs(ring.top + ring.height / 2 - firstLine) <= 1 &&
+        Math.abs(center(add) - card.left - (card.right - center(send))) <= 1 &&
+        field.right <= ring.left && thumbnails.every(tile => tile.getBoundingClientRect().bottom <= ring.top);
       const showsName = form.innerText.includes('preview-0.png');
       thumbnails[0]?.querySelector('.ah-msg-image-btn')?.click();
       await wait();
@@ -381,8 +398,9 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       thumbnails[0]?.querySelector('.composer-image-remove')?.click();
       await wait();
       const removed = form.querySelectorAll('.composer-image-thumbnail').length === 3 && !form.querySelector('.ah-image-lightbox[open]');
-      return { singleRow, showsName, previewed, removed, pickersOk, permissionsOk };
+      return { singleRow, aligned, showsName, previewed, removed, pickersOk, permissionsOk };
     })()`);
+    if (!attachmentAudit.aligned) failures.push(`[${spec.name}] Composer controls misaligned or overlapping attachments`);
     if (!attachmentAudit.singleRow || attachmentAudit.showsName || !attachmentAudit.previewed || !attachmentAudit.removed ||
         !attachmentAudit.pickersOk || !attachmentAudit.permissionsOk) {
       failures.push(`[${spec.name}] Attachment tray failed: ${JSON.stringify(attachmentAudit)}`);
@@ -396,25 +414,24 @@ async function runScenario(cdp, baseUrl, spec, failures) {
     })()`);
     if (openedChat) await delay(260);
 
-    // Check 2a: Sidebar switcher (`Osmat | AgentHub`) fit inside its track
-    const switcherAudit = await cdp.eval(sessionId, `(() => {
-      const sw = document.querySelector('.stage-switcher.is-sidebar-switcher');
-      if (!sw) return { found: false };
-      const sr = sw.getBoundingClientRect();
-      if (sr.width === 0) return { found: false };
+    const sidebarIssues = await cdp.eval(sessionId, `(() => {
+      const sidebar = document.querySelector('#osmat-remote-sidebar');
+      const sr = sidebar.getBoundingClientRect();
       const issues = [];
-      for (const b of sw.querySelectorAll('.stage-switch-btn')) {
+      if (!sr.width || sidebar.querySelector('.is-sidebar-switcher')) issues.push('multiple or missing lists');
+      if (!document.querySelector('.is-remote-agent-trigger')) issues.push('agent picker missing');
+      for (const b of sidebar.querySelectorAll('.sidebar-new-chat-btn,.ah-sb-search-box,.ah-tree-row-main')) {
         const br = b.getBoundingClientRect();
         if (br.right > sr.right + 1.5 || br.left < sr.left - 1.5) issues.push('overflow:' + b.textContent.trim());
         if (br.height < 28) issues.push('short:' + Math.round(br.height));
       }
-      // Click seeded session so chat view mounts
-      const item = document.querySelector('.remote-session-main');
+      const item = sidebar.querySelector('.ah-tree-row-main');
       if (item) item.click();
-      return { found: true, issues, clickedSession: Boolean(item) };
+      else issues.push('seeded chat missing');
+      return issues;
     })()`);
-    if (switcherAudit.found && switcherAudit.issues.length > 0) {
-      failures.push(`[${spec.name}] Sidebar switcher issues: ${switcherAudit.issues.join(', ')}`);
+    if (sidebarIssues.length > 0) {
+      failures.push(`[${spec.name}] Sidebar issues: ${sidebarIssues.join(', ')}`);
     }
     await delay(350);
 
@@ -466,8 +483,66 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       writeFileSync(join(screenshotsDir, `${spec.name}.png`), Buffer.from(shot.data, 'base64'));
     }
 
+    const effort = await cdp.eval(sessionId, `(async () => {
+      const button = document.querySelector('.remote-composer-card .is-effort');
+      button.click();
+      await new Promise(requestAnimationFrame);
+      const menu = document.querySelector('[data-composer-popover="effort"]');
+      if (!menu) return 'missing';
+      await Promise.all(menu.getAnimations().map(animation => animation.finished));
+      const trigger = button.getBoundingClientRect();
+      const bounds = menu.getBoundingClientRect();
+      const left = Math.max(12, Math.min(trigger.left + (trigger.width - bounds.width) / 2, innerWidth - 12 - bounds.width));
+      button.click();
+      return bounds.width <= 272 && Math.abs(bounds.left - left) < 1.5 ? null : { left, actual: bounds.left, width: bounds.width };
+    })()`);
+    if (effort) failures.push('[' + spec.name + '] Effort picker placement: ' + JSON.stringify(effort));
+
     // Check 3: Mobile workspace picker opens as IME-safe bottom sheet below header
     if (spec.mobile) {
+      const misplaced = await cdp.eval(sessionId, `(async () => {
+        const root = document.documentElement.style;
+        const card = document.querySelector('.remote-composer-card');
+        const originalHeight = root.getPropertyValue('--vvh');
+        const originalInset = root.getPropertyValue('--osmat-safe-bottom');
+        const frame = () => new Promise(requestAnimationFrame);
+        const settle = async () => { await frame(); await frame(); await frame(); };
+        const issues = [];
+        try {
+          for (const [button, name] of [['is-effort','effort'], ['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context']]) {
+            root.setProperty('--vvh', Math.round(innerHeight * 0.65) + 'px');
+            const trigger = card.querySelector('.' + button);
+            trigger.click();
+            await settle();
+            const menu = document.querySelector('[data-composer-popover="' + name + '"]');
+            if (!menu) { issues.push(name + ' missing'); break; }
+            await Promise.all(menu.getAnimations().map(animation => animation.finished));
+            const gap = () => card.getBoundingClientRect().top - menu.getBoundingClientRect().bottom;
+            const initial = gap();
+            const top = card.getBoundingClientRect().top;
+            window.dispatchEvent(new Event('resize'));
+            visualViewport.dispatchEvent(new Event('resize'));
+            await settle();
+            const restored = gap();
+            const moved = card.getBoundingClientRect().top > top;
+            root.setProperty('--osmat-safe-bottom', '24px');
+            await settle();
+            const inset = gap();
+            if (!moved || [initial, restored, inset].some(value => Math.abs(value - 8) > 1.5)) {
+              issues.push({ name, moved, initial, restored, inset });
+            }
+            trigger.click();
+            root.setProperty('--osmat-safe-bottom', originalInset);
+            await settle();
+          }
+        } finally {
+          root.setProperty('--vvh', originalHeight);
+          root.setProperty('--osmat-safe-bottom', originalInset);
+        }
+        return issues;
+      })()`);
+      if (misplaced.length) failures.push('[' + spec.name + '] Composer menu drift: ' + JSON.stringify(misplaced));
+
       const wsAudit = await cdp.eval(sessionId, `(() => {
         const pill = document.querySelector('.composer-workspace-pill');
         if (!pill) return { skipped: true };
@@ -594,12 +669,12 @@ async function main() {
   const seeded = server.productStore.createSession({ title: '真视口冒烟会话' });
   const now = new Date().toISOString();
   server.productStore.appendSessionEntriesFast(seeded.sessionId, [
-    { id: 'e_user_1', kind: 'user', createdAt: now, content: '帮我核对下界面排版和工具折叠效果' },
+    { id: 'e_user_1', kind: 'user', timestamp: now, content: '帮我核对下界面排版和工具折叠效果' },
     { id: 'e_tool_1', kind: 'tool_result', timestamp: now, toolName: 'read_file', toolStatus: 'completed', content: 'ok' },
     {
       id: 'e_asst_1',
       kind: 'assistant',
-      createdAt: now,
+      timestamp: now,
       thinking: '先核查毛玻璃背景下的字体对比度和紧凑工具卡片边框。',
       content: '已完成检查：\n\n- 极简对话视图无冗余左竖线\n- 合并后的工具步骤与思考块保持紧凑折叠\n\n| 视口 | 结果 |\n| --- | --- |\n| 1440×900 | 通过 |\n| 390×844 | 通过 |',
     },

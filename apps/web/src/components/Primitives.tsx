@@ -272,19 +272,7 @@ export function BottomSheet({
 
   useEffect(() => {
     if (!open) return;
-    const unregisterBack = registerOverlayBackHandler(() => onCloseRef.current());
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      unregisterBack();
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
+    return registerOverlayBackHandler(() => onCloseRef.current());
   }, [open]);
 
   if (!open || typeof document === 'undefined') return null;
@@ -531,6 +519,8 @@ export function ModalDialog({
   children: ReactNode;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -544,14 +534,14 @@ export function ModalDialog({
     return registerOverlayBackHandler(() => {
       const dialog = dialogRef.current;
       if (dialog?.open) dialog.close();
-      else onClose();
+      else onCloseRef.current();
     });
-  }, [onClose, open]);
+  }, [open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    const handleClose = () => onClose();
+    const handleClose = () => onCloseRef.current();
     dialog.addEventListener('close', handleClose);
 
     let onPointerDown: ((event: PointerEvent) => void) | undefined;
@@ -585,7 +575,7 @@ export function ModalDialog({
       if (onPointerDown) dialog.removeEventListener('pointerdown', onPointerDown);
       if (onClick) dialog.removeEventListener('click', onClick);
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <dialog

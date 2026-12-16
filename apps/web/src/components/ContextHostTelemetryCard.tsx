@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import {
   fetchLocalDesktopSystemStatus,
   fetchRemoteRunnerSystemStatus,
@@ -101,9 +102,9 @@ export function buildHostTelemetryTargets(params: {
   if (canQueryLocalHost) {
     const runningLocal = matchedLocalRunner
       ? sessions.filter(
-          (s) => s.runnerId === matchedLocalRunner.id && s.online && /run|work|stream|think|exec/i.test(s.executionState),
+          (session) => session.runnerId === matchedLocalRunner.id && isRemoteSessionRunning(session),
         ).length
-      : sessions.filter((s) => s.online && /run|work|stream|think|exec/i.test(s.executionState)).length;
+      : sessions.filter(isRemoteSessionRunning).length;
     if (matchedLocalRunner) {
       list.push({
         deviceKey: matchedLocalRunner.id,
@@ -127,7 +128,7 @@ export function buildHostTelemetryTargets(params: {
   for (const r of runners) {
     if (matchedLocalRunner && r.id === matchedLocalRunner.id) continue;
     const runningCount = sessions.filter(
-      (s) => s.runnerId === r.id && s.online && /run|work|stream|think|exec/i.test(s.executionState),
+      (session) => session.runnerId === r.id && isRemoteSessionRunning(session),
     ).length;
     list.push({
       deviceKey: r.id,

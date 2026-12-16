@@ -28,6 +28,7 @@ class OsmatFirebaseMessagingService : FirebaseMessagingService() {
             data = message.data,
             fallbackTitle = message.notification?.title,
             fallbackBody = message.notification?.body,
+            sentAtMs = message.sentTime,
         )
     }
 

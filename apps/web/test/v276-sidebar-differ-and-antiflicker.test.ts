@@ -15,7 +15,133 @@ import {
   stabilizeTranscriptItems,
 } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
+import { remoteWorkState, syncAndroidWork } from '../src/state/useAppNotifications';
 import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
+
+describe('Android background work tracking', () => {
+  const session: RemoteSessionInfo = {
+    runnerId: 'pc', hubSessionId: 'one', title: 'First', agent: 'codex', workspacePath: '.',
+    online: true, controlConnected: true, executionState: 'running', currentTurnId: 'turn', hostGeneration: 'g',
+  };
+  const store: Parameters<typeof syncAndroidWork>[0] = {
+    configured: true, fromCache: false, sessions: [session], activeSession: session, activeItems: [], activePlanSteps: [],
+    runners: [{ id: 'pc', deviceName: 'Studio', online: true, hostGeneration: 'g', workspaces: [], workspaceLabels: {},
+      remoteFsSupported: false, candidates: [] }],
+  };
+
+  it('shows all running sessions in an enabled overlay without subscribing to extra notifications', () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const sessions = [session, { ...session, hubSessionId: 'other' }];
+    syncAndroidWork({ ...store, sessions }, new Map(), value => updates.push(JSON.parse(value)), true, false, true);
+    expect(updates.map(item => [item.hubSessionId, item.notifyOnFinish])).toEqual([['one', true], ['other', false]]);
+  });
+
+  it('only notifies for observed work and keeps its identity when changing chats', () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const tracked = new Map();
+    const other = { ...session, hubSessionId: 'other', currentTurnId: 'different' };
+    const sync = (sessions: RemoteSessionInfo[], activeSession: RemoteSessionInfo | null) =>
+      syncAndroidWork({ ...store, sessions, activeSession },
+        tracked, update => updates.push(JSON.parse(update)));
+    sync([session, other], session);
+    sync([session, other], null);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ start: true, turnId: 'turn', hubSessionId: 'one', state: 'running' });
+    sync([{ ...session, online: false }], null);
+    expect(updates.at(-1)).toMatchObject({ state: 'workstation_offline' });
+    const done = { ...session, executionState: 'idle', currentTurnId: null };
+    sync([done, other], other);
+    sync([done, other], other);
+    expect(updates.slice(2)).toMatchObject([
+      { state: 'idle', hubSessionId: 'one', turnId: 'turn' },
+      { state: 'running', hubSessionId: 'other', start: true },
+    ]);
+  });
+
+  it('does not interpret stale desktop flags, connection states or approvals as executing', () => {
+    for (const executionState of ['idle', 'completed', 'interrupted', 'cancelled', 'failed']) {
+      expect(remoteWorkState({ ...session, controlConnected: false, desktopActive: true, executionState })).toBe(executionState);
+    }
+    expect(remoteWorkState({ ...session, executionState: 'not_running' })).toBe('unknown');
+    expect(remoteWorkState({ ...session, executionState: 'waiting_approval' })).toBe('waiting');
+    expect(remoteWorkState({ ...session, executionState: 'awaiting_input' })).toBe('waiting_input');
+  });
+
+  it('shows a window around the live plan step and does not attach an old plan to a replacement turn', () => {
+    const tracked = new Map();
+    const updates: string[] = [];
+    const planned: typeof store = {
+      ...store, activeItems: [{ id: 'u', kind: 'user' as const, text: 'private', turnId: 'turn' }],
+      activePlanSteps: (['completed', 'completed', 'in_progress', 'pending', 'pending', 'pending'] as const).map((status, index) =>
+        ({ step: `Step ${index + 1}`, status })),
+    };
+    syncAndroidWork(planned, tracked, update => updates.push(update));
+    const first = JSON.parse(updates[0]!);
+    expect(first).toMatchObject({ deviceName: 'Studio', agent: 'Codex', step: 'Step 3', totalSteps: 6, completedSteps: 2 });
+    expect(first.steps).toMatchObject([{ label: 'Step 2' }, { label: 'Step 3', status: 'running' },
+      { label: 'Step 4' }, { label: 'Step 5' }]);
+    const next = { ...session, currentTurnId: 'next' };
+    syncAndroidWork({ ...planned, sessions: [next], activeSession: next }, tracked, update => updates.push(update));
+    expect(updates[1]).not.toContain('Step');
+  });
+
+  it('never sends tool arguments, unknown tool names or assistant text to the overlay and respects hidden tools', () => {
+    const tracked = new Map();
+    const updates: string[] = [];
+    const items: typeof store.activeItems = [
+      { id: 'old', turnId: 'old', kind: 'tool', text: '', title: 'read_file', status: 'running' },
+      { id: 'unknown', kind: 'tool', text: '', title: 'private', status: 'completed' },
+      { id: 'tool', kind: 'tool', text: 'private', title: '文件修改 · private', command: 'private', status: 'running' },
+    ];
+    const sync = (showTools: boolean) => syncAndroidWork({ ...store, activeItems: items }, tracked, update => updates.push(update), showTools);
+    sync(true);
+    expect(JSON.parse(updates[0]!)).toMatchObject({ step: '正在编辑文件', steps: [{ label: '使用工具' }, { label: '编辑文件' }] });
+    sync(false);
+    expect(JSON.parse(updates[1]!).steps).toBeUndefined();
+    items[2]!.status = 'completed';
+    items.push({ id: 'reply', kind: 'assistant', text: 'private answer', phase: 'final_answer' });
+    sync(true);
+    items[3]!.text += ' more';
+    sync(true);
+    expect(updates).toHaveLength(3);
+    expect(JSON.parse(updates[2]!).step).toBe('正在回复');
+    expect(updates.join('')).not.toContain('private');
+  });
+
+  it('keeps unknown status separate from completion when a turn disappears', () => {
+    const binding = { hub_session_id: 'one', execution_state: 'unknown', control_connected: true, current_turn_id: null };
+    const updated = applyBindingUpdatesToSessions([session], [{ runnerId: 'pc', binding }], [], 100);
+    const pending = enrichSessionsWithRunners(updated, [])[0]!;
+    expect(remoteWorkState(pending)).toBe('unknown');
+    const desktop = { ...pending, controlConnected: false, desktopActive: true };
+    expect(remoteWorkState(enrichSessionsWithRunners([desktop], [])[0]!)).toBe('running');
+    const preview = enrichSessionsWithRunners([{ ...desktop, providerSessionId: 'native' }], [{
+      id: 'pc', online: true, hostGeneration: 'g', workspaces: [], workspaceLabels: {},
+      candidates: [{ provider: 'codex', providerSessionId: 'native', workspacePath: '.', desktopActive: true }],
+    }])[0]!;
+    const updates: string[] = [];
+    syncAndroidWork({ ...store, sessions: [preview], activeSession: preview },
+      new Map(), update => updates.push(update));
+    expect(JSON.parse(updates[0]!)).toMatchObject({ desktopSessionId: 'native', state: 'running', turnId: '' });
+  });
+
+  it('tracks a replacement turn even with an unchanged timestamp and releases missing sessions silently', () => {
+    const tracked = new Map();
+    const updates: Array<Record<string, unknown>> = [];
+    const sync = (sessions: RemoteSessionInfo[], fromCache = false) =>
+      syncAndroidWork({ ...store, sessions, activeSession: sessions[0] ?? null, fromCache },
+        tracked, update => updates.push(JSON.parse(update)));
+    const first = { ...session, hubSessionId: 'same-time', lastActivityAtMs: Date.now() - 500 };
+    sync([first]);
+    sync([{ ...first, currentTurnId: 'next' }]);
+    sync([], true);
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toMatchObject({ turnId: 'next', start: true });
+    sync([]);
+    expect(updates.at(-1)).toMatchObject({ turnId: 'next', state: 'stopped' });
+    expect(tracked.size).toBe(0);
+  });
+});
 
 describe('Universal Multi-Agent Differ (ALL Agents + Osmat Native)', () => {
   it('extracts Claude Code Edit, MultiEdit, Write & NotebookEdit diffs', () => {

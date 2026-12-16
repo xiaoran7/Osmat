@@ -6,6 +6,7 @@
  */
 import { useState } from 'react';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
@@ -148,7 +149,7 @@ export function SidebarWorkstationSection({
                         <span>·</span>
                         <span>{sess.agent}</span>
                         <span>·</span>
-                        <span>{/run|work|stream|think|exec/i.test(sess.executionState) ? '运行中' : sess.online ? '在线' : '离线'}</span>
+                        <span>{isRemoteSessionRunning(sess) ? '运行中' : sess.online ? '在线' : '离线'}</span>
                       </span>
                     </button>
                   );

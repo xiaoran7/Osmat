@@ -5,18 +5,6 @@
    Author: Tanner
    ========================================================================== */
 
-/* 1. Sidebar Switcher (`Osmat | AgentHub`) — aria-selected driven (tabs guide) */
-.stage-switcher.is-sidebar-switcher .stage-switch-btn[aria-selected="true"] {
-  background: var(--remote-surface);
-  color: var(--remote-ink);
-  border: 1px solid var(--remote-line);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-  font-weight: 600;
-}
-.stage-switcher.is-sidebar-switcher .stage-switch-btn[aria-selected="false"] {
-  border: 1px solid transparent;
-}
-
 /* 2. Header Remote Session 2-line Subtitle & Dovet Unread Dot */
 .header-remote-sub {
   display: inline-flex;
@@ -163,12 +151,6 @@
   background: var(--remote-hover);
   color: var(--remote-ink);
 }
-.composer-remote-chip.active {
-  border-color: var(--cds-clay);
-  background: var(--cds-clay-soft);
-  color: var(--cds-clay-ink);
-  font-weight: 600;
-}
 .composer-remote-single-host {
   display: flex;
   align-items: center;
@@ -214,12 +196,6 @@
 .composer-remote-agent-pill:hover {
   background: var(--remote-hover);
   color: var(--remote-ink);
-}
-.composer-remote-agent-pill.active {
-  border-color: var(--cds-clay);
-  background: var(--cds-clay-soft);
-  color: var(--cds-clay-ink);
-  font-weight: 600;
 }
 .composer-remote-section-label {
   display: flex;
@@ -270,42 +246,8 @@
   color: var(--remote-secondary);
   flex-shrink: 0;
 }
-.composer-ws-origin-tag.is-remote {
-  background: var(--cds-clay-soft);
-  color: var(--cds-clay-ink);
-}
-.composer-tool-btn.is-remote-agent-trigger {
-  background: color-mix(in oklab, var(--cds-clay-soft) 68%, var(--remote-surface));
-  border-color: color-mix(in oklab, var(--cds-clay) 36%, var(--remote-line));
-  color: var(--remote-ink);
-  font-weight: 500;
-}
-.composer-tool-btn.is-remote-agent-trigger:hover,
-.composer-tool-btn.is-remote-agent-trigger.active {
-  background: var(--cds-clay-soft);
-  border-color: var(--cds-clay);
-  color: var(--cds-clay-ink);
-}
-.composer-remote-mode-chip {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: color-mix(in oklab, var(--cds-clay) 14%, transparent);
-  color: var(--cds-clay-ink);
-  font-size: 10.5px;
-  font-weight: 600;
-  flex-shrink: 0;
-}
 .composer-remote-agent-popover {
   width: min(244px, calc(100vw - 24px));
-}
-.composer-workspace-pill.is-remote-target {
-  border-color: color-mix(in oklab, var(--cds-clay) 42%, var(--remote-line));
-  background: color-mix(in oklab, var(--cds-clay-soft) 55%, var(--remote-surface));
-  color: var(--remote-ink);
-}
-:root[data-glass-active="true"] .composer-workspace-pill.is-remote-target {
-  border-color: color-mix(in oklab, var(--cds-clay) 48%, var(--mg-border, var(--remote-line)));
-  background: color-mix(in oklab, var(--cds-clay-soft) 65%, var(--mg-control-bg, var(--remote-surface)));
 }
 :root[data-theme="dark"] .composer-remote-chip,
 :root[data-theme="dark"] .composer-remote-agent-pill,
@@ -314,14 +256,6 @@
   background: color-mix(in oklab, var(--remote-surface) 88%, transparent);
   border-color: var(--remote-line);
   color: var(--remote-secondary);
-}
-:root[data-theme="dark"] .composer-remote-chip.active,
-:root[data-theme="dark"] .composer-remote-agent-pill.active,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-remote-chip.active,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-remote-agent-pill.active {
-  background: var(--cds-clay-soft);
-  border-color: var(--cds-clay);
-  color: var(--cds-clay-ink);
 }
 
 /* 4. Slim Read-Only / Offline Status Bar (replaces bulky 2-row fencing bar) */
@@ -412,45 +346,6 @@
   flex-shrink: 0;
   flex-wrap: wrap;
 }
-.ah-composer-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px 8px;
-  border-radius: 20px;
-  border: 1px solid var(--remote-composer-border);
-  background: var(--remote-composer-bg);
-  box-shadow: var(--cds-shadow-composer);
-  transition: border-color 0.16s ease, box-shadow 0.18s ease;
-}
-.ah-composer-card:hover {
-  border-color: var(--remote-line-strong);
-  box-shadow: var(--cds-shadow-composer-hover);
-}
-.ah-composer-card:focus-within {
-  border-color: var(--cds-clay);
-  box-shadow: var(--cds-shadow-composer-focus);
-}
-.ah-composer-textarea {
-  width: 100%;
-  height: auto;
-  field-sizing: content;
-  min-block-size: 1.5lh;
-  max-block-size: 140px;
-  resize: none;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--remote-ink);
-  font: inherit;
-  font-size: 14.5px;
-  line-height: 1.5;
-  padding: 0 2px;
-  overflow-y: auto;
-}
-.ah-composer-textarea::placeholder {
-  color: var(--remote-muted);
-}
 .ah-composer-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -472,112 +367,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.ah-composer-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-height: 32px;
-}
-.ah-composer-tools-left {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x pan-y;
-  scroll-padding-inline: 18px;
-}
-.ah-composer-tools-left::-webkit-scrollbar {
-  display: none;
-}
-.ah-composer-tools-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.ah-composer-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--remote-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background-color 0.12s ease, color 0.12s ease;
-}
-.ah-composer-pill-btn:hover:not(:disabled) {
-  background: var(--remote-hover);
-  color: var(--remote-ink);
-}
-.ah-composer-pill-btn.is-active {
-  background: var(--cds-clay-soft);
-  color: var(--cds-clay-ink);
-  border-color: color-mix(in oklab, var(--cds-clay) 32%, var(--remote-line));
-}
-.ah-composer-send-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  border: 0;
-  background: var(--cds-clay);
-  color: var(--cds-on-clay);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease;
-}
-.ah-composer-send-btn:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
-}
-.ah-composer-send-btn.is-stop {
-  background: var(--remote-red, #c9424b);
-  color: #ffffff;
-}
-.ah-composer-menu-wrap {
-  position: relative;
-  display: inline-flex;
-  flex-shrink: 0;
-}
-.ah-composer-menu-wrap:first-child,
-.remote-composer-left .composer-tier-wrap:has(> .is-model) {
-  min-width: 36px;
-  flex-shrink: 1;
-}
-.ah-composer-menu-wrap:first-child .ah-composer-pill-btn,
-.remote-composer-left .composer-tier-wrap .is-model {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-.ah-composer-pill-btn > svg, .composer-tool-btn > svg { flex-shrink: 0; }
-.ah-composer-tools-left, .remote-composer-toolbar .remote-composer-left { flex-wrap: wrap; }
-.ah-composer-menu-wrap:first-child { flex-basis: 80px; flex-grow: 1; max-width: max-content; }
-.remote-composer-left .composer-tier-wrap:has(> .is-model) { flex: 1 1 86px; max-width: max-content; }
-.remote-composer-left .composer-tier-wrap:has(> .is-remote-agent-trigger) { flex-basis: 72px; }
-.ah-composer-model-label {
-  min-width: 0;
-  max-width: 220px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .ah-composer-popover {
   position: fixed;
@@ -623,11 +412,6 @@
 }
 .ah-composer-popover-item:hover {
   background: var(--remote-hover);
-}
-.ah-composer-popover-item.active {
-  background: var(--cds-clay-soft);
-  color: var(--cds-clay-ink);
-  font-weight: 600;
 }
 
 /* 7. Settings Usage Overview Cards & Sub-Tabs */

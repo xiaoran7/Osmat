@@ -360,7 +360,7 @@ export function ComposerQueuedBar({
         : [];
   if (items.length === 0) return null;
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: '22dvh', overflowY: 'auto' }}>
       {items.map((item, idx) => (
         <div key={item.id} className="composer-queue-bar">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
@@ -377,14 +377,14 @@ export function ComposerQueuedBar({
             ) : null}
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            {isRunning && onPromoteToSteer && item.id !== 'single' && !(item.images && item.images.length > 0) ? (
+            {onPromoteToSteer && item.id !== 'single' && (!isRunning || !item.images?.length) ? (
               <button
                 type="button"
                 className="btn btn-compact btn-subtle"
                 style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
                 onClick={() => onPromoteToSteer(item.id)}
               >
-                {isEn ? 'Steer now' : '立刻插话'}
+                {isRunning ? (isEn ? 'Steer now' : '立刻插话') : (isEn ? 'Send now' : '立即发送')}
               </button>
             ) : null}
             <button

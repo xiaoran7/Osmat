@@ -10,6 +10,7 @@ import type { SessionTreeEntry } from '@osmat/protocol';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { AgentHubMainStage, buildTurnRenderBlocks } from '../src/components/AgentHubMainStage';
+import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { computeWorkspacePopoverLayout } from '../src/components/ComposerModelPopover';
 import {
   MarkdownView,
@@ -71,6 +72,33 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     expect(html).not.toContain('Pi 极简直连');
     expect(html).not.toContain('引用到输入');
     expect(html).toContain('aria-label="更多消息操作"');
+    expect(html).toMatch(/你好 bro![\s\S]*<footer[\s\S]*用时 2s/);
+    const remote = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'remote', kind: 'assistant', text: 'Result' }, agent: 'codex', runnerLabel: 'PC', durationMs: 2000,
+    }));
+    expect(remote).toMatch(/Result[\s\S]*<footer[\s\S]*用时 2s/);
+  });
+
+  it('breaks paths between directories while retaining the exact searchable text', () => {
+    const path = 'src/features/notes/sync/NoteListViewModel.ts';
+    const render = (query: string) => renderToStaticMarkup(createElement('p', null, renderInlineMarkdown(`\`${path}\``, query, 'file')));
+    expect(render('')).toMatch(/sync\/<wbr\/?>NoteListViewModel\.ts/);
+    expect(render('').replace(/<[^>]+>/g, '')).toBe(path);
+    expect(render('notes/sync')).toContain('>notes/sync</mark>');
+  });
+
+  it('counts distinct reads separately from repeated calls and keeps failed states visible', () => {
+    const group = (paths: string[], failed = false) => renderToStaticMarkup(createElement(AgentHubActivityGroup, {
+      entries: paths.map((command, index) => ({
+        type: 'tool' as const,
+        item: { id: String(index), kind: 'tool' as const, title: 'read_file', command, text: '', status: failed ? 'failed' as const : 'completed' as const },
+      })),
+      defaultExpanded: true,
+    }));
+    expect(group(['src/a.ts', 'src/b.ts'])).toContain('读取 2 个文件');
+    expect(group(['src/a.ts', 'src/b.ts'])).toContain('>b.ts</span>');
+    expect(group(['src/a.ts', 'src/a.ts'])).toContain('读取文件 × 2');
+    expect(group(['src/a.ts', 'src/b.ts'], true)).toContain('2 项未成功');
   });
 
   it('replaces "已连接远端工作站实时流" with clean rendering state and compact mobile AgentHub composer labels', () => {
@@ -86,6 +114,7 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
       activeItems: [],
       activePlanSteps: [],
       activePendingApprovals: [],
+      queue: { items: [], attachments: [], setAttachments: () => {} },
       activePendingQuestions: [],
       resolvingIds: new Set<string>(),
       refreshActiveHistory: async () => {},
@@ -180,9 +209,19 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
         onCancelQueued: () => {},
       }),
     );
-    expect(composerHtml).toContain('>自动模式<');
-    expect(composerHtml).not.toContain('>默认<');
-    expect(composerHtml).toContain('>自动<');
+    const buttons = composerHtml.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    expect(buttons.find(button => button.includes('title="跳过审批"'))).toContain('>跳过审批<');
+    expect(buttons.some(button => button.includes('上下文占用'))).toBe(true);
+    expect(composerHtml).toMatch(/remote-composer-input-wrapper[\s\S]*<\/textarea>[\s\S]*ctx-ring-btn[\s\S]*remote-composer-toolbar/);
+    expect(composerHtml).toContain('工作站暂未返回用量');
+    expect(composerHtml).not.toContain('ctx-ring-fill');
+    const known = renderHistory({ activeContext: { used: 42, window: 2000, source: 'reported' } });
+    expect(known).toContain('上下文占用 · 42 / 2.0k · 2.1%');
+    expect(known).toContain('ctx-ring-fill');
+    const partial = renderHistory({ activeContext: { used: 42, window: 0, source: 'usage_only' } });
+    expect(partial).toContain('aria-label="上下文占用 · 42"');
+    expect(partial).not.toContain('ctx-ring-fill');
+    expect(buttons.find(button => button.includes('aria-label="思考强度"'))).toContain('>默认<');
   });
 
   it('merges multiple thinking segments and tool calls in both AgentHub and Local timelines without auto-exploding on failure', () => {

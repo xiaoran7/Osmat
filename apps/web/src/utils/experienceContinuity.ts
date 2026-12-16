@@ -6,11 +6,9 @@
 import { useEffect, useState } from 'react';
 
 export type PrimaryStageId = 'local' | 'dovet' | 'magpie';
-export type SidebarTabId = 'osmat' | 'agenthub';
 
 export interface PersistedStageState {
   stage: PrimaryStageId;
-  sidebarTab: SidebarTabId;
   lastRemoteTarget: { runnerId: string; hubSessionId: string } | null;
 }
 
@@ -75,7 +73,7 @@ export function yieldToMain(): Promise<void> {
   });
 }
 
-function safeGetStorage(kind: 'local' | 'session', key: string): string | null {
+export function safeGetStorage(kind: 'local' | 'session', key: string): string | null {
   if (typeof window === 'undefined') return null;
   try {
     const store = kind === 'local' ? window.localStorage : window.sessionStorage;
@@ -85,7 +83,7 @@ function safeGetStorage(kind: 'local' | 'session', key: string): string | null {
   }
 }
 
-function safeSetStorage(kind: 'local' | 'session', key: string, value: string): void {
+export function safeSetStorage(kind: 'local' | 'session', key: string, value: string): void {
   if (typeof window === 'undefined') return;
   try {
     const store = kind === 'local' ? window.localStorage : window.sessionStorage;
@@ -99,28 +97,24 @@ function safeSetStorage(kind: 'local' | 'session', key: string, value: string): 
 export function readPersistedStageState(): PersistedStageState {
   const fallback: PersistedStageState = {
     stage: 'local',
-    sidebarTab: 'osmat',
     lastRemoteTarget: null,
   };
   const raw = safeGetStorage('local', STAGE_STORAGE_KEY);
   if (!raw) return fallback;
   try {
     const parsed = JSON.parse(raw) as Omit<Partial<PersistedStageState>, 'stage'> & { stage?: string };
-    const wasLegacyAgentHub = parsed.stage === 'agenthub';
     const stage: PrimaryStageId =
       parsed.stage === 'dovet'
         ? 'dovet'
         : parsed.stage === 'magpie'
           ? 'magpie'
           : 'local';
-    const sidebarTab: SidebarTabId =
-      parsed.sidebarTab === 'agenthub' || wasLegacyAgentHub ? 'agenthub' : 'osmat';
     const tgt = parsed.lastRemoteTarget;
     const lastRemoteTarget =
       tgt && typeof tgt.runnerId === 'string' && tgt.runnerId && typeof tgt.hubSessionId === 'string' && tgt.hubSessionId
         ? { runnerId: tgt.runnerId, hubSessionId: tgt.hubSessionId }
         : null;
-    return { stage, sidebarTab, lastRemoteTarget };
+    return { stage, lastRemoteTarget };
   } catch {
     return fallback;
   }

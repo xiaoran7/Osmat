@@ -26,8 +26,7 @@
   --mg-surface: linear-gradient(155deg var(--in-oklab), rgba(255, 255, 255, calc(var(--acrylic-alpha, 0.72) * 0.90)) 0%, rgba(246, 249, 254, calc(var(--acrylic-alpha, 0.72) * 0.72)) 100%);
   --mg-card: linear-gradient(155deg var(--in-oklab), rgba(255, 255, 255, calc(var(--acrylic-alpha, 0.72) * 0.86)) 0%, rgba(244, 248, 254, calc(var(--acrylic-alpha, 0.72) * 0.66)) 100%);
   --mg-chrome: linear-gradient(180deg var(--in-oklab), rgba(252, 254, 255, min(0.92, calc(var(--acrylic-alpha, 0.72) * 0.92))) 0%, rgba(243, 247, 253, min(0.86, calc(var(--acrylic-alpha, 0.72) * 0.78))) 100%);
-  --mg-composer-shell: linear-gradient(160deg var(--in-oklab), rgba(255, 255, 255, calc(var(--acrylic-alpha, 0.72) * 0.64)) 0%, rgba(242, 246, 253, calc(var(--acrylic-alpha, 0.72) * 0.44)) 100%);
-  --mg-composer-inner: linear-gradient(165deg var(--in-oklab), rgba(255, 255, 255, calc(var(--acrylic-alpha, 0.72) * 0.92)) 0%, rgba(248, 250, 255, calc(var(--acrylic-alpha, 0.72) * 0.76)) 100%);
+  --mg-composer-inner: rgba(250, 252, 255, calc(0.82 + 0.15 * var(--acrylic-alpha, 0.72)));
   --mg-pill: linear-gradient(180deg var(--in-oklab), rgba(255, 255, 255, max(0.62, calc(var(--acrylic-alpha, 0.72) * 0.88))) 0%, rgba(244, 248, 254, max(0.46, calc(var(--acrylic-alpha, 0.72) * 0.68))) 100%);
   --mg-pill-hover: linear-gradient(180deg var(--in-oklab), rgba(255, 255, 255, 0.86) 0%, rgba(247, 250, 255, 0.72) 100%);
   --mg-pill-active: linear-gradient(180deg var(--in-oklab), rgba(255, 255, 255, 0.96) 0%, rgba(249, 251, 255, 0.88) 100%);
@@ -57,7 +56,7 @@
 
   /* Crisp neutral-slate ink over cool pearlescent glass */
   --remote-ink: #121821;
-  --mg-message: rgb(250 252 255 / 90%);
+  --mg-message: rgb(250 252 255 / 96%);
   --remote-secondary: #333e4f;
   --remote-muted: #505c6d;
   --cds-text-primary: #121821;
@@ -70,7 +69,6 @@
   --mg-border: rgba(148, 163, 184, 0.36);
   --mg-border-soft: rgba(148, 163, 184, 0.26);
   --mg-pill: linear-gradient(180deg var(--in-oklab), rgba(255, 255, 255, 0.94) 0%, rgba(244, 247, 252, 0.86) 100%);
-  --mg-composer-shell: linear-gradient(160deg var(--in-oklab), rgba(244, 247, 252, 0.92) 0%, rgba(238, 242, 248, 0.84) 100%);
   --mg-composer-inner: linear-gradient(165deg var(--in-oklab), rgba(255, 255, 255, 0.98) 0%, rgba(250, 252, 255, 0.95) 100%);
   --mg-card: linear-gradient(155deg var(--in-oklab), rgba(255, 255, 255, 0.95) 0%, rgba(247, 250, 254, 0.88) 100%);
 }
@@ -86,8 +84,7 @@
   --mg-surface: linear-gradient(155deg var(--in-oklab), rgba(20, 25, 37, max(0.66, calc(var(--acrylic-alpha, 0.72) * 0.88))) 0%, rgba(12, 16, 26, max(0.58, calc(var(--acrylic-alpha, 0.72) * 0.76))) 100%);
   --mg-card: linear-gradient(155deg var(--in-oklab), rgba(22, 27, 40, max(0.64, calc(var(--acrylic-alpha, 0.72) * 0.86))) 0%, rgba(13, 17, 27, max(0.56, calc(var(--acrylic-alpha, 0.72) * 0.74))) 100%);
   --mg-chrome: linear-gradient(180deg var(--in-oklab), rgba(13, 17, 27, max(0.68, calc(var(--acrylic-alpha, 0.72) * 0.94))) 0%, rgba(13, 17, 26, max(0.58, calc(var(--acrylic-alpha, 0.72) * 0.84))) 48%, rgba(11, 15, 24, max(0.52, calc(var(--acrylic-alpha, 0.72) * 0.78))) 100%);
-  --mg-composer-shell: linear-gradient(160deg var(--in-oklab), rgba(20, 25, 38, max(0.64, calc(var(--acrylic-alpha, 0.72) * 0.80))) 0%, rgba(12, 16, 26, max(0.56, calc(var(--acrylic-alpha, 0.72) * 0.68))) 100%);
-  --mg-composer-inner: linear-gradient(165deg var(--in-oklab), rgba(255, 255, 255, max(0.08, calc(var(--acrylic-alpha, 0.72) * 0.14))) 0%, rgba(255, 255, 255, max(0.04, calc(var(--acrylic-alpha, 0.72) * 0.07))) 100%);
+  --mg-composer-inner: rgba(20, 25, 38, calc(0.8 + 0.15 * var(--acrylic-alpha, 0.72)));
   --mg-pill: linear-gradient(180deg var(--in-oklab), rgba(28, 34, 48, max(0.68, calc(var(--acrylic-alpha, 0.72) * 0.84))) 0%, rgba(16, 20, 31, max(0.60, calc(var(--acrylic-alpha, 0.72) * 0.72))) 100%);
   --mg-pill-hover: linear-gradient(180deg var(--in-oklab), rgba(46, 54, 72, 0.82) 0%, rgba(28, 34, 48, 0.74) 100%);
   --mg-pill-active: linear-gradient(180deg var(--in-oklab), rgba(255, 255, 255, 0.25) 0%, rgba(255, 255, 255, 0.15) 100%);
@@ -115,7 +112,7 @@
 
   /* Crisp luminous ink hierarchy over smoked crystal glass */
   --remote-ink: #f8fafc;
-  --mg-message: rgb(19 25 37 / 90%);
+  --mg-message: rgb(19 25 37 / 96%);
   --remote-secondary: #dfe6f2;
   --remote-muted: #b6c2d4;
   --cds-text-primary: #f8fafc;
@@ -137,7 +134,7 @@
 
 /* 4. MCHOSE Floating Glass Top Bar (Stage Switcher, Utility Capsule, Menu & Window Circles) */
 :root[data-glass-active="true"] :is(
-  .stage-switcher, .header-glass-group, .remote-main > header .mobile-menu-btn,
+  .header-glass-group, .remote-main > header .mobile-menu-btn,
   .remote-main > header .expand-btn, .ht-settings-header .remote-icon-btn,
   .header-action-pill, .mp-header-pill, .header-back-crumb
 ) {
@@ -182,17 +179,6 @@
   box-shadow: var(--mg-thumb-shadow);
 }
 
-:root[data-glass-active="true"] .stage-switch-btn { color: var(--mg-ink-muted-pill); text-shadow: none; }
-:root[data-glass-active="true"] .stage-switch-btn:hover:not(.active) { background: var(--mg-control-hover); color: var(--mg-ink-on-pill); }
-:root[data-glass-active="true"] .stage-switch-btn.active,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"] .stage-switch-btn.active,
-:root[data-glass-active="true"][data-theme="dark"] .stage-switch-btn.active {
-  background: var(--mg-pill-active);
-  border-color: var(--mg-border);
-  color: var(--mg-ink-on-pill);
-  box-shadow: var(--mg-thumb-shadow);
-}
-
 /* Desktop Circular Glass Window Controls — MCHOSE `( - ) ( □ ) ( × )` */
 :root[data-glass-active="true"] .win-caption-group { gap: 6px; margin-inline-start: 4px; }
 :root[data-glass-active="true"] .win-caption-sep { display: none; }
@@ -214,48 +200,30 @@
   box-shadow: none;
   backdrop-filter: none; -webkit-backdrop-filter: none;
 }
-:root[data-glass-active="true"] .remote-composer-card,
-:root[data-glass-active="true"] .ah-composer-card,
-:root[data-glass-active="true"] .ah-prompt-form.remote-composer-card {
+:root[data-glass-active="true"] .remote-composer-card {
   background: var(--mg-composer-inner);
   border: 1px solid var(--mg-border);
   box-shadow: var(--mg-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.68);
   backdrop-filter: var(--mg-blur); -webkit-backdrop-filter: var(--mg-blur);
 }
-:root[data-glass-active="true"] .remote-composer-card:focus-within,
-:root[data-glass-active="true"] .ah-composer-card:focus-within {
-  border-color: color-mix(in oklab, var(--cds-clay) 56%, var(--mg-border));
-  box-shadow: var(--mg-shadow), 0 0 0 2.5px color-mix(in oklab, var(--cds-clay) 18%, transparent);
-}
 :root[data-glass-active="true"][data-theme="dark"] .remote-composer-card,
-:root[data-glass-active="true"][data-theme="dark"] .ah-composer-card,
-:root[data-glass-active="true"][data-theme="dark"] .ah-prompt-form.remote-composer-card,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .remote-composer-card,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .ah-composer-card,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .ah-prompt-form.remote-composer-card {
+:root[data-glass-active="true"]:where([data-backdrop-kind="default"][data-ultra-glass="true"]) .remote-composer-card {
   box-shadow: var(--mg-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
+:root[data-glass-active="true"] .remote-composer-card:focus-within {
+  border-color: color-mix(in oklab, var(--cds-clay) 68%, var(--mg-border));
+  box-shadow: var(--mg-shadow), 0 0 0 2px color-mix(in oklab, var(--cds-clay) 18%, transparent);
+}
 :root[data-glass-active="true"] .composer-workspace-pill {
-  background: var(--mg-control-bg); border-color: var(--mg-border-soft); color: var(--remote-ink);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48);
+  background: var(--mg-composer-inner); border-color: var(--mg-border-soft); color: var(--remote-ink);
 }
-:root[data-glass-active="true"][data-theme="dark"] .composer-workspace-pill,
-:root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) .composer-workspace-pill {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-:root[data-glass-active="true"] .composer-workspace-pill:hover,
-:root[data-glass-active="true"] .composer-workspace-pill.active {
-  background: var(--mg-pill-active); border-color: var(--mg-border); box-shadow: var(--mg-thumb-shadow);
-}
-:root[data-glass-active="true"] .composer-tool-btn.is-add-plus {
-  background: var(--mg-control-bg); border-color: var(--mg-border-soft); color: var(--remote-ink);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.50);
-}
-:root[data-glass-active="true"] :is(.composer-tool-btn.is-model, .composer-tool-btn.is-effort, .composer-tool-btn.is-permission) {
-  background: transparent; border-color: transparent; color: var(--remote-secondary);
-}
-:root[data-glass-active="true"] .composer-tool-btn:hover {
-  background: var(--mg-control-hover); border-color: var(--mg-border-soft); color: var(--remote-ink);
+@media (hover: hover) {
+  :root[data-glass-active="true"] .composer-workspace-pill:hover {
+    border-color: var(--mg-border); box-shadow: var(--mg-thumb-shadow);
+  }
+  :root[data-glass-active="true"] .composer-tool-btn:hover {
+    background: var(--mg-control-hover); border-color: var(--mg-border-soft); color: var(--remote-ink);
+  }
 }
 :root[data-glass-active="true"] .composer-tool-btn.active {
   background: color-mix(in oklab, var(--cds-clay) 16%, var(--mg-control-hover));
@@ -266,7 +234,7 @@
 /* Specular Glossy Primary CTA & Send Circle */
 :root[data-glass-active="true"] :is(
   .remote-send-btn:not(:disabled), .btn-primary:not(:disabled),
-  .remote-approval-btn-approve, .remote-attention-approve, .composer-steer-btn
+  .remote-approval-btn-approve, .remote-attention-approve
 ) {
   box-shadow:
     0 6px 18px -4px color-mix(in oklab, var(--cds-clay) 42%, transparent),
@@ -304,7 +272,7 @@
   .workspace-disclosure, .terminal-well, .product-tablist, .timeline-find-bar, .remote-notice,
   .remote-approval, .composer-approval-bar, .composer-queue-bar, .remote-composer-folded,
   .sidebar-empty-card, .remote-attention-queue, .remote-account-card, .tool-group-pill,
-  .dovet-empty, .dovet-composer, .mp-card, .mp-kpi-tile, .mp-probe-box, .remote-scroll-bottom-btn,
+  .dovet-empty, .dovet-composer, .mp-card, .mp-kpi-tile, .mp-probe-box,
   .ah-hub-hero, .ah-runner-card, .ah-hub-empty-card, .ah-history-disclosure-btn,
   .ah-context-strip, .ah-empty-stage, .ah-fencing-bar, .ah-approval-card, .ah-question-card,
   .ah-hub-attention, .local-int-card, .dev-metric-card, .dev-sys-list, .dev-route-form, .remote-plan-checklist
@@ -316,7 +284,7 @@
 
 /* Scrolling Timeline / Feed Rows — Crystal Glass Tint Without Per-Row Blur Overhead */
 :root[data-glass-active="true"] :is(
-  details.remote-tool, .ah-session-card, .ah-history-card, .ah-tool-card:not(.is-compact),
+  .ah-session-card, .ah-history-card, .ah-tool-card:not(.is-compact),
   .ah-hub-approval-row, .dovet-msg-card, .mp-ledger-row, .mp-mcp-row,
   .sidebar-ws-runner-row, .sidebar-ws-error, .sidebar-ws-history-item, .ctx-host-card
 ) {
@@ -370,11 +338,11 @@
 }
 
 /* 8. Segmented Controls, Micro-Pills, Buttons, Inputs & Chat Bubbles */
-:root[data-glass-active="true"] :is(.ht-seg-track, .sidebar-filter-pills, .composer-effort-seg) {
+:root[data-glass-active="true"] :is(.ht-seg-track, .sidebar-filter-pills) {
   background: var(--mg-well); border: 1px solid var(--mg-border-soft);
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
 }
-:root[data-glass-active="true"] :is(.ht-seg-btn.active, .sidebar-filter-pill.active, .composer-effort-pill.active) {
+:root[data-glass-active="true"] :is(.ht-seg-btn.active, .sidebar-filter-pill.active) {
   background: var(--mg-pill-active); border-color: var(--mg-border);
   color: var(--remote-ink); box-shadow: var(--mg-thumb-shadow);
 }
@@ -446,10 +414,6 @@
   background: var(--mg-message);
   border-color: var(--mg-border);
 }
-:root[data-glass-active="true"][data-has-backdrop="true"] .ah-msg-row.is-assistant {
-  padding: 12px 16px;
-  border-radius: 16px;
-}
 :root[data-glass-active="true"][data-has-backdrop="true"] :is(.remote-message.user, .ah-user-bubble) {
   background: color-mix(in oklab, var(--cds-clay) 14%, var(--mg-message));
 }
@@ -518,7 +482,7 @@
 
 @media (forced-colors: active) {
   :root[data-glass-active="true"] :is(
-    .stage-switcher, .header-glass-group, .remote-main > header .mobile-menu-btn,
+    .header-glass-group, .remote-main > header .mobile-menu-btn,
     .remote-main > header .expand-btn, .win-caption-btn,
     .remote-composer-card, .ah-composer-card, .welcome-gateway-banner, .ht-section-card, .ah-hub-hero,
     .composer-model-popover, .remote-attach-popover, .ht-sheet-panel, .product-toast

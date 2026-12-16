@@ -181,13 +181,13 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
 
   const tryAndroidStandalone = async (origins: string[]): Promise<ProductBootstrapPayload | null> => {
     for (const origin of origins) {
-      const st = await fetchJson(`${origin}/v1/android/status`, {}, 1_800);
+      const st = await fetchJson(`${origin}/v1/android/status`);
       if (st.ok && st.data?.ok === true) {
         activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
         const [sessRes, memRes, skillsRes] = await Promise.all([
-          fetchJson(`${origin}/v1/sessions`, {}, 1_800),
-          fetchJson(`${origin}/v1/memory`, {}, 1_800),
-          fetchJson(`${origin}/v1/skills`, {}, 1_800),
+          fetchJson(`${origin}/v1/sessions`),
+          fetchJson(`${origin}/v1/memory`),
+          fetchJson(`${origin}/v1/skills`),
         ]);
         const [memStore, skillReg] = await Promise.all([
           getStandaloneMemoryStore({
@@ -199,7 +199,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
         const nativeSkills = Array.isArray(skillsRes.data?.skills) ? (skillsRes.data.skills as SkillDocument[]) : null;
         const mergedAndroidSkills = nativeSkills && nativeSkills.length > 0 ? nativeSkills : skillReg.list();
         const overlay = readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
-        const rawList = Array.isArray(sessRes.data?.sessions) ? (sessRes.data.sessions as Array<Record<string, unknown>>) : [];
+        const rawList = sessRes.ok && Array.isArray(sessRes.data?.sessions) ? sessRes.data.sessions : null;
         const cfgObj = (st.data.config as Record<string, unknown> | undefined) ?? {};
         const { workspaceRoot: wsRoot, hostCapabilities } = buildAndroidHostCapabilities(st.data);
         const settings = normalizeProductSettings({ ...cfgObj, defaultExecutionPlane: 'phone-direct-api' });
@@ -208,7 +208,8 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
         const androidPayload: ProductBootstrapPayload = {
           serverVersion: typeof st.data.version === 'string' ? st.data.version : '',
           connectionMode: 'android-standalone', connectionLabel: '手机本地运行中',
-          sessions: sortSessionsList(rawList.map((r) => mapAndroidRecordToSession(r, overlay))),
+          sessions: rawList ? sortSessionsList(rawList.map(record => mapAndroidRecordToSession(record, overlay))) : [],
+          sessionsUnavailable: rawList === null,
           memory: memStore.getState(), skills: mergedAndroidSkills,
           checkpoints: readLocalJson<FileCheckpointRecord[]>(LS_PRODUCT_KEYS.checkpoints, []),
           settings, hostCapabilities, models,
@@ -216,7 +217,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
           agents: DEFAULT_BUILTIN_AGENTS,
           workspaces: wsRoot ? [{ id: 'ws-android', path: wsRoot, label: wsRoot.split('/').pop() || 'workspace', exists: true }] : [],
         };
-        writeCachedProductBootstrap(androidPayload);
+        if (rawList) writeCachedProductBootstrap(androidPayload);
         return androidPayload;
       }
     }
@@ -449,6 +450,7 @@ export async function fetchProductSession(sessionId: string): Promise<Persistent
 
 export async function createProductSession(opts?: {
   sessionId?: string; title?: string; workspacePath?: string; agentId?: string;
+  effort?: PersistentChatSession['effort'];
   strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
 }): Promise<PersistentChatSession> {
   const cfg = normalizeProductSettings(null);
@@ -460,18 +462,19 @@ export async function createProductSession(opts?: {
   const workspacePath = opts?.workspacePath?.trim();
   const agentId = opts?.agentId?.trim() || 'osmat';
   const strengthProfile = opts?.strengthProfile ?? 'auto';
+  const effort = opts?.effort ?? '';
 
   if (activeConn.mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
-      sessionId, title, workspacePath, agentId, strengthProfile, modelId, harnessMode, executionPlane,
+      sessionId, title, workspacePath, agentId, strengthProfile, modelId, effort, harnessMode, executionPlane,
     }));
     if (res.ok && res.data?.session) return res.data.session as PersistentChatSession;
   } else if (activeConn.mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
-      id: sessionId, title, modelId, harnessMode, executionPlane, strengthProfile,
+      id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
     const overlay = patchAndroidSessionOverlay(sessionId, {
-      title, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
+      title, workspacePath, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
     });
     if (res.ok && res.data?.session) {
       const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
@@ -484,7 +487,7 @@ export async function createProductSession(opts?: {
   const created: PersistentChatSession = {
     sessionId, title, pinned: false, archived: false, workspaceLabel: wsLabel,
     ...(workspacePath ? { workspacePath } : {}), agentId, strengthProfile,
-    modelId, harnessMode, executionPlane, createdAt: now, updatedAt: now, entries: [], todos: [],
+    modelId, effort, harnessMode, executionPlane, createdAt: now, updatedAt: now, entries: [], todos: [],
   };
   writeLocalJson(LS_PRODUCT_KEYS.sessions, [created, ...readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId)]);
   return created;
@@ -492,7 +495,7 @@ export async function createProductSession(opts?: {
 
 export async function updateProductSession(
   sessionId: string,
-  patch: Partial<Pick<PersistentChatSession, 'title' | 'pinned' | 'archived' | 'workspacePath' | 'workspaceLabel' | 'agentId' | 'strengthProfile' | 'modelId' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'>>,
+  patch: Partial<Pick<PersistentChatSession, 'title' | 'pinned' | 'archived' | 'workspacePath' | 'workspaceLabel' | 'agentId' | 'strengthProfile' | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'>>,
 ): Promise<PersistentChatSession | null> {
   if (activeConn.mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
@@ -542,7 +545,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
-  const created = await createProductSession({ title: `${src.title} (分支)`, modelId: src.modelId, harnessMode: src.harnessMode, executionPlane: src.executionPlane });
+  const created = await createProductSession({ title: `${src.title} (分支)`, modelId: src.modelId, effort: src.effort, harnessMode: src.harnessMode, executionPlane: src.executionPlane });
   return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? { ...created, entries: sliced, todos: src.todos };
 }
 
