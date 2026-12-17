@@ -1,6 +1,6 @@
 {
   "productName": "Osmat",
-  "version": "2.9.3",
+  "version": "2.9.4",
   "identifier": "dev.tanner.osmat.desktop",
   "build": {
     "beforeBuildCommand": "npm run build:resources",

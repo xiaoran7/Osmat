@@ -1,6 +1,6 @@
 [package]
 name = "osmat-win-driver"
-version = "2.9.3"
+version = "2.9.4"
 edition = "2021"
 authors = ["Tanner"]
 license = "MIT"
