@@ -8,23 +8,25 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "apps/*"
+    "apps/*",
+    "vendor/agenthub/packages/remote-core"
   ],
   "scripts": {
     "dev": "node apps/server/dist/index.js",
     "dev:web": "npm --workspace @osmat/web run dev",
     "acp": "node apps/server/dist/acp-server.js",
     "build": "npm run build:packages && npm --workspace @osmat/web run build && npm --workspace @osmat/server run build",
-    "build:packages": "tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins",
-    "typecheck": "tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins apps/server apps/web",
-    "test": "vitest run",
+    "build:packages": "npm run build:core && tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins",
+    "typecheck": "npm run build:core && tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins apps/server apps/web",
+    "test": "vitest run && npm --workspace @xiaoran7/agenthub-remote-core test",
     "check:lines": "node scripts/check-line-limits.mjs",
     "check:versions": "node scripts/check-version-sync.mjs",
     "smoke:viewport": "node scripts/smoke-viewport.mjs",
     "release:sync": "node scripts/release-sync.mjs",
     "verify:agenthub-compat": "node scripts/stage-agenthub-runner.mjs --verify-only",
     "sync:agenthub": "node scripts/sync-agenthub.mjs",
-    "verify": "npm run check:lines && npm run check:versions && npm run verify:agenthub-compat && npm run typecheck && npm run test && npm run build"
+    "verify": "npm run check:lines && npm run check:versions && npm run verify:agenthub-compat && npm run typecheck && npm run test && npm run build",
+    "build:core": "npm --workspace @xiaoran7/agenthub-remote-core run build"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

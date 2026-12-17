@@ -195,7 +195,7 @@ fn node_supports_use_env_proxy(node_bin: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_node_binary(exe_dir: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_node_binary(exe_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(env_node) = env::var_os("OSMAT_NODE_BIN").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_node);
         if p.is_file() {
@@ -203,9 +203,11 @@ fn resolve_node_binary(exe_dir: Option<&Path>) -> Option<PathBuf> {
         }
     }
     if let Some(dir) = exe_dir {
-        let bundled_node = dir.join("node.exe");
-        if bundled_node.is_file() {
-            return Some(bundled_node);
+        for relative in [r"hub\node.exe", r"resources\hub\node.exe", "node.exe"] {
+            let bundled_node = dir.join(relative);
+            if bundled_node.is_file() {
+                return Some(bundled_node);
+            }
         }
     }
     if let Some(path_var) = env::var_os("PATH") {

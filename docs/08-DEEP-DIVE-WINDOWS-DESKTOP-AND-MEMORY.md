@@ -20,7 +20,7 @@ Windows 交互桌面（`WinSta0\Default`）共享单一硬件光标与 Raw Input
 
 ## 2. `FloorJobCage` 零孤儿进程内核笼
 
-所有派生的本地服务（内嵌 `node.exe`、`agenthub-runner.exe`）与外部命令统一绑定无 `BREAKAWAY_OK` 的 Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象并强制 `CREATE_NO_WINDOW` / `windowsHide: true`（启动即在锁内纳管，关闭句柄后同步等待内核 APC 整树回收），死守 `15.3G RAM` 零进程泄漏。
+所有派生的本地服务（内嵌 `node.exe`、`osmat-runner.exe`）与外部命令统一绑定无 `BREAKAWAY_OK` 的 Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象并强制 `CREATE_NO_WINDOW` / `windowsHide: true`（启动即在锁内纳管，关闭句柄后同步等待内核 APC 整树回收），死守 `15.3G RAM` 零进程泄漏。
 
 ---
 

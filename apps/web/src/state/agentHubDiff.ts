@@ -6,10 +6,10 @@
  */
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import type { TurnRetry } from '../lib/remoteTurnRetry';
-import type { RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
+import { extractEventTurnId, type RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import type { useRemotePromptQueue } from './useRemotePromptQueue';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
-import { sameTranscriptImages } from '../lib/agenthubRemoteFold';
+import { sameTranscriptImages, toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import { firstPromptTitle, isCodexInterruptContext } from '../lib/codexTranscript';
 import type {
   PlanStepEntry,
@@ -325,9 +325,6 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
   );
 }
 
-/**
- * Returns `prev` by reference if every session is structurally identical in the same order.
- */
 export function stabilizeSessions(
   prev: RemoteSessionInfo[],
   next: RemoteSessionInfo[],
@@ -358,7 +355,9 @@ export function stabilizeSessions(
   return allSame ? prev : stabilized;
 }
 
-export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): unknown[] | null {
+export type HistoryItem = { turn_id?: string; phase?: string; text?: string; role?: string };
+
+export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): HistoryItem[] | null {
   if (!env?.payload || typeof env.payload !== 'object') return null;
   const ev = (env.payload as { event?: Record<string, unknown> }).event;
   if (!ev || ev.kind !== 'history/snapshot') return null;
@@ -409,21 +408,44 @@ function hasMessageBody(value: unknown): boolean {
   );
 }
 
-/**
- * Prevents transient empty or truncated background local-direct snapshots (e.g., while an agent
- * is mid-write on disk) from flashing/wiping an already-populated transcript.
- */
+export function finalAnswerTurn(events: readonly RemoteEventEnvelope[]) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const native = toCoreRemoteEvent(events[i]!).payload.event;
+    if (native?.kind === 'history/snapshot') {
+      const tail = extractSnapshotItemsArray(events[i])?.at(-1);
+      return tail?.phase === 'final_answer' ? tail.turn_id : undefined;
+    }
+    if (native?.kind === 'item/completed') {
+      const params = native.raw?.params;
+      const item = params?.item as { phase?: string } | undefined;
+      return params && item?.phase === 'final_answer' ? extractEventTurnId(params) : undefined;
+    }
+    if (native?.kind === 'turn/started' || native?.kind === 'item/started') break;
+  }
+}
+
 export function shouldRejectRegressiveBackgroundSnapshot(
-  prev: ReadonlyArray<RemoteEventEnvelope>,
-  next: ReadonlyArray<RemoteEventEnvelope>,
-  direct = false,
+  prev: readonly RemoteEventEnvelope[], next: readonly RemoteEventEnvelope[], direct = false,
 ): boolean {
   if (!prev.length || prev === next) return false;
   if (!hasTranscriptContent(next)) return hasTranscriptContent(prev);
-  if (!direct || next.length !== 1) return false;
+  const snapshot = next.findLast(event => extractSnapshotItemsArray(event));
+  if (!snapshot || prev.includes(snapshot)) return false;
+  const after = extractSnapshotItemsArray(snapshot)!;
   const before = extractSnapshotItemsArray(prev.findLast(event => extractSnapshotItemsArray(event)));
-  const after = extractSnapshotItemsArray(next[0]);
-  if (!before || !after || after.length >= before.length) return false;
+  // Both sources use a sliding window. An older window can have the same length and different tool metadata.
+  const turn = finalAnswerTurn(prev);
+  const tail = after.findLast(item => item?.turn_id || item?.role === 'user')?.turn_id;
+  if (turn && tail && tail !== turn && before?.some(item => item?.turn_id === tail)) return true;
+  if (turn && tail === turn) {
+    // Compaction can leave an earlier final_answer in the same turn.
+    const last = before?.at(-1);
+    const answer = after.findLast(item => item?.turn_id === turn && item.phase === 'final_answer');
+    if (!answer) return true;
+    if (last?.phase === 'final_answer' && last.text !== answer.text &&
+        before?.some(item => item?.turn_id === turn && item.phase === 'final_answer' && item.text === answer.text)) return true;
+  }
+  if (!direct || !before || after.length >= before.length) return false;
   return after.every((item, index) => JSON.stringify(item) === JSON.stringify(before[index]));
 }
 
@@ -435,12 +457,11 @@ export function stabilizeEvents(
   // Local-direct snapshots wrap the full conversation in one `history/snapshot` envelope whose synthetic
   // `cursor` or `binding` metadata may tick even when the actual transcript items did NOT change.
   if (prev.length === 1 && next.length === 1 && prev[0]!.runner_id === next[0]!.runner_id) {
+    if ((prev[0]!.cursor === 0) !== (next[0]!.cursor === 0)) return next;
     const prevItems = extractSnapshotItemsArray(prev[0]);
     const nextItems = extractSnapshotItemsArray(next[0]);
     if (prevItems && nextItems && prevItems.length === nextItems.length) {
-      if (JSON.stringify(prevItems) === JSON.stringify(nextItems)) {
-        return prev;
-      }
+      if (prevItems === nextItems || JSON.stringify(prevItems) === JSON.stringify(nextItems)) return prev;
     }
   }
   if (prev.length !== next.length) return next;
@@ -539,9 +560,6 @@ export function stabilizeRecordMap<T>(
   return prev;
 }
 
-/**
- * Merges fresh `/runners/:id/hello` payloads into existing runners with structural stabilization.
- */
 export function mergeHelloRunners(
   prev: RemoteRunnerInfo[],
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
@@ -569,10 +587,10 @@ export function mergeHelloRunners(
       ...(fresh.codexGoal !== undefined ? { codexGoal: fresh.codexGoal } : {}),
       ...(fresh.availableAgents && fresh.availableAgents.length > 0 ? { availableAgents: fresh.availableAgents } : {}),
       ...(fresh.models ? { models: fresh.models } : {}),
-      candidates: fresh.candidates,
+      candidates: fresh.hasFullDiscovery ? fresh.candidates : r.candidates,
       pendingApprovals: fresh.pendingApprovals,
       pendingQuestions: fresh.pendingQuestions,
-      hasFullDiscovery: true,
+      hasFullDiscovery: fresh.hasFullDiscovery,
     };
   });
   return stabilizeRunners(prev, next);

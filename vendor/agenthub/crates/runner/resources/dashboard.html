@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" id="themeColorMeta">
+  <meta name="color-scheme" content="light dark">
+  <link rel="manifest" href="/manifest.json?v=__ASSETS_VERSION__">
+  <title>AgentHub</title>
+  <link rel="icon" type="image/png" sizes="28x28" href="/icon-28.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="30x30" href="/icon-30.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="36x36" href="/icon-36.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="42x42" href="/icon-42.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="56x56" href="/icon-56.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="64x64" href="/icon-64.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="72x72" href="/icon-72.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="96x96" href="/icon-96.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="48x48" href="/icon-48.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="40x40" href="/icon-40.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="24x24" href="/icon-24.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="20x20" href="/icon-20.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="16x16" href="/icon-16.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="128x128" href="/icon-128.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon-256.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png?v=__ASSETS_VERSION__">
+  <link rel="icon" type="image/png" sizes="any" href="/icon.png?v=__ASSETS_VERSION__">
+  <link rel="apple-touch-icon" href="/icon-192.png?v=__ASSETS_VERSION__">
+  <script id="app-layout-data" type="application/json">{}</script>
+  <link rel="stylesheet" href="/dashboard.css?v=__ASSETS_VERSION__">
+
+</head>
+<body class="window side-nav">
+  <aside class="sidebar" id="side">
+    <div class="side-top">
+      <button class="icon side-toggle rail-toggle" onclick="toggleSideNav()" title="隐藏侧边栏 (Ctrl+Shift+S)" aria-label="隐藏侧边栏">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect class="st-pane" x="2.5" y="3.5" width="19" height="17" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path class="st-pane" d="M9 3.5v17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="nav-slot side-slot" id="navSideSlot">
+          <nav id="nav" aria-label="主导航">
+      <span class="rail-hl" id="railHl" aria-hidden="true"></span>
+      <button data-view="sessions" class="on" onclick="switchView('sessions')" title="会话 Sessions"><span>会话</span></button>
+      <button data-view="agents" onclick="switchView('agents')" title="智能体 Agents"><span>智能体</span></button>
+      <button data-view="usage" onclick="switchView('usage')" title="用量 Usage"><span>用量</span></button>
+      <button data-view="workspaces" onclick="switchView('workspaces')" title="工作区 Workspaces"><span>工作区</span></button>
+    </nav>
+    </div>
+    <div class="side-foot">
+      <button class="side-gw off" id="headerPairBtn" onclick="openSettings('gateway')" title="云端 Web 控制台设备配对与绑定状态">
+        <i></i>
+        <span id="headerPairText">未绑定 Web 控制台</span>
+      </button>
+    </div>
+    <div class="side-edge" id="sideEdge" role="separator" aria-orientation="vertical" tabindex="0" title="拖动调整侧栏宽度"></div>
+  </aside>
+
+  <header class="top">
+    <div class="top-left">
+      <button class="icon side-toggle" id="sideToggle" onclick="toggleSideNav()" title="展开侧边栏 (Ctrl+Shift+S)" aria-label="展开侧边栏">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect class="st-pane" x="2.5" y="3.5" width="19" height="17" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path class="st-pane" d="M9 3.5v17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+      <div class="crumb" id="topCrumb">
+        <b id="topCrumbTitle">会话</b><i>·</i><span id="topCrumbSub">Sessions</span>
+      </div>
+    </div>
+    <div class="nav-slot top-slot" id="navTopSlot"><span class="thumb" id="segThumb"></span></div>
+    <div class="actions">
+      <button class="icon settings-btn" id="btnSettings" onclick="toggleSettings()" title="设置 (Ctrl+,)" aria-label="设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="view-slot">
+  <main class="view active" id="view-sessions" tabindex="-1">
+    <div class="led-strip" id="ledStrip" style="display:none;" aria-hidden="true">
+      <div class="blk">
+        <span class="k">历史会话</span>
+        <span class="v" id="statTotalSessions">-</span>
+        <span class="sub" id="statSessionsBreakdown" title="Claude Code · Codex · Antigravity">Claude Code - · Codex -</span>
+      </div>
+      <button class="blk clickable cta" id="pairTile" onclick="openSettings('gateway')" title="点击关联云端 Web 控制台">
+        <span class="k">云端 Web 绑定</span>
+        <span class="v" id="statWebPairingStatus">未绑定</span>
+        <span class="sub" id="statWebPairingSub">点击关联 Web 控制台</span>
+      </button>
+      <div class="blk">
+        <span class="k">上游模型</span>
+        <span class="v" id="statTotalModels">-</span>
+        <span class="sub" id="statGatewaySource">多模型自动路由</span>
+      </div>
+      <div class="blk">
+        <span class="k">工作区</span>
+        <span class="v" id="statTotalWorkspaces">-</span>
+        <span class="sub" id="statWorkspacesSub">本地项目开发根目录</span>
+      </div>
+    </div>
+
+    <div class="tools">
+      <input type="search" id="sessionSearchInput" class="inp" placeholder="搜索提示词、会话 ID、模型或目录…" oninput="filterSessionsList()">
+      <span class="tag" id="sessionCountBadge">正在加载…</span>
+      <span class="grow"></span>
+      <label class="pick-all" id="sessionPickAllWrap" hidden>
+        <input type="checkbox" id="sessionPickAll" onchange="togglePickAllSessions(this.checked)">
+        <span>全选</span>
+      </label>
+      <span class="tag" id="sessionPickedCount" hidden>0 个已选</span>
+      <button class="text action danger" id="sessionDeleteBtn" onclick="askDeleteSessions()" disabled>
+        <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg></span>
+        <span>删除</span>
+      </button>
+      <button class="text action" onclick="refreshDashboard(true)" id="refreshBtn" title="立即重新探测">
+        <svg class="ic" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 3v4h-4M2.5 17v-4h4"/><path d="M3 9.5a7 7 0 0 1 13-2.5M17 10.5a7 7 0 0 1-13 2.5"/></g></svg>
+        <span>刷新</span>
+      </button>
+    </div>
+    <div class="session-agent-bar" id="sessionAgentTabs" role="group" aria-label="按 Agent 分类筛选"></div>
+    <div class="stack" id="sessionsContainer">
+      <div class="skeleton-card" aria-busy="true" aria-label="正在加载会话…">
+        <div class="skeleton-row"><div class="skeleton-bar" style="width: 100%;"></div></div>
+        <div class="skeleton-row"><div class="skeleton-bar" style="width: 85%;"></div></div>
+        <div class="skeleton-row"><div class="skeleton-bar" style="width: 92%;"></div></div>
+        <div class="skeleton-row"><div class="skeleton-bar" style="width: 76%;"></div></div>
+        <div class="skeleton-row"><div class="skeleton-bar" style="width: 60%;"></div></div>
+      </div>
+    </div>
+  </main>
+
+  <main class="view" id="view-agents" tabindex="-1">
+    <div class="tools">
+      <span class="label">官方运行时探测矩阵</span>
+      <span class="grow"></span>
+      <span class="tag" id="agentsCountBadge">正在加载…</span>
+    </div>
+    <div class="list" id="agentsGrid">
+      <div class="skeleton-card" style="padding: 0 16px; gap: 0;" aria-busy="true" aria-label="正在加载智能体…">
+        <div class="row" style="display: flex; align-items: center; gap: 14px; min-height: 52px; border-bottom: var(--rule-2);"><div class="skeleton-bar" style="width: 26px; height: 26px; border-radius: 6px; flex: none;"></div><div class="who" style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px;"><div style="display: flex; align-items: center; gap: 8px;"><div class="skeleton-bar" style="width: 120px; height: 15px;"></div><div class="skeleton-bar" style="width: 60px; height: 15px; border-radius: 4px;"></div><div class="skeleton-bar" style="width: 48px; height: 15px; border-radius: 4px;"></div></div><div class="skeleton-bar" style="width: 65%; height: 11px;"></div></div><div class="skeleton-bar" style="width: 64px; height: 20px; border-radius: 4px; flex: none;"></div></div>
+        <div class="row" style="display: flex; align-items: center; gap: 14px; min-height: 52px; border-bottom: var(--rule-2);"><div class="skeleton-bar" style="width: 26px; height: 26px; border-radius: 6px; flex: none;"></div><div class="who" style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px;"><div style="display: flex; align-items: center; gap: 8px;"><div class="skeleton-bar" style="width: 140px; height: 15px;"></div><div class="skeleton-bar" style="width: 60px; height: 15px; border-radius: 4px;"></div><div class="skeleton-bar" style="width: 48px; height: 15px; border-radius: 4px;"></div></div><div class="skeleton-bar" style="width: 75%; height: 11px;"></div></div><div class="skeleton-bar" style="width: 64px; height: 20px; border-radius: 4px; flex: none;"></div></div>
+        <div class="row" style="display: flex; align-items: center; gap: 14px; min-height: 52px; border-bottom: var(--rule-2);"><div class="skeleton-bar" style="width: 26px; height: 26px; border-radius: 6px; flex: none;"></div><div class="who" style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px;"><div style="display: flex; align-items: center; gap: 8px;"><div class="skeleton-bar" style="width: 110px; height: 15px;"></div><div class="skeleton-bar" style="width: 60px; height: 15px; border-radius: 4px;"></div><div class="skeleton-bar" style="width: 48px; height: 15px; border-radius: 4px;"></div></div><div class="skeleton-bar" style="width: 50%; height: 11px;"></div></div><div class="skeleton-bar" style="width: 64px; height: 20px; border-radius: 4px; flex: none;"></div></div>
+        <div class="row" style="display: flex; align-items: center; gap: 14px; min-height: 52px;"><div class="skeleton-bar" style="width: 26px; height: 26px; border-radius: 6px; flex: none;"></div><div class="who" style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px;"><div style="display: flex; align-items: center; gap: 8px;"><div class="skeleton-bar" style="width: 130px; height: 15px;"></div><div class="skeleton-bar" style="width: 60px; height: 15px; border-radius: 4px;"></div><div class="skeleton-bar" style="width: 48px; height: 15px; border-radius: 4px;"></div></div><div class="skeleton-bar" style="width: 60%; height: 11px;"></div></div><div class="skeleton-bar" style="width: 64px; height: 20px; border-radius: 4px; flex: none;"></div>
+      </div>
+      </div>
+    </div>
+  </main>
+
+  <main class="view" id="view-usage" tabindex="-1">
+    <div class="usage-head">
+      <div class="segs" id="usageTabs" role="tablist" aria-label="用量视图">
+        <button type="button" class="opt on" role="tab" data-utab="overview">概览</button>
+        <button type="button" class="opt" role="tab" data-utab="requests">请求</button>
+        <button type="button" class="opt" role="tab" data-utab="sessions">会话</button>
+        <button type="button" class="opt" role="tab" data-utab="context">上下文</button>
+      </div>
+      <div class="segs" id="usagePeriods" aria-label="时间范围">
+        <button type="button" class="opt" data-period="today">今天</button>
+        <button type="button" class="opt on" data-period="7d">7 天</button>
+        <button type="button" class="opt" data-period="30d">30 天</button>
+        <button type="button" class="opt" data-period="all">全部</button>
+      </div>
+      <span class="grow"></span>
+      <button class="icon" id="usageReload" onclick="loadUsage(true)" title="立即刷新用量" aria-label="立即刷新用量">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 3v4h-4M2.5 17v-4h4"/><path d="M3 9.5a7 7 0 0 1 13-2.5M17 10.5a7 7 0 0 1-13 2.5"/></svg>
+      </button>
+    </div>
+
+    <section class="usage-pane" id="usagePaneOverview">
+      <div class="led-strip" id="usageKpi">
+        <div class="blk">
+          <span class="k">请求</span>
+          <span class="v" id="ukCalls">—</span>
+          <span class="sub" id="ukCallsSub">—</span>
+        </div>
+        <div class="blk">
+          <span class="k">Token</span>
+          <span class="v" id="ukTokens">—</span>
+          <span class="sub" id="ukTokensSub">—</span>
+        </div>
+        <div class="blk">
+          <span class="k">预估花费</span>
+          <span class="v cost" id="ukCost">—</span>
+          <span class="sub" id="ukCostSub">按模型费率估算</span>
+        </div>
+        <div class="blk">
+          <span class="k">缓存命中</span>
+          <span class="v" id="ukCache">—</span>
+          <span class="sub" id="ukCacheSub">—</span>
+          <div class="meter"><i id="ukCacheMeter"></i></div>
+        </div>
+        <div class="blk">
+          <span class="k">输出速度</span>
+          <span class="v" id="ukSpeed">—</span>
+          <span class="sub" id="ukSpeedSub">—</span>
+        </div>
+      </div>
+
+      <section class="led-trend mt">
+        <div class="led-bar">
+          <div class="segs" id="ledMetric" aria-label="趋势指标"></div>
+          <span class="grow"></span>
+          <span class="led-split"><span class="led-by">分组</span><span class="segs" id="ledSplit" aria-label="趋势分组"></span></span>
+        </div>
+        <div class="led-body">
+          <div class="led-chart" id="ledChart"></div>
+          <div class="led-rank" id="ledRank"></div>
+        </div>
+      </section>
+
+      <section class="led-heat mt" id="ledHeat">
+        <div class="led-bar">
+          <div class="heat-title"><b>用量热力图</b><span>最近 53 周，每个方块是一天</span></div>
+          <span class="grow"></span>
+          <div class="segs" id="ledHeatMetric" aria-label="热力图指标"></div>
+        </div>
+        <div class="heat-scroll" id="ledHeatScroll"></div>
+        <div class="heat-foot"></div>
+        <div class="heat-tip" id="ledHeatTip" hidden></div>
+      </section>
+      <p class="usage-note" id="usageNote"></p>
+    </section>
+
+    <section class="usage-pane" id="usagePaneRequests" hidden>
+      <div class="led-req-bar">
+        <div class="segs" id="ledSubTabs" role="tablist" aria-label="明细维度">
+          <button type="button" class="opt on" data-subview="logs">请求日志</button>
+          <button type="button" class="opt" data-subview="providers">供应商</button>
+          <button type="button" class="opt" data-subview="models">模型</button>
+        </div>
+
+        <input class="inp led-search" id="ledQ" type="search" placeholder="搜索模型、供应商、会话、目录或错误…" autocomplete="off" spellcheck="false">
+
+        <span class="grow"></span>
+        <span class="tag" id="ledCount">0 条请求</span>
+
+        <div class="led-filter-picker" id="ledFilterPickerWrap">
+          <button type="button" class="text action led-filter-trigger" id="ledFilterBtn" onclick="toggleLedgerFilterMenu(event)" title="按应用、供应商、模型、状态或消耗等级嵌套筛选" aria-haspopup="true" aria-expanded="false">
+            <span class="ic"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h14l-5.5 6.2v4.6l-3 1.5v-6.1L3 4.5z"/></svg></span>
+            <span>筛选</span>
+            <span class="led-filter-badge" id="ledFilterBadge" hidden>0</span>
+          </button>
+          <div class="led-pop-menu led-cascade-menu" id="ledFilterMenu" hidden></div>
+        </div>
+
+        <div class="led-col-picker" id="ledColPickerWrap">
+          <button type="button" class="text action" id="ledColsBtn" onclick="toggleLedgerColsMenu(event)" title="自定义显示列" aria-haspopup="true" aria-expanded="false">
+            <span class="ic"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M7.5 3.5v13M12.5 3.5v13"/></svg></span>
+            <span>显示列</span>
+          </button>
+          <div class="led-pop-menu led-cols-menu" id="ledColsMenu" hidden></div>
+        </div>
+
+        <button type="button" class="text action" id="ledExportCsvBtn" onclick="exportLedgerCsv()" title="把当前筛选出的记录导出为 CSV 文件">
+          <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg></span>
+          <span>导出 CSV</span>
+        </button>
+      </div>
+
+      <div class="led-active-chips" id="ledActiveChips" hidden></div>
+      <div class="led-export-notice" id="ledExportNotice" hidden></div>
+
+      <div class="led-wrap" id="ledWrap">
+        <div class="skeleton-card" aria-busy="true" aria-label="正在读取用量…">
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 100%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 85%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 92%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 70%;"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="usage-pane" id="usagePaneSessions" hidden>
+      <p class="usage-note">本周期内有调用的会话，按最后活动排序；Token 与费用为该会话在本周期内的合计。</p>
+      <div class="led-wrap" id="usageSessions">
+        <div class="skeleton-card" aria-busy="true" aria-label="正在读取用量会话…">
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 95%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 80%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 88%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 65%;"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="usage-pane" id="usagePaneContext" hidden>
+      <p class="usage-note">每个会话最后一次成功调用交给模型的提示词大小（输入 + 缓存），也就是会话结束时上下文长到了多大。条形按本周期内最大的会话归一。</p>
+      <div class="led-wrap" id="usageContext">
+        <div class="skeleton-card" aria-busy="true" aria-label="正在读取上下文用量…">
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 90%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 75%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 82%;"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar" style="width: 60%;"></div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <main class="view" id="view-workspaces" tabindex="-1">
+    <div class="tools">
+      <span class="label">项目工作区会话活动与 Token 消耗排行</span>
+      <span class="grow"></span>
+      <span class="tag" id="workspacesCountBadge">正在加载…</span>
+    </div>
+    <div class="list" id="workspacesList">
+      <div class="skeleton-card" style="padding: 0 16px; gap: 0;" aria-busy="true" aria-label="正在加载工作区…">
+        <div class="row stat" style="display: grid; grid-template-columns: 32px minmax(0, 1fr) 112px 92px; align-items: center; gap: 16px; min-height: 56px; border-bottom: var(--rule-2);"><div class="skeleton-bar" style="width: 32px; height: 32px; border-radius: var(--r-s);"></div><div style="min-width: 0; display: flex; flex-direction: column; gap: 6px;"><div class="skeleton-bar" style="width: 48%; height: 16px;"></div><div class="skeleton-bar" style="width: 75%; height: 11px;"></div></div><div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;"><div class="skeleton-bar" style="width: 58px; height: 16px;"></div><div class="skeleton-bar" style="width: 44px; height: 11px;"></div></div><div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;"><div class="skeleton-bar" style="width: 52px; height: 14px;"></div><div class="skeleton-bar" style="width: 40px; height: 11px;"></div>
+      </div>
+        </div>
+        <div class="row stat" style="display: grid; grid-template-columns: 32px minmax(0, 1fr) 112px 92px; align-items: center; gap: 16px; min-height: 56px; border-bottom: var(--rule-2);">
+          <div class="skeleton-bar" style="width: 32px; height: 32px; border-radius: var(--r-s);"></div>
+          <div style="min-width: 0; display: flex; flex-direction: column; gap: 6px;">
+            <div class="skeleton-bar" style="width: 60%; height: 16px;"></div>
+            <div class="skeleton-bar" style="width: 65%; height: 11px;"></div>
+          </div>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;">
+            <div class="skeleton-bar" style="width: 58px; height: 16px;"></div>
+            <div class="skeleton-bar" style="width: 44px; height: 11px;"></div>
+          </div>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;">
+            <div class="skeleton-bar" style="width: 52px; height: 14px;"></div>
+            <div class="skeleton-bar" style="width: 40px; height: 11px;"></div>
+          </div>
+        </div>
+        <div class="row stat" style="display: grid; grid-template-columns: 32px minmax(0, 1fr) 112px 92px; align-items: center; gap: 16px; min-height: 56px; border-bottom: var(--rule-2);">
+          <div class="skeleton-bar" style="width: 32px; height: 32px; border-radius: var(--r-s);"></div>
+          <div style="min-width: 0; display: flex; flex-direction: column; gap: 6px;">
+            <div class="skeleton-bar" style="width: 42%; height: 16px;"></div>
+            <div class="skeleton-bar" style="width: 80%; height: 11px;"></div>
+          </div>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;">
+            <div class="skeleton-bar" style="width: 58px; height: 16px;"></div>
+            <div class="skeleton-bar" style="width: 44px; height: 11px;"></div>
+          </div>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;">
+            <div class="skeleton-bar" style="width: 52px; height: 14px;"></div>
+            <div class="skeleton-bar" style="width: 40px; height: 11px;"></div>
+          </div>
+        </div>
+        <div class="row stat" style="display: grid; grid-template-columns: 32px minmax(0, 1fr) 112px 92px; align-items: center; gap: 16px; min-height: 56px;">
+          <div class="skeleton-bar" style="width: 32px; height: 32px; border-radius: var(--r-s);"></div>
+          <div style="min-width: 0; display: flex; flex-direction: column; gap: 6px;">
+            <div class="skeleton-bar" style="width: 55%; height: 16px;"></div>
+            <div class="skeleton-bar" style="width: 70%; height: 11px;"></div>
+          </div>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;">
+            <div class="skeleton-bar" style="width: 58px; height: 16px;"></div>
+            <div class="skeleton-bar" style="width: 44px; height: 11px;"></div>
+          </div>
+          <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 5px;">
+            <div class="skeleton-bar" style="width: 52px; height: 14px;"></div>
+            <div class="skeleton-bar" style="width: 40px; height: 11px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <main class="view view-settings" id="view-settings" tabindex="-1">
+    <div class="row-head set-head">
+      <div class="set-tabs" id="setTabs" role="tablist" aria-label="设置">
+        <button type="button" role="tab" id="setTab-general" data-set="general" aria-controls="setPage-general" aria-selected="true">通用</button>
+        <button type="button" role="tab" id="setTab-appearance" data-set="appearance" aria-controls="setPage-appearance" aria-selected="false">外观</button>
+        <button type="button" role="tab" id="setTab-gateway" data-set="gateway" aria-controls="setPage-gateway" aria-selected="false">设备与网关</button>
+        <button type="button" role="tab" id="setTab-capabilities" data-set="capabilities" aria-controls="setPage-capabilities" aria-selected="false">能力生态</button>
+        <button type="button" role="tab" id="setTab-plugins" data-set="plugins" aria-controls="setPage-plugins" aria-selected="false">插件</button>
+        <button type="button" role="tab" id="setTab-about" data-set="about" aria-controls="setPage-about" aria-selected="false">关于</button>
+      </div>
+      <input class="inp set-q" id="setQ" type="search" placeholder="查找设置…" aria-label="查找设置">
+    </div>
+    <p class="set-none" id="setNone" role="status" hidden></p>
+
+    <section class="set-page" id="setPage-general" role="tabpanel" aria-labelledby="setTab-general">
+      <div class="list prefs">
+        <div class="row pref">
+          <div class="who">
+            <div class="name">重新探测</div>
+            <div class="sub">立即重新读取本机的会话、智能体、模型与能力生态，不等下一轮自动探测</div>
+          </div>
+          <button type="button" class="text action" onclick="refreshDashboard(true)" id="setRefreshBtn">
+            <span class="ic"><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 3v4h-4M2.5 17v-4h4"/><path d="M3 9.5a7 7 0 0 1 13-2.5M17 10.5a7 7 0 0 1-13 2.5"/></g></svg></span>
+            <span>立即刷新</span>
+          </button>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">侧边栏</div>
+            <div class="sub">在本机窗口足够宽时显示左侧导航，窄窗口中导航回到顶栏</div>
+          </div>
+          <div class="segs" id="sideNavSegs">
+            <button type="button" class="opt" data-side="on" onclick="setSideNavFromSettings(true)">显示</button>
+            <button type="button" class="opt" data-side="off" onclick="setSideNavFromSettings(false)">隐藏</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="set-page" id="setPage-appearance" role="tabpanel" aria-labelledby="setTab-appearance" hidden>
+      <div class="list prefs">
+        <div class="row pref">
+          <div class="who">
+            <div class="name">主题</div>
+            <div class="sub">在浅色与深色主题间切换，窗口标题栏同步取色</div>
+          </div>
+          <div class="segs theme-segs">
+            <button type="button" class="opt" id="themeOptLight" onclick="setAppTheme('light')">浅色</button>
+            <button type="button" class="opt" id="themeOptDark" onclick="setAppTheme('dark')">深色</button>
+          </div>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">动效</div>
+            <div class="sub">页面切换、骨架加载与数字滚动过渡；开启系统 "减少动态效果" 时自动关闭</div>
+          </div>
+          <div class="segs" id="motionSegs">
+            <button type="button" class="opt" data-motion="on" onclick="setMotion('on')">完整</button>
+            <button type="button" class="opt" data-motion="off" onclick="setMotion('off')">精简</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="set-page" id="setPage-gateway" role="tabpanel" aria-labelledby="setTab-gateway" hidden>
+      <div class="list prefs">
+        <div class="row pref">
+          <div class="who">
+            <div class="name">本机设备名称</div>
+            <div class="sub">云端控制台里显示的名字，不改变设备 ID</div>
+          </div>
+          <span class="grow"></span>
+          <div class="inline-edit-group">
+            <div class="inline-edit-wrap">
+              <svg class="inline-edit-ic" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="11" rx="2"/><path d="M7 17.5h6M10 14.5v3"/></svg>
+              <input id="deviceNameInput" class="inline-edit-input" type="text" maxlength="64" placeholder="例如 书房主机" aria-label="本机设备名称" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();submitDeviceName();}">
+            </div>
+            <button type="button" class="text action primary inline-edit-btn" id="deviceNameSaveBtn" onclick="submitDeviceName()">
+              <span>保存</span>
+            </button>
+          </div>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">本机设备 ID</div>
+            <div class="sub mono" id="modalDeviceId">-</div>
+          </div>
+          <button type="button" class="text action" onclick="copyDeviceId()">复制</button>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">硬件公钥</div>
+            <div class="sub mono" id="modalDeviceKey">-</div>
+          </div>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">绑定到云端 Web 控制台</div>
+            <div class="sub">本机主动出站连接，无需在路由器上开放端口</div>
+          </div>
+          <span class="tag" id="pairStateTag">未绑定</span>
+        </div>
+        <div class="ok-box" id="pairedStatusBox" hidden>
+          <b>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+            <span>已成功配对到云端 AgentHub</span>
+          </b>
+          <div class="sub" id="pairedGatewayInfo"></div>
+          <div style="margin-top: 8px;">
+            <button type="button" class="text action danger" id="unpairSubmitBtn" onclick="submitDeviceUnpair()">
+              <span>解除配对绑定</span>
+            </button>
+          </div>
+        </div>
+        <form class="pref-form" id="pairForm" onsubmit="submitDevicePairing(event)">
+          <label for="gatewayInput">网关地址</label>
+          <input id="gatewayInput" type="text" placeholder="控制台地址，例如 https://agenthub.yourdomain.com">
+          <label for="bindingCodeInput">配对绑定码</label>
+          <input id="bindingCodeInput" type="text" placeholder="从 AgentHub Web 控制台获取的绑定码" required>
+          <div class="bar">
+            <span class="grow"></span>
+            <button type="submit" class="text action primary" id="pairSubmitBtn">
+              <span>立即配对绑定</span>
+            </button>
+          </div>
+        </form>
+      </div>
+      <div class="list prefs mt">
+        <div class="row pref">
+          <div class="who">
+            <div class="name">上游网关</div>
+            <div class="sub" id="settingsGatewaySub">尚未探测</div>
+          </div>
+        </div>
+        <div class="row pref">
+          <div class="who"><div class="name">网关 BASE URL</div><div class="sub mono" id="settingsGatewayUrl">-</div></div>
+          <button type="button" class="text action" onclick="copyValue('settingsGatewayUrl', '网关地址')">复制</button>
+        </div>
+        <div class="row pref">
+          <div class="who"><div class="name">亲和标头</div><div class="sub mono">x-session-affinity</div></div>
+          <button type="button" class="text action" onclick="copyText('x-session-affinity'); toast('已复制亲和标头')">复制</button>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">上游模型同步</div>
+            <div class="sub">从上游网关重新拉取可用模型列表；路由与故障转移由网关管理，本机仅同步结果</div>
+          </div>
+          <button type="button" class="text action" onclick="refreshModelsCatalog(event)" id="setRefreshModels">
+            <span class="ic"><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 3v4h-4M2.5 17v-4h4"/><path d="M3 9.5a7 7 0 0 1 13-2.5M17 10.5a7 7 0 0 1-13 2.5"/></g></svg></span>
+            <span>同步模型</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="set-page" id="setPage-capabilities" role="tabpanel" aria-labelledby="setTab-capabilities" hidden>
+      <div class="list prefs">
+        <div class="row pref">
+          <div class="who">
+            <div class="name">能力生态</div>
+            <div class="sub" id="capSummarySub">自动读取本机各智能体已配置的扩展技能、MCP 服务与生命周期钩子</div>
+          </div>
+          <button type="button" class="text action" onclick="openRegisterMcpModal()" id="btnRegisterMcp">
+            <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+            <span>注册 MCP 服务</span>
+          </button>
+          <button type="button" class="text action" onclick="syncCapabilities(event)" id="btnSyncCapabilities" title="全量扫描工作区与全局智能体扩展配置">
+            <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><path d="M21.5 2v6h-6M2.5 22v-6h6"/><path d="M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.3"/></svg></span>
+            <span>重新探测</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="cap-filter-bar mt">
+        <div class="segs cap-segs" id="capSubTabs">
+          <button type="button" class="seg-btn on" data-tab="all" onclick="switchCapTab('all')">
+            <span>全部 (<span id="capCountAll">0</span>)</span>
+          </button>
+          <button type="button" class="seg-btn" data-tab="skills" onclick="switchCapTab('skills')">
+            <span>技能 (<span id="capCountSkills">0</span>)</span>
+          </button>
+          <button type="button" class="seg-btn" data-tab="mcp" onclick="switchCapTab('mcp')">
+            <span>MCP (<span id="capCountMcp">0</span>)</span>
+          </button>
+          <button type="button" class="seg-btn" data-tab="hooks" onclick="switchCapTab('hooks')">
+            <span>钩子 (<span id="capCountHooks">0</span>)</span>
+          </button>
+        </div>
+        <div class="cap-search-wrap">
+          <span class="cap-search-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <input type="search" class="cap-search-input" id="capSearchInput" placeholder="搜索技能、MCP 服务器、拦截命令或智能体…" oninput="filterCapabilities()" />
+        </div>
+      </div>
+
+      <div class="list mt" id="capSkillsSection">
+        <div class="row-head">
+          <span class="label">扩展技能库</span>
+          <span class="grow"></span>
+          <span class="tag" id="capSkillsSectionBadge">0 个技能</span>
+        </div>
+        <div class="cap-rows" id="capSkillsGrid"></div>
+      </div>
+
+      <div class="list mt" id="capMcpSection">
+        <div class="row-head">
+          <span class="label">MCP 服务器</span>
+          <span class="grow"></span>
+          <span class="tag" id="capMcpSectionBadge">0 个服务</span>
+        </div>
+        <div class="cap-rows" id="capMcpGrid"></div>
+      </div>
+
+      <div class="list mt" id="capHooksSection">
+        <div class="row-head">
+          <span class="label">生命周期钩子</span>
+          <span class="grow"></span>
+          <span class="tag" id="capHooksSectionBadge">0 个钩子</span>
+        </div>
+        <div class="cap-rows" id="capHooksGrid"></div>
+      </div>
+    </section>
+
+    <section class="set-page" id="setPage-plugins" role="tabpanel" aria-labelledby="setTab-plugins" hidden>
+      <div class="list prefs">
+        <div class="row pref" id="pluginRegistryRow">
+          <div class="who">
+            <div class="name">插件仓库地址 <span class="tag" id="pluginsSourceTag">本地状态</span></div>
+            <div class="sub">Runner 从该注册表拉取插件目录并按 SHA-256 校验安装，留空恢复官方默认仓库</div>
+          </div>
+          <div class="plugin-reg-controls">
+            <input type="url" class="inp" id="pluginRegistryInput" placeholder="https://raw.githubusercontent.com/xiaoran7/agenthub-plugins/main/registry.json" aria-label="插件仓库地址" />
+            <button type="button" class="text action" onclick="savePluginRegistry()">保存仓库</button>
+            <button type="button" class="text action primary" id="pluginRefreshCatalogBtn" onclick="refreshPluginCatalog()">刷新目录</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="list mt" id="pluginsInstalledSection">
+        <div class="row-head">
+          <span class="label">已安装插件</span>
+          <span class="grow"></span>
+          <span class="tag" id="pluginsInstalledBadge">0 个已安装</span>
+        </div>
+        <div class="cap-rows" id="pluginsInstalledList"></div>
+      </div>
+
+      <div class="list mt" id="pluginsCatalogSection">
+        <div class="row-head">
+          <span class="label">可用插件目录</span>
+          <span class="grow"></span>
+          <span class="tag" id="pluginsCatalogBadge">0 个可用</span>
+        </div>
+        <div class="cap-rows" id="pluginsCatalogList"></div>
+      </div>
+    </section>
+
+    <section class="set-page" id="setPage-about" role="tabpanel" aria-labelledby="setTab-about" hidden>
+      <div class="list prefs">
+        <div class="row pref">
+          <div class="who"><div class="name">核心版本</div><div class="sub mono" id="settingsVersion">AgentHub Runner</div></div>
+        </div>
+        <div class="row pref">
+          <div class="who"><div class="name">服务监听</div><div class="sub mono" id="settingsEndpoint">http://127.0.0.1:4200</div></div>
+        </div>
+        <div class="row pref">
+          <div class="who"><div class="name">数据存储</div><div class="sub mono" id="settingsDataDir">~/.agenthub</div></div>
+          <button type="button" class="text action" onclick="openDataDirectory()" title="在本地文件资源管理器中打开数据目录">
+            <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+            <span>打开目录</span>
+          </button>
+        </div>
+        <div class="row pref">
+          <div class="who">
+            <div class="name">控制台热重载</div>
+            <div class="sub" id="hotReloadSub">开发构建下直接读取 resources/，改动即刷新窗口</div>
+          </div>
+          <span class="tag" id="hotReloadTag">发布构建</span>
+        </div>
+      </div>
+      <div class="list prefs mt">
+        <div class="row pref danger">
+          <div class="who">
+            <div class="name">退出守护进程</div>
+            <div class="sub">注销系统托盘并安全释放监听端口，之后可关闭桌面窗口</div>
+          </div>
+          <button type="button" class="text action danger" onclick="shutdownRunner()">
+            <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"/></svg></span>
+            <span>停止并退出</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+  </div>
+
+  <div id="registerMcpModal" class="modal">
+    <div class="dialog">
+      <form class="editor" onsubmit="submitRegisterMcp(event)">
+        <div class="ehead">
+          <span class="ic accent">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10M12 20V4M6 20v-6"/><circle cx="18" cy="10" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="6" cy="14" r="2"/></svg>
+          </span>
+          <b>注册 MCP 服务器</b>
+          <span class="note">接入本地 Stdio 进程或远程 SSE / HTTP 服务</span>
+          <button type="button" class="icon push" onclick="closeRegisterMcpModal()" title="关闭 (Esc)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M17.5 6.5 6.5 17.5M6.5 6.5l11 11"/></svg>
+          </button>
+        </div>
+
+        <label for="mcpFormName">服务标识</label>
+        <div>
+          <input type="text" class="inp mono" id="mcpFormName" placeholder="例如: filesystem, github, postgres, memory" required />
+          <span class="hint">唯一标识符，将用于智能体配置文件键名</span>
+        </div>
+
+        <label>传输模式</label>
+        <div>
+          <div class="segs theme-segs" id="mcpTransportSegs">
+            <button type="button" class="seg-btn on" data-transport="stdio" onclick="selectMcpTransport('stdio')"><span>本地 Stdio 进程</span></button>
+            <button type="button" class="seg-btn" data-transport="sse" onclick="selectMcpTransport('sse')"><span>远程 SSE / HTTP</span></button>
+          </div>
+        </div>
+
+        <div id="mcpStdioFields" style="display:contents;">
+          <label for="mcpFormCommand">启动命令</label>
+          <div>
+            <input type="text" class="inp mono" id="mcpFormCommand" placeholder="例如: npx, node, python, C:\Tools\mcp-server.exe" />
+            <span class="hint">启动协议服务的宿主程序命令或绝对路径</span>
+          </div>
+
+          <label for="mcpFormArgs">命令参数</label>
+          <div>
+            <input type="text" class="inp mono" id="mcpFormArgs" placeholder="参数用空格分隔，例如: -y @modelcontextprotocol/server-filesystem C:\Projects\workspace" />
+            <span class="hint">传递给可执行程序的命令行参数</span>
+          </div>
+        </div>
+
+        <div id="mcpHttpFields" style="display:none;">
+          <label for="mcpFormUrl">远程 URL</label>
+          <div>
+            <input type="url" class="inp mono" id="mcpFormUrl" placeholder="例如: http://127.0.0.1:8000/sse 或 https://mcp.internal.net/sse" />
+            <span class="hint">支持 SSE 流式协议与 HTTP POST 规范传输端点</span>
+          </div>
+        </div>
+
+        <div class="bar">
+          <span class="status mono" id="mcpFormStatus" style="font-size:12px; color:var(--muted);"></span>
+          <span class="grow"></span>
+          <button type="button" class="text action" onclick="closeRegisterMcpModal()">取消</button>
+          <button type="submit" class="text action primary" id="btnSubmitMcp">保存并注册</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="askModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="askTitle" aria-describedby="askNote">
+    <div class="dialog narrow">
+      <div class="editor center">
+        <span class="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8.5v5"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/><path d="M10.3 4.2 2.9 17a2 2 0 0 0 1.7 3h14.8a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0Z"/></svg>
+        </span>
+        <span class="center-title" id="askTitle"></span>
+        <p class="center-note" id="askNote"></p>
+        <div class="bar center-bar">
+          <button type="button" class="text action" id="askCancelBtn">取消</button>
+          <button type="button" class="text action danger" id="askConfirmBtn">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="shutdownModal" class="modal">
+    <div class="dialog narrow">
+      <div class="editor center">
+        <span class="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M14.8 9.2 9.2 14.8M9.2 9.2l5.6 5.6"/></svg>
+        </span>
+        <span class="center-title">正在退出 AgentHub Runner</span>
+        <p class="center-note" id="shutdownModalMsg">托盘图标与后台监听服务正在安全释放…</p>
+        <p class="center-note dim">服务终止后，您可以安全关闭此桌面窗口。</p>
+      </div>
+    </div>
+  </div>
+
+  <div id="deleteSessionsModal" class="modal">
+    <div class="dialog narrow">
+      <div class="editor center">
+        <span class="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>
+        </span>
+        <span class="center-title" id="deleteSessionsTitle">删除这个会话？</span>
+        <p class="center-note" id="deleteSessionsNote">会话文件将移入 Runner 回收目录，不会立即永久清除。</p>
+        <ul class="sm-ask-list" id="deleteSessionsList"></ul>
+        <div class="bar center-bar">
+          <button type="button" class="text action" onclick="closeDeleteSessions()">取消</button>
+          <button type="button" class="text action danger" id="btnDeleteSessions" onclick="confirmDeleteSessions()">删除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/dashboard.js?v=__ASSETS_VERSION__" defer></script>
+</body>
+</html>

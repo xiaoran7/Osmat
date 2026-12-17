@@ -5,10 +5,12 @@
 
 ---
 
+> **当前 Windows 实现**　工作站和共享核心从 `vendor/agenthub` 构建。安装包和便携包包含 `runner/osmat-runner.exe`、Hub、Node.js 和驱动。托盘启动同时运行 Hub 并按偏好启动 Runner。下文的初始问题和分阶段方案保留作历史对照。
+
 ## 1. 战略定位：为什么是超集与单入口收敛
 
-当前多端协作存在"双套工具并存"的割裂感：
-- **PC 端现状（4 个分散进程 + 2 套配置目录 + 2 次登录）**：
+早期版本的多端协作存在"双套工具并存"的割裂感：
+- **PC 端初始状态（4 个分散进程 + 2 套配置目录 + 2 次登录）**：
   1. `osmat-desktop.exe`（Tauri v2 壳 + `osmat-win-driver`）；
   2. 系统 `node.exe` 运行的 `hub/osmat-hub.mjs`（`:4390`，仍要求本机预装 Node.js）；
   3. 独立下载/管理的 `agenthub-runner.exe`（`:4200`，读写 `~/.agenthub/{identity,device,binding}.json`，且 `tauri.conf.json` 当前尚未将其打入 Windows 安装包）；
@@ -29,7 +31,7 @@
 
 ## 2. 现状代码深度盘点：哪些地方必须改（8 大实测缺口）
 
-对照当前仓库真实代码，以下 **8 项缺口** 决定了从"外挂 Sidecar"迈向"原生 `osmat-runner` 超集"必须补齐的改造面：
+按设计初期的代码记录，以下 **8 项缺口** 决定了从"外挂 Sidecar"迈向"原生 `osmat-runner` 超集"必须补齐的改造面：
 
 | # | 现状模块 | 实测问题 / 阻断原因 | 改造目标 |
 | :-: | :--- | :--- | :--- |
@@ -48,15 +50,14 @@
 
 > **核心原则**：每一阶段独立可验收、向后兼容现有云端 AgentHub 中继与尚未升级的工作站，严禁"大爆炸重写"导致日常开发断流。
 
-### P0 — 随 Osmat 自动启动与安装包内置（立即着手）
+### P0 — 随 Osmat 自动启动与安装包内置（已集成）
 
 1. **统一命名与安装包内嵌**：
-   - 将受管二进制统一对外命名为 `osmat-runner`（过渡期底层仍由 `agenthub-compat.json` SHA-256 锁定验证过的 Rust Runner 构建产物，支持 `osmat-runner.exe` 优先、回退探测 `agenthub-runner.exe`）。
-   - 修改 `apps/desktop-win/src-tauri/tauri.conf.json`，将 `binaries/osmat-runner-*` 纳入打包清单，确保安装版 `Osmat` 自带 Runner。
+   - `stage-agenthub-runner.mjs` 按源码锁构建并核验 `osmat-runner.exe`。`tauri.conf.json` 收录 `resources/runner/*` 和 `resources/hub/*`。
 2. **Rust 一级生命周期监管（随 Osmat 启动）**：
    - 在 `apps/desktop-win/src-tauri/src/host_runtime.rs` 新增 `osmat_runner` 守护模块（独立 `FloorJobCage`），随 `osmat-desktop` 启动自动拉起：
      - **防撞车红线**：拉起前先探 `127.0.0.1:4200/api/status` 与互斥锁；若检测到用户手工启动的旧版 `agenthub-runner`，自动进入只读复用态（`external_running`），绝不抢端口或触发同一 `device_id` 双连互踢，并在 UI 提示一键迁移关闭旧进程。
-     - **托盘常驻模式**：支持 Windows 开机静默托盘自启（`--headless-tray`），仅维持 Rust 托盘 + `osmat-runner`（不创建 WebView2，总内存保持 `< 20 MB` 级），让手机随时随地连回电脑。
+     - **托盘常驻模式**支持 `--headless-tray` 静默启动 Hub 和受管 Runner，打开主窗口时才加载 WebView2。
      - **优雅清场**：用户点击"彻底退出 Osmat"时，通过 `FloorJobCage.terminate()` 在 `< 2 ms` 内同步清理 `osmat-hub` 与 `osmat-runner`，零孤儿进程。
 3. **前端控制面与设置对齐**：
    - 在"设置 -> 桌面与关于"新增开关：**随 Osmat 自动启动 `osmat-runner`**（已绑定网关时默认开启）、**开机静默进入托盘保持工作站在线**；

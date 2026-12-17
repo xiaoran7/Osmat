@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../src/lib/agenthubSessionTree';
-import { fetchRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
-import { shouldRejectRegressiveBackgroundSnapshot, stabilizeSessions } from '../src/state/agentHubDiff';
+import { fetchRemoteEvents, fetchRemoteSessionsSnapshot, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { mergeHelloRunners, shouldRejectRegressiveBackgroundSnapshot, stabilizeSessions } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { mergeStreamFrames, readRemoteHistory } from '../src/state/agentHubHistory';
 import { clearCachedRemoteSessionEvents, createRemotePreloader, peekRemoteSession } from '../src/state/agentHubPreload';
@@ -38,6 +38,18 @@ function snapshot(hub: string, cursor: number) {
     kind: 'history/snapshot', hub_session_id: hub,
     raw: { params: { items: [{ kind: 'message', role: 'assistant', id: `reply-${hub}`, text: hub }] } },
   } } };
+}
+
+function windowSnapshot(cursor: number, turn: string, output: string, finished = true) {
+  const message = { kind: 'message', role: 'assistant', turn_id: turn };
+  const progress = { ...message, text: 'Working', phase: 'commentary' };
+  const tool = { kind: 'tool', role: 'assistant', text: output };
+  const summary = { ...message, text: 'Earlier answer', phase: 'final_answer' };
+  const items = finished
+    ? [summary, progress, tool, { ...message, text: 'Answer', phase: 'final_answer' }]
+    : [{ kind: 'message', role: 'user', text: 'Earlier' }, summary, progress, tool];
+  const { runner_id, payload } = snapshot('live', cursor);
+  return { cursor, runner_id, payload: { ...payload, event: { ...payload.event, raw: { params: { items } } } } };
 }
 
 function frame(hub: string, cursor: number, kind = 'item/agentMessage/delta') {
@@ -113,6 +125,62 @@ describe('Remote session history on slow connections', () => {
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], true)).toBe(true);
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], false)).toBe(false);
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [snapshot('replacement', 5)], true)).toBe(false);
+  });
+
+  it('keeps a completed window through equal-size replays ending in an untagged tool and accepts the next turn', () => {
+    const final = windowSnapshot(0, 'one', 'output');
+    const late = windowSnapshot(20, 'one', 'trimmed', false);
+    const next = windowSnapshot(23, 'two', 'next', false);
+    const delta = JSON.parse(frame('live', 21).data);
+    delta.payload.event.raw.params.turnId = 'one';
+    const receipt = { cursor: 22, runner_id: runner.id, payload: { type: 'receipt' } };
+    expect(shouldRejectRegressiveBackgroundSnapshot([final], [late])).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot([final], [next])).toBe(false);
+    expect(mergeStreamFrames(null, [final], [late, delta, receipt])).toEqual([final, receipt]);
+    expect(mergeStreamFrames(null, [final], [late, next]).at(-1)).toEqual(next);
+    expect(mergeStreamFrames(null, [final], [windowSnapshot(24, 'one', 'trimmed')]).at(-1))
+      .toEqual({ ...final, cursor: 24 });
+  });
+
+  it('reopens from the local log and takes the shared cursor without replacing tool output', async () => {
+    const item = { ...session('live'), gatewayHistory: true };
+    const source = () => ({ ...historySource([item])(), runners: [{ ...runner, localDirect: true }], streamConnected: true });
+    const local = windowSnapshot(901, 'one', 'full output');
+    const remote = windowSnapshot(20, 'one', 'trimmed');
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ local_direct: true, events: [local] }))
+      .mockResolvedValueOnce(Response.json(detail(item, 20)))
+      .mockResolvedValueOnce(Response.json({ events: [remote] }));
+    vi.stubGlobal('fetch', fetch);
+    const cached = { events: [windowSnapshot(19, 'one', 'old', false)], cursor: 19, commands: [], fetchedAt: 1,
+      cursorMeta: { cursor: 19, lastPolledGlobalCursor: 19 } };
+    const signal = new AbortController().signal;
+    const opened = (await readRemoteHistory(item, cached, signal, source, undefined, true))!;
+    expect(fetch.mock.calls[0]![0]).toContain('osmat_snapshot=1');
+    expect(opened.direct).toBe(true);
+    const synced = await readRemoteHistory(item, { ...opened, cursor: 0, fetchedAt: 2 }, signal, source);
+    expect(synced?.cursorMeta.cursor).toBe(20);
+    expect(synced?.events).toEqual([{ ...local, cursor: 20 }]);
+  });
+
+  it('keeps sidebar candidates on partial hello and honors an explicit empty discovery', () => {
+    const candidate = { provider: 'codex', providerSessionId: 'test', workspacePath: workspace, title: 'Test' };
+    const previous = [{ ...runner, candidates: [candidate] }];
+    const partial = mergeHelloRunners(previous, new Map([[runner.id, { ...runner, hasFullDiscovery: false }]]));
+    expect(partial[0]?.candidates).toEqual([candidate]);
+    expect(mergeHelloRunners(partial, new Map([[runner.id, runner]]))[0]?.candidates).toEqual([]);
+  });
+
+  it('retains other workstations offline until a successful full list replaces them', async () => {
+    const previous = { cursor: 30, runners: [runner], sessions: [session('remote')] };
+    const local = { cursor: 0, runners: [{ runner_id: 'local', local_direct: true, online: true }], sessions: [] };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ ...local, gateway_unavailable: true }))
+      .mockResolvedValueOnce(Response.json(local)));
+    const partial = await fetchRemoteSessionsSnapshot(previous);
+    expect(partial.cursor).toBe(30);
+    expect(partial.sessions).toMatchObject([{ hubSessionId: 'remote', online: false, controlConnected: false }]);
+    expect((await fetchRemoteSessionsSnapshot(partial)).sessions).toEqual([]);
   });
 
   it('restores a missing snapshot before paging through tool deltas, preserving control', async () => {

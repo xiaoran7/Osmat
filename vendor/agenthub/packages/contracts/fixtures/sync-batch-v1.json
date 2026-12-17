@@ -1,0 +1,44 @@
+{
+  "protocol_version": 1,
+  "batch_id": "123e4567-e89b-42d3-a456-426614174000",
+  "device_id": "dev_56475aa75463474c0285df5dbf2bcab7",
+  "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "created_at": "2026-07-25T00:00:00Z",
+  "first_sequence": 1,
+  "last_sequence": 1,
+  "events": [
+    {
+      "sequence": 1,
+      "event_id": "123e4567-e89b-42d3-a456-426614174001",
+      "schema_version": 1,
+      "device_id": "dev_56475aa75463474c0285df5dbf2bcab7",
+      "agent_type": "codex",
+      "agent_session_id": "contract-session",
+      "event_type": "session_observed",
+      "observed_at": "2026-07-25T00:00:00Z",
+      "source": "codex_app_server",
+      "confidence": "authoritative",
+      "adapter_version": "0.1.0",
+      "payload": {
+        "project": {
+          "display_name": "contract-project",
+          "fingerprint": "6c1f11bd12bd9b596bbad5091a198fd1b1b210002b86cd155b52b4b9b586e891"
+        },
+        "state": {
+          "presence": "LIVE",
+          "activity_status": "WAITING_PERMISSION",
+          "raw_status": "active",
+          "raw_status_detail": {
+            "method": "item/commandExecution/requestApproval",
+            "source": "cli",
+            "tool_category": "shell"
+          },
+          "waiting_reason": "permission"
+        },
+        "started_at": "2026-07-24T23:59:00Z",
+        "last_activity_at": "2026-07-25T00:00:00Z"
+      }
+    }
+  ],
+  "signature": "437b56cf94eb2e61c9082255a4580c995fe82e97c7fb79978aa5e31884163e4506f54b9fdb140c431772e39cd1caefbc8242ed6ea35a58e6b12a81da4e731600"
+}

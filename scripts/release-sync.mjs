@@ -177,12 +177,20 @@ function archiveDeliverables() {
   const zipName = `Osmat-v${version}-windows-x64.zip`;
   const zipPath = join(deliverablesDir, zipName);
   if (existsSync(zipPath)) rmSync(zipPath, { force: true });
+  const archiveFiles = [
+    'osmat-desktop.exe', 'osmat-runner-native.exe', 'osmat-win-driver.exe',
+    'hub/osmat-hub.mjs', 'hub/quickjs.wasm', 'hub/node.exe', 'hub/NODE-LICENSE.txt',
+    'runner/osmat-runner.exe', 'runner/AGENTHUB-LICENSE.txt',
+  ].map(name => {
+    const path = join(winDir, 'target/release', name).replaceAll("'", "''");
+    return `@('${path}','${name}')`;
+  });
   const psZip = [
     'Add-Type -AssemblyName System.IO.Compression;',
     'Add-Type -AssemblyName System.IO.Compression.FileSystem;',
     `$z = [System.IO.Compression.ZipFile]::Open('${zipPath.replaceAll("'", "''")}', [System.IO.Compression.ZipArchiveMode]::Create);`,
     'try {',
-    `  @(@('${join(winDir, 'target/release/osmat-desktop.exe')}','osmat-desktop.exe'),@('${join(winDir, 'target/release/osmat-runner-native.exe')}','osmat-runner-native.exe'),@('${join(winDir, 'target/release/osmat-win-driver.exe')}','osmat-win-driver.exe'),@('${join(winDir, 'src-tauri/resources/hub/osmat-hub.mjs')}','hub/osmat-hub.mjs'),@('${join(winDir, 'src-tauri/resources/hub/quickjs.wasm')}','hub/quickjs.wasm'),@('${join(winDir, 'src-tauri/resources/runner/osmat-runner.exe')}','runner/osmat-runner.exe')) | ForEach-Object { [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $_[0], $_[1], [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null }`,
+    `  @(${archiveFiles.join(',')}) | ForEach-Object { [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $_[0], $_[1], [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null }`,
     '} finally { $z.Dispose() }',
   ].join(' ');
   const enc = Buffer.from(psZip, 'utf16le').toString('base64');
@@ -211,11 +219,8 @@ function buildAllAndArchive() {
   const androidDir = join(ROOT, 'apps/android-edge');
 
   // Sequential build (respects 15.3G RAM limit: never overlap Rust & Gradle)
-  run('npm', ['run', 'build:driver'], winDir);
   run('cargo', ['build', '--release', '--manifest-path', 'Cargo.toml', '-p', 'osmat-runner'], winDir);
-  run('npm', ['run', 'build:hub'], winDir);
-  run('npm', ['run', 'stage:runner'], winDir);
-  run('cargo', ['build', '--release', '--manifest-path', 'Cargo.toml', '-p', 'osmat-desktop'], winDir);
+  run('npm', ['run', 'build:host'], winDir);
 
   const gradlew = process.platform === 'win32' ? '.\\gradlew.bat' : './gradlew';
   try {

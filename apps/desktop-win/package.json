@@ -9,8 +9,9 @@
     "stage:runner": "node ../../scripts/stage-agenthub-runner.mjs",
     "build:hub": "node ../../scripts/bundle-desktop-hub.mjs",
     "build:driver": "cargo build --release --manifest-path Cargo.toml -p osmat-win-driver",
-    "build:host": "npm run build:driver && npm run build:hub && cargo build --release --manifest-path Cargo.toml -p osmat-desktop",
-    "build:host:bundled": "npm run build:driver && npm run build:hub && npm run stage:runner && cargo build --release --manifest-path Cargo.toml -p osmat-desktop",
-    "test:rust": "cargo test --workspace"
+    "build:host": "npm run build:resources && cargo build --release --manifest-path Cargo.toml -p osmat-desktop",
+    "build:host:bundled": "npm run build:host",
+    "test:rust": "cargo test --workspace && cargo test --manifest-path ../../vendor/agenthub/Cargo.toml --locked --no-default-features --lib",
+    "build:resources": "npm --prefix ../.. run build && npm run build:driver && npm run build:hub && npm run stage:runner"
   }
 }

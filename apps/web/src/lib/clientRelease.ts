@@ -1,7 +1,18 @@
+/// <reference types="vite/client" />
 import { version } from '../../package.json';
 
 export const clientVersion = version;
-const releaseBase = 'https://agenthub.tannerlab.xyz/releases/osmat/';
+
+function releaseBase() {
+  const base = import.meta.env.VITE_OSMAT_RELEASE_BASE?.trim();
+  if (!base) return '/releases/osmat/';
+  const url = new URL(base);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new Error('invalid_release_base');
+  }
+  return url.href.replace(/\/+$/, '') + '/';
+}
+
 const filenames = {
   windowsDesktop: 'windows-x64.zip',
   androidArm64: 'android-arm64-release.apk',
@@ -26,11 +37,11 @@ export function readRelease(value: unknown, target: ReleaseTarget, installed = c
   const current = installed.split('.').map(Number);
   const delta = tag.slice(1).split('.').map((part, index) => Number(part) - current[index]!);
   const newer = (delta.find(part => part !== 0) ?? 0) > 0;
-  return { tag, newer, url: releaseBase + file, size: asset.size, sha256: asset.sha256 };
+  return { tag, newer, url: releaseBase() + file, size: asset.size, sha256: asset.sha256 };
 }
 
 export async function checkClientRelease() {
-  const response = await fetch(releaseBase + 'latest.json', {
+  const response = await fetch(releaseBase() + 'latest.json', {
     credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
     signal: AbortSignal.timeout(12000),
   });

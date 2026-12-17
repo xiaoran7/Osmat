@@ -157,7 +157,9 @@ export function parseSharedComposer(value: unknown): SharedComposer | null | und
   };
 }
 
-export async function fetchRemoteSessionsSnapshot(): Promise<RemoteSessionsSnapshot> {
+export async function fetchRemoteSessionsSnapshot(
+  previous?: Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>,
+): Promise<RemoteSessionsSnapshot> {
   const res = await fetchRemoteJson<Record<string, unknown>>('/v3/remote/sessions');
   if (!res.ok || !res.data) {
     if (res.errorCode === 'AGENTHUB_NOT_CONFIGURED') {
@@ -274,6 +276,16 @@ export async function fetchRemoteSessionsSnapshot(): Promise<RemoteSessionsSnaps
     });
   }
 
+  // A local-only response during a gateway outage says nothing about other workstations.
+  if (raw.gateway_unavailable === true && previous?.cursor) {
+    const missing = previous.runners.filter(runner => !runner.localDirect && !runnerMap.has(runner.id));
+    const ids = new Set(missing.map(runner => runner.id));
+    for (const runner of missing) runners.push({ ...runner, online: false, hasFullDiscovery: false });
+    for (const session of previous.sessions) {
+      if (ids.has(session.runnerId)) sessions.push({ ...session, online: false, controlConnected: false });
+    }
+    return { configured: true, cursor: previous.cursor, runners, sessions };
+  }
   return {
     configured: true,
     cursor: typeof raw.cursor === 'number' ? raw.cursor : 0,
@@ -337,7 +349,7 @@ export async function fetchRemoteRunnerHello(runnerId: string, signal?: AbortSig
       candidates: parsed.candidates,
       pendingApprovals: parsed.pendingApprovals,
       pendingQuestions: parsed.pendingQuestions,
-      hasFullDiscovery: true,
+      hasFullDiscovery: parsed.hasFullDiscovery,
     } satisfies RemoteRunnerInfo,
   };
 }

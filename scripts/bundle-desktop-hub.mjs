@@ -5,7 +5,7 @@
  * without needing repo `node_modules` on disk.
  * Author: Tanner
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,14 +62,30 @@ if (driverSrc) {
   copyFileSync(driverSrc, driverDest);
 }
 
-const releaseTargetHubDir = join(ROOT, 'apps', 'desktop-win', 'target', 'release', 'hub');
+// Use the same Node runtime that built and tested the Windows Hub.
+const target = join(ROOT, 'apps', 'desktop-win', 'target');
+const releaseTargetHubDir = join(target, 'release', 'hub');
+if (process.platform === 'win32') {
+  const license = join(dirname(process.execPath), 'LICENSE');
+  const cached = join(target, 'node-' + process.version + '-LICENSE.txt');
+  if (!existsSync(license) && !existsSync(cached)) {
+    const url = 'https://raw.githubusercontent.com/nodejs/node/' + process.version + '/LICENSE';
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) throw new Error('Cannot load Node.js license for ' + process.version);
+    const text = await response.text();
+    if (!text.includes('Node.js is licensed')) throw new Error('Invalid Node.js license');
+    mkdirSync(target, { recursive: true });
+    writeFileSync(cached, text);
+  }
+  copyFileSync(existsSync(license) ? license : cached, join(OUT_DIR, 'NODE-LICENSE.txt'));
+  copyFileSync(process.execPath, join(OUT_DIR, 'node.exe'));
+}
 if (existsSync(dirname(releaseTargetHubDir))) {
   mkdirSync(releaseTargetHubDir, { recursive: true });
-  copyFileSync(OUT_FILE, join(releaseTargetHubDir, 'osmat-hub.mjs'));
-  copyFileSync(wasmDest, join(releaseTargetHubDir, 'quickjs.wasm'));
-  if (driverSrc) {
-    copyFileSync(driverDest, join(releaseTargetHubDir, 'osmat-win-driver.exe'));
-  }
+  const files = ['osmat-hub.mjs', 'quickjs.wasm'];
+  if (driverSrc) files.push('osmat-win-driver.exe');
+  if (process.platform === 'win32') files.push('node.exe', 'NODE-LICENSE.txt');
+  for (const file of files) copyFileSync(join(OUT_DIR, file), join(releaseTargetHubDir, file));
 }
 
 const bundleKb = (statSync(OUT_FILE).size / 1024).toFixed(1);

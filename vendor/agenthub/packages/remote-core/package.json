@@ -1,0 +1,75 @@
+{
+  "name": "@xiaoran7/agenthub-remote-core",
+  "version": "2.8.79",
+  "description": "Zero-dependency headless Remote v3 protocol, resilient SSE transport, event folding, live turn progress, session preloader, chat viewport stage, and ACP contract core for AgentHub and compatible clients.",
+  "author": "Tanner",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaoran7/agenthub.git",
+    "directory": "packages/remote-core"
+  },
+  "homepage": "https://github.com/xiaoran7/agenthub/",
+  "keywords": [
+    "agenthub",
+    "remote-v3",
+    "sse",
+    "acp",
+    "ai-agent",
+    "sdk"
+  ],
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "import": "./dist/protocol.js"
+    },
+    "./transport": {
+      "types": "./dist/transport.d.ts",
+      "import": "./dist/transport.js"
+    },
+    "./fold": {
+      "types": "./dist/fold.d.ts",
+      "import": "./dist/fold.js"
+    },
+    "./live-progress": {
+      "types": "./dist/live-progress.d.ts",
+      "import": "./dist/live-progress.js"
+    },
+    "./cache": {
+      "types": "./dist/cache.d.ts",
+      "import": "./dist/cache.js"
+    },
+    "./chat-ux": {
+      "types": "./dist/chat-ux.d.ts",
+      "import": "./dist/chat-ux.js"
+    },
+    "./acp": {
+      "types": "./dist/acp.d.ts",
+      "import": "./dist/acp.js"
+    },
+    "./subagents": {
+      "types": "./dist/subagents.d.ts",
+      "import": "./dist/subagents.js"
+    },
+    "./styles/primitives.css": "./dist/styles/primitives.css"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.json --noEmit false --outDir dist/qa --rootDir .. && node --test dist/qa/remote-core/test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "private": true
+}

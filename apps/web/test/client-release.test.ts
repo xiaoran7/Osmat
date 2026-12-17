@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readRelease } from '../src/lib/clientRelease';
 
 const asset = (suffix: string) => ({
@@ -16,10 +16,20 @@ const manifest = {
 };
 
 describe('manual client updates', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('allows a configured HTTPS release directory and rejects plain HTTP', () => {
+    vi.stubEnv('VITE_OSMAT_RELEASE_BASE', 'https://updates.example.org/osmat');
+    expect(readRelease(manifest, 'windowsDesktop').url).toBe('https://updates.example.org/osmat/Osmat-v2.10.0-windows-x64.zip');
+    vi.stubEnv('VITE_OSMAT_RELEASE_BASE', 'http://updates.example.org/');
+    expect(() => readRelease(manifest, 'windowsDesktop')).toThrow('invalid_release_base');
+  });
+
   it('compares numeric release components and ignores foreign download URLs', () => {
+    vi.stubEnv('VITE_OSMAT_RELEASE_BASE', '');
     const desktop = readRelease(manifest, 'windowsDesktop', '2.9.9');
     expect(desktop.newer).toBe(true);
-    expect(desktop.url).toBe('https://agenthub.tannerlab.xyz/releases/osmat/Osmat-v2.10.0-windows-x64.zip');
+    expect(desktop.url).toBe('/releases/osmat/Osmat-v2.10.0-windows-x64.zip');
     expect(readRelease(manifest, 'androidArm64', '2.10.0').newer).toBe(false);
     expect(readRelease(manifest, 'androidX86_64', '2.10.1').newer).toBe(false);
     expect(readRelease(manifest, 'androidX86_64', '2.9.0').url).toMatch(/x86_64-release\.apk$/);

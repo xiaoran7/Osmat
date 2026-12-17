@@ -11,10 +11,11 @@ COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY apps/desktop-win/package.json apps/desktop-win/package.json
 COPY apps/android-edge/package.json apps/android-edge/package.json
-COPY vendor/agenthub-remote-core-*.tgz vendor/
+COPY vendor/agenthub/packages/remote-core/package.json vendor/agenthub/packages/remote-core/package.json
 
 RUN npm ci
 
+COPY vendor/agenthub/packages/remote-core vendor/agenthub/packages/remote-core
 COPY packages packages
 COPY apps/web apps/web
 COPY apps/server apps/server
@@ -34,6 +35,8 @@ RUN apt-get update \
 
 COPY --from=builder --chown=node:node /app/package.json ./package.json
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/vendor/agenthub/packages/remote-core/package.json ./vendor/agenthub/packages/remote-core/package.json
+COPY --from=builder --chown=node:node /app/vendor/agenthub/packages/remote-core/dist ./vendor/agenthub/packages/remote-core/dist
 COPY --from=builder --chown=node:node /app/packages/protocol/package.json ./packages/protocol/package.json
 COPY --from=builder --chown=node:node /app/packages/protocol/dist ./packages/protocol/dist
 COPY --from=builder --chown=node:node /app/packages/harness/package.json ./packages/harness/package.json

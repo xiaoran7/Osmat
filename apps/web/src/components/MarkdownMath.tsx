@@ -32,7 +32,6 @@ function ensureKatexLoaded(): Promise<KatexModule | null> {
   if (!katexLoadPromise) {
     katexLoadPromise = Promise.all([
       import('katex'),
-      // @ts-expect-error Vite handles CSS side-effect dynamic imports at bundle time
       import('katex/dist/katex.min.css'),
     ])
       .then(([mod]) => {

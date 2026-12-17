@@ -89,7 +89,7 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
                 aria-label={isEn ? `Remove ${label}` : `移除${label}`}
                 onClick={() => onRemove(idx)}
               >
-                <IconClose size={14} />
+                <span><IconClose size={14} /></span>
               </button>
             </div>
           ) : thumbnail;

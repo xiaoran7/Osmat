@@ -20,7 +20,7 @@ import {
 import {
   buildConnectingSessionPlaceholder, computeAgentHubBackoffMs, includePendingLaunches, mergeHelloRunners,
   mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
-  hasTranscriptContent, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
+  finalAnswerTurn, hasTranscriptContent, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
   shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeEvents, stabilizeRecordMap,
   stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems,
   type AgentHubGlobalStore,
@@ -30,6 +30,7 @@ import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { syncPendingChoices } from './remoteSessionPreferences';
 import {
   applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt, countPendingInterventionsForSession,
+  isRemoteFrameForSession,
   deriveGatewayPhase, extractInitialGlobalInterventions, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
   mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, readCachedAgentHubSnapshot,
   writeCachedAgentHubSnapshot, type AgentHubControlPhase, type AgentHubGatewayPhase, type GlobalRemoteApproval,
@@ -127,6 +128,7 @@ export function useAgentHubStore(params: {
   const snapshotCursorRef = useRef<number>(0);
   const snapshotSeqRef = useRef<number>(0);
   const historyRequest = useRef<AbortController | null>(null);
+  const pendingRefresh = useRef<{ background: true; preferLocal?: boolean } | null>(null);
   const navigationEpochRef = useRef<number>(0);
   const autoPreviewedKeysRef = useRef<Set<string>>(new Set());
   const backoffAttemptRef = useRef<number>(0);
@@ -238,7 +240,9 @@ export function useAgentHubStore(params: {
     const snapshotStartedAt = Date.now();
     const cursorAtStart = globalCursorRef.current;
     try {
-      const snap = await fetchRemoteSessionsSnapshot();
+      const snap = await fetchRemoteSessionsSnapshot({
+        cursor: cursorAtStart, runners: runnersRef.current, sessions: sessionsRef.current,
+      });
       if (seq !== snapshotSeqRef.current) return;
       if (snap.configured && !snap.error && globalCursorRef.current > cursorAtStart && snap.cursor < globalCursorRef.current) return;
       setConfigured((prev) => (prev === snap.configured ? prev : snap.configured));
@@ -348,10 +352,14 @@ export function useAgentHubStore(params: {
     });
   }, []);
 
-  const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean }) => {
+  const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean; preferLocal?: boolean }) => {
     const target = activeTargetRef.current;
     if (!target) return;
-    if (opts?.background && historyRequest.current) return;
+    if (opts?.background && historyRequest.current) {
+      pendingRefresh.current = { background: true, preferLocal: opts.preferLocal || pendingRefresh.current?.preferLocal };
+      return;
+    }
+    pendingRefresh.current = null;
     historyRequest.current?.abort();
     const request = new AbortController();
     historyRequest.current = request;
@@ -378,18 +386,18 @@ export function useAgentHubStore(params: {
         setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor);
         setHistoryState('ready');
         outcome = 'ready';
-      });
+      }, opts?.preferLocal);
       if (request.signal.aborted || activeTargetRef.current !== target || !result) return;
       const { detail, commands: nextCommands, cursorMeta } = result;
+      const merged = mergeHistoryWithLiveEvents(result.events, cursorMeta.cursor, cachedHit, activeEventsRef.current,
+        detail, result.truncatedReset || result.direct);
+      outcome = 'ready';
+      if (isBackground && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
       const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
       if (detail?.binding && (current?.bindingStateAtMs ?? 0) <= detailRequestedAt) {
         applyBindings([{ runnerId: target.runnerId, binding: detail.binding, provider: detail.provider }], detailRequestedAt);
       }
 
-      const merged = mergeHistoryWithLiveEvents(result.events, cursorMeta.cursor, cachedHit, activeEventsRef.current,
-        detail, result.truncatedReset || result.direct);
-      outcome = 'ready';
-      if (isBackground && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
       const nextEvents = stabilizeEvents(activeEventsRef.current, merged);
       if (nextEvents !== activeEventsRef.current) {
@@ -401,9 +409,7 @@ export function useAgentHubStore(params: {
       });
       const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
       if (result.reconcile && streamStateRef.current === 'connected') {
-        timersRef.current.schedule(`sync-hist:${targetKey}`, () => {
-          if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
-        }, 0);
+        pendingRefresh.current ??= { background: true };
       }
       const hasPendingCmd = nextCommands.some(command => !command.receipt);
       const targetRunnerOnline = runnersRef.current.some(runner => runner.id === target.runnerId && runner.online);
@@ -428,7 +434,10 @@ export function useAgentHubStore(params: {
     } finally {
       if (historyRequest.current === request) {
         historyRequest.current = null;
-        if (activeTargetRef.current === target) setHistoryState(outcome);
+        if (activeTargetRef.current === target) {
+          setHistoryState(outcome);
+          if (pendingRefresh.current) void refreshActiveHistory(false, pendingRefresh.current);
+        }
       }
     }
   }, [applyBindings, historySource, refreshSnapshot]);
@@ -569,18 +578,18 @@ export function useAgentHubStore(params: {
         if (batch.events.length > 0) {
           const targetKey = remoteSessionCacheKey(curTarget.runnerId, curTarget.hubSessionId);
           for (const ev of batch.events) {
-            frameBatcher.push({ targetKey, frame: ev as unknown as RemoteEventEnvelope });
+            if (isRemoteFrameForSession(ev, curTarget)) frameBatcher.push({ targetKey, frame: ev as unknown as RemoteEventEnvelope });
           }
         }
-        // Automatically reconciles oversized `history/snapshot_updated`, `turn/completed`,
-        // receipts, `ready`, `host_lost`, or cursor gaps via gzipped HTTP `/v3/remote/events`.
-        if (batch.needsDetailReconcile) {
+        if (batch.events.some(event => event.payload.event?.kind === 'turn/completed' && isRemoteFrameForSession(event, curTarget))) {
+          void refreshActiveHistory(false, { background: true, preferLocal: true });
+        } else if (batch.needsDetailReconcile) {
           timersRef.current.schedule(
             `reconcile:${curTarget.runnerId}::${curTarget.hubSessionId}`,
             () => {
               if (activeTargetRef.current === curTarget) void refreshActiveHistory(false, { background: true });
             },
-            peekRemoteSession(curTarget)?.direct ? 400 : 120,
+            120,
           );
         }
       },
@@ -626,7 +635,7 @@ export function useAgentHubStore(params: {
     activeEventsRef.current = initialEvents;
     setActiveEvents(initialEvents);
     setActiveCommands(cachedHit ? cachedHit.commands : []);
-    void refreshActiveHistory(false, { background: initialEvents.length > 0 });
+    void refreshActiveHistory(false, { background: initialEvents.length > 0, preferLocal: true });
     return () => { historyRequest.current?.abort(); historyRequest.current = null; };
   }, [activeTarget, endpointKey, refreshActiveHistory]);
 
@@ -678,10 +687,11 @@ export function useAgentHubStore(params: {
     const needsCatchUp = activeSessionRunning && (!activeSession.controlConnected || streamState !== 'connected' || historyState === 'failed');
     const id = window.setInterval(() => {
       if (inBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
-      void refreshActiveHistory(false, { background: true });
+      const preferLocal = !activeSessionRunning && activeSession.agent === 'codex' && !finalAnswerTurn(activeEventsRef.current);
+      void refreshActiveHistory(false, { background: true, preferLocal });
     }, needsCatchUp ? 3_500 : VISIBLE_SYNC_INTERVAL_MS);
     return () => window.clearInterval(id);
-  }, [activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
+  }, [activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
 
   const activeContext = useMemo(() => {
     if (!activeSession) return null;

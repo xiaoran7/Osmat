@@ -636,10 +636,10 @@ pub fn run_desktop_host() {
                 thread::spawn(|| {
                     let _ = ensure_osmat_runner_online_if_enabled();
                 });
+                thread::spawn(|| {
+                    let _ = ensure_local_hub_online();
+                });
                 if !opts.headless_tray {
-                    thread::spawn(|| {
-                        let _ = ensure_local_hub_online();
-                    });
                     thread::spawn(move || {
                         let _ = open_or_focus_main_window(&handle, true);
                     });

@@ -2,7 +2,12 @@ import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, mergeTranscriptEvents,
   type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionDetail, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
-import { extractSnapshotItemsArray, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan, type AutoPreviewPlan } from './agentHubDiff';
+import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
+import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import {
+  extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
+  shouldRejectRegressiveBackgroundSnapshot, type AutoPreviewPlan, type HistoryItem,
+} from './agentHubDiff';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
@@ -19,19 +24,20 @@ export async function readRemoteHistory(
   signal: AbortSignal,
   source: HistorySource,
   onPage?: (events: RemoteEventEnvelope[], cursor: number) => void,
+  preferLocal = false,
 ) {
   const { runnerId, hubSessionId } = target;
   const context = source();
   const session = context.sessions.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   let local = context.runners.some(runner => runner.id === runnerId && runner.localDirect);
   let gateway = Boolean(local && session?.gatewayHistory && context.streamConnected);
-  if (gateway && session?.providerSessionId && !hasTranscriptContent(cached?.events ?? [])) {
+  if (gateway && session?.providerSessionId && (preferLocal || !hasTranscriptContent(cached?.events ?? []))) {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
       provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
     }).catch(() => null);
     if (signal.aborted) return null;
     const snapshot = page?.data?.local_direct && page.data.events?.[0];
-    if (snapshot && extractSnapshotItemsArray(snapshot)?.length) {
+    if (snapshot && hasTranscriptContent([snapshot])) {
       return {
         detail: null, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: true,
         commands: cached?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
@@ -50,6 +56,7 @@ export async function readRemoteHistory(
   }
   if (signal.aborted) return null;
   const knownCommands = cached?.commands;
+  const visibleItems = gateway ? extractSnapshotItemsArray(cached?.events.findLast(event => extractSnapshotItemsArray(event))) : null;
   if ((local && !gateway) || cached?.direct) cached = null;
   const preview = async (plan: AutoPreviewPlan) => {
     context.alreadyPreviewed.add(plan.previewKey);
@@ -84,7 +91,10 @@ export async function readRemoteHistory(
   }
   if (!result.data || signal.aborted) return null;
   if (plan && !missingSnapshot && detail?.binding && !hasTranscriptContent(result.data.events)) void preview(plan);
-  const { events, cursor, truncatedReset } = result.data;
+  const { cursor, truncatedReset } = result.data;
+  const events = gateway && visibleItems && !truncatedReset
+    ? result.data.events.map(event => keepVisibleWindow(event, visibleItems))
+    : result.data.events;
   const direct = local && !gateway;
   const snapshot = direct && events.length === 1 && extractSnapshotItemsArray(events[0]);
   const verifiedCursor = truncatedReset ? cursor : Math.max(range.httpCursor, cursor);
@@ -99,11 +109,41 @@ export async function readRemoteHistory(
   };
 }
 
+// The gateway trims tool output. Keep the visible local window when it confirms
+// the same answer, but take the gateway cursor, binding and all later events.
+function keepVisibleWindow(frame: RemoteEventEnvelope, items: HistoryItem[]) {
+  const remote = extractSnapshotItemsArray(frame);
+  const last = items.at(-1);
+  const answer = remote?.at(-1);
+  if (remote?.length !== items.length || !last?.turn_id || last.phase !== 'final_answer' ||
+      answer?.phase !== last.phase || answer.turn_id !== last.turn_id || answer.text !== last.text) return frame;
+  const event = toCoreRemoteEvent(frame).payload.event!;
+  const raw = { ...event.raw, params: { ...event.raw?.params, items } };
+  return { ...frame, payload: { ...frame.payload, event: { ...event, raw } } };
+}
+
 export function mergeStreamFrames(
   cached: CachedRemoteSessionEntry | null | undefined, events: RemoteEventEnvelope[], incoming: RemoteEventEnvelope[],
 ) {
   if (cached?.direct && events[0]?.cursor !== 0) return events;
-  return mergeTranscriptEvents(events, incoming, cached?.cursorMeta.cursor ?? 0);
+  const turn = finalAnswerTurn(events);
+  const cursor = cached?.cursorMeta.cursor ?? 0;
+  if (!turn) return mergeTranscriptEvents(events, incoming, cursor);
+  const fresh: RemoteEventEnvelope[] = [];
+  for (const frame of incoming) {
+    const event = toCoreRemoteEvent(frame).payload.event;
+    if (event?.kind === 'history/snapshot') {
+      if (shouldRejectRegressiveBackgroundSnapshot(events, [frame], cached?.direct)) continue;
+      const items = extractSnapshotItemsArray(events.findLast(entry => extractSnapshotItemsArray(entry)));
+      fresh.push(items ? keepVisibleWindow(frame, items) : frame);
+      continue;
+    }
+    const params = event?.raw?.params;
+    if (params && extractEventTurnId(params) === turn &&
+        (event?.kind === 'turn/started' || event?.kind.startsWith('item/'))) continue;
+    fresh.push(frame);
+  }
+  return mergeTranscriptEvents(events, fresh, cursor);
 }
 
 export function mergeHistoryWithLiveEvents(

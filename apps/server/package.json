@@ -16,6 +16,6 @@
     "quickjs-wasi": "^3.6.2"
   },
   "devDependencies": {
-    "@xiaoran7/agenthub-remote-core": "file:../../vendor/agenthub-remote-core-2.8.79.tgz"
+    "@xiaoran7/agenthub-remote-core": "2.8.79"
   }
 }

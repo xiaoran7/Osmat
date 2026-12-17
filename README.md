@@ -36,34 +36,39 @@
 
 1. **自适应双态 Harness 与 `quickjs-wasi` 沙箱**：按 `(ModelCapabilityTier x TaskProfile)` 动态切换旗舰 `pi-sovereign`（精简工具 + `context_checkpoint` 自主折叠 + `.d.ts` 压缩 `quickjs-wasi` 64 MiB 沙箱）、弱模型 `omo-guarded`（`LINE#HASH|` 锚点、先读后写锁、3 次熔断、禁轮询、Claim-Receipt 验真）与 `omo-dag`；三层冻结提示词保护前缀 KV-Cache。
 2. **原生 SQLite WAL/FTS5 引擎与 `~/.Osmat` 主目录**：基于 `node:sqlite` 构建 WAL + CJK FTS5 检索、压缩检查点回滚与 Brotli/ETag/304 缓存；自动维护 `~/.Osmat/`（非密 `config.json`、`memory/{MEMORY,USER}.md`、`skills/`）。
-3. **AgentHub 一等主舞台、Magpie 只读看板与 Dovet 互传**：消费 `@xiaoran7/agenthub-remote-core` SSOT 对接远端工作站（含桌面 `agenthub-runner` Sidecar 只读复用、韧性 SSE、跨机审批与洞察）；内置只读 Magpie `:3425` 插件（硬禁 `:3430`）与可选 Dovet Relay v2 工作台。
+3. **AgentHub 一等主舞台、Magpie 只读看板与 Dovet 互传**：消费 `@xiaoran7/agenthub-remote-core` SSOT 对接远端工作站（含 Windows 内置 Runner、已有外部实例复用、韧性 SSE、跨机审批与洞察）；内置只读 Magpie `:3425` 插件（硬禁 `:3430`）与可选 Dovet Relay v2 工作台。
 4. **双端安全硬围栏与自建双路由远程桌面**：Android 端以 `:4391` `OsmatKeepAliveService` 破除息屏冻结，内置 `37.83 MB` Termux，绑定 StrongBox EC P-256 验签并由 `CashierHardFence` 硬阻断支付/密码页；Windows 端启用 `FloorJobCage` 零孤儿笼、禁控 `KeePassXC`/UAC/`SelfSet`，并按需懒加载 OpenUU 远程桌面（硬禁公共中继与公共 STUN，仅走 Tailnet/公网 443 自建双路由）。
 
 ---
 
 ## 快速起步（Quick Start）
 
-环境要求：**Node.js 22.13+**、**npm 10+**（可选：Rust 1.85+ 构建 `apps/desktop-win`，JDK 21 + Android SDK 构建 `apps/android-edge`）。
+环境要求：**Node.js 22.13+**、**npm 10+**（可选：Rust 稳定版与 MSVC 工具链构建 `apps/desktop-win`，JDK 21 + Android SDK 构建 `apps/android-edge`）。
 
-公开版不预设托管服务地址。使用远程工作站或文件中转前，在设置中填写自己的 AgentHub 网关或 Dovet 中转地址。示例域名仅用于说明和测试。Windows 内嵌 Runner、Android Termux 引导包和推送配置需单独准备。
+公开版不预设托管服务地址。使用远程工作站或文件中转前，在设置中填写自己的 AgentHub 网关或 Dovet 中转地址。示例域名仅用于说明和测试。Android Termux 引导包和推送配置需单独准备。手动检查更新默认读取同源 `/releases/osmat/latest.json`。桌面与移动端可在构建前设置 `VITE_OSMAT_RELEASE_BASE`，指向自建的 HTTPS 更新目录，清单和安装包放在同一目录。
 
 `mobile-bridge` 中的分享封装与迁移流程用于本地模拟。默认密钥仅在当前进程内有效，跨进程校验分享包需要显式传入同一密钥。封装内容可读，请勿用它传输机密或认证外部迁移包。
 
 ```bash
 npm ci               # 按锁文件安装工作区依赖
-npm run verify       # 全量门禁：check:lines -> verify:agenthub-compat -> typecheck -> test -> build
+npm run verify       # 检查版本、源码锁、类型、测试和构建
 npm run dev          # 启动 HTTP + SSE 控制面（默认 http://127.0.0.1:4390）
 npm run dev:web      # 启动前端开发工作台（http://127.0.0.1:5190，代理 /v1 至 :4390）
 npm run acp          # 启动标准 AgentHub Runner ACP stdio JSON-RPC 2.0 插件
 ```
+
+Windows 桌面版在仓库根目录运行 `npm --workspace @osmat/desktop-win run build:host`。构建会编译 Web、Hub、驱动和工作站 Runner，把 Node.js 及许可文件放在桌面程序旁。首次构建需要下载 Cargo 依赖，若 Node.js 安装目录缺少 LICENSE，还会获取相同版本的许可文件。运行 `apps/desktop-win/target/release/osmat-desktop.exe` 即可使用本机工作站。托盘模式也会运行 Hub，Runner 启动选项可在设置中调整。
+
+Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.79 源码](vendor/agenthub)，上游为 [xiaoran7/agenthub](https://github.com/xiaoran7/agenthub)，遵循 [MIT 许可](vendor/agenthub/LICENSE)。[源码锁](agenthub-compat.json) 记录上游提交和集成后的内容摘要。
 
 常用校验命令与环境变量：
 
 | 命令 / 环境变量 | 说明 |
 | :--- | :--- |
 | `npm run check:lines` | 校验全仓源码与文档单文件 `<= 800` 行及纯 LF 换行 |
-| `npm run sync:agenthub` | 同步 `@xiaoran7/agenthub-remote-core` 版本锁与 Runner SHA-256 并运行双向契约单测 |
-| `npm test` | 运行工作区 Vitest 单测与跨模块契约回归 |
+| `npm run sync:agenthub -- <上游提交哈希>` | 审核并更新仓内上游源码后，刷新版本、SHA-256 和依赖锁，运行全量校验 |
+| `npm --workspace @osmat/desktop-win run test:rust` | 测试桌面宿主、驱动和内置 Runner |
+| `npm test` | 运行工作区测试和 Remote Core 契约测试 |
 | `OSMAT_API_TOKEN` / `OSMAT_REQUIRE_AUTH=1` | 控制面常量时间 Bearer / `X-Osmat-Token` 访问令牌与强制鉴权开关（Docker 镜像默认开启） |
 | `OSMAT_ALLOWED_HOSTS` | 允许跨域访问控制面的受控域名/主机白名单（逗号分隔） |
 | `OSMAT_DATA_DIR` / `OSMAT_WORKSPACE_DIR` | 指定 SQLite/持久化状态目录（默认 `.osmat-data`）与默认受控工作区目录（默认 `.osmat-workspace`） |

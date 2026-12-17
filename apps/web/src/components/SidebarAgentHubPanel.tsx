@@ -457,7 +457,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 item.status.badgeKind === 'reconnecting' ||
                 showDeviceTagOnRow;
               return (
-                <div key={item.key} className="ah-tree-slot">
+                <div key={item.kind !== 'local' && item.providerSessionId
+                  ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/') : item.key} className="ah-tree-slot">
                   <div
                     className={`ah-tree-row${isSelected ? ' selected' : ''}${isChecked ? ' is-batch-checked' : ''}${isLiveItem ? ' is-live-active' : ''}${item.pendingCount > 0 ? ' has-pending' : ''}`}
                   >

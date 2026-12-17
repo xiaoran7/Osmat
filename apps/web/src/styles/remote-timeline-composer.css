@@ -483,19 +483,20 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   position: absolute;
   inset: -4px -4px auto auto;
   display: grid;
-  place-items: center;
+  place-items: start end;
+  box-sizing: border-box;
   width: 40px;
   height: 40px;
-  padding: 0;
+  padding: 5px;
   border: 0;
   background: transparent;
   color: var(--remote-ink);
   cursor: pointer;
 }
-.composer-image-remove::before {
-  content: "";
-  position: absolute;
-  inset: 5px 5px auto auto;
+.composer-image-remove > span {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
   width: 24px;
   height: 24px;
   border: 1px solid var(--remote-line);
@@ -503,7 +504,6 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   background: var(--remote-surface);
   box-shadow: var(--cds-shadow-sm);
 }
-.composer-image-remove svg { position: relative; translate: 3px -3px; }
 
 .ah-effort-bar.is-portaled {
   --effort-muted: var(--remote-secondary);

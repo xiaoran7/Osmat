@@ -215,8 +215,8 @@ describe('Osmat v2.7.5 — Session Rendering, Sync Safety & UI Whitespace Cleanu
 
   it('enforces v2.7.5 source invariants (sync deadlock fix, zero slash pills, zero engineer + snippets, airy sidebar)', () => {
     const storeSrc = readFileSync(resolve(import.meta.dirname, '../src/state/useAgentHubStore.ts'), 'utf8');
-    expect(storeSrc).toContain('if (opts?.background && historyRequest.current) return;');
-    expect(storeSrc).toMatch(/if \(historyRequest\.current === request\) \{\s*historyRequest\.current = null;\s*if \(activeTargetRef\.current === target\) setHistoryState\(outcome\);/);
+    expect(storeSrc).toMatch(/if \(opts\?\.background && historyRequest\.current\) \{\s*pendingRefresh\.current = [^\n]+;\s*return;/);
+    expect(storeSrc).toMatch(/if \(historyRequest\.current === request\) \{\s*historyRequest\.current = null;\s*if \(activeTargetRef\.current === target\) \{\s*setHistoryState\(outcome\);\s*if \(pendingRefresh\.current\) void refreshActiveHistory\(false, pendingRefresh\.current\);/);
     expect(storeSrc).toContain('request.signal.aborted || activeTargetRef.current !== target');
 
     const slashSrc = readFileSync(resolve(import.meta.dirname, '../src/components/ComposerSlashAndFileMenu.tsx'), 'utf8');

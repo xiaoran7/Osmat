@@ -10,9 +10,9 @@
 - **现状**：Android 端锁定 `targetSdk = 28` 并移除外部 `com.termux` IPC，内置 `bootstrap-aarch64.zip` 已裁剪至 `37.83 MB`（95 个运行时包，408 个 ELF64 `DT_NEEDED` 零缺失，`RUNPATH` 指向 `/data/data/dev.tanner.osmat/files/usr/lib`）。
 - **待办**：在未装外部 Termux 的 ARM64 真机全新安装 `arm64` APK，验收首次自动解压 `$PREFIX` 并跑通 `bash`/`pkg`/`git`/`curl`/`ssh`；模拟器按需执行 `build-osmat-termux-bootstrap.ps1 -Arch x86_64`。
 
-### 2. AgentHub Remote v3 实网联调与 Windows Sidecar 安装包捆绑
-- **现状**：Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.55` SSOT（`/v1/auth/login`、`/v3/remote/*`、`fs_guard` 目录启动、审批/提问与控制权围栏），桌面端支持 `AgentHubRunnerSidecarManager`（只读复用已有 `:4200` 实例，防误杀 `409 EXTERNAL_RUNNER_PROTECTED`）。
-- **待办**：在真机与 PC 实测多机洞察、SSE 自愈、跨端审批与 Sidecar 启停；在 Windows Release 打包管线自动封装 `agenthub-runner.exe` 与 `osmat-win-driver.exe`。
+### 2. AgentHub Remote v3 实网联调
+- **现状**：Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.79` SSOT（`/v1/auth/login`、`/v3/remote/*`、`fs_guard` 目录启动、审批/提问与控制权围栏），桌面端支持 `AgentHubRunnerSidecarManager`（只读复用已有 `:4200` 实例，防误杀 `409 EXTERNAL_RUNNER_PROTECTED`）。
+- **待办**：在真机与 PC 实测多机洞察、SSE 自愈、跨端审批与 Sidecar 启停。
 
 ### 3. Android StrongBox / TEE 生物识别签名真机回归
 - **现状**：`ShizukuController.kt` 与 `BiometricGuard.kt` 绑定 `SHA256withECDSA` 硬件验签（含指纹变更 `KeyPermanentlyInvalidatedException` 自动轮换），无有效签名 Fail-Closed。
@@ -30,4 +30,4 @@
 - **待办**：基于真实 Shizuku/ADB UI 树与操作回执录制真机 Trace，经 `SkillPiiScrubber` 脱敏后归纳参数化 Skill 并接入真机回放漂移检测。
 
 ### 6. Windows 桌面原生二进制 Release 自动打包（`v2.6.7` 已完成）
-- **现状**：`apps/desktop-win/package.json`（`build:driver` / `build:hub` / `build:host`）与 `scripts/bundle-desktop-hub.mjs`、`scripts/stage-agenthub-runner.mjs` 已自动化编译并封装 `osmat-win-driver.exe`（连同 `osmat-hub.mjs`、`quickjs.wasm` 至 `src-tauri/resources/hub/`）及带 SHA-256 校验的 `osmat-runner`（至 `src-tauri/resources/runner/`）；独立开发态未检测到二进制时仍诚实返回 `DRIVER_BINARY_NOT_FOUND` / `RUNNER_BINARY_NOT_FOUND`。
+- **现状**：`apps/desktop-win/package.json`（`build:driver` / `build:hub` / `build:host`）与 `scripts/bundle-desktop-hub.mjs`、`scripts/stage-agenthub-runner.mjs` 已自动化编译并封装 `osmat-win-driver.exe`（连同 `osmat-hub.mjs`、`node.exe`、`quickjs.wasm` 至 `src-tauri/resources/hub/`）及带 SHA-256 校验的 `osmat-runner`（至 `src-tauri/resources/runner/`）；独立开发态未检测到二进制时仍诚实返回 `DRIVER_BINARY_NOT_FOUND` / `RUNNER_BINARY_NOT_FOUND`。

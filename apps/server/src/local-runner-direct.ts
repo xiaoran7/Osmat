@@ -51,7 +51,7 @@ export interface LocalRunnerLiveSnapshot {
   sessions: Array<Record<string, unknown>>;
   pendingApprovals: Array<Record<string, unknown>>;
   pendingQuestions: Array<Record<string, unknown>>;
-  candidates: Array<Record<string, unknown>>;
+  candidates: Array<Record<string, unknown>> | null;
   availableAgents: Array<Record<string, unknown>>;
   codexGoal: boolean;
   codexTurnSteer: boolean;
@@ -266,7 +266,7 @@ export class LocalOsmatRunnerDirectClient {
       this.requestLocalApi(port, 'GET', '/api/discover', undefined, 8_000),
       this.requestLocalApi(port, 'GET', '/api/models', undefined, 2_500),
     ]);
-    if (!statusRes.ok && !snapRes.ok) return null;
+    if (!snapRes.ok) return null;
 
     const statusObj = unwrapDaemonResult(statusRes.json) ?? {};
     const snapObj = unwrapDaemonResult(snapRes.json) ?? {};
@@ -284,18 +284,17 @@ export class LocalOsmatRunnerDirectClient {
       workspaceLabels[ws] = normalizePathSlashes(ws);
     }
 
-    const rawSessions = Array.isArray(snapObj.sessions)
-      ? snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s))
-      : [];
+    if (!Array.isArray(snapObj.sessions)) return null;
+    const rawSessions = snapObj.sessions.map(asObj).filter((s): s is Record<string, unknown> => Boolean(s));
     const pendingApprovals = Array.isArray(snapObj.pending_approvals)
       ? snapObj.pending_approvals.map((a) => asObj(a)).filter((a): a is Record<string, unknown> => Boolean(a))
       : [];
     const pendingQuestions = Array.isArray(snapObj.pending_questions)
       ? snapObj.pending_questions.map((q) => asObj(q)).filter((q): q is Record<string, unknown> => Boolean(q))
       : [];
-    const candidates = Array.isArray(discoverObj.candidates)
-      ? discoverObj.candidates.map((c) => asObj(c)).filter((c): c is Record<string, unknown> => Boolean(c))
-      : [];
+    const candidates = discoverRes.ok && Array.isArray(discoverObj.candidates)
+      ? discoverObj.candidates.map(asObj).filter((c): c is Record<string, unknown> => Boolean(c))
+      : null;
     const availableAgents = Array.isArray(discoverObj.available_agents)
       ? discoverObj.available_agents.map(asObj).filter((agent): agent is Record<string, unknown> => typeof agent?.id === 'string')
       : [];
@@ -465,6 +464,7 @@ export class LocalOsmatRunnerDirectClient {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
+        ...(cloudStatus >= 500 && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED' ? { gateway_unavailable: true } : {}),
         cursor: cloudCursor,
         runners: baseRunners,
         sessions: dedupedBaseSessions,
@@ -502,7 +502,10 @@ export class LocalOsmatRunnerDirectClient {
       ...buildWorkspacePathToIdMap(cloudLabels, cloudCandidates),
     ]);
     const osmatCandidates = buildLiveOsmatCandidates(this.productStore);
-    const mergedCandidates = mergeDiscoveryCandidates(cloudCandidates, live.candidates, osmatCandidates, pathToWsId);
+    // An unavailable discovery is partial. Only an explicit candidates array can clear the sidebar.
+    const mergedCandidates = live.candidates || Array.isArray(cloudDiscovery?.candidates)
+      ? mergeDiscoveryCandidates(cloudCandidates, live.candidates ?? [], osmatCandidates, pathToWsId)
+      : undefined;
 
     const cloudAgents = Array.isArray(cloudHello.available_agents)
       ? cloudHello.available_agents.map((a) => asObj(a)).filter((a): a is Record<string, unknown> => Boolean(a))
@@ -631,7 +634,7 @@ export class LocalOsmatRunnerDirectClient {
       const live = await this.fetchLiveSnapshot();
       if (live) {
         liveCursor = Math.max(1, live.cursor);
-        const cand = live.candidates.find((candidate) => candidate.provider_session_id === cleanHub);
+        const cand = live.candidates?.find((candidate) => candidate.provider_session_id === cleanHub);
         if (cand) {
           providerSessionId = cleanHub;
           if (!provider && typeof cand.provider === 'string') provider = cand.provider.trim();
