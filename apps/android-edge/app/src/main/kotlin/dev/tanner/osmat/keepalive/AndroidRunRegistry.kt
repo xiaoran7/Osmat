@@ -105,7 +105,7 @@ class AndroidRunRegistry(
         val cancelled = AtomicBoolean(false)
         val events = ArrayDeque<BufferedRunEvent>(64)
         var lastSeq: Long = 0L
-        val steerQueue = ArrayDeque<String>(4)
+        val steerQueue = ArrayDeque<PhoneDirectWireClient.AgentMessage.User>(4)
         val subscribers = CopyOnWriteArraySet<(BufferedRunEvent) -> Unit>()
     }
 
@@ -132,13 +132,8 @@ class AndroidRunRegistry(
             }
         }
 
-        fun drainSteer(): List<String> = synchronized(lock) {
-            if (entry.steerQueue.isEmpty()) return@synchronized emptyList()
-            val drained = ArrayList<String>(entry.steerQueue.size)
-            while (entry.steerQueue.isNotEmpty()) {
-                drained.add(entry.steerQueue.removeFirst())
-            }
-            drained
+        fun drainSteer(): List<PhoneDirectWireClient.AgentMessage.User> = synchronized(lock) {
+            entry.steerQueue.toList().also { entry.steerQueue.clear() }
         }
 
         suspend fun awaitApproval(
@@ -367,13 +362,15 @@ class AndroidRunRegistry(
         }
     }
 
-    fun enqueueSteer(runIdOrSessionId: String, text: String): Pair<Boolean, Int> {
-        val cleanText = text.trim()
-        if (cleanText.isEmpty()) return false to 0
+    fun enqueueSteer(runIdOrSessionId: String, message: PhoneDirectWireClient.AgentMessage.User): Pair<Boolean, Int> {
         synchronized(lock) {
             val entry = findActiveEntryLocked(runIdOrSessionId) ?: return false to 0
-            if (entry.steerQueue.size >= MAX_STEER_QUEUE) entry.steerQueue.removeFirst()
-            entry.steerQueue.addLast(cleanText)
+            if (entry.cancelled.get() || entry.status == STATUS_COMPLETED || entry.status == STATUS_FAILED) return false to 0
+            val bytes = (entry.steerQueue + message).sumOf { item -> item.images.sumOf { it.dataBase64.length } }
+            if (entry.steerQueue.size >= MAX_STEER_QUEUE || bytes > LoopbackHttpCodec.MAX_RUN_STREAM_BODY_BYTES) {
+                return false to entry.steerQueue.size
+            }
+            entry.steerQueue.addLast(message)
             return true to entry.steerQueue.size
         }
     }
@@ -502,6 +499,7 @@ class AndroidRunRegistry(
             entry.pendingApproval = null
             entry.abortConnectionHook = null
             entry.activeProcess = null
+            entry.steerQueue.clear()
             entry.finished = true
             entry.finishedAtMs = System.currentTimeMillis()
             if (entry.status == STATUS_RUNNING || entry.status == STATUS_AWAITING_APPROVAL) {

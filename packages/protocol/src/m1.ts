@@ -47,6 +47,11 @@ export type WireThinkingBlock =
   | { type: 'thinking'; thinking: string; signature?: string; thoughtSignature?: string }
   | { type: 'redacted_thinking'; data: string };
 
+export const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_REMOTE_ATTACHMENT_BYTES = 6 * 1024 * 1024;
+export const MAX_REMOTE_COMMAND_BYTES = 10 * 1024 * 1024;
+
 export interface WireImageAttachment {
   mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
   dataBase64: string;
@@ -70,8 +75,14 @@ export interface ToolApprovalDecision {
   reason?: string;
 }
 
+export interface WireUserMessage {
+  role: 'user';
+  content: string;
+  images?: WireImageAttachment[];
+}
+
 export type WireConversationMessage =
-  | { role: 'user'; content: string; images?: WireImageAttachment[] }
+  | WireUserMessage
   | {
       role: 'assistant';
       content: string;

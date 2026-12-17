@@ -153,7 +153,6 @@ export function App() {
   const themeModeRef = useRef<OsmatThemeMode>(themeMode);
   themeModeRef.current = themeMode;
   const [composerFolded, setComposerFolded] = useState<boolean>(false);
-  const [jumpSlot, setJumpSlot] = useState<HTMLDivElement | null>(null);
   const [settingsWarmed, setSettingsWarmed] = useState<boolean>(isSettingsChunkReady);
   const [dovetStageMounted, setDovetStageMounted] = useState<boolean>(() => initialStageRef.current.stage === 'dovet');
   const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStageRef.current.stage === 'magpie');
@@ -689,7 +688,7 @@ export function App() {
                         }
                       />
                     ) : (
-                      <OsmatRemoteTimeline store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} jumpSlot={jumpSlot} />
+                      <OsmatRemoteTimeline store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} />
                     )}
                   </div>
                 </div>
@@ -707,7 +706,6 @@ export function App() {
                       isMobile={isMobile}
                       stageVisible={isLocalStageVisible}
                       folded={composerFolded}
-                      jumpSlotRef={setJumpSlot}
                       runningSend={prefs.chat.runningSend}
                       onExpandFolded={() => setComposerFolded(false)}
                     />

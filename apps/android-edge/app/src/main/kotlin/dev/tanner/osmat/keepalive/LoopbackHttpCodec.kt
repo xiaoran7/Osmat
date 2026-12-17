@@ -19,7 +19,8 @@ internal object LoopbackHttpCodec {
     const val MAX_RUN_STREAM_BODY_BYTES = 28 * 1024 * 1024
     const val MAX_UPLOAD_BODY_BYTES = 32 * 1024 * 1024
     private const val MAX_REMOTE_COMMAND_BODY_BYTES = 10 * 1024 * 1024
-    private val remoteCommandPath = Regex("/v3/remote/runners/[^/]+/commands")
+    private val remoteCommandPath = Regex("/v3/remote/(?:runners/[^/]+/commands|sessions/[^/]+/[^/]+/queue)")
+    private val runPromptPath = Regex("/v1/runs/(?:stream|[^/]+/steer)")
     private const val MAX_HEADER_COUNT = 128
     private val SSE_LINE_SPLIT_REGEX = Regex("\\r\\n|\\r|\\n")
 
@@ -86,10 +87,9 @@ internal object LoopbackHttpCodec {
         }
 
         val isBinaryUpload = method == "POST" && path == "/v1/plugins/dovet/upload"
-        val isRunStream = method == "POST" && path == "/v1/runs/stream"
         val maxLen = when {
             isBinaryUpload -> MAX_UPLOAD_BODY_BYTES
-            isRunStream -> MAX_RUN_STREAM_BODY_BYTES
+            method == "POST" && runPromptPath.matches(path) -> MAX_RUN_STREAM_BODY_BYTES
             method == "POST" && remoteCommandPath.matches(path) -> MAX_REMOTE_COMMAND_BODY_BYTES
             else -> MAX_BODY_BYTES
         }

@@ -63,7 +63,7 @@ class OnDeviceAgentRunner(
         val isCancelled: () -> Boolean = { false },
         val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
         val onActiveProcess: ((Process?) -> Unit)? = null,
-        val drainSteer: () -> List<String> = { emptyList() },
+        val drainSteer: () -> List<PhoneDirectWireClient.AgentMessage.User> = { emptyList() },
         val awaitApproval: (suspend (
             turn: Int,
             toolCallId: String,
@@ -221,20 +221,21 @@ class OnDeviceAgentRunner(
 
         fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens)
 
-        fun applySteerMessages(turn: Int, msgs: List<String>) {
-            for (s in msgs) {
+        fun applySteerMessages(turn: Int, msgs: List<PhoneDirectWireClient.AgentMessage.User>) {
+            for (message in msgs) {
                 steerSeq += 1
-                conversation.add(PhoneDirectWireClient.AgentMessage.User(content = s))
-                pendingPersist.add(SecureConfigStore.StoredSessionMessage("user", s, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq"))
+                conversation.add(message)
+                pendingPersist.add(SecureConfigStore.StoredSessionMessage(
+                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size,
+                ))
             }
             emit("steer_applied", buildJsonObject {
                 put("type", "steer_applied"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn)
-                put("messages", buildJsonArray { msgs.forEach { add(JsonPrimitive(it)) } })
+                put("messages", buildJsonArray { msgs.forEach { add(JsonPrimitive(it.content)) } })
             })
         }
 
-        fun drainPendingSteer(): List<String> =
-            runControl?.drainSteer?.invoke().orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        fun drainPendingSteer() = runControl?.drainSteer?.invoke().orEmpty()
 
         fun drainAndInjectSteer(turn: Int): Boolean {
             val msgs = drainPendingSteer()

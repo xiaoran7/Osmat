@@ -26,6 +26,7 @@ import {
   IconLayers,
   IconPaperclip,
   IconSpark,
+  IconStop,
 } from './Icons';
 
 export function ComposerAddMenuPopover({
@@ -35,6 +36,7 @@ export function ComposerAddMenuPopover({
   onOpenDovetStage,
   onTriggerFileUpload,
   onTriggerPhotoUpload,
+  onStop,
   onOpenWorkspacePicker,
   isMobile,
   anchorRef,
@@ -47,6 +49,7 @@ export function ComposerAddMenuPopover({
   onOpenDovetStage?: () => void;
   onTriggerFileUpload: () => void;
   onTriggerPhotoUpload: () => void;
+  onStop?: () => void;
   onOpenWorkspacePicker: () => void;
   isMobile: boolean;
   anchorRef: RefObject<HTMLElement | null>;
@@ -147,6 +150,10 @@ export function ComposerAddMenuPopover({
             </span>
           </div>
 
+          {onStop && <button type="button" className="remote-attach-menu-item" onClick={() => { onClose(); onStop(); }}>
+            <IconStop size={15} />
+            <span>{isEn ? 'Stop current task' : '停止当前任务'}</span>
+          </button>}
           {isMobile ? (
             <button type="button" className="remote-attach-menu-item" onClick={() => {
               onClose();
@@ -312,7 +319,7 @@ export function ComposerEffortPopover<Level extends string>({
   composerCardRef: RefObject<HTMLElement | null>;
 }) {
   const boxStyle = useComposerPopoverStyle({
-    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 264, align: 'center',
+    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 312, align: 'center',
   });
 
   if (!boxStyle) return null;

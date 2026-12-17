@@ -215,6 +215,8 @@ export function mergeDiscoveryCandidates(
     byId.set(pid, {
       ...(prev ?? {}),
       ...item,
+      ...(typeof prev?.title === 'string' && prev.title.trim() && !prev.title.trimStart().startsWith('[附件') &&
+        (!item.title || String(item.title).trimStart().startsWith('[附件')) ? { title: prev.title } : {}),
       ...(wsPath ? { workspace_path: wsPath } : {}),
     });
   }
@@ -332,6 +334,7 @@ export function mergeDedupedRemoteSessions(
       );
       merged[existingIdx] = {
         ...prev,
+        gateway_history: prev.gateway_history === true && (prevBinding.hub_session_id ?? prev.hub_session_id) === hid,
         hub_session_id: hid,
         provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
         online: true,
@@ -342,6 +345,7 @@ export function mergeDedupedRemoteSessions(
         binding: {
           ...prevBinding,
           ...binding,
+          ...(prevBinding.title ? { title: prevBinding.title } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },
       };

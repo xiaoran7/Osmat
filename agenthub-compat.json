@@ -5,10 +5,10 @@
   "protocol_version": "v3",
   "acp_schema_version": 1,
   "runner": {
-    "version": "2.8.77-3451490",
+    "version": "2.8.78-ff95636",
     "artifacts": {
       "x86_64-pc-windows-msvc": {
-        "sha256": "eb1b24fe6c75a3973e2546bb682ce80a98ae4b0ea01a9bd5500f6b311c6eb079"
+        "sha256": "eb6edbee18046e11370997327fba4365f7abb4e2d6268c73ce430c4f7bdc92eb"
       }
     },
     "variant": "headless-embedded"

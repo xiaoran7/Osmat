@@ -8,7 +8,7 @@ import { basename, resolve } from 'node:path';
 import { isReasoningEffort } from '@osmat/protocol';
 import type {
   ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
-  PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision,
+  PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
 import type { SessionSummaryRow } from './product-sqlite.js';
@@ -72,7 +72,8 @@ export interface ActiveRunController {
   startedAt: string;
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed';
   abortController: AbortController;
-  steerQueue: string[];
+  steerQueue: WireUserMessage[];
+  acceptsSteerImages?: boolean;
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;
   subscribers: Set<(seq: number, event: RunStreamSseEvent) => void>;

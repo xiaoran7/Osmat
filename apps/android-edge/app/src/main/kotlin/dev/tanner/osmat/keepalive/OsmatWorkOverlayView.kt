@@ -42,7 +42,7 @@ internal class OsmatWorkOverlayView(
     private val keyPosY: String,
     private val onAbort: (String) -> Unit,
     private val onDecision: (OsmatWorkOverlayManager.OverlaySnapshot, Boolean) -> Unit,
-    private val onSelect: (String) -> Unit,
+    private val onSelect: (OsmatWorkOverlayManager.OverlaySnapshot) -> Boolean,
     private val onClose: () -> Unit,
     private val onToggleExpand: () -> Unit,
 ) {
@@ -106,7 +106,7 @@ internal class OsmatWorkOverlayView(
         val accentBg = if (dark) Color.argb(56, 220, 68, 76) else Color.argb(26, 201, 56, 66)
         val accentRed = if (dark) Color.rgb(248, 113, 113) else Color.rgb(201, 56, 66)
         val primaryBg = Color.rgb(34, 116, 82)
-        val widgets = WorkOverlayControls(ctx, prefsName, inkColor, mutedColor, onSelect)
+        val widgets = WorkOverlayControls(ctx, prefsName, inkColor, mutedColor) { openConversation(ctx, it) }
         controls = widgets
 
         fun closeButton() = ImageButton(ctx).apply {
@@ -284,7 +284,7 @@ internal class OsmatWorkOverlayView(
             minimumHeight = dp(ctx, 44); gravity = Gravity.CENTER_VERTICAL or Gravity.START
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(0, dp(ctx, 6), dp(ctx, 4), dp(ctx, 6))
-            setOnClickListener { openMainApp(ctx, tag as? String) }
+            setOnClickListener { lastRender?.let { openConversation(ctx, it) } }
         }
         footer.addView(openAppBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = dp(ctx, 8)
@@ -323,7 +323,7 @@ internal class OsmatWorkOverlayView(
         header.setOnTouchListener(dragListener)
         tab.setOnTouchListener(dragListener)
         pill.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onToggleExpand() }
-        header.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onToggleExpand() }
+        header.setOnClickListener { lastRender?.let { openConversation(ctx, it) } }
         tab.setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); setDock(ctx, Dock.NONE) }
 
         runCatching {
@@ -390,7 +390,8 @@ internal class OsmatWorkOverlayView(
 
         if (!expanded) return
         cardDotView?.background = dotBg.constantState?.newDrawable() ?: dotBg
-        cardTitleText?.text = heading
+        cardTitleText?.text = snap.title.ifBlank { heading }
+        cardTitleText?.contentDescription = "${snap.title}，$heading"
         cardOpenBtn?.apply {
             tag = snap.remoteKey ?: snap.sessionId
             setText(if (tag == null) R.string.work_open else R.string.work_open_session)
@@ -437,7 +438,7 @@ internal class OsmatWorkOverlayView(
                 setPadding(0, dp(ctx, 2), 0, dp(ctx, 2))
             })
         }
-        addDetail(snap.title, primary = true)
+        if (snap.title.isNotBlank() && snap.title != heading) addDetail(heading, primary = true)
         addDetail(snap.source)
         if (approval != null) {
             val risk = when (approval.risk.lowercase()) {
@@ -647,7 +648,9 @@ internal class OsmatWorkOverlayView(
         }
     }
 
-    private fun openMainApp(ctx: Context, sessionKey: String?) {
+    private fun openConversation(ctx: Context, snapshot: OsmatWorkOverlayManager.OverlaySnapshot) {
+        if (onSelect(snapshot)) return
+        val sessionKey = snapshot.remoteKey ?: snapshot.sessionId
         runCatching {
             val intent = Intent(ctx, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)

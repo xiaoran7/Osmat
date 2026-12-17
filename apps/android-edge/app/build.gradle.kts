@@ -1,3 +1,4 @@
+import java.net.URI
 import java.security.MessageDigest
 import java.util.Properties
 
@@ -14,6 +15,32 @@ if (hasGoogleServicesConfig) {
 val generatedWebAssetsRoot = layout.buildDirectory.dir("generated/webAssets")
 val generatedArm64TermuxAssets = layout.buildDirectory.dir("generated/termuxAssets/arm64")
 val generatedX86_64TermuxAssets = layout.buildDirectory.dir("generated/termuxAssets/x86_64")
+val speechAssets = layout.buildDirectory.dir("generated/speechAssets")
+val speechModelName = "vosk-model-small-cn-0.22"
+val speechArchive = gradle.gradleUserHomeDir.resolve("caches/osmat/$speechModelName.zip")
+val speechHash = "3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba"
+val prepareSpeechModel = tasks.register("prepareSpeechModel") {
+    inputs.property("sha256", speechHash)
+    outputs.dir(speechAssets)
+    doLast {
+        if (!speechArchive.exists()) {
+            speechArchive.parentFile.mkdirs()
+            val download = speechArchive.resolveSibling("$speechModelName.part")
+            val connection = URI("https://alphacephei.com/vosk/models/$speechModelName.zip").toURL().openConnection()
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 60_000
+            connection.getInputStream().use { input -> download.outputStream().use { input.copyTo(it) } }
+            check(download.renameTo(speechArchive))
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(speechArchive.readBytes()).joinToString("") { "%02x".format(it) }
+        check(digest == speechHash) { "Invalid speech model. Remove $speechArchive and retry." }
+        copy {
+            from(zipTree(speechArchive))
+            into(speechAssets)
+        }
+        speechAssets.get().file("$speechModelName/uuid").asFile.writeText(speechHash)
+    }
+}
 
 val webDistDir = rootProject.file("../../apps/web/dist")
 val webSrcDir = rootProject.file("../../apps/web/src")
@@ -92,8 +119,8 @@ android {
         // allow native execve() of embedded Termux distribution binaries in filesDir/usr/bin.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 20900
-        versionName = "2.9.0"
+        versionCode = 20920
+        versionName = "2.9.2"
         buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServicesConfig.toString())
         buildConfigField("String", "WEB_ASSET_STAMP", "\"$webAssetStamp\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -103,14 +130,14 @@ android {
     productFlavors {
         create("arm64") {
             dimension = "abi"
-            versionCode = 20900
+            versionCode = 20920
             ndk {
                 abiFilters += "arm64-v8a"
             }
         }
         create("x86_64") {
             dimension = "abi"
-            versionCode = 20901
+            versionCode = 20921
             ndk {
                 abiFilters += "x86_64"
             }
@@ -119,6 +146,7 @@ android {
 
     sourceSets.getByName("main").apply {
         assets.directories.add(generatedWebAssetsRoot.get().asFile.absolutePath)
+        assets.directories.add(speechAssets.get().asFile.absolutePath)
     }
     sourceSets.getByName("arm64").apply {
         assets.directories.add(generatedArm64TermuxAssets.get().asFile.absolutePath)
@@ -187,6 +215,7 @@ tasks.configureEach {
         )
     ) {
         dependsOn(
+            prepareSpeechModel,
             syncWebWorkbenchAssets,
             syncEmbeddedTermuxBootstrapArm64,
             syncEmbeddedTermuxBootstrapX86_64,
@@ -198,6 +227,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.fragment)
+    implementation("com.alphacephei:vosk-android:0.3.75")
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)

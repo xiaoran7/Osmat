@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -39,9 +40,12 @@ internal data class RemoteWork(
     val submitting: Boolean = false,
     val approvalFailed: Boolean = false,
     val notifyOnFinish: Boolean = true,
+    val reconnecting: Boolean = false,
+    val pausedMs: Long = 0,
 ) {
     val key get() = "ah:$runnerId::$hubSessionId"
     val overlayId get() = "$key:$startedAtMs"
+    val timerStartedAtMs get() = if (running && !reconnecting && startedAtMs > 0) startedAtMs + pausedMs else 0L
     val waiting get() = state == "waiting" || state == "waiting_input"
     val running get() = state == "running"
     val active get() = running || waiting
@@ -129,6 +133,7 @@ internal class RemoteWorkMonitor(
                     watching[work.key] = work.copy(
                         turnId = work.turnId.ifBlank { previous.turnId },
                         startedAtMs = previous.startedAtMs,
+                        pausedMs = maxOf(previous.pausedMs, work.pausedMs),
                         title = work.title.takeUnless { it.isBlank() || it == work.hubSessionId } ?: previous.title,
                         deviceName = work.deviceName.ifBlank { previous.deviceName },
                         agent = work.agent.ifBlank { previous.agent },
@@ -230,17 +235,20 @@ internal class RemoteWorkMonitor(
             else -> state
         }
 
-        private fun desktopState(hello: JsonObject, id: String): String {
+        private fun desktopState(hello: JsonObject, id: String, controlled: Boolean): String {
             val discovery = hello["discovery"] as? JsonObject ?: return "unknown"
             val sessions = discovery["candidates"] as? JsonArray ?: return "unknown"
             val candidate = sessions.filterIsInstance<JsonObject>().firstOrNull {
                 it.text("provider_session_id").equals(id, ignoreCase = true)
             } ?: return "unknown"
             val state = executionState(candidate.text("execution_state"))
+            if (controlled && state != "idle") return state
+            val active = candidate.flag("desktop_active")
             return when {
                 state != "idle" && state != "unknown" && state != "running" -> state
-                candidate.flag("desktop_active") == false -> "idle"
-                candidate.flag("desktop_active") == true -> "running"
+                active == false -> "idle"
+                active == true -> "running"
+                controlled -> "unknown"
                 else -> state
             }
         }
@@ -266,16 +274,23 @@ internal class RemoteWorkMonitor(
                 val runner = runners[work.runnerId]
                 val raw = executionState(binding.text("execution_state").ifBlank { session.text("execution_state") })
                 val preview = turn.isBlank() && binding.flag("control_connected") != true
+                val checkControlledTurn = raw == "running" && binding["current_turn_id"] == JsonNull &&
+                    binding.flag("control_connected") == true && session.text("provider") == "codex"
+                val nativeId = when {
+                    checkControlledTurn -> binding.text("provider_session_id")
+                    preview -> work.desktopSessionId
+                    else -> ""
+                }
                 val state = when {
                     session.flag("online") == false || runner?.flag("online") == false -> "workstation_offline"
                     !work.matchesTurn(turn) -> "stopped"
-                    preview && work.desktopSessionId.isNotBlank() && (raw == "idle" || raw == "unknown" || raw == "running") -> {
+                    nativeId.isNotBlank() && (raw == "idle" || raw == "unknown" || raw == "running") -> {
                         val hello = previews.getOrPut(work.runnerId) {
                             (runner?.get("hello") as? JsonObject)?.takeIf { it["discovery"] is JsonObject }
                                 ?: (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject)
                                 ?: JsonObject(emptyMap())
                         }
-                        desktopState(hello, work.desktopSessionId)
+                        desktopState(hello, nativeId, checkControlledTurn)
                     }
                     preview && raw == "unknown" && session.flag("desktop_active") != null ->
                         if (session.flag("desktop_active") == true) "running" else "idle"

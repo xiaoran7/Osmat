@@ -32,8 +32,8 @@ export function JumpToLatest({ isEn, running, onClick }: { isEn: boolean; runnin
   const label = isEn ? 'Jump to latest' : '回到底部';
   return (
     <button type="button" className="remote-scroll-bottom-btn" onClick={onClick} aria-label={label} title={label}>
-      <IconArrowDown size={18} />
-      {running ? <span className="remote-scroll-bottom-live-dot" aria-hidden="true" /> : null}
+      {running ? <span className="remote-scroll-bottom-live-dot" aria-hidden="true" /> : <IconArrowDown size={15} />}
+      {label}
     </button>
   );
 }
@@ -325,7 +325,7 @@ export const LiveStreamingTurn = memo(function LiveStreamingTurn({
         activeTurnKey={liveRun.runId}
         startedAtMs={liveRun.startedAtMs}
         isTurnExecuting
-        isStreamingAssistant={Boolean(assistantText.trim()) || Boolean(showReasoning && thinkingText.trim())}
+        isStreamingAssistant={Boolean(assistantText.trim())}
       />
       <AndroidOverlayPermissionHint isEn={locale === 'en'} />
     </div>

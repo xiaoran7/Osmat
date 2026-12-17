@@ -446,7 +446,7 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
       workspace,
       onCheckpointCreated: (cp) => capturedCheckpoints.push(cp),
       onTodoUpdate: (t) => capturedTodos.push(t),
-      drainSteerMessages: () => steerQueue.splice(0, steerQueue.length),
+      drainSteerMessages: () => steerQueue.splice(0).map(content => ({ role: 'user', content })),
       onLoopEvent: (ev) => loopEvents.push(ev),
     });
 

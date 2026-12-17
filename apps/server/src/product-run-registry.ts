@@ -4,7 +4,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import type { RunStreamSseEvent, ToolApprovalDecision } from '@osmat/protocol';
+import type { RunStreamSseEvent, ToolApprovalDecision, WireUserMessage } from '@osmat/protocol';
 import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } from './product-store-helpers.js';
 
 export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
@@ -12,6 +12,7 @@ export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
 const MAX_BUFFERED_EVENTS_PER_RUN = 1024;
 const FINISHED_RUN_TTL_MS = 60_000;
 const MAX_RECENT_FINISHED_RUNS = 32;
+export const MAX_RUN_BODY_BYTES = 32 * 1024 * 1024;
 
 export class ProductRunRegistry {
   private readonly activeRuns = new Map<string, ActiveRunController>();
@@ -57,6 +58,7 @@ export class ProductRunRegistry {
       ctrl.events.splice(0, ctrl.events.length - MAX_BUFFERED_EVENTS_PER_RUN);
     }
     ctrl.status = 'failed';
+    ctrl.steerQueue.length = 0;
     ctrl.finishedAtMs = Date.now();
     for (const sub of [...ctrl.subscribers]) {
       try {
@@ -218,6 +220,7 @@ export class ProductRunRegistry {
     if (ctrl.status === 'running' || ctrl.status === 'awaiting_approval') {
       ctrl.status = ctrl.abortController.signal.aborted ? 'failed' : 'completed';
     }
+    ctrl.steerQueue.length = 0;
     ctrl.finishedAtMs = Date.now();
     ctrl.subscribers.clear();
     this.recentFinished.set(key, ctrl);
@@ -229,15 +232,24 @@ export class ProductRunRegistry {
     return this.activeRuns.get(key) ?? this.activeRunsBySession.get(key);
   }
 
-  enqueueSteer(runId: string, text: string): { ok: boolean; queuedCount: number; sessionId?: string } {
+  enqueueSteer(runId: string, message: WireUserMessage) {
     const ctrl = this.getActiveRun(runId);
-    const cleanText = text.trim();
-    if (!ctrl || !cleanText) return { ok: false, queuedCount: 0 };
-    ctrl.steerQueue.push(cleanText);
-    return { ok: true, queuedCount: ctrl.steerQueue.length, sessionId: ctrl.sessionId };
+    if (!ctrl || ctrl.abortController.signal.aborted || ctrl.status === 'completed' || ctrl.status === 'failed') {
+      return { error: 'run_not_active', status: 404 } as const;
+    }
+    if (message.images?.length && !ctrl.acceptsSteerImages) {
+      return { error: 'steer_images_unavailable', status: 409 } as const;
+    }
+    const bytes = [...ctrl.steerQueue, message].reduce((total, item) =>
+      total + Buffer.byteLength(item.content) + (item.images?.reduce((sum, image) => sum + image.dataBase64.length, 0) ?? 0), 0);
+    if (bytes > MAX_RUN_BODY_BYTES) {
+      return { error: 'payload_too_large', status: 413 } as const;
+    }
+    ctrl.steerQueue.push(message);
+    return { queuedCount: ctrl.steerQueue.length, sessionId: ctrl.sessionId };
   }
 
-  drainSteer(runId: string): string[] {
+  drainSteer(runId: string): WireUserMessage[] {
     const ctrl = this.activeRuns.get(runId.trim());
     return ctrl && ctrl.steerQueue.length > 0 ? ctrl.steerQueue.splice(0, ctrl.steerQueue.length) : [];
   }

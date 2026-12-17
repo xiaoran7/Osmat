@@ -240,7 +240,7 @@ export interface OsmatProductStore {
     targetSessionId?: string,
     opts?: { images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
   ) => Promise<void>;
-  steerActiveRun: (text: string) => Promise<void>;
+  steerActiveRun: (text: string, images?: WireImageAttachment[]) => Promise<void>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;

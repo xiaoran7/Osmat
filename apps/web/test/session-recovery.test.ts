@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { buildAgentHubSidebarModel, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import { buildAgentHubSidebarModel, enrichSessionsWithRunners, sanitizeSessionTitle, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
+import { clearPromptImages, rememberSentImages } from '../src/state/remotePromptImages';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { combineConversations, filterConversations } from '../src/lib/conversationList';
 import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/lib/agenthubWorkspaceFormat';
@@ -83,7 +85,8 @@ describe('Remote session recovery', () => {
   });
 
   it('keeps Enter and Ctrl+Enter complementary while excluding stale and waiting sessions from the queue', () => {
-    expect([runningSendIntent(undefined), runningSendIntent(undefined, true)]).toEqual(['steer', 'queue']);
+    expect([runningSendIntent(undefined), runningSendIntent(undefined, true)]).toEqual(['queue', 'steer']);
+    expect([runningSendIntent('steer'), runningSendIntent('steer', true)]).toEqual(['steer', 'queue']);
     expect([runningSendIntent('queue'), runningSendIntent('queue', true)]).toEqual(['queue', 'steer']);
     const idle = { executionState: 'idle', online: true } as RemoteSessionInfo;
     expect(canStartQueuedTurn(idle)).toBe(true);
@@ -352,6 +355,84 @@ describe('Remote session recovery', () => {
     const item = codexDisplayItem({ id: 'photo', kind: 'user', text });
     expect(item).toMatchObject({ text: '检查图片', missingImageCount: 1 });
     expect(codexDisplayItem({ id: 'manual', kind: 'user', text: '示例\n' + text }).text).toBe('示例\n' + text);
+  });
+
+  it('joins the attachment label, the native user message and the sending preview by command and turn', () => {
+    const photo = { name: 'photo.jpg', media_type: 'image/jpeg', encoding: 'base64' as const, data: 'aW1n' };
+    const prompt = { text: '检查图片', attachments: [{ ...photo, data: '' }] };
+    const record = {
+      command: { client_cmd_id: 'start', hub_session_id: 'hub', host_generation: 'g',
+        command: { action: 'connect' as const, mode: 'create' as const, workspace_path: '.', initial_prompt: prompt } },
+      receipt: { status: 'accepted', result: { turn: { id: 'turn' } } },
+    };
+    const text = '[附件 photo.jpg: image/jpeg (已保存至本地临时路径: [local_path_redacted])]\n\n检查图片';
+    const events = [
+      { kind: 'turn/started', params: { turn: { id: 'turn' } } },
+      { kind: 'item/completed', params: { turnId: 'turn', item: { type: 'userMessage', id: 'user:turn', text: '[附件: photo.jpg]\n检查图片' } } },
+      { kind: 'item/completed', params: { turnId: 'turn', item: { type: 'userMessage', id: 'native', text } } },
+    ].map(({ kind, params }, cursor) => ({ cursor: cursor + 1, runner_id: 'pc', payload: { type: 'event', event: { kind, raw: { params } } } }));
+    const items = foldRemoteEvents(events, 'hub', [record], 'turn').items;
+    expect(items).toHaveLength(1);
+    const opt: OptimisticRemotePrompt = { id: 'pending', clientCmdId: 'start', runnerId: 'pc', hubSessionId: 'hub',
+      status: 'sending', createdAt: 0, text: prompt.text, attachments: [photo] };
+    const merged = mergeOptimisticTranscript(items, [opt], 'pc', 'hub', [record]);
+    expect(merged.map(codexDisplayItem)).toMatchObject([{ text: '检查图片', missingImageCount: 0, images: [{ data: 'aW1n' }] }]);
+    expect(mergeOptimisticTranscript(items, [], 'pc', 'hub')[0]?.images?.[0]?.data).toBe('aW1n');
+    expect(pruneReconciledOptimisticPrompts([opt], items, 'pc', 'hub', [record])).toEqual([]);
+    clearPromptImages();
+    rememberSentImages('pc', 'hub', 'start', [photo]);
+    const history = [{ id: 'history-1', kind: 'user' as const, turnId: 'turn', text }];
+    expect(mergeOptimisticTranscript(history, [], 'pc', 'hub', [record])[0]?.images?.[0]?.data).toBe('aW1n');
+    expect(mergeOptimisticTranscript(history, [], 'other', 'hub', [record])[0]?.images).toBeUndefined();
+    expect(sanitizeSessionTitle(text, 'fallback')).toBe('检查图片');
+    expect(sanitizeSessionTitle('[附件 photo.jpg: image/jpeg (已保存至本地临时路径: ...', 'fallback')).toBe('fallback');
+    expect(sanitizeSessionTitle('[附件 report.csv ([local_path_redacted])]:\n```\nprivate\n```\n\n审阅报表', 'fallback')).toBe('审阅报表');
+    expect(sanitizeSessionTitle('[附件 report.csv ([local_path_redacted])]:\n```\nprivate', 'fallback')).toBe('fallback');
+    clearPromptImages();
+    expect(mergeOptimisticTranscript(history, [], 'pc', 'hub', [record])[0]?.images).toBeUndefined();
+  });
+
+  it('uses the first prompt when discovery only provides an attachment and preserves deliberate titles', () => {
+    const title = '[附件 photo.jpg: image/jpeg (已保存至本地临时路径: [local_path_redacted])]';
+    const runner = { id: 'pc', online: true, candidates: [{ providerSessionId: 'native', title }] } as RemoteRunnerInfo;
+    const session = { runnerId: 'pc', hubSessionId: 'hub', providerSessionId: 'native', workspacePath: 'project',
+      title: 'project · 123456', agent: 'codex', online: true, executionState: 'idle' } as RemoteSessionInfo;
+    const items = [{ role: 'user', kind: 'message', text: `${title}\n\n检查会话\n第二行` }];
+    setCachedRemoteSessionEvents('pc', 'hub', [{ cursor: 1, runner_id: 'pc',
+      payload: { event: { kind: 'history/snapshot', raw: { params: { items } } } } }], 1);
+    const results = enrichSessionsWithRunners([session, { ...session, title: '我的标题', hasExplicitTitle: true }],
+      [runner], target => peekRemoteSession(target)?.promptTitle);
+    expect(results.map(item => item.title)).toEqual(['检查会话', '我的标题']);
+    clearCachedRemoteSessionEvents();
+  });
+
+  it('matches an image-only echo before the receipt without merging different attachment names', () => {
+    const opt: OptimisticRemotePrompt = { id: 'sending', runnerId: 'pc', hubSessionId: 'hub', text: '', createdAt: 0,
+      status: 'sending', attachments: [{ name: 'one.jpg', media_type: 'image/jpeg', encoding: 'base64', data: 'aW1n' }] };
+    const user = { id: 'native', kind: 'user' as const, turnId: 'turn', text: '[附件: one.jpg]' };
+    expect(mergeOptimisticTranscript([user], [opt], 'pc', 'hub')).toHaveLength(1);
+    const other = { ...user, text: '[附件: two.jpg]' };
+    const result = mergeOptimisticTranscript([other], [opt], 'pc', 'hub');
+    expect(result).toHaveLength(2);
+    expect(result[0]?.images).toBeUndefined();
+    clearPromptImages();
+  });
+
+  it('keeps a received preview when later snapshots omit it and separates repeated screenshots', () => {
+    const user = { id: 'history-0', kind: 'user' as const, turnId: 'one', text: '[附件: first.png]\n看图' };
+    const images = [{ name: 'first.png', media_type: 'image/png', data: 'AQ==' }];
+    mergeOptimisticTranscript([{ ...user, images }], [], 'pc', 'hub');
+    const second = { ...user, id: 'history-1', turnId: 'two', text: '[附件: second.png]\n看图' };
+    const result = mergeOptimisticTranscript([user, second], [], 'pc', 'hub');
+    expect(result[0]?.images).toEqual(images);
+    expect(result[1]?.images).toBeUndefined();
+    const followUp = { ...second, turnId: user.turnId, images: [{ ...images[0]!, name: 'second.png', data: 'Ag==' }] };
+    expect(mergeOptimisticTranscript([user, followUp], [], 'pc', 'hub').map(item => item.images?.[0]?.data)).toEqual(['AQ==', 'Ag==']);
+    const partial = { ...followUp, images: undefined };
+    expect(mergeOptimisticTranscript([partial], [], 'pc', 'hub')[0]?.images).toBeUndefined();
+    expect(mergeOptimisticTranscript([{ ...partial, text: '看图' }], [], 'pc', 'hub')[0]?.images).toBeUndefined();
+    expect(dedupeAdjacentReplayUserItems([{ ...user, turnId: undefined }, second])).toHaveLength(2);
+    clearPromptImages();
   });
 
   it('keeps Codex commentary separate from the final answer and its duration', () => {

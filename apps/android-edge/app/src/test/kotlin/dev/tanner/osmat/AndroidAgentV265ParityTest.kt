@@ -13,6 +13,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -53,6 +54,18 @@ import java.util.concurrent.atomic.AtomicReference
 class AndroidAgentV265ParityTest {
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun acceptsSmallImagesInTheSameOrderAsTheComposer() {
+        val images = JsonArray(List(24) { index ->
+            buildJsonObject {
+                put("name", "$index.png")
+                put("mediaType", "image/png")
+                put("dataBase64", "AQ==")
+            }
+        })
+        assertEquals(List(24) { "$it.png" }, OnDeviceAgentHelpers.sanitizeIncomingImages(images).map { it.name })
+    }
 
     @Test
     fun fourProtocolPayloadsGeminiSseThinkingSignaturesAndMultimodalImages() {
@@ -370,7 +383,8 @@ class AndroidAgentV265ParityTest {
                             toolCalls = listOf(AgentToolCall("c1", "exec_shell", """{"command":"echo detached_ok"}""", buildJsonObject { put("command", "echo detached_ok") })),
                         )
                     } else {
-                        val sawSteer = request.messages.filterIsInstance<AgentMessage.User>().any { it.content.contains("STEER_NOW") }
+                        val sawSteer = request.messages.filterIsInstance<AgentMessage.User>().singleOrNull { it.content == "STEER_NOW" }
+                            ?.images?.singleOrNull()?.dataBase64 == "aW1n"
                         AgentWireOutcome(ok = true, statusCode = 200, protocol = request.protocol, text = if (sawSteer) "STEER_APPLIED_OK" else "NO_STEER")
                     }
                     "abort" -> {
@@ -409,7 +423,9 @@ class AndroidAgentV265ParityTest {
                 assertEquals(200, actCode)
                 assertTrue(actBody.contains(runId))
 
-                val (steerCode, _) = httpReq(port, "POST", "/v1/runs/$runId/steer", """{"text":"STEER_NOW"}""")
+                val steerUrl = "/v1/runs/$runId/steer"
+                assertEquals(400, httpReq(port, "POST", steerUrl, """{"text":"skip","images":[{}]}""").first)
+                val (steerCode, _) = httpReq(port, "POST", steerUrl, """{"text":"STEER_NOW","images":[{"mediaType":"image/png","dataBase64":"aW1n"}]}""")
                 assertEquals(200, steerCode)
                 allowTurn2.countDown()
 

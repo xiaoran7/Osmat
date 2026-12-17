@@ -3,7 +3,9 @@ import type { MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 
 const citationFooter = /^<oai-mem-citation>\s*<citation_entries>[\s\S]*?<\/citation_entries>\s*<rollout_ids>[\s\S]*?<\/rollout_ids>\s*<\/oai-mem-citation>\s*$/;
 const imageWrapper = /^(?:<image name=\[Image #\d+\] path="[^"\r\n]+">\s*<\/image>\s*)+$/;
-const remoteImage = /^\[附件 [^\r\n]+?: image\/[\w.+-]+ \(已保存至本地临时路径: [^\r\n]+\)\](?:\r?\n|$)/;
+const remoteImage = /^\[附件 ([^\r\n]+?): image\/[\w.+-]+ \(已保存至本地临时路径: [^\r\n]+\)\](?:\r?\n|$)/;
+const attachmentLabel = /^\[附件: ([^\r\n\]]+)\](?= \[附件: |\r?\n|$)/;
+const imageName = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
 const remoteText = /^\[附件 ([^\r\n]+?) \((?:\[local_path_redacted\]|[^\r\n]*[\\/]attachments[\\/][^\r\n]+)\)\]:\r?\n```\r?\n[\s\S]*?\r?\n```(?:\r?\n\r?\n|$)/;
 const remoteFile = /^\[附件 ([^\r\n]+?): (?:已保存至本地临时路径 [^\r\n]+|[\w.+-]+\/[\w.+-]+ \(已保存至本地临时路径: [^\r\n]+\))\](?:\r?\n|$)/;
 
@@ -18,6 +20,41 @@ function imagePrompt(item: MergedRemoteTranscriptItem, prompt: string, count: nu
   return { ...item, text, missingImageCount: Math.max(0, count - (item.images?.length ?? 0)) };
 }
 
+export function cleanAttachmentTitle(text: string): string {
+  const request = text.trim().startsWith('# Files mentioned by the user:')
+    ? text.split(/^## My request(?: for Codex)?:[ \t]*\r?$/m)[1]?.trim() ?? '' : text.trim();
+  if (!request.startsWith('[附件')) return request;
+  const display = codexDisplayItem({ kind: 'user', id: '', text: request });
+  const clean = display.text.replace(/^(?:\[附件: [^\]]+\]\s*)+/u, '').trim();
+  return clean.startsWith('[附件') ? '' : clean;
+}
+
+export function firstPromptTitle(prompt = ''): string {
+  if (isCodexInterruptContext(prompt)) return '';
+  const clean = cleanAttachmentTitle(prompt)
+    .replace(/<(environment_context|system_instruction|local-command-caveat|context_summary|INSTRUCTIONS)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/^(?:# AGENTS\.md instructions for .*|# Files mentioned by the user:.*|<image name=.*|<\/?user_request>)$/gmi, '')
+    .trim();
+  if (!clean || /^(?:\[附件|<image\b|```|# Files mentioned)/.test(clean)) return '';
+  const parts = clean.split(/\r?\n|[。！？!?；;]|(?<=\.)\s+/u)
+    .map(line => line.trim().replace(/^#+\s*|[*`]+/g, '').trim()).filter(Boolean);
+  const first = parts[0];
+  if (!first) return '';
+  const shortTopic = first.length <= 12 && parts[1] && /(?:问题|反馈|需求|优化|故障|bug|[：:])$/i.test(first);
+  const subject = shortTopic ? `${first.replace(/(?:问题|[：:])$/, '')} ${parts[1]}`.trim() : first;
+  const title = subject.replace(/^(?:你好[，, ]*)?(?:帮我|请你|请帮我|请|麻烦你|能不能帮我|could you please |please )\s*/i, '')
+    .replace(/(?:是)?(?:为什么|怎么回事|什么原因)(?:啊|呢|呀)?(?:[，,].*)?$/, '')
+    .replace(/(?:这个|那个)?\bsession\b/gi, '会话')
+    .replace(/不出来$/, '失败')
+    .replace(/\s+/g, ' ').trim();
+  const chars = Array.from(title);
+  const max = /[\u3400-\u9fff]/u.test(title) ? 28 : 56;
+  if (chars.length <= max) return title;
+  const clause = title.split(/[，,]|然后|并且/u)[0]!.trim();
+  if (clause.length >= 8 && clause.length <= max) return clause;
+  return `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
 export function codexDisplayItem(item: MergedRemoteTranscriptItem): MergedRemoteTranscriptItem {
   if (item.kind === 'assistant') {
     const start = item.text.lastIndexOf('<oai-mem-citation>');
@@ -27,23 +64,26 @@ export function codexDisplayItem(item: MergedRemoteTranscriptItem): MergedRemote
   }
   if (item.kind !== 'user') return item;
   let request = item.text.trimStart();
-  let count = 0;
+  const images: string[] = [];
   const files: string[] = [];
-  while (request.startsWith('[附件 ')) {
-    const header = remoteImage.exec(request) ?? remoteText.exec(request) ?? remoteFile.exec(request);
+  while (request.startsWith('[附件')) {
+    const image = remoteImage.exec(request);
+    const label = attachmentLabel.exec(request);
+    const header = image ?? label ?? remoteText.exec(request) ?? remoteFile.exec(request);
     if (!header) break;
     request = request.slice(header[0].length).trimStart();
-    if (header[1]) files.push(`[附件: ${header[1]}]`);
-    else count++;
+    const name = header[1]!;
+    if (image || (label && imageName.test(name))) images.push(name);
+    else files.push(`[附件: ${name}]`);
   }
-  if (count || files.length) {
+  if (images.length || files.length) {
     const prompt = [files.join(' '), request].filter(Boolean).join('\n');
-    return count ? imagePrompt(item, prompt, count) : { ...item, text: prompt };
+    return images.length ? { ...imagePrompt(item, prompt, images.length), imageNames: images } : { ...item, text: prompt };
   }
   if (!request.startsWith('# Files mentioned by the user:')) return item;
   const parts = item.text.split(/^## My request(?: for Codex)?:[ \t]*\r?$/m);
   if (parts.length !== 2) return item;
-  const images = parts[0]!.split(/^## /m).slice(1);
-  if (!images.length || !images.every(file => /^Image attachment: true\s*$/m.test(file))) return item;
-  return imagePrompt(item, parts[1]!.trim(), images.length);
+  const entries = parts[0]!.split(/^## /m).slice(1);
+  if (!entries.length || !entries.every(file => /^Image attachment: true\s*$/m.test(file))) return item;
+  return imagePrompt(item, parts[1]!.trim(), entries.length);
 }

@@ -1,0 +1,12 @@
+Offline Mandarin dictation
+
+Vosk API for Android 0.3.75 and vosk-model-small-cn-0.22
+Alpha Cephei and Vosk contributors
+https://github.com/alphacep/vosk-api
+https://alphacephei.com/vosk/models
+
+Java Native Access 5.18.1
+https://github.com/java-native-access/jna
+
+These components are distributed under the Apache License, Version 2.0.
+See Apache-2.0.txt in this directory.

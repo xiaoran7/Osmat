@@ -5,6 +5,7 @@
  */
 import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES } from '@osmat/protocol';
 import type {
   RunStreamSseEvent,
   ToolApprovalDecision,
@@ -18,19 +19,20 @@ import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 
 const VALID_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-const MAX_ATTACHED_IMAGES = 4;
-const MAX_SINGLE_IMAGE_B64_CHARS = 7 * 1024 * 1024; // ~5.25 MiB decoded
 
 export function sanitizeIncomingImages(raw: unknown): WireImageAttachment[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const out: WireImageAttachment[] = [];
+  let total = 0;
   for (const item of raw) {
-    if (out.length >= MAX_ATTACHED_IMAGES) break;
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
     const mediaType = typeof rec.mediaType === 'string' ? rec.mediaType.trim().toLowerCase() : '';
     const dataBase64 = typeof rec.dataBase64 === 'string' ? rec.dataBase64.replace(/\s+/g, '') : '';
-    if (!VALID_IMAGE_MIMES.has(mediaType) || !dataBase64 || dataBase64.length > MAX_SINGLE_IMAGE_B64_CHARS) continue;
+    if (!VALID_IMAGE_MIMES.has(mediaType) || !dataBase64) continue;
+    const bytes = Buffer.byteLength(dataBase64, 'base64');
+    total += bytes;
+    if (bytes > MAX_IMAGE_FILE_BYTES || total > MAX_IMAGE_TOTAL_BYTES) return undefined;
     out.push({
       mediaType: mediaType as WireImageAttachment['mediaType'],
       dataBase64,

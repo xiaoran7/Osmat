@@ -8,6 +8,7 @@
  */
 import { memo, useMemo, useState } from 'react';
 import type { ConversationItem } from '../lib/agenthubRemoteFold';
+import { isCommandPreview } from '../lib/liveTurnProgress';
 import {
   extractAllToolDiffs,
   parseAllUnifiedDiffs,
@@ -193,7 +194,8 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
         : (isEn ? 'Done' : '已完成');
 
   const command = !isRedactedPathOnly(item.command) ? item.command : undefined;
-  const description = !diffStats && !isRedactedPathOnly(item.description) && item.description !== command ? item.description : undefined;
+  const description = !diffStats && item.description && !isRedactedPathOnly(item.description) &&
+    !(command && isCommandPreview(item.description, command)) ? item.description : undefined;
   const fullDetail = !diffStats && preview !== cleanDetail && cleanDetail !== command && cleanDetail !== description ? cleanDetail : '';
   const hasBody = Boolean(diffStats || fullDetail || command || item.output?.trim() || description);
 

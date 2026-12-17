@@ -162,6 +162,22 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
+    fun `model retries suspend the clock without finishing or changing the tracked task`() {
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, { error("Still retrying") })
+        val task = RemoteWork("pc", "one", "turn", 1000, state = "running", start = true)
+        monitor.update(task)
+        monitor.update(task.copy(reconnecting = true))
+        assertTrue(current!!.active)
+        assertEquals(0L, current!!.timerStartedAtMs)
+        monitor.update(task.copy(pausedMs = 6000))
+        assertEquals(7000L, current!!.timerStartedAtMs)
+        assertEquals(task.overlayId, current!!.overlayId)
+        monitor.update(task.copy(turnId = "next", startedAtMs = 9000))
+        assertEquals(9000L, current!!.timerStartedAtMs)
+    }
+
+    @Test
     fun `a missing network response pauses the timer without reporting success and a real result can still arrive`() {
         val finished = mutableListOf<RemoteWork>()
         var current: RemoteWork? = null
@@ -270,6 +286,24 @@ class WorkOverlayAndRecoveryTest {
         assertEquals(task.key, done.key)
         assertTrue(done.completed)
         assertTrue(RemoteWorkMonitor.reconcile(requested, sessions).all { it.state == "unknown" })
+    }
+
+    @Test
+    fun `controlled Codex status without a turn checks native work before keeping the overlay active`() {
+        val task = RemoteWork("pc", "one", "turn", 123, state = "running", start = true)
+        val requested = mapOf(task.key to task)
+        val snapshot = """{"sessions":[{"runner_id":"pc","provider":"codex","online":true,"binding":{
+            "hub_session_id":"one","provider_session_id":"native","current_turn_id":null,
+            "control_connected":true,"execution_state":"running"}}]}"""
+        val hello = """{"hello":{"discovery":{"candidates":[{"provider_session_id":"native",
+            "execution_state":"idle","desktop_active":false}]}}}"""
+        assertTrue(RemoteWorkMonitor.reconcile(requested, snapshot) { hello }.single().completed)
+        assertTrue(RemoteWorkMonitor.reconcile(requested, snapshot) { hello.replace("false", "true") }.isEmpty())
+        assertTrue(RemoteWorkMonitor.reconcile(requested, snapshot) { hello.replace("idle", "running") }.isEmpty())
+        assertEquals("unknown", RemoteWorkMonitor.reconcile(requested, snapshot).single().state)
+        assertTrue(RemoteWorkMonitor.reconcile(requested, snapshot.replace("null", "\"turn\"")) {
+            error("A known active turn should not need discovery")
+        }.isEmpty())
     }
 
     @Test

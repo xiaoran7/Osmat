@@ -4,14 +4,16 @@
 
 **Osmat**（`dev.tanner.osmat`，专属形象 **Osma**）是面向 **Android + Windows + 自建 Web** 的高 DIY 自适应 Agent 工作台。项目由 **Tanner**（**Tangwg**）设计与维护，融合 `Pi` 极简主权与前缀缓存、`NousResearch/hermes-agent` 三层冻结提示词与定界记忆、`Oh My OpenAgent` 弱模型护栏与前沿 DAG 思想（SUL-1.0 净室重实现）、`RikkaApps/Shizuku` + 内置 `Termux` 端侧底座，以及 `@xiaoran7/agenthub-remote-core` 跨机工作站生态与 `onekb/OpenUU` 自建双路由远程桌面。
 
-- **当前版本** `v2.9.0` · **开源许可** MIT · **维护者** Tanner
+- **当前版本** `v2.9.2` · **开源许可** MIT · **维护者** Tanner
 - **架构总览**：[docs/00-INDEX.md](docs/00-INDEX.md) · **变更记录**：[CHANGELOG.md](CHANGELOG.md) · **真实待办**：[TODO.md](TODO.md)
 
 ### 会话和更新
 
 - 远程队列和会话偏好同步需要支持对应接口的 AgentHub 网关（2.8.77）。网关确认入队后可以关闭客户端，执行仍需要工作站在线。每个会话最多 24 条、合计 16 MiB。审批和失败会暂停后续任务。本机对话需要保持客户端运行。
 - 远程文字草稿默认仅留在本机。在"设置 → 对话与交互 → 对话与发送"开启同步后，文字会保存到已连接的网关，未发送的附件不会上传。关闭同步不会删除已保存的文字。
-- 在 Android 悬浮窗里可以切换进行中的会话。拖动右下角调整大小，点按同一位置恢复默认大小。
+- 本机图片每张最多 5 MiB，合计最多 20 MiB。工作站每个文件最多 6 MiB，编码后连同文字和指令合计最多 10 MiB。发送超过 16 张小图需要 AgentHub 网关和工作站 2.8.78 或更新版本。
+- 在 Android 悬浮窗里点按会话就能查看完整对话，支持返回任务列表、全屏、图片预览和输入。点麦克风会打开同一会话全屏听写。
+- Android 简体中文使用 [Vosk](https://github.com/alphacep/vosk-api) 和 [vosk-model-small-cn-0.22](https://alphacephei.com/vosk/models)（Apache-2.0）离线识别普通话。首次使用会解压模型，音频仅在内存中处理。其他地区和语言依赖系统语音服务。首次构建时 Gradle 下载并校验模型，离线构建可提前将同名 ZIP 放到 Gradle 用户目录下的 `caches/osmat/`。
 - "检查更新"仅在手动点击时访问官网下载清单，不传递工作站凭据。自建版本如需使用独立下载站，请修改 `apps/web/src/lib/clientRelease.ts` 中的下载地址。
 
 ---

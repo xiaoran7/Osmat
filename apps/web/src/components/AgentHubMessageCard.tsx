@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { memo, useMemo, useState } from 'react';
+import { Image as ImageIcon } from 'lucide-react';
 import { splitThinkingContent, type ConversationItem } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
@@ -20,6 +21,8 @@ import { RemoteMessageImages } from './RemoteMessageImages';
 export interface AgentHubMessageCardProps {
   item: ConversationItem;
   missingImageCount?: number;
+  imageNames?: string[];
+  progress?: boolean;
   answerTextOverride?: string;
   agent: string;
   runnerLabel: string;
@@ -44,6 +47,8 @@ export interface AgentHubMessageCardProps {
 export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   item,
   missingImageCount = 0,
+  imageNames,
+  progress = false,
   answerTextOverride,
   agent,
   runnerLabel: _runnerLabel,
@@ -78,6 +83,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
     const hasImages = Boolean(item.images && item.images.length > 0);
     const hasText = Boolean(parsed.cleanText.trim());
     const showStatus = optimisticStatus === 'sending' || optimisticStatus === 'failed';
+    const unavailable = imageNames?.filter(name => !item.images?.some(image => image.name === name));
     return (
       <div className={`ah-msg-row is-user${settled ? ' is-settled-turn' : ''}`}>
         {hasImages ? (
@@ -89,7 +95,9 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           <div className={`ah-user-bubble${showStatus ? ` is-opt-${optimisticStatus}` : ''}`}>
             {missingImageCount > 0 ? (
               <div className="ah-image-notice">
-                {isEn ? `Unavailable images: ${missingImageCount}` : `有 ${missingImageCount} 张图片未载入`}
+                <ImageIcon size={15} aria-hidden="true" />
+                {unavailable?.length === missingImageCount ? unavailable.join(' · ')
+                  : isEn ? `${missingImageCount} images without previews` : `${missingImageCount} 张图片暂无预览`}
               </div>
             ) : null}
             {hasText ? <div className="ah-user-text">{parsed.cleanText}</div> : null}
@@ -164,7 +172,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   );
 
   return (
-    <article className={`ah-msg-row is-assistant${isContinuation ? ' is-continuation' : ''}${settled ? ' is-settled-turn' : ''}`}>
+    <article className={`ah-msg-row is-assistant${progress ? ' is-progress' : ''}${isContinuation ? ' is-continuation' : ''}${settled ? ' is-settled-turn' : ''}`}>
       {!isContinuation ? (
         <div className="ah-assistant-head">
           <AgentHubBrandIcon agent={agent} size={14} />
@@ -184,9 +192,9 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           />
         ) : null}
         <RemoteMessageImages images={item.images} align="assistant" isEn={isEn} />
-        {!isContinuation || showFooterActions || durationMs !== undefined ? (
+        {showFooterActions && !progress && !isStreaming ? (
           <footer className="message-footer">
-            {(!isContinuation || showFooterActions) && actionButtons}
+            {actionButtons}
             {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={isEn} /> : null}
           </footer>
         ) : null}

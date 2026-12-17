@@ -12,6 +12,7 @@ import type {
   WireProtocol,
   WireTokenUsage,
   WireToolCall,
+  WireUserMessage,
 } from '@osmat/protocol';
 import {
   findFirstKeptEntryId,
@@ -154,7 +155,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     ...(diy.customSystemPreamble.trim() ? { diy_preamble: diy.customSystemPreamble.trim() } : {}),
   };
 
-  const validUserImages = images && images.length > 0 && !decision.enabledGuards.includes('multimodal-context-firewall') ? images : undefined;
+  const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
+  const validUserImages = images?.length && allowImages ? images : undefined;
   appendEntry({ kind: 'user', title: 'User Prompt', content: prompt, ...(validUserImages ? { images: validUserImages } : {}) });
   appendEntry({
     kind: 'system_delta',
@@ -268,16 +270,17 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     });
   };
 
-  const injectSteerMessages = (turn: number, cleaned: string[]): void => {
-    for (const steerText of cleaned) {
-      appendEntry({ kind: 'user', title: 'Live Steer Instruction', content: steerText });
-      messages.push({ role: 'user', content: steerText });
+  const injectSteerMessages = (turn: number, cleaned: WireUserMessage[]): void => {
+    for (const message of cleaned) {
+      const { content } = message;
+      const attachment = allowImages && message.images?.length ? { images: message.images } : {};
+      appendEntry({ kind: 'user', title: 'Live Steer Instruction', content, ...attachment });
+      messages.push({ role: 'user', content, ...attachment });
     }
-    onLoopEvent?.({ type: 'steer_applied', sessionId, turn, messages: cleaned });
+    onLoopEvent?.({ type: 'steer_applied', sessionId, turn, messages: cleaned.map(message => message.content) });
   };
 
-  const drainCleanSteers = (): string[] =>
-    (hostHandlers.drainSteerMessages?.() ?? []).map((msg) => String(msg).trim()).filter((msg) => msg.length > 0);
+  const drainCleanSteers = () => (hostHandlers.drainSteerMessages?.() ?? []).filter(message => message.content.trim());
 
   const applyPendingSteerMessages = (turn: number): boolean => {
     const cleaned = drainCleanSteers();

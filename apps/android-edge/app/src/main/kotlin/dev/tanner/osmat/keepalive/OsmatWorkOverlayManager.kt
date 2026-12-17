@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
@@ -19,6 +20,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.lang.ref.WeakReference
 
 /**
  * Native Android Floating Work Overlay Coordinator (`TYPE_APPLICATION_OVERLAY`) for Osmat Edge.
@@ -68,6 +70,10 @@ object OsmatWorkOverlayManager {
     private val mainHandler: Handler? by lazy { runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull() }
     private val stealthHideDepth = AtomicInteger(0)
     private var appContext: Context? = null
+    private var activity = WeakReference<MainActivity>(null)
+    private var sessionWindow: FloatingSessionWindow? = null
+    @Volatile internal var showingSession = false
+        private set
     private var appInForeground = true
     private var expandedRun: String? = null
     private var showTools = true
@@ -81,7 +87,7 @@ object OsmatWorkOverlayManager {
     private fun remoteSnapshot(ctx: Context, work: RemoteWork) = OverlaySnapshot(
                 phase = when {
                     work.waiting -> RunPhase.APPROVAL
-                    work.running -> RunPhase.RUNNING
+                    work.running && !work.reconnecting -> RunPhase.RUNNING
                     else -> RunPhase.SYNCING
                 },
                 activeRunId = work.overlayId,
@@ -93,13 +99,14 @@ object OsmatWorkOverlayManager {
                     "workstation_offline" -> ctx.getString(R.string.work_pc_offline)
                     "auth" -> ctx.getString(R.string.work_sign_in)
                     "offline" -> ctx.getString(R.string.work_reconnecting)
-                    "running" -> work.step.ifBlank { ctx.getString(R.string.work_remote_running) }
+                    "running" -> if (work.reconnecting) ctx.getString(R.string.work_reconnecting)
+                        else work.step.ifBlank { ctx.getString(R.string.work_remote_running) }
                     else -> ctx.getString(R.string.work_syncing)
                 },
                 source = listOf(work.deviceName, work.agent).filter(String::isNotBlank).joinToString(" · "),
                 progress = if (work.totalSteps > 0) ctx.getString(R.string.work_plan_progress, work.completedSteps, work.totalSteps) else "",
                 steps = work.steps,
-                startedAtMs = work.startedAtMs,
+                startedAtMs = work.timerStartedAtMs,
                 isRemote = true,
                 remoteKey = work.key,
                 approval = work.approval.takeIf { work.waiting },
@@ -133,11 +140,7 @@ object OsmatWorkOverlayManager {
         keyPosY = KEY_POS_Y,
         onAbort = { runId -> onAbortCallback?.invoke(runId) },
         onDecision = ::decide,
-        onSelect = { id ->
-            selectedRun = id
-            expandedRun = id
-            syncVisibility()
-        },
+        onSelect = ::openSessionWindow,
         onClose = {
             displayedRun?.let(dismissedRuns::add)
             expandedRun = null
@@ -158,6 +161,48 @@ object OsmatWorkOverlayManager {
                 mainHandler?.postDelayed(this, TICK_INTERVAL_MS)
             } else detachOverlayOnMain()
         }
+    }
+
+    internal fun attachActivity(owner: MainActivity) {
+        activity = WeakReference(owner)
+    }
+
+    internal fun detachActivity(owner: MainActivity) {
+        if (activity.get() !== owner) return
+        closeSessionWindow()
+        activity.clear()
+    }
+
+    private fun openSessionWindow(snapshot: OverlaySnapshot): Boolean {
+        val owner = activity.get() ?: return false
+        val key = snapshot.remoteKey ?: snapshot.sessionId ?: return false
+        val browser = owner.floatingBrowser() ?: return false
+        if (appInForeground || !isOverlayPermissionGranted(owner) || stealthHideDepth.get() > 0 ||
+            owner.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return false
+        selectedRun = snapshot.activeRunId
+        expandedRun = selectedRun
+        val window = FloatingSessionWindow(owner, browser, key, ::closeSessionWindow)
+        sessionWindow = window
+        showingSession = true
+        return try {
+            window.show()
+            detachOverlayOnMain()
+            visibleRemoteKey = snapshot.remoteKey
+            true
+        } catch (error: RuntimeException) {
+            android.util.Log.w("OsmatOverlay", "Unable to show conversation", error)
+            closeSessionWindow()
+            false
+        }
+    }
+
+    internal fun closeSessionWindow() {
+        val window = sessionWindow ?: return
+        sessionWindow = null
+        showingSession = false
+        visibleRemoteKey = null
+        window.close()
+        syncVisibility()
     }
 
     fun isOverlayPermissionGranted(context: Context): Boolean =
@@ -199,6 +244,7 @@ object OsmatWorkOverlayManager {
         onAbortCallback = null
         localRuns.clear()
         remote.bind(null)
+        closeSessionWindow()
         dismissedRuns.clear()
         detachOverlayOnMain()
     }
@@ -224,6 +270,7 @@ object OsmatWorkOverlayManager {
     fun onAppForegroundChanged(context: Context, inForeground: Boolean) {
         appContext = context.applicationContext
         appInForeground = inForeground
+        if (inForeground) closeSessionWindow()
         remote.setBackground(!inForeground)
     }
 
@@ -423,17 +470,25 @@ object OsmatWorkOverlayManager {
 
     private fun setStealthHiddenSync(hidden: Boolean) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            viewHost.setStealthInvisible(hidden)
+            setCaptureVisibility(hidden)
             return
         }
         val handler = mainHandler ?: return
         val latch = CountDownLatch(1)
-        handler.post { viewHost.setStealthInvisible(hidden); latch.countDown() }
+        handler.post { try { setCaptureVisibility(hidden) } finally { latch.countDown() } }
         runCatching { latch.await(150L, TimeUnit.MILLISECONDS) }
+    }
+
+    private fun setCaptureVisibility(hidden: Boolean) {
+        sessionWindow?.hideForCapture(hidden) ?: viewHost.setStealthInvisible(hidden)
     }
 
     private fun syncVisibility() {
         val ctx = appContext ?: return
+        if (sessionWindow != null) {
+            if (appInForeground || !isEnabled(ctx) || !isOverlayPermissionGranted(ctx)) closeSessionWindow()
+            return
+        }
         dismissedRuns.removeAll { it !in localRuns && !remote.isWatching(it) }
         val candidates = localRuns.values.reversed().filterNot { it.activeRunId in dismissedRuns } +
             remote.visibleWork().map { remoteSnapshot(ctx, it) }

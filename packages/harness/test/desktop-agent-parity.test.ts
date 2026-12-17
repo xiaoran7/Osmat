@@ -398,7 +398,7 @@ describe('@osmat/harness desktop agent parity', () => {
       streamTurn,
       workspace: mem.ws,
       hostHandlers: {
-        drainSteerMessages: () => parentSteers.splice(0),
+        drainSteerMessages: () => parentSteers.splice(0).map(content => ({ role: 'user', content })),
         onTodoUpdate: (t) => parentTodos.push(t),
       },
       awaitToolApproval: async (req) => {
@@ -450,7 +450,7 @@ describe('@osmat/harness desktop agent parity', () => {
       diy: DIY,
       tieredTools: true,
       workspace: mem.ws,
-      hostHandlers: { drainSteerMessages: () => steerQueue.splice(0) },
+      hostHandlers: { drainSteerMessages: () => steerQueue.splice(0).map(content => ({ role: 'user', content })) },
       streamTurn: async (req) => {
         t += 1;
         seenToolCounts.push(req.tools.length);
@@ -583,7 +583,7 @@ describe('@osmat/harness desktop agent parity', () => {
       decision: routeTaskAndModel(FRONTIER, analyzeTaskPrompt('read files', 'desktop'), DIY, 'pi-sovereign'),
       diy: DIY,
       workspace: mem.ws,
-      hostHandlers: { drainSteerMessages: () => steerQueue.splice(0) },
+      hostHandlers: { drainSteerMessages: () => steerQueue.splice(0).map(content => ({ role: 'user', content })) },
       streamTurn: async () => {
         turnNum += 1;
         if (turnNum === 1) {

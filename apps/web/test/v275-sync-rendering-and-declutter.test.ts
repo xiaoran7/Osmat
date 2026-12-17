@@ -26,6 +26,21 @@ import {
 } from '../src/lib/liveTurnProgress';
 
 describe('Osmat v2.7.5 — Session Rendering, Sync Safety & UI Whitespace Cleanup', () => {
+  it('keeps a long shell command out of the background title and localizes foreground progress', () => {
+    const command = "$env:JAVA_HOME='D:\\JDK'; $env:GRADLE_OPTS='-Dorg.gradle.workers.max=2'; ./gradlew check";
+    const task = { id: 'shell', kind: 'tool' as const, title: 'Bash', command, status: 'running' as const };
+    expect(formatCleanBgTaskTitle(task, false)).toBe('命令');
+    expect(formatCleanBgTaskTitle({ ...task, description: `${command.slice(0, 42)}…` }, false)).toBe('命令');
+    expect(formatCleanBgTaskTitle({ ...task, description: '验证移动端' }, false)).toBe('验证移动端');
+    const render = (background: boolean) => renderToStaticMarkup(createElement(I18nProvider, {
+      locale: 'zh', setLocale: () => {},
+    }, createElement(LiveTurnProgress, { items: [{ ...task, background }], isTurnExecuting: true })));
+    expect(render(true)).toContain('正在后台执行命令');
+    expect(render(true)).not.toContain('JAVA_HOME');
+    expect(render(false)).toContain('正在执行命令');
+    expect(render(false)).not.toContain('Running');
+  });
+
   it('never surfaces historical or post-reply background tasks on idle sessions', () => {
     const itemsWithStaleBg: LiveToolSnapshot[] = [
       { id: 'u1', kind: 'user', text: 'daily push and deploy' },

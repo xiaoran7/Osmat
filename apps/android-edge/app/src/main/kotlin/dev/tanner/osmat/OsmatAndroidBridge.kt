@@ -258,7 +258,8 @@ class OsmatAndroidBridge(
     @JavascriptInterface fun requestOverlayPermission(): Boolean = OsmatWorkOverlayManager.requestOverlayPermission(activity)
     @JavascriptInterface fun isWorkOverlayEnabled(): Boolean = OsmatWorkOverlayManager.isEnabled(appContext)
     @JavascriptInterface fun releaseAbi(): String = BuildConfig.FLAVOR
-    @JavascriptInterface fun isAppInForeground(): Boolean = OsmatNotificationHelper.isForegroundVisible
+    @JavascriptInterface fun isAppInForeground(): Boolean =
+        OsmatNotificationHelper.isForegroundVisible || OsmatWorkOverlayManager.showingSession
 
     @JavascriptInterface
     fun setWorkOverlayEnabled(enabled: Boolean): Boolean {

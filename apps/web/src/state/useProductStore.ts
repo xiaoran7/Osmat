@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { firstPromptTitle } from '../lib/codexTranscript';
 import { supportedReasoningEffort } from '@osmat/protocol';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
@@ -225,7 +226,7 @@ export function useProductStore(): OsmatProductStore {
   const addImageAttachments = useCallback((images: ComposerImageAttachment[]) => {
     if (!images.length || deletedSessionIdsRef.current.has(activeAttachmentScope)) return;
     const scope = activeAttachmentScope;
-    setImagesByScope((prev) => ({ ...prev, [scope]: [...(prev[scope] ?? []), ...images].slice(0, 4) }));
+    setImagesByScope((prev) => ({ ...prev, [scope]: [...(prev[scope] ?? []), ...images] }));
   }, [activeAttachmentScope]);
   const removeImageAttachment = useCallback((id: string) => {
     const scope = activeAttachmentScope;
@@ -542,12 +543,8 @@ export function useProductStore(): OsmatProductStore {
       return;
     }
     if (running.sessionId !== target.sessionId) return;
-    if (target.images && target.images.length > 0) {
-      pushToast('含图片附件的排队消息将在本轮结束后自动发送');
-      return;
-    }
-    await steerActiveRun(target.text, itemId);
-  }, [pushToast, steerActiveRun]);
+    await steerActiveRun(target.text, target.images, itemId);
+  }, [steerActiveRun]);
 
   sendPromptRef.current = sendPrompt;
   reattachActiveSessionRunRef.current = reattachActiveSessionRun;
@@ -577,7 +574,7 @@ export function useProductStore(): OsmatProductStore {
     modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane; initialPrompt?: string;
   }) => {
     const created = await createProductSession({
-      title: opts?.title ?? (opts?.initialPrompt ? opts.initialPrompt.slice(0, 56) : '新建对话'),
+      title: opts?.title ?? (firstPromptTitle(opts?.initialPrompt ?? '') || '新建对话'),
       workspacePath: opts?.workspacePath ?? (selectedWorkspacePath || undefined),
       agentId: opts?.agentId ?? (selectedAgentId || 'osmat'),
       strengthProfile: opts?.strengthProfile ?? strengthProfile,
@@ -597,7 +594,7 @@ export function useProductStore(): OsmatProductStore {
       const welcomeImages = imagesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE];
       if (welcomeImages && welcomeImages.length > 0) {
         setImagesByScope((prev) => {
-          const next = { ...prev, [created.sessionId]: [...(prev[created.sessionId] ?? []), ...welcomeImages].slice(0, 4) };
+          const next = { ...prev, [created.sessionId]: [...(prev[created.sessionId] ?? []), ...welcomeImages] };
           delete next[WELCOME_ATTACHMENT_SCOPE];
           return next;
         });

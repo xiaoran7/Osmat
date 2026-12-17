@@ -27,7 +27,6 @@ export function flushPendingScrollPersistence(): void {
     globalThis.clearTimeout(scrollPersistTimer);
     scrollPersistTimer = null;
   }
-  if (memoryScrollMap.size === 0) return;
   safeSetStorage('session', SCROLL_STORAGE_KEY, JSON.stringify(Object.fromEntries(memoryScrollMap)));
 }
 
@@ -166,8 +165,11 @@ export function writeSessionDraft(scopeKey: string, text: string): void {
 /* ==========================================================================
    3. Scroll Position Memory + SessionStorage Restoration
    ========================================================================== */
+let scrollMapHydrated = false;
+
 function hydrateScrollMap(): void {
-  if (memoryScrollMap.size > 0) return;
+  if (scrollMapHydrated) return;
+  scrollMapHydrated = true;
   const raw = safeGetStorage('session', SCROLL_STORAGE_KEY);
   if (!raw) return;
   try {
@@ -180,10 +182,14 @@ function hydrateScrollMap(): void {
   } catch { /* ignore */ }
 }
 
-export function saveScrollPosition(scopeKey: string, scrollTop: number): void {
-  if (!scopeKey || !Number.isFinite(scrollTop)) return;
+export function saveScrollPosition(scopeKey: string, scrollTop: number | null): void {
+  if (!scopeKey || (scrollTop !== null && !Number.isFinite(scrollTop))) return;
   hydrateScrollMap();
-  memoryScrollMap.delete(scopeKey);
+  const removed = memoryScrollMap.delete(scopeKey);
+  if (scrollTop === null) {
+    if (removed) scheduleScrollPersistence();
+    return;
+  }
   memoryScrollMap.set(scopeKey, Math.max(0, Math.round(scrollTop)));
   while (memoryScrollMap.size > MAX_SCROLL_ENTRIES) {
     const first = memoryScrollMap.keys().next().value;

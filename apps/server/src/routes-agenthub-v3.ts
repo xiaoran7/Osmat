@@ -9,6 +9,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayClient } from './agenthub-client.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
@@ -633,7 +634,7 @@ export async function handleEmbeddedAgentHubRoute(
     const cmdMatch = method === 'POST' ? /^\/v3\/remote\/runners\/([^/]+)\/commands$/.exec(safePath) : null;
     if (cmdMatch) {
       const targetRunnerId = decodeURIComponent(cmdMatch[1]!);
-      const body = await readJsonBody(req, 30_000, 10 * 1024 * 1024);
+      const body = await readJsonBody(req, 30_000, MAX_REMOTE_COMMAND_BYTES);
       if (!localDirect) {
         const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
         sendJson(res, proxied.status, proxied.body);
@@ -713,17 +714,18 @@ export async function handleEmbeddedAgentHubRoute(
 
     // Local-First Session Detail: serve local osmat-runner in ~5ms before hitting Cloud.
     const detailMatch = method === 'GET' ? /^\/v3\/remote\/sessions\/([^/]+)\/([^/]+)$/.exec(safePath) : null;
+    const gatewayHistory = reqUrl.searchParams.get('osmat_gateway') === '1';
     if (detailMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(detailMatch[1]!);
       const targetHubId = decodeURIComponent(detailMatch[2]!);
-      if (await localDirect.matchesLocalRunnerId(targetRunnerId)) {
+      if (!gatewayHistory && await localDirect.matchesLocalRunnerId(targetRunnerId)) {
         const localDetail = await localDirect.fetchLocalSessionDetailFallback(targetRunnerId, targetHubId);
         if (localDetail.handled) {
           sendJson(res, localDetail.status, localDetail.body);
           return true;
         }
       }
-      const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`);
+      const proxied = await agentHubClient.proxyJson('GET', gatewayHistory ? safePath : `${safePath}${forwardSearch}`);
       sendJson(res, proxied.status, proxied.body);
       return true;
     }
@@ -736,7 +738,7 @@ export async function handleEmbeddedAgentHubRoute(
       const hintNativeId = reqUrl.searchParams.get('native_id') ?? undefined;
       const afterCur = Number(reqUrl.searchParams.get('after') ?? '0') || 0;
       const limit = Number(reqUrl.searchParams.get('limit') ?? '200') || 200;
-      const isLocalRunner = reqRunner ? await localDirect.matchesLocalRunnerId(reqRunner) : false;
+      const isLocalRunner = !gatewayHistory && reqRunner && await localDirect.matchesLocalRunnerId(reqRunner);
 
       if (isLocalRunner && afterCur === 0 && reqHub) {
         const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
@@ -762,6 +764,7 @@ export async function handleEmbeddedAgentHubRoute(
       const cloudQs = new URLSearchParams(forwardSearch.startsWith('?') ? forwardSearch.slice(1) : forwardSearch);
       cloudQs.delete('provider');
       cloudQs.delete('native_id');
+      cloudQs.delete('osmat_gateway');
       const cloudSearch = cloudQs.toString() ? `?${cloudQs.toString()}` : '';
       const proxied = await agentHubClient.proxyJson('GET', `${safePath}${cloudSearch}`);
       sendJson(res, proxied.status, proxied.body);
@@ -775,7 +778,7 @@ export async function handleEmbeddedAgentHubRoute(
     }
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
       const queueRequest = method === 'POST' && /^\/v3\/remote\/sessions\/[^/]+\/[^/]+\/queue$/.test(safePath);
-      const body = await readJsonBody(req, 30_000, queueRequest ? 10 * 1024 * 1024 : undefined);
+      const body = await readJsonBody(req, 30_000, queueRequest ? MAX_REMOTE_COMMAND_BYTES : undefined);
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`, body);
       sendJson(res, proxied.status, proxied.body);
       return true;

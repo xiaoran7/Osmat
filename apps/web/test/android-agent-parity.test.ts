@@ -268,7 +268,10 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     const overlayAfter = readLocalJson<Record<string, { entries?: Array<{ id: string }> }>>(LS_PRODUCT_KEYS.androidOverlay, {});
     expect(overlayAfter.s1?.entries?.map((e) => e.id)).toEqual(['e1']);
 
-    expect(await steerActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-9', 'pivot now')).toBe(true);
+    const images = [{ mediaType: 'image/png' as const, dataBase64: 'aW1n' }];
+    expect(await steerActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-9', 'pivot now', images)).toBe(true);
+    expect(calls.find(call => call.url.endsWith('/steer'))?.body).toBe(JSON.stringify({ message: 'pivot now', images }));
+    expect(await steerActiveProductRun('', 'browser-local', 'run-9', 'offline')).toBe(false);
     expect(await abortActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-9')).toBe(true);
     expect(await resolveProductApproval('appr_42', true, true)).toBe(true);
     expect(await resolveProductApproval('', true, false)).toBe(false);

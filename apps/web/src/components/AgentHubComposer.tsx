@@ -18,10 +18,10 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Dispatch,
-  type ReactNode,
   type SetStateAction,
 } from 'react';
 import { MESSAGES } from '../i18n/messages';
+import { MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { runningSendIntent } from '../lib/sendIntent';
 import type { RunningSendMode } from '../state/uiPreferences';
 import type { RemoteDraft } from '../state/useRemotePromptQueue';
@@ -42,7 +42,7 @@ import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
 import { ComposerEffortButton } from './ComposerEffortOptions';
 import { ComposerEffortPopover } from './ComposerToolsPopovers';
-import { ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
+import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
   RemoteModelPickerPopover,
@@ -59,8 +59,7 @@ import { registerOverlayBackHandler } from './Primitives';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
 export type RemoteAttachmentPayload = NonNullable<SendRemotePromptOptions['attachments']>[number];
-export const MAX_REMOTE_ATTACHMENT_BYTES = Math.floor(7.5 * 1024 * 1024);
-export const MAX_REMOTE_ATTACHMENTS = 4;
+export { MAX_REMOTE_ATTACHMENT_BYTES };
 import {
   IconChevronDown,
   IconClose,
@@ -71,7 +70,6 @@ import {
 export type AgentHubComposerSubmitPayload = RemoteDraft;
 
 export interface AgentHubComposerProps {
-  jumpToLatest?: ReactNode;
   session: RemoteSessionInfo;
   runnerLabel: string;
   contextUsage?: RemoteContextUsage | null;
@@ -153,7 +151,6 @@ export async function readFileAsRemoteAttachment(file: File): Promise<RemoteAtta
 }
 
 export const AgentHubComposer = memo(function AgentHubComposer({
-  jumpToLatest,
   session,
   codexGoal,
   nativeCommands,
@@ -316,63 +313,28 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   }, [openPopover]);
 
   const addFiles = async (files: FileList | File[]) => {
-    const fileArr = Array.from(files);
-    const availableSlots = Math.max(0, MAX_REMOTE_ATTACHMENTS - attachments.length);
-    if (availableSlots === 0) {
-      onToast?.(
-        isEn
-          ? `Maximum ${MAX_REMOTE_ATTACHMENTS} attachments per message.`
-          : `单条指令最多附带 ${MAX_REMOTE_ATTACHMENTS} 个附件`,
-      );
-      return;
-    }
+    let bytes = new Blob([JSON.stringify(attachments)]).size;
     const next: RemoteAttachmentPayload[] = [];
-    let skippedEmpty = 0;
-    let skippedLarge = 0;
-    let failedRead = 0;
-    let droppedOverflow = 0;
-    for (const f of fileArr) {
-      const sizeStatus = validateRemoteAttachmentSize(f.size);
-      if (sizeStatus === 'empty') {
-        skippedEmpty += 1;
-        continue;
+    for (const file of Array.from(files)) {
+      if (file.size > MAX_REMOTE_ATTACHMENT_BYTES) {
+        onToast?.(isEn ? `${file.name} exceeds 6 MiB. No files added.` : `${file.name} 超过 6 MiB，本次选择未添加`);
+        return;
       }
-      if (sizeStatus === 'too_large') {
-        skippedLarge += 1;
-        continue;
+      const parsed = await readFileAsRemoteAttachment(file);
+      if (!parsed) {
+        onToast?.(isEn ? `Cannot read ${file.name}. No files added.` : `${file.name} 为空或无法读取，本次选择未添加`);
+        return;
       }
-      if (next.length >= availableSlots) {
-        droppedOverflow += 1;
-        continue;
+      bytes += new Blob([JSON.stringify(parsed)]).size + (attachments.length || next.length ? 1 : 0);
+      if (bytes > MAX_REMOTE_COMMAND_BYTES) {
+        onToast?.(isEn ? 'Encoded attachments exceed 10 MiB. No files added.' : '附件编码后超过 10 MiB，本次选择未添加');
+        return;
       }
-      const parsed = await readFileAsRemoteAttachment(f);
-      if (parsed) next.push(parsed);
-      else failedRead += 1;
+      next.push(parsed);
     }
     if (next.length > 0) {
-      setAttachments((prev) => [...prev, ...next].slice(0, MAX_REMOTE_ATTACHMENTS));
+      setAttachments((prev) => [...prev, ...next]);
       triggerTactileFeedback('tick');
-    }
-    if (skippedEmpty > 0) {
-      onToast?.(
-        isEn
-          ? `Skipped ${skippedEmpty} empty file(s) (0 B).`
-          : `已跳过 ${skippedEmpty} 个空文件（0 B 不支持上传）`,
-      );
-    } else if (skippedLarge > 0) {
-      onToast?.(
-        isEn
-          ? `Skipped ${skippedLarge} file(s) exceeding the 7.5 MB attachment limit.`
-          : `已跳过 ${skippedLarge} 个超过 7.5 MB 上限的附件`,
-      );
-    } else if (failedRead > 0) {
-      onToast?.(isEn ? 'Failed to read selected attachment.' : '读取所选附件失败，请重试');
-    } else if (droppedOverflow > 0) {
-      onToast?.(
-        isEn
-          ? `Only up to ${MAX_REMOTE_ATTACHMENTS} attachments are supported per message.`
-          : `最多支持附带 ${MAX_REMOTE_ATTACHMENTS} 个附件，超出部分已忽略`,
-      );
     }
   };
 
@@ -511,7 +473,13 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         agentId={session.agent}
       />
 
-      <form ref={formRef} className="remote-composer-card ah-composer-card" onSubmit={handleFormSubmit}>
+      <form ref={formRef} className="remote-composer-card ah-composer-card" onSubmit={handleFormSubmit}
+        onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+        onDrop={event => {
+          if (!event.dataTransfer.files.length) return;
+          event.preventDefault();
+          void addFiles(event.dataTransfer.files);
+        }}>
         <input
           ref={imageInputRef}
           type="file"
@@ -538,35 +506,33 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           }}
         />
 
-        <RemoteMessageImages
-          images={attachmentPreviews}
-          align="composer"
-          isEn={isEn}
-          onRemove={(index) => setAttachments((prev) => prev.filter((_, itemIndex) => itemIndex !== attachmentPreviews[index]!.index))}
-        />
-        {attachments.length > attachmentPreviews.length ? (
-          <div className="ah-composer-attachments">
-            {attachments.map((att, idx) => isRasterImageAttachment(att) ? null : (
-              <span key={`${att.name}-${idx}`} className="ah-composer-attach-chip">
-                <IconPaperclip size={11} />
-                <span className="ah-composer-attach-name">{att.name}</span>
-                <button
-                  type="button"
-                  className="remote-search-clear"
-                  aria-label={isEn ? 'Remove attachment' : '移除附件'}
-                  onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                >
-                  <IconClose size={10} />
-                </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
-
         <label htmlFor={inputId} className="visually-hidden">
           {copy.messageWorkstation}
         </label>
-        <div className="remote-composer-input-wrapper">
+        <ComposerInput
+          attachments={attachments.length > 0 && <>
+            <RemoteMessageImages images={attachmentPreviews} align="composer" isEn={isEn}
+              onRemove={index => setAttachments(prev => prev.filter((_, itemIndex) => itemIndex !== attachmentPreviews[index]!.index))} />
+            {attachments.length > attachmentPreviews.length && (
+              <div className="ah-composer-attachments">
+                {attachments.map((att, idx) => isRasterImageAttachment(att) ? null : (
+                  <span key={`${att.name}-${idx}`} className="ah-composer-attach-chip">
+                    <IconPaperclip size={13} />
+                    <span className="ah-composer-attach-name">{att.name}</span>
+                    <button type="button" className="remote-search-clear"
+                      aria-label={`${isEn ? 'Remove attachment' : '移除附件'} ${att.name}`}
+                      onClick={() => setAttachments(prev => prev.filter((_, index) => index !== idx))}>
+                      <IconClose size={13} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </>}
+          context={<RemoteContextButton usage={contextUsage} cumulative={session.totalTokens} model={session.model}
+            open={openPopover === 'context'} isEn={isEn} isMobile={isMobile} card={formRef}
+            toggle={() => setOpenPopover(prev => prev === 'context' ? null : 'context')} />}
+        >
           <textarea
             ref={textareaRef}
             id={inputId}
@@ -595,14 +561,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             }}
             onKeyDown={handleKeyDown}
           />
-          <RemoteContextButton usage={contextUsage} cumulative={session.totalTokens} model={session.model}
-            open={openPopover === 'context'} isEn={isEn} isMobile={isMobile} card={formRef}
-            toggle={() => setOpenPopover(prev => prev === 'context' ? null : 'context')} />
-        </div>
+        </ComposerInput>
 
-        <ComposerToolbar voice={voice} jumpToLatest={jumpToLatest} canSend={canSend}
+        <ComposerToolbar voice={voice} canSend={canSend}
           sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
-          alternate={allowSteer ? { label: queueDefault ? copy.steerBtn : copy.queueBtn, run: () => submit(true) } : undefined}
           onStop={isRemoteRunning ? onInterrupt : undefined} stopDisabled={cmdBusy}
           stopLabel={copy.stopBtn}>
           <button
@@ -654,6 +616,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         permissionMode={permissionMode}
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
+        onStop={isRemoteRunning && canSend && !cmdBusy ? onInterrupt : undefined}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}

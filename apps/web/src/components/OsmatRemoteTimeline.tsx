@@ -5,7 +5,6 @@
  * Author: Tanner
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import type { MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildSiblingBranchIndex, getSessionActiveBranchEntries } from '../state/productSessionTree';
@@ -42,14 +41,12 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   dovetPlugin: _dovetPlugin,
   isMobile,
   chatPrefs,
-  jumpSlot,
 }: {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
   dovetPlugin?: DovetPluginStore;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
-  jumpSlot?: HTMLDivElement | null;
 }) {
   const { locale, t } = useI18n();
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -150,15 +147,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
     sessionScopeKey,
-    isMobile,
     hasItems: turns.length > 0 || isStreamingSession,
     isLoading: store.sessionHistory === 'loading' && !entries.length,
-    isStreaming: isStreamingSession,
     isSearchActive: Boolean(findQuery),
     contentVersion,
-    latestUserTurnIndex,
-    promptSelector: '.remote-message.user',
-    autoAnchorOnNewUserTurn: true,
+    submission: latestUserTurnIndex ?? -1,
   });
 
   useEffect(() => {
@@ -171,7 +164,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
   if (!session) return null;
 
-  const renderBlock = (block: TimelineBlock, isSettledTurn: boolean, durationMs?: number) => {
+  const renderBlock = (block: TimelineBlock, isSettledTurn: boolean, showActions: boolean, durationMs?: number) => {
     if (block.kind === 'tool_group') {
       return (
         <ToolGroupCard
@@ -314,7 +307,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               {locale === 'en' ? 'Changes verified automatically' : '修改已通过自动核验'}
             </div>
           ) : null}
-          <footer className="message-footer">
+          {showActions && <footer className="message-footer">
             <MessageActionRow
               content={bodyText}
               quoteLabel={modelName}
@@ -333,7 +326,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               }
             />
             {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
-          </footer>
+          </footer>}
           {showSuggestedReplies && isLatestAssistant && !findQuery ? (
             <div className="timeline-followup-row">
               {buildContextualFollowups(bodyText, locale, t.suggestedFollowups).map((chip) => (
@@ -446,13 +439,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             start?.kind === 'entry' && start.entry.kind === 'user' && answer?.kind === 'entry'
             ? Date.parse(answer.entry.timestamp) - Date.parse(start.entry.timestamp) : undefined;
           const isSettledTurn = turns.length > 3 && turnIdx < turns.length - 2;
-          const isStageActive =
-            !findQuery && turn.isUserTurn &&
-            viewportStage.activeStageTurnIndex !== null &&
-            turn.turnIndex === viewportStage.activeStageTurnIndex;
           return (
-            <div key={turn.key} className={`osmat-turn-group${isStageActive ? ' is-stage-active' : ''}`} data-turn-index={turn.turnIndex}>
-              {turn.items.map((block) => renderBlock(block, isSettledTurn, block === answer ? durationMs : undefined))}
+            <div key={turn.key} className="osmat-turn-group" data-turn-index={turn.turnIndex}>
+              {turn.items.map(block => renderBlock(block, isSettledTurn, block === answer && !(isLastTurn && isStreamingSession), durationMs))}
               {isLastTurn ? renderTurnTail() : null}
             </div>
           );
@@ -460,13 +449,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         {turns.length === 0 ? renderTurnTail() : null}
       </div>
 
-      {turns.length > 0 || isStreamingSession ? (
-        <div className={`chat-bottom-cushion${viewportStage.useInitialScrollTarget ? ' is-initial-scroll-target' : ''}`} aria-hidden="true" />
-      ) : null}
-
-      {jumpSlot && viewportStage.showScrollToBottom && entries.length > 0 ? createPortal(
-        <JumpToLatest isEn={locale === 'en'} running={isStreamingSession} onClick={viewportStage.scrollToBottom} />,
-        jumpSlot,
+      {viewportStage.showScrollToBottom && entries.length > 0 ? (
+        <JumpToLatest isEn={locale === 'en'} running={isStreamingSession} onClick={viewportStage.scrollToBottom} />
       ) : null}
     </>
   );

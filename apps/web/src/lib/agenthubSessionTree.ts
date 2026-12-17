@@ -8,6 +8,7 @@
  *   never displaying raw `"unknown"`.
  * Author: Tanner
  */
+import { cleanAttachmentTitle, firstPromptTitle } from './codexTranscript';
 import type {
   RemoteDiscoveryCandidate,
   RemoteRunnerInfo,
@@ -87,6 +88,14 @@ export function isAnyLiveExecutionState(raw: string | undefined): boolean {
 
 export function isTerminalExecutionState(state: string): boolean {
   return /^(completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/u.test(state);
+}
+
+export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
+  if (previous?.agent !== 'codex' || !previous.controlConnected || !incoming.controlConnected ||
+      previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
+      previous.currentTurnId !== null || incoming.currentTurnId !== null ||
+      !isTerminalExecutionState(previous.executionState) || incoming.executionState !== 'running') return incoming;
+  return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
 }
 
 export function isRemoteSessionRunning(session: {
@@ -289,7 +298,7 @@ export function isPlaceholderSessionTitle(raw: string | undefined): boolean {
  * Strips system/prompt XML tags and boilerplate instructions to recover a readable Chinese/English title.
  */
 export function sanitizeSessionTitle(raw: string | undefined, fallback: string): string {
-  let text = (raw ?? '').trim();
+  let text = cleanAttachmentTitle((raw ?? '').trim());
   if (!text) return fallback;
   // Extract inner text if wrapped in <user_request>...</user_request>
   const userReqMatch = /<user_request>([\s\S]*?)<\/user_request>/i.exec(text);
@@ -365,6 +374,7 @@ export function deriveAgentHubSessionStatus(params: {
 export function enrichSessionsWithRunners(
   sessions: ReadonlyArray<RemoteSessionInfo>,
   runners: ReadonlyArray<RemoteRunnerInfo>,
+  promptTitle?: (session: RemoteSessionInfo) => string | undefined,
 ): RemoteSessionInfo[] {
   if (sessions.length === 0) return [];
   const runnerById = new Map<string, RemoteRunnerInfo>();
@@ -386,16 +396,11 @@ export function enrichSessionsWithRunners(
     const fallbackWs = workspaceLeafLabel(sess.workspacePath, runner?.workspaceLabels);
     const fallbackTitle = `${fallbackWs} · ${sess.hubSessionId.slice(-6)}`;
 
-    let resolvedTitle = sess.title;
-    const candTitleClean = cand?.title ? sanitizeSessionTitle(cand.title, '') : '';
-    const existingIsPlaceholder = !sess.hasExplicitTitle && isPlaceholderSessionTitle(sess.title);
-    if (candTitleClean && !isPlaceholderSessionTitle(candTitleClean) && (existingIsPlaceholder || !sess.title.trim())) {
-      resolvedTitle = candTitleClean;
-    } else if (sess.title.trim()) {
-      resolvedTitle = sanitizeSessionTitle(sess.title, fallbackTitle);
-    } else {
-      resolvedTitle = fallbackTitle;
-    }
+    const existing = sanitizeSessionTitle(sess.title, '');
+    const named = sess.hasExplicitTitle && existing && !isPlaceholderSessionTitle(existing);
+    const candidate = cand && sanitizeSessionTitle(firstPromptTitle(cand.title), '');
+    const resolvedTitle = named ? existing : ((!isPlaceholderSessionTitle(candidate) && candidate) || promptTitle?.(sess) ||
+      (isPlaceholderSessionTitle(existing) ? '' : firstPromptTitle(existing)) || fallbackTitle);
 
     const staleBinding = runner?.hostGeneration && sess.hostGeneration && runner.hostGeneration !== sess.hostGeneration;
     const controlConnected = !staleBinding && sess.controlConnected;
@@ -418,7 +423,12 @@ export function enrichSessionsWithRunners(
     const runnerOffline = runner ? !runner.online : !sess.online;
 
     let resolvedState = staleBinding ? 'idle' : rawState || 'unknown';
-    if (candCanDriveStatus && candExplicitlySettled
+    const finishedControlledTurn = controlConnected && currentTurnId === null && rawState === 'running' &&
+      codexTurnKnown && candState === 'idle' && cand?.desktopActive === false &&
+      (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
+    if (finishedControlledTurn) {
+      resolvedState = 'idle';
+    } else if (candCanDriveStatus && candExplicitlySettled
         && (candIsNewer || (!codexTurnKnown && isAnyLiveExecutionState(rawState) && (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0)))) {
       resolvedState = candIsTerminal ? candState : 'idle';
     } else if (livePreview) {
@@ -451,7 +461,7 @@ export function enrichSessionsWithRunners(
       desktopActive: resolvedDesktopActive,
       desktopSessionId: livePreview ? pid : undefined,
       subagents: sess.subagents ?? cand?.subagents,
-      hasExplicitTitle: Boolean(sess.hasExplicitTitle || (candTitleClean && !isPlaceholderSessionTitle(candTitleClean))),
+      hasExplicitTitle: Boolean(named),
     };
   });
 }
@@ -640,7 +650,7 @@ export function buildAgentHubSidebarModel(params: {
         runnerLabel: runner.deviceName || runner.id,
         runnerOnline: runner.online,
         providerSessionId: cand.providerSessionId,
-        title: sanitizeSessionTitle(cand.title, fallback),
+        title: sanitizeSessionTitle(firstPromptTitle(cand.title), fallback),
         agent: cand.provider,
         normalizedAgent,
         workspacePath: displayPath || cand.workspacePath,

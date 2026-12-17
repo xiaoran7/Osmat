@@ -29,7 +29,8 @@ internal object OnDeviceAgentHelpers {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val VALID_IMAGE_MIMES = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
-    const val MAX_ATTACHED_IMAGES = 4
+    private const val MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024
+    private const val MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
     const val MAX_SINGLE_IMAGE_B64_CHARS = 7 * 1024 * 1024
     private const val FOLD_TOOL_RESULT_CHAR_THRESHOLD = 280
     private val WHITESPACE_RE = Regex("\\s+")
@@ -75,14 +76,17 @@ internal object OnDeviceAgentHelpers {
 
     fun sanitizeIncomingImages(rawArray: JsonArray?): List<PhoneDirectWireClient.WireImageAttachment> {
         if (rawArray == null || rawArray.isEmpty()) return emptyList()
-        val out = ArrayList<PhoneDirectWireClient.WireImageAttachment>(minOf(rawArray.size, MAX_ATTACHED_IMAGES))
+        val out = ArrayList<PhoneDirectWireClient.WireImageAttachment>()
+        var total = 0
         for (item in rawArray) {
-            if (out.size >= MAX_ATTACHED_IMAGES) break
             val obj = item.objOrNull() ?: continue
             val mediaType = obj["mediaType"].strOrNull()?.trim()?.lowercase(Locale.US).orEmpty()
             val rawData = obj["dataBase64"].strOrNull().orEmpty()
             val cleanedData = if (rawData.any { it.isWhitespace() }) WHITESPACE_RE.replace(rawData, "") else rawData
-            if (mediaType !in VALID_IMAGE_MIMES || cleanedData.isEmpty() || cleanedData.length > MAX_SINGLE_IMAGE_B64_CHARS) continue
+            if (mediaType !in VALID_IMAGE_MIMES || cleanedData.isEmpty()) continue
+            val bytes = cleanedData.trimEnd('=').length * 3 / 4
+            total += bytes
+            if (bytes > MAX_IMAGE_FILE_BYTES || total > MAX_IMAGE_TOTAL_BYTES) return emptyList()
             val name = obj["name"].strOrNull()?.trim()?.take(120)?.takeIf { it.isNotEmpty() }
             out.add(PhoneDirectWireClient.WireImageAttachment(mediaType = mediaType, dataBase64 = cleanedData, name = name))
         }

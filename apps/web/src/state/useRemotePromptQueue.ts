@@ -4,6 +4,7 @@ import { remotePermissionSettings } from '../lib/composerPermissions';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import type { SendRemotePromptOptions } from './useAgentHubActions';
 import type { OptimisticRemotePrompt } from './agentHubFsm';
+import { rememberSentImages } from './remotePromptImages';
 
 export type RemoteDraft = Pick<SendRemotePromptOptions, 'attachments' | 'model' | 'effort' | 'permissionMode'> & { prompt: string };
 type Target = Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>;
@@ -87,7 +88,8 @@ export function useRemotePromptQueue(
     } catch (error) {
       if (write) {
         const code = error instanceof Error ? error.message : '';
-        toast(code === 'queue_full' ? '队列已满，请先处理排队消息' : code === 'queue_conflict' ? '队列已变化，请刷新后重试'
+        toast(code === 'payload_too_large' || code === 'HTTP_413' ? '附件总量过大，请移除部分附件后重试'
+          : code === 'queue_full' ? '队列已满，请先处理排队消息' : code === 'queue_conflict' ? '队列已变化，请刷新后重试'
           : code === 'authentication_required' ? '当前账号无权管理此队列' : '未能确认队列变更，请检查连接后重试');
       }
       return false;
@@ -118,7 +120,10 @@ export function useRemotePromptQueue(
     const id = pending?.body === body ? pending.id : makeClientCmdId();
     retry.current.set(key, { body, id });
     const ok = await request({ action: 'enqueue', id, command });
-    if (ok) retry.current.delete(key);
+    if (ok) {
+      retry.current.delete(key);
+      if (active && current.current === scope) rememberSentImages(active.runnerId, active.hubSessionId, id, draft.attachments);
+    }
     return ok;
   };
   return {

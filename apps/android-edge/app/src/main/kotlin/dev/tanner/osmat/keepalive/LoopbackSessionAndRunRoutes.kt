@@ -330,13 +330,22 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
+                val rawImages = body["images"].arrOrNull()
+                val images = OnDeviceAgentHelpers.sanitizeIncomingImages(rawImages)
+                if ("images" in body && rawImages?.size != images.size) {
+                    respond(400, """{"ok":false,"error":"invalid_images"}""")
+                    return true
+                }
                 val text = (body["message"].strOrNull() ?: body["text"].strOrNull()).orEmpty().trim()
+                    .ifEmpty { if (images.isNotEmpty()) "请分析附带的图片。" else "" }
                 if (text.isEmpty()) {
                     respond(400, """{"ok":false,"error":"message_required"}""")
                     return true
                 }
-                val (queued, count) = runRegistry.enqueueSteer(runId, text)
-                if (!queued) {
+                val (queued, count) = runRegistry.enqueueSteer(runId, PhoneDirectWireClient.AgentMessage.User(text, images))
+                if (!queued && count > 0) {
+                    respond(409, """{"ok":false,"error":"queue_full"}""")
+                } else if (!queued) {
                     respond(404, """{"ok":false,"error":"run_not_active"}""")
                 } else {
                     respond(200, buildJsonObject { put("ok", true); put("queuedCount", count) }.toString())
@@ -361,7 +370,12 @@ internal class LoopbackSessionAndRunRoutes(
             respond(400, """{"ok":false,"error":"invalid_json"}""")
             return
         }
-        val images = OnDeviceAgentHelpers.sanitizeIncomingImages(body["images"].arrOrNull())
+        val rawImages = body["images"].arrOrNull()
+        val images = OnDeviceAgentHelpers.sanitizeIncomingImages(rawImages)
+        if ("images" in body && rawImages?.size != images.size) {
+            respond(400, """{"ok":false,"error":"invalid_images"}""")
+            return
+        }
         val rawPrompt = body["prompt"].strOrNull()?.trim().orEmpty()
         val effectivePrompt = rawPrompt.ifEmpty { if (images.isNotEmpty()) "请分析附带的图片。" else "" }
         if (effectivePrompt.isEmpty()) {

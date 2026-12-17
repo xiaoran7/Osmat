@@ -32,6 +32,9 @@
     <string name="work_remote_running">工作站正在执行</string>
     <string name="work_waiting">等待你确认</string>
     <string name="work_open_session">打开对话</string>
+    <string name="work_back">返回</string>
+    <string name="work_move">拖动悬浮窗</string>
+    <string name="work_fullscreen">全屏</string>
     <string name="work_allow_once">允许一次</string>
     <string name="work_submitting">正在同步决定…</string>
     <string name="work_approval_title">需确认 · %1$s</string>

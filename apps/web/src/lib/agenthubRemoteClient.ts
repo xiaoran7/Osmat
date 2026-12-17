@@ -5,6 +5,7 @@
  * Works identically on Desktop Server and Android Loopback.
  * Author: Tanner
  */
+import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import {
   formatCacheHitRate,
   formatCompactTokens,
@@ -119,10 +120,6 @@ async function fetchRemoteJson<T>(
   return { ok: true, status: res.status, data: raw as unknown as T };
 }
 
-/**
- * Adapter matching `@xiaoran7/agenthub-remote-core`'s `RemoteRequest` contract
- * for direct consumption by `runRecentSessionPreloadBatch` & `preloadSingleWebSession`.
- */
 export async function requestRemoteV3Json<T>(
   path: string,
   body?: unknown,
@@ -134,6 +131,9 @@ export async function requestRemoteV3Json<T>(
   const init: RequestInit = body !== undefined
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal }
     : { method: 'GET', signal };
+  if (typeof init.body === 'string' && fullPath.endsWith('/queue') && exceedsCommandLimit(init.body)) {
+    throw new Error('payload_too_large');
+  }
   const res = await fetchRemoteJson<T>(fullPath, init);
   if (!res.ok || res.data === null) {
     if (res.status === 401 || res.status === 403) {
@@ -239,16 +239,17 @@ export async function fetchRemoteSessionsSnapshot(): Promise<RemoteSessionsSnaps
     const wsLabel = runner?.workspaceLabels[workspacePath] || workspacePath.split(/[/\\]/).filter(Boolean).pop() || '';
     const bindingTitle = typeof binding?.title === 'string' && binding.title.trim() ? binding.title.trim() : '';
     const rawTitle = typeof s.title === 'string' && s.title.trim() ? s.title.trim() : '';
-    const explicitRaw = bindingTitle || rawTitle;
+    const explicitRaw = [bindingTitle, rawTitle].find(title => title && !title.startsWith('[附件')) || bindingTitle || rawTitle;
     const fallbackTitle = wsLabel ? `${wsLabel} · ${hubSessionId.slice(-6)}` : hubSessionId;
-    const title = explicitRaw ? sanitizeSessionTitle(explicitRaw, fallbackTitle) : fallbackTitle;
+    const explicitTitle = sanitizeSessionTitle(explicitRaw, '');
     const rawExec = String(binding?.execution_state ?? s.execution_state ?? s.executionState ?? 'unknown');
     sessions.push({
       hubSessionId,
+      gatewayHistory: s.gateway_history === true,
       composer: parseSharedComposer(s.composer),
       runnerId,
-      title,
-      hasExplicitTitle: Boolean(explicitRaw),
+      title: explicitTitle || fallbackTitle,
+      hasExplicitTitle: !!explicitTitle && !explicitRaw.startsWith('[附件'),
       agent: String(s.provider ?? s.agent ?? 'agent'),
       workspacePath,
       // Keep raw `unknown` until `enrichSessionsWithRunners` promotes live discovery candidate state
@@ -341,10 +342,15 @@ export async function fetchRemoteRunnerHello(runnerId: string, signal?: AbortSig
   };
 }
 
-export async function fetchRemoteSessionDetail(runnerId: string, hubSessionId: string, signal?: AbortSignal) {
-  return fetchRemoteJson<RemoteSessionDetail>(
-    `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hubSessionId)}`,
-    { signal },
+function historySignal(signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(30_000);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+export async function fetchRemoteSessionDetail(runnerId: string, hubSessionId: string, signal?: AbortSignal, gateway = false) {
+  return fetchRemoteJson<RemoteSessionDetail & { local_direct?: boolean }>(
+    `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hubSessionId)}${gateway ? '?osmat_gateway=1' : ''}`,
+    { signal: historySignal(signal) },
   );
 }
 
@@ -387,12 +393,18 @@ export async function runRemotePluginAction(runnerId: string, payload: Record<st
   });
 }
 
+function exceedsCommandLimit(payload: string) {
+  const maxBytes = MAX_REMOTE_COMMAND_BYTES;
+  return payload.length > maxBytes || (payload.length > maxBytes / 3 && new Blob([payload]).size > maxBytes);
+}
+
 export async function dispatchRemoteCommand(
   runnerId: string,
   hubSessionId: string,
   hostGeneration: string | null,
   command: Record<string, unknown>,
   clientCmdId = makeClientCmdId(),
+  signal?: AbortSignal,
 ) {
   const payload = JSON.stringify({
     client_cmd_id: clientCmdId,
@@ -400,14 +412,14 @@ export async function dispatchRemoteCommand(
     host_generation: hostGeneration,
     command,
   });
-  const maxBytes = 10 * 1024 * 1024;
-  if (payload.length > maxBytes || (payload.length > maxBytes / 3 && new Blob([payload]).size > maxBytes)) {
+  if (exceedsCommandLimit(payload)) {
     return { ok: false, status: 413, data: null, errorCode: 'payload_too_large', errorMessage: '远端单条消息的附件总量过大，请移除部分附件后重试' };
   }
   const result = await fetchRemoteJson<{ receipt?: RemoteEvent['payload']['receipt']; hub_session_id?: string }>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: payload,
+    signal,
     ...(payload.length <= 60 * 1024 ? { keepalive: true } : {}),
   }).catch(() => null);
   if (!result || (!result.ok && (result.status >= 500 || result.status === 408 || result.status < 400))) {
@@ -433,15 +445,17 @@ export async function fetchRemoteEventsPage(
   epoch?: string,
   signal?: AbortSignal,
   localHints?: { provider?: string; providerSessionId?: string },
+  gateway = false,
 ) {
-  const qs = new URLSearchParams({ runner: runnerId, hub: hubSessionId });
+  const qs = new URLSearchParams({ runner: runnerId, hub: hubSessionId, limit: '1000' });
+  if (gateway) qs.set('osmat_gateway', '1');
   if (after > 0) qs.set('after', String(after));
   if (epoch) qs.set('epoch', epoch);
   if (after === 0 && localHints?.provider) qs.set('provider', localHints.provider);
   if (after === 0 && localHints?.providerSessionId) qs.set('native_id', localHints.providerSessionId);
   return fetchRemoteJson<RemoteEventsBatchResponse & { cursor?: number }>(
     `/v3/remote/events?${qs.toString()}`,
-    { signal },
+    { signal: historySignal(signal) },
   );
 }
 
@@ -456,11 +470,13 @@ export async function fetchRemoteEvents(
   after = 0,
   options?: {
     existingEvents?: ReadonlyArray<RemoteEventEnvelope>;
+    gateway?: boolean;
     epoch?: string;
     resume?: RemoteSessionDetail['resume'];
     signal?: AbortSignal;
     provider?: string;
     providerSessionId?: string;
+    onPage?: (events: RemoteEventEnvelope[], cursor: number) => void;
   },
 ): Promise<{
   ok: boolean;
@@ -479,6 +495,9 @@ export async function fetchRemoteEvents(
   try {
     const result = await fetchSessionEventsSince({
       requestPage: async (pageAfter) => {
+        if (pageAfter > after && !options?.signal?.aborted) {
+          options?.onPage?.(accumulated as RemoteEventEnvelope[], pageAfter);
+        }
         const res = await fetchRemoteEventsPage(
           runnerId,
           hubSessionId,
@@ -488,11 +507,16 @@ export async function fetchRemoteEvents(
           pageAfter === 0
             ? { provider: options?.provider, providerSessionId: options?.providerSessionId }
             : undefined,
+          options?.gateway,
         );
         lastStatus = res.status;
         if (!res.ok || !res.data) {
           errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage };
           throw new Error(res.errorCode || `HTTP_${res.status}`);
+        }
+        if (!res.data.truncated && (res.data.has_more || res.data.events?.length >= 256)
+            && !res.data.events?.some(event => event.cursor > pageAfter)) {
+          throw new Error('history_cursor_stalled');
         }
         if (typeof res.data.cursor === 'number' && res.data.cursor > lastServerCursor) {
           lastServerCursor = res.data.cursor;

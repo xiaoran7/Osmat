@@ -1,5 +1,5 @@
 import type { CompactionPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
-import type { WireTokenUsage } from './m1.js';
+import type { WireTokenUsage, WireUserMessage } from './m1.js';
 import type { ExecutionPlane, ReasoningEffort } from './model.js';
 
 /**
@@ -439,7 +439,7 @@ export interface ExtendedHostToolHandlers {
   onCheckpointCreated?: (checkpoint: FileCheckpointRecord) => void;
   onMemoryMutated?: (state: DeclarativeMemoryState) => void;
   onSkillMutated?: (skills: SkillDocument[]) => void;
-  drainSteerMessages?: () => string[];
+  drainSteerMessages?: () => WireUserMessage[];
 }
 
 export type RunStreamSseEvent =

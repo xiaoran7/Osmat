@@ -1,5 +1,9 @@
 # Osmat Android Edge v2.0.0 R8 / ProGuard rules (Tanner)
 -keepattributes JavascriptInterface, *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class com.sun.jna.** { *; }
+-keep class org.vosk.** { *; }
+-dontwarn java.awt.**
+-dontwarn javax.swing.**
 
 # Preserve WebView @JavascriptInterface bridge methods (including MainActivity$OsmatAndroidBridge)
 -keepclassmembers class dev.tanner.osmat.MainActivity$OsmatAndroidBridge {

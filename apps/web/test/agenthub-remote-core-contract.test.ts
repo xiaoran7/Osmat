@@ -1,14 +1,13 @@
 /**
  * Forward Contract Verification: Osmat <-> `@xiaoran7/agenthub-remote-core`.
  * Validates that Osmat's remote folding, live turn progress, background-safe SSE batching,
- * chat viewport stage, recent-10 preload cache, and LaTeX math pipeline obey the SSOT core.
+ * chat viewport stage, preload cache, and LaTeX math pipeline obey the SSOT core.
  * Author: Tanner
  */
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { REMOTE_PROTOCOL_VERSION } from '@xiaoran7/agenthub-remote-core/protocol';
-import { SESSION_PRELOAD_LIMIT } from '@xiaoran7/agenthub-remote-core/cache';
 import {
   computeResumeStartCursor,
   extractReadyRunnerIds,
@@ -43,6 +42,7 @@ import {
   clearCachedRemoteSessionEvents,
   getCachedRemoteSessionEvents,
   getRemotePreloadCacheEpoch,
+  REMOTE_PRELOAD_LIMIT,
   setCachedRemoteSessionEvents,
 } from '../src/state/agentHubPreload';
 import {
@@ -53,9 +53,9 @@ import {
 import { splitMarkdownBlocks, stepStreamingMarkdownCache } from '../src/components/MarkdownView';
 
 describe('AgentHub remote-core forward contract', () => {
-  it('locks onto Remote v3 protocol and recent-10 preload limits', () => {
+  it('uses Remote v3 with three background sessions in Osmat', () => {
     expect(REMOTE_PROTOCOL_VERSION).toBe('v3');
-    expect(SESSION_PRELOAD_LIMIT).toBe(10);
+    expect(REMOTE_PRELOAD_LIMIT).toBe(3);
   });
 
   it('preserves Codex/Claude background launches on item/completed and closes on explicit background=false', () => {

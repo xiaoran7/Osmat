@@ -317,7 +317,7 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     const html = renderToStaticMarkup(createElement(AgentHubMessageCard, {
       item: { ...item, kind: 'user' }, agent: 'codex', runnerLabel: 'PC', missingImageCount: item.missingImageCount,
     }));
-    expect(html).toContain('有 1 张图片未载入');
+    expect(html).toContain('1 张图片暂无预览');
     expect(html).toContain('放大预览');
     expect(html).not.toContain('Temp');
     const manual = { id: 'manual', kind: 'user' as const, text: '请解释 <image name="a">' };

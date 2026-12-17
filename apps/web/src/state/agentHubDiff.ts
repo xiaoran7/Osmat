@@ -5,11 +5,12 @@
  * Author: Tanner
  */
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
+import type { TurnRetry } from '../lib/remoteTurnRetry';
 import type { RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import type { useRemotePromptQueue } from './useRemotePromptQueue';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import { sameTranscriptImages } from '../lib/agenthubRemoteFold';
-import { isCodexInterruptContext } from '../lib/codexTranscript';
+import { firstPromptTitle, isCodexInterruptContext } from '../lib/codexTranscript';
 import type {
   PlanStepEntry,
   RemoteCommandRecord,
@@ -35,7 +36,7 @@ import type {
   LaunchWorkspaceOptions,
   SendRemotePromptOptions,
 } from './useAgentHubActions';
-import { isCodexNativeThreadId, isLiveRunningExecutionState, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
+import { isCodexNativeThreadId, isLiveRunningExecutionState, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 
 export interface AgentHubGlobalStore {
@@ -57,6 +58,7 @@ export interface AgentHubGlobalStore {
   activeItems: MergedRemoteTranscriptItem[];
   activeContext?: RemoteContextUsage | null;
   activePlanSteps: PlanStepEntry[];
+  activeRetry?: TurnRetry;
   activeNativeCommands?: ReadonlyArray<NativeSlashCommand>;
   activePendingApprovals: RemotePendingApproval[];
   activePendingQuestions: RemotePendingQuestion[];
@@ -301,6 +303,7 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
   if (a === b) return true;
   return (
     a.hubSessionId === b.hubSessionId &&
+    a.gatewayHistory === b.gatewayHistory &&
     (a.composer?.revision ?? a.composer) === (b.composer?.revision ?? b.composer) &&
     a.runnerId === b.runnerId &&
     a.title === b.title &&
@@ -332,19 +335,20 @@ export function stabilizeSessions(
   if (prev === next) return prev;
   const prevByKey = new Map(prev.map((s) => [`${s.runnerId}::${s.hubSessionId}`, s]));
   let allSame = prev.length === next.length;
-  const stabilized = next.map((s, idx) => {
-    const old = prevByKey.get(`${s.runnerId}::${s.hubSessionId}`);
-    if (old && sessionEqual(old, s)) {
+  const stabilized = next.map((incoming, idx) => {
+    const old = prevByKey.get(`${incoming.runnerId}::${incoming.hubSessionId}`);
+    const session = preserveFinishedCodexTurn(old, incoming);
+    if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;
     }
     allSame = false;
-    return s;
+    return session;
   });
   return allSame ? prev : stabilized;
 }
 
-function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): unknown[] | null {
+export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): unknown[] | null {
   if (!env?.payload || typeof env.payload !== 'object') return null;
   const ev = (env.payload as { event?: Record<string, unknown> }).event;
   if (!ev || ev.kind !== 'history/snapshot') return null;
@@ -402,8 +406,15 @@ function hasMessageBody(value: unknown): boolean {
 export function shouldRejectRegressiveBackgroundSnapshot(
   prev: ReadonlyArray<RemoteEventEnvelope>,
   next: ReadonlyArray<RemoteEventEnvelope>,
+  direct = false,
 ): boolean {
-  return prev.length > 0 && !hasTranscriptContent(next) && hasTranscriptContent(prev);
+  if (!prev.length || prev === next) return false;
+  if (!hasTranscriptContent(next)) return hasTranscriptContent(prev);
+  if (!direct || next.length !== 1) return false;
+  const before = extractSnapshotItemsArray(prev.findLast(event => extractSnapshotItemsArray(event)));
+  const after = extractSnapshotItemsArray(next[0]);
+  if (!before || !after || after.length >= before.length) return false;
+  return after.every((item, index) => JSON.stringify(item) === JSON.stringify(before[index]));
 }
 
 export function stabilizeEvents(
@@ -598,7 +609,7 @@ export function includePendingLaunches(
       session.runnerId === prompt.runnerId && session.hubSessionId === prompt.hubSessionId)) continue;
     pending.push({
       ...buildConnectingSessionPlaceholder(prompt, runners),
-      title: sanitizeSessionTitle(prompt.text, prompt.launch.label),
+      title: firstPromptTitle(prompt.text) || prompt.launch.label,
       agent: prompt.launch.agentType ?? 'agenthub',
       workspacePath: prompt.launch.workspacePath,
       lastActivityAtMs: prompt.createdAt,
@@ -651,6 +662,13 @@ export function resolveAutoPreviewPlan(params: {
   const boundMeta = params.sessions.find(
     (s) => s.runnerId === params.target.runnerId && s.hubSessionId === params.target.hubSessionId,
   );
+  const binding = params.detail?.binding;
+  const controlled = binding?.control_connected ?? boundMeta?.controlConnected;
+  const codex = (params.detail?.provider ?? boundMeta?.agent) === 'codex';
+  const turn = binding?.current_turn_id || boundMeta?.currentTurnId;
+  if (turn && controlled) return null;
+  if (!codex && (controlled || turn)) return null;
+  if (binding?.host_generation && liveRunner.hostGeneration && binding.host_generation !== liveRunner.hostGeneration) return null;
   const providerSid = params.detail?.binding?.provider_session_id || boundMeta?.providerSessionId || '';
   const hostGen = liveRunner.hostGeneration || boundMeta?.hostGeneration || '';
   if (!providerSid || !hostGen) return null;

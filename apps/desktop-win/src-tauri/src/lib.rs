@@ -162,6 +162,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     let build_once = || {
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("Osmat")
+            .disable_drag_drop_handler()
             .decorations(false)
             .inner_size(1280.0, 820.0)
             .min_inner_size(920.0, 620.0)

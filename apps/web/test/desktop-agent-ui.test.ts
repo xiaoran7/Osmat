@@ -69,7 +69,6 @@ describe('@osmat/web desktop agent UI parity', () => {
     );
     expect(runningHtml).toContain('remote-turn-shimmer-row');
 
-    // Pure streaming text with zero foreground tools hides idle shimmer
     const textOnlyHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -81,7 +80,8 @@ describe('@osmat/web desktop agent UI parity', () => {
         }),
       ),
     );
-    expect(textOnlyHtml).toBe('');
+    expect(textOnlyHtml).toContain('正在回复');
+    expect(textOnlyHtml).not.toContain('正在思考');
   });
 
   it('preserves turn_start, tool_output_delta, approval_needed metadata & approval_resolved in normalizeIncomingFrame', () => {
@@ -122,6 +122,23 @@ describe('@osmat/web desktop agent UI parity', () => {
       'tools:read_file',
       'assistant',
     ]);
+  });
+
+  it('accepts a large batch of tiny photos and counts bytes already in the draft', async () => {
+    const photos = Array.from({ length: 24 }, (_, index) => new File(['1234'], `${index}.png`, { type: 'image/png' }));
+    const local = 20 * 1024 * 1024;
+    const remote = 10 * 1024 * 1024;
+    const result = await readImageFilesAsAttachments(photos, local - 96);
+    expect(result.images.map(image => image.name)).toEqual(photos.map(file => file.name));
+    expect((await readImageFilesAsAttachments(photos, local - 95)).rejected).toHaveLength(1);
+    expect((await readImageFilesAsAttachments(photos, remote - 192, true)).images).toHaveLength(24);
+    expect((await readImageFilesAsAttachments(photos, remote - 191, true)).rejected).toHaveLength(1);
+    const addImageAttachments = vi.fn();
+    const pushToast = vi.fn();
+    const huge = new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'big.png', { type: 'image/png' });
+    await attachFilesToComposerQuotes([...photos, huge], { addQuote: vi.fn(), addImageAttachments, pushToast, attachedImages: [] }, false);
+    expect(addImageAttachments).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('5 MiB'));
   });
 
   it('encodes valid PNG files to base64 attachments and rejects unsupported binaries cleanly without fake placeholder text', async () => {

@@ -9,6 +9,7 @@ import type { RemoteSessionInfo } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta, isLiveWaitingExecutionState, isRemoteSessionRunning, isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { collectCurrentTurnTools, extractLivePlanSteps, overlayToolLabel, resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
 import { androidWorkBridge } from './notificationsBridge';
+import { peekRemoteSession } from './agentHubPreload';
 import { approvalKey } from './useVisibleApprovals';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import type { OsmatNotificationPrefs } from './uiPreferences';
@@ -25,7 +26,7 @@ export function remoteWorkState(session: RemoteSessionInfo): string {
 }
 
 type WorkStore = Pick<AgentHubGlobalStore, 'configured' | 'fromCache' | 'sessions' | 'activeSession' | 'activeItems' |
-  'activePlanSteps' | 'runners'> & Partial<Pick<AgentHubGlobalStore, 'allPendingApprovals'>>;
+  'activePlanSteps' | 'runners' | 'activeRetry'> & Partial<Pick<AgentHubGlobalStore, 'allPendingApprovals'>>;
 
 const VISIBLE_STEPS = 4;
 
@@ -131,7 +132,9 @@ export function syncAndroidWork(
     const progress = selected && live ? currentProgress(agentHub, turnId, showTools, isEn)
       : keepProgress ? previous.progress : {};
     const notifyOnFinish = selected || !!pending || (!start && previous?.notifyOnFinish === true);
-    const sessionInfo = { runnerId, hubSessionId, desktopSessionId, turnId, startedAtMs, state, title, deviceName, agent, activityAtMs, approval, notifyOnFinish };
+    const retry = selected ? agentHub.activeRetry : peekRemoteSession(session)?.retries?.get(turnId);
+    const sessionInfo = { runnerId, hubSessionId, desktopSessionId, turnId, startedAtMs, state, title, deviceName, agent,
+      activityAtMs, approval, notifyOnFinish, reconnecting: retry?.sinceMs !== undefined, pausedMs: retry?.pausedMs ?? 0 };
     const update = { ...sessionInfo, progress };
     if (previous && JSON.stringify(previous) === JSON.stringify(update)) continue;
     tracked.set(key, update);
@@ -169,7 +172,7 @@ export function useAppNotifications(params: {
     if (bridge?.syncRemoteWork) syncAndroidWork(agentHub, trackedWork.current, update => bridge.syncRemoteWork!(update),
       showToolActivity, locale === 'en', bridge.isWorkOverlayEnabled?.() === true);
   }, [agentHub.configured, agentHub.fromCache, agentHub.sessions, agentHub.activeSession, agentHub.activeItems,
-    agentHub.activePlanSteps, agentHub.runners, agentHub.allPendingApprovals, showToolActivity, locale]);
+    agentHub.activePlanSteps, agentHub.activeRetry, agentHub.runners, agentHub.allPendingApprovals, showToolActivity, locale]);
 
   // Local Pending Approval Notification
   const prevApprovalIdRef = useRef<string | null>(null);

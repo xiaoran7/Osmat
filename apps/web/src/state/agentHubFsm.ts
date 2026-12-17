@@ -6,9 +6,10 @@
  * live title-preserving binding updates.
  * Author: Tanner
  */
-import { extractCommandAttachmentImages, type RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
+import type { RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
+import { promptWithFiles, restorePromptImages, sentImages } from './remotePromptImages';
 import { codexDisplayItem } from '../lib/codexTranscript';
-import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
+import { isTerminalExecutionState, preserveFinishedCodexTurn, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import {
   formatRemoteErrorCode,
@@ -210,6 +211,7 @@ export function writeCachedAgentHubSnapshot(snap: CachedAgentHubSnapshot): void 
    ========================================================================== */
 export interface MergedRemoteTranscriptItem extends RemoteTranscriptItem {
   missingImageCount?: number;
+  imageNames?: string[];
   optimisticStatus?: 'sending' | 'sent' | 'failed';
   optimisticId?: string;
   optimisticError?: string;
@@ -248,12 +250,12 @@ export function applyPromptReceipt(
   return updated === target ? prompts : prompts.map(item => item === target ? updated : item);
 }
 
-function resolveReconciledOptimisticIds(
+function matchOptimisticPrompts(
   canonical: ReadonlyArray<RemoteTranscriptItem>,
   scoped: ReadonlyArray<OptimisticRemotePrompt>,
   commands: ReadonlyArray<RemoteCommandRecord> | undefined,
-): Set<string> {
-  const reconciled = new Set<string>();
+): Map<string, RemoteTranscriptItem> {
+  const reconciled = new Map<string, RemoteTranscriptItem>();
   if (scoped.length === 0 || canonical.length === 0) return reconciled;
   const canonicalUsers = canonical.filter(item => item.kind === 'user');
   if (canonicalUsers.length === 0) return reconciled;
@@ -261,24 +263,33 @@ function resolveReconciledOptimisticIds(
   const claimedCanonicalUserSlots = new Set<number>();
   for (const opt of scoped) {
     if (opt.status === 'failed' && opt.errorCode !== 'command_outcome_unknown' && opt.errorCode !== 'indeterminate') continue;
-    const normOpt = normalizeOptimisticMatchText(opt.rawText ?? opt.text);
+    const normOpt = normalizeOptimisticMatchText(promptWithFiles(opt.rawText ?? opt.text, opt.attachments));
     const receipt = opt.clientCmdId ? commands?.find(({ command }) => command.client_cmd_id === opt.clientCmdId)?.receipt : null;
     const turnId = receipt?.status === 'accepted' ? receipt.result?.turn?.id ?? opt.turnId : opt.turnId;
     let matchedSlot = canonicalUsers.findIndex((user, index) =>
       !claimedCanonicalUserSlots.has(index) && (user.id === opt.clientCmdId ||
         Boolean(!opt.expectedTurnId && turnId && remoteUserKey(user) === `user:${turnId}`)));
-    if (matchedSlot < 0 && normOpt) {
+    if (matchedSlot < 0 && (normOpt || opt.attachments?.length)) {
       matchedSlot = canonicalUsers.findIndex((user, index) =>
         !opt.priorUserKeys?.has(opt.expectedTurnId ? user.id : remoteUserKey(user)) && !claimedCanonicalUserSlots.has(index) &&
         (opt.expectedTurnId ? !user.turnId || user.turnId === opt.expectedTurnId : !(turnId && (user.turnId || user.id.startsWith('user:')))) &&
-        normalizeOptimisticMatchText(codexDisplayItem(user).text) === normOpt);
+        matchesPrompt(user, normOpt, opt.attachments));
     }
     if (matchedSlot >= 0) {
       claimedCanonicalUserSlots.add(matchedSlot);
-      reconciled.add(opt.id);
+      reconciled.set(opt.id, canonicalUsers[matchedSlot]!);
     }
   }
   return reconciled;
+}
+
+function matchesPrompt(user: RemoteTranscriptItem, text: string, attachments?: OptimisticRemoteAttachment[]) {
+  const display = codexDisplayItem(user);
+  if (normalizeOptimisticMatchText(display.text) !== text) return false;
+  const names = display.imageNames ?? user.images?.map(image => image.name);
+  if (!names?.length) return Boolean(text);
+  const sent = sentImages(attachments);
+  return sent?.length === names.length && names.every((name, index) => !name || name === sent[index]?.name);
 }
 
 export function pruneReconciledOptimisticPrompts(
@@ -297,7 +308,7 @@ export function pruneReconciledOptimisticPrompts(
     (item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId,
   );
   if (scoped.length === 0) return optimisticList as OptimisticRemotePrompt[];
-  const reconciled = resolveReconciledOptimisticIds(canonical, scoped, commands);
+  const reconciled = matchOptimisticPrompts(canonical, scoped, commands);
   if (reconciled.size === 0) return (updated.every((item, index) => item === optimisticList[index])
     ? optimisticList : updated) as OptimisticRemotePrompt[];
   const pending = new Set(commands?.filter(command => !command.receipt).map(({ command }) => command.client_cmd_id));
@@ -314,17 +325,21 @@ export function mergeOptimisticTranscript(
   const scoped = optimisticList.filter(
     (item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId,
   );
-  if (scoped.length === 0) return canonical as MergedRemoteTranscriptItem[];
-
-  const reconciled = resolveReconciledOptimisticIds(canonical, scoped, commands);
+  const reconciled = matchOptimisticPrompts(canonical, scoped, commands);
+  const matchedImages = new Map<RemoteTranscriptItem, NonNullable<RemoteTranscriptItem['images']>>();
   const pending: MergedRemoteTranscriptItem[] = [];
   for (const opt of scoped) {
-    if (reconciled.has(opt.id)) continue;
+    const match = reconciled.get(opt.id);
+    const images = sentImages(opt.attachments);
+    if (match) {
+      if (images) matchedImages.set(match, images);
+      continue;
+    }
     pending.push({
       id: opt.id,
       kind: 'user',
-      text: opt.text,
-      images: extractCommandAttachmentImages(opt.attachments).images,
+      text: promptWithFiles(opt.text, opt.attachments),
+      images,
       optimisticStatus: opt.status,
       optimisticId: opt.id,
       optimisticErrorCode: opt.errorCode,
@@ -332,7 +347,8 @@ export function mergeOptimisticTranscript(
     });
   }
 
-  return pending.length > 0 ? [...canonical, ...pending] : (canonical as MergedRemoteTranscriptItem[]);
+  const items = restorePromptImages(canonical, runnerId, hubSessionId, commands ?? [], matchedImages);
+  return pending.length > 0 ? [...items, ...pending] : items;
 }
 
 /* ==========================================================================
@@ -571,7 +587,8 @@ export function applyBindingUpdatesToSessions(
     const rawHostGen = (upd.binding as unknown as { host_generation?: string }).host_generation;
     if (rawHostGen && runner?.hostGeneration && rawHostGen !== runner.hostGeneration) continue;
     const rawTitle = (upd.binding as unknown as { title?: unknown }).title;
-    const incomingTitle = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+    const incomingTitle = typeof rawTitle === 'string' && !rawTitle.trimStart().startsWith('[附件')
+      ? sanitizeSessionTitle(rawTitle, '') : '';
     const nextProviderSid = upd.binding.provider_session_id || undefined;
     const nextTurnId = upd.binding.current_turn_id ?? null;
 
@@ -585,6 +602,7 @@ export function applyBindingUpdatesToSessions(
         hubSessionId: hubSid,
         runnerId: upd.runnerId,
         title,
+        hasExplicitTitle: Boolean(incomingTitle),
         agent: upd.provider || 'agent',
         workspacePath: nextWs,
         executionState: nextExec,
@@ -622,9 +640,10 @@ export function applyBindingUpdatesToSessions(
       cur.bindingStateAtMs !== bindingStateAtMs ||
       cur.desktopActive
     ) {
-      ensureMutable()[idx] = {
+      ensureMutable()[idx] = preserveFinishedCodexTurn(cur, {
         ...cur,
         title: nextTitle,
+        hasExplicitTitle: Boolean(incomingTitle) || cur.hasExplicitTitle,
         executionState: resolvedExec,
         desktopActive: false,
         bindingStateAtMs,
@@ -634,7 +653,7 @@ export function applyBindingUpdatesToSessions(
         agent: nextAgent,
         ...(resolvedProviderSid ? { providerSessionId: resolvedProviderSid } : {}),
         currentTurnId: nextTurnId,
-      };
+      });
     }
   }
   return nextList ?? prev;

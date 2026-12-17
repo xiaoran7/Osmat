@@ -220,7 +220,7 @@ export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
     ntfyToken: '',
   },
   chat: {
-    runningSend: 'steer',
+    runningSend: 'queue',
     syncDrafts: false,
     showReasoning: false,
     chatSchemaVer: CURRENT_CHAT_SCHEMA_VER,
@@ -360,6 +360,7 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
     const chat: OsmatChatUiPrefs = {
       ...DEFAULT_UI_PREFS.chat,
       ...rawChat,
+      runningSend: rawChat.runningSend === 'steer' ? 'steer' : 'queue',
       wrapCode: wrapCode === true || wrapCode === 'always' ? 'always' : wrapCode === 'never' ? 'never' : 'auto',
       showReasoning: prevChatVer < CURRENT_CHAT_SCHEMA_VER ? false : rawChat.showReasoning === true,
       chatSchemaVer: CURRENT_CHAT_SCHEMA_VER,

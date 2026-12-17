@@ -7,8 +7,10 @@
  */
 import { readReasoningEfforts } from '@osmat/protocol';
 import { readNativeSlashCommands } from './agentSlashCommands';
-import { commandsForTranscript, replayUserSlots } from './remoteFollowUps';
+import { commandPrompt, commandsForTranscript, replayUserSlots, sameTranscriptImages } from './remoteFollowUps';
+export { sameTranscriptImages } from './remoteFollowUps';
 import { codexDisplayItem, isCodexInterruptContext } from './codexTranscript';
+import { collectTurnRetries, transientFailure, type TurnRetries, type TurnRetry } from './remoteTurnRetry';
 import {
   conversationItems,
   extractCommandAttachmentImages,
@@ -192,6 +194,7 @@ export interface RemoteDiscoveryCandidate {
 
 export interface RemoteSessionInfo {
   hubSessionId: string;
+  gatewayHistory?: boolean;
   composer?: import('./composerPermissions').SharedComposer | null;
   runnerId: string;
   title: string;
@@ -598,21 +601,7 @@ function mapCoreConversationItem(item: ConversationItem): RemoteTranscriptItem {
   };
 }
 
-function commandPrompt(record: RemoteCommandRecord) {
-  const command = record.command?.command;
-  return command?.action === 'send_prompt' ? command : command?.action === 'connect' ? command.initial_prompt : undefined;
-}
-
 const normalizeUserCompareText = (raw: string) => raw.trim().replace(/\s+/g, ' ');
-
-export function sameTranscriptImages(left?: MessageImage[], right?: MessageImage[]): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  return left.length === right.length && left.every((image, index) => {
-    const other = right[index]!;
-    return image.media_type === other.media_type && image.data === other.data && image.name === other.name;
-  });
-}
 
 export function dedupeAdjacentReplayUserItems(
   items: ReadonlyArray<RemoteTranscriptItem>,
@@ -642,12 +631,17 @@ export function dedupeAdjacentReplayUserItems(
       continue;
     }
     if (!item.images?.length && isCodexInterruptContext(item.text)) continue;
-    const text = normalizeUserCompareText(codexDisplayItem(item).text);
+    const display = codexDisplayItem(item);
+    const text = normalizeUserCompareText(display.text);
     const turnId = item.turnId || commandTurns.get(item.id);
     const matches = (slot: number) => {
       const prior = out[slot];
-      return prior?.kind === 'user' && normalizeUserCompareText(codexDisplayItem(prior).text) === text &&
-        (!prior.images?.length || !item.images?.length || sameTranscriptImages(prior.images, item.images));
+      if (prior?.kind !== 'user') return false;
+      const previous = codexDisplayItem(prior);
+      if (normalizeUserCompareText(previous.text) !== text) return false;
+      if (previous.imageNames && display.imageNames && JSON.stringify(previous.imageNames) !== JSON.stringify(display.imageNames)) return false;
+      return !prior.images?.length || !item.images?.length || sameTranscriptImages(prior.images, item.images) ||
+        Boolean(turnId && turnId === prior.turnId && (commandTurns.has(prior.id) || commandTurns.has(item.id)));
     };
     const adjacent = (!turnId || !out.at(-1)?.turnId) && text && text === previousText &&
       adjacentCount >= (commandIds.get(text)?.size ?? 1) && matches(out.length - 1);
@@ -655,7 +649,8 @@ export function dedupeAdjacentReplayUserItems(
     const slot = turnId ? replaySlot(item, turnId, position, matches) : position;
     const prior = out[slot];
     if (prior) {
-      out[slot] = { ...prior, turnId: prior.turnId || turnId, images: prior.images?.length ? prior.images : item.images };
+      out[slot] = { ...prior, turnId: prior.turnId || turnId,
+        images: (prior.images?.length ?? 0) >= (item.images?.length ?? 0) ? prior.images : item.images };
       continue;
     }
     out.push(turnId && !item.turnId ? { ...item, turnId } : item);
@@ -670,7 +665,9 @@ export function foldRemoteEvents(
   hubSessionId: string,
   commands: ReadonlyArray<RemoteCommandRecord> = [],
   activeTurnId: string | null = null,
+  retries: TurnRetries = collectTurnRetries(events, hubSessionId),
 ): {
+  retry?: TurnRetry;
   items: RemoteTranscriptItem[];
   pendingApprovals: RemotePendingApproval[];
   pendingQuestions: RemotePendingQuestion[];
@@ -699,13 +696,14 @@ export function foldRemoteEvents(
         messageMeta.clear();
         durations.clear();
         lastAnswer.clear();
-      } else if ((native.kind === 'item/started' || native.kind === 'item/completed') && turnId) {
+      } else if (native.kind === 'item/started' || native.kind === 'item/completed') {
         const item = params?.item as { type?: string; id?: string; phase?: string } | undefined;
         if (item?.id && (item.type === 'userMessage' || item.type === 'agentMessage')) {
           const phase = item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : messageMeta.get(item.id)?.phase;
-          messageMeta.set(item.id, { turnId, phase });
-          if (native.kind === 'item/completed' && item.type === 'agentMessage' && phase !== 'commentary') {
-            lastAnswer.set(turnId, item.id);
+          const messageTurn = turnId || messageMeta.get(item.id)?.turnId || native.binding?.current_turn_id || undefined;
+          messageMeta.set(item.id, { turnId: messageTurn, phase });
+          if (messageTurn && native.kind === 'item/completed' && item.type === 'agentMessage' && phase !== 'commentary') {
+            lastAnswer.set(messageTurn, item.id);
           }
         }
       } else if (native.kind === 'turn/completed') {
@@ -749,7 +747,7 @@ export function foldRemoteEvents(
       if (meta?.turnId) mapped.turnId = meta.turnId;
       if (meta?.phase) mapped.phase = meta.phase;
       const duration = durations.get(item.id);
-      if (duration !== undefined) mapped.durationMs = duration;
+      if (duration !== undefined) mapped.durationMs = Math.max(0, duration - (mapped.turnId && retries.get(mapped.turnId)?.pausedMs || 0));
       return mapped;
     }),
     commands,
@@ -768,7 +766,7 @@ export function foldRemoteEvents(
     }
   }
   const failure = latestTurnFailure(coreEvents, hubSessionId);
-  if (failure?.message) {
+  if (failure?.message && !transientFailure(failure.message, failure.retrying, coreEvents)) {
     items.push({
       id: `err:${failure.turnId ?? 'latest'}`,
       kind: 'system',
@@ -791,6 +789,7 @@ export function foldRemoteEvents(
 
   return {
     items,
+    retry: retries.get(activeTurnId ?? failure?.turnId ?? '') ?? retries.get(''),
     pendingApprovals: approvals,
     pendingQuestions: questions,
     planSteps: activeTurnId && planTurnId && activeTurnId !== planTurnId ? [] : latestPlanStepsForScope(scope),

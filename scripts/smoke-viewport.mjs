@@ -366,7 +366,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       canvas.getContext('2d').fillRect(2, 2, 28, 28);
       const image = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
       const files = new DataTransfer();
-      for (let index = 0; index < 4; index++) {
+      for (let index = 0; index < 6; index++) {
         files.items.add(new File([image], 'preview-' + index + '.png', { type: 'image/png' }));
       }
       input.files = files.files;
@@ -374,34 +374,40 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       for (let attempt = 0; attempt < 10 && !form.querySelector('.composer-image-thumbnail'); attempt++) await wait();
       const thumbnails = Array.from(form.querySelectorAll('.composer-image-thumbnail'));
       const top = thumbnails[0]?.getBoundingClientRect().top;
-      const singleRow = thumbnails.length === 4 && thumbnails.every(tile => tile.getBoundingClientRect().top === top);
+      const singleRow = thumbnails.length === 6 && thumbnails.every(tile => tile.getBoundingClientRect().top === top);
+      const strip = form.querySelector('.ah-msg-images.is-composer');
+      const stripBox = strip.getBoundingClientRect();
+      strip.scrollLeft = 0;
+      await wait();
+      const atStart = Math.abs(thumbnails[0].getBoundingClientRect().left - stripBox.left) <= 5;
+      strip.scrollLeft = strip.scrollWidth;
+      await wait();
+      const scrollable = atStart && (!mobile || strip.scrollLeft > 0) && thumbnails.at(-1).getBoundingClientRect().right <= stripBox.right + 1;
       const ring = form.querySelector('.ctx-ring-btn')?.getBoundingClientRect();
       const send = form.querySelector('.remote-send-btn').getBoundingClientRect();
       const add = form.querySelector('.is-add-plus').getBoundingClientRect();
       const card = form.getBoundingClientRect();
       const textarea = form.querySelector('textarea');
       const field = textarea.getBoundingClientRect();
-      const style = getComputedStyle(textarea);
-      const firstLine = field.top + parseFloat(style.paddingTop) + parseFloat(style.lineHeight) / 2;
       const center = rect => rect.left + rect.width / 2;
       const aligned = ring && Math.abs(center(ring) - center(send)) <= 1 &&
-        Math.abs(ring.top + ring.height / 2 - firstLine) <= 1 &&
+        Math.abs(ring.top - stripBox.top) <= 1 && stripBox.right <= ring.left &&
         Math.abs(center(add) - card.left - (card.right - center(send))) <= 1 &&
-        field.right <= ring.left && thumbnails.every(tile => tile.getBoundingClientRect().bottom <= ring.top);
+        field.right >= ring.right - 1 && field.top >= stripBox.bottom;
       const showsName = form.innerText.includes('preview-0.png');
-      thumbnails[0]?.querySelector('.ah-msg-image-btn')?.click();
+      thumbnails.at(-1)?.querySelector('.ah-msg-image-btn')?.click();
       await wait();
       const dialog = form.querySelector('.ah-image-lightbox[open]');
       const previewed = Boolean(dialog?.querySelector('img')?.naturalWidth && !dialog.innerText.includes('preview-0.png'));
       dialog?.querySelector('button')?.click();
       await wait();
-      thumbnails[0]?.querySelector('.composer-image-remove')?.click();
+      thumbnails.at(-1)?.querySelector('.composer-image-remove')?.click();
       await wait();
-      const removed = form.querySelectorAll('.composer-image-thumbnail').length === 3 && !form.querySelector('.ah-image-lightbox[open]');
-      return { singleRow, aligned, showsName, previewed, removed, pickersOk, permissionsOk };
+      const removed = form.querySelectorAll('.composer-image-thumbnail').length === 5 && !form.querySelector('.ah-image-lightbox[open]');
+      return { singleRow, scrollable, aligned, showsName, previewed, removed, pickersOk, permissionsOk };
     })()`);
     if (!attachmentAudit.aligned) failures.push(`[${spec.name}] Composer controls misaligned or overlapping attachments`);
-    if (!attachmentAudit.singleRow || attachmentAudit.showsName || !attachmentAudit.previewed || !attachmentAudit.removed ||
+    if (!attachmentAudit.singleRow || !attachmentAudit.scrollable || attachmentAudit.showsName || !attachmentAudit.previewed || !attachmentAudit.removed ||
         !attachmentAudit.pickersOk || !attachmentAudit.permissionsOk) {
       failures.push(`[${spec.name}] Attachment tray failed: ${JSON.stringify(attachmentAudit)}`);
     }
@@ -494,7 +500,9 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       const bounds = menu.getBoundingClientRect();
       const left = Math.max(12, Math.min(trigger.left + (trigger.width - bounds.width) / 2, innerWidth - 12 - bounds.width));
       button.click();
-      return bounds.width <= 272 && Math.abs(bounds.left - left) < 1.5 ? null : { left, actual: bounds.left, width: bounds.width };
+      const icon = button.querySelector('svg');
+      return bounds.width <= 312 && Math.abs(bounds.left - left) < 1.5 && icon?.getBoundingClientRect().width > 0 &&
+        !button.innerText.trim() ? null : { left, actual: bounds.left, width: bounds.width };
     })()`);
     if (effort) failures.push('[' + spec.name + '] Effort picker placement: ' + JSON.stringify(effort));
 

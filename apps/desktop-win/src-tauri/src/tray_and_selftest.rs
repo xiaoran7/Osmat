@@ -167,7 +167,12 @@ pub(crate) fn spawn_self_test_runner(app: AppHandle, out_path: Option<PathBuf>, 
         let (idle_ws, idle_priv) = get_own_memory_mb();
 
         let cloak_verified = open_or_focus_main_window(&app, false).unwrap_or(false);
-        thread::sleep(Duration::from_millis(1500));
+        let wait_ms = std::env::var("OSMAT_SELF_TEST_WAIT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(1500)
+            .clamp(1500, 120_000);
+        thread::sleep(Duration::from_millis(wait_ms));
         let (win_ws, win_priv) = get_own_memory_mb();
 
         let _ = release_main_webview(&app);

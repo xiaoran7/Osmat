@@ -11,6 +11,8 @@ function voiceError(code: string) {
     case 'not-allowed': case 'service-not-allowed': return 'denied';
     case 'audio-capture': return 'missing';
     case 'network': return 'network';
+    case 'busy': return 'busy';
+    case 'timeout': return 'timeout';
     case 'no-speech': return 'empty';
     case 'language-not-supported': return 'language';
     case 'unsupported': return 'unavailable';
@@ -55,7 +57,9 @@ export function useComposerVoice(
         cancel();
       }
     };
-    const onVisibility = () => { if (document.hidden) cancel(); };
+    const onVisibility = () => {
+      if (document.hidden && !(phase === 'starting' && 'OsmatAndroidBridge' in window)) cancel();
+    };
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('pagehide', cancel);
@@ -65,7 +69,7 @@ export function useComposerVoice(
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('pagehide', cancel);
     };
-  }, [active, cancel, textareaRef]);
+  }, [active, phase, cancel, textareaRef]);
 
   const start = () => {
     if (!scope || session.current) return;
@@ -152,38 +156,50 @@ export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef 
   );
 }
 
+export function ComposerInput({ attachments, context, children }: {
+  attachments?: ReactNode;
+  context?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      {attachments && <div className="composer-attachment-row">
+        <div className="composer-media">{attachments}</div>
+        {context}
+      </div>}
+      <div className="remote-composer-input-wrapper">
+        {children}
+        {!attachments && context}
+      </div>
+    </>
+  );
+}
+
 export function ComposerToolbar({
-  voice, children, jumpToLatest, canSend, sendLabel, onStop, stopDisabled, stopLabel, alternate,
+  voice, children, canSend, sendLabel, onStop, stopDisabled, stopLabel,
 }: {
   voice: ReturnType<typeof useComposerVoice>;
   children: ReactNode;
-  jumpToLatest?: ReactNode;
   canSend: boolean;
   sendLabel: string;
   onStop?: () => void;
   stopDisabled?: boolean;
   stopLabel: string;
-  alternate?: { label: string; run: () => void };
 }) {
   return (
     <div className="remote-composer-toolbar">
       {!voice.active && children}
-      {jumpToLatest}
-      {!voice.active && alternate && canSend ? (
-        <button type="button" className="composer-queue-action" onClick={alternate.run}
-          title={`${alternate.label} · Ctrl+Enter`} aria-label={alternate.label}>{alternate.label}</button>
-      ) : voice.controls}
-      {!voice.active && (!onStop || canSend) && (
-        <button type="submit" className="remote-send-btn" disabled={!canSend} aria-label={sendLabel} title={sendLabel}>
-          <IconArrowUp size={19} strokeWidth={2.2} />
-        </button>
-      )}
-      {onStop && (
-        <button type="button" className="remote-interrupt-btn" disabled={stopDisabled} onClick={onStop}
+      {voice.controls}
+      {!voice.active && (onStop && !canSend ? (
+        <button key="stop" type="button" className="remote-interrupt-btn" disabled={stopDisabled} onClick={onStop}
           aria-label={stopLabel} title={stopLabel}>
           <IconStop size={14} fill="currentColor" />
         </button>
-      )}
+      ) : (
+        <button key="send" type="submit" className="remote-send-btn" disabled={!canSend} aria-label={sendLabel} title={sendLabel}>
+          <IconArrowUp size={19} strokeWidth={2.2} />
+        </button>
+      ))}
     </div>
   );
 }

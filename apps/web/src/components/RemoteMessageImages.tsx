@@ -23,6 +23,24 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
 }: RemoteMessageImagesProps) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const count = images?.length ?? 0;
+  const previousCount = useRef(count);
+  useEffect(() => {
+    const strip = stripRef.current;
+    const added = count > previousCount.current;
+    previousCount.current = count;
+    if (align !== 'composer' || !strip) return;
+    if (added) strip.scrollLeft = strip.scrollWidth;
+    const scroll = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      const before = strip.scrollLeft;
+      strip.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1);
+      if (strip.scrollLeft !== before) event.preventDefault();
+    };
+    strip.addEventListener('wheel', scroll, { passive: false });
+    return () => strip.removeEventListener('wheel', scroll);
+  }, [align, count]);
 
   const activeImage = activeIndex !== null && images ? images[activeIndex] ?? null : null;
 
@@ -42,6 +60,7 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
   return (
     <>
       <div
+        ref={stripRef}
         className={`ah-msg-images is-${align}${images.length === 1 ? ' is-single' : ''}`}
         role="group"
         aria-label={align === 'composer' ? (isEn ? 'Attached images' : '已附加图片') : (isEn ? 'Message images' : '消息图片')}
@@ -58,7 +77,7 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
               aria-label={isEn ? `Preview ${label}` : `放大预览 ${label}`}
               onClick={() => setActiveIndex(idx)}
             >
-              <img src={src} alt="" loading={align === 'composer' ? 'eager' : 'lazy'} decoding="async" />
+              <img src={src} alt="" draggable={false} loading={align === 'composer' ? 'eager' : 'lazy'} decoding="async" />
             </button>
           );
           return onRemove ? (
@@ -70,7 +89,7 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
                 aria-label={isEn ? `Remove ${label}` : `移除${label}`}
                 onClick={() => onRemove(idx)}
               >
-                <IconClose size={12} />
+                <IconClose size={14} />
               </button>
             </div>
           ) : thumbnail;

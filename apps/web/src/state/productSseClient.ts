@@ -79,7 +79,6 @@ export interface StreamProductRunParams {
 let localPromptCache: SessionPromptCache | null = null;
 let localMemoryStore: DeclarativeMemoryStore | null = null;
 let localSkillsRegistry: SkillsRegistry | null = null;
-const localBrowserSteerQueues = new Map<string, string[]>();
 
 export async function getStandaloneMemoryStore(seed?: { memoryRaw?: string; userRaw?: string }): Promise<DeclarativeMemoryStore> {
   const { DeclarativeMemoryStore: StoreCtor } = await loadHarness();
@@ -428,28 +427,23 @@ async function consumeSseResponse(res: Response, fallbackSid: string, fallbackMo
 
 export async function streamProductRun(params: StreamProductRunParams): Promise<void> {
   if (params.connectionMode === 'browser-local') {
-    localBrowserSteerQueues.set(params.runId, []);
-    try {
-      const [memStore, skillReg] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
-      const promptObj = await compileStandalonePrompt({
-        sessionId: params.sessionId, modelId: params.modelId, strengthProfile: params.strengthProfile, harnessMode: params.harnessMode,
-        executionPlane: params.executionPlane, startInstruction: params.settings.startInstruction,
-        memory: memStore.getState(), skills: skillReg.list(),
-        hostCapabilities: params.hostCapabilities, models: params.models,
-      });
-      const resolvedMode = params.strengthProfile === 'strong-pi' ? 'pi-sovereign'
-        : params.strengthProfile === 'weak-omo' ? 'omo-guarded'
-        : params.harnessMode === 'auto' ? 'pi-sovereign' : params.harnessMode;
-      params.onEvent({ type: 'run_start', runId: params.runId, sessionId: params.sessionId, modelId: params.modelId, resolvedMode, executionPlane: params.executionPlane, timestamp: new Date().toISOString() });
-      params.onEvent({ type: 'prompt_compiled', runId: params.runId, sessionId: params.sessionId, prompt: promptObj, fromCache: false });
-      if (params.signal.aborted) return;
-      const tierLabel = promptObj.tierArchitecture === 'omo-weak' ? '弱模型 OMO 护栏分层' : '强模型 Pi 极简分层';
-      const note = `当前处于离线预览模式，尚未连接到本机服务或手机本地引擎。\n\n已按 **${tierLabel}** 完成提示词与工具装配（共启用 \`${promptObj.activeToolNames.length}\` 项工具，缓存指纹 \`${promptObj.stablePrefixHash}\`）。启动本机服务或在设置中填写模型地址后即可开始完整执行。`;
-      params.onEvent({ type: 'text_delta', runId: params.runId, sessionId: params.sessionId, turn: 1, delta: note });
-      params.onEvent({ type: 'run_done', runId: params.runId, sessionId: params.sessionId, turnsExecuted: 1, resolvedModel: params.modelId, usage: { inputTokens: promptObj.totalTokens, outputTokens: 64, cacheReadTokens: 0, cacheWriteTokens: 0 }, finalText: note });
-    } finally {
-      localBrowserSteerQueues.delete(params.runId);
-    }
+    const [memStore, skillReg] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
+    const promptObj = await compileStandalonePrompt({
+      sessionId: params.sessionId, modelId: params.modelId, strengthProfile: params.strengthProfile, harnessMode: params.harnessMode,
+      executionPlane: params.executionPlane, startInstruction: params.settings.startInstruction,
+      memory: memStore.getState(), skills: skillReg.list(),
+      hostCapabilities: params.hostCapabilities, models: params.models,
+    });
+    const resolvedMode = params.strengthProfile === 'strong-pi' ? 'pi-sovereign'
+      : params.strengthProfile === 'weak-omo' ? 'omo-guarded'
+      : params.harnessMode === 'auto' ? 'pi-sovereign' : params.harnessMode;
+    params.onEvent({ type: 'run_start', runId: params.runId, sessionId: params.sessionId, modelId: params.modelId, resolvedMode, executionPlane: params.executionPlane, timestamp: new Date().toISOString() });
+    params.onEvent({ type: 'prompt_compiled', runId: params.runId, sessionId: params.sessionId, prompt: promptObj, fromCache: false });
+    if (params.signal.aborted) return;
+    const tierLabel = promptObj.tierArchitecture === 'omo-weak' ? '弱模型 OMO 护栏分层' : '强模型 Pi 极简分层';
+    const note = `当前处于离线预览模式，尚未连接到本机服务或手机本地引擎。\n\n已按 **${tierLabel}** 完成提示词与工具装配（共启用 \`${promptObj.activeToolNames.length}\` 项工具，缓存指纹 \`${promptObj.stablePrefixHash}\`）。启动本机服务或在设置中填写模型地址后即可开始完整执行。`;
+    params.onEvent({ type: 'text_delta', runId: params.runId, sessionId: params.sessionId, turn: 1, delta: note });
+    params.onEvent({ type: 'run_done', runId: params.runId, sessionId: params.sessionId, turnsExecuted: 1, resolvedModel: params.modelId, usage: { inputTokens: promptObj.totalTokens, outputTokens: 64, cacheReadTokens: 0, cacheWriteTokens: 0 }, finalText: note });
     return;
   }
 
@@ -483,12 +477,15 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   await consumeSseResponse(res, headerSid, params.modelId, params.onEvent);
 }
 
-export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string): Promise<boolean> {
-  if (mode === 'browser-local') { const q = localBrowserSteerQueues.get(runId); if (q) { q.push(text); return true; } return false; }
+export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[]): Promise<boolean> {
   if (mode !== 'server-hub' && mode !== 'android-standalone') return false;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`;
   try {
-    return (await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text }) }))).ok;
+    const res = await fetch(url, withAndroidLoopbackAuth(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(18_000),
+      body: JSON.stringify({ message: text, images }),
+    }));
+    return res.ok;
   } catch { return false; }
 }
 

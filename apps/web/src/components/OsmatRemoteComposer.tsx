@@ -2,7 +2,7 @@ import {
   memo, useEffect, useMemo, useRef, useState,
   type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
-import { supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
+import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { localComposerPermission } from '../lib/composerPermissions';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
@@ -38,7 +38,7 @@ import {
   ComposerRemoteLaunchToolbarLeft,
 } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
-import { ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
+import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerEffortPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
 import {
   ComposerSlashAndFileMenu, useComposerAutocompleteController,
@@ -65,7 +65,6 @@ export interface OsmatRemoteComposerProps {
   isMobile: boolean;
   stageVisible?: boolean;
   folded?: boolean;
-  jumpSlotRef?: (slot: HTMLDivElement | null) => void;
   runningSend?: RunningSendMode;
   onExpandFolded?: () => void;
   initialRemoteLaunchTarget?: RemoteLaunchTarget | null;
@@ -73,7 +72,7 @@ export interface OsmatRemoteComposerProps {
 
 export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   store, agentHub, magpiePlugin, dovetPlugin, onOpenDovetStage, onOpenGatewaySettings, onOpenRemoteSession, isMobile,
-  stageVisible = true, folded = false, runningSend = 'steer', onExpandFolded, initialRemoteLaunchTarget = null, jumpSlotRef,
+  stageVisible = true, folded = false, runningSend, onExpandFolded, initialRemoteLaunchTarget = null,
 }: OsmatRemoteComposerProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
@@ -246,7 +245,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (files && files.length > 0) void attachFilesToComposerQuotes(files, store, isEn);
+    if (files && files.length > 0) void attachFilesToComposerQuotes(files, store, isEn, Boolean(activeRemoteLaunch));
     e.target.value = '';
   };
 
@@ -261,7 +260,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     setDragHover(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       e.preventDefault();
-      void attachFilesToComposerQuotes(e.dataTransfer.files, store, isEn);
+      void attachFilesToComposerQuotes(e.dataTransfer.files, store, isEn, Boolean(activeRemoteLaunch));
     }
   };
 
@@ -276,7 +275,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     }
     if (pastedImages.length > 0) {
       e.preventDefault();
-      void attachFilesToComposerQuotes(pastedImages, store, isEn);
+      void attachFilesToComposerQuotes(pastedImages, store, isEn, Boolean(activeRemoteLaunch));
     }
   };
 
@@ -313,7 +312,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     writeDraft: writeSessionDraft,
   });
 
-  const jumpSlot = jumpSlotRef && <div className="composer-jump-slot" ref={jumpSlotRef} />;
   if (collapsed) {
     return (
       <>
@@ -325,15 +323,21 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               window.requestAnimationFrame(() => textareaRef.current?.focus());
             }}
           />
-          {jumpSlot}
         </div>
       </>
     );
   }
 
+  const checkLocalImages = () => {
+    if (attachedImages.every(image => image.sizeBytes <= MAX_IMAGE_FILE_BYTES) &&
+      attachedImages.reduce((sum, image) => sum + image.sizeBytes, 0) <= MAX_IMAGE_TOTAL_BYTES) return true;
+    store.pushToast(isEn ? 'Use up to 5 MiB per image and 20 MiB in total.' : '本机图片每张不超过 5 MiB，合计不超过 20 MiB');
+    return false;
+  };
+
   const dispatchMidRunPrompt = (rawText: string, alternate = false) => {
     const text = rawText.trim();
-    if (!text && store.quotes.length === 0 && attachedImages.length === 0) return;
+    if (!canSendIdle || !checkLocalImages()) return;
     const activeSid = store.activeSession?.sessionId;
     const quotePrefix = store.quotes.length > 0
       ? `${store.quotes.map((q) => `> **[${q.label}]**\n> ${q.text.replace(/\n/g, '\n> ')}`).join('\n\n')}\n\n`
@@ -346,16 +350,12 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     writeSessionDraft(draftScopeKey, '');
     store.setComposerText('');
     if (store.quotes.length > 0) store.clearQuotes();
+    if (queuedImgs) store.clearImageAttachments?.();
     if (runningSendIntent(runningSend, alternate) === 'queue') {
-      if (queuedImgs) store.clearImageAttachments?.();
       store.enqueuePrompt(fullText, activeSid, queuedImgs);
       store.pushToast(locale === 'en' ? 'Queued for next turn' : '已排入下一轮自动发送');
-    } else if (queuedImgs && queuedImgs.length > 0) {
-      store.clearImageAttachments?.();
-      store.enqueuePrompt(fullText, activeSid, queuedImgs);
-      store.pushToast(locale === 'en' ? 'Image attachment queued for next turn' : '含图片附件的消息已排入下一轮自动发送');
     } else {
-      void store.steerActiveRun(fullText);
+      void store.steerActiveRun(fullText, queuedImgs);
     }
   };
 
@@ -408,6 +408,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         });
       return;
     }
+    if (!checkLocalImages()) return;
     composerTextRef.current = '';
     writeSessionDraft(draftScopeKey, '');
     triggerOsmatHaptic('confirm');
@@ -456,7 +457,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.setSelectedAgentId(nextAgentId);
   };
 
-  const queueDefault = runningSendIntent(runningSend) === 'queue' || attachedImages.length > 0;
+  const queueDefault = runningSendIntent(runningSend) === 'queue';
 
   const localPermissionControl = (
     <div ref={permWrapRef} className="composer-tier-wrap">
@@ -475,8 +476,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       <ComposerQueuedBar
         queuedPrompt={store.queuedPrompt}
         queuedPrompts={store.queuedPrompts}
-        isRunning={isCurrentSessionRunning}
-        onPromoteToSteer={(id) => void store.promoteQueuedPromptToSteer?.(id)}
+        onPromoteToSteer={store.streamingRun && (!isCurrentSessionRunning || store.connectionMode === 'browser-local')
+          ? undefined : store.promoteQueuedPromptToSteer}
         onRemoveItem={(id) => store.removeQueuedPrompt?.(id)}
         onCancel={() => store.enqueuePrompt('', store.activeSession?.sessionId)}
       />
@@ -619,19 +620,25 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
           <input ref={fileInputRef} type="file" multiple className="visually-hidden" onChange={handleFileInputChange} />
           <input ref={photoInputRef} type="file" accept="image/*" multiple hidden onChange={handleFileInputChange} />
           <label htmlFor="osmat-remote-prompt" className="visually-hidden">{t.composerPlaceholder}</label>
-          <ComposerImageTray images={attachedImages} onRemove={(id) => store.removeImageAttachment?.(id)} />
 
           <ComposerSlashAndFileMenu
             match={acMatch} activeIndex={acIndex} onHoverIndex={setAcIndex} onSelect={applyAutocompleteItem} isEn={isEn}
             agentId={activeRemoteLaunch ? activeRemoteAgentId : 'osmat'}
             agentLabel={activeRemoteLaunch ? activeRemoteAgentLabel : undefined}
           />
-          <div className="remote-composer-input-wrapper">
+          <ComposerInput
+            attachments={attachedImages.length > 0 && <ComposerImageTray images={attachedImages} onRemove={id => store.removeImageAttachment?.(id)} />}
+            context={!activeRemoteLaunch && <ComposerContextRing
+              store={store} composerDraft={composerText} open={openMenu === 'context'}
+              onToggle={() => setOpenMenu(prev => prev === 'context' ? null : 'context')}
+              isMobile={isMobile} composerCardRef={formRef}
+            />}
+          >
             <textarea
               ref={textareaRef}
               id="osmat-remote-prompt"
               rows={1}
-              placeholder={isCurrentSessionRunning ? t.composerPlaceholderRunning : t.composerPlaceholder}
+              placeholder={isCurrentSessionRunning ? queueDefault ? t.remoteQueuePlaceholder : t.remoteSteerPlaceholder : t.composerPlaceholder}
               value={composerText}
               onChange={(e) => { setAcIndex(0); store.setComposerText(e.target.value); syncCursorFromTextarea(e.target); }}
               onSelect={(e) => syncCursorFromTextarea(e.currentTarget)}
@@ -642,20 +649,10 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               onPaste={handleTextareaPaste}
               onKeyDown={handleTextareaKeyDown}
             />
-            {!activeRemoteLaunch && (
-              <ComposerContextRing
-                store={store} composerDraft={composerText} open={openMenu === 'context'}
-                onToggle={() => setOpenMenu(prev => prev === 'context' ? null : 'context')}
-                isMobile={isMobile} composerCardRef={formRef}
-              />
-            )}
-          </div>
+          </ComposerInput>
 
-          <ComposerToolbar voice={voice} jumpToLatest={jumpSlot} canSend={canSendIdle && !launchingRemote}
+          <ComposerToolbar voice={voice} canSend={canSendIdle && !launchingRemote}
             sendLabel={isCurrentSessionRunning ? (queueDefault ? t.sendQueue : t.sendSteer) : t.sendBtn}
-            alternate={isCurrentSessionRunning && !attachedImages.length ? {
-              label: queueDefault ? t.steerBtn : t.queueBtn, run: () => dispatchMidRunPrompt(composerText, true),
-            } : undefined}
             onStop={isCurrentSessionRunning ? () => void store.abortRun() : undefined} stopLabel={t.stopBtn}>
             <div ref={addWrapRef} className="remote-attach-menu-wrap">
               <button
@@ -673,6 +670,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                   store={store} dovetPlugin={dovetPlugin} currentWsLabel={currentWsLabel}
                   onOpenDovetStage={onOpenDovetStage} onTriggerFileUpload={() => fileInputRef.current?.click()}
                   onTriggerPhotoUpload={() => photoInputRef.current?.click()}
+                  onStop={isCurrentSessionRunning && canSendIdle ? () => void store.abortRun() : undefined}
                   onOpenWorkspacePicker={() => {
                     setOpenMenu('workspace');
                   }}

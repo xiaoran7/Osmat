@@ -19,6 +19,7 @@ import {
 import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
@@ -181,6 +182,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           else setActiveTarget({ runnerId: runner.id, hubSessionId: newHubId });
         };
         const showPrompt = () => {
+          rememberSentImages(runner.id, newHubId, firstId, attachments);
           setOptimisticPrompts(prev => [...retainUnreconciled(prev), {
             id: `opt_${firstId}`, runnerId: runner.id, hubSessionId: newHubId,
             text: cleanPrompt, rawText: cleanPrompt, clientCmdId: firstId, createdAt: Date.now(),
@@ -452,14 +454,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const hubSessionId = target.hubSessionId;
       const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
       const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
-      const displayText = text || (hasAttachments ? `[附件 ${opts.attachments!.length} 项]` : '');
+      rememberSentImages(runnerId, hubSessionId, clientCmdId, opts.attachments);
       setOptimisticPrompts((prev) => [
         ...retainUnreconciled(prev),
         {
           id: optId,
           runnerId,
           hubSessionId,
-          text: displayText,
+          text,
           rawText: text,
           clientCmdId,
           createdAt: Date.now(),

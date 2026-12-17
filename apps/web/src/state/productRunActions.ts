@@ -2,8 +2,9 @@
  * Osmat v2.6.8 — Product Run Lifecycle, Multi-Turn Streaming, Detached Re-Attach & Retry/Edit Actions (`productRunActions.ts`).
  * Author: Tanner
  */
-import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { supportedReasoningEffort } from '@osmat/protocol';
+import { firstPromptTitle } from '../lib/codexTranscript';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
   ModelStrengthProfile, PermissionPolicy, PersistentChatSession, ProductHostCapabilities,
@@ -343,7 +344,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     };
   }, [deletedSessionIdsRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setPendingApproval, setSessions, setStreamingRun, streamingRunRef]);
 
-  const dequeueAndSendNext = useCallback((sid: string, paused: boolean, myEpoch: number) => {
+  const promoting = useRef<Promise<boolean> | null>(null);
+  const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number) => {
+    if (promoting.current) await promoting.current;
     if (myEpoch !== runEpochRef.current || streamingRunRef.current) return;
     const { queues, next } = settleSessionQueue(queuedBySessionRef.current, sid, paused);
     queuedBySessionRef.current = queues;
@@ -372,23 +375,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     if (!fullPrompt || startingRunRef.current) return;
 
     if (initialSid && deletedSessionIdsRef.current.has(initialSid)) return;
-    if (streamingRunRef.current) {
-      if (!initialSid) {
-        pushToast('另一条对话正在回复中，请先停止或等待完成后再发起新对话');
-        return;
-      }
-      if (overrideText === undefined) setComposerTextValue('');
-      if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
-      if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
-      enqueuePrompt(fullPrompt, initialSid, useImages.length > 0 ? useImages : undefined);
-      pushToast('当前正在回复，已排入下一条自动发送');
+    if (streamingRunRef.current && !initialSid) {
+      pushToast('另一条对话正在回复中，请先停止或等待完成后再发起新对话');
       return;
     }
     if (overrideText === undefined) setComposerTextValue('');
     if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
     if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
+    if (streamingRunRef.current) {
+      enqueuePrompt(fullPrompt, initialSid, useImages);
+      pushToast('当前正在回复，已排入下一条自动发送');
+      return;
+    }
 
-    const autoTitle = (rawBody || fullPrompt).replace(/\s+/g, ' ').slice(0, 56);
+    const autoTitle = firstPromptTitle(rawBody || fullPrompt) || '新建对话';
     startingRunRef.current = true;
     let sid = initialSid;
     let myEpoch = 0;
@@ -574,7 +574,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
-      dequeueAndSendNext(sid, paused, myEpoch);
+      await dequeueAndSendNext(sid, paused, myEpoch);
     }
   }, [
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath,
@@ -677,7 +677,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
-      dequeueAndSendNext(cleanId, wasAborted || processor.getState().sawRunError, myEpoch);
+      await dequeueAndSendNext(cleanId, wasAborted || processor.getState().sawRunError, myEpoch);
     }
   }, [
     connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, harnessMode, refreshBootstrap, runAbortRef,
@@ -685,20 +685,21 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, activeRunSettledRef, manualAbortedRef,
   ]);
 
-  const steerActiveRun = useCallback(async (text: string, queuedId?: string) => {
-    const clean = text.trim();
+  const steerActiveRun = useCallback(async (text: string, images?: WireImageAttachment[], queuedId?: string) => {
+    const clean = text.trim() || (images?.length ? '请分析附带的图片。' : '');
     const cur = streamingRunRef.current;
-    if (!clean || !cur) return;
+    if (!clean || !cur || (queuedId && promoting.current)) return;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
-    const steered = await steerActiveProductRun(base, connectionMode, cur.runId, clean);
-    if (steered) {
+    const sending = steerActiveProductRun(base, connectionMode, cur.runId, clean, images);
+    if (queuedId) promoting.current = sending;
+    if (await sending) {
       if (queuedId) removeQueuedPrompt(queuedId);
-      pushToast('已补充要求并调整执行方向');
     } else {
-      if (!queuedId) enqueuePrompt(clean, cur.sessionId);
-      pushToast('当前模式不支持中途插话，已排入下一轮对话');
+      if (!queuedId) enqueuePrompt(clean, cur.sessionId, images);
+      pushToast('未能立即发送，消息已保留在队列中');
     }
-  }, [connectionMode, enqueuePrompt, pushToast, streamingRunRef]);
+    if (queuedId) promoting.current = null;
+  }, [connectionMode, enqueuePrompt, pushToast, removeQueuedPrompt, streamingRunRef]);
 
   const abortRun = useCallback(async () => {
     const cur = streamingRunRef.current;

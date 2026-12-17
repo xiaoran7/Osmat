@@ -95,7 +95,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun startDictation(id: String, language: String) {
         if (WebViewSecurityPolicy.isTrustedBridgeOrigin(webView?.url, loadedLoopbackPort)) {
-            dictation.start(id, language)
+            dictation.start(id, language, OsmatWorkOverlayManager.showingSession)
         }
     }
 
@@ -207,6 +207,7 @@ class MainActivity : FragmentActivity() {
         }
         rootContainer = container
         setContentView(container)
+        OsmatWorkOverlayManager.attachActivity(this)
         ViewCompat.requestApplyInsets(container)
 
         val callback = object : OnBackPressedCallback(true) {
@@ -275,6 +276,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
+        dictation.onResume()
         backPressedCallback?.isEnabled = true
         if (!serviceBound) {
             runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
@@ -319,12 +321,8 @@ class MainActivity : FragmentActivity() {
         super.onPause()
     }
 
-    override fun onStop() {
-        dictation.cancel()
-        super.onStop()
-    }
-
     override fun onDestroy() {
+        OsmatWorkOverlayManager.detachActivity(this)
         dictation.cancel()
         OsmatProactivePermissionCoordinator.onActivityDestroyed()
         OsmatPushManager.setOnTokenReadyListener(null)
@@ -376,14 +374,18 @@ class MainActivity : FragmentActivity() {
 
     private var lastPushedSafeInsets: String? = null
 
-    private fun pushSafeAreaInsetsToWebView() {
+    internal fun pushSafeAreaInsetsToWebView() {
         val wv = webView ?: return
-        val top = safeTopDp; val bottom = if (imeVisible) 0 else safeBottomDp
-        val left = safeLeftDp; val right = safeRightDp
-        val current = "$top,$bottom,$left,$right,$imeVisible"
+        val floating = OsmatWorkOverlayManager.showingSession
+        val keyboard = !floating && imeVisible
+        val top = if (floating) 0 else safeTopDp
+        val bottom = if (floating || keyboard) 0 else safeBottomDp
+        val left = if (floating) 0 else safeLeftDp
+        val right = if (floating) 0 else safeRightDp
+        val current = "$top,$bottom,$left,$right,$keyboard,$floating"
         if (current == lastPushedSafeInsets) return
         lastPushedSafeInsets = current
-        val js = "(function(){var d=document.documentElement;if(!d)return;d.toggleAttribute('data-osmat-ime',$imeVisible);var s=d.style;s.setProperty('--osmat-safe-top','${top}px');s.setProperty('--osmat-safe-bottom','${bottom}px');s.setProperty('--osmat-safe-left','${left}px');s.setProperty('--osmat-safe-right','${right}px');})();"
+        val js = "(function(){var d=document.documentElement;if(!d)return;d.toggleAttribute('data-osmat-ime',$keyboard);d.toggleAttribute('data-osmat-floating',$floating);var s=d.style;s.setProperty('--osmat-safe-top','${top}px');s.setProperty('--osmat-safe-bottom','${bottom}px');s.setProperty('--osmat-safe-left','${left}px');s.setProperty('--osmat-safe-right','${right}px');})();"
         wv.post { runCatching { wv.evaluateJavascript(js, null) } }
     }
 
@@ -556,6 +558,7 @@ class MainActivity : FragmentActivity() {
             if (isFinishing || isDestroyed) return@runOnUiThread
             if (recreate) {
                 val container = rootContainer ?: return@runOnUiThread
+                OsmatWorkOverlayManager.closeSessionWindow()
                 dictation.cancel()
                 webView?.apply {
                     runCatching { removeJavascriptInterface(BRIDGE_NAME); stopLoading() }
@@ -624,7 +627,20 @@ class MainActivity : FragmentActivity() {
         return if (WebViewSecurityPolicy.isTrustedBridgeOrigin(activeUrl, port)) token else ""
     }
 
-    internal fun getSafeAreaInsetsJson(): String = buildJsonObject {
+    internal fun floatingBrowser(): WebView? = webView?.takeIf {
+        !isFinishing && !isDestroyed && it.parent === rootContainer &&
+            WebViewSecurityPolicy.isTrustedBridgeOrigin(it.url, loadedLoopbackPort)
+    }
+
+    internal fun openOverlaySession(key: String) {
+        pendingDeepLinkSessionKey = key
+        pushSafeAreaInsetsToWebView()
+        webView?.evaluateJavascript(OsmatNotificationHelper.buildDeepLinkJs(key), null)
+    }
+
+    internal fun getSafeAreaInsetsJson(): String = if (OsmatWorkOverlayManager.showingSession) {
+        """{"top":0,"bottom":0,"left":0,"right":0}"""
+    } else buildJsonObject {
         put("top", safeTopDp)
         put("bottom", if (imeVisible) 0 else safeBottomDp)
         put("left", safeLeftDp)

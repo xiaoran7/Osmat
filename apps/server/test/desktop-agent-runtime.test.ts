@@ -13,10 +13,19 @@ import {
 import { applySmartEdit, checkPostEditSyntaxAndLines, extractCodeOutlineFromText, searchWorkspaceSymbols } from '../src/code-intel-and-edit.js';
 import { loadDiskSkillsFromOsmatHome, removeCustomSkillFromOsmatHome } from '../src/osmat-home.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
+import { sanitizeIncomingImages } from '../src/product-run-stream.js';
 
 const jsonHeaders = { 'Content-Type': 'application/json' };
 
 describe('@osmat/server desktop agent runtime parity', () => {
+  it('keeps every small image in order and rejects the entire oversized payload', () => {
+    const images = Array.from({ length: 24 }, (_, index) => ({ name: `${index}.png`, mediaType: 'image/png', dataBase64: 'AQ==' }));
+    expect(sanitizeIncomingImages(images)).toEqual(images);
+    const full = { mediaType: 'image/png', dataBase64: Buffer.alloc(5 * 1024 * 1024).toString('base64') };
+    expect(sanitizeIncomingImages(Array(4).fill(full))).toHaveLength(4);
+    expect(sanitizeIncomingImages([...Array(4).fill(full), images[0]])).toBeUndefined();
+  });
+
   const activeServers: OsmatServerHandle[] = [];
   const tempDirs: string[] = [];
 

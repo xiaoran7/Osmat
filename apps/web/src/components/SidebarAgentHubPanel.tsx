@@ -448,10 +448,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     (!!source.providerSessionId && activeSess?.providerSessionId?.toLowerCase() === source.providerSessionId.toLowerCase()))
                 : item.kind === 'local' && item.session.sessionId === store.activeSessionId);
               const isChecked = batchMode && batchSelectedKeys.has(item.key);
-              const isRunning = !showArchived && item.status.dotClass === 'running';
+              const reconnecting = isSelected && item.status.dotClass === 'running' && agentHub.activeRetry?.sinceMs !== undefined;
+              const isRunning = !showArchived && !reconnecting && item.status.dotClass === 'running';
               const isLiveItem = !showArchived && (item.status.dotClass === 'running' || item.status.dotClass === 'waiting');
               const pinned = item.kind === 'local' && item.session.pinned;
-              const showMetaRow = pinned ||
+              const showMetaRow = pinned || reconnecting ||
                 item.status.badgeKind === 'waiting' ||
                 item.status.badgeKind === 'reconnecting' ||
                 showDeviceTagOnRow;
@@ -494,8 +495,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                             {pinned ? <span className="ah-tree-tag">{t.filterPinned}</span> : null}
                             {item.status.badgeKind === 'waiting' ? (
                               <span className="ah-tree-badge is-waiting">{item.status.badgeLabel}</span>
-                            ) : item.status.badgeKind === 'reconnecting' ? (
-                              <span className="ah-tree-badge is-reconnecting">{item.status.badgeLabel}</span>
+                            ) : reconnecting || item.status.badgeKind === 'reconnecting' ? (
+                              <span className="ah-tree-badge is-reconnecting">{reconnecting ? (isEn ? 'Reconnecting' : '重连中') : item.status.badgeLabel}</span>
                             ) : null}
                             {showDeviceTagOnRow ? (
                               <span className="ah-tree-tag">{item.runnerLabel}</span>

@@ -509,9 +509,15 @@
   color: var(--remote-secondary);
 }
 .ah-image-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
   font-size: 14px;
   color: var(--remote-secondary);
 }
+.ah-image-notice svg { flex: none; }
+.ah-msg-row.is-progress .ah-assistant-body { color: var(--remote-secondary); }
 
 .ah-interventions {
   display: flex;

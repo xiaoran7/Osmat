@@ -238,6 +238,8 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     let releaseTurn1!: () => void;
     const gateTurn1 = new Promise<void>((r) => { releaseTurn1 = r; });
     let slowTurn = 0;
+    const images = [{ mediaType: 'image/png', dataBase64: 'aW1n', name: 'second.png' }];
+    let receivedSteer: unknown;
 
     const srvSteer = createOsmatServer({
       port: 0, workspaceDir, skipAdbProbe: true,
@@ -249,6 +251,7 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
           return { ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'First reply.', thinking: '', toolCalls: [], resolvedModel: req.model.id, resolvedProvider: 'anthropic', ttftMs: 5, usage: emptyUsage };
         }
         if (slowTurn === 2) {
+          receivedSteer = req.messages.filter(item => item.role === 'user' && item.content === 'Also update export barrel');
           return { ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Steer applied.', thinking: '', toolCalls: [], resolvedModel: req.model.id, resolvedProvider: 'anthropic', ttftMs: 5, usage: emptyUsage };
         }
         notifyEntered();
@@ -263,13 +266,18 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ runId: 'run_live_steer', modelId: 'anthropic/claude-opus-4-6', prompt: 'Start task' }),
     });
     await enteredPromise;
+    const invalid = await fetch(`${steerUrl}/v1/runs/run_live_steer/steer`, {
+      method: 'POST', headers: jsonHeaders, body: JSON.stringify({ message: 'Do not send without images', images: [{}] }),
+    });
+    expect(invalid.status).toBe(400);
     const steerPost = await fetch(`${steerUrl}/v1/runs/run_live_steer/steer`, {
-      method: 'POST', headers: jsonHeaders, body: JSON.stringify({ message: 'Also update export barrel' }),
+      method: 'POST', headers: jsonHeaders, body: JSON.stringify({ message: 'Also update export barrel', images }),
     });
     expect(steerPost.status).toBe(200);
     releaseTurn1();
     const steerFrames = parseSseFrames(await (await runPromise).text());
     expect(steerFrames.some((f) => f.event === 'steer_applied')).toBe(true);
+    expect(receivedSteer).toEqual([{ role: 'user', content: 'Also update export barrel', images }]);
 
     enteredPromise = new Promise<void>((r) => { notifyEntered = r; });
     const abortRunPromise = fetch(`${steerUrl}/v1/runs/stream`, {

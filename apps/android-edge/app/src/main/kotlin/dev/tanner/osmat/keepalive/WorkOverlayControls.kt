@@ -27,7 +27,7 @@ internal class WorkOverlayControls(
     prefsName: String,
     private val ink: Int,
     private val muted: Int,
-    private val onSelect: (String) -> Unit,
+    private val onSelect: (OverlaySnapshot) -> Unit,
 ) {
     private val density = ctx.resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).roundToInt()
@@ -71,10 +71,8 @@ internal class WorkOverlayControls(
                 setTextColor(if (chosen) ink else muted)
                 setPadding(dp(12), 0, dp(12), 0)
                 setOnClickListener {
-                    if (!chosen) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onSelect(id)
-                    }
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    choices.firstOrNull { it.activeRunId == id }?.let(onSelect)
                 }
                 background = GradientDrawable().apply {
                     cornerRadius = dp(10).toFloat()

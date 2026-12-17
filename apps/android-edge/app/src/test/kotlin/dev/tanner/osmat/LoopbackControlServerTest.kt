@@ -123,6 +123,8 @@ class LoopbackControlServerTest {
         )
         val remote = LoopbackHttpCodec.readRequest(request("/v3/remote/runners/workstation/commands"))
         assertEquals(body, remote?.body)
+        assertEquals(body, LoopbackHttpCodec.readRequest(request("/v3/remote/sessions/workstation/conversation/queue"))?.body)
+        assertEquals(body, LoopbackHttpCodec.readRequest(request("/v1/runs/task/steer"))?.body)
         val error = runCatching { LoopbackHttpCodec.readRequest(request("/v1/config")) }.exceptionOrNull()
         assertEquals(413, (error as? LoopbackHttpCodec.HttpProtocolException)?.status)
     }

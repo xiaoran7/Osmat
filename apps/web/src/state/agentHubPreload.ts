@@ -1,45 +1,42 @@
-/**
- * Osmat — Recent-10 Remote Session Background Preloader & LRU Cache (`agentHubPreload.ts`).
- * Delegates recency ranking, `detail.resume` fast-jump, `replay_epoch` reset, `has_more`
- * pagination, fingerprinting, and `scheduler.postTask` background workers directly to
- * `@xiaoran7/agenthub-remote-core/cache` (`runRecentSessionPreloadBatch`).
- * Author: Tanner
- */
 import {
-  SESSION_PRELOAD_CONCURRENCY,
-  SESSION_PRELOAD_LIMIT,
+  buildSessionPreloadFingerprint,
+  scheduleBackgroundTask,
+  selectRecentPreloadSessions,
   SESSION_PRELOAD_TTL_MS,
-  runRecentSessionPreloadBatch,
-  type PreloadFreshnessEntry,
   type SessionCursorMeta,
 } from '@xiaoran7/agenthub-remote-core/cache';
-import type {
-  DiscoveryCandidate,
-  RemoteCommandRecord,
-  RemoteEvent,
-  RemoteSession,
-} from '@xiaoran7/agenthub-remote-core/fold';
+import type { DiscoveryCandidate, RemoteCommandRecord, RemoteSession } from '@xiaoran7/agenthub-remote-core/fold';
+import type { StreamFrame } from '@xiaoran7/agenthub-remote-core/transport';
 import {
-  requestRemoteV3Json,
-  trimSupersededEvents,
+  foldRemoteEvents, parseDirectSseBatch,
   type RemoteEventEnvelope,
-  type RemoteRunnerInfo,
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
+import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
+import { firstPromptTitle } from '../lib/codexTranscript';
+import { promptTitleFromEvents } from './remoteSessionTitles';
+import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
+import { hasTranscriptContent, shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
+import { isRemoteFrameForSession } from './agentHubFsm';
+import { clearPromptImages, restorePromptImages } from './remotePromptImages';
+import { mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export interface CachedRemoteSessionEntry {
+  direct?: boolean;
+  retries?: TurnRetries;
+  promptTitle?: string;
   events: RemoteEventEnvelope[];
   commands: RemoteCommandRecord[];
   cursor: number;
   cursorMeta: SessionCursorMeta;
   fetchedAt: number;
+  prepared?: { turn: string | null; transcript: ReturnType<typeof foldRemoteEvents> };
 }
 
+export const REMOTE_PRELOAD_LIMIT = 3;
 const MAX_PRELOAD_ENTRIES = 16;
 const sessionEventCache = new Map<string, CachedRemoteSessionEntry>();
-const preloadFreshness = new Map<string, PreloadFreshnessEntry>();
-const inFlightKeys = new Set<string>();
-let activePreloadAbort: AbortController | null = null;
 let cacheEpoch = 0;
 
 export function getRemotePreloadCacheEpoch(): number {
@@ -50,10 +47,8 @@ export function remoteSessionCacheKey(runnerId: string, hubSessionId: string): s
   return `${runnerId}::${hubSessionId}`;
 }
 
-function coreSessionKeyToCacheKey(sessionKey: string): string {
-  const slash = sessionKey.indexOf('/');
-  if (slash <= 0) return sessionKey;
-  return remoteSessionCacheKey(sessionKey.slice(0, slash), sessionKey.slice(slash + 1));
+export function peekRemoteSession(target: ActiveRemoteTarget) {
+  return sessionEventCache.get(remoteSessionCacheKey(target.runnerId, target.hubSessionId));
 }
 
 export function getCachedRemoteSessionEvents(
@@ -75,6 +70,7 @@ export function setCachedRemoteSessionEvents(
   cursor: number,
   options?: {
     commands?: RemoteCommandRecord[];
+    direct?: boolean;
     cursorMeta?: Partial<SessionCursorMeta>;
     /** Preserve HTTP-verified `cursorMeta.cursor` when updating cache from live SSE frames. */
     preserveHttpCursor?: boolean;
@@ -94,8 +90,21 @@ export function setCachedRemoteSessionEvents(
         : prev?.cursorMeta.replayEpoch,
   };
   const nextCommands = options?.commands ?? prev?.commands ?? [];
+  let promptTitle = prev?.promptTitle;
+  if (!promptTitle) {
+    const launch = nextCommands.find(record => record.command.command?.action === 'connect' &&
+      record.command.command.initial_prompt && record.receipt?.status === 'accepted')?.command.command;
+    promptTitle = promptTitleFromEvents(events) ||
+      (launch?.action === 'connect' ? firstPromptTitle(launch.initial_prompt?.text ?? '') : undefined);
+  }
+  const incremental = prev?.events.length && events[prev.events.length - 1] === prev.events.at(-1);
+  const retries = collectTurnRetries(incremental ? events.slice(prev.events.length) : events, hubSessionId,
+    prev?.direct || options?.direct || prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch ? prev?.retries : undefined);
   sessionEventCache.delete(key);
   sessionEventCache.set(key, {
+    direct: options?.direct ?? prev?.direct,
+    retries,
+    promptTitle,
     events,
     commands: nextCommands,
     cursor,
@@ -109,106 +118,135 @@ export function setCachedRemoteSessionEvents(
   }
 }
 
-export function cancelInFlightRemotePreloads(): void {
-  if (activePreloadAbort) {
-    activePreloadAbort.abort();
-    activePreloadAbort = null;
-  }
-}
-
 export function clearCachedRemoteSessionEvents(): void {
   cacheEpoch += 1;
-  cancelInFlightRemotePreloads();
   sessionEventCache.clear();
-  preloadFreshness.clear();
-  inFlightKeys.clear();
+  clearPromptImages();
 }
 
-/**
- * Background-preloads up to `SESSION_PRELOAD_LIMIT` (10) recent bound sessions via
- * `@xiaoran7/agenthub-remote-core/cache`'s `runRecentSessionPreloadBatch`.
- */
-export function warmRecentRemoteSessions(
-  sessions: ReadonlyArray<RemoteSessionInfo>,
-  activeKey?: string | null,
-  runners: ReadonlyArray<RemoteRunnerInfo> = [],
-): void {
-  const coreSessions: RemoteSession[] = sessions
-    .filter((s) => s.online)
-    .map((s) => ({
-      runner_id: s.runnerId,
-      online: s.online,
-      provider: s.agent,
-      binding: {
-        hub_session_id: s.hubSessionId,
-        provider_session_id: s.providerSessionId ?? s.hubSessionId,
-        workspace_path: s.workspacePath,
-        host_generation: s.hostGeneration,
-        control_connected: s.controlConnected,
-        execution_state: s.executionState,
-        current_turn_id: s.currentTurnId ?? null,
-      },
-    }));
-  if (coreSessions.length === 0) return;
-
+function recentSessions(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
   const discovered = new Map<string, DiscoveryCandidate>();
-  for (const runner of runners) {
-    for (const c of runner.candidates) {
-      discovered.set(`${runner.id}/${c.providerSessionId}`, {
-        provider_session_id: c.providerSessionId,
-        workspace_path: c.workspacePath,
-        title: c.title,
-        provider: c.provider,
-        model: c.model,
-        total_tokens: c.totalTokens,
-        execution_state: c.executionState,
-        last_activity_at_ms: c.lastActivityAtMs,
-      });
+  const bound: RemoteSession[] = [];
+  for (const session of sessions) {
+    if (!session.online || !session.providerSessionId ||
+        (active?.runnerId === session.runnerId && active.hubSessionId === session.hubSessionId)) continue;
+    discovered.set(`${session.runnerId}/${session.providerSessionId}`, {
+      provider_session_id: session.providerSessionId, workspace_path: session.workspacePath,
+      title: session.title, last_activity_at_ms: session.lastActivityAtMs,
+    });
+    bound.push({
+      runner_id: session.runnerId, online: session.online, provider: session.agent,
+      binding: {
+        hub_session_id: session.hubSessionId, provider_session_id: session.providerSessionId,
+        workspace_path: session.workspacePath, host_generation: session.hostGeneration,
+        control_connected: session.controlConnected, execution_state: session.executionState,
+        current_turn_id: session.currentTurnId ?? null,
+      },
+    });
+  }
+  return selectRecentPreloadSessions(bound, discovered, REMOTE_PRELOAD_LIMIT).map(session => {
+    const { binding, runner_id: runnerId } = session;
+    const candidate = discovered.get(`${runnerId}/${binding.provider_session_id}`);
+    return {
+      runnerId, hubSessionId: binding.hub_session_id,
+      turn: binding.current_turn_id ?? null,
+      live: isAnyLiveExecutionState(binding.execution_state),
+      fingerprint: buildSessionPreloadFingerprint(session, candidate),
+    };
+  });
+}
+
+type WarmSession = ReturnType<typeof recentSessions>[number] & {
+  request?: AbortController;
+  reconcile?: ReturnType<typeof setTimeout>;
+  refreshPending?: boolean;
+};
+
+export function createRemotePreloader(source: HistorySource) {
+  const targets = new Map<string, WarmSession>();
+
+  function load(target: WarmSession) {
+    if (target.request) {
+      target.refreshPending = true;
+      return;
+    }
+    const epoch = cacheEpoch;
+    const request = new AbortController();
+    target.request = request;
+    void scheduleBackgroundTask(async () => {
+      const cached = peekRemoteSession(target) ?? null;
+      const result = await readRemoteHistory(target, cached, request.signal, source);
+      if (!result || request.signal.aborted || epoch !== cacheEpoch) return;
+      const live = peekRemoteSession(target)?.events ?? [];
+      const events = mergeHistoryWithLiveEvents(result.events, result.cursorMeta.cursor, cached, live,
+        result.detail, result.truncatedReset || result.direct);
+      if (shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct)) return;
+      setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
+        Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
+      const entry = peekRemoteSession(target)!;
+      entry.prepared = {
+        turn: target.turn,
+        transcript: foldRemoteEvents(events, target.hubSessionId, entry.commands, target.turn, entry.retries),
+      };
+      const transcript = entry.prepared.transcript;
+      transcript.items = restorePromptImages(transcript.items, target.runnerId, target.hubSessionId, entry.commands);
+    }, request.signal).catch(() => {
+      target.fingerprint = '';
+    }).finally(() => {
+      target.request = undefined;
+      if (target.refreshPending && !request.signal.aborted && epoch === cacheEpoch) {
+        target.refreshPending = false;
+        load(target);
+      }
+    });
+  }
+
+  function update(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
+    const discovered = new Set(source().runners.filter(runner => runner.hasFullDiscovery).map(runner => runner.id));
+    const recent = recentSessions(sessions.filter(item => item.lastActivityAtMs || discovered.has(item.runnerId)), active);
+    const next = new Set(recent.map(item => remoteSessionCacheKey(item.runnerId, item.hubSessionId)));
+    for (const [key, target] of targets) {
+      if (next.has(key)) continue;
+      target.request?.abort();
+      clearTimeout(target.reconcile);
+      targets.delete(key);
+    }
+    for (const item of recent) {
+      const key = remoteSessionCacheKey(item.runnerId, item.hubSessionId);
+      const prev = targets.get(key);
+      const cached = peekRemoteSession(item);
+      const changed = prev?.fingerprint !== item.fingerprint;
+      const target: WarmSession = prev ? Object.assign(prev, item) : item;
+      targets.set(key, target);
+      const stale = !cached || Date.now() - cached.fetchedAt >= SESSION_PRELOAD_TTL_MS || !hasTranscriptContent(cached.events);
+      if (changed || (!target.request && stale)) load(target);
     }
   }
 
-  cancelInFlightRemotePreloads();
-  const abort = new AbortController();
-  activePreloadAbort = abort;
-  const startEpoch = cacheEpoch;
-  const activeCoreKey = activeKey ? activeKey.replace('::', '/') : '';
+  function accept(frames: readonly StreamFrame[]) {
+    for (const target of targets.values()) {
+      if (!target.live) continue;
+      const { runnerId, hubSessionId } = target;
+      const batch = parseDirectSseBatch(frames, runnerId, hubSessionId);
+      if (!batch.relevant) continue;
+      const incoming = batch.events.filter(event => isRemoteFrameForSession(event, target));
+      if (incoming.length) {
+        const cached = peekRemoteSession(target);
+        const next = mergeStreamFrames(cached, cached?.events ?? [], incoming);
+        if (next !== cached?.events) {
+          setCachedRemoteSessionEvents(runnerId, hubSessionId, next, next.at(-1)?.cursor ?? 0, { preserveHttpCursor: true });
+        }
+      }
+      if (batch.needsDetailReconcile) {
+        clearTimeout(target.reconcile);
+        target.reconcile = setTimeout(() => load(target), 120);
+      }
+    }
+  }
 
-  void runRecentSessionPreloadBatch({
-    sessions: coreSessions,
-    discovered,
-    requestWithIdentity: requestRemoteV3Json,
-    getSelectedKey: () => activeCoreKey,
-    getExistingEvents: (sessionKey) => {
-      const hit = sessionEventCache.get(coreSessionKeyToCacheKey(sessionKey));
-      return hit ? (hit.events as unknown as RemoteEvent[]) : undefined;
-    },
-    getExistingCursorMeta: (sessionKey) =>
-      sessionEventCache.get(coreSessionKeyToCacheKey(sessionKey))?.cursorMeta,
-    freshness: preloadFreshness,
-    inFlight: inFlightKeys,
-    signal: abort.signal,
-    limit: SESSION_PRELOAD_LIMIT,
-    concurrency: SESSION_PRELOAD_CONCURRENCY,
-    ttlMs: SESSION_PRELOAD_TTL_MS,
-    onLoaded: (result) => {
-      if (cacheEpoch !== startEpoch || abort.signal.aborted) return;
-      const trimmed = trimSupersededEvents(result.events);
-      const maxCur = Math.max(
-        result.cursorMeta.cursor,
-        ...trimmed.map((e) => e.cursor || 0),
-      );
-      setCachedRemoteSessionEvents(
-        result.runnerId,
-        result.hubSessionId,
-        trimmed as unknown as RemoteEventEnvelope[],
-        maxCur,
-        {
-          commands: result.detail.commands ?? [],
-          cursorMeta: result.cursorMeta,
-        },
-      );
-    },
-  }).catch(() => {
-    /* silent best-effort background preload */
-  });
+  function resync() {
+    for (const target of targets.values()) if (target.live) load(target);
+  }
+
+  return { update, accept, resync, clear: () => update([], null) };
 }

@@ -419,7 +419,9 @@ export class LocalOsmatRunnerDirectClient {
       ? (cloudBody.runners as Array<Record<string, unknown>>).map((r) => ({ ...r }))
       : [];
     const baseSessions = cloudOk && Array.isArray(cloudBody.sessions)
-      ? (cloudBody.sessions as Array<Record<string, unknown>>).map((s) => ({ ...s }))
+      ? (cloudBody.sessions as Array<Record<string, unknown>>).map(session => ({
+          ...session, gateway_history: session.runner_id === live.runnerId,
+        }))
       : [];
 
     const existingRunnerIdx = baseRunners.findIndex((r) => String(r.runner_id ?? r.id ?? '') === live.runnerId);
@@ -486,7 +488,7 @@ export class LocalOsmatRunnerDirectClient {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
-        cursor: Math.max(cloudCursor, live.cursor),
+        cursor: cloudCursor,
         runners: baseRunners,
         sessions: dedupedBaseSessions,
       },
@@ -639,27 +641,23 @@ export class LocalOsmatRunnerDirectClient {
     let matchedBinding: Record<string, unknown> | null = null;
     let liveCursor = 1;
 
-    if (!providerSessionId || !provider) {
-      const light = await this.fetchLocalSnapshotLight();
-      if (light) {
-        liveCursor = Math.max(1, light.cursor);
-        matchedBinding = light.sessions.find((s) => String(s.hub_session_id ?? '') === cleanHub) ?? null;
-        if (matchedBinding) {
-          if (!providerSessionId && typeof matchedBinding.provider_session_id === 'string') {
-            providerSessionId = matchedBinding.provider_session_id.trim();
-          }
-          if (!provider) provider = inferProviderFromBinding(matchedBinding);
-        }
+    const light = await this.fetchLocalSnapshotLight();
+    if (light) {
+      liveCursor = Math.max(1, light.cursor);
+      matchedBinding = light.sessions.find((session) => session.hub_session_id === cleanHub) ?? null;
+      if (matchedBinding) {
+        if (typeof matchedBinding.provider_session_id === 'string') providerSessionId = matchedBinding.provider_session_id.trim();
+        if (!provider) provider = inferProviderFromBinding(matchedBinding);
       }
-      if (!providerSessionId) {
-        const live = await this.fetchLiveSnapshot();
-        if (live) {
-          liveCursor = Math.max(1, live.cursor);
-          const cand = live.candidates.find((c) => String(c.provider_session_id ?? '') === cleanHub);
-          if (cand) {
-            providerSessionId = String(cand.provider_session_id ?? '').trim();
-            if (!provider && typeof cand.provider === 'string') provider = cand.provider.trim();
-          }
+    }
+    if (!providerSessionId) {
+      const live = await this.fetchLiveSnapshot();
+      if (live) {
+        liveCursor = Math.max(1, live.cursor);
+        const cand = live.candidates.find((candidate) => candidate.provider_session_id === cleanHub);
+        if (cand) {
+          providerSessionId = cleanHub;
+          if (!provider && typeof cand.provider === 'string') provider = cand.provider.trim();
         }
       }
     }

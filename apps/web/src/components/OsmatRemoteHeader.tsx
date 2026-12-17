@@ -8,6 +8,7 @@ import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
+import { reconnectLabel } from '../lib/remoteTurnRetry';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -163,6 +164,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   };
 
   const isRemoteRunning = isRemoteSessionRunning(remoteSession);
+  const reconnecting = isRemoteRunning && agentHub && reconnectLabel(agentHub, isEn);
   const remoteHostName = remoteSession
     ? (agentHub?.activeRunner?.deviceName ||
       agentHub?.runners.find((r) => r.id === remoteSession.runnerId)?.deviceName ||
@@ -234,8 +236,8 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                   {isRemoteRunning ? (
                     <>
                       {!isMobile ? <span className="header-remote-sep" aria-hidden="true">·</span> : null}
-                      <span className="header-remote-state osmat-text-shimmer is-inline">
-                        {isEn ? 'Working' : '正在工作'}
+                      <span className={reconnecting ? 'header-remote-state' : 'header-remote-state osmat-text-shimmer is-inline'}>
+                        {reconnecting ? (isEn ? 'Waiting for connection' : '等待连接') : (isEn ? 'Working' : '正在工作')}
                       </span>
                     </>
                   ) : !remoteSession.online ? (

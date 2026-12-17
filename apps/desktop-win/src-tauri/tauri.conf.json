@@ -1,6 +1,6 @@
 {
   "productName": "Osmat",
-  "version": "2.9.0",
+  "version": "2.9.2",
   "identifier": "dev.tanner.osmat.desktop",
   "build": {
     "beforeBuildCommand": "npm run build:hub",

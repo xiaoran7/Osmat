@@ -13,7 +13,7 @@ import {
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { ComposerEffortButton } from './ComposerEffortOptions';
 import { ComposerEffortPopover } from './ComposerToolsPopovers';
-import { IconCheck, IconChevronDown, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, IconSpark } from './Icons';
+import { IconCheck, IconChevronDown, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, IconSpark, IconStop } from './Icons';
 import { ComposerPermissionButton } from './ComposerToolbar';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { COMPOSER_PERMISSIONS, type ComposerPermission } from '../lib/composerPermissions';
@@ -328,6 +328,7 @@ export function AgentHubComposerPopover({
   permissionMode,
   onUploadImages,
   onUploadFiles,
+  onStop,
   onOpenSlash,
   onSelectPermission,
   onClose,
@@ -339,6 +340,7 @@ export function AgentHubComposerPopover({
   permissionMode: ComposerPermission;
   onUploadImages: () => void;
   onUploadFiles: () => void;
+  onStop?: () => void;
   onOpenSlash: () => void;
   onSelectPermission: (next: ComposerPermission) => void;
   onClose: () => void;
@@ -368,6 +370,10 @@ export function AgentHubComposerPopover({
           <IconSlash size={14} />
           <span>{isEn ? 'Native slash commands (/)' : '原生斜杠命令 (/)'}</span>
         </button>
+        {onStop && <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={() => { onClose(); onStop(); }}>
+          <IconStop size={14} />
+          <span>{isEn ? 'Stop current task' : '停止当前任务'}</span>
+        </button>}
       </div>
     ) : (
       <div

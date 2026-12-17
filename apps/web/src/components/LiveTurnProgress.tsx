@@ -5,6 +5,7 @@
  */
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
+import { IconChevronRight, IconTerminal } from './Icons';
 import '../styles/live-progress.css';
 import {
   collectCurrentTurnTools,
@@ -15,6 +16,7 @@ import {
   formatCompactToolDetail,
   formatElapsedCompact,
   humanizeToolStatusLabel,
+  isCommandPreview,
   looksLikeBackgroundTaskOutput,
   resolveLiveActivityLabel,
   shouldShowLowerLiveShimmer,
@@ -169,15 +171,16 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
     () => (isolateEmptyTurn ? { isolateEmptyTurn: true } : undefined),
     [isolateEmptyTurn],
   );
-  const effectiveExecuting = isTurnExecuting && !awaitingPromptDelivery;
+  const inFlight = isTurnExecuting && !awaitingPromptDelivery;
+  const effectiveExecuting = inFlight && !retryingText;
   const planSteps = useMemo(() => {
     const raw = extractLivePlanSteps(items, eventPlanSteps, effectiveExecuting, turnScopeOpts);
     if (effectiveExecuting) return raw;
     return raw.map((s) => (s.status === 'in_progress' ? { ...s, status: 'pending' as const } : s));
   }, [eventPlanSteps, effectiveExecuting, items, turnScopeOpts]);
   const runningTasks = useMemo(
-    () => extractActiveTurnRunningBackgroundTasks(items, effectiveExecuting),
-    [effectiveExecuting, items],
+    () => extractActiveTurnRunningBackgroundTasks(items, inFlight),
+    [inFlight, items],
   );
   const currentTurnTools = useMemo(
     () => collectCurrentTurnTools(items, turnScopeOpts),
@@ -191,38 +194,39 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
       ),
     [currentTurnTools],
   );
-  const showShimmer = effectiveExecuting && !hasPendingInterventions && (!isStreamingAssistant || hasRunningFg);
+  const showShimmer = inFlight && !hasPendingInterventions;
   const resolvedLabel = useMemo(
-    () => resolveLiveActivityLabel(items, retryingText, turnScopeOpts),
-    [items, retryingText, turnScopeOpts],
+    () => resolveLiveActivityLabel(items, null, turnScopeOpts),
+    [items, turnScopeOpts],
   );
   const turnKeyNorm = _activeTurnKey ?? '';
-  const localizedResolvedLabel = humanizeToolStatusLabel(resolvedLabel, isEn);
-  const rawStatusLabel =
-    !retryingText && (resolvedLabel === 'Thinking' || resolvedLabel === 'Working') && fallbackLabel
-      ? fallbackLabel
-      : localizedResolvedLabel;
-  const statusLabel = useStabilizedStatusLabel(rawStatusLabel, effectiveExecuting && !retryingText, turnKeyNorm);
-  const elapsedLabel = useRealElapsedLabel(startedAtMs, effectiveExecuting);
+  const currentCommand = currentTurnTools.findLast(item => item.status === 'running' && !item.background);
+  const command = currentCommand && formatCompactToolDetail(currentCommand);
+  const localizedResolvedLabel = command && resolvedLabel.startsWith('Running ') && isCommandPreview(resolvedLabel.slice(8), command)
+    ? (isEn ? 'Running command' : '正在执行命令') : humanizeToolStatusLabel(resolvedLabel, isEn);
+  const rawStatusLabel = !hasRunningFg && isStreamingAssistant
+    ? (isEn ? 'Writing a reply' : '正在回复')
+    : (resolvedLabel === 'Thinking' || resolvedLabel === 'Working') && fallbackLabel
+      ? fallbackLabel : localizedResolvedLabel;
+  const statusLabel = useStabilizedStatusLabel(rawStatusLabel, effectiveExecuting, turnKeyNorm);
+  const elapsedLabel = useRealElapsedLabel(startedAtMs, effectiveExecuting && !hasPendingInterventions);
   const hasBg = runningTasks.length > 0;
-  const lowerShimmerEnabled = shouldShowLowerLiveShimmer(hasBg);
+  const lowerShimmerEnabled = !retryingText && shouldShowLowerLiveShimmer(hasBg);
 
   if (planSteps.length === 0 && runningTasks.length === 0 && !showShimmer) {
     return null;
   }
 
   const completedSteps = planSteps.filter((s) => s.status === 'completed').length;
-  const rawBgLabel =
-    runningTasks.length === 1
-      ? formatCleanBgTaskTitle(runningTasks[0]!, isEn)
-      : (isEn ? `${runningTasks.length} tasks running` : `${runningTasks.length} 个后台任务运行中`);
-  const bgLabel = `${isEn ? 'Background · ' : '后台 · '}${rawBgLabel}`;
-  const bgHasExpandableDetails =
-    runningTasks.length > 1 ||
-    runningTasks.some((t) => {
-      const detail = formatCompactToolDetail(t);
-      return Boolean(detail && detail !== formatCleanBgTaskTitle(t, isEn));
-    });
+  const tasks = runningTasks.map(task => ({
+    id: task.id, title: formatCleanBgTaskTitle(task, isEn), detail: formatCompactToolDetail(task),
+  }));
+  const commandLabel = isEn ? 'Command' : '命令';
+  const bgLabel = tasks.length !== 1
+    ? (isEn ? `${tasks.length} background tasks running` : `${tasks.length} 个后台任务运行中`)
+    : tasks[0]!.title === commandLabel ? (isEn ? 'Running command in background' : '正在后台执行命令')
+      : `${isEn ? 'Background · ' : '后台 · '}${tasks[0]!.title}`;
+  const bgHasExpandableDetails = tasks.length > 1 || Boolean(tasks[0]?.detail);
   // Mirror AgentHub RemoteLiveProgress: suppress duplicate lower shimmer when only background tasks are active.
   const showLowerRow = showShimmer && (!hasBg || Boolean(retryingText) || hasRunningFg);
 
@@ -256,7 +260,7 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
             >
               <span className="remote-text-shimmer">{bgLabel}</span>
               <span className={`remote-bg-tasks-chevron${tasksOpen ? ' is-open' : ''}`} aria-hidden="true">
-                ›
+                <IconChevronRight size={14} />
               </span>
             </button>
           ) : (
@@ -266,16 +270,16 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
           )}
           {bgHasExpandableDetails && tasksOpen ? (
             <div className="remote-bg-tasks-list">
-              {runningTasks.map((task) => {
-                const title = formatCleanBgTaskTitle(task, isEn);
-                const detail = formatCompactToolDetail(task);
-                return (
-                  <div key={task.id} className="remote-bg-task-item">
-                    <span className="remote-bg-task-title">{title}</span>
-                    {detail && detail !== title ? <code className="remote-bg-task-cmd">{detail}</code> : null}
+              {tasks.map(({ id, title, detail }) => (
+                <div key={id} className="remote-bg-task-item">
+                  <IconTerminal size={14} />
+                  <div>
+                    {tasks.length > 1 && (!detail || title !== commandLabel) &&
+                      <span className="remote-bg-task-title">{title}</span>}
+                    {detail && <code className="remote-bg-task-cmd" tabIndex={0}>{detail}</code>}
                   </div>
-                );
-              })}
+                </div>
+              ))}
             </div>
           ) : null}
         </div>
@@ -284,10 +288,9 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
       {showLowerRow ? (
         <div className="remote-turn-shimmer-row" role="status" aria-live="polite">
           <div className="remote-live-action-inline">
-            <span
-              className={`${lowerShimmerEnabled ? 'remote-text-shimmer' : 'remote-live-status-plain'}${retryingText ? ' is-warn' : ''}`}
-            >
-              {statusLabel}
+            <span className="turn-progress-indicator" aria-hidden="true" />
+            <span className={lowerShimmerEnabled ? 'remote-text-shimmer' : 'remote-live-status-plain'}>
+              {retryingText || statusLabel}
             </span>
             {elapsedLabel ? (
               <span className="remote-live-elapsed tabular" aria-label={isEn ? `Elapsed ${elapsedLabel}` : `已耗时 ${elapsedLabel}`}>

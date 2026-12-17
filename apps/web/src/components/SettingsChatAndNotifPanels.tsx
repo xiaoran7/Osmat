@@ -309,11 +309,11 @@ export function SettingsChatPanel({
         <SettingsFieldRow title={t.rowRunningSend} detail={t.rowRunningSendDetail}>
           <SegmentedControl<RunningSendMode>
             ariaLabel={t.rowRunningSend}
-            value={prefs.chat.runningSend === 'queue' ? 'queue' : 'steer'}
+            value={prefs.chat.runningSend}
             onChange={(v) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, runningSend: v } }))}
             options={[
-              { value: 'steer', label: t.sendSteer },
               { value: 'queue', label: t.sendQueue },
+              { value: 'steer', label: t.sendSteer },
             ]}
           />
         </SettingsFieldRow>

@@ -11,19 +11,6 @@
   font-size: 0.8125rem;
   line-height: 1.5;
 }
-.remote-timeline-bottom-cushion {
-  flex: 0 0 auto;
-  width: 100%;
-  height: var(--chat-rest-cushion, 84px);
-  pointer-events: none;
-  overflow-anchor: none;
-}
-
-@media (max-width: 700px) {
-  .remote-timeline-bottom-cushion {
-    height: var(--chat-rest-cushion, 72px);
-  }
-}
 
 .remote-live-progress {
   width: 100%;
@@ -148,6 +135,7 @@
   appearance: none;
   border: 0;
   background: transparent;
+  min-height: 36px;
   padding: 4px 2px;
   display: inline-flex;
   align-items: center;
@@ -169,7 +157,7 @@
 }
 
 .remote-bg-tasks-chevron {
-  display: inline-block;
+  display: inline-flex;
   font-size: 14px;
   line-height: 1;
   color: var(--remote-muted);
@@ -183,35 +171,55 @@
 .remote-bg-tasks-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-left: 11px;
-  border-left: 1.5px solid var(--remote-line-strong);
+  gap: 4px;
+  padding: 6px 12px;
+  background: var(--remote-surface);
+  border: 1px solid var(--remote-line);
+  border-radius: 12px;
 }
 
 .remote-bg-task-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12.5px;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 9px;
+  color: var(--remote-secondary);
+  font-size: 0.84375rem;
+  line-height: 1.6;
 }
 
 .remote-bg-task-title {
-  color: var(--remote-secondary);
+  display: block;
+  overflow-wrap: anywhere;
   font-weight: 500;
 }
 
 .remote-bg-task-cmd {
+  display: block;
   font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--remote-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 0.8125rem;
+  white-space: pre;
+  overflow: auto;
+  max-height: 8lh;
+  padding-block: 4px;
 }
 
 .remote-turn-shimmer-row {
   padding-block: 4px;
 }
+.turn-progress-indicator {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid color-mix(in oklab, var(--cds-clay) 24%, transparent);
+  border-top-color: var(--cds-clay-ink);
+  border-right-color: var(--cds-clay-ink);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .turn-progress-indicator { animation: turn-progress-spin 1s linear infinite; }
+}
+@keyframes turn-progress-spin { to { transform: rotate(1turn); } }
 
 .remote-live-action-inline {
   display: inline-flex;
@@ -265,10 +273,6 @@
   color: var(--cds-text-muted, var(--remote-muted));
 }
 
-.remote-live-status-plain.is-warn {
-  color: #d97706;
-}
-
 /* Keep bare inline Text Shimmer legible when floating directly over Osma dark moonlight wallpaper */
 :root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-text-shimmer,
 :root[data-backdrop-kind="default"]:not([data-theme="dark"]) .cds-thinking .remote-text-shimmer {
@@ -287,17 +291,6 @@
 :root[data-backdrop-kind="default"]:not([data-theme="dark"]) .cds-thinking-toggle,
 :root[data-backdrop-kind="default"]:not([data-theme="dark"]) .cds-thinking-chevron {
   color: rgba(232, 240, 236, 0.84);
-}
-
-.remote-text-shimmer.is-warn {
-  background-image: linear-gradient(
-    90deg,
-    rgba(217, 119, 6, 0.72) 0%,
-    rgba(217, 119, 6, 0.72) 40%,
-    #f59e0b 50%,
-    rgba(217, 119, 6, 0.72) 60%,
-    rgba(217, 119, 6, 0.72) 100%
-  ) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -66,7 +66,7 @@ export function formatCompactToolDetail(item: LiveToolSnapshot): string | null {
           : typeof parsed.command === 'string' ? parsed.command.trim()
             : typeof parsed.cmd === 'string' ? parsed.cmd.trim()
               : '';
-      if (cmd) return cmd.length > 140 ? `${cmd.slice(0, 140)}…` : cmd;
+      if (cmd) return cmd.includes('[local_path_redacted]') ? null : cmd;
       const query =
         typeof parsed.query === 'string' ? parsed.query.trim()
           : typeof parsed.pattern === 'string' ? parsed.pattern.trim()
@@ -89,7 +89,7 @@ export function formatCompactToolDetail(item: LiveToolSnapshot): string | null {
     }
   }
   if (raw.includes('[local_path_redacted]')) return null;
-  return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw;
+  return raw;
 }
 
 export function parsePlanStepsFromParams(params: Record<string, unknown>): PlanStepEntry[] {
@@ -185,8 +185,17 @@ export function formatCleanBgTaskTitle(task: LiveToolSnapshot, isEn: boolean): s
     .replace(/^(?:run_command|command_status|bash|shell|exec|terminal)\s*:\s*/i, '')
     .replace(/^running\s+/i, '')
     .trim();
-  if (cleaned) return cleaned;
+  const detail = formatCompactToolDetail(task);
+  if (detail && isCommandPreview(cleaned, detail)) return isEn ? 'Command' : '命令';
+  if (cleaned && !cleaned.includes('[local_path_redacted]')) return cleaned;
   return isEn ? 'Background task' : '后台任务';
+}
+
+export function isCommandPreview(title: string, command: string): boolean {
+  const compact = title.trim().replace(/\s+/g, ' ').toLowerCase();
+  const prefix = compact.replace(/(?:…|\.\.\.)$/, '').trimEnd();
+  const firstLine = command.trimStart().split(/\r?\n/, 1)[0]!.trim().replace(/\s+/g, ' ').toLowerCase();
+  return Boolean(prefix) && (firstLine === prefix || (prefix !== compact && firstLine.startsWith(prefix)));
 }
 
 const FRIENDLY_TOOL_LABELS: Readonly<Record<string, { zh: string; en: string }>> = {
@@ -199,6 +208,7 @@ const FRIENDLY_TOOL_LABELS: Readonly<Record<string, { zh: string; en: string }>>
   termux_exec: { zh: '正在运行终端命令', en: 'Running terminal command' },
   bash: { zh: '正在运行命令', en: 'Running command' },
   run_command: { zh: '正在执行命令', en: 'Running command' },
+  command: { zh: '正在执行命令', en: 'Running command' },
   node_repl: { zh: '正在运行 JavaScript', en: 'Running JavaScript' },
   web_search: { zh: '正在检索网页信息', en: 'Searching the web' },
   web_fetch: { zh: '正在读取网页内容', en: 'Reading web page' },

@@ -344,15 +344,20 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
   flex-wrap: wrap;
 }
+.ah-queued-actions .remote-card-mini-copy { min-height: 40px; min-width: 40px; justify-content: center; font-size: 13px; }
 .ah-composer-attachments {
   display: flex;
-  flex-wrap: wrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
   gap: 6px;
 }
 .ah-composer-attach-chip {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   max-width: 200px;
@@ -368,6 +373,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ah-composer-attach-chip .remote-search-clear { width: 40px; height: 40px; flex: none; }
 .ah-composer-popover {
   position: fixed;
   min-width: 196px;

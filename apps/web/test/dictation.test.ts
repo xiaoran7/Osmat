@@ -25,7 +25,10 @@ function browserVoice() {
   return { session, recognizer, notify };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe('composer dictation', () => {
   it('uses the first matching regional preference and keeps script information', () => {
@@ -119,5 +122,30 @@ describe('composer dictation', () => {
     expect(invoke).toHaveBeenCalledWith('osmat_finish_dictation', { id, cancel: true });
     host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id, phase: 'final', text: 'late' } }));
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each(['empty', 'timeout', 'cancel', 'normal', 'denied'])('finishes native dictation once on %s', outcome => {
+    vi.useFakeTimers();
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const host = Object.assign(new EventTarget(), { __TAURI_INTERNALS__: { invoke } });
+    vi.stubGlobal('window', host);
+    const notify = vi.fn();
+    const session = startDictation('zh-CN', notify);
+    const { id } = invoke.mock.calls[0]![1];
+    const send = (phase: string, text: string) =>
+      host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id, phase, text } }));
+    send('partial', '语音草稿');
+    session.stop();
+    if (outcome === 'cancel') session.cancel();
+    if (outcome === 'empty') send('final', '');
+    if (outcome === 'normal') send('final', '修正后的草稿');
+    if (outcome === 'denied') send('error', 'not-allowed');
+    vi.advanceTimersByTime(7000);
+    send('final', '迟到的内容');
+    expect(notify).toHaveBeenCalledTimes(outcome === 'cancel' ? 1 : 2);
+    if (outcome === 'cancel') return;
+    expect(notify.mock.lastCall?.[0]).toMatchObject(outcome === 'denied'
+      ? { phase: 'error', text: 'not-allowed' }
+      : { phase: 'final', text: outcome === 'normal' ? '修正后的草稿' : '语音草稿' });
   });
 });

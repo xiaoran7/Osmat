@@ -3,6 +3,13 @@
    WCAG AA >= 4.5:1 verified across Light & Dark surfaces. Author: Tanner
    ========================================================================== */
 
+:root[data-osmat-floating] {
+  --safe-top: 0px;
+  --safe-bottom: 0px;
+  --safe-left: 0px;
+  --safe-right: 0px;
+}
+
 :root {
   color-scheme: light dark;
   interpolate-size: allow-keywords;

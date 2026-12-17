@@ -1,7 +1,24 @@
-import type { RemoteCommandRecord, RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
+import type { MessageImage, RemoteCommandRecord, RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import type { RemoteTranscriptItem } from './agenthubRemoteFold';
 
+export function commandPrompt(record: RemoteCommandRecord) {
+  const action = record.command?.command;
+  return action?.action === 'send_prompt' ? action : action?.action === 'connect' ? action.initial_prompt : undefined;
+}
+
+export function sameTranscriptImages(left?: MessageImage[], right?: MessageImage[]): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.length === right.length && left.every((image, index) => {
+    const other = right[index]!;
+    return image.media_type === other.media_type && image.data === other.data && image.name === other.name;
+  });
+}
+
 export function replayUserSlots(commands: readonly RemoteCommandRecord[]) {
+  const originalsById = new Set(commands.filter(({ command, receipt }) => receipt?.status === 'accepted' &&
+    (command.command?.action === 'connect' || (command.command?.action === 'send_prompt' && !('expected_turn_id' in command.command))))
+    .map(({ command }) => command.client_cmd_id));
   const followUps = new Set(commands.filter(({ command }) =>
     command?.command?.action === 'send_prompt' && 'expected_turn_id' in command.command,
   ).map(({ command }) => command.client_cmd_id));
@@ -13,7 +30,7 @@ export function replayUserSlots(commands: readonly RemoteCommandRecord[]) {
     if (seen !== undefined) return matches(seen) ? seen : position;
     const first = originals.get(turn);
     const alias = `user:${turn}`;
-    const synthetic = item.id === alias || item.id.endsWith(`::${alias}`);
+    const synthetic = item.id === alias || item.id.endsWith(`::${alias}`) || originalsById.has(item.id);
     const original = !followUps.has(item.id);
     const slot = original && first && (synthetic || first.synthetic) && matches(first.position) ? first.position : position;
     messages.set(key, slot);

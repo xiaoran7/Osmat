@@ -8,8 +8,8 @@
  * - Local file attachment reader & Welcome <-> Session draft scope synchronizer
  * Author: Tanner
  */
-import { useMemo } from 'react';
-import type { WireImageAttachment } from '@osmat/protocol';
+import { useMemo, useState } from 'react';
+import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES, type WireImageAttachment } from '@osmat/protocol';
 import type { ComposerImageAttachment, OsmatProductStore, PendingRuntimeApproval, QueuedFollowUpItem, QuotedSnippet } from '../types/product';
 import { useI18n } from '../i18n/messages';
 import { isCodexGoalCommand } from '../lib/agentSlashCommands';
@@ -48,8 +48,6 @@ export function prepareRemoteFirstMessage(
 const TEXT_ATTACHMENT_EXT_RE =
   /\.(txt|md|markdown|json|yaml|yml|toml|ini|cfg|conf|env|csv|tsv|log|xml|html|htm|css|scss|less|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|kts|c|h|cc|cpp|hpp|cs|php|sql|sh|bash|zsh|ps1|bat|cmd|dockerfile|makefile|gitignore|swift|dart|vue|svelte|graphql|proto)$/i;
 const MAX_TEXT_ATTACHMENT_CHARS = 48_000;
-const MAX_IMAGE_ATTACHMENTS = 4;
-const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = new Set<WireImageAttachment['mediaType']>(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export function isTextAttachment(file: File): boolean {
@@ -81,22 +79,25 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 export async function readImageFilesAsAttachments(
   fileList: FileList | File[],
-  existingCount = 0,
+  existingBytes = 0,
+  remote = false,
 ): Promise<{ images: ComposerImageAttachment[]; rejected: Array<{ name: string; reason: string }> }> {
   const images: ComposerImageAttachment[] = [];
   const rejected: Array<{ name: string; reason: string }> = [];
-  const remaining = Math.max(0, MAX_IMAGE_ATTACHMENTS - existingCount);
+  let total = existingBytes;
+  const maxBytes = remote ? MAX_REMOTE_COMMAND_BYTES : MAX_IMAGE_TOTAL_BYTES;
   for (const file of Array.from(fileList)) {
     const mediaType = inferImageMediaType(file);
     if (!mediaType) {
       rejected.push({ name: file.name || 'file', reason: 'unsupported_type' });
       continue;
     }
-    if (file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) {
-      rejected.push({ name: file.name || 'image', reason: 'too_large' });
+    if (file.size <= 0 || file.size > (remote ? MAX_REMOTE_ATTACHMENT_BYTES : MAX_IMAGE_FILE_BYTES)) {
+      rejected.push({ name: file.name || 'image', reason: file.size ? 'too_large' : 'empty' });
       continue;
     }
-    if (images.length >= remaining) {
+    const bytes = remote ? 4 * Math.ceil(file.size / 3) : file.size;
+    if (total + bytes > maxBytes) {
       rejected.push({ name: file.name || 'image', reason: 'limit_exceeded' });
       continue;
     }
@@ -113,6 +114,7 @@ export async function readImageFilesAsAttachments(
         dataBase64: bytesToBase64(buf),
         sizeBytes: buf.length,
       });
+      total += bytes;
     } catch {
       rejected.push({ name: file.name || 'image', reason: 'read_failed' });
     }
@@ -162,8 +164,9 @@ export async function attachFilesToComposerQuotes(
   fileList: FileList | File[],
   store: Pick<OsmatProductStore, 'addQuote' | 'pushToast' | 'attachedImages' | 'addImageAttachments'>,
   isEn: boolean,
+  remote = false,
 ): Promise<void> {
-  const items = Array.from(fileList).slice(0, 6);
+  const items = Array.from(fileList);
   if (items.length === 0) return;
   let attachedText = 0;
   let unsupportedCount = 0;
@@ -195,17 +198,21 @@ export async function attachFilesToComposerQuotes(
 
   let attachedImgCount = 0;
   if (imageFiles.length > 0 && store.addImageAttachments) {
-    const res = await readImageFilesAsAttachments(imageFiles, store.attachedImages?.length ?? 0);
+    const existing = store.attachedImages?.reduce((sum, image) => sum + (remote ? image.dataBase64.length : image.sizeBytes), 0);
+    const res = await readImageFilesAsAttachments(imageFiles, existing, remote);
+    const rejected = res.rejected[0];
+    if (rejected) {
+      const limit = rejected.reason === 'too_large' ? (remote ? 6 : 5) : (remote ? 10 : 20);
+      const reason = rejected.reason === 'too_large' ? (isEn ? 'Single image' : '单张图片')
+        : rejected.reason === 'limit_exceeded' ? (remote ? (isEn ? 'Encoded images' : '图片编码后合计') : (isEn ? 'Images' : '图片合计')) : '';
+      store.pushToast(reason
+        ? (isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`)
+        : (isEn ? `Cannot read ${rejected.name}. No images added.` : `无法读取 ${rejected.name}，本次图片未添加`));
+      return;
+    }
     if (res.images.length > 0) {
       store.addImageAttachments(res.images);
       attachedImgCount = res.images.length;
-    }
-    const oversized = res.rejected.filter((r) => r.reason === 'too_large').length;
-    const overLimit = res.rejected.filter((r) => r.reason === 'limit_exceeded').length;
-    if (oversized > 0) {
-      store.pushToast(isEn ? 'Images must be <= 5 MB each.' : '单张图片需不超过 5 MB');
-    } else if (overLimit > 0) {
-      store.pushToast(isEn ? `Up to ${MAX_IMAGE_ATTACHMENTS} images per turn.` : `单轮最多附带 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
     }
   }
 
@@ -338,20 +345,19 @@ export function ComposerQuotesTray({
 export function ComposerQueuedBar({
   queuedPrompt,
   queuedPrompts,
-  isRunning = false,
   onPromoteToSteer,
   onRemoveItem,
   onCancel,
 }: {
   queuedPrompt: string | null;
   queuedPrompts?: ReadonlyArray<QueuedFollowUpItem>;
-  isRunning?: boolean;
-  onPromoteToSteer?: (id: string) => void;
+  onPromoteToSteer?: (id: string) => Promise<void>;
   onRemoveItem?: (id: string) => void;
   onCancel: () => void;
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const [sendingId, setSendingId] = useState('');
   const items: ReadonlyArray<QueuedFollowUpItem> =
     queuedPrompts && queuedPrompts.length > 0
       ? queuedPrompts
@@ -359,6 +365,7 @@ export function ComposerQueuedBar({
         ? [{ id: 'single', sessionId: '', text: queuedPrompt, createdAt: 0 }]
         : [];
   if (items.length === 0) return null;
+  const sending = items.some(item => item.id === sendingId);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: '22dvh', overflowY: 'auto' }}>
       {items.map((item, idx) => (
@@ -377,19 +384,24 @@ export function ComposerQueuedBar({
             ) : null}
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            {onPromoteToSteer && item.id !== 'single' && (!isRunning || !item.images?.length) ? (
+            {onPromoteToSteer && item.id !== 'single' ? (
               <button
                 type="button"
                 className="btn btn-compact btn-subtle"
-                style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
-                onClick={() => onPromoteToSteer(item.id)}
+                style={{ minHeight: 40, padding: '0 10px', fontSize: 13 }}
+                disabled={sending}
+                onClick={() => {
+                  setSendingId(item.id);
+                  void onPromoteToSteer(item.id).finally(() => setSendingId(current => current === item.id ? '' : current));
+                }}
               >
-                {isRunning ? (isEn ? 'Steer now' : '立刻插话') : (isEn ? 'Send now' : '立即发送')}
+                {isEn ? 'Send now' : '立即发送'}
               </button>
             ) : null}
             <button
               type="button"
               className="btn btn-compact"
+              disabled={sending}
               style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
               onClick={() => (onRemoveItem && item.id !== 'single' ? onRemoveItem(item.id) : onCancel())}
             >

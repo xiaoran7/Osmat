@@ -74,7 +74,7 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     expect(html).toContain('aria-label="更多消息操作"');
     expect(html).toMatch(/你好 bro![\s\S]*<footer[\s\S]*用时 2s/);
     const remote = renderToStaticMarkup(createElement(AgentHubMessageCard, {
-      item: { id: 'remote', kind: 'assistant', text: 'Result' }, agent: 'codex', runnerLabel: 'PC', durationMs: 2000,
+      item: { id: 'remote', kind: 'assistant', text: 'Result' }, agent: 'codex', runnerLabel: 'PC', durationMs: 2000, showFooterActions: true,
     }));
     expect(remote).toMatch(/Result[\s\S]*<footer[\s\S]*用时 2s/);
   });
@@ -182,6 +182,42 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     expect(active).toContain('正在核对');
     expect(active.match(/ah-activity-unified-main/g)).toHaveLength(2);
     expect(active.match(/remote-turn-shimmer-row/g)).toHaveLength(1);
+    expect(active).not.toContain('message-footer');
+    const feedback = [
+      { id: 'request', kind: 'user' as const, text: '请检查' },
+      { id: 'note', kind: 'assistant' as const, phase: 'commentary' as const, text: '我先查一下。' },
+    ];
+    const mid = renderHistory({ activeItems: feedback }, 'running');
+    expect(mid).toContain('turn-progress-indicator');
+    expect(mid).not.toContain('message-footer');
+    const answer = { id: 'answer', kind: 'assistant' as const, phase: 'final_answer' as const, text: '检查完成。', durationMs: 3100 };
+    const writing = renderHistory({ activeItems: [...feedback, answer] }, 'running');
+    expect(writing).toContain('正在回复');
+    expect(writing).not.toContain('message-footer');
+    const completed = renderHistory({ activeItems: [...feedback, answer] });
+    expect(completed.match(/message-footer/g)).toHaveLength(1);
+    expect(completed).toContain('用时 3s');
+    expect(completed).not.toContain('turn-progress-indicator');
+    const steered = renderHistory({ activeItems: [
+      { kind: 'user', id: 'initial', turnId: 'one', text: '看下图' },
+      { kind: 'assistant', id: 'interim', turnId: 'one', text: '正在看第一张' },
+      { kind: 'user', id: 'follow-up', turnId: 'one', text: '再看这张' },
+      { ...answer, turnId: 'one' },
+    ] });
+    expect(steered.match(/message-footer/g)).toHaveLength(1);
+    const waiting = renderHistory({ activeItems: feedback }, 'awaiting_permission');
+    expect(waiting).toContain('等待你确认');
+    expect(waiting).not.toContain('message-footer');
+    const withDraft = renderToStaticMarkup(createElement(AgentHubComposer, {
+      session, isEn: false, isMobile: true, isRemoteRunning: true, canSteer: true, cmdBusy: false,
+      promptDraft: '再检查一项', queuedPrompt: '下一轮', browserOnline: true, attachments: [],
+    }));
+    expect(DEFAULT_UI_PREFS.chat.runningSend).toBe('queue');
+    expect(withDraft).toContain('composer-mic');
+    expect(withDraft).toContain('aria-label="加入队列"');
+    expect(withDraft).toContain('立即发送');
+    expect(withDraft).not.toContain('remote-interrupt-btn');
+    expect(withDraft).not.toContain('composer-queue-action');
     expect(active).not.toContain('ah-context-strip');
     expect(active).not.toContain('>同步<');
     const failed = renderHistory({ loadingHistory: false, historyFailed: true });
@@ -221,7 +257,9 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     const partial = renderHistory({ activeContext: { used: 42, window: 0, source: 'usage_only' } });
     expect(partial).toContain('aria-label="上下文占用 · 42"');
     expect(partial).not.toContain('ctx-ring-fill');
-    expect(buttons.find(button => button.includes('aria-label="思考强度"'))).toContain('>默认<');
+    const effort = buttons.find(button => button.includes('aria-label="思考强度"'));
+    expect(effort).toContain('<svg');
+    expect(effort).not.toContain('>默认<');
   });
 
   it('merges multiple thinking segments and tool calls in both AgentHub and Local timelines without auto-exploding on failure', () => {

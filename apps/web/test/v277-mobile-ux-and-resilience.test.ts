@@ -193,6 +193,7 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
   });
 
   it('4. humanizes raw snake_case phone tools and renders authentic elapsed seconds only when startedAtMs is real', () => {
+    expect(humanizeToolStatusLabel('Running command', false)).toBe('正在执行命令');
     expect(humanizeToolStatusLabel('Running phone_screen_observe', false)).toBe('正在观察手机屏幕');
     expect(humanizeToolStatusLabel('Running phone_screen_observe — display 0', false)).toBe('正在观察手机屏幕');
     expect(humanizeToolStatusLabel('正在调用 phone_act', false)).toBe('正在操作手机界面');
@@ -284,6 +285,7 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
       createElement(AgentHubMessageCard, {
         item: { id: 'a1', kind: 'assistant', text: '远端回答内容' },
         agent: 'codex',
+        showFooterActions: true,
         isStreaming: false,
         isEn: false,
         onRetryPrompt: vi.fn(),

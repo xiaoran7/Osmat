@@ -255,6 +255,8 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
 
     saveScrollPosition('ah:hub:workstations', 342);
     expect(readScrollPosition('ah:hub:workstations')).toBe(342);
+    saveScrollPosition('ah:hub:workstations', null);
+    expect(readScrollPosition('ah:hub:workstations')).toBeNull();
 
     const guard = createIdempotencyGuard(1000);
     expect(guard.tryAcquire('approve:a1', 100)).toBe(true);

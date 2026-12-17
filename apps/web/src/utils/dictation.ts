@@ -92,19 +92,42 @@ export function startDictation(language: string, notify: Notify): DictationSessi
   if (android && !android.startDictation) throw new Error('unsupported');
 
   const id = crypto.getRandomValues(new Uint32Array(2)).join('-');
+  let preview = '';
+  let closed = false;
+  let stopping: ReturnType<typeof setTimeout> | undefined;
+  const detach = () => {
+    closed = true;
+    clearTimeout(stopping);
+    window.removeEventListener('osmat-dictation', receive);
+  };
   const receive = (event: Event) => {
     const detail = (event as CustomEvent<DictationEvent & { id: string }>).detail;
-    if (detail?.id !== id) return;
-    if (detail.phase === 'final' || detail.phase === 'error') detach();
+    if (closed || detail?.id !== id) return;
+    if (detail.phase === 'partial' && detail.text.trim()) preview = detail.text;
+    if (detail.phase === 'final' || detail.phase === 'error') {
+      detach();
+      if (stopping && preview && (detail.phase === 'final' ? !detail.text.trim() : detail.text === 'no-speech')) {
+        notify({ phase: 'final', text: preview });
+        return;
+      }
+    } else if (stopping && detail.phase === 'listening') return;
     notify(detail);
   };
-  const detach = () => window.removeEventListener('osmat-dictation', receive);
   const fail = (reason: unknown) => {
+    if (closed) return;
     detach();
     notify({ phase: 'error', text: String(reason) });
   };
   const finish = (cancel: boolean) => {
+    if (closed) return;
     if (cancel) detach();
+    else {
+      if (stopping) return;
+      stopping = setTimeout(() => {
+        finish(true);
+        notify(preview ? { phase: 'final', text: preview } : { phase: 'error', text: 'no-speech' });
+      }, 6000);
+    }
     if (android) android.finishDictation(id, cancel);
     else void invokeTauriCommand('osmat_finish_dictation', { id, cancel }).catch(fail);
   };

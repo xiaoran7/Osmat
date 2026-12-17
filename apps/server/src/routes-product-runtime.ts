@@ -27,6 +27,7 @@ import {
   handleDetachedRunControlRoute,
   sanitizeIncomingImages,
 } from './product-run-stream.js';
+import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
@@ -314,15 +315,20 @@ export async function handleProductRuntimeRoute(
   const steerMatch = method === 'POST' ? /^\/v1\/runs\/([^/]+)\/steer$/.exec(pathname) : null;
   if (steerMatch) {
     const runId = decodeURIComponent(steerMatch[1]!);
-    const body = await readJsonBody(req);
+    const body = await readJsonBody(req, 30_000, MAX_RUN_BODY_BYTES);
     const msg = typeof body.message === 'string' ? body.message : typeof body.text === 'string' ? body.text : '';
-    if (!msg.trim()) {
+    const images = sanitizeIncomingImages(body.images);
+    if (body.images !== undefined && (!Array.isArray(body.images) || body.images.length !== (images?.length ?? 0))) {
+      sendJson(res, 400, { ok: false, error: 'invalid_images' });
+      return true;
+    }
+    if (!msg.trim() && !images) {
       sendJson(res, 400, { ok: false, error: 'invalid_message', message: 'Non-empty steer message is required.' });
       return true;
     }
-    const enq = productStore.enqueueSteer(runId, msg);
-    if (!enq.ok) {
-      sendJson(res, 404, { ok: false, error: 'run_not_active', message: `Active run "${runId}" not found.` });
+    const enq = productStore.enqueueSteer(runId, { role: 'user', content: msg.trim() || '请分析附带的图片。', images });
+    if (enq.error) {
+      sendJson(res, enq.status, { ok: false, error: enq.error });
       return true;
     }
     sendJson(res, 200, { ok: true, runId, sessionId: enq.sessionId, queuedCount: enq.queuedCount });
@@ -342,9 +348,13 @@ export async function handleProductRuntimeRoute(
   }
 
   if (method === 'POST' && pathname === '/v1/runs/stream') {
-    const body = await readJsonBody(req, 30_000, 32 * 1024 * 1024);
+    const body = await readJsonBody(req, 30_000, MAX_RUN_BODY_BYTES);
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
     const attachedImages = sanitizeIncomingImages(body.images);
+    if (body.images !== undefined && (!Array.isArray(body.images) || body.images.length !== (attachedImages?.length ?? 0))) {
+      sendJson(res, 400, { ok: false, error: 'invalid_images' });
+      return true;
+    }
     if (!prompt && !attachedImages) {
       sendJson(res, 400, { ok: false, error: 'prompt_required', message: 'Non-empty prompt or image attachment is required.' });
       return true;
@@ -530,6 +540,7 @@ export async function handleProductRuntimeRoute(
       const taskProfile = analyzeTaskPrompt(effectivePrompt, requestedPlane === 'phone-direct-api' ? 'android' : 'desktop');
       if (attachedImages) taskProfile.hasVisualInput = true;
       const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, requestedMode);
+      runCtrl.acceptsSteerImages = !decision.enabledGuards.includes('multimodal-context-firewall');
       if (isReasoningEffort(body.effort) && model.supportedEfforts.includes(body.effort)) {
         decision.recommendedEffort = body.effort;
       }

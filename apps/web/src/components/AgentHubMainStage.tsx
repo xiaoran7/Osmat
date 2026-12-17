@@ -19,6 +19,7 @@ import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { buildTurnRenderBlocks } from '../lib/agenthubTurnBlocks';
 import { buildTakeControlCommand, isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
+import { reconnectLabel } from '../lib/remoteTurnRetry';
 import {
   isOpaqueWorkspaceId,
   normalizeReadableWorkspacePath,
@@ -30,6 +31,7 @@ import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { useSharedDraft } from '../state/useSharedDraft';
+import type { MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
@@ -47,6 +49,18 @@ import { LiveTurnProgress } from './LiveTurnProgress';
 import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
 import { JumpToLatest } from './TimelineMessageActions';
+
+function retryPayload(prompt?: MergedRemoteTranscriptItem): AgentHubComposerSubmitPayload | undefined {
+  if (!prompt || prompt.missingImageCount || prompt.text.startsWith('[附件: ')) return;
+  const text = prompt.text.trim();
+  if (!text && !prompt.images?.length) return;
+  return {
+    prompt: text,
+    attachments: prompt.images?.map((image, index) => ({
+      ...image, name: image.name || `image-${index + 1}.${image.media_type.split('/')[1]}`, encoding: 'base64',
+    })),
+  };
+}
 
 export interface AgentHubMainStageProps {
   agentHub: AgentHubGlobalStore;
@@ -89,7 +103,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const sharedDraft = useSharedDraft(session, chatPrefs?.syncDrafts === true, promptDraft, setPromptDraft);
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string[]>>({});
   const [questionCustom, setQuestionCustom] = useState<Record<string, string>>({});
-  const [promptAnchorEpoch, setPromptAnchorEpoch] = useState<number>(0);
+  const [submission, setSubmission] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const {
@@ -110,14 +124,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     [activeItems, showToolActivity],
   );
 
-  const { turns, latestUserTurnIndex } = useMemo(
+  const turns = useMemo(
     () => {
       const items = session.agent === 'codex' ? activeItems.map(codexDisplayItem) : activeItems;
       const grouped = groupVisibleIntoTurns(items, 0, (item) => item.kind === 'user');
-      const turns = grouped.turns.map(turn => ({
+      return grouped.turns.map(turn => ({
         ...turn, blocks: buildTurnRenderBlocks(turn.items, { mergeAdjacentTools, showReasoning, showToolActivity }),
       })).filter(turn => turn.blocks.length > 0);
-      return { turns, latestUserTurnIndex: grouped.latestUserTurnIndex };
     },
     [activeItems, session.agent, mergeAdjacentTools, showReasoning, showToolActivity],
   );
@@ -139,14 +152,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
     sessionScopeKey,
-    isMobile,
     hasItems: turns.length > 0,
     isLoading: loadingHistory && turns.length === 0,
-    isStreaming: isRemoteRunning || agentHub.hasPendingOptimisticPrompt,
     contentVersion,
-    latestUserTurnIndex,
-    promptAnchorEpoch,
-    promptSelector: '.ah-msg-row.is-user',
+    submission,
   });
 
   useEffect(() => {
@@ -174,7 +183,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const dispatchPayload = useCallback(
     async (payload: AgentHubComposerSubmitPayload, steer = false) => {
-      setPromptAnchorEpoch((n) => n + 1);
+      setSubmission(count => count + 1);
       return agentHub.sendOptimisticPrompt(payload.prompt, {
         acquireControl: !steer,
         expectedTurnId: steer ? session.currentTurnId ?? undefined : undefined,
@@ -196,7 +205,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   );
 
   const handleComposerSubmit = useCallback(
-    async (payload: AgentHubComposerSubmitPayload, queue = false) => {
+    async (payload: AgentHubComposerSubmitPayload, queue = true) => {
       const original = draftRef.current;
       const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
       const defer = !goal && !canDeliverNow && (!canSteer || queue || payload.prompt.startsWith('/'));
@@ -297,20 +306,24 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const showContext = session.agent !== 'codex' || Boolean(slimStatusNote) || canRelease;
   const localOnline = resolvedRunner?.localDirect && resolvedRunner.online;
   const disconnected = agentHub.streamState === 'disconnected' && isRemoteRunning;
+  const retryingText = isRemoteRunning && !waiting ? reconnectLabel(agentHub, isEn) : null;
   const renderProgress = (streamingAnswer: boolean) => (
-    <LiveTurnProgress
+    waiting && !activePendingApprovals.length && !activePendingQuestions.length ? (
+      <div role="status" className="remote-live-status-plain">
+        {session.executionState === 'awaiting_input' || session.executionState === 'waiting_input'
+          ? (isEn ? 'Waiting for your reply' : '等待你回复') : (isEn ? 'Waiting for approval' : '等待你确认')}
+      </div>
+    ) : <LiveTurnProgress
       items={liveProgressItems}
       eventPlanSteps={agentHub.activePlanSteps}
       activeTurnKey={activeTurnKey}
-      startedAtMs={remoteTurnStartedAtMs}
+      startedAtMs={remoteTurnStartedAtMs && remoteTurnStartedAtMs + (agentHub.activeRetry?.pausedMs ?? 0)}
       isTurnExecuting={isRemoteRunning || waitingForReply}
       awaitingPromptDelivery={!isRemoteRunning && !waitingForReply && agentHub.hasPendingOptimisticPrompt}
       isolateEmptyTurn={agentHub.hasPendingOptimisticPrompt}
       hasPendingInterventions={activePendingApprovals.length > 0 || activePendingQuestions.length > 0}
       isStreamingAssistant={streamingAnswer}
-      retryingText={!agentHub.browserOnline
-        ? (isEn ? 'Offline · waiting for network…' : '网络离线 · 等待重连…')
-        : disconnected && !localOnline ? (isEn ? 'Reconnecting…' : '正在重连实时流…') : null}
+      retryingText={retryingText}
       fallbackLabel={disconnected && localOnline ? (isEn ? 'Live syncing locally…' : '本机实时同步中…') : null}
     />
   );
@@ -367,7 +380,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     {isEn ? 'Retry' : '重新加载'}
                   </button>
                 </div>
-              ) : isRemoteRunning ? renderProgress(false) : (
+              ) : isRemoteRunning || waiting ? renderProgress(false) : (
                 <div className="ah-idle-empty-hint" role="status">
                   <span>{isEn ? 'Send a message below to start.' : '输入指令开始对话'}</span>
                 </div>
@@ -377,10 +390,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                 {turns.map((turn, turnIdx) => {
                   const isLastTurn = turnIdx === turns.length - 1;
                   const isSettledTurn = turns.length > 3 && turnIdx < turns.length - 2;
-                  const isStageActive =
-                    turn.isUserTurn &&
-                    viewportStage.activeStageTurnIndex !== null &&
-                    turn.turnIndex === viewportStage.activeStageTurnIndex;
                   const turnBlocks = turn.blocks;
                   let firstAssistantBlockIdx = -1;
                   let lastAssistantBlockIdx = -1;
@@ -392,16 +401,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     }
                   }
                   const lastBlock = turnBlocks.at(-1);
+                  const active = isLastTurn && (isRemoteRunning || waiting || waitingForReply);
+                  const turnPrompt = turn.items.find(item => item.kind === 'user');
+                  const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
+                  const retry = !active && !continued ? retryPayload(turnPrompt) : undefined;
+                  const streaming = isLastTurn && isRemoteRunning && !retryingText &&
+                    !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
+                    !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
                   const isStreamingAssistant =
                     isLastTurn && isRemoteRunning && lastBlock?.kind === 'message' &&
-                    lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase !== 'commentary' &&
+                    lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
                     activeItems.at(-1)?.kind === 'assistant' &&
                     Boolean(splitThinkingContent(lastBlock.answerText ?? lastBlock.item.text, true).cleanText.trim());
 
                   return (
                     <div
                       key={turn.key}
-                      className={`ah-turn-group${isStageActive ? ' is-stage-active' : ''}`}
+                      className="ah-turn-group"
                       data-turn-index={turn.turnIndex}
                     >
                       {turnBlocks.map((block, blockIdx) => {
@@ -425,17 +441,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           );
                         }
                         const meta = block.optimisticMeta;
+                        const progress = Boolean(continued) || meta?.phase === 'commentary' || blockIdx !== lastAssistantBlockIdx ||
+                          (active && meta?.phase !== 'final_answer');
                         const settled = isSettledTurn && !meta?.optimisticStatus;
-                        const hasRunningTurnTool = turn.items.some((it) => it.kind === 'tool' && it.status === 'running');
-                        const hasLivePlanStep = agentHub.activePlanSteps.some((s) => s.status === 'in_progress');
-                        const isStreamingLast =
-                          isRemoteRunning &&
-                          isLastTurn &&
-                          blockIdx === turnBlocks.length - 1 &&
-                          !hasRunningTurnTool &&
-                          !hasLivePlanStep;
-                        const turnPromptText =
-                          turn.items.find((it) => it.kind === 'user')?.text.trim() ?? '';
                         const isContinuationAssistant =
                           block.item.kind === 'assistant' &&
                           firstAssistantBlockIdx >= 0 &&
@@ -445,15 +453,17 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             key={block.key}
                             item={block.item}
                             missingImageCount={meta?.missingImageCount}
+                            imageNames={meta?.imageNames}
+                            progress={progress}
                             answerTextOverride={block.answerText}
                             agent={session.agent}
                             runnerLabel={runnerLabel}
-                            isStreaming={isStreamingLast}
+                            isStreaming={streaming && block === lastBlock}
                             settled={settled}
                             isEn={isEn}
                             showReasoning={showReasoning}
                             isContinuation={isContinuationAssistant}
-                            showFooterActions={isContinuationAssistant && blockIdx === lastAssistantBlockIdx && !(isLastTurn && isRemoteRunning)}
+                            showFooterActions={!progress && !active}
                             optimisticStatus={meta?.optimisticStatus}
                             optimisticId={meta?.optimisticId}
                             optimisticError={meta?.optimisticError}
@@ -461,16 +471,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             durationMs={meta?.durationMs}
                             recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecovery() : undefined}
                             onRetryOptimistic={(optId) => {
-                              setPromptAnchorEpoch((n) => n + 1);
+                              setSubmission(count => count + 1);
                               void agentHub.retryOptimisticPrompt(optId);
                             }}
                             onDismissOptimistic={(optId) => agentHub.dismissOptimisticPrompt(optId)}
-                            onRetryPrompt={
-                              block.item.kind === 'assistant' && turnPromptText
-                                ? () => void handleComposerSubmit({ prompt: turnPromptText })
-                                : undefined
-                            }
-                            retryDisabled={!canSendToRunner || isRemoteRunning || releasing}
+                            onRetryPrompt={retry ? () => void dispatchPayload(retry) : undefined}
+                            retryDisabled={meta?.optimisticStatus ? !canSendToRunner || isRemoteRunning || releasing : !canDeliverNow}
                           />
                         );
                       })}
@@ -504,14 +510,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
           </div>
 
-          {turns.length > 0 ? (
-            <div
-              className={`chat-bottom-cushion${viewportStage.useInitialScrollTarget ? ' is-initial-scroll-target' : ''}`}
-              aria-hidden="true"
-            />
-          ) : null}
         </div>
         </RemoteLinkContext.Provider>
+        {viewportStage.showScrollToBottom && activeItems.length > 0 && (
+          <JumpToLatest isEn={isEn} running={isRemoteRunning} onClick={viewportStage.scrollToBottom} />
+        )}
       </div>
 
       <div className="remote-composer-dock ah-composer-dock">
@@ -577,9 +580,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         )}
         <AgentHubComposer
           session={session}
-          jumpToLatest={viewportStage.showScrollToBottom && activeItems.length > 0
-            ? <JumpToLatest isEn={isEn} running={isRemoteRunning} onClick={viewportStage.scrollToBottom} />
-            : null}
           stageVisible={stageVisible}
           runnerLabel={runnerLabel}
           contextUsage={agentHub.activeContext}

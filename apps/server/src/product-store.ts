@@ -13,7 +13,7 @@ import { basename, join, resolve } from 'node:path';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
-  SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision,
+  SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
 import {
@@ -765,11 +765,11 @@ export class ProductStore {
     return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision);
   }
 
-  enqueueSteer(runId: string, text: string): { ok: boolean; queuedCount: number; sessionId?: string } {
-    return this.runRegistry.enqueueSteer(runId, text);
+  enqueueSteer(runId: string, message: WireUserMessage) {
+    return this.runRegistry.enqueueSteer(runId, message);
   }
 
-  drainSteer(runId: string): string[] {
+  drainSteer(runId: string) {
     return this.runRegistry.drainSteer(runId);
   }
 

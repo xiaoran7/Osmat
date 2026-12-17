@@ -14,11 +14,17 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ensureOsmatAcpPluginInstalled } from '../src/osmat-acp-plugin-bridge.js';
-import { withLocalClaudeEfforts } from '../src/local-runner-merge.js';
+import { mergeDiscoveryCandidates, withLocalClaudeEfforts } from '../src/local-runner-merge.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & ACP Plugin', () => {
+  it('retains the shared title when local discovery only contains an attachment', () => {
+    const shared = { provider_session_id: 'one', title: '检查会话历史' };
+    const local = { ...shared, title: '[附件 image.png: image/png', execution_state: 'running' };
+    expect(mergeDiscoveryCandidates([shared], [local], [])[0]).toMatchObject({ ...shared, execution_state: 'running' });
+  });
+
   it('matches Claude Code capabilities to the same upstream and preserves explicit Runner levels', () => {
     const base = 'https://models.example';
     const settings = { model: 'main', env: {
@@ -624,6 +630,11 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
         }));
         return;
       }
+      if (urlObj.pathname === '/v3/remote/events' || urlObj.pathname === `/v3/remote/sessions/${localDeviceId}/hub_bound_1`) {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ ok: true, source: 'gateway', query: Object.fromEntries(urlObj.searchParams) }));
+        return;
+      }
       res.writeHead(502, JSON_HEADERS);
       res.end(JSON.stringify({ error: 'cloud_offline' }));
     });
@@ -653,6 +664,14 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(sessBody.sessions[0]?.workspace_path).toBe(validWsId);
     expect(sessBody.sessions[0]?.binding.workspace_path).toBe(validWsId);
     expect(sessBody.sessions[0]?.execution_state).toBe('running');
+    expect(sessBody).toMatchObject({ cursor: 5 });
+    expect(sessBody.sessions[0]).toMatchObject({ gateway_history: true });
+    const gateway = `${url}/v3/remote`;
+    const remoteDetail = await fetch(`${gateway}/sessions/${localDeviceId}/hub_bound_1?osmat_gateway=1`);
+    expect(await remoteDetail.json()).toEqual({ ok: true, source: 'gateway', query: {} });
+    const remoteEvents = await fetch(`${gateway}/events?runner=${localDeviceId}&hub=hub_bound_1&osmat_gateway=1&native_id=ag_1&after=4`);
+    expect(await remoteEvents.json()).toEqual({ ok: true, source: 'gateway',
+      query: { runner: localDeviceId, hub: 'hub_bound_1', after: '4' } });
 
     const helloBody = (await (await fetch(`${url}/v3/remote/runners/${localDeviceId}/hello`)).json()) as {
       hello: { discovery: { candidates: Array<{ provider_session_id: string; workspace_path: string; execution_state: string }> } };
