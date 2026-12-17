@@ -180,7 +180,7 @@ export function createRemotePreloader(source: HistorySource) {
       const live = peekRemoteSession(target)?.events ?? [];
       const events = mergeHistoryWithLiveEvents(result.events, result.cursorMeta.cursor, cached, live,
         result.detail, result.truncatedReset || result.direct);
-      if (shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct)) return;
+      if (shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct)) return;
       setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
         Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
       const entry = peekRemoteSession(target)!;

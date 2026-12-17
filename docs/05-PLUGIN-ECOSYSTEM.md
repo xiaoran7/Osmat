@@ -20,7 +20,9 @@
 ## 2. 核心连接器要点
 
 1. **Magpie 5 维自动分级与缓存亲和**：综合模型族代数、原生推理档位（`high`/`xhigh`）、上下文与输出上限、Token 定价梯度及用户 `tierOverrides` 计算 `tierScore (0–100)` 归入 `frontier / workhorse / fast_weak`；会话固定携带 `X-Magpie-Session`（可选 `X-Magpie-Account` 仅作用于 Osmat 直连轮次）；MCP `tools/call` 严格校验 `enabledMcpServers` 白名单与 `result.isError`。
-2. **AgentHub 单一事实源（SSOT）**：Web 与 Server 直接消费 `@xiaoran7/agenthub-remote-core`（含 `followContentStream` Web Locks、28s 看门狗、`reviveContentStreams`、`onResync`、`x-agenthub-replay-epoch` 透传、Top-10 会话 LRU 预热、按 `runnerId + hubSessionId` 隔离的 rAF 事件折叠及 `normalizeLatexDelimiters`）；通过 `npm run sync:agenthub` 与 `agenthub-compat.json` 双端契约单测锁死兼容性。
+2. **AgentHub 共享核心**。Web 和 Server 直接消费 `@xiaoran7/agenthub-remote-core`。客户端预热最近 3 个会话，按 `runnerId + hubSessionId` 隔离事件和游标。桌面端用本机目录打开已有的 Osmat 会话。共享 CLI 由同机 Runner 持有执行权，先读取本机快照，再后台校准网关历史。网关仍负责跨设备队列和同步。
+   - 常规升级使用 `npm run sync:agenthub -- --version <版本>`。如果共享核心尚未发布到 npm，在 AgentHub 源仓运行 `npm pack --workspace @xiaoran7/agenthub-remote-core`，将原始归档命名为 `vendor/agenthub-remote-core-<版本>.tgz`，用 `npm run sync:agenthub -- --version <版本> --packed` 同步两个工作区。`package-lock.json` 固定归档完整性，`agenthub-compat.json` 记录来源版本和 Runner 校验值。
+   - 联动升级时先部署取消图片张数限制的 AgentHub 网关，再升级 Runner 和客户端。旧网关会拒绝单条预览超过 6 张的事件。缩略图的字节预算独立于发送原图的字节预算。
 3. **Dovet 一级互传工作台与按需工具**：开启后挂载 `Alt+3` `DovetStage`、输入框 `+` 收件箱直拉及 `dovet_deliver` / `dovet_inbox` / `dovet_pull` / `dovet_rooms` 四项工具；双端（Node `0600` 文件 + Android AES-256-GCM `SecureConfigStore`）采用流式有界传输防止大文件 OOM。
 
 ---

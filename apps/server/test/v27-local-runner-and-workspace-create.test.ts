@@ -458,6 +458,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     const localDeviceId = 'dev_local_pc_ws_001';
     const liveHostGen = 'gen-ws-preserve-1';
     const validWsId = 'ws-Demospace-00c635a8e14d1949';
+    let cloudCommands = 0;
     writeFileSync(join(runnerDir, 'local-web.token'), `${localToken}\n`, 'utf8');
     writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: localDeviceId }), 'utf8');
     writeFileSync(join(runnerDir, 'device.json'), JSON.stringify({ device_name: 'demo-pc' }), 'utf8');
@@ -531,6 +532,11 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       if (req.method === 'GET' && urlObj.pathname === '/api/models') {
         res.writeHead(200, JSON_HEADERS);
         res.end(JSON.stringify({ agents: {}, data: [] }));
+        return;
+      }
+      if (req.method === 'POST' && urlObj.pathname === '/api/execute') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ type: 'error', result: { code: 'workspace_not_authorized' } }));
         return;
       }
       if (req.method === 'GET' && urlObj.pathname === '/api/events') {
@@ -630,6 +636,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
         }));
         return;
       }
+      if (urlObj.pathname.endsWith('/commands')) cloudCommands++;
       if (urlObj.pathname === '/v3/remote/events' || urlObj.pathname === `/v3/remote/sessions/${localDeviceId}/hub_bound_1`) {
         res.writeHead(200, JSON_HEADERS);
         res.end(JSON.stringify({ ok: true, source: 'gateway', query: Object.fromEntries(urlObj.searchParams) }));
@@ -667,6 +674,15 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(sessBody).toMatchObject({ cursor: 5 });
     expect(sessBody.sessions[0]).toMatchObject({ gateway_history: true });
     const gateway = `${url}/v3/remote`;
+    const denied = await fetch(`${gateway}/runners/${localDeviceId}/commands`, {
+      method: 'POST', headers: JSON_HEADERS,
+      body: JSON.stringify({ command: { action: 'connect', workspace_path: validWsId } }),
+    });
+    expect(await denied.json()).toMatchObject({ error: 'workspace_not_authorized', local_direct: true });
+    expect(cloudCommands).toBe(0);
+    const missing = await fetch(`${gateway}/events?runner=${localDeviceId}&hub=hub_bound_1&osmat_snapshot=1`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error: 'local_snapshot_unavailable' });
     const remoteDetail = await fetch(`${gateway}/sessions/${localDeviceId}/hub_bound_1?osmat_gateway=1`);
     expect(await remoteDetail.json()).toEqual({ ok: true, source: 'gateway', query: {} });
     const remoteEvents = await fetch(`${gateway}/events?runner=${localDeviceId}&hub=hub_bound_1&osmat_gateway=1&native_id=ag_1&after=4`);

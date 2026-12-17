@@ -1,16 +1,17 @@
 {
   "schema_version": 1,
   "remote_core_package": "@xiaoran7/agenthub-remote-core",
-  "remote_core_version": "2.8.69",
+  "remote_core_version": "2.8.79",
   "protocol_version": "v3",
   "acp_schema_version": 1,
   "runner": {
-    "version": "2.8.78-ff95636",
+    "version": "2.8.79-fbcb3eb",
     "artifacts": {
       "x86_64-pc-windows-msvc": {
-        "sha256": "eb6edbee18046e11370997327fba4365f7abb4e2d6268c73ce430c4f7bdc92eb"
+        "sha256": "9a48d0f35ddbb22161a1f1b8ea901aa3325b999297a827ab7895146952acfd85"
       }
     },
     "variant": "headless-embedded"
-  }
+  },
+  "remote_core_archive": "vendor/agenthub-remote-core-2.8.79.tgz"
 }

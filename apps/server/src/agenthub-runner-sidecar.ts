@@ -315,7 +315,7 @@ export class AgentHubRunnerSidecarManager {
     return { bound: matched, deviceId, boundGateway };
   }
 
-  private async probeLocalStatusDetailed(timeoutMs = 1_500): Promise<LocalStatusProbe> {
+  private async probeLocalStatusDetailed(timeoutMs = 4_000): Promise<LocalStatusProbe> {
     const empty: LocalStatusProbe = {
       reachable: false,
       remoteConnected: null,
@@ -425,10 +425,10 @@ export class AgentHubRunnerSidecarManager {
       };
       this.cachedStatus = { at: Date.now(), value: result };
       return result;
-    })();
-    this.statusInFlight = run.finally(() => {
+    })().finally(() => {
       if (this.statusInFlight === run) this.statusInFlight = null;
     });
+    this.statusInFlight = run;
     return { ...(await run) };
   }
 

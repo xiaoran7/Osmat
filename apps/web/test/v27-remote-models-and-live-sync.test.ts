@@ -289,12 +289,33 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(slider).toContain('type="range"');
     expect(slider).toContain('max="3"');
     expect(slider).toContain('value="2"');
-    expect(slider).toContain('aria-valuetext="深入"');
-    expect(slider).toContain('--effort-orbit:0');
+    expect(slider).toContain('aria-valuetext="高"');
+    expect(slider).not.toContain('ah-effort-infinity');
+    expect(slider).not.toContain('ah-effort-burst');
+    const ultra = renderToStaticMarkup(createElement(ComposerEffortOptions, {
+      ...props, value: 'ultra', supported: ['low', 'high', 'ultra', 'persistent'],
+    }));
+    expect(ultra).toContain('max="3"');
+    expect(ultra).toContain('value="3"');
+    expect(ultra).toContain('aria-valuetext="Ultra"');
+    expect(ultra).toContain('<button type="button" class="ah-effort-infinity"');
+    expect(ultra).toContain('aria-pressed="false"');
+    expect(ultra).toContain('ah-effort-burst');
+    expect(ultra).toContain('--drift-x');
+    const ultraOnly = renderToStaticMarkup(createElement(ComposerEffortOptions, {
+      ...props, value: 'ultra', supported: ['high', 'ultra'],
+    }));
+    expect(ultraOnly).toContain('ah-effort-burst');
+    expect(ultraOnly).not.toContain('ah-effort-infinity');
     const persistent = renderToStaticMarkup(createElement(ComposerEffortOptions, {
       ...props, value: 'persistent', supported: ['low', 'high', 'persistent'],
     }));
-    expect(persistent).toContain('--effort-orbit:1');
+    expect(persistent).toContain('ah-effort-infinity');
+    expect(persistent).toContain('aria-pressed="true"');
+    expect(persistent).toContain('max="2"');
+    expect(persistent).toContain('aria-valuetext="高"');
+    expect(persistent).toContain('使用额度消耗更快');
+    expect(persistent).toContain('<circle');
     expect(persistent).toContain('--effort-progress:100%');
     expect(slider).toContain('切换模型 · GPT-5.4');
     const switched = renderToStaticMarkup(createElement(ComposerEffortOptions, {
@@ -320,8 +341,8 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     }));
     expect(render('')).toContain('aria-valuetext="默认"');
     expect(render('none')).toContain('aria-valuetext="关闭"');
-    expect(render('persistent')).toContain('aria-valuetext="持续"');
-    expect(render('persistent', true)).toContain('aria-valuetext="Persistent"');
+    expect(render('persistent')).toContain('aria-label="持续"');
+    expect(render('persistent', true)).toContain('aria-label="Persistent"');
     expect(render('custom')).toContain('aria-valuetext="custom"');
     expect(Object.keys(MESSAGES.en.effortLevels)).toEqual(Object.keys(MESSAGES.zh.effortLevels));
     for (const locale of ['zh', 'en'] as const) {
@@ -477,9 +498,9 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     );
 
     expect(html).toContain('选择 Agent');
-    expect(html).toContain('选择 AgentHub 模型');
+    expect(html).toContain('aria-label="选择模型 · 思考强度"');
     expect(html).toContain('默认模型');
-    expect(html).toContain('思考强度');
+    expect(html).not.toContain('is-effort');
     expect(html).toContain('权限');
     expect(html).toContain('Codex');
   });
@@ -525,7 +546,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       }),
     );
 
-    expect(html).toContain('aria-label="选择模型"');
+    expect(html).toContain('aria-label="选择模型 · 思考强度"');
     expect(html).toContain('o3');
   });
 

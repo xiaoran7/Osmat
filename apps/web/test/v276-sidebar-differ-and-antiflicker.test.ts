@@ -12,6 +12,7 @@ import {
   buildConnectingSessionPlaceholder,
   shouldRejectRegressiveBackgroundSnapshot,
   stabilizeEvents,
+  stabilizeSessions,
   stabilizeTranscriptItems,
 } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
@@ -411,6 +412,17 @@ describe('Live turn anti-flicker stability', () => {
     expect(enrichSessionsWithRunners(ended, [runner])[0]?.executionState).toBe('idle');
     expect(enrichSessionsWithRunners([{ ...session, executionState: 'completed', bindingStateAtMs: 200 }], [runner])[0]?.executionState).toBe('completed');
     runner.candidates = [{ ...runner.candidates[0]!, desktopActive: false, executionState: 'idle' }];
+    const live = { ...session, executionState: 'running', lastActivityAtMs: undefined, currentTurnId: null };
+    const stopped = stabilizeSessions([live], [session], 200);
+    const staleHello = { ...runner, candidates: [{ ...runner.candidates[0]!, desktopActive: true, executionState: 'running' }] };
+    expect(enrichSessionsWithRunners(stopped, [staleHello])[0]?.executionState).toBe('idle');
+    expect(stabilizeSessions(stopped, [live], 150)).toBe(stopped);
+    expect(stabilizeSessions(stopped, [session], 250)).toBe(stopped);
+    const restarted = stabilizeSessions(stopped, [live], 300);
+    expect(enrichSessionsWithRunners(restarted, [runner])[0]?.executionState).toBe('running');
+    expect(enrichSessionsWithRunners([live], [runner])[0]).toMatchObject({ executionState: 'running', desktopActive: true });
+    expect(enrichSessionsWithRunners([{ ...live, executionState: 'awaiting_input' }], [runner])[0]?.executionState).toBe('awaiting_input');
+    expect(enrichSessionsWithRunners([{ ...live, executionState: 'cancelled' }], [runner])[0]?.executionState).toBe('cancelled');
     expect(enrichSessionsWithRunners([{ ...session, executionState: 'running', bindingStateAtMs: 200 }], [runner])[0]?.executionState).toBe('running');
     expect(enrichSessionsWithRunners([{ ...session, executionState: 'running' }], [runner])[0]?.executionState).toBe('idle');
   });

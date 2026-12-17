@@ -1,6 +1,6 @@
 {
   "name": "@osmat/web",
-  "version": "2.9.2",
+  "version": "2.9.3",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,7 +13,7 @@
     "@osmat/harness": "*",
     "@osmat/mobile-bridge": "*",
     "@osmat/plugins": "*",
-    "@xiaoran7/agenthub-remote-core": "2.8.69",
+    "@xiaoran7/agenthub-remote-core": "file:../../vendor/agenthub-remote-core-2.8.79.tgz",
     "katex": "^0.16.21",
     "lucide-react": "1.90.0"
   },

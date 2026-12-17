@@ -113,8 +113,9 @@ internal object PhoneWireGeminiAndPayloads {
 
     private fun openAiEffort(req: PhoneDirectWireClient.AgentWireRequest): String? {
         val model = stripProviderPrefix(req.modelId).lowercase()
-        if (req.thinkingBudgetTokens <= 0 && !OPENAI_REASONING_MODEL_REGEX.containsMatchIn(model)) return null
         val eff = req.reasoningEffort?.trim()?.lowercase()
+        when (eff) { "minimal", "max", "ultra", "persistent" -> return eff }
+        if (req.thinkingBudgetTokens <= 0 && !OPENAI_REASONING_MODEL_REGEX.containsMatchIn(model)) return null
         return when (eff) {
             "none" -> if (model.startsWith("o")) null else eff
             "xhigh" -> if (model.startsWith("o")) "high" else eff

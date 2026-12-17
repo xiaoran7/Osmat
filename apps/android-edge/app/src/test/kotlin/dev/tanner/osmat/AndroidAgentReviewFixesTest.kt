@@ -127,6 +127,9 @@ class AndroidAgentReviewFixesTest {
         assertEquals("high", wireEffort(responsesRequest))
         assertEquals(null, wireEffort(responsesRequest.copy(reasoningEffort = "none")))
         assertEquals("xhigh", wireEffort(responsesRequest.copy(modelId = "openai/gpt-5.4-pro")))
+        for (effort in listOf("minimal", "max", "ultra", "persistent")) {
+            assertEquals(effort, wireEffort(responsesRequest.copy(modelId = "custom-route", reasoningEffort = effort)))
+        }
 
         // Claude 5 & Gemini 4 thinking budgets
         assertEquals(4096, OnDeviceAgentHelpers.resolveThinkingBudget("medium", PhoneDirectWireClient.WireProtocol.MESSAGES, "anthropic/claude-sonnet-5"))

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import { supportedReasoningEffort } from '@osmat/protocol';
 import type { RemoteLaunchTarget } from '../components/ComposerRemoteTargetPicker';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
@@ -55,11 +55,11 @@ export function useRemoteLaunchTarget(
     if (restored) setTarget(restored);
   }, [canRestore, desktop, runners, target]);
 
-  const selectTarget = (next: RemoteLaunchTarget | null) => {
+  const selectTarget = useCallback((next: RemoteLaunchTarget | null) => {
     setTarget(next);
     if (next) writeRememberedRemoteAgent(next.runnerId, next.agentType);
     writeLocalJson(targetKey, next);
-  };
+  }, []);
   return [target ?? null, selectTarget] as const;
 }
 

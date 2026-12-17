@@ -1,5 +1,5 @@
 import type { PersistentChatSession } from '@osmat/protocol';
-import type { RemoteRunnerInfo } from './agenthubRemoteClient';
+import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
 import {
   deriveAgentHubSessionStatus, getAgentBrandMeta, normalizeAgentProviderId,
   type AgentHubSidebarItem,
@@ -16,6 +16,17 @@ type LocalConversation = Pick<AgentHubSidebarItem,
   mirror?: AgentHubSidebarItem;
 };
 export type Conversation = AgentHubSidebarItem | LocalConversation;
+
+export function nativeSessionId(
+  nativeIds: ReadonlySet<string>, localRunnerId: string | undefined,
+  item?: Pick<RemoteSessionInfo, 'providerSessionId' | 'runnerId' | 'agent'>,
+) {
+  if (!item?.providerSessionId || item.runnerId !== localRunnerId || normalizeAgentProviderId(item.agent) !== 'osmat') return;
+  const id = item.providerSessionId;
+  if (nativeIds.has(id)) return id;
+  const unprefixed = id.replace(/^osmat_/, '');
+  return nativeIds.has(unprefixed) ? unprefixed : undefined;
+}
 
 function priority(item: Conversation) {
   if (item.status.dotClass === 'waiting') return 3;
@@ -43,10 +54,10 @@ export function combineConversations(
     });
   }
   const items: Conversation[] = [...local.values()];
+  const nativeIds = new Set(local.keys());
   for (const item of remote) {
-    const nativeId = item.providerSessionId;
-    const match = nativeId && item.runnerId === localRunner?.id && item.normalizedAgent === 'osmat'
-      ? local.get(nativeId) ?? local.get(nativeId.replace(/^osmat_/, '')) : undefined;
+    const nativeId = nativeSessionId(nativeIds, localRunner?.id, item);
+    const match = nativeId ? local.get(nativeId) : undefined;
     if (!match) {
       items.push(item);
       continue;

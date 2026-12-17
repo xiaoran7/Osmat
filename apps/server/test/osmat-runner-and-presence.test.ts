@@ -30,6 +30,25 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     vi.restoreAllMocks();
   });
 
+  it('rechecks the local runner after a failed probe expires and shares only concurrent probes', async () => {
+    const root = makeTmp('osmat-probe-');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const probe = vi.fn().mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(Response.json({ result: { host_generation: 'recovered' } }))
+      .mockRejectedValueOnce(new Error('closed'));
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root, osmatRunnerDir: root, agentHubHomeDir: root, fetchImpl: probe,
+    });
+    expect((await sidecar.getStatus()).running).toBe(false);
+    now.mockReturnValue(14_000);
+    const next = await Promise.all([sidecar.getStatus(), sidecar.getStatus()]);
+    expect(next.map(status => status.hostGeneration)).toEqual(['recovered', 'recovered']);
+    expect(probe).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(18_000);
+    expect((await sidecar.getStatus()).running).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
   it('migrates legacy ~/.agenthub runner metadata losslessly into ~/.Osmat/runner/ and syncs non-secret gateway hint', async () => {
     const root = makeTmp('osmat-runner-mig-');
     const osmatHome = join(root, '.Osmat');

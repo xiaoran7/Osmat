@@ -100,10 +100,11 @@ function verifyCompatContract() {
     [WEB_PKG_PATH, webPkg?.dependencies?.[compat.remote_core_package]],
     [SERVER_PKG_PATH, serverPkg?.devDependencies?.[compat.remote_core_package] ?? serverPkg?.dependencies?.[compat.remote_core_package]],
   ];
+  const expected = compat.remote_core_archive ? `file:../../${compat.remote_core_archive}` : compat.remote_core_version;
   for (const [pkgPath, declaredSpec] of checks) {
     const manifest = join('node_modules', compat.remote_core_package, 'package.json');
     const installed = readJsonIfExists(join(dirname(pkgPath), manifest)) ?? readJsonIfExists(join(ROOT, manifest));
-    if (declaredSpec !== compat.remote_core_version || installed?.version !== compat.remote_core_version) {
+    if (declaredSpec !== expected || installed?.version !== compat.remote_core_version) {
       console.error(
         `[agenthub-compat] Version drift: ${pkgPath} declares ${compat.remote_core_package}@${declaredSpec}, installed ${installed?.version}, ` +
         `but agenthub-compat.json locks ${compat.remote_core_version}. Run "npm run sync:agenthub".`,

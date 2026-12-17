@@ -148,7 +148,7 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
     expect(enriched.find((s) => s.hubSessionId === 'hub-stopped')?.executionState).toBe('idle');
   });
 
-  it('Items 3 & 4: renders title-only flowing shimmer without corner dot, active section header, or 正在打开 text', () => {
+  it('keeps the activity ring on the selected row until completion, retry or approval', () => {
     const runners: RemoteRunnerInfo[] = [
       { id: 'r1', deviceName: 'demo-pc', online: true, agents: ['codex'], workspaces: ['ws_1'] },
     ];
@@ -182,16 +182,24 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
       launchWorkspaceSession: async () => null,
     } as unknown as AgentHubGlobalStore;
 
-    const html = renderToStaticMarkup(
+    const render = (state: string, retry = false) => renderToStaticMarkup(
       createElement(
         I18nProvider,
         { locale: 'zh', setLocale: () => {} },
         createElement(SidebarAgentHubPanel, {
           store: createStubStore(),
-          agentHub: stubHub,
+          agentHub: { ...stubHub, activeTarget: { runnerId: 'r1', hubSessionId: 'hub-live' },
+            sessions: [{ ...sessions[0]!, executionState: state }], activeRetry: retry ? { sinceMs: 1 } : null } as AgentHubGlobalStore,
         }),
       ),
     );
+    const html = render('running');
+    expect(html).toContain('ah-tree-row selected is-live-active');
+    expect(html).toContain('turn-progress-indicator');
+    for (const state of ['idle', 'completed', 'cancelled', 'awaiting_permission', 'reconnecting']) {
+      expect(render(state)).not.toContain('turn-progress-indicator');
+    }
+    expect(render('running', true)).not.toContain('turn-progress-indicator');
     expect(html).toContain('ah-tree-title is-running-shimmer');
     expect(html).not.toContain('remote-session-state-dot');
     expect(html).not.toContain('活跃会话');

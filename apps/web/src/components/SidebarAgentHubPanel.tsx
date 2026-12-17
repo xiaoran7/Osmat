@@ -504,6 +504,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                           </span>
                         ) : null}
                       </span>
+                      {isRunning && (
+                        <span className="turn-progress-indicator" role="img" aria-label={item.status.badgeLabel} title={item.status.badgeLabel} />
+                      )}
                     </button>
                     )}
 

@@ -444,16 +444,17 @@ export async function fetchRemoteEventsPage(
   after = 0,
   epoch?: string,
   signal?: AbortSignal,
-  localHints?: { provider?: string; providerSessionId?: string },
+  localHints?: { provider?: string; providerSessionId?: string; snapshotOnly?: boolean },
   gateway = false,
 ) {
   const qs = new URLSearchParams({ runner: runnerId, hub: hubSessionId, limit: '1000' });
   if (gateway) qs.set('osmat_gateway', '1');
+  if (localHints?.snapshotOnly) qs.set('osmat_snapshot', '1');
   if (after > 0) qs.set('after', String(after));
   if (epoch) qs.set('epoch', epoch);
   if (after === 0 && localHints?.provider) qs.set('provider', localHints.provider);
   if (after === 0 && localHints?.providerSessionId) qs.set('native_id', localHints.providerSessionId);
-  return fetchRemoteJson<RemoteEventsBatchResponse & { cursor?: number }>(
+  return fetchRemoteJson<RemoteEventsBatchResponse & { cursor?: number; local_direct?: boolean }>(
     `/v3/remote/events?${qs.toString()}`,
     { signal: historySignal(signal) },
   );

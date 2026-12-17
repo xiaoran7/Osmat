@@ -60,6 +60,24 @@ afterEach(() => {
 });
 
 describe('Remote session history on slow connections', () => {
+  it('opens a cold same-device transcript in one local request and reconciles cached content separately', async () => {
+    const item = { ...session('local'), gatewayHistory: true };
+    const source = () => ({ ...historySource([item])(), runners: [{ ...runner, localDirect: true }], streamConnected: true });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ local_direct: true, events: [snapshot('local', 900)] }))
+      .mockResolvedValueOnce(Response.json(detail(item, 20)))
+      .mockResolvedValueOnce(Response.json({ events: [snapshot('local', 20)] }));
+    vi.stubGlobal('fetch', fetch);
+    const signal = new AbortController().signal;
+    const first = (await readRemoteHistory(item, null, signal, source))!;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]![0]).toContain('osmat_snapshot=1');
+    expect(first.events[0]?.cursor).toBe(0);
+    const synced = await readRemoteHistory(item, { ...first, cursor: 0, fetchedAt: 1 }, signal, source);
+    expect(fetch.mock.calls[1]![0]).toContain('osmat_gateway=1');
+    expect(synced?.cursorMeta.cursor).toBe(20);
+  });
+
   it('uses the gateway replay for shared sessions and keeps the local snapshot outside its cursor range', async () => {
     const item = { ...session('live', 1, true), gatewayHistory: true };
     const source = () => ({ ...historySource([item])(), runners: [{ ...runner, localDirect: true }], streamConnected: true });
@@ -72,7 +90,9 @@ describe('Remote session history on slow connections', () => {
       .mockResolvedValueOnce(Response.json({ events: [snapshot('live', 20)] }));
     vi.stubGlobal('fetch', fetch);
     const signal = new AbortController().signal;
-    const direct = (await readRemoteHistory(item, null, signal, source))!;
+    const cachedShared = { events: [snapshot('live', 19)], fetchedAt: 1, cursor: 19, commands: [],
+      cursorMeta: { cursor: 19, lastPolledGlobalCursor: 19 } };
+    const direct = (await readRemoteHistory(item, cachedShared, signal, source))!;
     expect(direct.direct).toBe(true);
     expect(fetch.mock.calls[0]![0]).toContain('osmat_gateway=1');
     expect(fetch.mock.calls[1]![0]).toContain('osmat_gateway=1');

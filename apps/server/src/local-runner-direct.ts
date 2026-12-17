@@ -65,7 +65,6 @@ export class LocalOsmatRunnerDirectClient {
   private readonly fetchImpl: typeof fetch;
   private cachedCsrf: { port: number; token: string; at: number } | null = null;
   private cachedPathToWsId = new Map<string, string>();
-  private cachedFirstWsId: string | null = null;
   private cachedLiveSnap: { at: number; snap: LocalRunnerLiveSnapshot } | null = null;
   private inFlightLiveSnap: Promise<LocalRunnerLiveSnapshot | null> | null = null;
 
@@ -75,36 +74,17 @@ export class LocalOsmatRunnerDirectClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null, workspaces?: readonly string[]): void {
+  private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {
     if (labels) {
       for (const [wsId, labelPath] of Object.entries(labels)) {
         if (!isRemoteWorkspaceId(wsId)) continue;
         const cleanId = wsId.trim();
-        if (!this.cachedFirstWsId) this.cachedFirstWsId = cleanId;
         if (typeof labelPath === 'string') {
           const key = canonicalWorkspacePathKey(labelPath);
           if (key) this.cachedPathToWsId.set(key, cleanId);
         }
       }
     }
-    if (workspaces) {
-      for (const ws of workspaces) {
-        if (isRemoteWorkspaceId(ws)) {
-          this.cachedFirstWsId = this.cachedFirstWsId || ws.trim();
-          break;
-        }
-      }
-    }
-  }
-
-  public resolveCloudWorkspaceId(rawPath: string | undefined): string | null {
-    const clean = (rawPath ?? '').trim();
-    if (isRemoteWorkspaceId(clean)) return clean;
-    if (clean && clean !== '.') {
-      const hit = this.cachedPathToWsId.get(canonicalWorkspacePathKey(clean));
-      if (hit) return hit;
-    }
-    return this.cachedFirstWsId;
   }
 
   private async getVerifiedLocalRunnerStatus(): Promise<(DesktopRunnerStatus & { hostGeneration: string }) | null> {
@@ -237,15 +217,10 @@ export class LocalOsmatRunnerDirectClient {
     return { ok: false, status: 0, json: null };
   }
 
-  private async fetchLocalSnapshotLight(): Promise<{
-    runnerId: string;
-    port: number;
-    sessions: Array<Record<string, unknown>>;
-    cursor: number;
-  } | null> {
+  private async fetchLocalSnapshotLight() {
     const status = await this.getVerifiedLocalRunnerStatus();
     if (!status) return null;
-    const snapRes = await this.requestLocalApi(status.port, 'GET', '/api/snapshot', undefined, 2_000);
+    const snapRes = await this.requestLocalApi(status.port, 'GET', '/api/snapshot', undefined, 4_000);
     if (!snapRes.ok) return null;
     const snapObj = unwrapDaemonResult(snapRes.json) ?? {};
     const sessions = Array.isArray(snapObj.sessions)
@@ -253,8 +228,12 @@ export class LocalOsmatRunnerDirectClient {
       : [];
     return {
       runnerId: status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID,
+      deviceName: status.deviceName?.trim() || '本机 osmat-runner',
+      hostGeneration: status.hostGeneration,
       port: status.port,
       sessions,
+      pendingApprovals: Array.isArray(snapObj.pending_approvals) ? snapObj.pending_approvals : [],
+      pendingQuestions: Array.isArray(snapObj.pending_questions) ? snapObj.pending_questions : [],
       cursor: typeof snapObj.cursor === 'number' ? snapObj.cursor : 0,
     };
   }
@@ -284,7 +263,7 @@ export class LocalOsmatRunnerDirectClient {
     const [statusRes, snapRes, discoverRes, modelsRes] = await Promise.all([
       this.requestLocalApi(port, 'GET', '/api/status', undefined, 2_000),
       this.requestLocalApi(port, 'GET', '/api/snapshot', undefined, 2_500),
-      this.requestLocalApi(port, 'GET', '/api/discover', undefined, 4_000),
+      this.requestLocalApi(port, 'GET', '/api/discover', undefined, 8_000),
       this.requestLocalApi(port, 'GET', '/api/models', undefined, 2_500),
     ]);
     if (!statusRes.ok && !snapRes.ok) return null;
@@ -411,13 +390,14 @@ export class LocalOsmatRunnerDirectClient {
     cloudStatus: number,
     cloudBody: Record<string, unknown>,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
-    const live = await this.fetchLiveSnapshot();
-    if (!live) return { status: cloudStatus, body: cloudBody };
-
     const cloudOk = cloudStatus >= 200 && cloudStatus < 300;
     const baseRunners = cloudOk && Array.isArray(cloudBody.runners)
       ? (cloudBody.runners as Array<Record<string, unknown>>).map((r) => ({ ...r }))
       : [];
+    const live = baseRunners.length ? await this.fetchLocalSnapshotLight() : await this.fetchLiveSnapshot();
+    if (!live) return { status: cloudStatus, body: cloudBody };
+    const catalog = this.cachedLiveSnap?.snap;
+    const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
     const baseSessions = cloudOk && Array.isArray(cloudBody.sessions)
       ? (cloudBody.sessions as Array<Record<string, unknown>>).map(session => ({
           ...session, gateway_history: session.runner_id === live.runnerId,
@@ -430,10 +410,7 @@ export class LocalOsmatRunnerDirectClient {
       const prev = baseRunners[existingRunnerIdx]!;
       const prevHello = asObj(prev.hello);
       const prevLabels = asObj(prevHello?.workspace_labels) as Record<string, string> | null;
-      const prevWorkspaces = Array.isArray(prevHello?.workspaces)
-        ? prevHello.workspaces.filter((w): w is string => typeof w === 'string')
-        : [];
-      this.rememberCloudWorkspaceLabels(prevLabels, prevWorkspaces);
+      this.rememberCloudWorkspaceLabels(prevLabels);
       pathToWsId = new Map([...this.cachedPathToWsId, ...buildWorkspacePathToIdMap(prevLabels)]);
       baseRunners[existingRunnerIdx] = {
         ...prev,
@@ -441,10 +418,10 @@ export class LocalOsmatRunnerDirectClient {
         local_direct: true,
         host_generation: live.hostGeneration,
         device_name: prev.device_name ?? live.deviceName,
-        codex_turn_steer: live.codexTurnSteer,
+        ...(local ? { codex_turn_steer: local.codexTurnSteer } : {}),
         hello: {
           ...prevHello, host_generation: live.hostGeneration,
-          ...(live.availableAgents.length ? { available_agents: live.availableAgents } : {}),
+          ...(local?.availableAgents.length ? { available_agents: local.availableAgents } : {}),
         },
       };
     } else {
@@ -458,15 +435,15 @@ export class LocalOsmatRunnerDirectClient {
         connect_initial_prompt: true,
         universal_preview: true,
         codex_session_control: true,
-        codex_turn_steer: live.codexTurnSteer,
+        codex_turn_steer: local?.codexTurnSteer,
         session_release: true,
         attach_running: true,
         hello: {
           host_generation: live.hostGeneration,
           device_name: live.deviceName,
-          workspaces: live.workspaces,
-          workspace_labels: live.workspaceLabels,
-          available_agents: live.availableAgents,
+          workspaces: local?.workspaces,
+          workspace_labels: local?.workspaceLabels,
+          available_agents: local?.availableAgents,
           pending_approvals: live.pendingApprovals,
           pending_questions: live.pendingQuestions,
         },
@@ -519,7 +496,7 @@ export class LocalOsmatRunnerDirectClient {
     const mergedWorkspaces = cloudWorkspaces.length > 0 ? cloudWorkspaces : live.workspaces;
     const cloudLabels = asObj(cloudHello.workspace_labels) as Record<string, string> | null;
     const mergedLabels = cloudLabels && Object.keys(cloudLabels).length > 0 ? cloudLabels : live.workspaceLabels;
-    this.rememberCloudWorkspaceLabels(cloudLabels, cloudWorkspaces);
+    this.rememberCloudWorkspaceLabels(cloudLabels);
     const pathToWsId = new Map([
       ...this.cachedPathToWsId,
       ...buildWorkspacePathToIdMap(cloudLabels, cloudCandidates),

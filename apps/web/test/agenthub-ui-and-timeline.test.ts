@@ -196,7 +196,8 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     );
     expect(panelHtml).toContain('修复 AgentHub 渲染与侧边栏重构');
     expect(panelHtml).toContain('is-running-shimmer');
-    expect(panelHtml).not.toContain('桌面端运行中');
+    expect(panelHtml).toContain('class="turn-progress-indicator" role="img" aria-label="桌面端运行中"');
+    expect(panelHtml).not.toContain('>桌面端运行中<');
     expect(panelHtml).not.toContain('remote-session-state-dot');
     expect(panelHtml).not.toContain('unknown');
     expect(panelHtml).not.toContain('D: Demospace · cf1041');

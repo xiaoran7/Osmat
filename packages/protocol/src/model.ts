@@ -11,7 +11,7 @@ export type WireProtocol =
   | 'openai-completions'
   | 'gemini-generate-content';
 
-export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
+export const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {

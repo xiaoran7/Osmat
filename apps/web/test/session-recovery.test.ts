@@ -3,7 +3,7 @@ import { buildAgentHubSidebarModel, enrichSessionsWithRunners, sanitizeSessionTi
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { clearPromptImages, rememberSentImages } from '../src/state/remotePromptImages';
 import type { PersistentChatSession } from '@osmat/protocol';
-import { combineConversations, filterConversations } from '../src/lib/conversationList';
+import { combineConversations, filterConversations, nativeSessionId } from '../src/lib/conversationList';
 import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/lib/agenthubWorkspaceFormat';
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
@@ -40,6 +40,11 @@ describe('Remote session recovery', () => {
     } as AgentHubSidebarItem;
     const other = { ...mirror, key: 'other', runnerId: 'other', status: { ...mirror.status, dotClass: 'idle' as const } };
     const items = combineConversations([session], [other, mirror], { id: 'pc', localDirect: true } as RemoteRunnerInfo, undefined, undefined, false);
+    const native = new Set(['example']);
+    expect(nativeSessionId(native, 'pc', mirror)).toBe('example');
+    expect(nativeSessionId(native, 'pc', other)).toBeUndefined();
+    expect(nativeSessionId(native, 'pc', { ...mirror, agent: 'codex' })).toBeUndefined();
+    expect(nativeSessionId(native, undefined, mirror)).toBeUndefined();
     expect(items.map(item => item.key)).toEqual(['local:example', 'other']);
     expect(items[0]!.status.dotClass).toBe('running');
     expect(filterConversations(items, 'all', 'osmat', 'folder', false).items).toEqual([items[0]]);

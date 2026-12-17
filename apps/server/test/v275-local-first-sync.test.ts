@@ -121,6 +121,13 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
     expect((detail.body.binding as Record<string, unknown>)?.execution_state).toBe('idle');
     expect(snapshotCalls).toBeGreaterThanOrEqual(1);
     expect(discoverCalls).toBe(0);
+    const slim = await client.enrichRemoteSessionsResponse(200, {
+      ok: true, runners: [{ runner_id: runnerId, online: true }], sessions: [],
+    });
+    expect(slim.body).toMatchObject({
+      local_direct: true, sessions: [{ hub_session_id: 'hub_claude_1', execution_state: 'idle' }],
+    });
+    expect(discoverCalls).toBe(0);
 
     // Concurrent fetchLiveSnapshot calls share one in-flight request + 2s TTL cache
     const [a, b] = await Promise.all([client.fetchLiveSnapshot(), client.fetchLiveSnapshot()]);

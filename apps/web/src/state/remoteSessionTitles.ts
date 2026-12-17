@@ -37,6 +37,7 @@ export function useRemoteSessionTitles(
       titleKey(session.runnerId, session.providerSessionId ?? ''), session,
     ]));
     return runners.flatMap(runner => runner.online ? runner.candidates.flatMap(candidate => {
+      if (runner.localDirect && candidate.provider === 'osmat') return [];
       if (candidate.archived || (candidate.title && !candidate.title.trimStart().startsWith('[附件'))) return [];
       const providerSessionId = candidate.providerSessionId;
       const session = byNative.get(titleKey(runner.id, providerSessionId));

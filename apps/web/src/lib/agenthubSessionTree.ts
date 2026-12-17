@@ -412,7 +412,7 @@ export function enrichSessionsWithRunners(
     const bindingAt = staleBinding ? undefined : sess.bindingStateAtMs ?? sess.lastActivityAtMs;
     const candCanDriveStatus = !controlConnected && !currentTurnId;
     const candIsNewer = bindingAt === undefined
-      ? !isTerminalExecutionState(rawState)
+      ? !isTerminalExecutionState(rawState) && !(codexTurnKnown && isAnyLiveExecutionState(rawState))
       : candidateAt !== undefined && (candidateAt > bindingAt ||
         (codexTurnKnown && sess.bindingStateAtMs === undefined && candidateAt === bindingAt && !isTerminalExecutionState(rawState)));
     const candIsTerminal = isTerminalExecutionState(candState);

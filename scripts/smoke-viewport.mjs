@@ -490,19 +490,26 @@ async function runScenario(cdp, baseUrl, spec, failures) {
     }
 
     const effort = await cdp.eval(sessionId, `(async () => {
-      const button = document.querySelector('.remote-composer-card .is-effort');
+      const button = document.querySelector('.remote-composer-card .is-model');
       button.click();
       await new Promise(requestAnimationFrame);
-      const menu = document.querySelector('[data-composer-popover="effort"]');
+      const menu = document.querySelector('.ah-effort-bar');
       if (!menu) return 'missing';
       await Promise.all(menu.getAnimations().map(animation => animation.finished));
       const trigger = button.getBoundingClientRect();
       const bounds = menu.getBoundingClientRect();
-      const left = Math.max(12, Math.min(trigger.left + (trigger.width - bounds.width) / 2, innerWidth - 12 - bounds.width));
+      const card = button.closest('form').getBoundingClientRect();
+      const ideal = innerWidth <= 700 ? card.left + (card.width - bounds.width) / 2 : trigger.left;
+      const left = Math.max(12, Math.min(ideal, innerWidth - 12 - bounds.width));
+      const picker = menu.querySelector('.ah-effort-model');
+      if (picker) {
+        picker.click();
+        await new Promise(requestAnimationFrame);
+        if (!menu.querySelector('.ah-model-list')) return 'missing model list';
+      }
       button.click();
-      const icon = button.querySelector('svg');
-      return bounds.width <= 312 && Math.abs(bounds.left - left) < 1.5 && icon?.getBoundingClientRect().width > 0 &&
-        !button.innerText.trim() ? null : { left, actual: bounds.left, width: bounds.width };
+      return bounds.right <= innerWidth - 11 && Math.abs(bounds.left - left) < 1.5 &&
+        button.innerText.trim() ? null : { left, actual: bounds.left, width: bounds.width };
     })()`);
     if (effort) failures.push('[' + spec.name + '] Effort picker placement: ' + JSON.stringify(effort));
 
@@ -517,12 +524,12 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         const settle = async () => { await frame(); await frame(); await frame(); };
         const issues = [];
         try {
-          for (const [button, name] of [['is-effort','effort'], ['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context']]) {
+          for (const [button, name] of [['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context']]) {
             root.setProperty('--vvh', Math.round(innerHeight * 0.65) + 'px');
             const trigger = card.querySelector('.' + button);
             trigger.click();
             await settle();
-            const menu = document.querySelector('[data-composer-popover="' + name + '"]');
+            const menu = document.querySelector(name === 'model' ? '.ah-effort-bar' : '[data-composer-popover="' + name + '"]');
             if (!menu) { issues.push(name + ' missing'); break; }
             await Promise.all(menu.getAnimations().map(animation => animation.finished));
             const gap = () => card.getBoundingClientRect().top - menu.getBoundingClientRect().bottom;

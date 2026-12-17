@@ -7,6 +7,8 @@
  */
 import { Suspense, lazy, useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
 import { DynamicBackdrop } from './components/DynamicBackdrop';
+import { localPageUrl } from './utils/externalLinks';
+import { resolveHubApiUrl } from './state/productApiClient';
 import { bindExternalLinks } from './utils/externalLinks';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
@@ -111,7 +113,9 @@ export function App() {
   const settingsNavSeqRef = useRef(0);
 
   const store = useProductStore();
+  const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
+    native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
     gatewayBaseUrl: store.gatewayBaseUrl,
     agentHubBaseUrl: store.settings.agentHubBaseUrl,
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
@@ -137,7 +141,6 @@ export function App() {
       );
     },
   });
-  const inTauriHost = isTauriDesktopHost();
   const remoteDesktop = useRemoteDesktopStore();
 
   const [isMobile, setIsMobile] = useState<boolean>(() =>

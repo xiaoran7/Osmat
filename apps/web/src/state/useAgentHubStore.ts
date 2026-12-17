@@ -10,6 +10,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clearAgentHubInsightsCache, preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
+import { nativeSessionId } from '../lib/conversationList';
+import type { OsmatProductStore } from '../types/product';
 import {
   fetchRemoteRunnerHello, fetchRemoteSessionsSnapshot, foldRemoteEvents, parseDirectSseBatch,
   mergeTranscriptEvents, reviveRemoteStreams, subscribeRemoteStream,
@@ -70,6 +72,7 @@ function inBackground(): boolean {
 }
 
 export function useAgentHubStore(params: {
+  native?: Pick<OsmatProductStore, 'sessions' | 'selectSession'>;
   gatewayBaseUrl?: string;
   agentHubBaseUrl?: string;
   hasAgentHubAuth?: boolean;
@@ -92,7 +95,17 @@ export function useAgentHubStore(params: {
   const [sessions, setSessions] = useState<RemoteSessionInfo[]>(() => sanitizeColdCachedSessions(cached?.cachedAt, cached?.sessions));
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => cached?.cachedAt ?? null);
   const [fromCache, setFromCache] = useState<boolean>(() => Boolean(cached));
-  const [activeTarget, setActiveTarget] = useState<ActiveRemoteTarget | null>(initialTarget);
+  const [selected, setActiveTarget] = useState<ActiveRemoteTarget | null>(initialTarget);
+  const nativeIds = useMemo(() => new Set(params.native?.sessions.map(session => session.sessionId)), [params.native?.sessions]);
+  const localId = fromCache ? undefined : runners.find(runner => runner.localDirect)?.id;
+  const nativeId = selected && nativeSessionId(nativeIds, localId, sessions.find(session =>
+    session.runnerId === selected.runnerId && session.hubSessionId === selected.hubSessionId));
+  const activeTarget = nativeId ? null : selected;
+  useEffect(() => {
+    if (!nativeId) return;
+    setActiveTarget(null);
+    params.native?.selectSession(nativeId);
+  }, [nativeId, params.native?.selectSession]);
   const [loadedEvents, setActiveEvents] = useState<RemoteEventEnvelope[]>([]);
   const [loadedCommands, setActiveCommands] = useState<RemoteCommandRecord[]>([]);
   const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticRemotePrompt[]>([]);
@@ -236,17 +249,7 @@ export function useAgentHubStore(params: {
         setError((prev) => (prev === '' ? prev : ''));
         const merged = mergeSlimRunnersWithoutFlash(runnersRef.current, snap.runners);
         const nextRunners = stabilizeRunners(runnersRef.current, merged);
-        const previousByKey = new Map(sessionsRef.current.map((session) => [
-          remoteSessionCacheKey(session.runnerId, session.hubSessionId), session,
-        ]));
-        const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions.map((session) => {
-          const previous = previousByKey.get(remoteSessionCacheKey(session.runnerId, session.hubSessionId));
-          if (!previous || previous.hostGeneration !== session.hostGeneration || previous.bindingStateAtMs === undefined) return session;
-          if (previous.bindingStateAtMs > snapshotStartedAt) return previous;
-          return previous.executionState === session.executionState && previous.currentTurnId === session.currentTurnId
-            ? { ...session, bindingStateAtMs: previous.bindingStateAtMs, desktopActive: false }
-            : { ...session, bindingStateAtMs: snapshotStartedAt, desktopActive: false };
-        }));
+        const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions, snapshotStartedAt);
         const runnersChanged = nextRunners !== runnersRef.current;
         const sessionsChanged = nextSessions !== sessionsRef.current;
         if (runnersChanged) {
@@ -386,7 +389,7 @@ export function useAgentHubStore(params: {
       const merged = mergeHistoryWithLiveEvents(result.events, cursorMeta.cursor, cachedHit, activeEventsRef.current,
         detail, result.truncatedReset || result.direct);
       outcome = 'ready';
-      if (isBackground && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct)) return;
+      if (isBackground && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
       const nextEvents = stabilizeEvents(activeEventsRef.current, merged);
       if (nextEvents !== activeEventsRef.current) {
@@ -397,6 +400,11 @@ export function useAgentHubStore(params: {
         commands: nextCommands, cursorMeta, direct: result.direct,
       });
       const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
+      if (result.reconcile && streamStateRef.current === 'connected') {
+        timersRef.current.schedule(`sync-hist:${targetKey}`, () => {
+          if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
+        }, 0);
+      }
       const hasPendingCmd = nextCommands.some(command => !command.receipt);
       const targetRunnerOnline = runnersRef.current.some(runner => runner.id === target.runnerId && runner.online);
       const bound = Boolean(detail?.binding?.provider_session_id || current?.providerSessionId);
@@ -635,8 +643,8 @@ export function useAgentHubStore(params: {
     optimisticPrompts, runners), [runners, sessions, optimisticPrompts, activePromptTitle, titles]);
   useEffect(() => {
     if (!configured || !network.online || fromCache) return preloader.clear();
-    preloader.update(hydratedSessions, activeTarget);
-  }, [activeTarget, configured, fromCache, hydratedSessions, network.online, preloader]);
+    preloader.update(hydratedSessions.filter(item => !nativeSessionId(nativeIds, localId, item)), activeTarget);
+  }, [activeTarget, configured, fromCache, hydratedSessions, network.online, preloader, nativeIds, localId]);
   useEffect(() => {
     if (!configured || !network.online) return;
     const timer = window.setInterval(() => {

@@ -1,6 +1,6 @@
 {
   "name": "@osmat/server",
-  "version": "2.9.2",
+  "version": "2.9.3",
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
@@ -16,6 +16,6 @@
     "quickjs-wasi": "^3.6.2"
   },
   "devDependencies": {
-    "@xiaoran7/agenthub-remote-core": "2.8.69"
+    "@xiaoran7/agenthub-remote-core": "file:../../vendor/agenthub-remote-core-2.8.79.tgz"
   }
 }

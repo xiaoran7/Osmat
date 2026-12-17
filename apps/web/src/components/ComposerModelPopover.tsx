@@ -6,7 +6,6 @@
  * Author: Tanner
  */
 import { useCallback, useLayoutEffect, useState, type CSSProperties, type RefObject } from 'react';
-import { createPortal } from 'react-dom';
 import type { ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -16,16 +15,14 @@ import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreload
 import { IconCheck, IconChevronRight, IconSliders } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
 
-export interface ComposerModelPopoverProps {
+interface ComposerModelListProps {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
-  isMobile: boolean;
-  anchorRef: RefObject<HTMLElement | null>;
-  composerCardRef: RefObject<HTMLElement | null>;
   advOpen: boolean;
   onAdvOpenChange: (next: boolean) => void;
   strengthItems: ReadonlyArray<{ value: ModelStrengthProfile; label: string; desc: string }>;
   onSelectAgent: (agentId: string) => void;
+  onBack: () => void;
   onClose: () => void;
 }
 
@@ -278,32 +275,19 @@ export function useComposerPopoverStyle({
   return open ? style : null;
 }
 
-export function ComposerModelPopover({
+export function ComposerModelList({
   store,
   magpiePlugin,
-  isMobile,
-  anchorRef,
-  composerCardRef,
   advOpen,
   onAdvOpenChange,
   strengthItems,
   onSelectAgent,
+  onBack,
   onClose,
-}: ComposerModelPopoverProps) {
+}: ComposerModelListProps) {
   const { locale, t } = useI18n();
-  const boxStyle = useComposerPopoverStyle({ anchorRef, composerCardRef, isMobile });
-
-  if (typeof document === 'undefined') return null;
-
-  return createPortal(
-    <div
-      data-composer-popover="model"
-      className="composer-model-popover is-portaled"
-      role="dialog"
-      aria-label={t.selectModel}
-      style={boxStyle ?? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' }}
-    >
-      <div className="composer-tier-section-label">{t.selectModel}</div>
+  return (
+    <>
       {store.models.length > 0 ? (
         <div className="composer-model-scroll">
           {store.models.map((m) => {
@@ -316,7 +300,7 @@ export function ComposerModelPopover({
                 aria-pressed={selected}
                 onClick={() => {
                   store.setSelectedModelId(m.id);
-                  onClose();
+                  onBack();
                 }}
               >
                 <span className="composer-tier-option-main is-model-row">
@@ -442,7 +426,6 @@ export function ComposerModelPopover({
           ) : null}
         </div>
       </details>
-    </div>,
-    document.body,
+    </>
   );
 }

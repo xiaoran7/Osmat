@@ -31,22 +31,21 @@ import {
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
-import { ComposerEffortButton } from './ComposerEffortOptions';
-import { ComposerModelPopover } from './ComposerModelPopover';
+import { ComposerModelControl } from './ComposerEffortOptions';
+import { ComposerModelList } from './ComposerModelPopover';
 import {
   ComposerRemoteLaunchPermissionControl,
-  ComposerRemoteLaunchToolbarLeft,
+  RemoteModelControl,
 } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
-import { ComposerAddMenuPopover, ComposerEffortPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
+import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
 import {
   ComposerSlashAndFileMenu, useComposerAutocompleteController,
 } from './ComposerSlashAndFileMenu';
 import { ComposerWorkspaceMenu } from './ComposerWorkspaceMenu';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from './Icons';
-import { ModelVendorIcon } from './ModelVendorIcon';
 import { registerOverlayBackHandler } from './Primitives';
 
 export { resetComposerDraftScopeForTest, syncComposerDraftScope };
@@ -77,7 +76,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const composerText = useComposerText();
-  const [openMenu, setOpenMenu] = useState<'add' | 'workspace' | 'git' | 'model' | 'remote-agent' | 'remote-model' | 'remote-effort' | 'remote-permission' | 'effort' | 'context' | 'permission' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'add' | 'workspace' | 'git' | 'model' | 'remote-agent' | 'remote-model' | 'remote-permission' | 'context' | 'permission' | null>(null);
   const [dragHover, setDragHover] = useState<boolean>(false);
   const [delegateRunner, setDelegateRunner] = useState<RemoteRunnerInfo | null>(null);
   const [launchingRemote, setLaunchingRemote] = useState<boolean>(false);
@@ -94,6 +93,18 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     [activeRemoteLaunch, agentHub],
   );
   const activeRemoteAgentId = activeRemoteLaunch?.agentType ?? '';
+  useEffect(() => {
+    if (!stageVisible || !desktop || agentHub?.fromCache || !activeRemoteRunner?.localDirect || activeRemoteAgentId !== 'osmat' || !activeRemoteLaunch) return;
+    const folder = buildCleanRunnerWorkspaces(activeRemoteRunner).find(item =>
+      item.wireWorkspaceId === activeRemoteLaunch.workspacePath || item.displayPath === activeRemoteLaunch.workspacePath);
+    setRemoteLaunchTarget(null);
+    store.setSelectedAgentId('osmat');
+    if (folder) {
+      if (folder.displayPath !== normalizeReadableWorkspacePath(store.selectedWorkspacePath)) void store.selectWorkspacePath(folder.displayPath);
+    } else {
+      setOpenMenu('workspace');
+    }
+  }, [activeRemoteAgentId, activeRemoteLaunch, activeRemoteRunner, agentHub?.fromCache, desktop, stageVisible, store, setRemoteLaunchTarget]);
   const activeRemoteAgentLabel = useMemo(
     () =>
       activeRemoteLaunch
@@ -133,8 +144,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const wsWrapRef = useRef<HTMLDivElement | null>(null);
   const agentWrapRef = useRef<HTMLDivElement | null>(null);
   const gitWrapRef = useRef<HTMLDivElement | null>(null);
-  const modelWrapRef = useRef<HTMLDivElement | null>(null);
-  const effortWrapRef = useRef<HTMLDivElement | null>(null);
   const permWrapRef = useRef<HTMLDivElement | null>(null);
   const isComposingRef = useRef<boolean>(false);
   const lastCompEndRef = useRef<number | null>(null);
@@ -149,7 +158,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   );
 
   const currentModel = useMemo(
-    () => store.models.find((m) => m.id === store.selectedModelId),
+    () => store.models.find((m) => m.id === store.selectedModelId) ?? (!store.selectedModelId ? store.models[0] : undefined),
     [store.models, store.selectedModelId],
   );
   const localEffort = supportedReasoningEffort(store.effortLevel, currentModel?.supportedEfforts);
@@ -226,8 +235,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         addWrapRef.current?.contains(target) ||
         wsWrapRef.current?.contains(target) ||
         gitWrapRef.current?.contains(target) ||
-        modelWrapRef.current?.contains(target) ||
-        effortWrapRef.current?.contains(target) ||
         permWrapRef.current?.contains(target) ||
         targetEl?.closest('[data-composer-popover]')
       ) {
@@ -374,7 +381,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         store.pushToast(isEn ? 'Target workstation is offline; pick another or switch to local.' : '目标工作站当前离线，请切换其他工作站或切回本机创建');
         return;
       }
-      if (!resolveRunnerRemoteAgents(runner).some(choice => choice.id === activeRemoteAgentId)) {
+      if (!resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect }).some(choice => choice.id === activeRemoteAgentId)) {
         store.pushToast(isEn ? 'This agent is unavailable. Choose another agent.' : '当前 Agent 暂不可用，请重新选择。');
         setOpenMenu('remote-agent');
         return;
@@ -683,12 +690,12 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
             <div className="remote-composer-left">
               {activeRemoteLaunch ? (
                 <>
-                  <ComposerRemoteLaunchToolbarLeft
+                  <RemoteModelControl
                     agentLabel={activeRemoteAgentLabel} selectedModelId={remoteModelId} effort={effectiveRemoteEffort}
                     modelOptions={remoteModelOptions} supportedEfforts={remoteEfforts}
-                    openMenu={openMenu} isEn={isEn} isMobile={isMobile} composerCardRef={formRef}
-                    onToggleMenu={(m) => setOpenMenu((prev) => (prev === m ? null : m))}
-                    onSelectModel={setRemoteModelId} onSelectEffort={setRemoteEffort} onCloseMenu={() => setOpenMenu(null)}
+                    open={openMenu === 'remote-model'} isEn={isEn} isMobile={isMobile} composerCardRef={formRef}
+                    onToggle={() => setOpenMenu(prev => prev === 'remote-model' ? null : 'remote-model')}
+                    onSelectModel={setRemoteModelId} onSelectEffort={setRemoteEffort}
                   />
                   <ComposerRemoteLaunchPermissionControl
                     permissionMode={remotePermissionMode} openMenu={openMenu} isEn={isEn} isMobile={isMobile}
@@ -698,35 +705,16 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                 </>
               ) : (
                 <>
-                  <div ref={modelWrapRef} className="composer-tier-wrap is-model-wrap">
-                    <button
-                      type="button"
-                      className="composer-tool-btn is-model"
-                      aria-expanded={openMenu === 'model'} aria-label={t.selectModel} aria-description={triggerLabel} title={triggerLabel}
-                      onClick={() => setOpenMenu((prev) => (prev === 'model' ? null : 'model'))}
-                    >
-                      <ModelVendorIcon modelId={currentModel?.id || store.selectedModelId} provider={currentModel?.provider} displayName={currentModel?.displayName} size={16} />
-                      <span className="composer-model-label">{triggerLabel}</span>
-                      <IconChevronDown size={12} className="composer-tool-caret" />
-                    </button>
-                    {openMenu === 'model' ? (
-                      <ComposerModelPopover
-                        store={store} magpiePlugin={magpiePlugin} isMobile={isMobile} anchorRef={modelWrapRef}
-                        composerCardRef={formRef} advOpen={advOpen} onAdvOpenChange={setAdvOpen}
+                  <ComposerModelControl value={localEffort} supported={currentModel?.supportedEfforts} onSelect={store.setEffortLevel}
+                    modelLabel={triggerLabel} isEn={isEn} isMobile={isMobile} composerCardRef={formRef}
+                    open={openMenu === 'model'} onToggle={() => setOpenMenu(prev => prev === 'model' ? null : 'model')}>
+                    {back => (
+                      <ComposerModelList
+                        store={store} magpiePlugin={magpiePlugin} onBack={back} advOpen={advOpen} onAdvOpenChange={setAdvOpen}
                         strengthItems={strengthItems} onSelectAgent={handleAgentSelect} onClose={() => setOpenMenu(null)}
                       />
-                    ) : null}
-                  </div>
-
-                  <div ref={effortWrapRef} className="composer-tier-wrap">
-                    <ComposerEffortButton value={localEffort} isEn={isEn} open={openMenu === 'effort'}
-                      onClick={() => setOpenMenu(prev => prev === 'effort' ? null : 'effort')} />
-                    {openMenu === 'effort' ? (
-                      <ComposerEffortPopover value={localEffort} supported={currentModel?.supportedEfforts} onSelect={store.setEffortLevel} isEn={isEn}
-                        isMobile={isMobile} anchorRef={effortWrapRef} composerCardRef={formRef}
-                        modelLabel={triggerLabel} onOpenModel={() => setOpenMenu('model')} />
-                    ) : null}
-                  </div>
+                    )}
+                  </ComposerModelControl>
 
                   {localPermissionControl}
                 </>

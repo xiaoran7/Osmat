@@ -32,7 +32,6 @@ import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isRasterImageAttachment } from '@xiaoran7/agenthub-remote-core/fold';
 import { isCodexGoalCommand, type NativeSlashCommand } from '../lib/agentSlashCommands';
 import {
-  formatRemoteModelTriggerLabel,
   resolveRemoteAgentModelOptions,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
@@ -40,12 +39,10 @@ import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
-import { ComposerEffortButton } from './ComposerEffortOptions';
-import { ComposerEffortPopover } from './ComposerToolsPopovers';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
-  RemoteModelPickerPopover,
+  RemoteModelControl,
 } from './ComposerRemoteControls';
 import {
   applyAutocompleteSelectionWithCursor,
@@ -54,7 +51,6 @@ import {
   resolveComposerAutocomplete,
   type ComposerAutocompleteItem,
 } from './ComposerSlashAndFileMenu';
-import { ModelVendorIcon } from './ModelVendorIcon';
 import { registerOverlayBackHandler } from './Primitives';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
@@ -201,12 +197,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const permBtnRef = useRef<HTMLButtonElement | null>(null);
-  const modelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const effortBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
 
-  const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'effort' | 'context' | null>(null);
+  const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {
     if (!stageVisible) setOpenPopover(null);
   }, [stageVisible]);
@@ -240,7 +234,6 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const attachMenuOpen = openPopover === 'attach';
   const permMenuOpen = openPopover === 'perm';
   const modelMenuOpen = openPopover === 'model';
-  const effortMenuOpen = openPopover === 'effort';
 
   const effectiveCursor = Math.max(0, Math.min(promptDraft.length, cursorIndex));
   const rawSlashMatch = useMemo(
@@ -295,8 +288,6 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         popoverRef.current?.contains(target) ||
         plusBtnRef.current?.contains(target) ||
         permBtnRef.current?.contains(target) ||
-        modelBtnRef.current?.contains(target) ||
-        effortBtnRef.current?.contains(target) ||
         targetEl?.closest('[data-composer-popover]') ||
         targetEl?.closest('[data-ah-composer-popover]')
       ) {
@@ -404,7 +395,6 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const canSend = Boolean(promptDraft.trim() || attachments.length > 0);
-  const modelTriggerLabel = formatRemoteModelTriggerLabel(selectedModel, effectiveModelOptions, session.model, isEn);
 
   const openSlashMenu = () => {
     setOpenPopover(null);
@@ -580,27 +570,11 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           </button>
 
           <div className="ah-composer-tools-left">
-            <div className="composer-tier-wrap is-model-wrap">
-              <button
-                ref={modelBtnRef}
-                type="button"
-                className="composer-tool-btn is-model"
-                aria-expanded={modelMenuOpen}
-                aria-label={copy.selectModel}
-                aria-description={modelTriggerLabel}
-                title={selectedModel || session.model || modelTriggerLabel}
-                onClick={() => setOpenPopover((prev) => (prev === 'model' ? null : 'model'))}
-              >
-                <ModelVendorIcon modelId={selectedModel || session.model} displayName={modelTriggerLabel} size={16} />
-                <span className="composer-model-label">{modelTriggerLabel}</span>
-                <IconChevronDown size={12} className="composer-tool-caret" />
-              </button>
-            </div>
-
-            <div className="composer-tier-wrap">
-              <ComposerEffortButton value={effectiveEffort} isEn={isEn} open={effortMenuOpen} buttonRef={effortBtnRef}
-                onClick={() => setOpenPopover(prev => prev === 'effort' ? null : 'effort')} />
-            </div>
+            <RemoteModelControl agentLabel={session.agent || 'AgentHub'} selectedModelId={selectedModel}
+              sessionModel={session.model} effort={effectiveEffort} supportedEfforts={supportedEfforts}
+              modelOptions={effectiveModelOptions} isEn={isEn} isMobile={isMobile} composerCardRef={formRef}
+              open={modelMenuOpen} onToggle={() => setOpenPopover(prev => prev === 'model' ? null : 'model')}
+              onSelectModel={setSelectedModel} onSelectEffort={setEffort} />
             <div className="composer-tier-wrap">
               <ComposerPermissionButton mode={permissionMode} buttonRef={permBtnRef} isEn={isEn} open={permMenuOpen}
                 onClick={() => setOpenPopover(prev => prev === 'perm' ? null : 'perm')} />
@@ -619,23 +593,6 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         onStop={isRemoteRunning && canSend && !cmdBusy ? onInterrupt : undefined}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
-        onClose={() => setOpenPopover(null)}
-      />
-      {effortMenuOpen ? (
-        <ComposerEffortPopover value={effectiveEffort} supported={supportedEfforts} isEn={isEn} onSelect={setEffort}
-          isMobile={isMobile} anchorRef={effortBtnRef} composerCardRef={formRef}
-          modelLabel={modelTriggerLabel} onOpenModel={() => setOpenPopover('model')} />
-      ) : null}
-      <RemoteModelPickerPopover
-        open={modelMenuOpen}
-        options={effectiveModelOptions}
-        selectedModelId={selectedModel || session.model || ''}
-        agentLabel={session.agent || 'AgentHub'}
-        isEn={isEn}
-        isMobile={isMobile}
-        anchorRef={modelBtnRef}
-        composerCardRef={formRef}
-        onSelectModel={setSelectedModel}
         onClose={() => setOpenPopover(null)}
       />
     </div>

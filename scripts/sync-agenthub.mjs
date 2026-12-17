@@ -5,6 +5,7 @@
  * Usage:
  *   npm run sync:agenthub                 # upgrade @xiaoran7/agenthub-remote-core to latest, sync runner & verify
  *   npm run sync:agenthub -- --version 2.8.55
+ *   npm run sync:agenthub -- --version 2.8.79 --packed
  *   npm run sync:agenthub -- --skip-runner
  *   npm run sync:agenthub -- --skip-verify
  *
@@ -26,6 +27,7 @@ const argv = process.argv.slice(2);
 let requestedVersion = '';
 let skipRunner = false;
 let skipVerify = false;
+const packed = argv.includes('--packed');
 
 for (let i = 0; i < argv.length; i += 1) {
   const a = argv[i];
@@ -56,12 +58,15 @@ function resolveTargetVersion() {
 }
 
 const targetVersion = resolveTargetVersion();
+const archive = `vendor/agenthub-remote-core-${targetVersion}.tgz`;
+if (packed && !existsSync(join(ROOT, archive))) throw new Error(`Missing npm pack archive: ${archive}`);
+const spec = packed ? `file:../../${archive}` : targetVersion;
 console.log(`[sync:agenthub] Target ${PKG_NAME}@${targetVersion}`);
 
 for (const pkgPath of [WEB_PKG_PATH, SERVER_PKG_PATH]) {
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-  if (pkg.dependencies?.[PKG_NAME]) pkg.dependencies[PKG_NAME] = targetVersion;
-  if (pkg.devDependencies?.[PKG_NAME]) pkg.devDependencies[PKG_NAME] = targetVersion;
+  if (pkg.dependencies?.[PKG_NAME]) pkg.dependencies[PKG_NAME] = spec;
+  if (pkg.devDependencies?.[PKG_NAME]) pkg.devDependencies[PKG_NAME] = spec;
   writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
 }
 
@@ -69,6 +74,8 @@ const compat = existsSync(COMPAT_PATH)
   ? JSON.parse(readFileSync(COMPAT_PATH, 'utf8'))
   : { schema_version: 1, remote_core_package: PKG_NAME, protocol_version: 'v3', acp_schema_version: 1, runner: { version: targetVersion, artifacts: {} } };
 compat.remote_core_version = targetVersion;
+if (packed) compat.remote_core_archive = archive;
+else delete compat.remote_core_archive;
 writeFileSync(COMPAT_PATH, `${JSON.stringify(compat, null, 2)}\n`, 'utf8');
 
 console.log('[sync:agenthub] Running npm install...');

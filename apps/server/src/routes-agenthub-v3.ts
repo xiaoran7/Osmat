@@ -628,6 +628,10 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     const localDirect = ctx.localRunnerDirect;
+    if (!localDirect && safePath === '/v3/remote/events' && reqUrl.searchParams.get('osmat_snapshot') === '1') {
+      sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
+      return true;
+    }
 
     // Local-First Direct Dispatch: `Osmat Desktop -> Local osmat-runner (:4200) -> Agent`,
     // while `osmat-runner`'s durable journal syncs events & bindings up to Cloud automatically.
@@ -641,31 +645,12 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
       const direct = await localDirect.executeCommandDirect(targetRunnerId, body);
-      const cloudBody: Record<string, unknown> = { ...body };
-      const rawCmd =
-        cloudBody.command && typeof cloudBody.command === 'object' && !Array.isArray(cloudBody.command)
-          ? { ...(cloudBody.command as Record<string, unknown>) }
-          : null;
-      if (rawCmd && rawCmd.action === 'connect' && typeof rawCmd.workspace_path === 'string' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
-        const mappedWs = localDirect.resolveCloudWorkspaceId(rawCmd.workspace_path);
-        if (mappedWs) {
-          rawCmd.workspace_path = mappedWs;
-          cloudBody.command = rawCmd;
-        }
-      }
-      const cloudWorkspaceValid =
-        !rawCmd || rawCmd.action !== 'connect' || isRemoteWorkspaceId(rawCmd.workspace_path);
-      const retryViaCloudOnWs =
-        direct.handled &&
-        direct.status >= 400 &&
-        direct.body.error === 'workspace_not_authorized' &&
-        cloudWorkspaceValid &&
-        agentHubClient.getStatusSummary().configured;
-      if (direct.handled && !retryViaCloudOnWs) {
+      if (direct.handled) {
         sendJson(res, direct.status, direct.body);
         return true;
       }
-      if (!cloudWorkspaceValid) {
+      const rawCmd = body.command as Record<string, unknown> | undefined;
+      if (rawCmd?.action === 'connect' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
         sendJson(res, 400, {
           ok: false,
           error: 'workspace_not_authorized',
@@ -673,7 +658,7 @@ export async function handleEmbeddedAgentHubRoute(
         });
         return true;
       }
-      const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, cloudBody);
+      const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
       sendJson(res, proxied.status, proxied.body);
       return true;
     }
@@ -751,6 +736,10 @@ export async function handleEmbeddedAgentHubRoute(
           sendJson(res, convSnap.status, convSnap.body);
           return true;
         }
+      }
+      if (reqUrl.searchParams.get('osmat_snapshot') === '1') {
+        sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
+        return true;
       }
       if (isLocalRunner) {
         const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);

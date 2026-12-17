@@ -11,6 +11,7 @@ COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY apps/desktop-win/package.json apps/desktop-win/package.json
 COPY apps/android-edge/package.json apps/android-edge/package.json
+COPY vendor/agenthub-remote-core-*.tgz vendor/
 
 RUN npm ci
 

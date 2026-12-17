@@ -5,7 +5,7 @@
  * - Permissions for the local composer
  * Author: Tanner
  */
-import { useEffect, useState, type ComponentProps, type RefObject } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import { registerOverlayBackHandler } from './Primitives';
 import { createPortal } from 'react-dom';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
@@ -14,7 +14,6 @@ import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
-import { ComposerEffortOptions } from './ComposerEffortOptions';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import {
   IconCheck,
@@ -306,31 +305,6 @@ export function ComposerPermissionPopover({
           );
         })}
       </div>
-    </div>,
-    document.body,
-  );
-}
-
-export function ComposerEffortPopover<Level extends string>({
-  isMobile, anchorRef, composerCardRef, ...options
-}: ComponentProps<typeof ComposerEffortOptions<Level>> & {
-  isMobile: boolean;
-  anchorRef: RefObject<HTMLElement | null>;
-  composerCardRef: RefObject<HTMLElement | null>;
-}) {
-  const boxStyle = useComposerPopoverStyle({
-    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 312, align: 'center',
-  });
-
-  if (!boxStyle) return null;
-
-  return createPortal(
-    <div
-      data-composer-popover="effort"
-      className="composer-model-popover ah-effort-bar is-portaled"
-      style={boxStyle}
-    >
-      <ComposerEffortOptions key={options.supported?.join()} {...options} />
     </div>,
     document.body,
   );

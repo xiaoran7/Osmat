@@ -1,5 +1,5 @@
 import {
-  dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteSessionDetail, mergeTranscriptEvents,
+  dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, mergeTranscriptEvents,
   type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionDetail, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { extractSnapshotItemsArray, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan, type AutoPreviewPlan } from './agentHubDiff';
@@ -25,6 +25,19 @@ export async function readRemoteHistory(
   const session = context.sessions.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   let local = context.runners.some(runner => runner.id === runnerId && runner.localDirect);
   let gateway = Boolean(local && session?.gatewayHistory && context.streamConnected);
+  if (gateway && session?.providerSessionId && !hasTranscriptContent(cached?.events ?? [])) {
+    const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
+      provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
+    }).catch(() => null);
+    if (signal.aborted) return null;
+    const snapshot = page?.data?.local_direct && page.data.events?.[0];
+    if (snapshot && extractSnapshotItemsArray(snapshot)?.length) {
+      return {
+        detail: null, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: true,
+        commands: cached?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
+      };
+    }
+  }
   const readDetail = async () => {
     const response = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, gateway).catch(() => null);
     return response?.ok ? response.data : null;
