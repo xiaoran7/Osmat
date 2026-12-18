@@ -27,7 +27,6 @@ export interface AgentHubMessageCardProps {
   agent: string;
   runnerLabel: string;
   isStreaming?: boolean;
-  settled?: boolean;
   isEn?: boolean;
   showReasoning?: boolean;
   isContinuation?: boolean;
@@ -53,7 +52,6 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   agent,
   runnerLabel: _runnerLabel,
   isStreaming = false,
-  settled = false,
   isEn = false,
   showReasoning = true,
   isContinuation = false,
@@ -85,7 +83,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
     const showStatus = optimisticStatus === 'sending' || optimisticStatus === 'failed';
     const unavailable = imageNames?.filter(name => !item.images?.some(image => image.name === name));
     return (
-      <div className={`ah-msg-row is-user${settled ? ' is-settled-turn' : ''}`}>
+      <div className="ah-msg-row is-user">
         {hasImages ? (
           <div className="user-msg-media-row">
             <RemoteMessageImages images={item.images} align="user" isEn={isEn} />
@@ -172,7 +170,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   );
 
   return (
-    <article className={`ah-msg-row is-assistant${progress ? ' is-progress' : ''}${isContinuation ? ' is-continuation' : ''}${settled ? ' is-settled-turn' : ''}`}>
+    <article className={`ah-msg-row is-assistant${progress ? ' is-progress' : ''}${isContinuation ? ' is-continuation' : ''}`}>
       {!isContinuation ? (
         <div className="ah-assistant-head">
           <AgentHubBrandIcon agent={agent} size={14} />

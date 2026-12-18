@@ -39,6 +39,26 @@ const SSE_CONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_GET_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
 const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504, 520, 522, 524]);
+const TAILNET_CONNECT_MS = 2_000;
+const TAILNET_RETRY_MS = 60_000;
+
+interface UpstreamRequest {
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+  signal: AbortSignal;
+  forceFreshSocket?: boolean;
+  isSse?: boolean;
+}
+
+function tailnetOrigin(value: string): string | null {
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'https:' || url.username || url.password ||
+      url.pathname !== '/' || url.search || url.hash) return null;
+  const host = url.hostname;
+  const tailnet = host.endsWith('.ts.net') || (host.startsWith('100.') && isPrivateOrLoopbackHost(host));
+  return tailnet ? url.origin : null;
+}
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -145,8 +165,13 @@ export class AgentHubGatewayClient {
   private readonly fetchImpl: typeof fetch;
   private readonly hasCustomFetch: boolean;
   private readonly inFlightGets = new Map<string, Promise<AgentHubProxyResponse>>();
+  private readonly retryAt = new Map<string, number>();
 
-  constructor(private readonly productStore: ProductStore, fetchImpl?: typeof fetch) {
+  constructor(
+    private readonly productStore: ProductStore,
+    fetchImpl?: typeof fetch,
+    private readonly boundRoutes?: (baseUrl: string) => readonly string[],
+  ) {
     this.hasCustomFetch = fetchImpl !== undefined;
     this.fetchImpl = fetchImpl ?? fetch;
   }
@@ -184,20 +209,12 @@ export class AgentHubGatewayClient {
     return headers;
   }
 
-  private async sendUpstream(params: {
-    url: string;
-    method: string;
-    headers: Record<string, string>;
-    body?: string;
-    signal: AbortSignal;
-    forceFreshSocket?: boolean;
-    isSse?: boolean;
-  }): Promise<Response> {
+  private async sendUpstream(params: UpstreamRequest & { url: string; direct?: boolean }): Promise<Response> {
     const { url, method, headers, body, signal, forceFreshSocket = false, isSse = false } = params;
     if (!this.hasCustomFetch && globalThis.fetch === NATIVE_GLOBAL_FETCH) {
       const parsed = new URL(url);
-      const proxyUrl = resolveEnvProxyUrl(parsed);
-      if (proxyUrl || forceFreshSocket) {
+      const proxyUrl = params.direct ? null : resolveEnvProxyUrl(parsed);
+      if (params.direct || proxyUrl || forceFreshSocket) {
         return requestViaFreshNodeHttp({ url: parsed, method, headers, body, signal, proxyUrl, isSse });
       }
     }
@@ -208,6 +225,35 @@ export class AgentHubGatewayClient {
       redirect: 'manual',
       signal,
     });
+  }
+
+  private async sendRemote(base: string, path: string, request: UpstreamRequest): Promise<Response> {
+    const routes = new Set(this.boundRoutes?.(base).map(tailnetOrigin));
+    for (const route of routes) {
+      if (!route || route === base || (this.retryAt.get(route) ?? 0) > Date.now()) continue;
+      const headers = { ...request.headers };
+      delete headers['CF-Access-Client-Id'];
+      delete headers['CF-Access-Client-Secret'];
+      // Only time out the handshake. The caller owns the body and the lifetime of an SSE stream.
+      const connect = new AbortController();
+      const timer = setTimeout(() => connect.abort(new DOMException('Gateway connect timeout', 'TimeoutError')), TAILNET_CONNECT_MS);
+      timer.unref?.();
+      try {
+        const response = await this.sendUpstream({
+          ...request, url: route + path, headers, direct: true,
+          signal: AbortSignal.any([request.signal, connect.signal]),
+        });
+        this.retryAt.delete(route);
+        return response;
+      } catch (err) {
+        if (request.signal.aborted || !describeGatewayFetchError(err).retryable) throw err;
+        this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+        if (request.method !== 'GET') throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return this.sendUpstream({ ...request, url: base + path });
   }
 
   public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean } {
@@ -356,7 +402,6 @@ export class AgentHubGatewayClient {
     }
 
     const run = async (): Promise<AgentHubProxyResponse> => {
-      const url = `${cfg.baseUrl}${safePath}${querySuffix}`;
       const host = safeHostLabel(cfg.baseUrl);
       const headers = this.buildHeaders(cfg, payload !== undefined ? { 'Content-Type': 'application/json' } : {});
       const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
@@ -373,8 +418,8 @@ export class AgentHubGatewayClient {
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         try {
-          const response = await this.sendUpstream({
-            url, method, headers, body: bodyStr,
+          const response = await this.sendRemote(cfg.baseUrl, safePath + querySuffix, {
+            method, headers, body: bodyStr,
             signal: AbortSignal.timeout(timeoutMs),
             forceFreshSocket: attempt > 0,
           });
@@ -445,8 +490,7 @@ export class AgentHubGatewayClient {
     connectTimer.unref?.();
 
     try {
-      const upstream = await this.sendUpstream({
-        url: `${cfg.baseUrl}/v3/remote/stream${cleanSearch}`,
+      const upstream = await this.sendRemote(cfg.baseUrl, `/v3/remote/stream${cleanSearch}`, {
         method: 'GET',
         headers,
         signal: abort.signal,

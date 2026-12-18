@@ -488,7 +488,7 @@ function getCachedBuiltinSkillsReadOnly(): readonly SkillDocument[] {
       category: 'code',
       summary: 'Parallel glob/grep discovery, read-before-edit discipline, checkpointed edits, and Claim-Receipt verification.',
       enabled: true,
-      autoLoad: true,
+      autoLoad: false,
       requiresTools: ['glob_files', 'grep_search', 'read_file', 'edit_file', 'exec_shell', 'todo_write'],
       content: [
         '# Codebase Surgical Refactor Playbook',

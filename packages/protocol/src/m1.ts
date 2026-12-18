@@ -103,9 +103,25 @@ export type WireConversationMessage =
 
 export type WireStopReason = 'end_turn' | 'tool_use' | 'length' | 'error';
 
+export interface ContextPolicy {
+  thresholdPct?: number;
+  keepRecentTurns?: number;
+}
+
+export function parseContextPolicy(raw: unknown): ContextPolicy {
+  const { thresholdPct, keepRecentTurns } = (raw ?? {}) as ContextPolicy;
+  return {
+    ...(thresholdPct === 0 || (Number.isInteger(thresholdPct) && thresholdPct! >= 10 && thresholdPct! <= 100)
+      ? { thresholdPct } : {}),
+    ...(Number.isInteger(keepRecentTurns) && keepRecentTurns! >= 1 && keepRecentTurns! <= 20 ? { keepRecentTurns } : {}),
+  };
+}
+
 export interface WireTokenUsage {
   inputTokens: number;
   outputTokens: number;
+  /** Total prompt tokens for turns that reported cache usage, including cache hits and writes. */
+  cacheInputTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
 }
@@ -302,6 +318,7 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   onAllowToolInSession?: (toolName: string) => void;
   availableModels?: ModelDescriptor[];
   keepRecentTokens?: number;
+  contextPolicy?: ContextPolicy;
   activeLeafId?: string | null;
   awaitToolApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalDecision>;
   signal?: AbortSignal;

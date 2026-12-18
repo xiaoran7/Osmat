@@ -227,15 +227,19 @@ async function handleRequest(req) {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
     if (!sid) { sendRes(id, { sessionId: '', items: [] }); return; }
     try {
-      const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid), { method: 'GET' }, 3500);
+      const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid) + '?branch=active', { method: 'GET' }, 3500);
       const data = r.ok ? await r.json().catch(() => null) : null;
       const entries = Array.isArray(data?.session?.entries) ? data.session.entries : [];
-      const items = entries.filter((e) => e && (e.kind === 'message' || e.kind === 'tool_call' || e.kind === 'tool_result')).map((e) => {
-        if (e.kind === 'message') {
-          return { role: e.role === 'user' ? 'user' : 'assistant', kind: 'message', title: '', text: String(e.content || ''), status: 'completed' };
+      const items = [];
+      for (const entry of entries) {
+        if (!entry) continue;
+        const role = entry.kind === 'message' ? entry.role : entry.kind;
+        if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
+          items.push({ role, kind: 'message', title: '', text: entry.content, status: 'completed' });
+        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+          items.push({ role: 'tool', kind: entry.kind, title: entry.toolName || 'tool', text: entry.content || '', status: entry.toolStatus || 'completed' });
         }
-        return { role: 'tool', kind: e.kind, title: String(e.toolName || 'tool'), text: String(e.content || ''), status: String(e.toolStatus || 'completed') };
-      });
+      }
       sendRes(id, { sessionId: addPrefix(sid), items });
     } catch {
       sendRes(id, { sessionId: addPrefix(sid), items: [] });
@@ -304,6 +308,7 @@ async function handleRequest(req) {
         body: JSON.stringify({
           sessionId: sid,
           prompt,
+          contextPolicy: params.contextPolicy,
           agentId: 'osmat',
           ...(modelId ? { modelId } : {}),
           ...(effort ? { effort } : {}),
@@ -334,12 +339,19 @@ async function handleRequest(req) {
           } else if (evType === 'thinking_delta' || evType === 'thinking') {
             const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
             if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
-          } else if (evType === 'tool_start') {
-            pushUpdate('tool_call', { toolCallId: payload.callId || payload.id || 'tool', title: payload.toolName || 'tool', status: 'in_progress' });
-          } else if (evType === 'tool_end') {
-            pushUpdate('tool_call_update', { toolCallId: payload.callId || payload.id || 'tool', status: payload.ok === false ? 'failed' : 'completed', content: [{ type: 'content', content: { type: 'text', text: String(payload.preview || payload.output || '') } }] });
+          } else if (evType === 'tool_start' || evType === 'tool_end') {
+            const toolCallId = payload.toolCallId || payload.callId || payload.id || 'tool';
+            if (evType === 'tool_start') {
+              pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
+            } else {
+              const text = String(payload.outputPreview || payload.preview || payload.output || '');
+              pushUpdate('tool_call_update', {
+                toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
+                content: [{ type: 'content', content: { type: 'text', text } }],
+              });
+            }
           } else if (evType === 'run_error' && typeof payload?.message === 'string') {
-            pushUpdate('agent_message_chunk', { content: { type: 'text', text: '\\n[Osmat Error] ' + payload.message } });
+            throw new Error(payload.message);
           }
         }
       }

@@ -93,7 +93,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       Authorization: 'Bearer magpie-osmat',
-      'User-Agent': 'osmat/2.9.4',
+      'User-Agent': 'osmat/2.9.5',
       'X-Magpie-Session': 'sess_anth_1',
       'anthropic-version': '2023-06-01',
       'x-api-key': 'magpie-osmat',
@@ -192,7 +192,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       role: 'user',
       content: [
         { type: 'tool_result', tool_use_id: 't1', content: 'export const a = 1;', is_error: false },
-        { type: 'tool_result', tool_use_id: 't2', content: 'ENOENT', is_error: true },
+        { type: 'tool_result', tool_use_id: 't2', content: 'ENOENT', is_error: true, cache_control: { type: 'ephemeral' } },
       ],
     });
 
@@ -203,7 +203,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       thinking: 'Checking git status first.',
       text: '检视文件结构 OK',
       toolCalls: [{ id: 'toolu_99', name: 'read_file', inputJson: '{"path":"src/index.ts"}', input: { path: 'src/index.ts' } }],
-      usage: { inputTokens: 512, outputTokens: 77, cacheReadTokens: 384, cacheWriteTokens: 64 },
+      usage: { inputTokens: 512, outputTokens: 77, cacheReadTokens: 384, cacheInputTokens: 960, cacheWriteTokens: 64 },
       resolvedModel: 'anthropic/claude-sonnet-4-6-real',
       resolvedProvider: 'anthropic-direct',
     });
@@ -271,6 +271,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
 
     const req = captured[0]!;
     expect(req.url).toBe('/v1/responses');
+    expect(req.body.prompt_cache_key).toBe('sess_codex');
     expect(req.body.instructions).toBe('System rule A\n\nSystem rule B');
     expect(req.body.reasoning).toEqual({ effort: 'xhigh', summary: 'auto' });
     expect(req.body.input).toEqual([
@@ -287,7 +288,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     expect(result.text).toBe('Running workspace verification.');
     expect(result.toolCalls).toHaveLength(1);
     expect(result.toolCalls[0]).toMatchObject({ id: 'call_codex_1', name: 'exec_shell', input: { command: 'git status' } });
-    expect(result.usage).toEqual({ inputTokens: 260, outputTokens: 48, cacheReadTokens: 192, cacheWriteTokens: 0 });
+    expect(result.usage).toEqual({ inputTokens: 260, outputTokens: 48, cacheReadTokens: 192, cacheInputTokens: 260, cacheWriteTokens: 0 });
     expect(result.resolvedModel).toBe('cloud/codex/gpt-6.2-codex-2026');
   });
 
@@ -326,7 +327,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       thinking: 'Need file content.',
       text: 'Reading now.',
       toolCalls: [{ id: 'call_ds_1', name: 'read_file', inputJson: '{"path":"packages/plugins/src/index.ts"}', input: { path: 'packages/plugins/src/index.ts' } }],
-      usage: { inputTokens: 140, outputTokens: 64, cacheReadTokens: 80, cacheWriteTokens: 0 },
+      usage: { inputTokens: 140, outputTokens: 64, cacheReadTokens: 80, cacheInputTokens: 140, cacheWriteTokens: 0 },
     });
   });
 

@@ -88,6 +88,7 @@ export interface OptimisticRemotePrompt {
 }
 
 export interface CachedAgentHubSnapshot {
+  endpoint?: { hub: string; account?: string };
   cachedAt: number;
   configured: boolean;
   cursor: number;
@@ -155,6 +156,7 @@ export function readCachedAgentHubSnapshot(): CachedAgentHubSnapshot | null {
     const parsed = JSON.parse(raw) as Partial<CachedAgentHubSnapshot>;
     if (!Array.isArray(parsed.runners) || !Array.isArray(parsed.sessions)) return null;
     return {
+      endpoint: parsed.endpoint,
       cachedAt: typeof parsed.cachedAt === 'number' ? parsed.cachedAt : Date.now(),
       configured: Boolean(parsed.configured),
       cursor: typeof parsed.cursor === 'number' ? parsed.cursor : 0,
@@ -180,6 +182,7 @@ export function writeCachedAgentHubSnapshot(snap: CachedAgentHubSnapshot): void 
       return (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
     });
     const compact: CachedAgentHubSnapshot = {
+      endpoint: snap.endpoint,
       cachedAt: snap.cachedAt,
       configured: snap.configured,
       cursor: snap.cursor,

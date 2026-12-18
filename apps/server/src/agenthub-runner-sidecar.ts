@@ -302,17 +302,22 @@ export class AgentHubRunnerSidecarManager {
   }
 
   /** Checks strictly persisted binding.json + identity.json (by mtime; never gateway-sync.json hints). */
-  public hasConfirmedBindingFor(gatewayUrl: string): { bound: boolean; deviceId: string | null; boundGateway: string | null } {
+  public hasConfirmedBindingFor(gatewayUrl: string) {
     const target = gatewayUrl.trim().replace(/\/+$/, '').toLowerCase();
-    if (!target) return { bound: false, deviceId: null, boundGateway: null };
+    if (!target) return { bound: false, deviceId: null, boundGateway: null, routes: [] };
     const identity = this.readFreshestRunnerJson('identity.json');
     const binding = this.readFreshestRunnerJson('binding.json');
     const deviceId = typeof identity?.device_id === 'string' && identity.device_id.trim() ? identity.device_id.trim() : null;
     const boundGateway = this.extractBoundGatewayFromBinding(binding);
     const matched = Boolean(
-      deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target,
+      deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
+      (!binding?.device_id || binding.device_id === deviceId),
     );
-    return { bound: matched, deviceId, boundGateway };
+    const routes = matched && binding?.registered === true && binding.device_id === deviceId ? [
+      ...(Array.isArray(binding?.preferred_gateways) ? binding.preferred_gateways : []),
+      ...(Array.isArray(binding?.fallback_gateways) ? binding.fallback_gateways : []),
+    ].filter((value): value is string => typeof value === 'string') : [];
+    return { bound: matched, deviceId, boundGateway, routes };
   }
 
   private async probeLocalStatusDetailed(timeoutMs = 4_000): Promise<LocalStatusProbe> {

@@ -1,6 +1,6 @@
 import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, mergeTranscriptEvents,
-  type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionDetail, type RemoteSessionInfo,
+  type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
@@ -31,7 +31,7 @@ export async function readRemoteHistory(
   const session = context.sessions.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   let local = context.runners.some(runner => runner.id === runnerId && runner.localDirect);
   let gateway = Boolean(local && session?.gatewayHistory && context.streamConnected);
-  if (gateway && session?.providerSessionId && (preferLocal || !hasTranscriptContent(cached?.events ?? []))) {
+  if (local && session?.providerSessionId && (preferLocal || !hasTranscriptContent(cached?.events ?? []))) {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
       provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
     }).catch(() => null);
@@ -39,7 +39,7 @@ export async function readRemoteHistory(
     const snapshot = page?.data?.local_direct && page.data.events?.[0];
     if (snapshot && hasTranscriptContent([snapshot])) {
       return {
-        detail: null, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: true,
+        detail: null, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: gateway,
         commands: cached?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
       };
     }
@@ -122,40 +122,92 @@ function keepVisibleWindow(frame: RemoteEventEnvelope, items: HistoryItem[]) {
   return { ...frame, payload: { ...frame.payload, event: { ...event, raw } } };
 }
 
+// Legacy snapshots may omit message IDs. Match only within the same turn so identical
+// replies to different prompts remain distinct.
+function confirmedMessageIndex(events: RemoteEventEnvelope[], items: HistoryItem[]) {
+  return events.findLastIndex(frame => {
+    const event = toCoreRemoteEvent(frame).payload.event;
+    if (event?.kind !== 'item/completed') return false;
+    const params = event.raw?.params;
+    const item = params?.item as { id?: string; type?: string; text?: string } | undefined;
+    if (!params || !item || (item.type !== 'agentMessage' && item.type !== 'userMessage')) return false;
+    const turn = extractEventTurnId(params);
+    const role = item.type === 'agentMessage' ? 'assistant' : 'user';
+    return items.some(entry => (item.id && entry.id === item.id) ||
+      (turn && entry.turn_id === turn && entry.role === role && item.text && entry.text === item.text));
+  });
+}
+
+function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEventEnvelope) {
+  const after = extractSnapshotItemsArray(snapshot);
+  if (!after) return false;
+  const index = events.findLastIndex(event => extractSnapshotItemsArray(event));
+  if (index < 0 || index === events.length - 1) return false;
+  const tail = events.slice(index + 1);
+  if (!hasTranscriptContent(tail)) return false;
+  const missing = tail.slice(confirmedMessageIndex(tail, after) + 1);
+  if (!hasTranscriptContent(missing)) return false;
+  const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
+  // An HTTP-verified gateway cursor can acknowledge earlier deltas during compaction.
+  if (!completed && snapshot.cursor > 0) return false;
+  const before = extractSnapshotItemsArray(events[index]);
+  const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
+  if (completed && lastTurn && before?.some(item => item.turn_id === lastTurn)) return true;
+  return !!before && JSON.stringify(before) === JSON.stringify(after);
+}
+
 export function mergeStreamFrames(
   cached: CachedRemoteSessionEntry | null | undefined, events: RemoteEventEnvelope[], incoming: RemoteEventEnvelope[],
 ) {
   if (cached?.direct && events[0]?.cursor !== 0) return events;
-  const turn = finalAnswerTurn(events);
+  let turn = finalAnswerTurn(events);
   const cursor = cached?.cursorMeta.cursor ?? 0;
-  if (!turn) return mergeTranscriptEvents(events, incoming, cursor);
-  const fresh: RemoteEventEnvelope[] = [];
+  if (!turn && !incoming.some(frame => extractSnapshotItemsArray(frame))) return mergeTranscriptEvents(events, incoming, cursor);
+  let fresh: RemoteEventEnvelope[] = [];
+  let merged = events;
   for (const frame of incoming) {
     const event = toCoreRemoteEvent(frame).payload.event;
     if (event?.kind === 'history/snapshot') {
-      if (shouldRejectRegressiveBackgroundSnapshot(events, [frame], cached?.direct)) continue;
-      const items = extractSnapshotItemsArray(events.findLast(entry => extractSnapshotItemsArray(entry)));
-      fresh.push(items ? keepVisibleWindow(frame, items) : frame);
+      // A completed message and a late snapshot can arrive in one animation frame.
+      merged = mergeTranscriptEvents(merged, fresh, cursor);
+      fresh = [];
+      if (missingStreamContent(merged, frame) || shouldRejectRegressiveBackgroundSnapshot(merged, [frame], cached?.direct)) continue;
+      const items = extractSnapshotItemsArray(merged.findLast(entry => extractSnapshotItemsArray(entry)));
+      merged = mergeTranscriptEvents(merged, [items ? keepVisibleWindow(frame, items) : frame], cursor);
+      turn = finalAnswerTurn(merged);
       continue;
     }
     const params = event?.raw?.params;
-    if (params && extractEventTurnId(params) === turn &&
+    if (turn && params && extractEventTurnId(params) === turn &&
         (event?.kind === 'turn/started' || event?.kind.startsWith('item/'))) continue;
     fresh.push(frame);
   }
-  return mergeTranscriptEvents(events, fresh, cursor);
+  return fresh.length ? mergeTranscriptEvents(merged, fresh, cursor) : merged;
 }
 
 export function mergeHistoryWithLiveEvents(
-  history: RemoteEventEnvelope[],
-  cursor: number,
+  result: NonNullable<Awaited<ReturnType<typeof readRemoteHistory>>>,
   previous: CachedRemoteSessionEntry | null,
   live: RemoteEventEnvelope[],
-  detail: RemoteSessionDetail | null,
-  reset: boolean,
 ) {
+  const { events: history, detail, direct, truncatedReset, cursorMeta } = result;
+  if (!live.length || truncatedReset) return history;
+  if (direct) {
+    // Local snapshots have no gateway watermark. A read started before the last stream
+    // update cannot supersede it. Keep the live cache and its cursor together.
+    const index = live.findLastIndex(event => extractSnapshotItemsArray(event));
+    if (index >= 0 && previous?.events !== live) return null;
+    if (history[0]?.cursor !== 0) return history;
+    if (index >= 0) return missingStreamContent(live, history[0]) ? null : history;
+    // A cold read may be the first base for an already streaming answer.
+    const through = confirmedMessageIndex(live, extractSnapshotItemsArray(history[0]) ?? []);
+    return mergeStreamFrames(null, history, live.slice(through + 1));
+  }
   const epoch = previous?.cursorMeta.replayEpoch;
-  if (reset || (epoch && detail && epoch !== detail.replay_epoch) || previous?.events === live) return history;
+  if (epoch && detail && epoch !== detail.replay_epoch) return history;
+  if (live === history) return history;
   if (previous?.direct && live[0]?.cursor !== 0) return history;
-  return mergeTranscriptEvents(history, live, cursor);
+  const merged = mergeTranscriptEvents(history, live, cursorMeta.cursor);
+  const last = merged.at(-1);
+  return last && missingStreamContent(live, last) ? null : merged;
 }

@@ -50,7 +50,7 @@ export function useRemoteSessionTitles(
   const { runnerId, hubSessionId, provider, providerSessionId } = target ?? {};
   useEffect(() => {
     setTitles(new Map());
-  }, [endpoint, online]);
+  }, [endpoint]);
   useEffect(() => {
     if (!runnerId || !hubSessionId || !providerSessionId) return;
     const controller = new AbortController();

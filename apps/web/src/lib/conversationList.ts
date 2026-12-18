@@ -75,6 +75,7 @@ export function filterConversations(items: readonly Conversation[], device: stri
   const pool = device === 'all' ? items : items.filter(item => item.runnerId === device);
   const counts = new Map<string, number>();
   for (const item of pool) counts.set(item.normalizedAgent, (counts.get(item.normalizedAgent) ?? 0) + 1);
+  if (agent !== 'all' && !counts.has(agent)) counts.set(agent, 0);
   const agentOptions = [
     { id: 'all', label: isEn ? 'All agents' : '全部 Agent', count: pool.length },
     ...Array.from(counts, ([id, count]) => ({ id, label: getAgentBrandMeta(id).label, count })),
@@ -83,7 +84,7 @@ export function filterConversations(items: readonly Conversation[], device: stri
   return {
     agentOptions,
     items: pool.filter(item => {
-      if (counts.has(agent) && agent !== item.normalizedAgent) return false;
+      if (agent !== 'all' && agent !== item.normalizedAgent) return false;
       return !search || [item.title, item.workspaceLeaf, item.workspacePath, item.runnerLabel, item.agent,
         getAgentBrandMeta(item.agent).label, item.model].join(' ').toLowerCase().includes(search);
     }),

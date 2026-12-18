@@ -1,14 +1,34 @@
-/**
- * Osmat v2.7.4 — Persistent Non-Destructive Remote Session Archive Store (`archivedSessionsStore.ts`).
- * - Pure frontend display ignore-list persisted in `localStorage` (`osmat.archivedRemoteSessions.v1`).
- * - Never touches or deletes underlying Antigravity / Codex / Claude / SQLite files on disk.
- * - Tracks both `providerSessionId` and `hubSessionId` keys so archived sessions stay hidden whether
- *   they appear as bound sessions or discovery candidates, and supports single & batch archive/restore.
- * Author: Tanner
- */
+/** Account-scoped archive keys. The original session files stay on the workstation. */
+import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import { useCallback, useEffect, useState } from 'react';
+import type { Conversation } from '../lib/conversationList';
+import type { OsmatProductStore } from '../types/product';
 
-const STORAGE_KEY = 'osmat.archivedRemoteSessions.v1';
+const LEGACY_KEY = 'osmat.archivedRemoteSessions.v1';
+export interface ArchiveSnapshot {
+  scope: string;
+  revision: number;
+  keys: string[];
+}
+
+type Changes = Record<string, boolean>;
+type SendPatch = (scope: string, changes: Changes) => Promise<ArchiveSnapshot>;
+
+const LAST_SCOPE = LEGACY_KEY + '.scope';
+const cachedKey = () => {
+  const scope = readLocalJson<string>(LAST_SCOPE, '');
+  return scope ? LEGACY_KEY + '.' + scope : LEGACY_KEY;
+};
+let storageKey = cachedKey();
+let shared: ArchiveSnapshot | undefined;
+let sendPatch: SendPatch | undefined;
+let onFailure: (() => void) | undefined;
+const sending = new Set<string>();
+let failed = false;
+const applying = new Set<string>();
+let retryMirror = false;
+const pendingKey = () => storageKey + '.pending';
+const pending = () => readLocalJson<Changes>(pendingKey(), {});
 const MAX_STORED_KEYS = 4000;
 
 export interface RemoteArchivableRef {
@@ -43,41 +63,26 @@ export function buildRemoteArchiveKeys(ref: RemoteArchivableRef): string[] {
 
 export function readArchivedRemoteSessionKeys(): Set<string> {
   if (memoryCache) return new Set(memoryCache);
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return new Set();
-  }
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      memoryCache = new Set();
-      return new Set();
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      memoryCache = new Set();
-      return new Set();
-    }
-    const clean = parsed
-      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      .slice(-MAX_STORED_KEYS);
-    memoryCache = new Set(clean);
-    return new Set(memoryCache);
-  } catch {
-    memoryCache = new Set();
-    return new Set();
-  }
+  const raw = readLocalJson<unknown>(storageKey, []);
+  const keys = Array.isArray(raw) ? raw.filter(key => typeof key === 'string' && key.trim()) : [];
+  memoryCache = new Set(keys.slice(-MAX_STORED_KEYS));
+  return new Set(memoryCache);
 }
 
 export function writeArchivedRemoteSessionKeys(next: ReadonlySet<string>): void {
+  const previous = readArchivedRemoteSessionKeys();
+  const changes = pending();
+  for (const key of previous) if (!next.has(key)) changes[key] = false;
+  for (const key of next) if (!previous.has(key)) changes[key] = true;
+  if (storageKey !== LEGACY_KEY) writeLocalJson(pendingKey(), changes);
+  cacheKeys(next);
+  void flushArchiveChanges();
+}
+
+function cacheKeys(next: ReadonlySet<string>): void {
   const trimmed = Array.from(next).slice(-MAX_STORED_KEYS);
   memoryCache = new Set(trimmed);
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-    } catch {
-      /* ignore quota errors */
-    }
-  }
+  writeLocalJson(storageKey, trimmed);
   notifyAll();
 }
 
@@ -90,8 +95,141 @@ export function isRemoteItemArchived(
   return keys.some((k) => archivedKeys.has(k));
 }
 
-export function resetArchivedRemoteSessionCacheForTests(): void {
+function applyShared(snapshot: ArchiveSnapshot) {
+  // A delayed acknowledgement can retire an optimistic mark after a newer snapshot arrived.
+  if (!shared || snapshot.revision >= shared.revision) shared = snapshot;
+  const keys = new Set(shared.keys);
+  for (const [key, archived] of Object.entries(pending())) {
+    if (archived) keys.add(key);
+    else keys.delete(key);
+  }
+  const current = readArchivedRemoteSessionKeys();
+  if (keys.size !== current.size || [...keys].some(key => !current.has(key))) cacheKeys(keys);
+}
+
+export async function flushArchiveChanges(): Promise<void> {
+  if (!shared || !sendPatch || sending.has(shared.scope)) return;
+  const scope = shared.scope;
+  const keyForUpload = pendingKey();
+  const changes = pending();
+  if (!Object.keys(changes).length) return;
+  sending.add(scope);
+  try {
+    const result = await sendPatch(scope, changes);
+    if (result.scope !== scope || !Array.isArray(result.keys) || !Number.isSafeInteger(result.revision)) throw new Error('invalid_archive_response');
+    const remaining = readLocalJson<Changes>(keyForUpload, {});
+    for (const [key, value] of Object.entries(changes)) {
+      if (remaining[key] === value) delete remaining[key];
+    }
+    writeLocalJson(keyForUpload, remaining);
+    if (scope !== shared?.scope) return;
+    applyShared(result);
+    failed = false;
+  } catch {
+    if (scope !== shared?.scope) return;
+    if (!failed) onFailure?.();
+    failed = true;
+    return;
+  } finally {
+    sending.delete(scope);
+  }
+  await flushArchiveChanges();
+}
+
+export function syncRemoteArchives(
+  snapshot: ArchiveSnapshot | null, runners: readonly { id: string }[], send: SendPatch, warn?: () => void,
+) {
+  if (snapshot === null) return disconnectArchiveSync();
+  if (!snapshot?.scope || !Array.isArray(snapshot.keys) || !Number.isSafeInteger(snapshot.revision)) return;
+  sendPatch = send;
+  onFailure = warn;
+  if (shared?.scope !== snapshot.scope) {
+    writeLocalJson(LAST_SCOPE, snapshot.scope);
+    storageKey = LEGACY_KEY + '.' + snapshot.scope;
+    memoryCache = null;
+    failed = false;
+    shared = undefined;
+  }
+  // Import only legacy marks belonging to a runner in this account.
+  const legacy = readLocalJson<string[]>(LEGACY_KEY, []);
+  if (Array.isArray(legacy) && legacy.length) {
+    const imported = legacy.filter(key => typeof key === 'string' &&
+      runners.some(r => key.startsWith('h:' + r.id + ':') || key.startsWith('p:' + r.id + ':')));
+    if (imported.length) {
+      const changes = pending();
+      for (const key of imported) changes[key] ??= true;
+      writeLocalJson(pendingKey(), changes);
+      writeLocalJson(LEGACY_KEY, legacy.filter(key => !imported.includes(key)));
+    }
+  }
+  const initial = !shared;
+  applyShared(snapshot);
+  if (initial || retryMirror) notifyAll();
+  retryMirror = false;
+  return flushArchiveChanges();
+}
+
+export function disconnectArchiveSync(): void {
+  if (storageKey === LEGACY_KEY) return;
+  shared = undefined;
+  sendPatch = undefined;
+  writeLocalJson(LAST_SCOPE, '');
+  storageKey = LEGACY_KEY;
   memoryCache = null;
+  notifyAll();
+}
+
+export function resetArchivedRemoteSessionCacheForTests(): void {
+  shared = undefined;
+  sendPatch = undefined;
+  storageKey = cachedKey();
+  memoryCache = null;
+}
+
+// A native row and its workstation mirror are one conversation. On first contact import
+// existing local marks. Later, apply only changes made since the previous reconciliation.
+export function syncMirroredArchives(
+  items: readonly Conversation[], keys: ReadonlySet<string>, archiveSession: OsmatProductStore['archiveSession'],
+) {
+  if (!shared) return;
+  const previousKey = storageKey + '.native';
+  const previous = new Set(readLocalJson<string[]>(previousKey, []));
+  const next = new Set(keys);
+  let changed = false;
+  for (const item of items) {
+    if (item.kind !== 'local' || !item.mirror) continue;
+    const id = item.session.sessionId;
+    if (applying.has(id)) continue;
+    const local = Boolean(item.session.archived);
+    const remote = isRemoteItemArchived(item.mirror, keys);
+    const localChanged = local !== previous.has(id);
+    if (localChanged) {
+      for (const key of buildRemoteArchiveKeys(item.mirror)) {
+        if (local) next.add(key);
+        else next.delete(key);
+      }
+    } else if (local !== remote) {
+      applying.add(id);
+      void archiveSession(id, remote, true).then(saved => {
+        applying.delete(id);
+        if (!saved) {
+          retryMirror = true;
+          return;
+        }
+        const confirmed = new Set(readLocalJson<string[]>(previousKey, []));
+        if (remote) confirmed.add(id);
+        else confirmed.delete(id);
+        writeLocalJson(previousKey, [...confirmed]);
+      });
+      continue;
+    } else continue;
+    if (local) previous.add(id);
+    else previous.delete(id);
+    changed = true;
+  }
+  if (!changed) return;
+  writeLocalJson(previousKey, [...previous]);
+  if (next.size !== keys.size || [...next].some(key => !keys.has(key))) writeArchivedRemoteSessionKeys(next);
 }
 
 export function useArchivedRemoteSessions() {
@@ -101,7 +239,7 @@ export function useArchivedRemoteSessions() {
     const sync = () => setArchivedKeys(readArchivedRemoteSessionKeys());
     listeners.add(sync);
     const onStorage = (evt: StorageEvent) => {
-      if (evt.key === STORAGE_KEY) {
+      if (evt.key === storageKey) {
         memoryCache = null;
         sync();
       }
@@ -165,6 +303,7 @@ export function useArchivedRemoteSessions() {
 
   return {
     archivedKeys,
+    localOnly: storageKey === LEGACY_KEY,
     isArchived,
     archiveOne,
     unarchiveOne,

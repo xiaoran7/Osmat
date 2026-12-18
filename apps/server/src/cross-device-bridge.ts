@@ -96,9 +96,9 @@ function isEphemeralRemoteWorkspace(wsId: string, label?: string): boolean {
   );
 }
 
-function normalizeRemoteAgentType(raw: unknown): string {
+function normalizeRemoteAgentType(raw: unknown, available: string[]): string {
   const clean = String(raw ?? '').trim().toLowerCase();
-  if (!clean || clean === 'auto') return 'codex';
+  if (!clean || clean === 'auto') return available.includes('osmat') ? 'osmat' : 'codex';
   if (clean === 'claude' || clean === 'claude-code' || clean === 'claude_code') return 'claude_code';
   if (clean === 'antigravity' || clean === 'agy') return 'antigravity';
   return clean;
@@ -491,6 +491,23 @@ export class CrossDeviceBridge {
       if (!runnerId) {
         return { ok: false, code: 'MISSING_RUNNER_ID', message: 'runnerId is required. Call pc_list_devices first.' };
       }
+      if (action === 'read_session') {
+        const hub = String(input.hubSessionId ?? '').trim();
+        const after = input.after ?? 0;
+        if (!hub || !Number.isSafeInteger(after) || Number(after) < 0) {
+          return { ok: false, code: 'INVALID_SESSION_CURSOR', message: 'Provide hubSessionId and a non-negative cursor.' };
+        }
+        const path = '/v3/remote/sessions/' + encodeURIComponent(runnerId) + '/' + encodeURIComponent(hub);
+        const commandId = String(input.commandId ?? '').trim();
+        const query = new URLSearchParams({ after: String(after) });
+        if (commandId) query.set('commandId', commandId);
+        const page = await this.agentHubClient.proxyJson('GET', path + '/replies?' + query);
+        if (!page.ok) return { ok: false, code: page.code ?? 'HTTP_' + page.status, message: 'Cannot read the delegated session.' };
+        if (commandId && (page.body.commandId !== commandId || !page.body.status)) {
+          return { ok: false, code: 'COMMAND_STATUS_UNAVAILABLE', message: 'Gateway did not return the requested command status.' };
+        }
+        return { ok: true, data: page.body };
+      }
       if (action === 'system_status') {
         const res = await this.agentHubClient.proxyJson('GET', `/v3/remote/runners/${encodeURIComponent(runnerId)}/system`);
         if (res.ok) return { ok: true, data: res.body.system ?? res.body };
@@ -525,42 +542,44 @@ export class CrossDeviceBridge {
         if (!target.hostGeneration) {
           return { ok: false, code: 'MISSING_HOST_GENERATION', message: `Target PC "${runnerId}" has not reported host_generation yet.` };
         }
+        const cursor = sessionsProxy.ok ? Number(sessionsProxy.body.cursor ?? 0) : 0;
         const explicitSessionId = String(input.hubSessionId ?? input.hub_session_id ?? '').trim();
         const clientCmdId = `xdev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const dispatchCommand = async (payload: Record<string, unknown>) => {
+        const hubSessionId = explicitSessionId || `osmat-${clientCmdId}`;
+        const dispatchCommand = async (command: Record<string, unknown>, workspaceId?: string) => {
+          const payload = {
+            client_cmd_id: clientCmdId, hub_session_id: hubSessionId, host_generation: target.hostGeneration, command,
+          };
+          const session = { runnerId, hubSessionId, workspaceId, cursor, commandId: clientCmdId };
           if (this.localRunnerDirect) {
             const direct = await this.localRunnerDirect.executeCommandDirect(runnerId, payload);
             if (direct.handled) {
-              return { ok: direct.status >= 200 && direct.status < 300, status: direct.status, body: direct.body, code: typeof direct.body.error === 'string' ? direct.body.error : undefined };
+              if (direct.body.ok !== true) {
+                return { ok: false, code: String(direct.body.error ?? 'command_rejected'), message: String(direct.body.message ?? 'Local command rejected.') };
+              }
+              return { ok: true, data: { ...session, status: 'accepted', accepted: true, local: true } };
             }
           }
-          return this.agentHubClient.proxyJson('POST', `/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, payload);
+          const res = await this.agentHubClient.proxyJson('POST', `/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, payload);
+          if (!res.ok && res.status < 500) {
+            return { ok: false, code: res.code ?? `HTTP_${res.status}`, message: String(res.body.message ?? 'Remote PC command rejected.') };
+          }
+          if (!res.ok || res.body.status !== 'queued' || res.body.client_cmd_id !== clientCmdId) {
+            return { ok: false, code: 'COMMAND_OUTCOME_UNKNOWN', data: { ...session, status: 'indeterminate' },
+              message: 'Use read_session with this commandId before retrying.' };
+          }
+          return { ok: true, data: { ...session, status: 'queued' } };
         };
 
         if (explicitSessionId) {
-          const cmdRes = await dispatchCommand({
-            client_cmd_id: clientCmdId,
-            hub_session_id: explicitSessionId,
-            host_generation: target.hostGeneration,
-            command: {
-              action: 'send_prompt',
-              text: prompt,
-              acquire_control: true,
-            },
-          });
-          return cmdRes.ok
-            ? { ok: true, data: { runnerId, hubSessionId: explicitSessionId, accepted: true, response: cmdRes.body } }
-            : { ok: false, code: cmdRes.code ?? `HTTP_${cmdRes.status}`, message: String(cmdRes.body.message ?? 'Remote PC command rejected.') };
+          return dispatchCommand({ action: 'send_prompt', text: prompt, acquire_control: true });
         }
 
         const requestedWs = String(input.workspacePath ?? input.workspace_path ?? '').trim();
         const validWorkspaces = target.workspaces.filter((w) => REMOTE_WORKSPACE_ID_RE.test(w));
-        const resolvedWs =
-          requestedWs && REMOTE_WORKSPACE_ID_RE.test(requestedWs)
-            ? requestedWs
-            : validWorkspaces.find((w) => !isEphemeralRemoteWorkspace(w, target.workspaceLabels[w])) ??
-              validWorkspaces[0] ??
-              '';
+        const resolvedWs = requestedWs && requestedWs !== '.'
+          ? validWorkspaces.find(id => id === requestedWs || target.workspaceLabels[id] === requestedWs)
+          : validWorkspaces.find(id => !isEphemeralRemoteWorkspace(id, target.workspaceLabels[id])) ?? validWorkspaces[0];
         if (!resolvedWs) {
           return {
             ok: false,
@@ -568,23 +587,11 @@ export class CrossDeviceBridge {
             message: 'A valid remote workspace ID (ws-*) is required to create a new PC session; call pc_list_devices to inspect workspaces.',
           };
         }
-        const hubSessionId = `osmat-xdev-${Date.now()}`;
-        const agentType = normalizeRemoteAgentType(input.agent);
-        const cmdRes = await dispatchCommand({
-          client_cmd_id: clientCmdId,
-          hub_session_id: hubSessionId,
-          host_generation: target.hostGeneration,
-          command: {
-            action: 'connect',
-            mode: 'create',
-            workspace_path: resolvedWs,
-            agent_type: agentType,
-            initial_prompt: { text: prompt },
-          },
-        });
-        return cmdRes.ok
-          ? { ok: true, data: { runnerId, hubSessionId, workspaceId: resolvedWs, accepted: true, response: cmdRes.body } }
-          : { ok: false, code: cmdRes.code ?? `HTTP_${cmdRes.status}`, message: String(cmdRes.body.message ?? 'Remote PC command rejected.') };
+        return dispatchCommand({
+          action: 'connect', mode: 'create', workspace_path: resolvedWs,
+          agent_type: normalizeRemoteAgentType(input.agent, target.availableAgents),
+          initial_prompt: { text: prompt },
+        }, resolvedWs);
       }
       return { ok: false, code: 'UNSUPPORTED_ACTION', message: `Unsupported pc_control action: "${action}".` };
     }
@@ -667,12 +674,14 @@ export function buildCrossDeviceAgentToolsRuntime(
       },
       {
         name: 'pc_control',
-        description: 'Inspect hardware status, get Remote Control connection info, or dispatch an agent task to a same-account online PC running Osmat.',
+        description: 'dispatch_session starts or continues a PC task. For queued tasks use read_session with commandId to check acceptance before retrying. Read replies by cursor and append matching segments in order.',
         inputSchema: {
           type: 'object',
           properties: {
             runnerId: { type: 'string', description: 'Target PC runner ID from pc_list_devices.' },
-            action: { type: 'string', enum: ['system_status', 'remote_control_info', 'dispatch_session'] },
+            action: { type: 'string', enum: ['system_status', 'remote_control_info', 'dispatch_session', 'read_session'] },
+            after: { type: 'integer', description: 'For read_session use the cursor returned by dispatch or the last page.' },
+            commandId: { type: 'string', description: 'For read_session pass the commandId of a queued dispatch.' },
             prompt: { type: 'string', description: 'Prompt to dispatch when action="dispatch_session".' },
             workspacePath: { type: 'string', description: 'Remote workspace ID (ws-*) from pc_list_devices for new sessions.' },
             hubSessionId: { type: 'string', description: 'Existing hub session ID when continuing an active remote session.' },

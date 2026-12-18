@@ -395,15 +395,6 @@
 }
 
 .ah-turn-group > .remote-live-progress { margin: 0; }
-.ah-msg-row.is-settled-turn {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 6lh;
-}
-@supports not (content-visibility: auto) {
-  .ah-msg-row.is-settled-turn {
-    contain: layout style paint;
-  }
-}
 .ah-msg-row.is-user {
   display: flex;
   flex-direction: column;

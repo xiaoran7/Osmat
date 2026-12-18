@@ -90,6 +90,7 @@ open class PhoneDirectWireClient(
         val outputTokens: Int = 0,
         val cacheReadTokens: Int = 0,
         val cacheWriteTokens: Int = 0,
+        val cacheInputTokens: Int = 0,
     )
 
     data class AgentToolSpec(
@@ -111,6 +112,7 @@ open class PhoneDirectWireClient(
         data class User(
             val content: String,
             val images: List<WireImageAttachment> = emptyList(),
+            val checkpointSummary: String? = null,
         ) : AgentMessage()
 
         data class Assistant(
@@ -461,7 +463,12 @@ open class PhoneDirectWireClient(
                     val u = payload["usage"].objOrNull()
                     u?.get("prompt_tokens").intOrNull()?.let { st.inTokens = it }
                     u?.get("completion_tokens").intOrNull()?.let { st.outTokens = it }
-                    u?.get("prompt_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                    val hits = u?.get("prompt_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()
+                        ?: u?.get("prompt_cache_hit_tokens").intOrNull()
+                    if (hits != null) {
+                        st.cacheReadTokens = hits
+                        if (st.inTokens == 0) u?.get("prompt_cache_miss_tokens").intOrNull()?.let { st.inTokens = hits + it }
+                    }
                 }
 
                 WireProtocol.GEMINI -> PhoneWireGeminiAndPayloads.processGeminiPayload(st, payload)
@@ -483,7 +490,12 @@ open class PhoneDirectWireClient(
         st.toolAccumulators.values.forEach { finalizeCall(it.id, it.name, it.args.toString(), it.fallbackObj) }
         remainingResponses.forEach { finalizeCall(it.id, it.name, it.args.toString().ifEmpty { it.initialArgs }, it.fallbackObj) }
 
-        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens)
+        val cacheInput = when {
+            !st.cacheReported -> 0
+            protocol == WireProtocol.MESSAGES -> st.inTokens + st.cacheReadTokens + st.cacheWriteTokens
+            else -> st.inTokens
+        }
+        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens, cacheInput)
         return if (st.streamError != null) {
             AgentWireOutcome(false, statusCode, protocol, st.thinkingBuf.toString(), st.textBuf.toString(), st.emittedCalls, "error", st.streamError, st.thinkingBlocks, st.reasoningBuf.toString(), usage)
         } else {
@@ -557,7 +569,9 @@ open class PhoneDirectWireClient(
                 val u = resp["usage"].objOrNull()
                 u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
                 u?.get("output_tokens").intOrNull()?.let { st.outTokens = it }
-                u?.get("input_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                val details = u?.get("input_tokens_details").objOrNull()
+                details?.get("cached_tokens").intOrNull()?.let { st.cacheReadTokens = it }
+                details?.get("cache_write_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
                 val status = resp["status"].strOrNull() ?: if (evType == "response.incomplete") "incomplete" else "completed"
                 st.explicitStopReason = if (status == "incomplete") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
             }

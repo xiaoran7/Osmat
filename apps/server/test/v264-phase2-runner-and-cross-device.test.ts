@@ -163,6 +163,7 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
                   device_name: 'demo-pc',
                   host_generation: 'gen-hello-42',
                   workspaces: [VALID_WS_ID],
+                  available_agents: [{ id: 'osmat', available: true, launchable: true }],
                 },
               },
             ],
@@ -172,7 +173,7 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
       }
       if (method === 'POST' && url === '/v3/remote/runners/pc-demo-pc/commands') {
         dispatchedCommands.push(body);
-        return { status: 202, body: { status: 'queued', seq: 1 } };
+        return { status: 202, body: { status: 'queued', seq: 1, client_cmd_id: body.client_cmd_id } };
       }
       if (method === 'POST' && url === '/v3/remote/runners/pc-demo-pc/remote-control/session') {
         return {
@@ -292,7 +293,7 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
       action: 'connect',
       mode: 'create',
       workspace_path: VALID_WS_ID,
-      agent_type: 'codex',
+      agent_type: 'osmat',
       initial_prompt: { text: 'run tests' },
     });
 
@@ -411,9 +412,19 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
       if (method === 'GET' && url === '/v3/remote/mobile-nodes') {
         return { status: 200, body: { nodes: [] } };
       }
+      if (method === 'GET' && url === '/v3/remote/sessions/dev-demo-pc/hub-1/replies?after=6') {
+        return { status: 200, body: { cursor: 8, state: 'idle', replies: [{ cursor: 8, text: 'verified' }] } };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions/dev-demo-pc/hub-1/replies?after=6&commandId=cmd-1') {
+        return { status: 200, body: { cursor: 6, commandId: 'cmd-1', status: 'rejected', code: 'busy', replies: [] } };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions/dev-demo-pc/hub-1/replies?after=6&commandId=cmd-2') {
+        return { status: 200, body: { cursor: 8, state: 'idle', replies: [] } };
+      }
       if (method === 'POST' && url === '/v3/remote/runners/dev-demo-pc/commands') {
         dispatched.push(body);
-        return { status: 202, body: { status: 'queued' } };
+        if (body.hub_session_id === 'timeout') return { status: 504, body: { error: 'gateway_timeout' } };
+        return { status: 202, body: { status: 'queued', client_cmd_id: body.hub_session_id === 'unknown' ? 'wrong' : body.client_cmd_id } };
       }
       return { status: 404, body: { ok: false } };
     });
@@ -429,6 +440,11 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
     expect(peers.pcs[0]?.workspaceLabels?.[REAL_WS]).toBe('D: Demospace/Project/Example-App');
     expect(peers.pcs[0]?.availableAgents).toEqual(['codex', 'claude_code']);
 
+    const invalid = await bridge.executeTool('pc_control', {
+      runnerId: 'dev-demo-pc', action: 'dispatch_session', workspacePath: 'unknown', prompt: 'check',
+    });
+    expect(invalid.code).toBe('INVALID_WORKSPACE_ID');
+    expect(dispatched).toHaveLength(0);
     const dispatchRes = await bridge.executeTool('pc_control', {
       runnerId: 'dev-demo-pc',
       action: 'dispatch_session',
@@ -436,6 +452,19 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
       prompt: 'audit tests',
     });
     expect(dispatchRes.ok).toBe(true);
+    expect(dispatchRes.data).toMatchObject({
+      status: 'queued', hubSessionId: dispatched[0]?.hub_session_id, commandId: dispatched[0]?.client_cmd_id,
+    });
+    expect(dispatchRes.data).not.toHaveProperty('accepted');
+    const readCommand = (commandId: string) => bridge.executeTool('pc_control', {
+      runnerId: 'dev-demo-pc', action: 'read_session', hubSessionId: 'hub-1', after: 6, commandId,
+    });
+    expect((await readCommand('cmd-1')).data).toMatchObject({ status: 'rejected', code: 'busy', cursor: 6 });
+    expect(await readCommand('cmd-2')).toMatchObject({ ok: false, code: 'COMMAND_STATUS_UNAVAILABLE' });
+    const read = await bridge.executeTool('pc_control', {
+      runnerId: 'dev-demo-pc', action: 'read_session', hubSessionId: 'hub-1', after: 6,
+    });
+    expect(read.data).toMatchObject({ cursor: 8, replies: [{ text: 'verified' }] });
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]?.command).toEqual({
       action: 'connect',
@@ -444,5 +473,15 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
       agent_type: 'claude_code',
       initial_prompt: { text: 'audit tests' },
     });
+    const unknown = await bridge.executeTool('pc_control', {
+      runnerId: 'dev-demo-pc', action: 'dispatch_session', hubSessionId: 'unknown', prompt: 'follow up',
+    });
+    expect(unknown).toMatchObject({ ok: false, code: 'COMMAND_OUTCOME_UNKNOWN', data: { hubSessionId: 'unknown' } });
+    expect(dispatched[1]?.command).toEqual({ action: 'send_prompt', text: 'follow up', acquire_control: true });
+    const timeout = await bridge.executeTool('pc_control', {
+      runnerId: 'dev-demo-pc', action: 'dispatch_session', hubSessionId: 'timeout', prompt: 'follow up',
+    });
+    expect(timeout).toMatchObject({ ok: false, data: { status: 'indeterminate', commandId: dispatched[2]?.client_cmd_id } });
+    expect(dispatched).toHaveLength(3);
   });
 });

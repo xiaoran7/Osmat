@@ -116,6 +116,16 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     const listed = (await (await fetch(`${url1}/v1/sessions`)).json()) as { sessions: PersistentChatSession[] };
     expect(listed.sessions[0]?.sessionId).toBe(s1.sessionId);
 
+    await fetch(`${url1}/v1/sessions/${s2.sessionId}`, {
+      method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ archived: true }),
+    });
+    const candidates = await (await fetch(`${url1}/v1/osmat-runner/local-sessions`)).json();
+    expect(candidates.sessions).toContainEqual(expect.objectContaining({ providerSessionId: s2.sessionId, archived: true }));
+    expect(candidates.sessions[0]).not.toHaveProperty('entries');
+    await fetch(`${url1}/v1/sessions/${s2.sessionId}`, {
+      method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ archived: false }),
+    });
+
     const branchRes = await fetch(`${url1}/v1/sessions/${s1.sessionId}/branch`, {
       method: 'POST', headers: jsonHeaders,
       body: JSON.stringify({ entryId: `${s1.sessionId}-e02`, newTitle: 'Branched Clean Path' }),
@@ -152,6 +162,25 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     expect(boot2.sessions.map((s) => s.sessionId)).toContain(s1.sessionId);
     expect(boot2.sessions.map((s) => s.sessionId)).toContain(branched.sessionId);
     expect(boot2.sessions.map((s) => s.sessionId)).not.toContain(s2.sessionId);
+  });
+
+  it('saves a manual checkpoint without selecting a model or probing the provider', async () => {
+    let requests = 0;
+    const srv = createOsmatServer({
+      port: 0, dataDir: await makeDir('osmat-compact-'), workspaceDir: await makeDir('osmat-ws-'),
+      skipAdbProbe: true, magpieUrl: 'https://api.example.test/v1',
+      fetchImpl: async () => { requests++; throw new Error('unexpected provider request'); },
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    const res = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ sessionId: 'manual', prompt: '/compact keep next steps', harnessMode: 'omo-dag' }),
+    });
+    const events = parseSseFrames(await res.text());
+    expect(events.find(e => e.event === 'compaction_done')?.data.summary).toContain('keep next steps');
+    expect(events.at(-1)?.data).toMatchObject({ type: 'run_done', turnsExecuted: 0 });
+    expect(requests).toBe(0);
   });
 
   it('streams POST /v1/runs/stream SSE, creates pre-edit checkpoints, rolls back edits & created files, and supports steer + abort', async () => {
@@ -366,6 +395,14 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     expect(comp3.cachePrefixPreserved).toBe(true);
     expect(comp3.stablePrefixHash).toBe(comp1.stablePrefixHash);
     expect(comp3.combinedText).toContain('Added mid-session note.');
+
+    writeFileSync(join(workspaceDir, 'AGENTS.md'), 'Use the integration fixture.', 'utf8');
+    const changed = (await (await fetch(`${url}/v1/prompt/compile`, {
+      method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded' }),
+    })).json()) as CompiledSystemPrompt & { fromCache: boolean };
+    expect(changed.fromCache).toBe(false);
+    expect(changed.combinedText).toContain('Use the integration fixture.');
+    expect(changed.cachePrefixPreserved).toBe(false);
   });
 
   it('tracks persistent CWD in /v1/terminal/exec, drives ADB UI/media executors, and strictly blocks SSRF in web_fetch', async () => {

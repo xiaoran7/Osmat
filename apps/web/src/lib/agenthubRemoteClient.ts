@@ -157,10 +157,105 @@ export function parseSharedComposer(value: unknown): SharedComposer | null | und
   };
 }
 
+function parseRemoteRunner(r: Record<string, unknown>, fallbackId = ''): RemoteRunnerInfo {
+  const id = String(r.runner_id ?? r.id ?? fallbackId);
+  const hello = r.hello && typeof r.hello === 'object' ? (r.hello as Record<string, unknown>) : null;
+  const discovery = hello?.discovery as { codex_goal?: boolean; candidates?: unknown } | undefined;
+  const parsedHello = parseRunnerHelloData(hello);
+  return {
+    id,
+    online: r.online === undefined ? !!fallbackId : Boolean(r.online),
+    ...(r.local_direct === true ? { localDirect: true } : {}),
+    hostGeneration: parsedHello.hostGeneration || String(r.host_generation ?? r.hostGeneration ?? ''),
+    deviceName:
+      parsedHello.deviceName ??
+      (typeof r.device_name === 'string' ? r.device_name : typeof r.label === 'string' ? r.label : undefined),
+    workspaces: parsedHello.workspaces,
+    workspaceLabels: parsedHello.workspaceLabels,
+    remoteFsSupported: r.remote_fs !== false,
+    codexTurnSteer: r.codex_turn_steer === true,
+    ...(parsedHello.connectInitialPrompt !== undefined
+      ? { connectInitialPrompt: parsedHello.connectInitialPrompt }
+      : typeof r.connect_initial_prompt === 'boolean'
+        ? { connectInitialPrompt: r.connect_initial_prompt }
+        : {}),
+    ...(typeof r.universal_preview === 'boolean'
+      ? { universalPreview: r.universal_preview }
+      : parsedHello.universalPreview !== undefined
+        ? { universalPreview: parsedHello.universalPreview }
+        : {}),
+    ...(typeof r.codex_session_control === 'boolean'
+      ? { codexSessionControl: r.codex_session_control }
+      : parsedHello.codexSessionControl !== undefined
+        ? { codexSessionControl: parsedHello.codexSessionControl }
+        : {}),
+    ...(typeof r.session_release === 'boolean'
+      ? { sessionRelease: r.session_release }
+      : parsedHello.sessionRelease !== undefined
+        ? { sessionRelease: parsedHello.sessionRelease }
+        : {}),
+    ...(typeof r.attach_running === 'boolean'
+      ? { attachRunning: r.attach_running }
+      : parsedHello.attachRunning !== undefined
+        ? { attachRunning: parsedHello.attachRunning }
+        : {}),
+    ...(parsedHello.availableAgents ? { availableAgents: parsedHello.availableAgents } : {}),
+    ...(parsedHello.models ? { models: parsedHello.models } : {}),
+    ...(discovery && typeof discovery.codex_goal === 'boolean' ? { codexGoal: discovery.codex_goal } : {}),
+    candidates: parsedHello.candidates,
+    pendingApprovals: parsedHello.pendingApprovals,
+    pendingQuestions: parsedHello.pendingQuestions,
+    hasFullDiscovery: parsedHello.hasFullDiscovery && r.gateway_pending !== true,
+    discoveryPending: !fallbackId && r.local_direct === true && !Array.isArray(discovery?.candidates),
+  };
+}
+
+type SessionList = Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>;
+type GatewayState = 'pending' | 'unavailable' | 'partial';
+
+// An incomplete list only describes the rows it contains. A local binding may also
+// replace a gateway alias for the same native session.
+export function retainMissingSessions(current: SessionList, previous: SessionList, state: GatewayState) {
+  const offline = state === 'unavailable';
+  const present = new Set(current.runners.map(runner => runner.id));
+  const runners = [...current.runners];
+  for (const runner of previous.runners) {
+    if (!present.has(runner.id)) {
+      runners.push(offline ? { ...runner, online: false, hasFullDiscovery: false } : runner);
+    }
+  }
+  const hubKey = (item: RemoteSessionInfo) => `${item.runnerId}::${item.hubSessionId}`;
+  const nativeKey = (item: RemoteSessionInfo) => `${item.runnerId}::${item.providerSessionId?.toLowerCase()}`;
+  const sessions = current.sessions.map(item => ({ ...item }));
+  const byHub = new Map(sessions.map(item => [hubKey(item), item]));
+  const byNative = new Map(sessions.filter(item => item.providerSessionId).map(item => [nativeKey(item), item]));
+  for (const old of previous.sessions) {
+    const fresh = byHub.get(hubKey(old)) ?? (old.providerSessionId && byNative.get(nativeKey(old)));
+    if (!fresh) {
+      sessions.push(offline ? { ...old, online: false, controlConnected: false } : old);
+      continue;
+    }
+    if (!fresh.hasExplicitTitle && old.hasExplicitTitle) {
+      fresh.title = old.title;
+      fresh.hasExplicitTitle = true;
+    }
+    fresh.lastActivityAtMs ??= old.lastActivityAtMs;
+    if (fresh.hubSessionId === old.hubSessionId) {
+      if (fresh.composer === undefined) fresh.composer = old.composer;
+      if (state === 'pending') fresh.gatewayHistory ||= old.gatewayHistory;
+    }
+  }
+  return { runners, sessions, cursor: previous.cursor };
+}
+
 export async function fetchRemoteSessionsSnapshot(
-  previous?: Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>,
-): Promise<RemoteSessionsSnapshot> {
-  const res = await fetchRemoteJson<Record<string, unknown>>('/v3/remote/sessions');
+  previous?: SessionList,
+  localOnly = false,
+  signal?: AbortSignal,
+): Promise<RemoteSessionsSnapshot & { gateway?: GatewayState }> {
+  const path = '/v3/remote/sessions' + (localOnly ? '?osmat_local=1' : '');
+  const deadline = AbortSignal.timeout(12_000);
+  const res = await fetchRemoteJson<Record<string, unknown>>(path, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
   if (!res.ok || !res.data) {
     if (res.errorCode === 'AGENTHUB_NOT_CONFIGURED') {
       return { configured: false, cursor: 0, runners: [], sessions: [] };
@@ -177,56 +272,7 @@ export async function fetchRemoteSessionsSnapshot(
   const rawRunners = Array.isArray(raw.runners) ? (raw.runners as Array<Record<string, unknown>>) : [];
   const runners: RemoteRunnerInfo[] = rawRunners
     .filter((r) => typeof r.runner_id === 'string' || typeof r.id === 'string')
-    .map((r) => {
-      const id = String(r.runner_id ?? r.id ?? '');
-      const hello = r.hello && typeof r.hello === 'object' ? (r.hello as Record<string, unknown>) : null;
-      const parsedHello = parseRunnerHelloData(hello);
-      return {
-        id,
-        online: Boolean(r.online),
-        ...(r.local_direct === true ? { localDirect: true } : {}),
-        hostGeneration: parsedHello.hostGeneration || String(r.host_generation ?? r.hostGeneration ?? ''),
-        deviceName:
-          parsedHello.deviceName ??
-          (typeof r.device_name === 'string' ? r.device_name : typeof r.label === 'string' ? r.label : undefined),
-        workspaces: parsedHello.workspaces,
-        workspaceLabels: parsedHello.workspaceLabels,
-        remoteFsSupported: r.remote_fs !== false,
-        codexTurnSteer: r.codex_turn_steer === true,
-        ...(parsedHello.connectInitialPrompt !== undefined
-          ? { connectInitialPrompt: parsedHello.connectInitialPrompt }
-          : typeof r.connect_initial_prompt === 'boolean'
-            ? { connectInitialPrompt: r.connect_initial_prompt }
-            : {}),
-        ...(typeof r.universal_preview === 'boolean'
-          ? { universalPreview: r.universal_preview }
-          : parsedHello.universalPreview !== undefined
-            ? { universalPreview: parsedHello.universalPreview }
-            : {}),
-        ...(typeof r.codex_session_control === 'boolean'
-          ? { codexSessionControl: r.codex_session_control }
-          : parsedHello.codexSessionControl !== undefined
-            ? { codexSessionControl: parsedHello.codexSessionControl }
-            : {}),
-        ...(typeof r.session_release === 'boolean'
-          ? { sessionRelease: r.session_release }
-          : parsedHello.sessionRelease !== undefined
-            ? { sessionRelease: parsedHello.sessionRelease }
-            : {}),
-        ...(typeof r.attach_running === 'boolean'
-          ? { attachRunning: r.attach_running }
-          : parsedHello.attachRunning !== undefined
-            ? { attachRunning: parsedHello.attachRunning }
-            : {}),
-        ...(parsedHello.availableAgents ? { availableAgents: parsedHello.availableAgents } : {}),
-        ...(parsedHello.models ? { models: parsedHello.models } : {}),
-        ...(parsedHello.hasFullDiscovery ? { codexGoal: (hello?.discovery as { codex_goal?: boolean } | undefined)?.codex_goal === true } : {}),
-        candidates: parsedHello.candidates,
-        pendingApprovals: parsedHello.pendingApprovals,
-        pendingQuestions: parsedHello.pendingQuestions,
-        hasFullDiscovery: parsedHello.hasFullDiscovery,
-      };
-    });
+    .map(r => parseRemoteRunner(r));
 
   const runnerMap = new Map(runners.map((r) => [r.id, r]));
   const rawSessions = Array.isArray(raw.sessions) ? (raw.sessions as Array<Record<string, unknown>>) : [];
@@ -276,82 +322,32 @@ export async function fetchRemoteSessionsSnapshot(
     });
   }
 
-  // A local-only response during a gateway outage says nothing about other workstations.
-  if (raw.gateway_unavailable === true && previous?.cursor) {
-    const missing = previous.runners.filter(runner => !runner.localDirect && !runnerMap.has(runner.id));
-    const ids = new Set(missing.map(runner => runner.id));
-    for (const runner of missing) runners.push({ ...runner, online: false, hasFullDiscovery: false });
-    for (const session of previous.sessions) {
-      if (ids.has(session.runnerId)) sessions.push({ ...session, online: false, controlConnected: false });
-    }
-    return { configured: true, cursor: previous.cursor, runners, sessions };
+  const gateway = raw.gateway_pending === true ? 'pending' : raw.gateway_unavailable === true ? 'unavailable'
+    : raw.has_more === true || raw.truncated === true ? 'partial' : undefined;
+  const cursor = typeof raw.cursor === 'number' ? raw.cursor : 0;
+  if (gateway) {
+    const list = { cursor, runners, sessions };
+    return { configured: true, gateway, ...(previous ? retainMissingSessions(list, previous, gateway) : list) };
   }
   return {
     configured: true,
-    cursor: typeof raw.cursor === 'number' ? raw.cursor : 0,
+    cursor,
+    archives: (raw.archives ?? null) as RemoteSessionsSnapshot['archives'],
     runners,
     sessions,
   };
 }
 
-export async function fetchRemoteRunnerHello(runnerId: string, signal?: AbortSignal) {
+export async function fetchRemoteRunnerHello(runnerId: string, signal?: AbortSignal, localOnly = false) {
   const res = await fetchRemoteJson<Record<string, unknown>>(
-    `/v3/remote/runners/${encodeURIComponent(runnerId)}/hello`,
+    `/v3/remote/runners/${encodeURIComponent(runnerId)}/hello` + (localOnly ? '?osmat_local=1' : ''),
     { signal },
   );
   if (!res.ok || !res.data) {
     return { ok: false as const, status: res.status, runner: null, errorCode: res.errorCode, errorMessage: res.errorMessage };
   }
-  const raw = res.data;
-  const hello = raw.hello && typeof raw.hello === 'object' ? (raw.hello as Record<string, unknown>) : null;
-  const parsed = parseRunnerHelloData(hello);
-  return {
-    ok: true as const,
-    status: res.status,
-    runner: {
-      id: String(raw.runner_id ?? runnerId),
-      online: raw.online !== undefined ? Boolean(raw.online) : true,
-      ...(raw.local_direct === true ? { localDirect: true } : {}),
-      hostGeneration: parsed.hostGeneration,
-      deviceName: parsed.deviceName,
-      workspaces: parsed.workspaces,
-      workspaceLabels: parsed.workspaceLabels,
-      remoteFsSupported: raw.remote_fs !== false,
-      codexTurnSteer: raw.codex_turn_steer === true,
-      ...(parsed.connectInitialPrompt !== undefined
-        ? { connectInitialPrompt: parsed.connectInitialPrompt }
-        : typeof raw.connect_initial_prompt === 'boolean'
-          ? { connectInitialPrompt: raw.connect_initial_prompt }
-          : {}),
-      ...(typeof raw.universal_preview === 'boolean'
-        ? { universalPreview: raw.universal_preview }
-        : parsed.universalPreview !== undefined
-          ? { universalPreview: parsed.universalPreview }
-          : {}),
-      ...(typeof raw.codex_session_control === 'boolean'
-        ? { codexSessionControl: raw.codex_session_control }
-        : parsed.codexSessionControl !== undefined
-          ? { codexSessionControl: parsed.codexSessionControl }
-          : {}),
-      ...(typeof raw.session_release === 'boolean'
-        ? { sessionRelease: raw.session_release }
-        : parsed.sessionRelease !== undefined
-          ? { sessionRelease: parsed.sessionRelease }
-          : {}),
-      ...(typeof raw.attach_running === 'boolean'
-        ? { attachRunning: raw.attach_running }
-        : parsed.attachRunning !== undefined
-          ? { attachRunning: parsed.attachRunning }
-          : {}),
-      ...(parsed.availableAgents ? { availableAgents: parsed.availableAgents } : {}),
-      ...(parsed.models ? { models: parsed.models } : {}),
-      codexGoal: (hello?.discovery as { codex_goal?: boolean } | undefined)?.codex_goal === true,
-      candidates: parsed.candidates,
-      pendingApprovals: parsed.pendingApprovals,
-      pendingQuestions: parsed.pendingQuestions,
-      hasFullDiscovery: parsed.hasFullDiscovery,
-    } satisfies RemoteRunnerInfo,
-  };
+  const runner = parseRemoteRunner(res.data, runnerId);
+  return { ok: true as const, status: res.status, runner };
 }
 
 function historySignal(signal?: AbortSignal) {

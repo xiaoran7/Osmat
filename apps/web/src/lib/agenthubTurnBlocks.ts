@@ -38,6 +38,7 @@ export function buildTurnRenderBlocks(
   const includeReasoning = options.showReasoning !== false;
   const includeToolActivity = options.showToolActivity !== false;
   const blocks: TurnRenderBlock[] = [];
+  const replies = new Map<string, number>();
   let buffer: MergedRemoteTranscriptItem[] = [];
 
   const pushActivity = (key: string, entries: ConversationActivityEntry[]) => {
@@ -79,6 +80,13 @@ export function buildTurnRenderBlocks(
         prev.item = { ...prev.item, images: mergedImages };
       }
       return;
+    }
+    // A streamed reply has a wire ID, while the same reply in an older history file may have none.
+    if (block.item.kind === 'assistant' && block.item.turnId) {
+      const key = `reply:${block.item.turnId}:${block.optimisticMeta?.phase ?? ''}`;
+      const occurrence = replies.get(key) ?? 0;
+      replies.set(key, occurrence + 1);
+      block.key = `${key}:${occurrence}`;
     }
     blocks.push(block);
   };

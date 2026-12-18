@@ -97,6 +97,7 @@ export interface OsmatNotificationPrefs {
 }
 
 export interface OsmatChatUiPrefs {
+  contextPolicy?: import('@osmat/protocol').ContextPolicy;
   syncDrafts?: boolean;
   runningSend: RunningSendMode;
   showReasoning: boolean;

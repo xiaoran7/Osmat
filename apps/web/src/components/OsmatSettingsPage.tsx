@@ -236,7 +236,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
         label: t.secChat,
         summary: isEn ? 'Thinking, Tools & Skills' : '思考过程 · 工具合并 · 技能',
         icon: <IconChat size={16} />,
-        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 技能 skills .osmat 配置 目录 代码换行`,
+        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context 技能 skills .osmat 配置 目录 代码换行`,
       },
       {
         id: 'notifications',

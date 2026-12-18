@@ -16,7 +16,7 @@ import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './an
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
-import { withLocalClaudeEfforts } from './local-runner-merge.js';
+import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
@@ -129,27 +129,7 @@ export async function handleEmbeddedAgentHubRoute(
   }
 
   if (method === 'GET' && pathname === '/v1/osmat-runner/local-sessions') {
-    const sessions = ctx.productStore.listSessionSummaries(false);
-    const candidates = sessions.slice(0, 60).map((s) => {
-      const parsedTs = Date.parse(s.updatedAt);
-      const lastActivityAtMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
-      const activeRun = ctx.productStore.getActiveRun(s.sessionId);
-      const executionState = activeRun
-        ? (activeRun.status === 'awaiting_approval' ? 'awaiting_permission' : 'running')
-        : 'idle';
-      return {
-        provider: 'osmat',
-        providerSessionId: s.sessionId,
-        title: s.title || 'Osmat 对话',
-        workspacePath: s.workspacePath || '',
-        model: s.modelId || ctx.productStore.getSettings().defaultModelId || undefined,
-        lastActivityAtMs,
-        executionState,
-        desktopActive: Boolean(activeRun),
-        resumable: true,
-        messageCount: s.entryCount ?? s.entries.length,
-      };
-    });
+    const candidates = listOsmatSessionCandidates(ctx.productStore);
     sendJson(res, 200, {
       ok: true,
       provider: 'osmat',
@@ -628,6 +608,20 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     const localDirect = ctx.localRunnerDirect;
+    const helloMatch = method === 'GET' ? /^\/v3\/remote\/runners\/([^/]+)\/hello$/.exec(safePath) : null;
+    // Desktop opens this read alongside the ordinary gateway request. Never forward it upstream.
+    if (reqUrl.searchParams.has('osmat_local')) {
+      const unavailable = { ok: false, error: 'local_snapshot_unavailable' };
+      if (!localDirect || method !== 'GET' || (!helloMatch && safePath !== '/v3/remote/sessions')) {
+        sendJson(res, 404, unavailable);
+        return true;
+      }
+      const local = helloMatch
+        ? await localDirect.enrichRemoteRunnerHelloResponse(decodeURIComponent(helloMatch[1]!), 404, unavailable, [])
+        : await localDirect.enrichRemoteSessionsResponse(404, unavailable, true);
+      sendJson(res, local.status, { ...local.body, gateway_pending: true });
+      return true;
+    }
     if (!localDirect && safePath === '/v3/remote/events' && reqUrl.searchParams.get('osmat_snapshot') === '1') {
       sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
       return true;
@@ -672,7 +666,6 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     // Merge live local `osmat-runner` discovery (real-time running states) & models into `/hello`.
-    const helloMatch = method === 'GET' ? /^\/v3\/remote\/runners\/([^/]+)\/hello$/.exec(safePath) : null;
     if (helloMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(helloMatch[1]!);
       const [proxied, osmatModels] = await Promise.all([

@@ -267,7 +267,10 @@ export async function parseGeminiGenerateContentSse(
       if (usage) {
         if (typeof usage.promptTokenCount === 'number') outcome.usage.inputTokens = usage.promptTokenCount;
         if (typeof usage.candidatesTokenCount === 'number') outcome.usage.outputTokens = usage.candidatesTokenCount;
-        if (typeof usage.cachedContentTokenCount === 'number') outcome.usage.cacheReadTokens = usage.cachedContentTokenCount;
+        if (typeof usage.cachedContentTokenCount === 'number') {
+          outcome.usage.cacheReadTokens = usage.cachedContentTokenCount;
+          outcome.usage.cacheInputTokens = outcome.usage.inputTokens;
+        }
         ctx.onEvent?.({ type: 'usage', usage: { ...outcome.usage } });
       }
     },

@@ -101,7 +101,7 @@ describe('@osmat/harness — analyzeTaskPrompt & routeTaskAndModel', () => {
     expect(repoDag.sideEffectRisk).toBe('high');
   });
 
-  it('routes (ModelCapabilityTier x TaskProfile) across pi-sovereign, omo-guarded, and omo-dag', () => {
+  it('leaves planning to the model by default and honors explicit OMO selection', () => {
     const diy = makeDiy();
 
     const simpleRepo = analyzeTaskPrompt('修复 score.ts 的边界条件并运行测试', 'desktop');
@@ -112,7 +112,10 @@ describe('@osmat/harness — analyzeTaskPrompt & routeTaskAndModel', () => {
     expect(piDecision.selfCompactionEnabled).toBe(true);
     expect(piDecision.cacheStrategy).toBe('transcript-incremental-system');
 
-    const weakDecision = routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, simpleRepo, diy);
+    const automatic = routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, simpleRepo, diy);
+    expect(automatic.resolvedMode).toBe('pi-sovereign');
+    expect(automatic.enabledGuards).toEqual(['multimodal-context-firewall']);
+    const weakDecision = routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, simpleRepo, diy, 'omo-guarded');
     expect(weakDecision.resolvedMode).toBe('omo-guarded');
     expect(weakDecision.hashlineEnabled).toBe(true);
     expect(weakDecision.enabledGuards).toEqual(
@@ -128,7 +131,8 @@ describe('@osmat/harness — analyzeTaskPrompt & routeTaskAndModel', () => {
     );
 
     const complexArch = analyzeTaskPrompt('重构多模块架构并编排跨包并行 DAG 测试流水线', 'android');
-    const dagDecision = routeTaskAndModel(FRONTIER_MODEL, complexArch, diy);
+    expect(routeTaskAndModel(FRONTIER_MODEL, complexArch, diy).resolvedMode).toBe('pi-sovereign');
+    const dagDecision = routeTaskAndModel(FRONTIER_MODEL, complexArch, diy, 'omo-dag');
     expect(dagDecision.resolvedMode).toBe('omo-dag');
     expect(dagDecision.enabledGuards).toContain('claim-receipt-verifier');
     expect(dagDecision.executionPlane).toBe('workstation-remote');
@@ -362,7 +366,7 @@ describe('@osmat/harness — Interactive Run Traces & Live/Zero-Mock Turn Stream
     const guardedTrace = buildInteractiveRunTrace({
       prompt: '修复阈值越界 bug',
       model: WEAK_TEXT_ONLY_MODEL,
-      decision: routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, analyzeTaskPrompt('修复阈值越界 bug'), diy)
+      decision: routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, analyzeTaskPrompt('修复阈值越界 bug'), diy, 'omo-guarded')
     });
     expect(guardedTrace.some((e) => e.toolName === 'hashline_edit')).toBe(true);
     expect(guardedTrace.at(-1)?.receiptCheck?.passed).toBe(true);
@@ -371,7 +375,7 @@ describe('@osmat/harness — Interactive Run Traces & Live/Zero-Mock Turn Stream
     const dagTrace = buildInteractiveRunTrace({
       prompt: finPrompt,
       model: FRONTIER_MODEL,
-      decision: routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(finPrompt, 'android'), diy)
+      decision: routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(finPrompt, 'android'), diy, 'omo-dag')
     });
     expect(dagTrace.some((e) => e.kind === 'approval_gate')).toBe(true);
   });

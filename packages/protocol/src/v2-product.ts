@@ -44,6 +44,7 @@ export interface CompiledSystemPrompt {
   systemBlocks: string[];
   totalTokens: number;
   stablePrefixHash: string;
+  configurationHash?: string;
   cachePrefixPreserved: boolean;
   compiledAt: string;
   activeSkillIds: string[];

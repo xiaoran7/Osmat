@@ -307,6 +307,7 @@ describe('@osmat/harness desktop agent parity', () => {
     const res = await runAdaptiveAgentLoop({
       prompt: 'Run echo one and echo two',
       sessionId: 's_hitl',
+      priorEntries: [{ id: 'old', parentId: null, timestamp: '', kind: 'user', harnessMode: 'omo-guarded', content: 'x'.repeat(5000) }],
       model: FRONTIER,
       decision,
       diy: DIY,
@@ -319,7 +320,8 @@ describe('@osmat/harness desktop agent parity', () => {
       },
     });
     expect(res.ok).toBe(true);
-    expect(res.compactionsTriggered).toBeGreaterThanOrEqual(1);
+    const recovery = res.entries.find(entry => entry.compaction?.trigger === 'overflow-recovery')?.compaction;
+    expect(recovery?.tokensAfter).toBeLessThan(recovery!.tokensBefore);
     // Second exec_shell bypassed prompt because first returned allowInSession: true
     expect(approvalCalls).toEqual(['exec_shell']);
     expect(res.entries.some((e) => e.kind === 'tool_result' && (e.content ?? '').includes('ran:echo two'))).toBe(true);
@@ -335,6 +337,8 @@ describe('@osmat/harness desktop agent parity', () => {
 
     const streamTurn: WireStreamFn = async (req) => {
       if (req.sessionId.includes('-sub-')) {
+        expect(req.systemBlocks.join(' ')).not.toContain('parent-only-memory');
+        expect(req.tools.map(tool => tool.name)).not.toContain('codemode');
         if (req.messages[0]?.content.includes('READONLY_SUB')) {
           // Attempt unauthorized write_file inside readonly subagent!
           const alreadyRejected = req.messages.some((m) => m.role === 'tool_result' && m.content.includes('[UNAUTHORIZED_TOOL]'));
@@ -391,6 +395,7 @@ describe('@osmat/harness desktop agent parity', () => {
     const res = await runAdaptiveAgentLoop({
       prompt: 'Run subagents',
       sessionId: 's_sub_sec',
+      initialMemory: { memoryEntries: ['parent-only-memory'] },
       model: FRONTIER,
       decision,
       diy: DIY,

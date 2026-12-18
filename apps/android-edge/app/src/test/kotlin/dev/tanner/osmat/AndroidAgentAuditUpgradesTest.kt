@@ -2,6 +2,8 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.keepalive.OnDeviceAgentHelpers
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
+import dev.tanner.osmat.keepalive.OnDeviceContextTools
+import dev.tanner.osmat.keepalive.sessionContext
 import dev.tanner.osmat.keepalive.OnDeviceFileAndSkillTools
 import dev.tanner.osmat.keepalive.OnDeviceWebAndSearchTools
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
@@ -10,11 +12,14 @@ import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.HeraldAssistService
 import dev.tanner.osmat.privilege.TwinNotificationListener
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -32,6 +37,162 @@ class AndroidAgentAuditUpgradesTest {
         val dir = Files.createTempDirectory("osmat-audit-test").toFile()
         val keyGen = KeyGenerator.getInstance("AES").apply { init(256) }
         return SecureConfigStore(keyGen.generateKey(), LinkedHashMap(), dir) to dir
+    }
+
+    @Test
+    fun storageLimitKeepsCheckpointAndCompleteToolBatches() {
+        val turn = listOf(
+            StoredSessionMessage("user", "request"),
+            StoredSessionMessage("assistant", "", toolCalls = listOf(
+                SecureConfigStore.StoredToolCall("a", "read_file"), SecureConfigStore.StoredToolCall("b", "read_file"),
+            )),
+            StoredSessionMessage("tool", "first", toolCallId = "a"),
+            StoredSessionMessage("tool", "second", toolCallId = "b"),
+            StoredSessionMessage("assistant", "answer"),
+        )
+        val checkpoint = StoredSessionMessage("compaction", "preserve decisions")
+        val trimmed = SessionStoreSupport.trimMessagesAtTurnBoundary(listOf(checkpoint) + List(32) { turn }.flatten())
+        assertEquals(listOf(checkpoint) + List(31) { turn }.flatten(), trimmed)
+        val replay = OnDeviceAgentHelpers.rehydrateConversation(trimmed).messages
+        assertEquals("preserve decisions", (replay.first() as PhoneDirectWireClient.AgentMessage.User).checkpointSummary)
+        assertEquals(62, replay.filterIsInstance<PhoneDirectWireClient.AgentMessage.ToolResult>().count { !it.isError })
+    }
+
+    @Test
+    fun checkpointCarriesOnlyAvailableToolsAndLatestPcCursorAfterStorageTrim() = runBlocking {
+        val (store, dir) = newStore()
+        try {
+            val runner = OnDeviceAgentRunner(null, PhoneDirectWireClient(), store, EmbeddedPosixShell(File(dir, "ws")), null, null)
+            fun result(name: String, content: String) = StoredSessionMessage("tool", content, toolName = name)
+            val original = listOf(
+                StoredSessionMessage("user", "verify the import"),
+                result("tool_search", """{"activated":["web_fetch","removed","pc_control"]}"""),
+                result("pc_control", """{"runnerId":"pc","hubSessionId":"task","commandId":"cmd","cursor":4,"status":"queued"}"""),
+                StoredSessionMessage("user", "continue"),
+            )
+            store.appendStructuredMessages("resume", "test", original)
+            runner.runStreaming(OnDeviceAgentRunner.AgentRunParams("cp-1", "resume", "/compact focus")) { _, _ -> }
+            val page = result("pc_control", """{"runnerId":"pc","hubSessionId":"task","commandId":"cmd","cursor":12,"status":"accepted","replies":[{"text":"private output"}]}""")
+            store.appendStructuredMessages("resume", "test", listOf(page, StoredSessionMessage("user", "continue")))
+            runner.runStreaming(OnDeviceAgentRunner.AgentRunParams("cp-2", "resume", "/compact verify")) { _, _ -> }
+            store.appendStructuredMessages("resume", "test", List(161) { StoredSessionMessage("user", "next-$it") })
+            val history = store.getSession("resume")!!.messages
+            assertEquals("compaction", history.first().role)
+            val tools = OnDeviceContextTools(OnDeviceAgentHelpers.buildToolSpecs(), minimal = true, keepRecentTurns = 2)
+            tools.restoreTools(sessionContext(history).tools)
+            assertEquals("web_fetch", tools.active.last().name)
+            assertFalse(tools.active.any { it.name == "removed" || it.name == "pc_control" })
+            val summary = (OnDeviceAgentHelpers.rehydrateConversation(history).messages.first() as PhoneDirectWireClient.AgentMessage.User).content
+            assertTrue(summary.contains("verify the import"))
+            assertTrue(summary.contains("\"after\":12"))
+            assertTrue(summary.contains("\"commandId\":\"cmd\""))
+            assertFalse(summary.contains("\"after\":4") || summary.contains("private output"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun modelCheckpointWaitsForSiblingToolsAndRecallSurvivesReopen() = runBlocking {
+        val (store, dir) = newStore()
+        try {
+            store.saveGatewayConfig(apiBaseUrl = "https://api.example.test/v1", apiKey = "sk-test", defaultModel = "gpt-5.4")
+            val old = (1..3).map { SecureConfigStore.StoredSessionMessage("user", "unique-message-$it", entryId = "u$it") }
+            store.appendStructuredMessages("ctx", "gpt-5.4", old, emptyList())
+            var step = 0
+            val wire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(request: AgentWireRequest, onThinkingDelta: (String) -> Unit, onTextDelta: (String) -> Unit): AgentWireOutcome {
+                    fun call(name: String, arguments: JsonObject) = AgentToolCall("tool-$step-$name", name, arguments.toString(), arguments)
+                    val calls = when (++step) {
+                        1 -> {
+                            assertTrue(request.tools.any { it.name == "context_checkpoint" })
+                            assertFalse(request.tools.any { it.name == "web_fetch" })
+                            listOf(
+                                call("context_checkpoint", buildJsonObject {
+                                    put("action", "handoff_phase")
+                                    put("summary", "remember result")
+                                    put("keepRecentTurns", 1)
+                                }),
+                                call("tool_search", buildJsonObject { put("query", "web_fetch") }),
+                            )
+                        }
+                        2 -> {
+                            assertTrue(request.tools.any { it.name == "web_fetch" })
+                            assertTrue((request.messages.first() as AgentMessage.User).content.contains("remember result"))
+                            assertTrue(request.messages.takeLast(2).all { it is AgentMessage.ToolResult })
+                            listOf(call("context_checkpoint", buildJsonObject { put("action", "recall"); put("query", "unique-message-1") }))
+                        }
+                        3 -> {
+                            assertTrue((request.messages.last() as AgentMessage.ToolResult).content.contains("unique-message-1"))
+                            emptyList()
+                        }
+                        else -> {
+                            assertTrue(request.tools.any { it.name == "web_fetch" })
+                            emptyList()
+                        }
+                    }
+                    return AgentWireOutcome(ok = true, statusCode = 200, protocol = request.protocol,
+                        text = if (calls.isEmpty()) "done" else "", toolCalls = calls)
+                }
+            }
+            val runner = OnDeviceAgentRunner(null, wire, store, EmbeddedPosixShell(File(dir, "ws")), null, null)
+            val result = runner.runStreaming(OnDeviceAgentRunner.AgentRunParams("r_ctx", "ctx", "continue")) { _, _ -> }
+            assertTrue(result.ok)
+            val history = store.getSession("ctx")!!.messages
+            assertEquals("unique-message-1", history.first().content)
+            assertEquals("tool", history[history.indexOfFirst { it.role == "compaction" } - 1].role)
+            val replay = OnDeviceAgentHelpers.rehydrateConversation(history).messages
+            assertTrue((replay.first() as PhoneDirectWireClient.AgentMessage.User).content.contains("remember result"))
+            assertEquals(3, replay.count { it is PhoneDirectWireClient.AgentMessage.ToolResult })
+            val next = runner.runStreaming(OnDeviceAgentRunner.AgentRunParams("r_next", "ctx", "continue again")) { _, _ -> }
+            assertTrue(next.ok)
+            assertEquals(4, step)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun protocolCachingAndSignedParallelResultsSurviveCompaction() {
+        val calls = listOf("a", "b").map {
+            PhoneDirectWireClient.AgentToolCall(it, "observe", "{}", JsonObject(emptyMap()), thoughtSignature = "signed-$it")
+        }
+        val messages = mutableListOf(
+            PhoneDirectWireClient.AgentMessage.User("old"),
+            PhoneDirectWireClient.AgentMessage.Assistant("previous"),
+            PhoneDirectWireClient.AgentMessage.User("observe"),
+            PhoneDirectWireClient.AgentMessage.Assistant("", calls),
+            PhoneDirectWireClient.AgentMessage.ToolResult("a", "first", toolName = "observe",
+                images = listOf(PhoneDirectWireClient.WireImageAttachment("image/png", "AAAA"))),
+            PhoneDirectWireClient.AgentMessage.ToolResult("b", "second", toolName = "observe"),
+            PhoneDirectWireClient.AgentMessage.User("steer"),
+        )
+        OnDeviceAgentHelpers.compactConversation("sys", messages, 1, true, "old work")
+        val request = PhoneDirectWireClient.AgentWireRequest(
+            "https://example.test", null, "gpt-5.4", "sys", messages, emptyList(), sessionId = "session-a")
+        fun body(protocol: PhoneDirectWireClient.WireProtocol) =
+            Json.parseToJsonElement(PhoneWireGeminiAndPayloads.buildPayload(request.copy(protocol = protocol))).jsonObject
+        val gemini = body(PhoneDirectWireClient.WireProtocol.GEMINI)["contents"]!!.jsonArray
+        val model = gemini.first { it.jsonObject["role"]?.jsonPrimitive?.content == "model" }.jsonObject
+        assertEquals("signed-a", model["parts"]!!.jsonArray[0].jsonObject["thoughtSignature"]!!.jsonPrimitive.content)
+        val outputs = gemini.last().jsonObject["parts"]!!.jsonArray
+        assertEquals(listOf("a", "b"), outputs.take(2).map { it.jsonObject["functionResponse"]!!.jsonObject["id"]!!.jsonPrimitive.content })
+        assertTrue(outputs[2].jsonObject.containsKey("inlineData"))
+        val claude = body(PhoneDirectWireClient.WireProtocol.MESSAGES)["messages"]!!.jsonArray
+        val tail = claude.last().jsonObject["content"]!!.jsonArray
+        assertTrue(tail.last().jsonObject.containsKey("cache_control"))
+        assertEquals(1, tail.count { it.jsonObject.containsKey("cache_control") })
+        assertEquals("session-a", body(PhoneDirectWireClient.WireProtocol.RESPONSES)["prompt_cache_key"]!!.jsonPrimitive.content)
+        assertFalse(body(PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS).containsKey("prompt_cache_key"))
+
+        val usage = PhoneDirectWireClient().parseSsePayloadForTest(
+            """data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_cache_hit_tokens":96,"prompt_cache_miss_tokens":32}}
+
+data: [DONE]
+
+""").usage
+        assertEquals(128, usage.cacheInputTokens)
+        assertEquals(96, usage.cacheReadTokens)
     }
 
     @Test
@@ -120,7 +281,6 @@ class AndroidAgentAuditUpgradesTest {
     fun manualCompactCommandRunsWithZeroModelTurnsAndTier1AssistRespectsCashierFence() = runBlocking {
         val (store, dir) = newStore()
         try {
-            store.saveGatewayConfig(apiBaseUrl = "https://api.example.test/v1", apiKey = "sk-test", defaultModel = "gpt-5.4")
             val runner = OnDeviceAgentRunner(
                 context = null,
                 wireClient = PhoneDirectWireClient(),
@@ -214,10 +374,16 @@ class AndroidAgentAuditUpgradesTest {
                 )
             }
             store.appendStructuredMessages("sess_persist_cmp", "gpt-5.4", msgs, emptyList(), "Compact Persist")
-            assertTrue(store.compactSessionHistory("sess_persist_cmp", "keep auth decisions", keepRecentUserTurns = 2))
+            val marker = SecureConfigStore.StoredSessionMessage(
+                role = "compaction", content = "keep auth decisions", entryId = "cmp", keepRecentTurns = 2,
+            )
+            store.appendStructuredMessages("sess_persist_cmp", "gpt-5.4", listOf(marker), emptyList())
             val after = store.getSession("sess_persist_cmp")!!.messages
-            assertTrue("Expected persisted compaction to shrink message list (${after.size})", after.size < msgs.size)
-            assertTrue(after.first().content.contains("[Compacted"))
+            assertEquals(msgs, after.take(msgs.size))
+            val replay = OnDeviceAgentHelpers.rehydrateConversation(after).messages
+            assertEquals(5, replay.size)
+            assertTrue((replay.first() as PhoneDirectWireClient.AgentMessage.User).content.contains("keep auth decisions"))
+            assertEquals("message-5", (replay[1] as PhoneDirectWireClient.AgentMessage.User).content)
         } finally {
             dir.deleteRecursively()
         }

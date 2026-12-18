@@ -1,40 +1,61 @@
-# 03 — 自适应 Harness 路由、自主压缩与零缓存污染切换
+# 03 — Osmat Agent 的执行、记忆与上下文
 
-- **作者**：Tanner · **关联实现**：`packages/protocol/src/harness.ts`、`packages/harness/`
+## 执行与委派
 
----
+默认 `auto` 选择 `pi-sovereign`。模型决定调用顺序、是否委派以及何时结束。用户选择的权限策略、工作区边界和设备保护继续由宿主执行。桌面保留相邻只读工具的并行执行，遇到写操作时按顺序执行。
 
-## 1. `(ModelCapabilityTier x TaskProfile)` 路由决策矩阵
+桌面和 ACP 初始提供 `read_file`、`write_file`、`edit_file`、`exec_shell`、`memory_manage`、`context_checkpoint` 和 `tool_search`。连接手机时增加读屏和操作。Android 本机还提供启动应用。搜索、技能、QuickJS、设备控制和委派等能力通过 `tool_search` 按当前宿主的可用工具启用。
 
-| 模型层级 (`tier`) | 任务特征 | 解析模式 (`resolvedMode`) | 推理档位 (`effort`) | 核心护栏 (`enabledGuards`) | `hashline` | `selfCompaction` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `frontier` | `simple` / `moderate` | `pi-sovereign` | `medium` / `high` | `truncated-tool-reject`（涉移动端加 `financial-checkout-fence`） | 关 | **开** |
-| `frontier` | `complex` 跨模块编排 | `omo-dag` | `high` / `xhigh` | `truncated-tool-reject`、`claim-receipt-verifier`、`boulder-todo-continuation` | 按子节点 | **开** |
-| `workhorse` | `simple` 只读问答 | `pi-sovereign` | `low` / `medium` | `truncated-tool-reject`、`repeat-call-circuit-breaker` | 关 | **开** |
-| `workhorse` | `moderate` 写入/控屏 | `omo-guarded` | `medium` / `high` | 先读后写锁、Hashline、3 次熔断、禁轮询、Claim-Receipt | **开** | 开 |
-| `fast_weak` | 任意写入或设备操控 | `omo-guarded` | `low` / `medium` | **全量 9 项确定性护栏按面激活** | **强制开** | 关（宿主 `78%` 兜底） |
-| 任意层级 | `hasVisualInput = true` | 同上对应模式 | 同上 | 叠加 `multimodal-context-firewall`（剥离历史裸 Base64 大图） | 同上 | 同上 |
+- 本地 `delegate_subagent` 默认只读。子任务有独立的会话、待办、记忆和提示词缓存，返回报告、执行状态和修改路径。
+- 跨设备调用 `pc_list_devices` 查工作站与工作区，再用 `pc_control(action="dispatch_session")` 发送任务。指定 `hubSessionId` 可续接会话。新建时优先选择工作站声明可用的 Osmat，指定的工作区必须存在。
+- 网关返回 `queued` 表示已排队。用 `pc_control(action="read_session", runnerId, hubSessionId, commandId, after=cursor)` 查工作站回执。提交超时或返回的命令 ID 不匹配时，用原命令 ID 核对结果再决定是否重发。本机直连已取得工作站回执，读回复时省略 `commandId`。
+- `status` 是命令回执，`accepted` 代表接单，`rejected`、`failed`、`indeterminate` 分别代表拒绝、失败和结果未明。`state` 是会话执行状态。建会话前也可以查回执，未接单时保留原游标。接单后按会话游标翻页，同一 `segment` 的 ACP 文本依次拼接。`reset` 指示旧游标已失效，`clipped` 标记单条过长的回复。
+- 网关按账号保存工作站会话的归档标记，支持所有者和管理员。会话快照携带 `archives`，客户端通过 `POST /v3/remote/archives` 只传变更的键和布尔值。相同工作站的本机镜像使用同一标记。独立本地对话按原设备保存。
 
----
+## 记忆和检查点
 
-## 2. 三大运行模式与 9 项确定性护栏
+`memory_manage` 管理 `MEMORY.md` 和 `USER.md`，可用 `query` 筛选读取结果。写入返回简短回执。桌面会话在检查点刷新已加载的记忆和技能，手机在新一轮运行或检查点重建提示词。
 
-1. **`pi-sovereign` 与 `context_checkpoint` 自压缩**：面向旗舰模型提供精简工具集 + QuickJS `codemode` 批处理沙箱。支持 `fold_outputs`（折叠历史工具大输出）与 `handoff_phase`（阶段边界生成含 `readFiles`/`modifiedFiles`/`nextSteps` 的 `CompactionPayload`），由 `CompressionCommitFence` 保证中断零破坏。
-2. **`omo-guarded` 9 项确定性护栏**（SUL-1.0 净室状态机）：
-   - `truncated-tool-reject`：`stopReason === 'length'` 时拒跑残缺参数；
-   - `hashline-anchor-edit`：`read_file` 输出 `行号#2位辅音哈希|代码`，`edit_file` 失配拒写并回传 `±2` 行最新锚点（保留 LF/CRLF）；
-   - `read-before-write-lock`：无 `readToken` 禁 `edit_file` 或 `write_file` 覆盖旧文件；
-   - `repeat-call-circuit-breaker`：连续 3 次同参非可恢复调用在执行前短路拦截；
-   - `no-sleep-polling-guard`：拦截 `sleep` / `Start-Sleep` / 本地 `ping` 轮询；
-   - `boulder-todo-continuation`：未完结步骤阻止静默结单；
-   - `claim-receipt-verifier`：完结/测试通过断言在末次编辑后缺 `exitCode === 0` 验证记录时打回补测；
-   - `multimodal-context-firewall`：剥离历史轮次重复 `screenshotBase64`；
-   - `financial-checkout-fence`：控屏前预检并联动驱动层 `CashierHardFence`，命中支付页即挂起移交主屏。
-3. **`omo-dag` 前沿调度**：维护 `TaskStatus x ResidencyState` 并受 `maxResident` 配额门控；支持 `ESCALATE: deep-high` 升级旗舰模型，上游 `failed` 自动级联下游为 `skipped`。
+在"设置 → 对话与交互 → Osmat 上下文"调整自动压缩时机和保留轮数。默认阈值 78%，保留最近 2 轮。`contextPolicy.thresholdPct` 可传 10 到 100 的整数，0 表示由模型决定。`keepRecentTurns` 可传 1 到 20。手动输入 `/compact 保留迁移决策` 会把重点写入本地检查点，模型调用次数为零。
 
----
+| `context_checkpoint.action` | 行为 |
+| --- | --- |
+| `inspect` | 查看估算的上下文用量、窗口大小及本次运行已上报的缓存读取量。 |
+| `recall` | 通过 `query` 查找原始记录，最多返回 6 段。桌面只查询当前分支，Android 查询当前会话的本地记录。 |
+| `fold_outputs` | 折叠较早的大段工具输出和截图，保留工具调用及对应结果位置。 |
+| `handoff_phase` | 按用户轮次保留近期内容，将早期内容换成摘要。 |
 
-## 3. 零缓存污染模式移交与并发序屏障
+后两项接受模型编写的 `summary`、可选的 `goal`、`nextSteps` 和 `keepRecentTurns`。当前批次的工具全部返回后才应用。阈值压缩及溢出恢复只提交估算用量确实减少的检查点。提供方报告窗口溢出时最多重试一次。
 
-- **前缀冻结与三层缓存断点**：`SessionPromptCache` 在单次压缩纪元内冻结 `stable` + `context`（`AGENTS.md` 智能头尾截断）+ `volatile` 三层提示词（Anthropic 协议对前两层静态块与工具定义末尾设置 `cache_control: { type: 'ephemeral' }`）；同会话跨强弱层级切换时自动按 `tierArchitecture` 刷新，纪元内环境增量仅追加尾部 `system_delta`。
-- **写屏障并发只读预取**：同一轮多工具调用仅对当前游标处的**连续只读工具段**并发预执行，绝不跨越 `write_file` / `edit_file` 写屏障乱序读取。
+桌面沿 `parentId` 找到当前分支，基于最近的检查点和折叠记录还原模型输入。Android 在本地存储中追加检查点，超过每会话 160 条记录时，优先保留最近的摘要及完整对话轮次。回查范围受本地保留期限制。
+
+压缩时保留最初请求的前 220 个字符，以及最近 3 个工作站会话各自的最新状态和续读参数。重开时桌面按分支的原始工具记录恢复发现顺序，手机从最近的检查点和后续工具结果恢复。两端均按当前宿主提供的工具清单筛选。
+
+## 协议与缓存
+
+系统提示词分为稳定指令、环境和会话信息。运行时复用工具定义并按发现顺序追加。桌面预览和运行共用配置校验，模型、执行模式、工作区、项目指令、用户启动指令或工具列表变化时重新编译。上下文用量环按上一次运行中有缓存统计的请求计算命中率，分子为缓存读取 token 总数，分母为相应请求的完整输入 token 总数。只有提供方报告缓存数据时才显示。
+
+| 协议 | 工具与历史 | 缓存处理 |
+| --- | --- | --- |
+| Anthropic Messages | 配对保留签名思考块和工具结果，将一组结果放入同一用户消息。 | 在完整用户批次结尾设置缓存断点。完整输入为普通输入、缓存读取和写入之和。 |
+| OpenAI Responses | 以 `call_id` 对应调用和结果。 | 适用模型按会话发送 `prompt_cache_key`，缓存读取已包含在输入中。 |
+| Chat Completions | 保留工具调用 ID，按模型能力回传推理字段。 | 读取 `cached_tokens`，兼容 DeepSeek 的命中和未命中计数。 |
+| Gemini | 保留函数调用的思考签名，手机先发送同批函数结果再附截图。 | 使用 `cachedContentTokenCount` 和 `promptTokenCount`。 |
+
+## 显式 OMO 模式与设备边界
+
+桌面可选 `omo-guarded` 或 `omo-dag`。前者启用编辑和完成检查，后者支持多模型任务依赖、并发配额与升级。Android 在显式 OMO 模式下启用重复调用限制和待办提醒。各项检查按模式、模型能力和设备场景启用。
+
+- `truncated-tool-reject` 拦截因长度限制而截断的调用参数。
+- `hashline-anchor-edit` 在读取时提供行号和哈希。编辑时如果锚点失效，返回附近的最新行供模型核对。
+- `read-before-write-lock` 要求先读取文件再执行编辑或覆盖写入。
+- `repeat-call-circuit-breaker` 在连续第三次收到同参调用时拦截执行。
+- `no-sleep-polling-guard` 拦截用 `sleep`、`Start-Sleep` 或本机 `ping` 实现的等待循环。
+- `boulder-todo-continuation` 提醒模型处理未完成的待办。
+- `claim-receipt-verifier` 核对最近一次修改之后是否有验证成功的记录。
+- `multimodal-context-firewall` 根据模型的图像能力处理图片载荷。
+- `financial-checkout-fence` 联动设备层 `CashierHardFence`，遇到支付页时交给用户操作。
+
+## 设计参考
+
+Osmat 独立实现了运行循环和工具协议。桌面参考 [Pi](https://github.com/earendil-works/pi) 的会话分支与压缩方式，以及 [Microsoft FreeHand](https://github.com/microsoft/FreeHand) 的模型自主决策与用量反馈。手机参考 [dsh-android-phone](https://github.com/Lovepeace-art/dsh-android-phone) 的读屏和操作工具。委派参考 [dsh-Go 的子代理和团队](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/15-agents.md) 的独立上下文与任务回执。跨设备传输沿用 AgentHub Remote v3。

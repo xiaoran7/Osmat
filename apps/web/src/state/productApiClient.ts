@@ -52,7 +52,7 @@ export const DEFAULT_BUILTIN_AGENTS: EmbeddedAgentDescriptor[] = [
     kind: 'builtin',
     available: true,
     launchable: true,
-    description: '默认内置智能体，按模型强弱自动分层提示词与工具',
+    description: '由模型规划步骤，按需加载工具',
   },
 ];
 
@@ -433,6 +433,11 @@ export async function updateProductSettings(
 
   writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(nextLocal));
   return { ok: true, settings: nextLocal };
+}
+
+export async function fetchHubSessionSummaries(): Promise<PersistentChatSession[] | null> {
+  const res = await fetchJson(resolveHubApiUrl('/v1/sessions?includeArchived=1&summary=1'));
+  return res.ok && Array.isArray(res.data?.sessions) ? res.data.sessions as PersistentChatSession[] : null;
 }
 
 export async function fetchProductSession(sessionId: string): Promise<PersistentChatSession | null> {

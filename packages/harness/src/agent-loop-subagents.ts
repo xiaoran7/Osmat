@@ -1,3 +1,4 @@
+import { accumulateUsage } from './agent-context.js';
 import type {
   DagNodeState,
   ExtendedHostToolHandlers,
@@ -53,7 +54,6 @@ export function buildIsolatedSubagentHostHandlers(
     webFetch: parentHandlers.webFetch,
     webSearch: parentHandlers.webSearch,
     onCheckpointCreated: parentHandlers.onCheckpointCreated,
-    onMemoryMutated: parentHandlers.onMemoryMutated,
     onSkillMutated: parentHandlers.onSkillMutated,
     // Strictly isolated: child subagents must NEVER consume parent's live steer queue or overwrite parent's todo list.
     drainSteerMessages: undefined,
@@ -114,6 +114,13 @@ export async function runIsolatedDelegatedSubagent(
     priorEntries: [],
     activeLeafId: null,
     initialTodos: [],
+    initialMemory: undefined,
+    memoryStore: undefined,
+    onMemoryMutated: undefined,
+    codemodeRunner: undefined,
+    coordinationContext: undefined,
+    extraTools: undefined,
+    extraToolExecutor: undefined,
     maxTurns: Math.min(10, Math.max(4, Math.floor(maxTurns / 2))),
     subagentDepth: subagentDepth + 1,
     readonlySubagent: readonly,
@@ -224,10 +231,7 @@ export async function executeLiveOmoDagPrelude(params: {
         runLoop,
       });
       if (out.subResult) {
-        totalUsage.inputTokens += out.subResult.totalUsage.inputTokens;
-        totalUsage.outputTokens += out.subResult.totalUsage.outputTokens;
-        totalUsage.cacheReadTokens += out.subResult.totalUsage.cacheReadTokens;
-        totalUsage.cacheWriteTokens += out.subResult.totalUsage.cacheWriteTokens;
+        accumulateUsage(totalUsage, out.subResult.totalUsage);
       }
       let report = '';
       try {
@@ -392,10 +396,7 @@ export async function runOmoDagPreludeForLoop(params: {
     runLoop: params.runLoop,
   });
   if (!dagPrelude) return null;
-  params.totalUsage.inputTokens += dagPrelude.totalUsage.inputTokens;
-  params.totalUsage.outputTokens += dagPrelude.totalUsage.outputTokens;
-  params.totalUsage.cacheReadTokens += dagPrelude.totalUsage.cacheReadTokens;
-  params.totalUsage.cacheWriteTokens += dagPrelude.totalUsage.cacheWriteTokens;
+  accumulateUsage(params.totalUsage, dagPrelude.totalUsage);
   if (dagPrelude.contextBrief) {
     const lastMsg = params.messages[params.messages.length - 1];
     if (lastMsg && lastMsg.role === 'user') {

@@ -311,9 +311,20 @@ class AndroidCrossDeviceBridgeTest {
                     {"ok":true,"system":{"cpu":{"usagePercent":17},"mem":{"usedGb":8}}}
                 """.trimIndent()
                 method == "GET" && target == "/v3/remote/runners/pc-404/system" -> 404 to """{"error":"not_found"}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-1/replies?after=5" ->
+                    200 to """{"cursor":6,"state":"idle","replies":[{"text":"verified"}]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-1/replies?after=5&commandId=cmd-1" ->
+                    200 to """{"cursor":5,"commandId":"cmd-1","status":"rejected","code":"busy","replies":[]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-1/replies?after=5&commandId=cmd-2" ->
+                    200 to """{"cursor":6,"state":"idle","replies":[]}"""
                 method == "POST" && target == "/v3/remote/runners/pc-1/commands" -> {
-                    recordedCommands.add(json.parseToJsonElement(body).jsonObject)
-                    200 to """{"ok":true,"accepted":true}"""
+                    val command = json.parseToJsonElement(body).jsonObject
+                    recordedCommands.add(command)
+                    when (command["hub_session_id"]?.jsonPrimitive?.content) {
+                        "unknown" -> 202 to """{"status":"queued","client_cmd_id":"wrong"}"""
+                        "timeout" -> 504 to """{"error":"gateway_timeout"}"""
+                        else -> 202 to """{"status":"queued","client_cmd_id":${command["client_cmd_id"]}}"""
+                    }
                 }
                 method == "POST" && target.endsWith("/result") -> {
                     recordedMobileResults.add(json.parseToJsonElement(body).jsonObject)
@@ -338,7 +349,7 @@ class AndroidCrossDeviceBridgeTest {
             )
 
             // 1. New session dispatch_session -> connect + mode=create + resolved ws-* ID + initial_prompt.text
-            val (okNew, _) = bridge.executePcTool(
+            val (okNew, receipt) = bridge.executePcTool(
                 "pc_control",
                 buildJsonObject {
                     put("runnerId", "pc-1")
@@ -350,6 +361,28 @@ class AndroidCrossDeviceBridgeTest {
             )!!
             assertTrue(okNew)
             val newCmdEnvelope = recordedCommands[0]
+            val queued = json.parseToJsonElement(receipt).jsonObject
+            assertEquals(newCmdEnvelope["hub_session_id"], queued["hubSessionId"])
+            assertEquals(newCmdEnvelope["client_cmd_id"], queued["commandId"])
+            assertEquals("queued", queued["status"]?.jsonPrimitive?.content)
+            assertFalse("accepted" in queued)
+            fun readCommand(commandId: String) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-1")
+                put("commandId", commandId)
+                put("after", 5)
+            })!!
+            assertTrue(readCommand("cmd-1").second.contains("rejected"))
+            assertFalse(readCommand("cmd-2").first)
+            val (readOk, reply) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-1")
+                put("after", 5)
+            })!!
+            assertTrue(readOk && reply.contains("verified"))
+            assertEquals(1, recordedCommands.size)
             assertEquals("hg-99", newCmdEnvelope["host_generation"]?.jsonPrimitive?.contentOrNull)
             val newCmd = newCmdEnvelope["command"]!!.jsonObject
             assertEquals("connect", newCmd["action"]?.jsonPrimitive?.contentOrNull)
@@ -375,6 +408,19 @@ class AndroidCrossDeviceBridgeTest {
             assertEquals("send_prompt", contCmd["action"]?.jsonPrimitive?.contentOrNull)
             assertEquals("summarize diff", contCmd["text"]?.jsonPrimitive?.contentOrNull)
             assertEquals(true, contCmd["acquire_control"]?.jsonPrimitive?.booleanOrNull)
+            for (hub in listOf("unknown", "timeout")) {
+                val unknown = bridge.executePcTool("pc_control", buildJsonObject {
+                    put("runnerId", "pc-1")
+                    put("action", "dispatch_session")
+                    put("hubSessionId", hub)
+                    put("prompt", "check")
+                })!!
+                assertFalse(unknown.first)
+                val outcome = json.parseToJsonElement(unknown.second).jsonObject
+                assertEquals("indeterminate", outcome["status"]?.jsonPrimitive?.content)
+                assertEquals(recordedCommands.last()["client_cmd_id"], outcome["commandId"])
+            }
+            assertEquals(4, recordedCommands.size)
 
             // 3. Missing host_generation -> FAIL CLOSED with MISSING_HOST_GENERATION (never gen-1)
             val (okNoGen, bodyNoGen) = bridge.executePcTool(

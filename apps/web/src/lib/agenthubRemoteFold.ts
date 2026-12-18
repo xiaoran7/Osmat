@@ -5,6 +5,7 @@
  * to `@xiaoran7/agenthub-remote-core/fold` — zero hand-written protocol forks.
  * Author: Tanner
  */
+import { withHistoryIds } from './remoteHistoryIds';
 import { readReasoningEfforts } from '@osmat/protocol';
 import { readNativeSlashCommands } from './agentSlashCommands';
 import { commandPrompt, commandsForTranscript, replayUserSlots, sameTranscriptImages } from './remoteFollowUps';
@@ -165,6 +166,7 @@ export interface RemoteRunnerInfo {
   pendingApprovals?: RemotePendingApproval[];
   pendingQuestions?: RemotePendingQuestion[];
   hasFullDiscovery?: boolean;
+  discoveryPending?: boolean;
 }
 
 export interface RemoteSubagentInfo {
@@ -300,6 +302,7 @@ export interface RemoteEventEnvelope {
 }
 
 export interface RemoteSessionsSnapshot {
+  archives?: import('../state/archivedSessionsStore').ArchiveSnapshot | null;
   configured: boolean;
   cursor: number;
   runners: RemoteRunnerInfo[];
@@ -509,10 +512,8 @@ export function parseRunnerHelloData(hello: Record<string, unknown> | null): {
       launchable: a.launchable !== false,
       ...(typeof a.reason === 'string' ? { reason: a.reason } : {}),
     }));
-  const hasFullDiscovery = Array.isArray(discovery?.candidates);
-  const rawCandidates = hasFullDiscovery
-    ? (discovery!.candidates as Array<Record<string, unknown>>)
-    : [];
+  const rawCandidates: Array<Record<string, unknown>> = Array.isArray(discovery?.candidates) ? discovery.candidates : [];
+  const hasFullDiscovery = Array.isArray(discovery?.candidates) && discovery.has_more !== true && discovery.truncated !== true;
   const rawApprovals = Array.isArray(hello?.pending_approvals)
     ? (hello!.pending_approvals as Array<Record<string, unknown>>)
     : [];
@@ -682,7 +683,7 @@ export function foldRemoteEvents(
   const lastAnswer = new Map<string, string>();
   const durations = new Map<string, number>();
   for (let i = 0; i < events.length; i += 1) {
-    const core = toCoreRemoteEvent(events[i]!);
+    const core = withHistoryIds(toCoreRemoteEvent(events[i]!));
     const native = core.payload.event;
     if (native) {
       const targetHub = native.binding?.hub_session_id || ('hub_session_id' in native && native.hub_session_id);

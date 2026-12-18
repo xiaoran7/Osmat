@@ -389,7 +389,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               <div className="ah-timeline-list" role="log" aria-live="polite">
                 {turns.map((turn, turnIdx) => {
                   const isLastTurn = turnIdx === turns.length - 1;
-                  const isSettledTurn = turns.length > 3 && turnIdx < turns.length - 2;
                   const turnBlocks = turn.blocks;
                   let firstAssistantBlockIdx = -1;
                   let lastAssistantBlockIdx = -1;
@@ -416,7 +415,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
                   return (
                     <div
-                      key={turn.key}
+                      key={turnPrompt?.id ?? turn.key}
                       className="ah-turn-group"
                       data-turn-index={turn.turnIndex}
                     >
@@ -443,7 +442,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                         const meta = block.optimisticMeta;
                         const progress = Boolean(continued) || meta?.phase === 'commentary' || blockIdx !== lastAssistantBlockIdx ||
                           (active && meta?.phase !== 'final_answer');
-                        const settled = isSettledTurn && !meta?.optimisticStatus;
                         const isContinuationAssistant =
                           block.item.kind === 'assistant' &&
                           firstAssistantBlockIdx >= 0 &&
@@ -459,7 +457,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             agent={session.agent}
                             runnerLabel={runnerLabel}
                             isStreaming={streaming && block === lastBlock}
-                            settled={settled}
                             isEn={isEn}
                             showReasoning={showReasoning}
                             isContinuation={isContinuationAssistant}

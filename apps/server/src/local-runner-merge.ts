@@ -171,29 +171,30 @@ export function mergeModelCatalogs(
   };
 }
 
-export function buildLiveOsmatCandidates(productStore: ProductStore): Array<Record<string, unknown>> {
-  const sessions = productStore.listSessionSummaries(false);
+// The native archive flag drives Osmat's local row. Keep the mirror discoverable for remote restore.
+export function listOsmatSessionCandidates(productStore: ProductStore) {
   const defaultModel = productStore.getSettings().defaultModelId || undefined;
-  return sessions.slice(0, 60).map((s) => {
+  return productStore.listSessionSummaries(true).slice(0, 60).map(s => {
     const parsedTs = Date.parse(s.updatedAt);
-    const lastActivityAtMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
     const activeRun = productStore.getActiveRun(s.sessionId);
-    const executionState = activeRun
-      ? (activeRun.status === 'awaiting_approval' ? 'awaiting_permission' : 'running')
-      : 'idle';
-    const providerSessionId = s.sessionId.startsWith('osmat_') ? s.sessionId : `osmat_${s.sessionId}`;
     return {
-      provider: 'osmat',
-      provider_session_id: providerSessionId,
-      workspace_path: s.workspacePath || '.',
-      title: s.title || 'Osmat 对话',
-      model: s.modelId || defaultModel,
-      execution_state: executionState,
-      last_activity_at_ms: lastActivityAtMs,
-      resumable: true,
-      desktop_active: Boolean(activeRun),
+      provider: 'osmat', providerSessionId: s.sessionId, archived: s.archived,
+      title: s.title || 'Osmat 对话', workspacePath: s.workspacePath || '', model: s.modelId || defaultModel,
+      lastActivityAtMs: Number.isFinite(parsedTs) ? parsedTs : Date.now(),
+      executionState: activeRun ? (activeRun.status === 'awaiting_approval' ? 'awaiting_permission' : 'running') : 'idle',
+      desktopActive: Boolean(activeRun), resumable: true, messageCount: s.entryCount ?? s.entries.length,
     };
   });
+}
+
+export function buildLiveOsmatCandidates(productStore: ProductStore): Array<Record<string, unknown>> {
+  return listOsmatSessionCandidates(productStore).map(s => ({
+    provider: s.provider,
+    provider_session_id: s.providerSessionId.startsWith('osmat_') ? s.providerSessionId : 'osmat_' + s.providerSessionId,
+    workspace_path: s.workspacePath || '.',
+    title: s.title, model: s.model, execution_state: s.executionState,
+    last_activity_at_ms: s.lastActivityAtMs, resumable: true, desktop_active: s.desktopActive,
+  }));
 }
 
 export function mergeDiscoveryCandidates(

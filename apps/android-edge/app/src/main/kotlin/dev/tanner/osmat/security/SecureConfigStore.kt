@@ -128,6 +128,13 @@ class SecureConfigStore private constructor(
     data class StoredTodoItem(val id: String, val title: String, val status: String = "pending")
 
     @Serializable
+    data class StoredContext(
+        val initialRequest: String = "",
+        val tools: List<String> = emptyList(),
+        val pcSessions: List<JsonObject> = emptyList(),
+    )
+
+    @Serializable
     data class StoredSessionMessage(
         val role: String,
         val content: String,
@@ -142,6 +149,10 @@ class SecureConfigStore private constructor(
         val isError: Boolean = false,
         val durationMs: Long = 0L,
         val imageCount: Int = 0,
+        val keepRecentTurns: Int = 2,
+        val foldOnly: Boolean = false,
+        val retainedTokens: Int = 0,
+        val checkpointContext: StoredContext? = null,
     )
 
     @Serializable
@@ -427,40 +438,6 @@ class SecureConfigStore private constructor(
         )
         persistSessions(all)
         updated
-    }
-
-    fun compactSessionHistory(
-        sessionId: String,
-        summaryText: String,
-        keepRecentUserTurns: Int = 2,
-    ): Boolean = synchronized(fileLock) {
-        val existing = listSessions().toMutableList()
-        val idx = existing.indexOfFirst { it.id == sessionId }
-        if (idx < 0) return@synchronized false
-        val current = existing[idx]
-        if (current.messages.size <= 4) return@synchronized false
-        var userTurns = 0
-        var cutIdx = -1
-        for (i in current.messages.lastIndex downTo 1) {
-            if (current.messages[i].role.equals("user", ignoreCase = true)) {
-                userTurns += 1
-                if (userTurns >= keepRecentUserTurns) {
-                    cutIdx = i
-                    break
-                }
-            }
-        }
-        if (cutIdx <= 1) return@synchronized false
-        val summaryMsg = StoredSessionMessage(
-            role = "user",
-            content = "[Compacted $cutIdx earlier messages] ${summaryText.trim().take(600)}",
-            timestampMs = System.currentTimeMillis(),
-            entryId = "compact_${System.currentTimeMillis()}",
-        )
-        val compacted = listOf(summaryMsg) + current.messages.drop(cutIdx)
-        existing[idx] = current.copy(messages = compacted, updatedAt = System.currentTimeMillis())
-        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
-        true
     }
 
     fun truncateSession(

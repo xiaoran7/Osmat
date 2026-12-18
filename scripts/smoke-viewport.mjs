@@ -632,6 +632,31 @@ async function runScenario(cdp, baseUrl, spec, failures) {
     })()`);
     if (!usageNavigation) failures.push(`[${spec.name}] Usage detail header or return navigation failed`);
 
+    const contextSettings = await cdp.eval(sessionId, `(async () => {
+      if (${spec.mobile}) document.querySelector('[aria-label="返回上一级"]')?.click();
+      await new Promise(requestAnimationFrame);
+      const nav = [...document.querySelectorAll('.settings-md-nav-item, .settings-md-detail button.ht-row-interactive')];
+      nav.find(button => button.textContent.includes('对话与交互'))?.click();
+      await new Promise(requestAnimationFrame);
+      for (const [label, value] of [['自动压缩时机', '模型决定'], ['保留最近对话', '4 轮']]) {
+        const group = document.querySelector('[role="radiogroup"][aria-label="' + label + '"]');
+        const button = [...(group?.querySelectorAll('button') ?? [])].find(el => el.textContent === value);
+        if (!button) return label + ' missing';
+        button.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        await new Promise(requestAnimationFrame);
+        const rect = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        if (!button.contains(hit) || rect.left < 0 || rect.right > innerWidth) return label + ' clipped';
+        button.click();
+        await new Promise(requestAnimationFrame);
+        if (button.getAttribute('aria-checked') !== 'true') return label + ' did not change';
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+      const policy = JSON.parse(localStorage.getItem('osmat.v24.ui-prefs') || '{}').chat?.contextPolicy;
+      return policy?.thresholdPct === 0 && policy.keepRecentTurns === 4 ? '' : 'settings not saved';
+    })()`);
+    if (contextSettings) failures.push(`[${spec.name}] Context settings: ${contextSettings}`);
+
     // Inspect uncaught runtime exceptions from this scenario
     for (const evt of cdp.events.slice(prevEventLen)) {
       if (evt.method === 'Runtime.exceptionThrown') {

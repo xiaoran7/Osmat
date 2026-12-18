@@ -76,7 +76,7 @@ export interface SystemPromptDelta {
 }
 
 export interface CompactionPayload {
-  trigger: 'model-self-checkpoint' | 'threshold-78pct' | 'overflow-recovery' | 'manual';
+  trigger: 'model-self-checkpoint' | 'threshold-78pct' | 'threshold' | 'overflow-recovery' | 'manual';
   goal: string;
   constraints: string[];
   done: string[];

@@ -24,7 +24,7 @@ import java.time.Instant
 /**
  * Standalone On-Device Multi-Turn Agent Runner (`DEFAULT_MAX_TURNS = 25`, `MAX_ALLOWED_TURNS = 48`)
  * for Osmat Android Edge v2.6.5 with lossless structured history, multimodal images/screenshots,
- * 78% auto-compaction, overflow recovery, repeat-call circuit breaker, boulder todo continuation,
+ * Model-controlled checkpoints, local history recall and overflow recovery,
  * live steer injection, streaming shell output deltas, and interactive HITL approval gating.
  *
  * Author: Tanner
@@ -57,6 +57,8 @@ class OnDeviceAgentRunner(
         val effort: String? = null,
         val truncateBeforeEntryId: String? = null,
         val enableApprovals: Boolean = true,
+        val thresholdPct: Int = 78,
+        val keepRecentTurns: Int = 2,
     )
 
     class AgentRunControl(
@@ -125,7 +127,8 @@ class OnDeviceAgentRunner(
             put("executionPlane", "phone-direct-api"); put("timestamp", Instant.now().toString())
         })
 
-        if (resolvedBaseUrl.isBlank()) {
+        val compactFocus = OnDeviceFileAndSkillTools.parseManualCompactCommand(params.prompt)
+        if (resolvedBaseUrl.isBlank() && compactFocus == null) {
             val msg = "Gateway apiBaseUrl is not configured. Configure /v1/config first."
             emitRunError(emit, params.runId, params.sessionId, 0, "GATEWAY_UNCONFIGURED", msg)
             return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
@@ -148,7 +151,6 @@ class OnDeviceAgentRunner(
         val usedToolCallIds = rehydrated.usedToolCallIds
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
             ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
-        var todosUpdatedThisRun = false
 
         conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt, images = params.images))
         val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
@@ -168,25 +170,29 @@ class OnDeviceAgentRunner(
             }
         }
 
-        val systemPrompt = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, params.harnessMode, params.permissionPolicy)
-
-        val compactFocus = OnDeviceFileAndSkillTools.parseManualCompactCommand(effectivePrompt)
-        if (compactFocus != null) {
-            val comp = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, preserveRecentTurns = 2, aggressive = true)
-            val persistedCompact = runCatching {
-                configStore.compactSessionHistory(
-                    sessionId = params.sessionId,
-                    summaryText = compactFocus.ifEmpty { comp.summary },
-                    keepRecentUserTurns = 2,
-                )
-            }.getOrDefault(false)
-            emitCompaction(emit, params.runId, params.sessionId, "manual", comp)
-            val focusNote = if (compactFocus.isNotEmpty()) "（聚焦：$compactFocus）" else ""
-            val reply = if (comp.compacted || persistedCompact) {
-                "已完成手动上下文压缩并落盘$focusNote：${comp.tokensBefore} -> ${comp.tokensAfter} 估算 Token（${comp.summary}）。"
-            } else {
-                "当前会话上下文较短，无需压缩$focusNote（约 ${comp.tokensBefore} Token）。"
+        fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, params.permissionPolicy)
+        var systemPrompt = buildPrompt()
+        var checkpointNumber = 0
+        fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+            val snapshot = sessionContext(configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist)
+            val result = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, keep, !foldOnly,
+                focus = note, onlyIfSmaller = trigger == "threshold" || trigger == "overflow-recovery",
+                protocol = resolvedProtocol, context = snapshot)
+            if (result.compacted) {
+                pendingPersist.add(SecureConfigStore.StoredSessionMessage(
+                    role = "compaction", content = result.summary, entryId = "${params.runId}_cp${++checkpointNumber}",
+                    keepRecentTurns = keep, foldOnly = foldOnly, checkpointContext = snapshot,
+                    retainedTokens = (result.tokensAfter - systemPrompt.length / 4).coerceAtLeast(0),
+                ))
+                systemPrompt = buildPrompt()
+                emitCompaction(emit, params.runId, params.sessionId, trigger, result)
             }
+            return result
+        }
+        if (compactFocus != null) {
+            val comp = checkpoint("manual", compactFocus.ifEmpty { "Manual checkpoint" }, params.keepRecentTurns + 1)
+            val focusNote = if (compactFocus.isNotEmpty()) "（聚焦：$compactFocus）" else ""
+            val reply = "已保存上下文检查点$focusNote，估算用量 ${comp.tokensBefore} → ${comp.tokensAfter} Token。"
             pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                 role = "assistant", content = reply, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_assistant",
             ))
@@ -202,7 +208,14 @@ class OnDeviceAgentRunner(
         val mpExtraHeaders = LinkedHashMap<String, String>()
         val enabledMcpServers = resolveMagpieHeadersAndMcp(resolvedBaseUrl, mpExtraHeaders)
         val dovetEnabled = dovetClient?.getConfig()?.let { it.enabled && it.enableAgentTools } == true
-        val tools = OnDeviceAgentHelpers.buildToolSpecs(enabledMcpServers, dovetEnabled) + (crossDeviceBridge?.buildPcControlToolSpecs() ?: emptyList())
+        val contextTools = OnDeviceContextTools(
+            OnDeviceAgentHelpers.buildToolSpecs(enabledMcpServers, dovetEnabled) + (crossDeviceBridge?.buildPcControlToolSpecs() ?: emptyList()),
+            minimal = resolvedMode == "pi-sovereign", keepRecentTurns = params.keepRecentTurns,
+        )
+        contextTools.restoreTools(sessionContext(existingSession?.messages.orEmpty()).tools)
+        fun estimateTokens() = OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation, resolvedProtocol) +
+            contextTools.active.sumOf { it.description.length + it.inputSchema.toString().length } / 4
+        var lastCheckSize = 0
         val contextWindow = OnDeviceAgentHelpers.estimateContextWindow(resolvedModel)
         val thinkingBudget = OnDeviceAgentHelpers.resolveThinkingBudget(params.effort, resolvedProtocol, resolvedModel)
 
@@ -211,15 +224,15 @@ class OnDeviceAgentRunner(
         var completedTurns = 0
         var endedOnToolExecution = false
         var totalInputTokens = 0; var totalOutputTokens = 0; var totalCacheReadTokens = 0; var totalCacheWriteTokens = 0
+        var totalCacheInputTokens = 0
         var lastCallSig: String? = null
         var consecutiveRepeats = 0
         var boulderNudgeSent = false
-        var overflowRetriedTurn = 0
         var steerSeq = 0
         var assistantSegmentSeq = 0
         val sessionAllowedTools = HashSet<String>()
 
-        fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens)
+        fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens, totalCacheInputTokens)
 
         fun applySteerMessages(turn: Int, msgs: List<PhoneDirectWireClient.AgentMessage.User>) {
             for (message in msgs) {
@@ -256,10 +269,17 @@ class OnDeviceAgentRunner(
                 completedTurns = turn
                 emit("turn_start", buildJsonObject { put("type", "turn_start"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn) })
 
+                if (params.thresholdPct > 0) {
+                    val size = estimateTokens()
+                    if (size > contextWindow * params.thresholdPct / 100 && size > lastCheckSize) {
+                        checkpoint("threshold", "Earlier context", params.keepRecentTurns)
+                        lastCheckSize = estimateTokens()
+                    }
+                }
                 fun invokeTurn(): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
                     request = PhoneDirectWireClient.AgentWireRequest(
                         baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
-                        systemPrompt = systemPrompt, messages = conversation, tools = tools,
+                        systemPrompt = systemPrompt, messages = conversation.toList(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
                         isCancelled = runControl?.isCancelled, onAbortableConnection = runControl?.onAbortableConnection,
@@ -274,16 +294,14 @@ class OnDeviceAgentRunner(
 
                 var turnOutcome = invokeTurn()
                 checkCancelled()
-                if (!turnOutcome.ok && overflowRetriedTurn != turn && OnDeviceAgentHelpers.isContextOverflowError(turnOutcome.statusCode, turnOutcome.errorMessage)) {
-                    overflowRetriedTurn = turn
-                    val comp = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, preserveRecentTurns = 2, aggressive = true)
-                    emitCompaction(emit, params.runId, params.sessionId, "overflow-recovery", comp)
-                    turnOutcome = invokeTurn()
+                if (!turnOutcome.ok && OnDeviceAgentHelpers.isContextOverflowError(turnOutcome.statusCode, turnOutcome.errorMessage)) {
+                    if (checkpoint("overflow-recovery", "Context limit", 1).compacted) turnOutcome = invokeTurn()
                     checkCancelled()
                 }
 
                 totalInputTokens += turnOutcome.usage.inputTokens
                 totalOutputTokens += turnOutcome.usage.outputTokens
+                totalCacheInputTokens += turnOutcome.usage.cacheInputTokens
                 totalCacheReadTokens += turnOutcome.usage.cacheReadTokens
                 totalCacheWriteTokens += turnOutcome.usage.cacheWriteTokens
 
@@ -309,7 +327,7 @@ class OnDeviceAgentRunner(
                     thinkingBlocks = turnOutcome.thinkingBlocks, reasoningContent = turnOutcome.reasoningContent,
                 ))
                 val pendingSteer = if (normalizedCalls.isEmpty() && turn < boundedTurns) drainPendingSteer() else emptyList()
-                val boulderEligible = todosUpdatedThisRun || resolvedMode == "omo-guarded" || resolvedMode == "omo-dag"
+                val boulderEligible = resolvedMode != "pi-sovereign"
                 val boulderRemaining = if (normalizedCalls.isEmpty() && pendingSteer.isEmpty() && boulderEligible && !boulderNudgeSent && turn < boundedTurns) {
                     OnDeviceAgentHelpers.toStoredTodos(currentTodos).filter { it.status == "pending" || it.status == "in_progress" }
                 } else emptyList()
@@ -362,6 +380,7 @@ class OnDeviceAgentRunner(
                 }
 
                 endedOnToolExecution = true
+                var capturedScreen = false
                 for (call in normalizedCalls) {
                     checkCancelled()
                     emitToolStart(emit, params.runId, params.sessionId, turn, call)
@@ -372,7 +391,7 @@ class OnDeviceAgentRunner(
                     lastCallSig = callSig
 
                     val (toolStatus, toolOk, toolOutputJson) = when {
-                        nextRepeats >= 3 -> Triple("blocked", false, buildJsonObject {
+                        resolvedMode != "pi-sovereign" && nextRepeats >= 3 -> Triple("blocked", false, buildJsonObject {
                             put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
                             put("error", "Tool '${call.name}' repeated 3 consecutive times with identical arguments; blocked to break loop.")
                         }.toString())
@@ -380,11 +399,14 @@ class OnDeviceAgentRunner(
                             put("ok", false); put("code", "INVALID_TOOL_ARGUMENTS_JSON")
                             put("error", "Malformed JSON arguments for tool '${call.name}': ${call.parseError}")
                         }.toString())
+                        call.name == "context_checkpoint" || call.name == "tool_search" ->
+                            contextTools.execute(call, estimateTokens(), contextWindow, totalUsage()) {
+                                configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
+                            }
                         else -> runGuardedToolCall(
                             params, runControl, sessionAllowedTools, turn, call,
                             onTodoUpdated = { todos ->
                                 currentTodos = todos
-                                todosUpdatedThisRun = true
                                 emit("todo_update", buildJsonObject { put("type", "todo_update"); put("runId", params.runId); put("sessionId", params.sessionId); put("todos", todos) })
                             },
                             onShellDelta = { stream, delta ->
@@ -402,7 +424,10 @@ class OnDeviceAgentRunner(
                     emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, sseOutput)
 
                     val (cleanedForModel, screenshotAttachment) = OnDeviceAgentHelpers.extractScreenshotAttachment(toolOutputJson, call.name)
-                    if (screenshotAttachment != null) OnDeviceAgentHelpers.clearPriorToolImages(conversation)
+                    if (screenshotAttachment != null && !capturedScreen) {
+                        OnDeviceAgentHelpers.clearPriorToolImages(conversation)
+                        capturedScreen = true
+                    }
                     conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(
                         toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
                         images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
@@ -414,9 +439,11 @@ class OnDeviceAgentRunner(
                     ))
                 }
 
-                if (OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation) > (contextWindow * 78) / 100) {
-                    val comp = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, preserveRecentTurns = 2, aggressive = false)
-                    if (comp.compacted) emitCompaction(emit, params.runId, params.sessionId, "threshold-78pct", comp)
+                checkCancelled()
+                contextTools.pending?.let {
+                    checkpoint("model-self-checkpoint", it.summary, it.keep, it.foldOnly)
+                    contextTools.pending = null
+                    lastCheckSize = estimateTokens()
                 }
                 flushPersistedMessages()
             }
@@ -438,6 +465,7 @@ class OnDeviceAgentRunner(
                 put("text", lastTurnText); put("todos", currentTodos)
                 put("usage", buildJsonObject {
                     put("inputTokens", usageObj.inputTokens); put("outputTokens", usageObj.outputTokens)
+                    if (usageObj.cacheInputTokens > 0) put("cacheInputTokens", usageObj.cacheInputTokens)
                     put("cacheReadTokens", usageObj.cacheReadTokens); put("cacheWriteTokens", usageObj.cacheWriteTokens)
                 })
             })

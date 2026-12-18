@@ -1,3 +1,4 @@
+import { seedPriorMessages } from '../src/agent-loop-helpers.js';
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import type {
@@ -265,10 +266,116 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(streamedDeltas.some((d) => d.kind === 'text' && d.turn === 4)).toBe(true);
   });
 
+  it.each(['anthropic-messages', 'openai-responses', 'openai-completions', 'gemini-generate-content'] as const)(
+    'keeps signed batches and recall intact across a %s checkpoint and restart', async preferredWireApi => {
+      const model = { ...FRONTIER_MODEL, preferredWireApi };
+      const diy = makeDiy();
+      const decision = routeTaskAndModel(model, analyzeTaskPrompt('resume'), diy);
+      const { workspace } = createMemoryWorkspace({ 'report.txt': 'live-output'.repeat(100) });
+      const promptCache = new SessionPromptCache();
+      const common = { model, decision, diy, workspace, promptCache, sessionId: 'checkpoint-test',
+        contextPolicy: { thresholdPct: 0, keepRecentTurns: 1 } };
+      const original = 'hidden-original';
+      const priorEntries: SessionTreeEntry[] = [
+        { id: 'past', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'a'.repeat(2000) + original },
+        { id: 'other', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'sibling ' + original },
+      ];
+      const tools = [
+        { ...makeCall('cp', 'context_checkpoint', { action: 'handoff_phase', summary: 'Preserve the findings' }), thoughtSignature: 'signed-gemini' },
+        makeCall('read', 'read_file', { path: 'report.txt' }),
+        makeCall('search', 'tool_search', { query: 'web_fetch' }),
+      ];
+      const { streamTurn, requests } = createScriptedStream([
+        req => {
+          expect(req.tools.map(tool => tool.name).sort()).toEqual([...decision.activeTools].sort());
+          return { toolCalls: tools, thinking: 'plan', thinkingBlocks: [{ type: 'thinking', thinking: 'plan', signature: 'signed-claude' }] };
+        },
+        req => {
+          expect(req.messages[0]?.content).toContain('Preserve the findings');
+          expect(req.messages[1]?.content).toContain('coordination-note');
+          expect(req.messages.at(-4)).toMatchObject({ role: 'assistant', toolCalls: tools, thinkingBlocks: [{ signature: 'signed-claude' }] });
+          expect(req.messages.at(-2)?.content).toContain('live-output'.repeat(100));
+          expect(req.messages.slice(-3).map(m => m.role === 'tool_result' && m.toolCallId)).toEqual(['cp', 'read', 'search']);
+          return { text: 'ready' };
+        },
+      ]);
+      const result = await runAdaptiveAgentLoop({ ...common, streamTurn, prompt: 'continue', coordinationContext: 'coordination-note',
+        priorEntries, activeLeafId: 'past' });
+      expect(result.compactionsTriggered).toBe(1);
+      expect(result.entries.find(entry => entry.id === 'past')?.content).toContain(original);
+      expect(seedPriorMessages(result.entries).filter(message => message.role === 'tool_result')).toHaveLength(3);
+      const next = createScriptedStream([
+        req => {
+          expect(req.tools).toEqual(requests.at(-1)?.tools);
+          expect(req.systemBlocks).toEqual(requests.at(-1)?.systemBlocks);
+          expect(req.messages.some(m => m.content.includes(original))).toBe(false);
+          return { toolCalls: [makeCall('recall', 'context_checkpoint', { action: 'recall', query: original })] };
+        },
+        req => {
+          expect(JSON.parse(req.messages.at(-1)!.content)).toMatchObject([{ id: 'past' }]);
+          return { text: 'done' };
+        },
+      ]);
+      const continued = await runAdaptiveAgentLoop({ ...common, promptCache: new SessionPromptCache(),
+        streamTurn: next.streamTurn, priorEntries: result.entries, prompt: 'find old note' });
+      expect(continued.ok).toBe(true);
+      expect(next.requests[1]?.tools).toBe(next.requests[0]?.tools);
+    },
+  );
+
+  it('restores discoveries and the last PC cursor from the selected branch after repeated local compaction', async () => {
+    const diy = makeDiy();
+    const { workspace } = createMemoryWorkspace();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('delegate'), diy);
+    const promptCache = new SessionPromptCache();
+    const extraTools = ['pc_control', 'pc_list_devices'].map(name => ({
+      name, description: 'PC task', inputSchema: { type: 'object' as const, properties: {} },
+    }));
+    const common = { sessionId: 'pc-resume', model: FRONTIER_MODEL, decision, workspace, diy, promptCache, extraTools,
+      contextPolicy: { thresholdPct: 0, keepRecentTurns: 1 } };
+    const task = { runnerId: 'pc', hubSessionId: 'hub', commandId: 'cmd' };
+    const dispatch = createScriptedStream([
+      () => ({ toolCalls: [makeCall('search', 'tool_search', { query: 'pc_' })] }),
+      () => ({ toolCalls: [makeCall('send', 'pc_control', { action: 'dispatch_session' })] }),
+      () => ({ toolCalls: [makeCall('get', 'pc_control', { action: 'read_session', ...task, after: 3 })] }),
+      () => ({ text: 'waiting' }),
+    ]);
+    const original = await runAdaptiveAgentLoop({ ...common, prompt: 'verify the import', streamTurn: dispatch.streamTurn,
+      extraToolExecutor: async call => {
+        const status = call.id === 'send' ? { status: 'queued', cursor: 3 }
+          : { status: 'accepted', cursor: 18, replies: [{ text: 'private output' }] };
+        return { ok: true, content: JSON.stringify({ ok: true, data: { ...task, ...status } }) };
+      },
+    });
+    const first = await runAdaptiveAgentLoop({ ...common, priorEntries: original.entries,
+      prompt: '/compact focus', streamTurn: createScriptedStream([]).streamTurn });
+    const second = await runAdaptiveAgentLoop({ ...common, priorEntries: first.entries,
+      prompt: '/compact verify', streamTurn: createScriptedStream([]).streamTurn });
+    const resume = createScriptedStream([() => ({ text: 'ready' })]);
+    await runAdaptiveAgentLoop({ ...common, priorEntries: second.entries, promptCache: new SessionPromptCache(),
+      prompt: 'resume', streamTurn: resume.streamTurn });
+    const restored = resume.requests[0]!;
+    expect(restored.tools).toEqual(dispatch.requests.at(-1)?.tools);
+    expect(restored.tools.slice(-2)).toEqual(extraTools);
+    expect(restored.messages[0]?.content).toContain('verify the import');
+    expect(restored.messages[0]?.content).toContain('"commandId":"cmd","after":18');
+    expect(restored.messages[0]?.content).not.toContain('"after":3');
+    expect(JSON.stringify(restored.messages)).not.toContain('private output');
+    const sibling = createScriptedStream([() => ({ text: 'other' })]);
+    await runAdaptiveAgentLoop({ ...common, priorEntries: second.entries, activeLeafId: original.entries[0]!.id,
+      prompt: 'switch', streamTurn: sibling.streamTurn });
+    expect(sibling.requests[0]?.tools).toEqual(dispatch.requests[0]?.tools);
+    expect(JSON.stringify(sibling.requests[0]?.messages)).not.toContain('commandId');
+    const disabled = createScriptedStream([() => ({ text: 'local' })]);
+    await runAdaptiveAgentLoop({ ...common, extraTools: [], priorEntries: second.entries,
+      prompt: 'local only', streamTurn: disabled.streamTurn });
+    expect(disabled.requests[0]?.tools).toEqual(dispatch.requests[0]?.tools);
+  });
+
   it('enforces omo-guarded locks, hashline self-repair, and claim-receipt verification nudge', async () => {
     const diy = makeDiy();
     const prompt = '修复 src/retry.ts 的重试上限';
-    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy);
+    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'omo-guarded');
     expect(decision.resolvedMode).toBe('omo-guarded');
     const schemas = buildHarnessToolSchemas(decision);
     expect(schemas.map((s) => s.name)).not.toContain('context_checkpoint');
@@ -320,7 +427,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
 
   it('blocks truncated tool calls, sleep-polling commands, 3x repeat loops, and surfaces wire failures', async () => {
     const diy = makeDiy();
-    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('检查构建日志', 'desktop'), diy);
+    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('检查构建日志', 'desktop'), diy, 'omo-guarded');
     const { workspace, files, shellCalls } = createMemoryWorkspace();
 
     const { streamTurn } = createScriptedStream([
@@ -393,7 +500,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(res1.entries.find((e) => e.kind === 'tool_result' && e.toolName === 'termux_exec')?.content).toContain('TERMUX_BRIDGE_UNAVAILABLE');
 
     const zeroMaxWeak: ModelDescriptor = { ...WEAK_MODEL, maxOutputTokens: 0 };
-    const omoDecision = routeTaskAndModel(zeroMaxWeak, analyzeTaskPrompt('Overwrite existing.ts', 'desktop'), diy);
+    const omoDecision = routeTaskAndModel(zeroMaxWeak, analyzeTaskPrompt('Overwrite existing.ts', 'desktop'), diy, 'omo-guarded');
     const { streamTurn: omoStream } = createScriptedStream([
       (req) => {
         expect(req.messages.some((m) => m.content.includes('HTTP 502 Bad Gateway'))).toBe(false);

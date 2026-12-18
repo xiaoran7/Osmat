@@ -119,6 +119,7 @@ export function App() {
     gatewayBaseUrl: store.gatewayBaseUrl,
     agentHubBaseUrl: store.settings.agentHubBaseUrl,
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
+    agentHubTokenMasked: store.settings.agentHubTokenMasked,
     initialTarget: initialStageRef.current.lastRemoteTarget,
     onToast: store.pushToast,
   });

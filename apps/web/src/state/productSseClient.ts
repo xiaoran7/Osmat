@@ -3,7 +3,8 @@
  * Author: Tanner
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
-import { isHarnessMode } from '@osmat/protocol';
+import { readStoredUiPrefs } from './uiPreferences';
+import { isHarnessMode, parseContextPolicy } from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -346,7 +347,7 @@ export function normalizeIncomingFrame(
   } else if (type === 'checkpoint_created' && raw.checkpoint) {
     emit({ type: 'checkpoint_created', runId, sessionId, checkpoint: raw.checkpoint as FileCheckpointRecord });
   } else if (type === 'compaction_done') {
-    emit({ type: 'compaction_done', runId, sessionId, trigger: (raw.trigger as 'model-self-checkpoint' | 'threshold-78pct' | 'overflow-recovery' | 'manual') ?? 'manual', tokensBefore: Number(raw.tokensBefore ?? 0), tokensAfter: Number(raw.tokensAfter ?? 0), summary: String(raw.summary ?? '') });
+    emit({ type: 'compaction_done', runId, sessionId, trigger: (raw.trigger as 'model-self-checkpoint' | 'threshold-78pct' | 'threshold' | 'overflow-recovery' | 'manual') ?? 'manual', tokensBefore: Number(raw.tokensBefore ?? 0), tokensAfter: Number(raw.tokensAfter ?? 0), summary: String(raw.summary ?? '') });
   } else if (type === 'approval_needed') {
     const riskRaw = raw.risk;
     const risk = riskRaw === 'medium' || riskRaw === 'high' || riskRaw === 'critical' ? riskRaw : undefined;
@@ -373,11 +374,11 @@ export function normalizeIncomingFrame(
   } else if (type === 'dag_update' && Array.isArray(raw.nodes)) {
     emit({ type: 'dag_update', runId, sessionId, nodes: raw.nodes as DagNodeState[] });
   } else if (type === 'run_done') {
-    const rawUsage = (raw.usage ?? {}) as Partial<{ inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>;
+    const rawUsage = (raw.usage ?? {}) as Partial<import("@osmat/protocol").WireTokenUsage>;
     emit({
       type: 'run_done', runId, sessionId, turnsExecuted: Number(raw.turnsExecuted ?? raw.turns ?? 1),
       resolvedModel: String(raw.resolvedModel ?? raw.modelId ?? fallbackModel),
-      usage: { inputTokens: rawUsage.inputTokens ?? 0, outputTokens: rawUsage.outputTokens ?? 0, cacheReadTokens: rawUsage.cacheReadTokens ?? 0, cacheWriteTokens: rawUsage.cacheWriteTokens ?? 0 },
+      usage: { inputTokens: rawUsage.inputTokens ?? 0, outputTokens: rawUsage.outputTokens ?? 0, cacheInputTokens: rawUsage.cacheInputTokens, cacheReadTokens: rawUsage.cacheReadTokens ?? 0, cacheWriteTokens: rawUsage.cacheWriteTokens ?? 0 },
       finalText: typeof raw.text === 'string' ? raw.text : undefined,
     });
   } else if (type === 'run_error') {
@@ -443,7 +444,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     const tierLabel = promptObj.tierArchitecture === 'omo-weak' ? '弱模型 OMO 护栏分层' : '强模型 Pi 极简分层';
     const note = `当前处于离线预览模式，尚未连接到本机服务或手机本地引擎。\n\n已按 **${tierLabel}** 完成提示词与工具装配（共启用 \`${promptObj.activeToolNames.length}\` 项工具，缓存指纹 \`${promptObj.stablePrefixHash}\`）。启动本机服务或在设置中填写模型地址后即可开始完整执行。`;
     params.onEvent({ type: 'text_delta', runId: params.runId, sessionId: params.sessionId, turn: 1, delta: note });
-    params.onEvent({ type: 'run_done', runId: params.runId, sessionId: params.sessionId, turnsExecuted: 1, resolvedModel: params.modelId, usage: { inputTokens: promptObj.totalTokens, outputTokens: 64, cacheReadTokens: 0, cacheWriteTokens: 0 }, finalText: note });
+    params.onEvent({ type: 'run_done', runId: params.runId, sessionId: params.sessionId, turnsExecuted: 0, resolvedModel: params.modelId, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, finalText: note });
     return;
   }
 
@@ -459,6 +460,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.permissionPolicy ? { permissionPolicy: params.permissionPolicy } : {}),
       ...(params.truncateBeforeEntryId ? { truncateBeforeEntryId: params.truncateBeforeEntryId } : {}),
       ...(params.branchParentId !== undefined ? { branchParentId: params.branchParentId } : {}),
+      contextPolicy: parseContextPolicy(readStoredUiPrefs().chat.contextPolicy),
       enableApprovals: true,
       harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort || undefined,
       upstreamBaseUrl: params.settings.upstreamBaseUrl, apiBaseUrl: params.settings.upstreamBaseUrl,

@@ -50,21 +50,6 @@
 @media (prefers-reduced-motion: reduce) { .remote-scroll-bottom-live-dot { animation: none; opacity: 1; } }
 
 .remote-timeline, .ah-timeline-list { width: 100%; max-width: var(--chat-width); margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
-/* Offscreen rendering deferral strictly on settled historical turns (modern-web-guidance: defer-rendering-heavy-content & interactions-in-complex-layouts) */
-.remote-message.is-settled-turn {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 7lh;
-}
-.tool-group-wrap.is-settled-turn {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 3lh;
-}
-@supports not (content-visibility: auto) {
-  .remote-message.is-settled-turn,
-  .tool-group-wrap.is-settled-turn {
-    contain: layout style paint;
-  }
-}
 .remote-message.user, .ah-user-bubble {
   align-self: flex-end; width: fit-content; max-width: min(86%, 620px);
   background: var(--remote-user-msg-bg); border: 1px solid var(--remote-user-msg-border);

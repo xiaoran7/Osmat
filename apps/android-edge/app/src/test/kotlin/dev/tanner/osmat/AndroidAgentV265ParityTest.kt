@@ -540,6 +540,9 @@ class AndroidAgentV265ParityTest {
             assertTrue(comp.tokensAfter < comp.tokensBefore)
 
             // 3. HTTP 400 context_length_exceeded triggers overflow-recovery compaction and succeeds on retry
+            store.appendStructuredMessages("s_max", "test/m1", listOf(
+                SecureConfigStore.StoredSessionMessage("assistant", "Old results ".repeat(300)),
+            ))
             val overflowCalls = AtomicInteger(0)
             val overflowWire = object : PhoneDirectWireClient() {
                 override fun streamAgentTurn(request: AgentWireRequest, onThinkingDelta: (String) -> Unit, onTextDelta: (String) -> Unit): AgentWireOutcome {

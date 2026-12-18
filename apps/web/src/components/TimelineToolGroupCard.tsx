@@ -312,7 +312,6 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   thinkingSegments = [],
   showReasoning = true,
   showToolActivity = true,
-  settled = false,
   defaultExpanded = false,
   onQuote,
 }: {
@@ -320,7 +319,6 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   thinkingSegments?: string[];
   showReasoning?: boolean;
   showToolActivity?: boolean;
-  settled?: boolean;
   defaultExpanded?: boolean;
   onQuote: (label: string, text: string) => void;
 }) {
@@ -379,7 +377,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
 
   return (
     <div
-      className={`ah-activity-unified${groupOpen ? ' is-open' : ''}${settled ? ' is-settled-turn' : ''}`}
+      className={`ah-activity-unified${groupOpen ? ' is-open' : ''}`}
     >
       <ToolActivitySummary
         steps={visibleItems.map(item => ({ name: item.toolName, status: item.status, detail: item.argSummary }))}

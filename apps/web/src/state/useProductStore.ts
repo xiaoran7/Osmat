@@ -27,7 +27,7 @@ import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBri
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
-  exportProductSessionMarkdown, fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
+  exportProductSessionMarkdown, fetchProductBootstrap, fetchHubSessionSummaries, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
   rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
   updateProductSession, updateProductSettings,
@@ -38,7 +38,7 @@ import { safeSetStorage } from '../utils/experienceContinuity';
 import {
   composerKey, localComposerDefaults, readLocalMode, rememberLocalMode, rememberLocalModel,
 } from './composerPreferences';
-import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   RIGHT_SIDEBAR_OPEN_KEY, RIGHT_SIDEBAR_WIDTH_KEY, SIDEBAR_COLLAPSED_KEY, SIDEBAR_WIDTH_KEY,
   clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, readInitialRightSidebarOpen,
@@ -556,14 +556,26 @@ export function useProductStore(): OsmatProductStore {
 
   useEffect(() => {
     if (typeof window === 'undefined' || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone')) return;
+    let refreshing = false;
+    let disposed = false;
     const onWake = () => {
       if (document.visibilityState === 'hidden') return;
+      if (connectionMode === 'server-hub' && !refreshing) {
+        refreshing = true;
+        const before = sessionsRef.current;
+        void fetchHubSessionSummaries().then(rows => {
+          if (!rows || disposed) return;
+          setSessions(prev => prev === before && !streamingRunRef.current
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows) : prev);
+        }).finally(() => { refreshing = false; });
+      }
       const sid = activeSessionIdRef.current;
       if (sid && !streamingRunRef.current) void reattachActiveSessionRunRef.current(sid);
     };
     window.addEventListener('focus', onWake);
     document.addEventListener('visibilitychange', onWake);
     return () => {
+      disposed = true;
       window.removeEventListener('focus', onWake);
       document.removeEventListener('visibilitychange', onWake);
     };
@@ -627,26 +639,24 @@ export function useProductStore(): OsmatProductStore {
       pushToast('更新置顶状态失败，请检查服务连接');
     }
   }, [pushToast]);
-  const archiveSession = useCallback(async (id: string, archived = true) => {
-    const target = sessionsRef.current.find((s) => s.sessionId === id);
-    const prevArchived = Boolean(target?.archived);
-    const wasActive = activeSessionIdRef.current === id;
-    setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, archived } : s))));
-    if (archived && wasActive) setActiveSessionId('');
+  const archiveSession = useCallback(async (id: string, archived = true, fromMirror = false) => {
     const updated = await updateProductSession(id, { archived }).catch(() => null);
     if (!updated) {
-      setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, archived: prevArchived } : s))));
-      if (archived && wasActive && !activeSessionIdRef.current) setActiveSessionId(id);
-      pushToast(archived ? '归档对话失败，请检查服务连接' : '恢复对话失败，请检查服务连接');
-      return;
+      if (!fromMirror) pushToast(archived ? '归档对话失败，请检查服务连接' : '恢复对话失败，请检查服务连接');
+      return false;
     }
+    setSessions(prev => sortSessionsList(prev.map(s => s.sessionId === id ? { ...s, archived } : s)));
+    if (fromMirror) return true;
+    if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
     if (archived) pushToast('对话已移入归档', '撤销', () => { void archiveSession(id, false); });
     else pushToast('已恢复对话');
+    return true;
   }, [pushToast, setActiveSessionId]);
   const deleteSession = useCallback(async (id: string) => {
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
     deletedSessionIdsRef.current.add(id);
+    lastUsageBySession.delete(id);
     const nextQ = clearSessionQueueInRecord(queuedBySessionRef.current, id);
     queuedBySessionRef.current = nextQ;
     setQueuedBySession(nextQ);

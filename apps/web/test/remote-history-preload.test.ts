@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../src/lib/agenthubSessionTree';
-import { fetchRemoteEvents, fetchRemoteSessionsSnapshot, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { buildAgentHubSidebarModel, enrichSessionsWithRunners, isRemoteSessionRunning } from '../src/lib/agenthubSessionTree';
+import {
+  fetchRemoteEvents, fetchRemoteSessionsSnapshot, foldRemoteEvents, parseRunnerHelloData,
+  retainMissingSessions, type RemoteRunnerInfo, type RemoteSessionInfo,
+} from '../src/lib/agenthubRemoteClient';
+import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
 import { mergeHelloRunners, shouldRejectRegressiveBackgroundSnapshot, stabilizeSessions } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
-import { mergeStreamFrames, readRemoteHistory } from '../src/state/agentHubHistory';
+import { mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from '../src/state/agentHubHistory';
+import { readSessionSnapshots } from '../src/state/agentHubSnapshot';
+import { changedEndpoint } from '../src/state/useAgentHubEndpoint';
 import { clearCachedRemoteSessionEvents, createRemotePreloader, peekRemoteSession } from '../src/state/agentHubPreload';
 
 const workspace = 'ws-test-aaaaaaaaaaaaaaaa';
@@ -72,6 +78,72 @@ afterEach(() => {
 });
 
 describe('Remote session history on slow connections', () => {
+  it('retains a stream reply through delayed local reads and renders its history echo once, even on a cold read', () => {
+    const base = windowSnapshot(0, 'one', 'output');
+    const reply = { kind: 'message', role: 'assistant', text: 'Next', phase: 'commentary', turn_id: 'two' };
+    const frame = { cursor: 40, runner_id: runner.id, payload: { type: 'event', event: {
+      kind: 'item/completed', hub_session_id: 'live', raw: { params: {
+        turnId: 'two', item: { type: 'agentMessage', id: 'wire', text: reply.text, phase: reply.phase },
+      } },
+    } } };
+    const cached = { events: [base], direct: true, cursor: 0, commands: [], fetchedAt: 1,
+      cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 } };
+    const result = { ...cached, detail: null, truncatedReset: false };
+    const live = mergeStreamFrames(cached, cached.events, [frame]);
+    expect(mergeStreamFrames(cached, cached.events, [frame, windowSnapshot(45, 'one', 'trimmed')])).toEqual(live);
+    expect(mergeHistoryWithLiveEvents(result, cached, live)).toBeNull();
+    const updated = { ...cached, events: live };
+    expect(mergeHistoryWithLiveEvents(result, updated, live)).toBeNull();
+    expect(mergeStreamFrames(updated, live, [windowSnapshot(45, 'one', 'trimmed')])).toEqual(live);
+    const fresh = structuredClone(base);
+    fresh.payload.event.raw.params.items.push(reply);
+    const synced = { ...result, events: [fresh] };
+    const key = (events: typeof live) => {
+      const { items } = foldRemoteEvents(events, 'live');
+      expect(items.filter(item => item.text === reply.text)).toHaveLength(1);
+      return buildTurnRenderBlocks(items).at(-1);
+    };
+    const streamed = key(live);
+    expect(streamed).toMatchObject({ kind: 'message' });
+    for (const events of [
+      mergeHistoryWithLiveEvents(synced, updated, live),
+      mergeHistoryWithLiveEvents(synced, null, [frame]),
+      mergeHistoryWithLiveEvents(result, null, [frame]),
+    ]) {
+      expect(key(events!)).toMatchObject({ key: streamed && 'key' in streamed ? streamed.key : '' });
+    }
+    const cloud = { ...result, events: [{ ...base, cursor: 39 }], direct: false,
+      cursorMeta: { cursor: 39, lastPolledGlobalCursor: 39 } };
+    expect(mergeHistoryWithLiveEvents(cloud, updated, live)?.map(event => event.cursor)).toEqual([39, 40]);
+    expect(mergeHistoryWithLiveEvents({ ...cloud, events: [windowSnapshot(41, 'one', 'trimmed')],
+      cursorMeta: { cursor: 41, lastPolledGlobalCursor: 41 } }, updated, live)).toBeNull();
+  });
+
+  it('preserves legacy reply IDs when a tool or earlier turn leaves the history window', () => {
+    const history = windowSnapshot(0, 'one', 'tool');
+    const items = history.payload.event.raw.params.items;
+    const older = windowSnapshot(0, 'zero', 'earlier').payload.event.raw.params.items;
+    const fold = (entries: typeof items) => {
+      const copy = structuredClone(history);
+      copy.payload.event.raw.params.items = entries;
+      return foldRemoteEvents([copy], 'live').items;
+    };
+    const first = fold([...older, ...items]);
+    const last = fold(items.filter(item => item.kind !== 'tool'));
+    expect(last.at(-1)?.id).toBe(first.at(-1)?.id);
+    const repeated = fold([...items, ...items]);
+    expect(new Set(repeated.map(item => item.id)).size).toBe(repeated.length);
+    expect(foldRemoteEvents([snapshot('live', 1)], 'live').items[0]?.id).toContain('reply-live');
+  });
+
+  it('treats bootstrap as identifying the current Hub and invalidates a real account or Hub change', () => {
+    const account = { hub: 'a', account: 'one' };
+    expect(changedEndpoint({ hub: 'a' }, account)).toBe(false);
+    expect(changedEndpoint(account, { ...account })).toBe(false);
+    expect(changedEndpoint(account, { ...account, account: 'two' })).toBe(true);
+    expect(changedEndpoint(account, { hub: 'b' })).toBe(true);
+  });
+
   it('opens a cold same-device transcript in one local request and reconciles cached content separately', async () => {
     const item = { ...session('local'), gatewayHistory: true };
     const source = () => ({ ...historySource([item])(), runners: [{ ...runner, localDirect: true }], streamConnected: true });
@@ -168,7 +240,71 @@ describe('Remote session history on slow connections', () => {
     const previous = [{ ...runner, candidates: [candidate] }];
     const partial = mergeHelloRunners(previous, new Map([[runner.id, { ...runner, hasFullDiscovery: false }]]));
     expect(partial[0]?.candidates).toEqual([candidate]);
+    const page = parseRunnerHelloData({ host_generation: 'gen', discovery: {
+      candidates: [{ provider_session_id: 'other', title: 'Other' }], has_more: true,
+    } });
+    const merged = mergeHelloRunners(previous, new Map([[runner.id, { ...runner, ...page }]]));
+    expect(merged[0]?.hasFullDiscovery).toBe(false);
+    expect(merged[0]?.candidates.map(item => item.providerSessionId)).toEqual(['test', 'other']);
     expect(mergeHelloRunners(partial, new Map([[runner.id, runner]]))[0]?.candidates).toEqual([]);
+  });
+
+  it('holds unclassified idle bindings out of the first page until their archive status is known', () => {
+    const idle = { ...session('old'), lastActivityAtMs: undefined };
+    const active = session('working', 1, true);
+    const list = (station: RemoteRunnerInfo) => buildAgentHubSidebarModel({
+      runners: [station], sessions: [idle, active], selectedRunnerId: 'all', selectedAgentId: 'all',
+      searchQuery: '', pendingCountForSession: () => 0,
+    }).items.map(item => item.hubSessionId);
+    const pending = { ...runner, localDirect: true, discoveryPending: true, hasFullDiscovery: false };
+    expect(list(pending)).toEqual(['working']);
+    const catalog = { ...runner, candidates: [{ provider: 'codex', providerSessionId: idle.providerSessionId!,
+      workspacePath: workspace, title: 'Archived', archived: true }] };
+    expect(list(mergeHelloRunners([pending], new Map([[runner.id, catalog]]))[0]!)).toEqual(['working']);
+    expect(list(mergeHelloRunners([pending], new Map([[runner.id, runner]]))[0]!)).toEqual(['working', 'old']);
+  });
+
+  it('deduplicates a local alias but keeps other gateway bindings on the same workstation offline', () => {
+    const old = { ...session('old'), title: 'Saved title', hasExplicitTitle: true, gatewayHistory: true };
+    const other = { ...session('other'), gatewayHistory: true };
+    const station = { ...runner, localDirect: true };
+    const local = { ...session('local'), providerSessionId: old.providerSessionId!.toUpperCase() };
+    const retained = retainMissingSessions({ cursor: 0, runners: [station], sessions: [local] },
+      { cursor: 7, runners: [runner], sessions: [old, other] }, 'unavailable');
+    expect(retained.cursor).toBe(7);
+    expect(enrichSessionsWithRunners(retained.sessions, retained.runners)).toMatchObject([
+      { hubSessionId: 'local', online: true, title: 'Saved title' },
+      { hubSessionId: 'other', online: false, controlConnected: false },
+    ]);
+    expect(local.title).toBe('local');
+  });
+
+  it('shows local rows while the gateway is pending, keeps cursor zero on timeout and recovers without aliases', async () => {
+    const previous = { cursor: 0, runners: [runner], sessions: [session('remote')] };
+    const local = { runner_id: 'local', local_direct: true, online: true };
+    const entry = { runner_id: 'local', hub_session_id: 'now', provider_session_id: 'native-one' };
+    const preview = { runners: [local], sessions: [entry], cursor: 123, gateway_pending: true };
+    let reject!: (reason: Error) => void;
+    const pending = new Promise<Response>((_, fail) => { reject = fail; });
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json(preview))
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(Response.json({ ...preview, gateway_pending: false, cursor: 77 })));
+    let current = previous;
+    const apply = vi.fn((snap: typeof previous) => { current = snap; });
+    const signal = new AbortController().signal;
+    const read = readSessionSnapshots(signal, true, () => current, apply);
+    await vi.waitFor(() => expect(apply).toHaveBeenCalledOnce());
+    expect(current.sessions.map(item => item.hubSessionId)).toEqual(['now', 'remote']);
+    expect(current.sessions[1]?.online).toBe(true);
+    expect(current.cursor).toBe(0);
+    reject(new Error('timeout'));
+    await read;
+    expect(current.sessions.map(item => item.online)).toEqual([true, false]);
+    expect(current.cursor).toBe(0);
+    await readSessionSnapshots(signal, false, () => current, apply);
+    expect(current.sessions.map(item => item.hubSessionId)).toEqual(['now']);
+    expect(current.cursor).toBe(77);
   });
 
   it('retains other workstations offline until a successful full list replaces them', async () => {

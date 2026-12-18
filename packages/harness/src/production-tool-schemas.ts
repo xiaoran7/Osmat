@@ -284,6 +284,7 @@ export function buildExtendedDeviceAndStateSchemas(): WireToolSchema[] {
         properties: {
           action: { type: 'string', enum: ['read', 'add', 'patch', 'remove'] },
           target: { type: 'string', enum: ['MEMORY.md', 'USER.md'] },
+          query: { type: 'string', description: 'Optional keyword filter for read.' },
           content: { type: 'string', description: 'Declarative fact to add or replacement text for patch.' },
           oldText: { type: 'string', description: 'Existing text snippet to match when patching or removing.' },
         },

@@ -353,6 +353,7 @@ function parseAndroidStructuredEntries(rawEntries: unknown, sessionId: string, f
       harnessMode,
       ...(typeof rec.modelId === 'string' && rec.modelId ? { modelId: rec.modelId } : {}),
       ...(typeof rec.title === 'string' && rec.title ? { title: rec.title } : {}),
+      ...(typeof rec.tokenEstimate === 'number' ? { tokenEstimate: rec.tokenEstimate } : {}),
       ...(contentStr !== undefined ? { content: contentStr } : {}),
       ...(thinkingStr ? { thinking: thinkingStr } : {}),
       ...(typeof rec.toolCallId === 'string' && rec.toolCallId ? { toolCallId: rec.toolCallId } : {}),

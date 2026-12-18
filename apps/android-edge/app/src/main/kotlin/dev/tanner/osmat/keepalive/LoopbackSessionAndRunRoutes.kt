@@ -403,6 +403,7 @@ internal class LoopbackSessionAndRunRoutes(
         }
         val modelId = body["modelId"].strOrNull() ?: body["model"].strOrNull()
         val wireProtocol = body["wireProtocol"].strOrNull()
+        val policy = body["contextPolicy"].objOrNull()
 
         val params = OnDeviceAgentRunner.AgentRunParams(
             runId = requestedRunId,
@@ -415,6 +416,8 @@ internal class LoopbackSessionAndRunRoutes(
             maxTurns = maxTurns,
             images = images,
             harnessMode = harnessMode,
+            thresholdPct = policy?.get("thresholdPct").intOrNull()?.takeIf { it == 0 || it in 10..100 } ?: 78,
+            keepRecentTurns = policy?.get("keepRecentTurns").intOrNull()?.takeIf { it in 1..20 } ?: 2,
             permissionPolicy = permissionPolicy,
             effort = effort,
             truncateBeforeEntryId = truncateBeforeEntryId,

@@ -1,6 +1,7 @@
 package dev.tanner.osmat.agenthub
 
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
+import dev.tanner.osmat.keepalive.parseObjectOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -27,16 +28,18 @@ internal class AndroidCrossDevicePcClient(
         return listOf(
             buildToolSpec(
                 name = "pc_list_devices",
-                desc = "List same-account online PCs running Osmat / osmat-runner, including workspaces and active sessions.",
+                desc = "List same-account online PCs running Osmat / osmat-runner, including workspaces and available agents.",
                 props = emptyMap(),
                 required = emptyList(),
             ),
             buildToolSpec(
                 name = "pc_control",
-                desc = "Inspect hardware/activity status, resolve Remote Control info, or dispatch a session prompt to a same-account online PC.",
+                desc = "dispatch_session starts or continues a PC task. For queued tasks use read_session with commandId to check acceptance before retrying. Read replies by cursor and append matching segments in order.",
                 props = mapOf(
                     "runnerId" to ("string" to "Target PC runnerId from pc_list_devices"),
-                    "action" to ("string" to "system_status | dispatch_session | remote_control_info"),
+                    "action" to ("string" to "system_status | dispatch_session | read_session | remote_control_info"),
+                    "after" to ("integer" to "For read_session use the cursor from dispatch or the last read"),
+                    "commandId" to ("string" to "For read_session pass the commandId of a queued dispatch"),
                     "prompt" to ("string" to "Task prompt when action=dispatch_session"),
                     "hubSessionId" to ("string" to "Optional existing hubSessionId to continue via send_prompt"),
                     "workspacePath" to ("string" to "Target PC ws-* workspace ID or label when creating a new session"),
@@ -54,7 +57,22 @@ internal class AndroidCrossDevicePcClient(
         }
         if (name == "pc_list_devices") {
             val res = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null)
-            return res.ok to res.bodyJson.take(12_000)
+            if (!res.ok) return false to res.bodyJson.take(12_000)
+            val runners = json.parseToJsonElement(res.bodyJson).asJsonObjectOrNull()?.get("runners").asJsonArrayOrNull()
+                ?: return false to """{"ok":false,"code":"INVALID_SESSIONS_SNAPSHOT"}"""
+            return true to buildJsonArray {
+                for (item in runners) {
+                    val runner = item.asJsonObjectOrNull() ?: continue
+                    val hello = runner["hello"].asJsonObjectOrNull()
+                    add(buildJsonObject {
+                        put("runnerId", runner["runner_id"].asStringOrNull())
+                        put("online", runner["online"].asBooleanOrNull() == true)
+                        for (key in listOf("device_name", "workspaces", "workspace_labels", "available_agents")) {
+                            hello?.get(key)?.let { put(key, it) }
+                        }
+                    })
+                }
+            }.toString()
         }
         val runnerId = (args["runnerId"] ?: args["runner_id"]).asStringOrNull()?.trim().orEmpty()
         val action = args["action"].asStringOrNull()?.trim().orEmpty().ifEmpty { "system_status" }
@@ -63,6 +81,22 @@ internal class AndroidCrossDevicePcClient(
         }
         val encoded = MobileNodeRelayWorker.encodeSegment(runnerId)
         return when (action) {
+            "read_session" -> {
+                val hub = args["hubSessionId"].asStringOrNull()?.trim().orEmpty()
+                val after = args["after"]?.let { it.asStringOrNull()?.toLongOrNull() ?: -1L } ?: 0L
+                if (hub.isEmpty() || after !in 0L..9_007_199_254_740_991L) return false to """{"ok":false,"code":"INVALID_SESSION_CURSOR"}"""
+                val commandId = args["commandId"].asStringOrNull()?.trim().orEmpty()
+                val path = "/v3/remote/sessions/$encoded/${MobileNodeRelayWorker.encodeSegment(hub)}/replies?after=$after"
+                val query = if (commandId.isEmpty()) "" else "&commandId=${MobileNodeRelayWorker.encodeSegment(commandId)}"
+                val page = agentHubClient.proxyJson("GET", path + query, null)
+                if (commandId.isNotEmpty() && page.ok) {
+                    val receipt = json.parseObjectOrNull(page.bodyJson)
+                    if (receipt?.get("commandId").asStringOrNull() != commandId || receipt?.get("status").asStringOrNull().isNullOrBlank()) {
+                        return false to """{"ok":false,"code":"COMMAND_STATUS_UNAVAILABLE"}"""
+                    }
+                }
+                page.ok to page.bodyJson
+            }
             "system_status" -> executeSystemStatus(encoded)
             "remote_control_info" -> {
                 val plan = resolveRemoteControlSession(runnerId, runnerId)
@@ -101,8 +135,8 @@ internal class AndroidCrossDevicePcClient(
         }
         val existingHubId = (args["hubSessionId"] ?: args["hub_session_id"]).asStringOrNull()?.trim().orEmpty()
         val requestedWs = (args["workspacePath"] ?: args["workspace_path"]).asStringOrNull()?.trim().orEmpty()
-        val agentType = (args["agent"] ?: args["agentType"] ?: args["agent_type"])
-            .asStringOrNull()?.trim().orEmpty().ifEmpty { "codex" }
+        val requestedAgent = (args["agent"] ?: args["agentType"] ?: args["agent_type"])
+            .asStringOrNull()?.trim().orEmpty()
 
         val snapRes = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null)
         if (!snapRes.ok) return false to snapRes.bodyJson.take(12_000)
@@ -126,7 +160,7 @@ internal class AndroidCrossDevicePcClient(
                 val sid = binding?.get("hub_session_id").asStringOrNull()
                     ?: so["hub_session_id"].asStringOrNull()
                     ?: so["hubSessionId"].asStringOrNull()
-                if (sid == existingHubId) {
+                if (sid == existingHubId && so["runner_id"].asStringOrNull() == runnerId) {
                     binding?.get("host_generation").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                         ?: so["host_generation"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 } else {
@@ -143,6 +177,7 @@ internal class AndroidCrossDevicePcClient(
             ?: return false to """{"ok":false,"code":"MISSING_HOST_GENERATION","message":"Runner '$runnerId' did not advertise host_generation in hello."}"""
 
         val cmdId = "mob-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(6)}"
+        val hubId = existingHubId.ifEmpty { "osmat-$cmdId" }
         val cmdBody = if (existingHubId.isNotEmpty()) {
             buildJsonObject {
                 put("client_cmd_id", cmdId)
@@ -158,6 +193,18 @@ internal class AndroidCrossDevicePcClient(
                 )
             }.toString()
         } else {
+            val agentType = when (requestedAgent.lowercase()) {
+                "claude", "claude-code" -> "claude_code"
+                "", "auto" -> {
+                    val osmat = hello?.get("available_agents").asJsonArrayOrNull().orEmpty().any {
+                        val agent = it.asJsonObjectOrNull() ?: return@any false
+                        agent["id"].asStringOrNull() == "osmat" && agent["available"].asBooleanOrNull() != false &&
+                            agent["launchable"].asBooleanOrNull() != false
+                    }
+                    if (osmat) "osmat" else "codex"
+                }
+                else -> requestedAgent
+            }
             val rawWorkspaces = (hello?.get("workspaces").asJsonArrayOrNull()
                 ?: targetRunner["workspaces"].asJsonArrayOrNull())
                 .orEmpty()
@@ -178,7 +225,7 @@ internal class AndroidCrossDevicePcClient(
 
             buildJsonObject {
                 put("client_cmd_id", cmdId)
-                put("hub_session_id", "osmat-mob-${System.currentTimeMillis()}")
+                put("hub_session_id", hubId)
                 put("host_generation", hostGen)
                 put(
                     "command",
@@ -194,7 +241,20 @@ internal class AndroidCrossDevicePcClient(
         }
 
         val res = agentHubClient.proxyJson("POST", "/v3/remote/runners/$encodedRunnerId/commands", cmdBody)
-        return res.ok to res.bodyJson.take(12_000)
+        if (!res.ok && res.status < 500) return false to res.bodyJson.take(12_000)
+        val ack = json.parseObjectOrNull(res.bodyJson)
+        val queued = res.ok && ack?.get("status").asStringOrNull() == "queued" && ack?.get("client_cmd_id").asStringOrNull() == cmdId
+        return queued to buildJsonObject {
+            put("status", if (queued) "queued" else "indeterminate")
+            if (!queued) {
+                put("code", "COMMAND_OUTCOME_UNKNOWN")
+                put("message", "Use read_session with this commandId before retrying.")
+            }
+            put("runnerId", runnerId)
+            put("hubSessionId", hubId)
+            put("commandId", cmdId)
+            put("cursor", snapRoot["cursor"].asStringOrNull()?.toLongOrNull() ?: 0L)
+        }.toString()
     }
 
     fun resolveRemoteControlSession(runnerId: String, deviceName: String): JsonObject {

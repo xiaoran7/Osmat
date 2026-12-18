@@ -8,7 +8,8 @@
 import { useEffect, useMemo, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
-import { getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
+import { getSessionActiveBranchEntries } from '../state/productSessionTree';
+import { lastUsageBySession, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
 import type { OsmatProductStore } from '../types/product';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { IconClose } from './Icons';
@@ -79,14 +80,14 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
     ? Math.max(400, compiledTotal - Math.min(memoryTokens, Math.round(compiledTotal * 0.4)))
     : Math.max(1_200, 1_400 + enabledSkillCount * 140);
 
-  const entries = store.activeSession?.entries ?? [];
+  const entries = getSessionActiveBranchEntries(store.activeSession?.entries ?? [], store.activeSession?.activeLeafId);
   let startIndex = 0;
   let compactedBaseTokens = 0;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i];
     if (entry?.kind === 'compaction') {
       compactedBaseTokens =
-        entry.compaction?.tokensAfter ??
+        entry.compaction ? Math.max(0, entry.compaction.tokensAfter - systemTokens - memoryTokens) :
         (typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
           ? entry.tokenEstimate
           : estimateTextTokens(entry.content));
@@ -337,7 +338,7 @@ export function ComposerContextRing({
 
   const footnote = summary.pct >= 75
     ? isEn ? 'Near the context limit. Older messages may be compressed.' : '接近上下文上限，系统可能会压缩较早的消息。'
-    : isEn ? 'Estimated usage. Long conversations are compacted automatically.' : '用量为估算值。对话过长时会自动压缩上下文。';
+    : isEn ? 'Context size is estimated.' : '上下文占用为估算值。';
 
   return (
     <ContextUsageButton open={open} onToggle={onToggle} isEn={isEn} isMobile={isMobile} card={composerCardRef}
@@ -355,6 +356,8 @@ function ContextBreakdown({ store, summary, isEn }: {
   isEn: boolean;
 }) {
   const capacity = Math.max(summary.maxTokens, summary.usedTokens);
+  const usage = store.activeSession && lastUsageBySession.get(store.activeSession.sessionId);
+  const input = usage?.cacheInputTokens ?? 0;
   return (
     <>
       <div className="ctx-ring-bar" aria-hidden="true">
@@ -391,6 +394,23 @@ function ContextBreakdown({ store, summary, isEn }: {
           </span>
         </div>
       </div>
+      {usage && input > 0 && usage.cacheReadTokens <= input && (
+        <div className="ctx-ring-legend">
+          <div className="ctx-ring-legend-row">
+            <span>{isEn ? 'Last run · cache hits' : '上次运行 · 缓存命中'}</span>
+            <span className="ctx-ring-legend-val tabular">
+              <span>{formatTokensCompactK(usage.cacheReadTokens)} / {formatTokensCompactK(input)}</span>
+              <small>{(usage.cacheReadTokens * 100 / input).toFixed(1)}%</small>
+            </span>
+          </div>
+          {usage.cacheWriteTokens > 0 && (
+            <div className="ctx-ring-legend-row">
+              <span>{isEn ? 'Cache writes' : '缓存写入'}</span>
+              <span className="tabular">{formatTokensCompactK(usage.cacheWriteTokens)}</span>
+            </div>
+          )}
+        </div>
+      )}
       {store.quotes.length > 0 && (
         <>
           <div className="remote-attach-menu-divider" />

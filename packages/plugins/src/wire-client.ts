@@ -19,7 +19,7 @@ import {
 import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } from './http-resilience.js';
 
 /**
- * Multi-Protocol SSE Wire Client (`v2.9.4`):
+ * Multi-Protocol SSE Wire Client (`v2.9.5`):
  * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
  * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
  * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
@@ -29,7 +29,7 @@ import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } fr
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const DEFAULT_CALLER_KEY = 'magpie-osmat';
-const OSMAT_WIRE_USER_AGENT = 'osmat/2.9.4';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.9.5';
 const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
@@ -230,6 +230,16 @@ function formatAnthropicMessages(
       i += 1;
     }
   }
+  // Reserve the fourth breakpoint for the complete user turn, after all sibling tool results.
+  const last = out.at(-1);
+  if (last?.role === 'user') {
+    const blocks = toAnthropicBlocks(last.content);
+    const tail = blocks.at(-1);
+    if (tail) {
+      tail.cache_control = { type: 'ephemeral' };
+      last.content = blocks;
+    }
+  }
   return out;
 }
 
@@ -371,6 +381,8 @@ export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<strin
   return {
     model: request.model.id,
     stream: true,
+    ...(/(?:^|\/)(?:gpt-|codex|o[134](?:-|$))/i.test(request.model.id) && request.sessionId
+      ? { prompt_cache_key: request.sessionId } : {}),
     instructions: request.systemBlocks.filter(Boolean).join('\n\n'),
     input,
     ...(useReasoning ? { reasoning: effort === 'none' ? { effort } : { effort, summary: 'auto' } } : {}),

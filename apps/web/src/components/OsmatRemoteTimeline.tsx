@@ -164,7 +164,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
   if (!session) return null;
 
-  const renderBlock = (block: TimelineBlock, isSettledTurn: boolean, showActions: boolean, durationMs?: number) => {
+  const renderBlock = (block: TimelineBlock, showActions: boolean, durationMs?: number) => {
     if (block.kind === 'tool_group') {
       return (
         <ToolGroupCard
@@ -173,7 +173,6 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           thinkingSegments={block.thinkingSegments}
           showReasoning={showReasoning}
           showToolActivity={showToolActivity}
-          settled={isSettledTurn}
           onQuote={store.addQuote}
         />
       );
@@ -189,14 +188,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         ? images.map((img) => ({ media_type: img.mediaType, data: img.dataBase64, name: img.name }))
         : undefined;
       return (
-        <div key={entry.id} className={`remote-user-row${isSettledTurn ? ' is-settled-turn' : ''}`}>
+        <div key={entry.id} className="remote-user-row">
           {wireImages ? (
             <div className="user-msg-media-row">
               <RemoteMessageImages images={wireImages} align="user" isEn={locale === 'en'} />
             </div>
           ) : null}
           {isEditing || Boolean(text.trim()) ? (
-            <article className={`remote-message user${isSettledTurn ? ' is-settled-turn' : ''}`}>
+            <article className="remote-message user">
               {isEditing ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
                   <textarea
@@ -280,7 +279,6 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     const modelName = modelObj?.displayName ?? entry.modelId ?? 'Osmat Agent';
     const bodyText = entry.content ?? '';
     const isLatestAssistant = !isStreamingSession && entry.id === lastAssistantEntryId;
-    const isSettledOffscreenCandidate = isSettledTurn && !isLatestAssistant;
 
     const showInlineThinking = showReasoning && !block.omitThinking && Boolean(entry.thinking?.trim());
     if (!bodyText.trim() && !showInlineThinking && !(entry.dagSnapshot && entry.dagSnapshot.length > 0)) {
@@ -288,7 +286,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
 
     return (
-      <article key={entry.id} className={`remote-message assistant${isSettledOffscreenCandidate ? ' is-settled-turn' : ''}`}>
+      <article key={entry.id} className="remote-message assistant">
         {timeText ? (
           <div className="remote-turn-tag">{modelName} · {timeText}</div>
         ) : null}
@@ -438,10 +436,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           const durationMs = !findQuery && !(isLastTurn && isStreamingSession) &&
             start?.kind === 'entry' && start.entry.kind === 'user' && answer?.kind === 'entry'
             ? Date.parse(answer.entry.timestamp) - Date.parse(start.entry.timestamp) : undefined;
-          const isSettledTurn = turns.length > 3 && turnIdx < turns.length - 2;
           return (
             <div key={turn.key} className="osmat-turn-group" data-turn-index={turn.turnIndex}>
-              {turn.items.map(block => renderBlock(block, isSettledTurn, block === answer && !(isLastTurn && isStreamingSession), durationMs))}
+              {turn.items.map(block => renderBlock(block, block === answer && !(isLastTurn && isStreamingSession), durationMs))}
               {isLastTurn ? renderTurnTail() : null}
             </div>
           );

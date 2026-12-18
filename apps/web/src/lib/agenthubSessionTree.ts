@@ -420,7 +420,7 @@ export function enrichSessionsWithRunners(
       || (candState === 'idle' && cand?.desktopActive !== true && cand?.provider === 'antigravity');
     const candIsLive = !candExplicitlySettled && (isAnyLiveExecutionState(candState) || Boolean(cand?.desktopActive));
     const livePreview = candCanDriveStatus && candIsNewer && candIsLive;
-    const runnerOffline = runner ? !runner.online : !sess.online;
+    const runnerOffline = runner ? !runner.online || (sess.gatewayHistory && !sess.online) : !sess.online;
 
     let resolvedState = staleBinding ? 'idle' : rawState || 'unknown';
     const finishedControlledTurn = controlConnected && currentTurnId === null && rawState === 'running' &&
@@ -557,6 +557,10 @@ export function buildAgentHubSidebarModel(params: {
       boundProviderKeys.add(providerKey);
     }
     const pendingCount = pendingCountForSession(sess.runnerId, sess.hubSessionId);
+    // The desktop journal lists bindings by ID and has no archive flag or activity timestamp.
+    // Wait for the first local catalog before sorting untitled, idle bindings into the sidebar.
+    if (runner?.discoveryPending && !sess.hasExplicitTitle && !sess.lastActivityAtMs &&
+        !pendingCount && !sess.desktopActive && !isAnyLiveExecutionState(sess.executionState)) continue;
     if (archivedProviders.has(providerKey) && !pendingCount && !sess.desktopActive &&
         !isAnyLiveExecutionState(sess.executionState) && !sess.currentTurnId) continue;
     const normalizedAgent = normalizeAgentProviderId(sess.agent);

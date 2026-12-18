@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ensureOsmatAcpPluginInstalled } from '../src/osmat-acp-plugin-bridge.js';
-import { mergeDiscoveryCandidates, withLocalClaudeEfforts } from '../src/local-runner-merge.js';
+import { buildLiveOsmatCandidates, mergeDiscoveryCandidates, withLocalClaudeEfforts } from '../src/local-runner-merge.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -357,6 +357,48 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(executedLocally[0]?.csrf).toBe(localCsrf);
     expect(executedLocally[0]?.origin).toBe(`http://127.0.0.1:${runnerPort}`);
     expect((executedLocally[0]?.body.command as { model?: string })?.model).toBe('gpt-5.4');
+  });
+
+  it('discovers an archived mirror and reads only the active branch through the installed ACP bridge', async () => {
+    const root = makeTempDir('osmat-acp-archive-');
+    const plugin = ensureOsmatAcpPluginInstalled({ version: 'test', dataDir: root, pluginRoot: join(root, 'plugins') });
+    const srv = createOsmatServer({
+      dataDir: root, workspaceDir: join(root, 'ws'), port: 0, skipAdbProbe: true, apiToken: 'test',
+      streamTurnOverride: async () => { throw new Error('manual checkpoints are local'); },
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    const sessionId = 'sess_direct';
+    const store = srv.productStore;
+    store.createSession({ sessionId, title: 'pending review' });
+    const meta = { timestamp: new Date().toISOString(), harnessMode: 'pi-sovereign' as const };
+    store.appendSessionEntries(sessionId, [
+      { ...meta, id: 'u', parentId: null, kind: 'user', content: 'report status' },
+      { ...meta, id: 'old', parentId: 'u', kind: 'assistant', content: 'other branch' },
+      { ...meta, id: 'a', parentId: 'u', kind: 'assistant', content: 'verified', thinking: 'private thought' },
+    ]);
+    store.updateSession(sessionId, { archived: true });
+    const providerId = 'osmat_' + sessionId;
+    expect(buildLiveOsmatCandidates(store)).toContainEqual(expect.objectContaining({ provider_session_id: providerId }));
+    const requests = [
+      { method: 'agenthub/discover', params: {} },
+      { method: 'agenthub/history', params: { sessionId: providerId } },
+      { method: 'session/prompt', params: { sessionId: providerId, prompt: '/compact preserve status' } },
+    ];
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, [join(plugin.pluginDir, 'index.mjs')], {
+        env: { ...process.env, OSMAT_LOCAL_HUB_URL: url, OSMAT_LOCAL_HUB_TOKEN: 'test' }, timeout: 7000, windowsHide: true,
+      }, (error, stdout) => error ? reject(error) : resolve(stdout));
+      child.stdin!.end(requests.map((request, id) => JSON.stringify({ jsonrpc: '2.0', id, ...request })).join('\n'));
+    });
+    const frames = output.trim().split('\n').map(line => JSON.parse(line));
+    expect(frames[0].result.sessions[0].sessionId).toBe(providerId);
+    expect(frames[1].result.items).toMatchObject([
+      { role: 'user', text: 'report status' }, { role: 'assistant', text: 'verified' },
+    ]);
+    expect(output).not.toContain('private thought');
+    expect(frames.some(f => f.params?.update?.content?.text?.includes('已保存上下文检查点'))).toBe(true);
+    expect(frames.at(-1)?.result?.stopReason).toBe('end_turn');
   });
 
   it('forwards Runner ACP model and effort metadata to the Hub without overriding the default', async () => {

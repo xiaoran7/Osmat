@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import type {
   EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, SkillCategory, WireStreamFn,
 } from '@osmat/protocol';
+import { sessionBranch } from '@osmat/harness';
 import { isReasoningEffort } from '@osmat/protocol';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import type { CollabRuntime } from './routes-collab.js';
@@ -84,7 +85,7 @@ function getBuiltinOsmatAgent(): EmbeddedAgentDescriptor {
     available: true,
     launchable: true,
     version: SERVER_VERSION,
-    description: '默认内置智能体，按强模型 (Pi) 与弱模型 (OMO) 自动分层提示词与工具',
+    description: '由模型规划步骤，按需加载工具',
   };
 }
 
@@ -547,7 +548,10 @@ export async function handleOsmatProductRoute(
       const etag = `W/"si-${productStore.getRevision()}-${sid}"`;
       const session = productStore.getSession(sid);
       if (!session) sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });
-      else getProductResponseCache(productStore).send(req, res, `sess:${sid}`, etag, () => ({ ok: true, session }));
+      else if (reqUrl.searchParams.get('branch') === 'active') {
+        const leaf = session.activeLeafId === undefined ? session.entries.at(-1)?.id ?? null : session.activeLeafId;
+        sendJson(res, 200, { ok: true, session: { ...session, entries: sessionBranch(session.entries, leaf) } });
+      } else getProductResponseCache(productStore).send(req, res, `sess:${sid}`, etag, () => ({ ok: true, session }));
       return true;
     }
     if (method === 'PATCH') {

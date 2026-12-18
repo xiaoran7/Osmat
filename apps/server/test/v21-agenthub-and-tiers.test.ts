@@ -52,8 +52,10 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
     };
     expect(strongJson.ok).toBe(true);
     expect(strongJson.tierArchitecture).toBe('pi-strong');
-    expect(strongJson.combinedText).toContain('<pi_strong_model_profile ');
-    expect(strongJson.activeToolNames).toContain('codemode');
+    expect(strongJson.combinedText).toContain('You are Osmat.');
+    expect(strongJson.activeToolNames.sort()).toEqual([
+      'context_checkpoint', 'edit_file', 'exec_shell', 'memory_manage', 'read_file', 'tool_search', 'write_file',
+    ]);
     expect(strongJson.activeToolNames).not.toContain('todo_write');
 
     const weakRes = await fetch(`${url}/v1/prompt/compile`, {
@@ -91,9 +93,10 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
       tierArchitecture: string; activeToolNames: string[]; combinedText: string;
     };
     expect(strongAdbJson.tierArchitecture).toBe('pi-strong');
-    expect(strongAdbJson.combinedText).toContain('<pi_strong_model_profile ');
+    expect(strongAdbJson.combinedText).toContain('You are Osmat.');
     expect(strongAdbJson.activeToolNames).toContain('phone_screen_observe');
-    expect(strongAdbJson.activeToolNames).toContain('android_media_control');
+    expect(strongAdbJson.activeToolNames).toContain('phone_screen_act');
+    expect(strongAdbJson.activeToolNames).not.toContain('android_media_control');
   });
 
   it('refuses fake local-host AgentHub when unconfigured and proxies real /v1/auth/login + /v3/remote/* + SSE when configured', async () => {

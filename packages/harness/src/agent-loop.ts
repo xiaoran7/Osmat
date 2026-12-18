@@ -1,5 +1,5 @@
+import { accumulateUsage, contextMeter, prepareCheckpoint, recallSession, type CheckpointRequest } from './agent-context.js';
 import type {
-  CompactionPayload,
   DagNodeState,
   FileCheckpointRecord,
   LiveAgentLoopOptions,
@@ -15,7 +15,6 @@ import type {
   WireUserMessage,
 } from '@osmat/protocol';
 import {
-  findFirstKeptEntryId,
   isContextOverflowError,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
@@ -32,20 +31,14 @@ import {
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
 import {
-  appendCompactionRecordEntries,
   enforcePreToolApprovalGate,
   evaluatePostTurnCompletionGuards,
-  executeContextCheckpointToolCall,
   executeExtraToolSafely,
   executeProgressiveToolSearch,
   handlePostToolApprovalPause,
   initializeLoopToolSurface,
-  maybeApplyContextWatermarkCompaction,
   maybeAutoActivateDeferredTool,
   planConcurrentReadonlyPrefetch,
-  resolveLoopSystemPromptWithCache,
-  runFenceAndTrackFoldedMessages,
-  runManualCompactShortcut,
   type PostTurnGuardState,
   type PrefetchedToolMap,
 } from './agent-loop-turn-helpers.js';
@@ -53,7 +46,7 @@ import { dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
-import { SessionPromptCache } from './system-prompt-engine.js';
+import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
 export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
 
@@ -74,7 +67,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const endpointBase = options.endpointBase ?? diy.liveApiEndpoint;
   const apiKey = options.apiKey ?? diy.liveApiKey;
   const permissionPolicy = resolvePermissionPolicy(options.permissionPolicy, decision);
-  const keepRecentTokens = options.keepRecentTokens ?? 16_000;
+  const keepRecentTurns = options.contextPolicy?.keepRecentTurns ?? 2;
+  const thresholdPct = options.contextPolicy?.thresholdPct ?? diy.compactionThresholdPct;
 
   const hostHandlers = mergeLoopHostHandlers(options);
   const promptCache = options.promptCache ?? new SessionPromptCache();
@@ -123,15 +117,15 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     initializeLoopToolSurface({ options, decision, surface, adbConnected, subagentDepth, readonlySubagent });
 
   const currentToolNames = (): string[] => activeTools.map((t) => t.name);
-  const expectedWsRoot = options.hostCapabilities?.workspaceRoot ?? workspace.rootDir;
   let frozenMemory = memoryStore.getState();
   let frozenSkills = skillsRegistry.list();
-  const resolveSystemPrompt = () =>
-    resolveLoopSystemPromptWithCache({
-      promptCache, sessionId, model: activeModel, decision, options,
-      workspaceRoot: expectedWsRoot, activeToolNames: currentToolNames(), memoryStore, skillsRegistry,
-      frozenMemory, frozenSkills,
-    });
+  const resolveSystemPrompt = () => getOrCompileSessionPrompt(promptCache, sessionId, {
+    model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
+    capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
+    agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
+    startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
+    conversationDate: options.conversationDate,
+  });
 
   onLoopEvent?.({
     type: 'run_start',
@@ -144,7 +138,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   });
 
   const initialPromptState = resolveSystemPrompt();
-  let activePrompt = initialPromptState.compiled;
+  let activePrompt = initialPromptState.prompt;
   onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: initialPromptState.fromCache });
 
   const baseSections = { core_identity: `Osmat ${decision.resolvedMode}` };
@@ -157,7 +151,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
   const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
   const validUserImages = images?.length && allowImages ? images : undefined;
-  appendEntry({ kind: 'user', title: 'User Prompt', content: prompt, ...(validUserImages ? { images: validUserImages } : {}) });
+  const currentPrompt = appendEntry({ kind: 'user', title: 'User Prompt', content: prompt, ...(validUserImages ? { images: validUserImages } : {}) });
   appendEntry({
     kind: 'system_delta',
     title: `System Delta (${decision.resolvedMode})`,
@@ -200,8 +194,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     todoContinuationNudgesUsed: 0,
     lastIncompleteTodoCount: -1,
   };
-  let overflowRetriedTurn = 0;
-  let preemptiveFoldDone = false;
+  let lastCheckSize = 0;
   let liveDagNodes: DagNodeState[] | null = null;
 
   const recordGuard = (guardId: string): void => {
@@ -289,73 +282,30 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     return true;
   };
 
-  const recordCompactionEntries = (params: {
-    trigger: CompactionPayload['trigger'];
-    summary: string;
-    goal: string;
-    action: 'fold_outputs' | 'handoff_phase';
-    nextSteps: string[];
-    firstKeptEntryId: string | null;
-    tokensBefore: number;
-    tokensAfter: number;
-    foldedToolCallIds?: string[];
-  }): void => {
-    const allModifiedForCompaction = Array.from(new Set([...priorModifiedPaths, ...workspaceFilesModified]));
-    const richSummary = appendCompactionRecordEntries({
-      ...params,
-      entries,
-      readFilesSet,
-      workspaceFilesModified: allModifiedForCompaction,
-      todos,
-      enabledGuards: decision.enabledGuards,
-      appendEntry,
+  const meter = () => contextMeter(activePrompt.systemBlocks, activeTools, messages, activeModel.contextWindow, totalUsage, protocolUsed);
+  const compact = (request: CheckpointRequest) => {
+    const { projected, edits, summary, compaction } = prepareCheckpoint({
+      request, entries, leaf: lastEntryId, messages, system: activePrompt.systemBlocks, protocol: protocolUsed,
+      currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
+      keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
+      modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],
     });
-    compactionsTriggered += 1;
-    onLoopEvent?.({
-      type: 'compaction_done',
-      sessionId,
-      trigger: params.trigger,
-      tokensBefore: params.tokensBefore,
-      tokensAfter: params.tokensAfter,
-      summary: richSummary,
-    });
-
+    const { trigger, tokensBefore, tokensAfter } = compaction;
+    const automatic = trigger === 'threshold' || trigger === 'overflow-recovery';
+    if (signal?.aborted || (automatic && tokensAfter >= tokensBefore)) return;
+    for (const edit of edits) appendEntry({ kind: 'context_edit', contextEdit: edit, tokenEstimate: 0 });
+    appendEntry({ kind: 'compaction', title: `Context Checkpoint (${tokensBefore} -> ${tokensAfter} tokens)`,
+      content: summary, compaction });
+    messages.splice(0, messages.length, ...projected);
+    compactionsTriggered++;
+    onLoopEvent?.({ type: 'compaction_done', sessionId, trigger, tokensBefore, tokensAfter, summary });
     frozenMemory = memoryStore.getState();
     frozenSkills = skillsRegistry.list();
     promptCache.invalidate(sessionId);
     const refreshed = resolveSystemPrompt();
-    activePrompt = refreshed.compiled;
+    activePrompt = refreshed.prompt;
     onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: refreshed.fromCache });
-  };
-
-  const runFenceAndTrackFolded = (params: {
-    summary: string;
-    preserveRecentMessages?: number;
-    aggressive?: boolean;
-  }) =>
-    runFenceAndTrackFoldedMessages({
-      systemBlocks: activePrompt.systemBlocks,
-      messages,
-      summary: params.summary,
-      signal,
-      preserveRecentMessages: params.preserveRecentMessages,
-      aggressive: params.aggressive,
-    });
-
-  const performCompaction = (params: {
-    trigger: CompactionPayload['trigger'];
-    summary: string;
-    goal: string;
-    action: 'fold_outputs' | 'handoff_phase';
-    nextSteps: string[];
-    firstKeptEntryId: string | null;
-    preserveRecentMessages?: number;
-    aggressive?: boolean;
-  }): { committed: boolean; tokensBefore: number; tokensAfter: number } => {
-    const fenced = runFenceAndTrackFolded(params);
-    if (!fenced.committed) return { committed: false, tokensBefore: fenced.tokensBefore, tokensAfter: fenced.tokensAfter };
-    recordCompactionEntries({ ...params, tokensBefore: fenced.tokensBefore, tokensAfter: fenced.tokensAfter, foldedToolCallIds: fenced.foldedToolCallIds });
-    return { committed: true, tokensBefore: fenced.tokensBefore, tokensAfter: fenced.tokensAfter };
+    return compaction;
   };
 
   const buildResult = (
@@ -392,10 +342,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
   const manualCompact = parseManualCompactSlashCommand(prompt);
   if (manualCompact && subagentDepth === 0) {
-    runManualCompactShortcut({
-      prompt, subagentDepth, entries, activeLeafId: lastEntryId, keepRecentTokens, sessionId, resolvedModel, totalUsage,
-      performCompaction, appendEntry, onLoopEvent, focus: manualCompact.focus,
+    const checkpoint = compact({
+      trigger: 'manual', summary: manualCompact.focus, goal: manualCompact.focus || 'Continue the current task', keepRecentTurns,
     });
+    if (!checkpoint) return finishAborted(0);
+    const content = `已保存上下文检查点，估算用量 ${checkpoint.tokensBefore} → ${checkpoint.tokensAfter} Token。`;
+    appendEntry({ kind: 'assistant', title: 'Manual Compaction', content });
+    onLoopEvent?.({ type: 'text_delta', sessionId, turn: 0, delta: content });
+    onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted: 0, resolvedModel, usage: totalUsage });
     return buildResult(true, false);
   }
 
@@ -413,21 +367,31 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         resolvedProvider = activeModel.provider;
         protocolUsed = activeModel.preferredWireApi;
         promptCache.invalidate(sessionId);
-        activePrompt = resolveSystemPrompt().compiled;
+        activePrompt = resolveSystemPrompt().prompt;
       }
     }
   }
 
+  let wireTools = activeTools.slice();
   for (let turn = 1; turn <= maxTurns; turn += 1) {
     if (signal?.aborted) return finishAborted(turn);
 
     onLoopEvent?.({ type: 'turn_start', sessionId, turn });
-    activePrompt = resolveSystemPrompt().compiled;
-
+    if (wireTools.length !== activeTools.length) {
+      wireTools = activeTools.slice();
+      activePrompt = resolveSystemPrompt().prompt;
+    }
+    if (thresholdPct > 0 && activeModel.contextWindow > 0) {
+      const size = meter().estimatedTokens;
+      if (size > activeModel.contextWindow * thresholdPct / 100 && size > lastCheckSize) {
+        compact({ trigger: 'threshold', summary: 'Earlier context', goal: prompt, keepRecentTurns });
+        lastCheckSize = meter().estimatedTokens;
+      }
+    }
     const invokeWireTurn = () =>
       streamTurn({
         endpointBase, apiKey, sessionId, model: activeModel, effort: decision.recommendedEffort,
-        systemBlocks: activePrompt.systemBlocks, messages: messages.slice(), tools: [...activeTools],
+        systemBlocks: activePrompt.systemBlocks, messages: messages.slice(), tools: wireTools,
         maxOutputTokens: activeModel.maxOutputTokens > 0 ? activeModel.maxOutputTokens : undefined, signal,
         onEvent: (event) => {
           if (event.type === 'thinking_delta') {
@@ -441,26 +405,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       });
 
     let turnRes = await invokeWireTurn();
-    if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && overflowRetriedTurn !== turn && !signal?.aborted) {
-      overflowRetriedTurn = turn;
-      performCompaction({
-        trigger: 'overflow-recovery',
-        summary: 'Recovered from provider context overflow by compacting older outputs',
-        goal: prompt,
-        action: 'fold_outputs',
-        nextSteps: [],
-        firstKeptEntryId: findFirstKeptEntryId(entries, 2, keepRecentTokens, lastEntryId),
-        preserveRecentMessages: 4,
-        aggressive: true,
-      });
-      turnRes = await invokeWireTurn();
+    if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !signal?.aborted) {
+      protocolUsed = turnRes.protocolUsed;
+      const reduced = compact({ trigger: 'overflow-recovery', summary: 'Context limit', goal: prompt, keepRecentTurns: 1 });
+      if (reduced) turnRes = await invokeWireTurn();
     }
 
     turnsExecuted += 1;
-    totalUsage.inputTokens += turnRes.usage.inputTokens;
-    totalUsage.outputTokens += turnRes.usage.outputTokens;
-    totalUsage.cacheReadTokens += turnRes.usage.cacheReadTokens;
-    totalUsage.cacheWriteTokens += turnRes.usage.cacheWriteTokens;
+    accumulateUsage(totalUsage, turnRes.usage);
     if (firstTtftMs === undefined) firstTtftMs = turnRes.ttftMs;
     if (turnRes.resolvedModel) resolvedModel = turnRes.resolvedModel;
     if (turnRes.resolvedProvider) resolvedProvider = turnRes.resolvedProvider;
@@ -538,7 +490,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       continue;
     }
 
-    let compactedThisTurn = false;
+    let pendingCheckpoint: CheckpointRequest | undefined;
     const deferredPostToolNotes: string[] = [];
     const prefetchedByIndex: PrefetchedToolMap = new Map();
     const prefetchedSubagents: PrefetchedSubagentMap = new Map();
@@ -579,12 +531,15 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         isSameAsLast = currentSig === lastCallSig;
       }
       const candidateRepeats = isSameAsLast ? consecutiveRepeats + 1 : 1;
-
-      if (candidateRepeats >= 3) {
+      const recordCall = () => {
         consecutiveRepeats = candidateRepeats;
         lastCallName = call.name;
         lastCallInput = call.input;
         lastCallSig = currentSig;
+      };
+
+      if (candidateRepeats >= 3 && decision.enabledGuards.includes('repeat-call-circuit-breaker')) {
+        recordCall();
         recordGuard('repeat-call-circuit-breaker');
         const blockedMsg = `[GUARD:repeat-call-circuit-breaker] Tool "${call.name}" repeated 3 consecutive times with identical arguments; execution blocked to break loop.`;
         emitToolExchange(call, 'blocked', blockedMsg, true);
@@ -626,30 +581,33 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       if (approvalOutcome === 'blocked') continue;
 
       if (call.name === 'tool_search') {
-        consecutiveRepeats = candidateRepeats;
-        lastCallName = call.name;
-        lastCallInput = call.input;
-        lastCallSig = currentSig;
+        recordCall();
         const payload = executeProgressiveToolSearch({
           call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry,
         });
         emitToolExchange(call, 'completed', payload, false);
         emitToolEnd(turn, call, 'completed', false, payload, toolStartMs);
       } else if (call.name === 'context_checkpoint') {
-        consecutiveRepeats = candidateRepeats;
-        lastCallName = call.name;
-        lastCallInput = call.input;
-        lastCallSig = currentSig;
-        compactedThisTurn = executeContextCheckpointToolCall({
-          call, callIdx, prompt, entries, activeLeafId: lastEntryId, messages, keepRecentTokens,
-          runFenceAndTrackFolded, appendEntry, recordCompactionEntries,
-          emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
-        });
+        recordCall();
+        const { action, query, summary, goal, nextSteps } = call.input;
+        let result: unknown;
+        if (action === 'inspect') result = meter();
+        else if (action === 'recall') result = recallSession(entries, lastEntryId, String(query));
+        else if (pendingCheckpoint) result = { queued: false, reason: 'checkpoint_already_queued' };
+        else {
+          pendingCheckpoint = {
+            trigger: 'model-self-checkpoint', summary: String(summary).trim(), goal: String(goal || prompt),
+            foldOnly: action === 'fold_outputs',
+            keepRecentTurns: Number(call.input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
+            nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
+          };
+          result = { queued: true };
+        }
+        const content = JSON.stringify(result);
+        emitToolExchange(call, 'completed', content, false);
+        emitToolEnd(turn, call, 'completed', false, content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
-        consecutiveRepeats = candidateRepeats;
-        lastCallName = call.name;
-        lastCallInput = call.input;
-        lastCallSig = currentSig;
+        recordCall();
         const subOutcome = prefetchedSub
           ? await prefetchedSub.promise
           : await runIsolatedDelegatedSubagent({
@@ -662,10 +620,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
               runLoop: runAdaptiveAgentLoop,
             });
         if (subOutcome.subResult) {
-          totalUsage.inputTokens += subOutcome.subResult.totalUsage.inputTokens;
-          totalUsage.outputTokens += subOutcome.subResult.totalUsage.outputTokens;
-          totalUsage.cacheReadTokens += subOutcome.subResult.totalUsage.cacheReadTokens;
-          totalUsage.cacheWriteTokens += subOutcome.subResult.totalUsage.cacheWriteTokens;
+          accumulateUsage(totalUsage, subOutcome.subResult.totalUsage);
           for (const p of subOutcome.subResult.workspaceFilesModified) recordModified(p);
         }
         const st: 'completed' | 'failed' = subOutcome.ok ? 'completed' : 'failed';
@@ -677,12 +632,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });
-        if (ranExtra) {
-          consecutiveRepeats = candidateRepeats;
-          lastCallName = call.name;
-          lastCallInput = call.input;
-          lastCallSig = currentSig;
-        }
+        if (ranExtra) recordCall();
       } else {
         let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
         if (prefetchedEntry) {
@@ -708,10 +658,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           lastCallSig = null;
           consecutiveRepeats = 0;
         } else {
-          consecutiveRepeats = candidateRepeats;
-          lastCallName = call.name;
-          lastCallInput = call.input;
-          lastCallSig = currentSig;
+          recordCall();
         }
 
         if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);
@@ -775,15 +722,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     if (signal?.aborted) return finishAborted(turn);
 
-    // Preserve the entire latest turn's assistant + tool_result messages so unread current-turn outputs are NEVER folded!
-    preemptiveFoldDone = maybeApplyContextWatermarkCompaction({
-      compactedThisTurn, preemptiveFoldDone, decision, activeModel,
-      compactionThresholdPct: diy.compactionThresholdPct,
-      systemBlocks: activePrompt.systemBlocks, messages, entries, activeLeafId: lastEntryId,
-      prompt, keepRecentTokens, currentTurnProtectedCount: turnRes.toolCalls.length + 2,
-      signal, appendEntry, performCompaction,
-    });
-
+    if (pendingCheckpoint) {
+      compact(pendingCheckpoint);
+      lastCheckSize = meter().estimatedTokens;
+    }
     if (turn < maxTurns) applyPendingSteerMessages(turn);
   }
 

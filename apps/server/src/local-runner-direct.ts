@@ -52,6 +52,7 @@ export interface LocalRunnerLiveSnapshot {
   pendingApprovals: Array<Record<string, unknown>>;
   pendingQuestions: Array<Record<string, unknown>>;
   candidates: Array<Record<string, unknown>> | null;
+  discoveryPartial: boolean;
   availableAgents: Array<Record<string, unknown>>;
   codexGoal: boolean;
   codexTurnSteer: boolean;
@@ -315,6 +316,7 @@ export class LocalOsmatRunnerDirectClient {
       pendingApprovals,
       pendingQuestions,
       candidates,
+      discoveryPartial: candidates === null || discoverObj.has_more === true || discoverObj.truncated === true,
       availableAgents,
       codexGoal: discoverObj.codex_goal === true,
       codexTurnSteer: discoverObj.codex_turn_steer === true,
@@ -388,12 +390,13 @@ export class LocalOsmatRunnerDirectClient {
   public async enrichRemoteSessionsResponse(
     cloudStatus: number,
     cloudBody: Record<string, unknown>,
+    localOnly = false,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     const cloudOk = cloudStatus >= 200 && cloudStatus < 300;
     const baseRunners = cloudOk && Array.isArray(cloudBody.runners)
       ? (cloudBody.runners as Array<Record<string, unknown>>).map((r) => ({ ...r }))
       : [];
-    const live = baseRunners.length ? await this.fetchLocalSnapshotLight() : await this.fetchLiveSnapshot();
+    const live = localOnly || baseRunners.length ? await this.fetchLocalSnapshotLight() : await this.fetchLiveSnapshot();
     if (!live) return { status: cloudStatus, body: cloudBody };
     const catalog = this.cachedLiveSnap?.snap;
     const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
@@ -555,7 +558,7 @@ export class LocalOsmatRunnerDirectClient {
           discovery: {
             ...(cloudDiscovery ?? {}),
             candidates: mergedCandidates,
-            has_more: false,
+            has_more: live.discoveryPartial || cloudDiscovery?.has_more === true || cloudDiscovery?.truncated === true,
             codex_goal: live.codexGoal,
           },
         },

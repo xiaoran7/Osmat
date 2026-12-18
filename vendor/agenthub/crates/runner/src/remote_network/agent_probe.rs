@@ -335,6 +335,7 @@ pub(crate) fn clamp_ready_payload_limits(payload: &mut Value) {
             });
             if candidates.len() > MAX_READY_DISCOVERY_CANDIDATES {
                 candidates.truncate(MAX_READY_DISCOVERY_CANDIDATES);
+                discovery["has_more"] = json!(true);
             }
         }
         super::subagent_wire::trim_candidate_subagents_for_budget(
@@ -363,6 +364,7 @@ pub(crate) fn clamp_ready_payload_limits(payload: &mut Value) {
                 let drop_n = (candidates.len() / 8).max(1);
                 let keep = candidates.len().saturating_sub(drop_n);
                 candidates.truncate(keep);
+                discovery["has_more"] = json!(true);
             }
         }
     }
@@ -436,6 +438,28 @@ mod tests {
                 .count()
                 <= MAX_WORKSPACE_LABEL_UTF16
         );
+    }
+
+    #[test]
+    fn ready_marks_partial_discovery_for_count_and_byte_limits() {
+        for (count, path_len) in [(0, 1), (1024, 1), (1025, 1), (800, 512)] {
+            let candidates: Vec<_> = (0..count)
+                .map(|i| {
+                    json!({
+                        "provider_session_id": format!("session-{i}"),
+                        "workspace_path": "界".repeat(path_len)
+                    })
+                })
+                .collect();
+            let mut payload = json!({"discovery": {"candidates": candidates, "has_more": false}});
+            clamp_ready_payload_limits(&mut payload);
+            let discovery = &payload["discovery"];
+            let remaining = discovery["candidates"].as_array().unwrap().len();
+            let trimmed = count > 1024 || path_len == 512;
+            assert_eq!(remaining < count, trimmed);
+            assert_eq!(discovery["has_more"], trimmed);
+            assert!(serde_json::to_vec(discovery).unwrap().len() <= 960 * 1024);
+        }
     }
 
     #[test]

@@ -79,8 +79,8 @@ describe('@osmat/server integration', () => {
     expect(firstBody.ok).toBe(false);
     expect(firstBody.error).toContain('UPSTREAM_UNCONFIGURED');
     expect(firstBody.idempotentReplay).toBe(false);
-    expect(firstBody.decision.resolvedMode).toBe('omo-guarded');
-    expect(firstBody.decision.hashlineEnabled).toBe(true);
+    expect(firstBody.decision.resolvedMode).toBe('pi-sovereign');
+    expect(firstBody.decision.hashlineEnabled).toBe(false);
     expect(firstBody.magpieRoute.ttftMs).toBeLessThan(140);
     expect(firstBody.entries.length).toBe(1);
 

@@ -257,7 +257,6 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     dataDir: options.dataDir,
   });
   const collab = new CollabRuntime({ dataDir: options.dataDir, workspace, workspaceBrowser });
-  const agentHubClient = new AgentHubGatewayClient(productStore, options.fetchImpl);
   const magpiePluginStore = new MagpiePluginStore({
     dataDir: options.dataDir,
     productStore,
@@ -288,6 +287,8 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     agentHubHomeDir: options.agentHubHomeDir,
     fetchImpl: options.fetchImpl,
   });
+  const agentHubClient = new AgentHubGatewayClient(productStore, options.fetchImpl,
+    baseUrl => runnerSidecar.hasConfirmedBindingFor(baseUrl).routes);
   const localRunnerDirect = new LocalOsmatRunnerDirectClient({ runnerSidecar, productStore, fetchImpl: options.fetchImpl });
   const sessionCwds = new Map<string, string>();
   const adbCrossDeviceHandlers = createServerHostToolHandlers({

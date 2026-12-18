@@ -10,6 +10,7 @@ import type {
   WorkspaceEditHunk,
   WorkspaceOperations,
 } from '@osmat/protocol';
+import { PI_STRONG_CORE_TOOLS } from './adaptive-router.js';
 import { executeCustomCodemodeScript } from './codemode-custom.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { checkNoSleepPollingCommand, formatHashlinesText } from './omo-guards.js';
@@ -17,6 +18,7 @@ import {
   PRODUCTION_CODEMODE_DTS,
   buildExtendedDeviceAndStateSchemas,
   buildSearchToolSchemas,
+  buildToolSearchSchema,
   buildUnifiedDiffPatch,
   dispatchExtendedProductionTool,
   type ToolDispatchOutcome,
@@ -187,7 +189,7 @@ export function buildHarnessToolSchemas(
     },
     {
       name: 'exec_shell',
-      description: 'Execute a bounded shell command inside the workspace (UTF-8 output, optional cwd, no sleep-polling loops).',
+      description: 'Execute a bounded shell command inside the workspace (UTF-8 output, optional cwd).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -214,21 +216,24 @@ export function buildHarnessToolSchemas(
   if (decision.selfCompactionEnabled) {
     schemas.push({
       name: 'context_checkpoint',
-      description: 'Autonomously fold verbose older tool outputs and record a milestone compaction checkpoint.',
+      description: 'Inspect context and cache usage, recall original messages by keyword, fold old outputs, or hand off earlier turns with your own summary. Changes apply after the tool batch.',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['fold_outputs', 'handoff_phase'], description: 'Compaction mode.' },
-          summary: { type: 'string', description: 'Concise summary of findings and state to preserve.' },
+          action: { type: 'string', enum: ['inspect', 'recall', 'fold_outputs', 'handoff_phase'] },
+          query: { type: 'string', description: 'Text to locate in this branch for recall.' },
+          keepRecentTurns: { type: 'integer', minimum: 1, maximum: 20, description: 'Recent turns to keep in full.' },
+          summary: { type: 'string', description: 'Findings and state to preserve when compacting.' },
           goal: { type: 'string', description: 'Optional restated or updated goal.' },
           nextSteps: { type: 'array', items: { type: 'string' }, description: 'Optional list of next actions.' },
         },
-        required: ['action', 'summary'],
+        required: ['action'],
       },
     });
   }
 
-  const baseList = subDepth > 0 ? schemas.filter((s) => s.name !== 'delegate_subagent') : schemas;
+  // A parent's CodeMode host closes over its live memory and tool handlers.
+  const baseList = subDepth > 0 ? schemas.filter(s => s.name !== 'delegate_subagent' && s.name !== 'codemode') : schemas;
   if (readonlyOnly) {
     const ro = Object.freeze(
       baseList.filter((s) => READONLY_SUBAGENT_TOOLS.has(s.name) && (!onAndroid || s.name !== 'desktop_inspect')),
@@ -245,18 +250,13 @@ export function buildHarnessToolSchemas(
 
   let filtered: WireToolSchema[];
   if (isPiStrong) {
-    const omittedOnPi = new Set<string>(['list_files', 'todo_write', 'skill_manage']);
-    if (!keepPhoneTools) {
-      omittedOnPi.add('termux_exec');
-      omittedOnPi.add('phone_screen_launch');
-      omittedOnPi.add('phone_screen_observe');
-      omittedOnPi.add('phone_screen_act');
-      omittedOnPi.add('android_media_control');
-    } else if (onAndroid) {
-      omittedOnPi.add('desktop_inspect');
-      omittedOnPi.add('desktop_act');
+    const core = new Set<string>(PI_STRONG_CORE_TOOLS);
+    if (keepPhoneTools) {
+      core.add('phone_screen_observe');
+      core.add('phone_screen_act');
     }
-    filtered = baseList.filter((s) => !omittedOnPi.has(s.name));
+    filtered = baseList.filter(schema => core.has(schema.name));
+    filtered.push(buildToolSearchSchema());
   } else {
     const omittedOnOmo = new Set<string>(decision.resolvedMode === 'omo-guarded' ? ['codemode'] : []);
     if (onAndroid) {
@@ -589,7 +589,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       const command = String(input.command ?? '');
       const cwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : undefined;
       const sleepCheck = checkNoSleepPollingCommand(command);
-      if (!sleepCheck.allowed) {
+      if (decision.enabledGuards.includes('no-sleep-polling-guard') && !sleepCheck.allowed) {
         return { toolStatus: 'blocked', isError: true, guardTriggered: 'no-sleep-polling-guard', content: `[GUARD:no-sleep-polling-guard] ${sleepCheck.reason ?? 'Sleep polling loops are prohibited.'}` };
       }
       const res = await workspace.execShell({

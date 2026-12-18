@@ -21,7 +21,7 @@ import java.util.Locale
  * Pure helper & tool-dispatch routines for [OnDeviceAgentRunner]:
  * - Tool specification registry, tool execution dispatch, and system prompt builder
  * - Multimodal image/screenshot extraction, structured history rehydration with dangling-call repair
- * - 78% threshold & overflow-recovery compaction, repeat-call signatures, and HITL approval rules
+ * - Configurable threshold & overflow-recovery compaction, repeat-call signatures, and HITL approval rules
  *
  * Author: Tanner
  */
@@ -32,7 +32,8 @@ internal object OnDeviceAgentHelpers {
     private const val MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024
     private const val MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
     const val MAX_SINGLE_IMAGE_B64_CHARS = 7 * 1024 * 1024
-    private const val FOLD_TOOL_RESULT_CHAR_THRESHOLD = 280
+    private const val FOLD_TOOL_RESULT_CHAR_THRESHOLD = 240
+    private const val CHECKPOINT_HEADER = "[Context Checkpoint Summary]\n"
     private val WHITESPACE_RE = Regex("\\s+")
     private val GENERIC_CALL_ID_RE = Regex("^(?:call|toolu|fc|gemini_call|c)[_-]?\\d+$", RegexOption.IGNORE_CASE)
 
@@ -146,7 +147,7 @@ internal object OnDeviceAgentHelpers {
 
     fun rehydrateConversation(
         storedMessages: List<SecureConfigStore.StoredSessionMessage>,
-        maxSeedMessages: Int = 80,
+        maxSeedMessages: Int = 160,
     ): RehydratedHistory {
         val out = ArrayList<PhoneDirectWireClient.AgentMessage>(minOf(storedMessages.size, maxSeedMessages) + 8)
         val usedIds = HashSet<String>()
@@ -173,6 +174,10 @@ internal object OnDeviceAgentHelpers {
                         val expectedName = pendingCalls.remove(cid).orEmpty()
                         out.add(PhoneDirectWireClient.AgentMessage.ToolResult(cid, m.content, m.isError, m.toolName.ifBlank { expectedName }))
                     }
+                }
+                role == "compaction" -> {
+                    flushDanglingCalls()
+                    compactConversation("", out, m.keepRecentTurns, !m.foldOnly, m.content, replay = true, context = m.checkpointContext)
                 }
                 role == "user" -> {
                     flushDanglingCalls()
@@ -236,15 +241,27 @@ internal object OnDeviceAgentHelpers {
         return if (lower.contains("gemini") || lower.contains("claude") || lower.contains("gpt-5")) 200_000 else 128_000
     }
 
-    fun estimateConversationTokens(systemPrompt: String, messages: List<PhoneDirectWireClient.AgentMessage>): Int {
+    fun estimateConversationTokens(
+        systemPrompt: String,
+        messages: List<PhoneDirectWireClient.AgentMessage>,
+        protocol: PhoneDirectWireClient.WireProtocol? = null,
+    ): Int {
         var chars = systemPrompt.length
         for (m in messages) {
             when (m) {
                 is PhoneDirectWireClient.AgentMessage.User -> chars += m.content.length + 16 + m.images.size * 4096
                 is PhoneDirectWireClient.AgentMessage.Assistant -> {
-                    chars += m.content.length + m.reasoningContent.length + 16
-                    for (tb in m.thinkingBlocks) chars += tb.thinking.length
-                    for (tc in m.toolCalls) chars += tc.name.length + tc.argumentsJson.length + 24
+                    chars += m.content.length + 16
+                    if (protocol == null || protocol == PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS) {
+                        chars += m.reasoningContent.length
+                    }
+                    if (protocol == null || protocol == PhoneDirectWireClient.WireProtocol.MESSAGES) {
+                        for (tb in m.thinkingBlocks) chars += tb.thinking.length + tb.signature.length + tb.redactedData.length
+                    }
+                    for (tc in m.toolCalls) {
+                        chars += tc.id.length + tc.name.length + tc.argumentsJson.length + 24
+                        if (protocol == PhoneDirectWireClient.WireProtocol.GEMINI) chars += tc.thoughtSignature.length
+                    }
                 }
                 is PhoneDirectWireClient.AgentMessage.ToolResult -> chars += m.content.length + 24 + m.images.size * 4096
             }
@@ -260,49 +277,58 @@ internal object OnDeviceAgentHelpers {
         messages: MutableList<PhoneDirectWireClient.AgentMessage>,
         preserveRecentTurns: Int = 2,
         aggressive: Boolean = false,
+        focus: String = "",
+        replay: Boolean = false,
+        onlyIfSmaller: Boolean = false,
+        protocol: PhoneDirectWireClient.WireProtocol? = null,
+        context: SecureConfigStore.StoredContext? = null,
     ): CompactionOutcome {
-        val tokensBefore = estimateConversationTokens(systemPrompt, messages)
-        if (messages.size <= 3) return CompactionOutcome(false, tokensBefore, tokensBefore, "Too few messages to compact")
-        var assistantTurnsSeen = 0
-        var protectedStart = 0
-        for (i in messages.lastIndex downTo 0) {
-            if (messages[i] is PhoneDirectWireClient.AgentMessage.Assistant) {
-                assistantTurnsSeen += 1
-                if (assistantTurnsSeen >= preserveRecentTurns) {
-                    protectedStart = i
-                    break
+        val tokensBefore = estimateConversationTokens(systemPrompt, messages, protocol)
+        val previous = (messages.firstOrNull() as? PhoneDirectWireClient.AgentMessage.User)?.checkpointSummary
+        val history = if (previous == null) messages else messages.drop(1)
+        val users = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.User }
+        val assistants = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.Assistant }
+        val latest = assistants.lastOrNull()
+        val lastBatch = latest?.let { history[it] as PhoneDirectWireClient.AgentMessage.Assistant }
+        val requestedCut = if (aggressive) users.getOrNull(users.size - preserveRecentTurns) ?: 0 else 0
+        // A steer can follow tool results that have not reached the model yet.
+        val cut = if (latest != null && latest < requestedCut && !lastBatch?.toolCalls.isNullOrEmpty()) {
+            users.lastOrNull { it < latest } ?: 0
+        } else requestedCut
+        val summary = if (replay) focus else buildString {
+            previous?.takeLast(1200)?.let { appendLine(it) }
+            history.take(cut).mapNotNull {
+                when (it) {
+                    is PhoneDirectWireClient.AgentMessage.User -> if (it.content.take(220) == context?.initialRequest) null else "user: ${it.content.take(180)}"
+                    is PhoneDirectWireClient.AgentMessage.Assistant -> it.content.takeIf(String::isNotBlank)?.let { text -> "assistant: ${text.take(180)}" }
+                    else -> null
                 }
+            }.takeLast(6).forEach { appendLine(it) }
+            append(focus)
+        }.trim()
+        val protectedStart = assistants.getOrNull(assistants.size - preserveRecentTurns) ?: 0
+        val projected = ArrayList<PhoneDirectWireClient.AgentMessage>()
+        if (summary.isNotBlank()) {
+            val content = buildString {
+                append(CHECKPOINT_HEADER)
+                context?.initialRequest?.takeIf { it.isNotBlank() }?.let { appendLine("Initial request: $it") }
+                context?.pcSessions?.forEach { appendLine("pc_control read_session: $it") }
+                append(summary)
             }
+            projected.add(PhoneDirectWireClient.AgentMessage.User(content, checkpointSummary = summary))
         }
-        var foldedCount = 0
-        for (i in 0 until protectedStart) {
-            when (val msg = messages[i]) {
-                is PhoneDirectWireClient.AgentMessage.ToolResult -> if (msg.content.length > FOLD_TOOL_RESULT_CHAR_THRESHOLD || msg.images.isNotEmpty()) {
-                    messages[i] = msg.copy(content = "[Folded older tool output (${msg.toolName.ifBlank { "tool" }}, ${msg.content.length} chars)]", images = emptyList())
-                    foldedCount += 1
-                }
-                is PhoneDirectWireClient.AgentMessage.Assistant -> if (aggressive && i > 0 && msg.content.length > 420 && msg.toolCalls.isEmpty()) {
-                    messages[i] = msg.copy(content = "${msg.content.take(280)}\n...[compacted]")
-                    foldedCount += 1
-                }
-                is PhoneDirectWireClient.AgentMessage.User -> if (aggressive && msg.images.isNotEmpty()) {
-                    messages[i] = msg.copy(images = emptyList())
-                    foldedCount += 1
-                }
-            }
+        for (i in cut until history.size) {
+            val msg = history[i]
+            if (i < protectedStart && msg is PhoneDirectWireClient.AgentMessage.ToolResult &&
+                !msg.isError && (msg.content.length > FOLD_TOOL_RESULT_CHAR_THRESHOLD || msg.images.isNotEmpty())) {
+                projected.add(msg.copy(content = "[Folded ${msg.toolName}, ${msg.content.length} chars]", images = emptyList()))
+            } else projected.add(msg)
         }
-        if (aggressive && protectedStart > 2) {
-            var dropEnd = 1
-            while (dropEnd < protectedStart && messages[dropEnd] !is PhoneDirectWireClient.AgentMessage.User) dropEnd += 1
-            if (dropEnd in 2 until protectedStart) {
-                messages.subList(1, dropEnd).clear()
-                foldedCount += 1
-            }
-        }
-        val tokensAfter = estimateConversationTokens(systemPrompt, messages)
-        val summary = if (aggressive) "Overflow recovery compacted $foldedCount older items ($tokensBefore -> $tokensAfter tokens)"
-        else "Auto-compacted $foldedCount older tool outputs ($tokensBefore -> $tokensAfter tokens)"
-        return CompactionOutcome(foldedCount > 0 && tokensAfter < tokensBefore, tokensBefore, tokensAfter, summary)
+        val tokensAfter = estimateConversationTokens(systemPrompt, projected, protocol)
+        if (onlyIfSmaller && tokensAfter >= tokensBefore) return CompactionOutcome(false, tokensBefore, tokensBefore, summary)
+        messages.clear()
+        messages.addAll(projected)
+        return CompactionOutcome(true, tokensBefore, tokensAfter, summary)
     }
 
     fun evaluateToolApproval(
@@ -367,12 +393,10 @@ internal object OnDeviceAgentHelpers {
 
     fun buildSystemPrompt(configStore: SecureConfigStore, startInstruction: String, harnessMode: String, permissionPolicy: String): String =
         buildString(1536) {
-            appendLine("You are Osmat Android Edge v${LoopbackControlServer.SERVER_VERSION} running natively on the user's Android phone.")
-            appendLine("Rules:")
-            appendLine("1. Use `list_files`, `read_file`, `write_file`, `edit_file` for workspace files, and `exec_shell` / `termux_exec` for POSIX/Termux or allowlisted Shizuku `uid=2000` commands.")
-            appendLine("2. For UI automation (`phone_screen_launch`, `phone_screen_observe`, `phone_screen_act`), ALWAYS re-observe before tapping `#id` after a mutating step, and NEVER attempt to bypass CashierHardFence payment/password blocks. When Shizuku is unavailable, fall back to `phone_assist_read` / `android_notifications_read`.")
-            appendLine("3. For multi-step tasks, track progress cleanly with `todo_write`, and report verified command outputs honestly without fabricating results.")
-            appendLine("4. Respond concisely in the user's language. Active harnessMode=$harnessMode, permissionPolicy=$permissionPolicy.")
+            appendLine("You are Osmat on the user's Android phone. Workspace files and a shell are available.")
+            appendLine("phone_screen_observe returns screen evidence. phone_screen_act supports gestures and a fresh screenshot. Payment and credential screens require the owner.")
+            appendLine("tool_search exposes installed tools including Termux, skills and PC delegation. context_checkpoint can inspect usage, recall messages or save your summary.")
+            appendLine("Mode=$harnessMode, permissions=$permissionPolicy.")
             if (startInstruction.isNotBlank()) appendLine("\n[Owner Instruction]\n${startInstruction.trim()}")
             configStore.readUserMd().trim().takeIf { it.isNotEmpty() }?.let { appendLine("\n[USER.md]\n$it") }
             configStore.readMemoryMd().trim().takeIf { it.isNotEmpty() }?.let { appendLine("\n[MEMORY.md]\n$it") }
@@ -446,7 +470,14 @@ internal object OnDeviceAgentHelpers {
                 args["content"].strOrNull().orEmpty(),
                 args["old_text"].strOrNull().orEmpty(),
             )
-            (res["ok"].boolOrNull() == true) to res.toString()
+            val query = args["query"].strOrNull()?.trim().orEmpty()
+            val data = res.toMutableMap()
+            if (args["operation"].strOrNull() != "read") data.remove("content")
+            else if (query.isNotEmpty()) {
+                val hits = res["content"].strOrNull().orEmpty().lines().filter { it.contains(query, ignoreCase = true) }
+                data["content"] = JsonPrimitive(hits.joinToString("\n"))
+            }
+            (res["ok"].boolOrNull() == true) to JsonObject(data).toString()
         }
         "todo_write" -> {
             val rawTodos = args["todos"].arrOrNull() ?: JsonArray(emptyList())
@@ -515,6 +546,13 @@ internal object OnDeviceAgentHelpers {
         dovetEnabled: Boolean = false,
     ): List<PhoneDirectWireClient.AgentToolSpec> {
         val base = mutableListOf(
+            toolSpec("tool_search", "Activate installed tools by keyword or * for all.",
+                mapOf("query" to ("string" to "Tool name or capability")), listOf("query")),
+            toolSpec("context_checkpoint", "Inspect context and cache, recall original messages, or compact after this batch.",
+                mapOf("action" to ("string" to "inspect | recall | fold_outputs | handoff_phase"),
+                    "query" to ("string" to "Keyword for recall"), "summary" to ("string" to "Facts to keep when compacting"),
+                    "goal" to ("string" to "Current goal"), "nextSteps" to ("array" to "Next steps"),
+                    "keepRecentTurns" to ("integer" to "Recent turns to keep in full (1-20)")), listOf("action")),
             toolSpec("list_files", "List files and directories inside Osmat's confined Android workspace.",
                 mapOf("path" to ("string" to "Optional relative subdirectory"), "recursive" to ("boolean" to "Walk subdirectories recursively"), "limit" to ("integer" to "Max entries (default 120, max 300)")), emptyList()),
             toolSpec("read_file", "Read a UTF-8 text file inside the workspace with 1-based line numbers.",
@@ -549,7 +587,7 @@ internal object OnDeviceAgentHelpers {
             toolSpec("android_media_control", "Read active Android media playback status or dispatch transport controls (`status`, `play`, `pause`, `next`, `previous`, `seek`).",
                 mapOf("action" to ("string" to "status | play | pause | next | previous | seek"), "seek_position_ms" to ("integer" to "Seek target in ms when action=seek")), listOf("action")),
             toolSpec("memory_manage", "Read or update persistent on-device MEMORY.md (<=2200 chars) or USER.md (<=1375 chars).",
-                mapOf("target" to ("string" to "memory or user"), "operation" to ("string" to "read | append | replace | write | clear"), "content" to ("string" to "New or replacement markdown text"), "old_text" to ("string" to "Target substring when operation=replace")), listOf("target", "operation")),
+                mapOf("target" to ("string" to "memory or user"), "operation" to ("string" to "read | append | replace | write | clear"), "content" to ("string" to "New or replacement markdown text"), "old_text" to ("string" to "Target substring when operation=replace"), "query" to ("string" to "Optional keyword for read")), listOf("target", "operation")),
             toolSpec("todo_write", "Publish or update the structured multi-step task checklist.",
                 mapOf("todos" to ("array" to "List of {id, title, content, status} items")), listOf("todos")),
         )

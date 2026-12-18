@@ -1,19 +1,17 @@
 import type {
-  CompiledSystemPrompt,
   ExtendedHostToolHandlers,
   HarnessDecision,
   LiveAgentLoopOptions,
-  ModelDescriptor,
   PermissionPolicy,
   SessionTreeEntry,
   TodoChecklistItem,
   ToolApprovalRequest,
   WireConversationMessage,
+  WireProtocol,
   WireToolCall,
   WireToolSchema,
 } from '@osmat/protocol';
 import { projectSessionBranch } from './pi-sovereign.js';
-import { resolvePromptTierArchitecture } from './system-prompt-engine.js';
 
 /**
  * Pure isomorphic helper routines for `runAdaptiveAgentLoop`:
@@ -25,7 +23,6 @@ import { resolvePromptTierArchitecture } from './system-prompt-engine.js';
  */
 
 const FOLD_CHAR_THRESHOLD = 240;
-const TOOL_CALLS_CHAR_CACHE = new WeakMap<WireToolCall[], number>();
 
 const CATASTROPHIC_SHELL_RE =
   /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+\/[sr]|bcdedit|cipher\s+\/w)\b|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:rf|fr)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
@@ -55,26 +52,35 @@ export interface CompressionCommitOutcome {
   stagedMessages: WireConversationMessage[];
 }
 
-function measureToolCallsChars(toolCalls: WireToolCall[]): number {
-  let cached = TOOL_CALLS_CHAR_CACHE.get(toolCalls);
-  if (cached === undefined) {
-    cached = JSON.stringify(toolCalls).length;
-    TOOL_CALLS_CHAR_CACHE.set(toolCalls, cached);
-  }
-  return cached;
-}
-
-export function estimateTranscriptTokens(systemBlocks: string[], messages: WireConversationMessage[]): number {
-  let chars = 0;
-  for (let i = 0; i < systemBlocks.length; i += 1) chars += systemBlocks[i]!.length;
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i]!;
+export function estimateTranscriptTokens(
+  systemBlocks: string[], messages: WireConversationMessage[], protocol?: WireProtocol,
+): number {
+  let chars = systemBlocks.reduce((sum, block) => sum + block.length, 0);
+  for (const msg of messages) {
     chars += msg.content.length + 16;
-    if (msg.role === 'user' && msg.images?.length) chars += msg.images.length * 1024;
-    if (msg.role === 'tool_result' && msg.images?.length) chars += msg.images.length * 1024;
-    if (msg.role === 'assistant') {
-      if (msg.thinking) chars += msg.thinking.length;
-      if (msg.toolCalls && msg.toolCalls.length > 0) chars += measureToolCallsChars(msg.toolCalls);
+    if (msg.role !== 'assistant') {
+      chars += (msg.images?.length ?? 0) * 4096;
+      continue;
+    }
+    const signed = protocol === 'anthropic-messages' || protocol === 'gemini-generate-content';
+    if (signed && msg.thinkingBlocks?.length) {
+      for (const block of msg.thinkingBlocks) {
+        if (block.type === 'redacted_thinking') {
+          if (protocol === 'anthropic-messages') chars += block.data.length;
+        } else {
+          const signature = protocol === 'anthropic-messages' ? block.signature : block.thoughtSignature;
+          if (signature) chars += block.thinking.length + signature.length;
+        }
+      }
+    } else if (protocol === 'anthropic-messages') {
+      if (msg.thinkingSignature) chars += msg.thinkingSignature.length + (msg.thinking?.length ?? 0);
+      chars += msg.redactedThinking?.length ?? 0;
+    } else if (!protocol || (protocol === 'openai-completions' && msg.toolCalls?.length)) {
+      chars += msg.thinking?.length ?? 0;
+    }
+    for (const call of msg.toolCalls ?? []) {
+      chars += call.id.length + call.name.length + (call.inputJson || JSON.stringify(call.input)).length + 24;
+      if (protocol === 'gemini-generate-content') chars += call.thoughtSignature?.length ?? 0;
     }
   }
   return Math.max(16, Math.ceil(chars / 4));
@@ -197,7 +203,10 @@ export function seedPriorMessages(
   if (!priorEntries || priorEntries.length === 0) return [];
   const leafId = resolveEffectiveLeafId(priorEntries, activeLeafId);
   if (leafId === null) return [];
-  const { activeEntries } = projectSessionBranch(priorEntries, leafId);
+  return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
+}
+
+export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireConversationMessage[] {
   const seeded: WireConversationMessage[] = [];
   let pendingCallIds = new Map<string, string>(); // callId -> toolName
 
@@ -326,6 +335,10 @@ export function rehydratePriorReadState(
 
   const norm = (raw: string) => raw.replace(/\\/g, '/').trim().replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
   for (const entry of activeEntries) {
+    if (entry.compaction) {
+      for (const file of entry.compaction.readFiles) readPaths.add(file);
+      for (const file of entry.compaction.modifiedFiles) modifiedPaths.add(file);
+    }
     if (entry.kind !== 'tool_call' || entry.toolStatus !== 'completed') continue;
     const p = typeof entry.toolInput?.path === 'string' ? norm(entry.toolInput.path) : '';
     if (!p) continue;
@@ -389,6 +402,16 @@ export function validateToolCallArguments(call: WireToolCall, schema?: WireToolS
     }
     if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
       return `Argument "${key}" for tool "${call.name}" must be one of: ${spec.enum.map((v) => JSON.stringify(v)).join(', ')}.`;
+    }
+  }
+  if (call.name === 'context_checkpoint') {
+    const { action, summary, query, keepRecentTurns } = input;
+    if (action === 'recall' && !(typeof query === 'string' && query.trim())) return 'recall requires query.';
+    if (action !== 'inspect' && action !== 'recall' && !(typeof summary === 'string' && summary.trim())) {
+      return 'Compaction requires a summary.';
+    }
+    if (keepRecentTurns !== undefined && (!Number.isInteger(keepRecentTurns) || Number(keepRecentTurns) < 1 || Number(keepRecentTurns) > 20)) {
+      return 'keepRecentTurns must be an integer from 1 to 20.';
     }
   }
   if (call.name === 'edit_file') {
@@ -540,7 +563,7 @@ export function findFirstKeptEntryId(
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
     accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : Math.max(12, Math.ceil((e.content?.length ?? 0) / 4));
-    if (e.kind === 'user') {
+    if (e.kind === 'user' && e.title !== 'Live Steer Instruction' && e.title !== 'Owner Approval Note') {
       keptUsers += 1;
       lastUserCandidate = e.id;
       if (keepRecentTokens && keepRecentTokens > 0) {
@@ -575,43 +598,4 @@ export function mergeLoopHostHandlers(options: LiveAgentLoopOptions): ExtendedHo
     onSkillMutated: n.onSkillMutated ?? options.onSkillMutated,
     drainSteerMessages: n.drainSteerMessages ?? options.drainSteerMessages,
   };
-}
-
-export function isCachedPromptStillValid(params: {
-  cached: CompiledSystemPrompt | undefined;
-  model: ModelDescriptor;
-  decision: HarnessDecision;
-  strengthProfile?: LiveAgentLoopOptions['strengthProfile'];
-  workspaceRoot: string;
-  toolSig: string;
-  startInstruction?: string;
-}): params is {
-  cached: CompiledSystemPrompt;
-  model: ModelDescriptor;
-  decision: HarnessDecision;
-  strengthProfile?: LiveAgentLoopOptions['strengthProfile'];
-  workspaceRoot: string;
-  toolSig: string;
-  startInstruction?: string;
-} {
-  const { cached, model, decision, strengthProfile, workspaceRoot, toolSig, startInstruction } = params;
-  if (!cached) return false;
-  const expectedTierArch = resolvePromptTierArchitecture(decision, strengthProfile ?? 'auto');
-  if (cached.tierArchitecture !== expectedTierArch) return false;
-  if (cached.activeToolNames.join(',') !== toolSig) return false;
-  const ctxLayer = cached.layers.find((l) => l.id === 'context');
-  if (ctxLayer) {
-    const wsLines = ctxLayer.content.split('\n');
-    if (!wsLines.includes(`workspaceRoot: ${workspaceRoot}`)) return false;
-  }
-  const stableLayer = cached.layers.find((l) => l.id === 'stable');
-  if (stableLayer && !stableLayer.content.includes(`model="${model.id}"`)) return false;
-  const expectedStart = startInstruction?.trim() ?? '';
-  const volatileLayer = cached.layers.find((l) => l.id === 'volatile');
-  if (volatileLayer) {
-    const expectedTag = expectedStart ? `<start_instruction>\n${expectedStart}\n</start_instruction>` : '';
-    const hasTag = volatileLayer.content.includes('<start_instruction>');
-    if (expectedTag ? !volatileLayer.content.includes(expectedTag) : hasTag) return false;
-  }
-  return true;
 }

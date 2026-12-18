@@ -203,7 +203,7 @@ export interface OsmatProductStore {
   }) => Promise<string>;
   renameSession: (id: string, title: string) => Promise<void>;
   togglePinSession: (id: string) => Promise<void>;
-  archiveSession: (id: string, archived?: boolean) => Promise<void>;
+  archiveSession: (id: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;
   deleteSession: (id: string) => Promise<void>;
   branchFromEntry: (sessionId: string, entryId: string) => Promise<void>;
   switchSessionBranchLeaf?: (sessionId: string, leafId: string) => Promise<void>;

@@ -414,8 +414,8 @@ class LoopbackControlServerTest {
                 val sessions = json.parseToJsonElement(sessBody).jsonObject["sessions"]?.jsonArray
                 assertEquals(1, sessions?.size)
                 val firstSess = sessions?.first()?.jsonObject
-                // Structured persistence: user + assistant(2 toolCalls) + 2 tool_results + assistant(t2) + boulder continuation(t3) = 6
-                assertEquals(6, firstSess?.get("messageCount")?.jsonPrimitive?.intOrNull)
+                // The default agent stops when the model finishes, even if it used todo_write.
+                assertEquals(5, firstSess?.get("messageCount")?.jsonPrimitive?.intOrNull)
                 val entries = firstSess?.get("entries")?.jsonArray
                 assertTrue("Structured entries must include tool_call and tool_result", entries != null && entries.size >= 5)
             }

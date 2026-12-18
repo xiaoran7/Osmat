@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
   buildAgentHubSidebarModel,
@@ -7,7 +7,7 @@ import {
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import { combineConversations, filterConversations, LOCAL_DEVICE, type Conversation } from '../lib/conversationList';
 import { LocalSessionActions, SessionRenameInput } from './LocalSessionActions';
-import { useArchivedRemoteSessions } from '../state/archivedSessionsStore';
+import { syncMirroredArchives, useArchivedRemoteSessions } from '../state/archivedSessionsStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -93,6 +93,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const conversations = useMemo(() => combineConversations(store.sessions ?? [], remote.items, localRunner,
     store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn),
   [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn]);
+  useEffect(() => {
+    syncMirroredArchives(conversations, archiveStore.archivedKeys, store.archiveSession);
+  }, [conversations, archiveStore.archivedKeys, store.archiveSession]);
   const hasSeparateLocal = !localRunner && Boolean(store.sessions?.length);
   const deviceCount = sortedRunners.length + Number(hasSeparateLocal);
   const device = deviceCount > 1 && (sortedRunners.some(runner => runner.id === selectedRunnerId) ||
@@ -193,14 +196,15 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     }
   };
 
+  const archiveLocation = archiveStore.localOnly ? (isEn ? ' on this device' : '（本机）') : '';
   const handleToggleSingleArchive = (item: AgentHubSidebarItem) => {
     triggerTactileFeedback('tick');
     if (showArchived) {
       archiveStore.unarchiveOne(item);
-      store.pushToast(isEn ? 'Session restored to list' : '已恢复显示该会话');
+      store.pushToast((isEn ? 'Session restored' : '已恢复会话') + archiveLocation);
     } else {
       archiveStore.archiveOne(item);
-      store.pushToast(isEn ? 'Session archived (files untouched)' : '已归档会话（原文件未改动）');
+      store.pushToast((isEn ? 'Session archived' : '已归档会话') + archiveLocation);
     }
   };
 
@@ -212,9 +216,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     setBatchMode(false);
     const remoteItems = picked.filter(item => item.kind !== 'local');
     const count = showArchived ? archiveStore.unarchiveMany(remoteItems) : archiveStore.archiveMany(remoteItems);
-    if (count) store.pushToast(showArchived
+    if (count) store.pushToast((showArchived
       ? (isEn ? `Restored ${count} conversations` : `已恢复 ${count} 个对话`)
-      : (isEn ? `Archived ${count} conversations` : `已归档 ${count} 个对话`));
+      : (isEn ? `Archived ${count} conversations` : `已归档 ${count} 个对话`)) + archiveLocation);
     for (const item of picked) {
       if (item.kind === 'local') await store.archiveSession(item.session.sessionId, !showArchived);
     }
@@ -250,12 +254,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           </div>
         ) : null}
 
-        {model.agentOptions.length > 2 ? (
+        {model.agentOptions.length > 2 || selectedAgentId !== 'all' ? (
           <div className="ah-sb-agent-select">
             <CdsSelect
               label={isEn ? 'Filter by Agent' : '按 Agent 筛选'}
               variant="compact"
-              value={model.agentOptions.some((o) => o.id === selectedAgentId) ? selectedAgentId : 'all'}
+              value={selectedAgentId}
               options={agentSelectOptions}
               onChange={(val) => {
                 setSelectedAgentId(val);
@@ -415,19 +419,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             {t.retrySessions}
           </button>
         ) : null}
-        {bannerError ? (
-          <div className="sidebar-ws-error ah-sb-error-card" role="alert">
-            <span className="ah-sb-error-summary">{bannerError.summary}</span>
-            {bannerError.detail && bannerError.detail !== bannerError.summary ? (
-              <details className="ah-sb-error-details">
-                <summary>{isEn ? 'Details' : '详情'}</summary>
-                <p className="ah-sb-error-detail-text">{bannerError.detail}</p>
-              </details>
-            ) : null}
-          </div>
-        ) : null}
-
-        {agentHub.loading && conversations.length === 0 ? (
+        {(agentHub.loading || localRunner?.discoveryPending) && conversations.length === 0 ? (
           <div className="ah-sb-loading-hint">
             <span className="remote-session-shimmer-label">
               {isEn ? 'Loading workstation sessions…' : '正在同步工作站会话…'}
@@ -524,7 +516,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                           type="button"
                           className="ah-tree-copy-btn"
                           aria-label={showArchived ? (isEn ? 'Restore session' : '恢复会话') : (isEn ? 'Archive session' : '归档会话')}
-                          title={showArchived ? (isEn ? 'Restore to list' : '取消归档') : (isEn ? 'Archive (hide without deleting files)' : '归档（仅前端隐藏，不动文件）')}
+                          title={showArchived ? (isEn ? 'Restore to list' : '取消归档') : (isEn ? 'Archive (hide without deleting files)' : '归档会话（保留原文件）')}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleToggleSingleArchive(item);
@@ -563,6 +555,17 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             ) : null}
           </div>
         )}
+        {bannerError ? (
+          <div className="sidebar-ws-error ah-sb-error-card" role="alert">
+            <span className="ah-sb-error-summary">{bannerError.summary}</span>
+            {bannerError.detail && bannerError.detail !== bannerError.summary ? (
+              <details className="ah-sb-error-details">
+                <summary>{isEn ? 'Details' : '详情'}</summary>
+                <p className="ah-sb-error-detail-text">{bannerError.detail}</p>
+              </details>
+            ) : null}
+          </div>
+        ) : null}
       </nav>
     </div>
   );

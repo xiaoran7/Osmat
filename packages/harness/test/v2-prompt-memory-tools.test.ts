@@ -220,7 +220,7 @@ describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', ()
 
     expect(p1.layers[1]?.content).toContain('smart-truncated');
     expect(p1.layers[1]?.content).toContain('# Middle Architecture Gate');
-    expect(p1.layers[2]?.content).toContain('autoLoad="true"');
+    expect(p1.layers[2]?.content).not.toContain('autoLoad="true"');
     expect(p1.layers[2]?.content).toContain('mobile-smart-shopping —');
     expect(p1.layers[2]?.content).toContain('call the live tool directly instead of refusing from stale state');
     expect(p1.layers[2]?.content).toContain('Conversation started: 2026-12-05 (Asia/Shanghai, UTC+08:00)');
@@ -236,11 +236,15 @@ describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', ()
         return {
           toolCalls: [
             makeCall('m1', 'memory_manage', { action: 'add', target: 'MEMORY.md', content: 'Added mid-session fact' }),
+            makeCall('read-note', 'memory_manage', { action: 'read', target: 'MEMORY.md', query: 'mid-session' }),
             makeCall('r1', 'write_file', { path: 'src/big.log', content: 'Z'.repeat(400) }),
           ],
         };
       },
       (req) => {
+        const results = req.messages.filter(msg => msg.role === 'tool_result');
+        expect(JSON.parse(results[0]!.content)).not.toHaveProperty('state');
+        expect(JSON.parse(results[1]!.content).entries).toEqual(['Added mid-session fact']);
         // SessionPromptCache MUST stay frozen before compression!
         expect(req.systemBlocks[2]).not.toContain('Added mid-session fact');
         return {

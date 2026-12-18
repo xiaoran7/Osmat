@@ -298,6 +298,32 @@ export function SettingsChatPanel({
         />
       </SettingsSection>
 
+      <SettingsSection title={isEn ? 'Osmat context' : 'Osmat 上下文'}>
+        <SettingsFieldRow title={isEn ? 'Auto-compact at' : '自动压缩时机'}>
+          <SegmentedControl
+            ariaLabel={isEn ? 'Auto-compact at' : '自动压缩时机'}
+            value={String(prefs.chat.contextPolicy?.thresholdPct ?? 78)}
+            onChange={value => updateUiPrefs(p => ({ ...p, chat: { ...p.chat,
+              contextPolicy: { ...p.chat.contextPolicy, thresholdPct: Number(value) } } }))}
+            options={[
+              { value: '0', label: isEn ? 'Agent only' : '模型决定' },
+              { value: '65', label: '65%' }, { value: '78', label: '78%' }, { value: '90', label: '90%' },
+            ]}
+          />
+        </SettingsFieldRow>
+        <SettingsDivider />
+        <SettingsFieldRow title={isEn ? 'Keep recent turns' : '保留最近对话'}
+          detail={isEn ? 'Use /compact with a focus to save a checkpoint.' : '输入 /compact 加上要保留的重点，可手动保存检查点。'}>
+          <SegmentedControl
+            ariaLabel={isEn ? 'Keep recent turns' : '保留最近对话'}
+            value={String(prefs.chat.contextPolicy?.keepRecentTurns ?? 2)}
+            onChange={value => updateUiPrefs(p => ({ ...p, chat: { ...p.chat,
+              contextPolicy: { ...p.chat.contextPolicy, keepRecentTurns: Number(value) } } }))}
+            options={['1', '2', '4', '8'].map(value => ({ value, label: isEn ? value : value + ' 轮' }))}
+          />
+        </SettingsFieldRow>
+      </SettingsSection>
+
       <SettingsSection title={isEn ? 'Conversation & Sending' : '对话与发送'}>
         <SettingsSwitchRow
           title={isEn ? 'Sync remote drafts' : '跨设备同步远程草稿'}

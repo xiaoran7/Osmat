@@ -84,22 +84,15 @@ internal object SessionStoreSupport {
         maxMessages: Int = MAX_STRUCTURED_MESSAGES_PER_SESSION,
     ): List<SecureConfigStore.StoredSessionMessage> {
         if (messages.size <= maxMessages) return messages
+        val checkpoint = messages.indexOfLast { it.role == "compaction" }
         var start = messages.size - maxMessages
-        var userAligned = -1
-        for (i in start until messages.size) {
-            if (messages[i].role == "user") {
-                userAligned = i
-                break
-            }
-        }
-        if (userAligned in start until (messages.size - 1)) {
-            start = userAligned
-        } else {
-            while (start < messages.size && isToolRole(messages[start].role)) {
-                start += 1
-            }
-        }
-        return if (start >= messages.size) emptyList() else messages.subList(start, messages.size).toList()
+        // Reserve room for an older checkpoint before choosing a complete recent turn.
+        if (checkpoint in 0 until start) start++
+        val user = (start until messages.size).firstOrNull { messages[it].role == "user" }
+        if (user != null && user < messages.lastIndex) start = user
+        else while (start < messages.size && isToolRole(messages[start].role)) start++
+        val tail = messages.drop(start)
+        return if (checkpoint in 0 until start) listOf(messages[checkpoint]) + tail else tail
     }
 
     fun appendStructuredMessagesToList(
@@ -628,6 +621,7 @@ internal object SessionStoreSupport {
                             put("id", eid)
                             if (parentSnap == null) put("parentId", JsonNull) else put("parentId", parentSnap)
                             put("timestamp", isoTs); put("kind", "compaction"); put("harnessMode", resolvedMode)
+                            if (msg.retainedTokens > 0) put("tokenEstimate", msg.retainedTokens)
                             put("content", msg.content)
                         })
                     }
@@ -654,7 +648,14 @@ internal object SessionStoreSupport {
             }
             "clear" -> ""
             "write", "set" -> content
-            "append", "add" -> if (current.isBlank()) content.trim() else "$current\n${content.trim()}"
+            "append", "add" -> {
+                val note = content.trim()
+                if (note.isEmpty()) return buildJsonObject { put("ok", false); put("error", "empty_memory") }
+                if (current.lineSequence().any { it.trim().equals(note, ignoreCase = true) }) {
+                    return buildJsonObject { put("ok", true); put("chars", current.length); put("maxChars", cap) }
+                }
+                if (current.isBlank()) note else "$current\n$note"
+            }
             "replace" -> {
                 if (oldText.isEmpty() || !current.contains(oldText)) {
                     return buildJsonObject { put("ok", false); put("error", "old_text_not_found"); put("chars", current.length); put("maxChars", cap) }

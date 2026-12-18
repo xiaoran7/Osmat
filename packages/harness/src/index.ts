@@ -12,6 +12,7 @@ export {
   buildPiSystemDelta,
   estimateEntryTokens,
   projectSessionBranch,
+  sessionBranch,
 } from './pi-sovereign.js';
 
 export {

@@ -7,12 +7,42 @@ import type {
   SystemPromptDelta,
   TaskProfile
 } from '@osmat/protocol';
+import { PI_CORE_TOOLS } from './adaptive-router.js';
 import { verifyClaimReceipt } from './omo-guards.js';
 
 const IMMUTABLE_PREFIX_KEYS = new Set(['core_identity', 'system_root', 'immutable_preamble']);
 
 function uniqueSorted(items: string[]): string[] {
   return Array.from(new Set(items)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function sessionBranch(entries: SessionTreeEntry[], leafId: string | null): SessionTreeEntry[] {
+  if (!leafId || entries.length === 0) {
+    return [];
+  }
+
+  const byId = new Map<string, SessionTreeEntry>();
+  for (const entry of entries) {
+    byId.set(entry.id, entry);
+  }
+  if (!byId.has(leafId)) {
+    return [];
+  }
+
+  const reversedBranch: SessionTreeEntry[] = [];
+  const visited = new Set<string>();
+  let cursorId: string | null = leafId;
+
+  while (cursorId !== null) {
+    if (visited.has(cursorId)) break;
+    const node = byId.get(cursorId);
+    if (!node) break;
+    visited.add(cursorId);
+    reversedBranch.push(node);
+    cursorId = node.parentId;
+  }
+
+  return reversedBranch.reverse();
 }
 
 /**
@@ -81,41 +111,11 @@ export function estimateEntryTokens(entry: SessionTreeEntry): number {
  * then applies the latest compaction checkpoint (firstKeptEntryId) and context_edit
  * (fold / omit) directives to reconstruct the active context window and token count.
  */
-export function projectSessionBranch(
-  entries: SessionTreeEntry[],
-  leafId: string | null
-): {
-  activeEntries: SessionTreeEntry[];
-  estimatedTokens: number;
-  compactionApplied: boolean;
-} {
-  if (!leafId || entries.length === 0) {
-    return { activeEntries: [], estimatedTokens: 0, compactionApplied: false };
-  }
+export function projectSessionBranch(entries: SessionTreeEntry[], leafId: string | null) {
+  return projectBranchEntries(sessionBranch(entries, leafId));
+}
 
-  const byId = new Map<string, SessionTreeEntry>();
-  for (const entry of entries) {
-    byId.set(entry.id, entry);
-  }
-  if (!byId.has(leafId)) {
-    return { activeEntries: [], estimatedTokens: 0, compactionApplied: false };
-  }
-
-  const reversedBranch: SessionTreeEntry[] = [];
-  const visited = new Set<string>();
-  let cursorId: string | null = leafId;
-
-  while (cursorId !== null) {
-    if (visited.has(cursorId)) break;
-    const node = byId.get(cursorId);
-    if (!node) break;
-    visited.add(cursorId);
-    reversedBranch.push(node);
-    cursorId = node.parentId;
-  }
-
-  const branch = reversedBranch.reverse();
-
+export function projectBranchEntries(branch: SessionTreeEntry[]) {
   let latestCompactionIdx = -1;
   for (let i = branch.length - 1; i >= 0; i -= 1) {
     const candidate = branch[i];
@@ -173,6 +173,7 @@ export function projectSessionBranch(
     const reducedTokens = Math.max(16, estimateEntryTokens(entry) - Math.max(0, edit.savedTokens));
     activeEntries.push({
       ...entry,
+      images: undefined,
       content: edit.foldedSummary ?? '[context folded]',
       tokenEstimate: reducedTokens
     });
@@ -238,7 +239,7 @@ export function buildPiSovereignRunTrace(
   };
 
   const baseSections = {
-    core_identity: 'Osmat Sovereign Minimalism: 4 正交核心工具 (read/edit/write/bash) + 按需延迟发现。'
+    core_identity: `Osmat 核心工具 ${PI_CORE_TOOLS.join(', ')}，按需发现其他工具。`
   };
   const nextSections = {
     ...baseSections,
@@ -249,7 +250,7 @@ export function buildPiSovereignRunTrace(
   push({
     kind: 'system_delta',
     title: 'Pi 增量系统消息前缀对齐',
-    systemDelta: buildPiSystemDelta(baseSections, nextSections, ['read', 'edit', 'write', 'bash'], decision.activeTools),
+    systemDelta: buildPiSystemDelta(baseSections, nextSections, [...PI_CORE_TOOLS], decision.activeTools),
     content: 'KV-Cache 静态前缀保持命中，仅向转录流追加执行平面增量段落。',
     tokenEstimate: 180
   });

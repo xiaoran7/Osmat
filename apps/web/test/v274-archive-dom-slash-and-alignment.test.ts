@@ -23,7 +23,7 @@ import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { I18nProvider } from '../src/i18n/messages';
 import { formatCompactToolDetail } from '../src/lib/liveTurnProgress';
 import {
-  buildRemoteArchiveKeys,
+  buildRemoteArchiveKeys, syncRemoteArchives, syncMirroredArchives,
   isRemoteItemArchived,
   readArchivedRemoteSessionKeys,
   resetArchivedRemoteSessionCacheForTests,
@@ -187,6 +187,110 @@ describe('Osmat v2.7.4 — Running Session Separation, Separate User Media DOM, 
     const articleSlice = html.slice(articlePos);
     expect(articleSlice).toContain('Local message below image row');
     expect(articleSlice).not.toContain('<img');
+  });
+
+  it('merges remote marks, retries offline edits and respects undo during a pending archive', async () => {
+    const first = { scope: 'account', revision: 0, keys: [] as string[] };
+    const runners = [{ id: 'r1' }];
+    const provider = 'p:r1:one';
+    const hub = 'h:r1:first';
+    writeArchivedRemoteSessionKeys(new Set([provider, hub, 'p:other:local']));
+    const offline = async () => { throw new Error('offline'); };
+    await syncRemoteArchives(first, runners, offline);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([provider, hub]);
+    resetArchivedRemoteSessionCacheForTests();
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([provider, hub]);
+    const fromPhone = { ...first, revision: 1, keys: ['p:r1:phone'] };
+    const sent: Record<string, boolean>[] = [];
+    let resolve!: () => void;
+    const pause = new Promise<void>(done => { resolve = done; });
+    const sync = syncRemoteArchives(fromPhone, runners, async (scope, changes) => {
+      sent.push(changes);
+      await pause;
+      return { scope, revision: sent.length + 1, keys: changes[provider] ? [provider, hub, ...fromPhone.keys] : fromPhone.keys };
+    });
+    expect(readArchivedRemoteSessionKeys().size).toBe(3);
+    writeArchivedRemoteSessionKeys(new Set(fromPhone.keys));
+    resolve();
+    await sync;
+    expect(sent).toEqual([{ [provider]: true, [hub]: true }, { [provider]: false, [hub]: false }]);
+    await syncRemoteArchives(first, runners, offline);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(fromPhone.keys);
+    await syncRemoteArchives({ ...first, scope: 'different' }, runners, offline);
+    expect(readArchivedRemoteSessionKeys().size).toBe(0);
+  });
+
+  it('drops a pending mark when a newer phone restore arrives before its acknowledgement', async () => {
+    const snapshot = { scope: 'account', revision: 0, keys: [] as string[] };
+    const key = 'p:desk:one';
+    writeArchivedRemoteSessionKeys(new Set([key]));
+    let release!: () => void;
+    const pause = new Promise<void>(done => { release = done; });
+    const send = async () => {
+      await pause;
+      return { ...snapshot, revision: 1, keys: [key] };
+    };
+    const archive = syncRemoteArchives(snapshot, [{ id: 'desk' }], send);
+    await syncRemoteArchives({ ...snapshot, revision: 2 }, [], send);
+    release();
+    await archive;
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([]);
+  });
+
+  it('allows a second account to sync during a delayed first upload and retires each patch once', async () => {
+    const runners = [{ id: 'desk' }];
+    const first = { scope: 'first', revision: 0, keys: [] as string[] };
+    const second = { scope: 'second', revision: 0, keys: [] as string[] };
+    const sent: string[] = [];
+    let release!: () => void;
+    const pause = new Promise<void>(done => { release = done; });
+    const send = async (scope: string, changes: Record<string, boolean>) => {
+      sent.push(scope);
+      if (scope === first.scope) await pause;
+      return { scope, revision: 1, keys: Object.keys(changes) };
+    };
+    writeArchivedRemoteSessionKeys(new Set(['p:desk:first']));
+    const firstUpload = syncRemoteArchives(first, runners, send);
+    await syncRemoteArchives(second, runners, send);
+    writeArchivedRemoteSessionKeys(new Set(['p:desk:second']));
+    release();
+    await firstUpload;
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['p:desk:second']);
+    await syncRemoteArchives({ ...first, revision: 2 }, runners, send);
+    expect(sent).toEqual(['first', 'second']);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([]);
+  });
+
+  it('reconciles an archived native Osmat row with the phone view and applies a remote restore', async () => {
+    const scope = 'mirror-account';
+    const key = 'p:desk:osmat_session';
+    const rows = [{ kind: 'local', session: { sessionId: 'session', archived: true },
+      mirror: { runnerId: 'desk', providerSessionId: 'osmat_session' } }] as Parameters<typeof syncMirroredArchives>[0];
+    const sent: unknown[] = [];
+    const send = async (scope: string, changes: Record<string, boolean>) => {
+      sent.push(changes);
+      return { scope, revision: 1, keys: [key] };
+    };
+    const received: unknown[] = [];
+    const apply = async (id: string, archived?: boolean) => {
+      received.push([id, archived]);
+      return received.length > 1;
+    };
+    await syncRemoteArchives({ scope, revision: 0, keys: [] }, [{ id: 'desk' }], send);
+    syncMirroredArchives(rows, readArchivedRemoteSessionKeys(), apply);
+    await Promise.resolve();
+    expect(sent).toEqual([{ [key]: true }]);
+    await syncRemoteArchives({ scope, revision: 2, keys: [] }, [{ id: 'desk' }], send);
+    syncMirroredArchives(rows, readArchivedRemoteSessionKeys(), apply);
+    await Promise.resolve();
+    expect(received).toEqual([['session', false]]);
+    // A failed local restore must not re-archive the session on the phone.
+    await syncRemoteArchives({ scope, revision: 2, keys: [] }, [{ id: 'desk' }], send);
+    syncMirroredArchives(rows, readArchivedRemoteSessionKeys(), apply);
+    syncMirroredArchives(rows, readArchivedRemoteSessionKeys(), apply);
+    await Promise.resolve();
+    expect(received).toEqual([['session', false], ['session', false]]);
+    expect(sent).toHaveLength(1);
   });
 
   it('persists single and batch remote session archive state non-destructively across restarts', () => {

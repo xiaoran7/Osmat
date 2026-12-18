@@ -12,6 +12,7 @@ import type {
   SkillDocument,
   TieredArchitectureSummary,
 } from '@osmat/protocol';
+import { PI_STRONG_CORE_TOOLS } from './adaptive-router.js';
 import { PRODUCTION_CODEMODE_DTS } from './production-tool-schemas.js';
 
 /**
@@ -39,19 +40,7 @@ export interface CompileSystemPromptParams {
   compiledAt?: string;
 }
 
-export const PI_STRONG_CORE_TOOLS = [
-  'read_file',
-  'write_file',
-  'edit_file',
-  'exec_shell',
-  'glob_files',
-  'grep_search',
-  'codemode',
-  'context_checkpoint',
-  'memory_manage',
-  'skill_view',
-  'web_fetch',
-] as const;
+export { PI_STRONG_CORE_TOOLS };
 
 export const OMO_WEAK_GUARDED_TOOLS = [
   'list_files',
@@ -166,28 +155,10 @@ export function truncateAgentsMdSmart(
 function buildModeDisciplineBlock(
   model: ModelDescriptor,
   decision: HarnessDecision,
-  tierArchitecture: PromptTierArchitecture,
 ): string {
   const isClaudeFamily = /claude/i.test(model.id) || /anthropic/i.test(model.provider);
   const familyLabel = isClaudeFamily ? 'claude-family' : model.provider || 'general';
-  const effectiveMode =
-    tierArchitecture === 'pi-strong'
-      ? 'pi-sovereign'
-      : decision.resolvedMode === 'omo-dag'
-        ? 'omo-dag'
-        : 'omo-guarded';
-
-  if (effectiveMode === 'pi-sovereign') {
-    return [
-      `<pi_strong_model_profile model="${model.id}" family="${familyLabel}" tier="${model.tier}">`,
-      '- Sovereign Minimalist Execution (Pi Architecture): Trust your own reasoning; skip ceremonial checklists unless coordinating >4 files.',
-      '- Lean Core Tools: Use `glob_files`, `grep_search`, and paginated `read_file` in parallel; apply clean exact `oldText -> newText` edits with `edit_file` (no LINE#HASH overhead).',
-      '- Batch & Fold: Collapse multi-step file/data pipelines into a single `codemode` JS execution (`await tools.*`), and call `context_checkpoint` proactively after noisy exploration.',
-      '</pi_strong_model_profile>',
-    ].join('\n');
-  }
-
-  if (effectiveMode === 'omo-guarded') {
+  if (decision.resolvedMode !== 'omo-dag') {
     return [
       `<omo_weak_model_guardrails model="${model.id}" family="${familyLabel}" guards="${decision.enabledGuards.join(',') || 'standard'}">`,
       '1. Step Decomposition First: For any task with >= 2 steps, call `todo_write` (`pending` -> `in_progress` -> `completed`) BEFORE mutating files.',
@@ -222,7 +193,12 @@ function buildStableLayer(
   decision: HarnessDecision,
   tierArchitecture: PromptTierArchitecture,
 ): CompiledPromptLayer {
-  const content = [
+  const content = tierArchitecture === 'pi-strong' ? [
+    `<osmat model="${model.id}">`,
+    'You are Osmat. You have a workspace, shell and local memory. tool_search exposes installed tools, including search, skills, device controls and delegation.',
+    'context_checkpoint can inspect usage, recall original messages or compact completed work with a summary. Payment and credential screens require the owner.',
+    '</osmat>',
+  ].join('\n') : [
     '<osmat_soul>',
     'You are Osmat, a cross-platform engineering and device-actuation agent built by Tanner.',
     '- Sizing Rule: Match reply length to question weight. Answer narrow questions concisely in a few sentences; reserve detailed breakdowns for multi-file or architectural work.',
@@ -232,7 +208,7 @@ function buildStableLayer(
     '',
     '<parallel_and_mode_discipline>',
     '- Parallel Tooling: Emit independent read, search (`glob_files`, `grep_search`, `read_file`), and observation (`phone_screen_observe`, `desktop_inspect`) tool calls in parallel within the same turn.',
-    buildModeDisciplineBlock(model, decision, tierArchitecture),
+    buildModeDisciplineBlock(model, decision),
     '</parallel_and_mode_discipline>',
     '',
     '<human_in_the_loop_safety>',
@@ -366,7 +342,7 @@ function buildVolatileLayer(params: CompileSystemPromptParams): {
     blocks.push(`<start_instruction>\n${startInst}\n</start_instruction>`);
   }
 
-  if (params.activeToolNames?.includes('codemode')) {
+  if (params.decision.resolvedMode !== 'pi-sovereign' && params.activeToolNames?.includes('codemode')) {
     blocks.push(`<codemode_runtime_api>\n${PRODUCTION_CODEMODE_DTS}\n</codemode_runtime_api>`);
   }
 
@@ -451,37 +427,47 @@ export function compileThreeTierSystemPrompt(
   };
 }
 
+// Memory, skills and transient device/git state stay frozen until a checkpoint or explicit refresh.
+export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
+  const { model, decision, capabilities } = params;
+  const configurationHash = computeDeterministicPrefixHash(JSON.stringify([
+    model.id, model.provider, decision.resolvedMode, decision.executionPlane, params.strengthProfile ?? 'auto',
+    decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
+    capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
+    params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
+    params.activeToolNames ?? decision.activeTools, params.conversationDate,
+  ]));
+  const cached = cache.get(sessionId);
+  if (cached?.configurationHash === configurationHash) return { prompt: cached, fromCache: true };
+  const prompt = compileThreeTierSystemPrompt({
+    ...params, previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId),
+  });
+  prompt.configurationHash = configurationHash;
+  cache.set(sessionId, prompt);
+  return { prompt, fromCache: false };
+}
+
 /**
  * Session-scoped prompt cache ensuring mid-session `MEMORY.md` / `USER.md` or skill
  * mutations do NOT alter the live system prompt until compression or explicit reset.
  */
 export class SessionPromptCache implements PromptCachePort {
   private readonly cache = new Map<string, CompiledSystemPrompt>();
-  private readonly cacheFingerprints = new Map<string, string>();
   private readonly lastPrefixHashes = new Map<string, string>();
-
-  private static computeFingerprint(params: CompileSystemPromptParams): string {
-    const tier = resolvePromptTierArchitecture(params.decision, params.strengthProfile ?? 'auto');
-    const ws = params.capabilities?.workspaceRoot ?? '';
-    const tools = (params.activeToolNames ?? []).join(',');
-    return `${params.model.id}|${tier}|${ws}|${tools}`;
-  }
 
   public get(sessionId: string): CompiledSystemPrompt | undefined {
     return this.cache.get(sessionId);
   }
 
-  public set(sessionId: string, prompt: CompiledSystemPrompt, fingerprint?: string): void {
+  public set(sessionId: string, prompt: CompiledSystemPrompt): void {
     if (!this.cache.has(sessionId) && this.cache.size >= MAX_PROMPT_CACHE_SESSIONS) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) {
         this.cache.delete(oldest);
-        this.cacheFingerprints.delete(oldest);
         this.lastPrefixHashes.delete(oldest);
       }
     }
     this.cache.set(sessionId, prompt);
-    if (fingerprint !== undefined) this.cacheFingerprints.set(sessionId, fingerprint);
     this.lastPrefixHashes.set(sessionId, prompt.stablePrefixHash);
   }
 
@@ -494,13 +480,11 @@ export class SessionPromptCache implements PromptCachePort {
   }
 
   public invalidate(sessionId: string): boolean {
-    this.cacheFingerprints.delete(sessionId);
     return this.cache.delete(sessionId);
   }
 
   public clear(): void {
     this.cache.clear();
-    this.cacheFingerprints.clear();
     this.lastPrefixHashes.clear();
   }
 
@@ -508,18 +492,6 @@ export class SessionPromptCache implements PromptCachePort {
     sessionId: string,
     params: CompileSystemPromptParams,
   ): { prompt: CompiledSystemPrompt; fromCache: boolean } {
-    const fp = SessionPromptCache.computeFingerprint(params);
-    const existing = this.cache.get(sessionId);
-    const existingFp = this.cacheFingerprints.get(sessionId);
-    if (existing && (!existingFp || existingFp === fp)) {
-      return { prompt: existing, fromCache: true };
-    }
-    const previousHash = params.previousStablePrefixHash ?? this.lastPrefixHashes.get(sessionId);
-    const compiled = compileThreeTierSystemPrompt({
-      ...params,
-      previousStablePrefixHash: previousHash,
-    });
-    this.set(sessionId, compiled, fp);
-    return { prompt: compiled, fromCache: false };
+    return getOrCompileSessionPrompt(this, sessionId, params);
   }
 }

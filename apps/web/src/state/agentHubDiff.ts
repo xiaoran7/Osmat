@@ -1,9 +1,3 @@
-/**
- * Osmat — Structural Equality & Anti-Flash State Stabilization Helpers for AgentHub (`agentHubDiff.ts`).
- * Prevents unnecessary React re-renders, list collapses (1037 -> 48 -> 1037), and UI flickering
- * during silent background SSE / polling hot-updates.
- * Author: Tanner
- */
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import type { TurnRetry } from '../lib/remoteTurnRetry';
 import { extractEventTurnId, type RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
@@ -230,6 +224,7 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
     a.sessionRelease === b.sessionRelease &&
     a.attachRunning === b.attachRunning &&
     a.hasFullDiscovery === b.hasFullDiscovery &&
+    Boolean(a.discoveryPending) === Boolean(b.discoveryPending) &&
     JSON.stringify(a.pendingApprovals) === JSON.stringify(b.pendingApprovals) &&
     JSON.stringify(a.pendingQuestions) === JSON.stringify(b.pendingQuestions) &&
     stringArraysEqual(a.workspaces, b.workspaces) &&
@@ -240,10 +235,18 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
   );
 }
 
-/**
- * Merges a slim `/v3/remote/sessions` runner list with existing in-memory runners WITHOUT
- * clearing discovery candidates, workspaces, labels, capability flags, or available agents while `/hello` refreshes.
- */
+// Only an authoritative discovery can remove entries. A partial page may still update or add them.
+function mergeDiscovery(prev: RemoteRunnerInfo, incoming: RemoteRunnerInfo) {
+  if (incoming.hasFullDiscovery) return incoming.candidates;
+  const keepActivity = incoming.hostGeneration
+    ? prev.hostGeneration === incoming.hostGeneration : prev.online && incoming.online;
+  const previous = keepActivity ? prev.candidates : clearCachedDiscoveryStatus(prev.candidates);
+  if (!incoming.candidates.length) return previous;
+  const byId = new Map(previous.map(item => [item.providerSessionId.toLowerCase(), item]));
+  for (const item of incoming.candidates) byId.set(item.providerSessionId.toLowerCase(), item);
+  return Array.from(byId.values());
+}
+
 export function mergeSlimRunnersWithoutFlash(
   prevRunners: ReadonlyArray<RemoteRunnerInfo>,
   incomingRunners: ReadonlyArray<RemoteRunnerInfo>,
@@ -253,7 +256,6 @@ export function mergeSlimRunnersWithoutFlash(
     const prev = prevById.get(r.id);
     if (!prev || r.hasFullDiscovery) return r;
     const sameGen = Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
-    const keepActivity = sameGen || (!r.hostGeneration && prev.online && r.online);
     return {
       ...r,
       ...(r.localDirect !== undefined || prev.localDirect !== undefined
@@ -270,16 +272,13 @@ export function mergeSlimRunnersWithoutFlash(
       codexGoal: r.codexGoal ?? (sameGen ? prev.codexGoal : undefined),
       sessionRelease: r.sessionRelease ?? prev.sessionRelease,
       attachRunning: r.attachRunning ?? prev.attachRunning,
-      candidates: r.candidates.length > 0 ? r.candidates
-        : keepActivity ? prev.candidates : clearCachedDiscoveryStatus(prev.candidates),
-      hasFullDiscovery: Boolean(prev.hasFullDiscovery && sameGen),
+      candidates: mergeDiscovery(prev, r),
+      discoveryPending: r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
+      hasFullDiscovery: Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
     };
   });
 }
 
-/**
- * Returns `prev` by reference if every runner is structurally identical, or reuses unchanged runner refs.
- */
 export function stabilizeRunners(
   prev: RemoteRunnerInfo[],
   next: RemoteRunnerInfo[],
@@ -355,7 +354,7 @@ export function stabilizeSessions(
   return allSame ? prev : stabilized;
 }
 
-export type HistoryItem = { turn_id?: string; phase?: string; text?: string; role?: string };
+export type HistoryItem = { id?: string; turn_id?: string; phase?: string; text?: string; role?: string };
 
 export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): HistoryItem[] | null {
   if (!env?.payload || typeof env.payload !== 'object') return null;
@@ -587,7 +586,8 @@ export function mergeHelloRunners(
       ...(fresh.codexGoal !== undefined ? { codexGoal: fresh.codexGoal } : {}),
       ...(fresh.availableAgents && fresh.availableAgents.length > 0 ? { availableAgents: fresh.availableAgents } : {}),
       ...(fresh.models ? { models: fresh.models } : {}),
-      candidates: fresh.hasFullDiscovery ? fresh.candidates : r.candidates,
+      candidates: mergeDiscovery(r, fresh),
+      discoveryPending: false,
       pendingApprovals: fresh.pendingApprovals,
       pendingQuestions: fresh.pendingQuestions,
       hasFullDiscovery: fresh.hasFullDiscovery,

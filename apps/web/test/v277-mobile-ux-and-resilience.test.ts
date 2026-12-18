@@ -342,7 +342,6 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
         { locale: 'zh', setLocale: () => {} },
         createElement(ToolGroupCard, {
           items: nativeItems,
-          settled: true,
           defaultExpanded: true,
         }),
       ),

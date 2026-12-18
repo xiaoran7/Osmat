@@ -10,7 +10,8 @@ import type {
   SessionTreeEntry,
   WireStreamFn,
 } from '@osmat/protocol';
-import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop } from '@osmat/harness';
+import { parseContextPolicy } from '@osmat/protocol';
+import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, DeclarativeMemoryStore, SessionPromptCache } from '@osmat/harness';
 import {
   DEFAULT_DIY_PROFILE,
   classifyMagpieModel,
@@ -64,6 +65,7 @@ export interface AcpSessionState {
   updatedAt: string;
   history: AcpHistoryItem[];
   entries: SessionTreeEntry[];
+  memoryStore: DeclarativeMemoryStore;
 }
 
 interface JsonRpcRequest {
@@ -142,6 +144,7 @@ export function isCancelRpcLine(line: string): boolean {
  * (`initialize`, `agenthub/*`, `session/*`, streaming `session/update` notifications).
  */
 export class OsmatAcpServer {
+  private readonly promptCache = new SessionPromptCache();
   private readonly sessions = new Map<string, AcpSessionState>();
   private readonly activeAborts = new Map<string, AbortController>();
   private readonly sessionLocks = new Map<string, Promise<unknown>>();
@@ -312,6 +315,7 @@ export class OsmatAcpServer {
         updatedAt: now,
         history: [],
         entries: [],
+        memoryStore: new DeclarativeMemoryStore(),
       };
       if (this.sessions.size >= MAX_ACP_SESSIONS) {
         let evictId: string | undefined;
@@ -327,6 +331,7 @@ export class OsmatAcpServer {
           this.activeAborts.delete(evictId);
           this.sessionCwds.delete(evictId);
           this.sessions.delete(evictId);
+          this.promptCache.invalidate(evictId);
         }
       }
       this.sessions.set(sessionId, session);
@@ -491,6 +496,10 @@ export class OsmatAcpServer {
         availableModels: getBuiltinModelCatalog(this.diyProfile.tierOverrides),
         diy: this.diyProfile,
         streamTurn: this.streamTurn,
+        tieredTools: true,
+        contextPolicy: parseContextPolicy(params.contextPolicy),
+        promptCache: this.promptCache,
+        memoryStore: session.memoryStore,
         workspace,
         hostHandlers,
         extraTools: acpExtras.extraTools,
@@ -510,6 +519,7 @@ export class OsmatAcpServer {
             ...cmOpts,
             workspace,
             productionOnly: true,
+            memoryStore: session.memoryStore,
             hostHandlers,
             signal: cmOpts?.signal ?? abort.signal,
             sessionId: session.sessionId,
@@ -608,7 +618,8 @@ export class OsmatAcpServer {
       const outputTokens = loopRes.totalUsage.outputTokens;
       const cacheReadTokens = loopRes.totalUsage.cacheReadTokens;
       const cacheWriteTokens = loopRes.totalUsage.cacheWriteTokens;
-      const usedTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+      const usedTokens = inputTokens + outputTokens +
+        (loopRes.protocolUsed === 'anthropic-messages' ? cacheReadTokens + cacheWriteTokens : 0);
       pushUpdate('usage_update', {
         used: usedTokens,
         size: model.contextWindow,

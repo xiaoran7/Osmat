@@ -11,7 +11,8 @@ import type {
   TaskProfile
 } from '@osmat/protocol';
 
-export const PI_CORE_TOOLS = ['read', 'edit', 'write', 'bash'] as const;
+export const PI_CORE_TOOLS = ['read_file', 'write_file', 'edit_file', 'exec_shell'] as const;
+export const PI_STRONG_CORE_TOOLS = [...PI_CORE_TOOLS, 'memory_manage', 'context_checkpoint', 'tool_search'] as const;
 
 export const MOBILE_DEFERRED_TOOLS = [
   'mobile_media_transport',
@@ -294,26 +295,10 @@ export function routeTaskAndModel(
   const effectiveTier = resolveEffectiveModelTier(model, diy);
   const rationale: string[] = [];
 
-  let resolvedMode: ResolvedHarnessMode;
-  if (effectiveRequested !== 'auto') {
-    resolvedMode = effectiveRequested;
-    rationale.push(`显式指定模式 ${effectiveRequested}，保留用户主权选择并挂载强制安全围栏。`);
-  } else if (effectiveTier === 'fast_weak') {
-    resolvedMode = 'omo-guarded';
-    rationale.push(
-      `模型 ${model.displayName} 处于 fast_weak 档位，启用轻量提示词 + 重型确定性护栏 (omo-guarded)。`
-    );
-  } else if (profile.estimatedComplexity === 'complex') {
-    resolvedMode = 'omo-dag';
-    rationale.push(
-      `任务复杂度评估为 complex，启用前沿拓扑 DAG 调度与分级专职节点 (omo-dag)。`
-    );
-  } else {
-    resolvedMode = 'pi-sovereign';
-    rationale.push(
-      `模型 ${model.displayName} (${effectiveTier}) 处理 ${profile.estimatedComplexity} 任务，启用 Pi 极简主权模式 (pi-sovereign)。`
-    );
-  }
+  const resolvedMode: ResolvedHarnessMode = effectiveRequested === 'auto' ? 'pi-sovereign' : effectiveRequested;
+  rationale.push(effectiveRequested === 'auto'
+    ? '默认由模型选择工具和执行步骤。'
+    : `使用指定模式 ${effectiveRequested}。`);
 
   const { plane: executionPlane, reason: planeReason } = resolveExecutionPlane(profile, diy);
   rationale.push(planeReason);
@@ -339,8 +324,6 @@ export function routeTaskAndModel(
       pushUniqueGuard(enabledGuards, 'hashline-anchor-edit');
       pushUniqueGuard(enabledGuards, 'read-before-write-lock');
     }
-  } else if (effectiveTier === 'fast_weak' && diy.enableHashlineOnWeakModels) {
-    pushUniqueGuard(enabledGuards, 'hashline-anchor-edit');
   }
 
   if (!model.modalities.input.includes('image')) {
@@ -372,25 +355,9 @@ export function routeTaskAndModel(
   let deferredTools: string[];
 
   if (resolvedMode === 'pi-sovereign') {
-    activeTools = [
-      ...PI_CORE_TOOLS,
-      'tool_search',
-      'read_file',
-      'edit_file',
-      'write_file',
-      'delete_file',
-      'glob_files',
-      'grep_search',
-      'exec_shell',
-      'web_fetch',
-      'web_search',
-      'codemode',
-      'delegate_subagent',
-      'desktop_inspect',
-      'desktop_act',
-      ...(selfCompactionEnabled ? ['context_checkpoint'] : [])
-    ];
-    deferredTools = allDeferred;
+    activeTools = PI_STRONG_CORE_TOOLS.filter(name => selfCompactionEnabled || name !== 'context_checkpoint');
+    deferredTools = [...allDeferred, 'delete_file', 'glob_files', 'grep_search', 'web_fetch',
+      'web_search', 'codemode', 'delegate_subagent', 'desktop_inspect', 'desktop_act'];
   } else if (resolvedMode === 'omo-guarded') {
     activeTools = [
       'read',
@@ -422,13 +389,9 @@ export function routeTaskAndModel(
       ...PI_CORE_TOOLS,
       'verify_receipt',
       'delegate_subagent',
-      'read_file',
-      'edit_file',
-      'write_file',
       'delete_file',
       'glob_files',
       'grep_search',
-      'exec_shell',
       'todo_write',
       'web_fetch',
       'web_search',

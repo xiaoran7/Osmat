@@ -11,7 +11,7 @@
 | :--- | :--- | :--- | :--- |
 | [01-BENCHMARK-SYNTHESIS.md](01-BENCHMARK-SYNTHESIS.md) | 四大基线对标与净室综合 | `packages/protocol` | `Pi` 前缀缓存、`Oh My OpenAgent`（SUL-1.0 净室）护栏、`ClawMobile` 5 缺口根治、`hermes-mobile` 原生基座 |
 | [02-FIRST-PRINCIPLES-STACK.md](02-FIRST-PRINCIPLES-STACK.md) | 第一性原理与三层同构栈 | `packages/*`、`apps/*` | Web/Tauri (`< 60MB`) + 零耦合 TS ESM 核心 + 极薄 Kotlin/Rust 原生边缘驱动 |
-| [03-ADAPTIVE-HARNESS.md](03-ADAPTIVE-HARNESS.md) | 自适应 Harness 与零缓存污染 | `@osmat/harness` | `(ModelCapabilityTier x TaskProfile)` 路由、`context_checkpoint`、9 大护栏、前沿 DAG、尾部 `system_delta` |
+| [03-ADAPTIVE-HARNESS.md](03-ADAPTIVE-HARNESS.md) | Osmat Agent 与上下文管理 | `@osmat/harness` | 自主执行、按需工具、记忆、检查点、缓存统计与跨设备委派 |
 | [04-MOBILE-PRIVILEGE-TIERS.md](04-MOBILE-PRIVILEGE-TIERS.md) | Android 五级提权与收银台围栏 | `@osmat/mobile-bridge`、`android-edge` | `Tier 0..4` 阶梯、StrongBox EC P-256 验签、`CashierHardFence` 硬阻断、`[0, 1]` 归一化快路径 |
 | [05-PLUGIN-ECOSYSTEM.md](05-PLUGIN-ECOSYSTEM.md) | 解耦插件生态与 JSONC 剪枝 | `@osmat/plugins` | Magpie `:3425` 只读分级、`@xiaoran7/agenthub-remote-core` SSOT、Dovet Relay v2、Hermes/ntfy、无效叶剪枝 |
 | [06-MIGRATION-ROADMAP.md](06-MIGRATION-ROADMAP.md) | `M1..M4` 里程碑与演进纪要 | 全栈工作区 | `v0.3 -> v1.0` 双端闭环及 `v2.0..v2.5` 内置 Termux、SQLite WAL/FTS5、插件化与远控演进 |

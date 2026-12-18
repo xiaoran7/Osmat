@@ -1,6 +1,6 @@
 {
   "name": "osmat-monorepo",
-  "version": "2.9.4",
+  "version": "2.9.5",
   "private": true,
   "description": "Osmat (Osmanthus + t) — Adaptive Harness Cross-Platform Agent Ecosystem (Phone Direct API + Cloud Hub + Self-Hosted DIY Workbench)",
   "author": "Tanner",

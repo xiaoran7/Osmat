@@ -5,10 +5,14 @@
  * Also provides rAF frame batching and tracked timer management for AgentHub remote SSE streams.
  * Author: Tanner
  */
+import type { WireTokenUsage } from '@osmat/protocol';
 import { useSyncExternalStore } from 'react';
 import { createRafBatcher as createCoreRafBatcher } from '@xiaoran7/agenthub-remote-core/transport';
 
 type Listener = () => void;
+
+// A run may include many model requests. Its cumulative input is never a message length.
+export const lastUsageBySession = new Map<string, WireTokenUsage>();
 
 /* ==========================================================================
    1. Composer Input External Store (Zero App/Sidebar/Timeline Re-renders per Keystroke)

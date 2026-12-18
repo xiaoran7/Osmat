@@ -15,7 +15,7 @@ import type {
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
-import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
   resolveAttachmentScopeKey, settleSessionQueue,
@@ -274,7 +274,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           harnessMode: resolvedMode,
           content: ev.summary,
         });
-        pushToast('长对话上下文已自动精简');
+        pushToast('已保存上下文检查点');
       } else if (ev.type === 'approval_needed') {
         flushStreamDelta();
         setPendingApproval({
@@ -303,9 +303,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         flushStreamDelta();
         resolvedModel = ev.resolvedModel || resolvedModel;
         if (!accText && ev.finalText) accText = ev.finalText;
-        if (ev.usage && ev.usage.inputTokens + ev.usage.outputTokens > 0) {
-          updateRun((p) => ({ ...p, lastUsageTokens: ev.usage!.inputTokens + ev.usage!.outputTokens } as ActiveStreamingRun));
-        }
+        if (ev.turnsExecuted > 0) lastUsageBySession.set(ctx.sid, ev.usage);
       } else if (ev.type === 'run_error') {
         flushStreamDelta();
         if (ev.aborted) {
@@ -324,7 +322,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
         if (!deletedSessionIdsRef.current.has(ctx.sid) && ctx.myEpoch === runEpochRef.current && (accText.trim() || accThinking.trim())) {
           const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
-          const usageTok = (streamingRunRef.current as (ActiveStreamingRun & { lastUsageTokens?: number }) | null)?.lastUsageTokens;
           pushEntry({
             id: `${effectiveRunId}_assistant`,
             parentId: liveEntries.at(-1)?.id ?? null,
@@ -334,7 +331,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
             modelId: resolvedModel,
             ...(accThinking ? { thinking: accThinking } : {}),
             ...(liveDag && liveDag.length > 0 ? { dagSnapshot: liveDag } : {}),
-            ...(usageTok && usageTok > 0 ? { tokenEstimate: usageTok } : {}),
             content: accText,
           });
         }

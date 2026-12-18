@@ -4,10 +4,14 @@
 
 **Osmat**（`dev.tanner.osmat`，专属形象 **Osma**）是面向 **Android + Windows + 自建 Web** 的高 DIY 自适应 Agent 工作台。项目由 **Tanner**（**Tangwg**）设计与维护，融合 `Pi` 极简主权与前缀缓存、`NousResearch/hermes-agent` 三层冻结提示词与定界记忆、`Oh My OpenAgent` 弱模型护栏与前沿 DAG 思想（SUL-1.0 净室重实现）、`RikkaApps/Shizuku` + 内置 `Termux` 端侧底座，以及 `@xiaoran7/agenthub-remote-core` 跨机工作站生态与 `onekb/OpenUU` 自建双路由远程桌面。
 
-- **当前版本** `v2.9.3` · **开源许可** MIT · **维护者** Tanner
+- **当前版本** `v2.9.5` · **开源许可** MIT · **维护者** Tanner
 - **架构总览**：[docs/00-INDEX.md](docs/00-INDEX.md) · **变更记录**：[CHANGELOG.md](CHANGELOG.md) · **真实待办**：[TODO.md](TODO.md)
 
 ### 会话和更新
+
+- 同一 AgentHub 账号的桌面和手机可同步工作站会话的归档与恢复，包括已关联的桌面本机会话。离线修改在重连后补发。网关需提供 `/v3/remote/archives`，旧网关的归档标记存放在本机。独立设备上的本地对话正文留在原设备。
+- 在"设置 → 对话与交互 → Osmat 上下文"可选择由模型决定压缩时机，或设置 65%、78%、90% 的阈值及最近保留的轮数。输入 `/compact 保留接口约定和测试结果` 可直接保存检查点。点击输入框的上下文用量环，可查看服务商上报的上次运行缓存命中率。
+- Osmat 可把任务交给指定工作站，读取新增答复并接着提问。远程读回需要网关提供 `/v3/remote/sessions/:runner/:hub/replies`。
 
 - 远程队列和会话偏好同步需要支持对应接口的 AgentHub 网关（2.8.77）。网关确认入队后可以关闭客户端，执行仍需要工作站在线。每个会话最多 24 条、合计 16 MiB。审批和失败会暂停后续任务。本机对话需要保持客户端运行。
 - 远程文字草稿默认仅留在本机。在"设置 → 对话与交互 → 对话与发送"开启同步后，文字会保存到已连接的网关，未发送的附件不会上传。关闭同步不会删除已保存的文字。
@@ -34,7 +38,7 @@
 
 ## 核心特性
 
-1. **自适应双态 Harness 与 `quickjs-wasi` 沙箱**：按 `(ModelCapabilityTier x TaskProfile)` 动态切换旗舰 `pi-sovereign`（精简工具 + `context_checkpoint` 自主折叠 + `.d.ts` 压缩 `quickjs-wasi` 64 MiB 沙箱）、弱模型 `omo-guarded`（`LINE#HASH|` 锚点、先读后写锁、3 次熔断、禁轮询、Claim-Receipt 验真）与 `omo-dag`；三层冻结提示词保护前缀 KV-Cache。
+1. **Osmat Agent** 默认由模型选择工作步骤和结束时机。桌面端先提供文件读写、编辑、命令、记忆、上下文与工具搜索，手机端另提供启动应用、读屏和操作。其他工具按需加载，可手动选择 OMO 护栏或 DAG 编排。详见[运行与上下文](docs/03-ADAPTIVE-HARNESS.md)。
 2. **原生 SQLite WAL/FTS5 引擎与 `~/.Osmat` 主目录**：基于 `node:sqlite` 构建 WAL + CJK FTS5 检索、压缩检查点回滚与 Brotli/ETag/304 缓存；自动维护 `~/.Osmat/`（非密 `config.json`、`memory/{MEMORY,USER}.md`、`skills/`）。
 3. **AgentHub 一等主舞台、Magpie 只读看板与 Dovet 互传**：消费 `@xiaoran7/agenthub-remote-core` SSOT 对接远端工作站（含 Windows 内置 Runner、已有外部实例复用、韧性 SSE、跨机审批与洞察）；内置只读 Magpie `:3425` 插件（硬禁 `:3430`）与可选 Dovet Relay v2 工作台。
 4. **双端安全硬围栏与自建双路由远程桌面**：Android 端以 `:4391` `OsmatKeepAliveService` 破除息屏冻结，内置 `37.83 MB` Termux，绑定 StrongBox EC P-256 验签并由 `CashierHardFence` 硬阻断支付/密码页；Windows 端启用 `FloorJobCage` 零孤儿笼、禁控 `KeePassXC`/UAC/`SelfSet`，并按需懒加载 OpenUU 远程桌面（硬禁公共中继与公共 STUN，仅走 Tailnet/公网 443 自建双路由）。
@@ -80,9 +84,9 @@ Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.79 源码](vendo
 | 包名 / 目录 | 运行环境 | 核心职责 |
 | :--- | :--- | :--- |
 | `@osmat/protocol` (`packages/protocol`) | 同构 TS ESM | 零依赖契约：模型分级、Harness、会话树、移动提权、插件与硬件遥测类型 |
-| `@osmat/harness` (`packages/harness`) | 同构 TS ESM | 自适应路由、三层冻结提示词、20 项生产工具、9 项护栏、前沿 DAG 与定界记忆 |
+| `@osmat/harness` (`packages/harness`) | 同构 TS ESM | 模型自主执行、按需工具、记忆、会话检查点与可选 OMO 编排 |
 | `@osmat/mobile-bridge` (`packages/mobile-bridge`) | 同构 TS ESM | Android `Tier 0..4` 选型、`[0, 1]` 快路径归纳、`SkillPiiScrubber` 与 Win32 门禁 |
-| `@osmat/plugins` (`packages/plugins`) | 同构 TS ESM | 三协议 SSE 客户端、Magpie 5 维分级与 `:3425` 只读客户端、Dovet Relay v2 与 JSONC 剪枝 |
+| `@osmat/plugins` (`packages/plugins`) | 同构 TS ESM | 四协议流式客户端、Magpie 5 维分级与 `:3425` 只读客户端、Dovet Relay v2 与 JSONC 剪枝 |
 | `@osmat/server` (`apps/server`) | Node.js 22+ | HTTP/SSE 控制面、SQLite WAL/FTS5、`quickjs-wasi` 沙箱、SSRF 防护、三插件代理与 ACP |
 | `@osmat/web` (`apps/web`) | Web / WebView | React 19 "桂花之色"亚克力工作台、AgentHub 主舞台、LaTeX 流式缓存与 OpenUU 远控台 |
 | `apps/desktop-win` | Windows x64 | Rust + Tauri v2 无边框托盘壳 `osmat-desktop`（按需释放 WebView2）与 `osmat-win-driver` |

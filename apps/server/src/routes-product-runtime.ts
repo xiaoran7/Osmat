@@ -10,14 +10,14 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
-import { isReasoningEffort } from '@osmat/protocol';
+import { isReasoningEffort, parseContextPolicy } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
   TerminalEngineKind, WireToolSchema,
 } from '@osmat/protocol';
 import {
   analyzeTaskPrompt, buildHarnessToolSchemas, compileThreeTierSystemPrompt,
-  routeTaskAndModel, runAdaptiveAgentLoop,
+  parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
 import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
@@ -213,15 +213,6 @@ export async function handleProductRuntimeRoute(
   if (method === 'POST' && pathname === '/v1/prompt/compile') {
     const body = await readJsonBody(req);
     const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
-    // Fast-path: return session-frozen prompt immediately before spawning git/adb probes or disk reads.
-    if (sessionId && body.invalidate !== true) {
-      const cached = productStore.promptCache.get(sessionId);
-      if (cached) {
-        sendJson(res, 200, { ok: true, sessionId, fromCache: true, prompt: cached, ...cached });
-        return true;
-      }
-    }
-
     const settings = productStore.getSettings();
     const existingSession = sessionId ? productStore.getSession(sessionId) : undefined;
 
@@ -508,14 +499,15 @@ export async function handleProductRuntimeRoute(
         ? rawRunKey
         : ((allowStoredKey ? settings.upstreamApiKey : '') || 'magpie-osmat');
 
+      const manual = parseManualCompactSlashCommand(effectivePrompt);
       let effectiveModelId = requestedModelId;
       let preDiscoveredModel: ModelDescriptor | undefined;
-      if (!effectiveModelId) {
+      if (!manual && !effectiveModelId) {
         const discovered = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl);
         preDiscoveredModel = discovered.models[0];
         effectiveModelId = preDiscoveredModel?.id ?? '';
       }
-      if (!effectiveModelId) {
+      if (!manual && !effectiveModelId) {
         writeSse({
           type: 'run_error',
           sessionId: session.sessionId,
@@ -530,7 +522,7 @@ export async function handleProductRuntimeRoute(
           ? Promise.resolve(preDiscoveredModel)
           : resolveModelDescriptor({
               requestedModelId: effectiveModelId, store, upstreamBaseUrl: endpointBase, upstreamApiKey: apiKey,
-              probeLiveMagpie: Boolean(options.magpieUrl || body.upstreamBaseUrl || settings.upstreamBaseUrl),
+              probeLiveMagpie: !manual && Boolean(options.magpieUrl || body.upstreamBaseUrl || settings.upstreamBaseUrl),
               fetchImpl: options.fetchImpl,
             }),
         probeHostCapabilities(options, effectiveWsRoot),
@@ -673,7 +665,7 @@ export async function handleProductRuntimeRoute(
         body.disableApprovals !== true &&
         (effectivePermissionPolicy === 'strict' || effectivePermissionPolicy === 'auto' || body.enableApprovals === true);
       let availableModels: ModelDescriptor[] | undefined;
-      if (decision.resolvedMode === 'omo-dag') {
+      if (!manual && decision.resolvedMode === 'omo-dag') {
         const discovered = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl).catch(() => null);
         availableModels = discovered && discovered.models.length > 0 ? discovered.models : getBuiltinModelCatalog(effectiveDiy.tierOverrides);
       }
@@ -684,7 +676,7 @@ export async function handleProductRuntimeRoute(
 
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
-        strengthProfile, tieredTools: useTieredTools,
+        strengthProfile, tieredTools: useTieredTools, contextPolicy: parseContextPolicy(body.contextPolicy),
         permissionPolicy: effectivePermissionPolicy,
         sessionAllowedTools: session.allowedTools,
         onAllowToolInSession: (toolName) => { productStore.allowToolInSession(session!.sessionId, toolName); },

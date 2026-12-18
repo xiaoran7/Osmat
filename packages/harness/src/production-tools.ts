@@ -382,7 +382,7 @@ export async function dispatchExtendedProductionTool(params: {
   if (call.name === 'termux_exec') {
     const command = String(input.command ?? '');
     const sleepCheck = checkNoSleepPollingCommand(command);
-    if (!sleepCheck.allowed) {
+    if (decision.enabledGuards.includes('no-sleep-polling-guard') && !sleepCheck.allowed) {
       return {
         toolStatus: 'blocked',
         isError: true,
@@ -629,7 +629,12 @@ export async function dispatchExtendedProductionTool(params: {
       oldText: typeof input.oldText === 'string' ? input.oldText : undefined,
     });
     if (res.ok && action !== 'read') hostHandlers?.onMemoryMutated?.(res.state);
-    return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
+    const { state, entries, ...receipt } = res;
+    const query = String(input.query ?? '').toLowerCase().trim();
+    const result = action === 'read'
+      ? { ...receipt, entries: query ? entries.filter(text => text.toLowerCase().includes(query)) : entries }
+      : receipt;
+    return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(result) };
   }
 
   if (call.name === 'skill_view') {

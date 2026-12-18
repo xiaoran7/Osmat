@@ -1,16 +1,10 @@
 import type {
-  CompiledSystemPrompt,
-  CompactionPayload,
-  DeclarativeMemoryState,
   DeclarativeMemoryStorePort,
   ExtendedHostToolHandlers,
   HarnessDecision,
   LiveAgentLoopOptions,
-  ModelDescriptor,
   PermissionPolicy,
-  PromptCachePort,
   SessionTreeEntry,
-  SkillDocument,
   SkillsRegistryPort,
   TodoChecklistItem,
   WireConversationMessage,
@@ -19,27 +13,20 @@ import type {
   WorkspaceOperations,
 } from '@osmat/protocol';
 import {
-  buildStructuredCompactionSummary,
-  estimateTranscriptTokens,
   evaluateToolApprovalRequirement,
-  findFirstKeptEntryId,
-  isCachedPromptStillValid,
   resolveEffectiveLeafId,
-  runCompressionCommitFence,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
 import { buildHarnessToolSchemas, dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';
-import { buildPiSystemDelta, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
+import { buildPiSystemDelta, projectSessionBranch, sessionBranch } from './pi-sovereign.js';
 import { buildToolSearchSchema } from './production-tool-schemas.js';
-import { compileThreeTierSystemPrompt } from './system-prompt-engine.js';
 
 /**
  * Osmat Agent Loop Turn Helpers (`agent-loop-turn-helpers.ts`).
  * Extracted from `agent-loop.ts` for strict single-file hygiene:
  * - Concurrent read-only tool prefetch segment planner
  * - Post-turn completion guards (`claim-receipt-verifier`, `boulder-todo-continuation`)
- * - Compression commit fence tracker & folded context_edit / compaction entry builders
  * Author: Tanner
  */
 
@@ -116,7 +103,7 @@ export function planConcurrentReadonlyPrefetch(params: {
     }
     const candSig = `${cand.name}:${stableJson(cand.input)}`;
     const nextRep = cand.name === simLastName && candSig === simLastSig ? simRepeats + 1 : 1;
-    if (nextRep >= 3) break;
+    if (nextRep >= 3 && params.decision.enabledGuards.includes('repeat-call-circuit-breaker')) break;
     simLastName = cand.name;
     simLastSig = candSig;
     simRepeats = nextRep;
@@ -214,121 +201,6 @@ export function evaluatePostTurnCompletionGuards(params: {
   return false;
 }
 
-export function runFenceAndTrackFoldedMessages(params: {
-  systemBlocks: string[];
-  messages: WireConversationMessage[];
-  summary: string;
-  signal?: AbortSignal;
-  preserveRecentMessages?: number;
-  aggressive?: boolean;
-}): { committed: boolean; tokensBefore: number; tokensAfter: number; foldedToolCallIds: string[] } {
-  const beforeContents = new Map<string, string>();
-  for (const m of params.messages) {
-    if (m.role === 'tool_result') beforeContents.set(m.toolCallId, m.content);
-  }
-  const fence = runCompressionCommitFence({
-    systemBlocks: params.systemBlocks,
-    messages: params.messages,
-    summary: params.summary,
-    signal: params.signal,
-    preserveRecentMessages: params.preserveRecentMessages ?? 0,
-    aggressive: params.aggressive,
-  });
-  const foldedToolCallIds: string[] = [];
-  if (fence.committed) {
-    for (const m of params.messages) {
-      if (m.role === 'tool_result' && beforeContents.get(m.toolCallId) !== m.content) {
-        foldedToolCallIds.push(m.toolCallId);
-      }
-    }
-  }
-  return {
-    committed: fence.committed,
-    tokensBefore: fence.tokensBefore,
-    tokensAfter: fence.tokensAfter,
-    foldedToolCallIds,
-  };
-}
-
-function appendFoldedContextEditEntries(params: {
-  foldedToolCallIds?: string[];
-  entries: SessionTreeEntry[];
-  summary: string;
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-}): void {
-  if (!params.foldedToolCallIds || params.foldedToolCallIds.length === 0) return;
-  const shortFoldSummary = `[Folded by context_checkpoint: ${params.summary.slice(0, 140)}]`;
-  const foldedSet = new Set(params.foldedToolCallIds);
-  for (const existing of params.entries) {
-    if (existing.kind === 'tool_result' && existing.toolCallId && foldedSet.has(existing.toolCallId)) {
-      const prevTok = existing.tokenEstimate ?? estimateEntryTokens(existing);
-      params.appendEntry({
-        kind: 'context_edit',
-        title: `Folded ${existing.toolName ?? 'tool_result'}`,
-        contextEdit: {
-          targetEntryId: existing.id,
-          action: 'fold',
-          foldedSummary: shortFoldSummary,
-          savedTokens: Math.max(0, prevTok - 32),
-        },
-        tokenEstimate: 0,
-      });
-    }
-  }
-}
-
-export function appendCompactionRecordEntries(params: {
-  trigger: CompactionPayload['trigger'];
-  summary: string;
-  goal: string;
-  action: 'fold_outputs' | 'handoff_phase';
-  nextSteps: string[];
-  firstKeptEntryId: string | null;
-  tokensBefore: number;
-  tokensAfter: number;
-  foldedToolCallIds?: string[];
-  entries: SessionTreeEntry[];
-  readFilesSet: Set<string>;
-  workspaceFilesModified: string[];
-  todos: TodoChecklistItem[];
-  enabledGuards: readonly string[];
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-}): string {
-  const richSummary = buildStructuredCompactionSummary({
-    goal: params.goal,
-    readFiles: params.readFilesSet,
-    modifiedFiles: params.workspaceFilesModified,
-    todos: params.todos,
-    customSummary: params.summary,
-  });
-  appendFoldedContextEditEntries({
-    foldedToolCallIds: params.foldedToolCallIds,
-    entries: params.entries,
-    summary: params.summary,
-    appendEntry: params.appendEntry,
-  });
-  params.appendEntry({
-    kind: 'compaction',
-    title: `Context Checkpoint (${params.tokensBefore} -> ${params.tokensAfter} tokens)`,
-    content: richSummary,
-    compaction: {
-      trigger: params.trigger,
-      goal: params.goal,
-      constraints: [...params.enabledGuards],
-      done: [params.summary],
-      inProgress: params.action === 'handoff_phase' ? ['Phase handoff'] : [],
-      keyDecisions: [`action=${params.action}`],
-      nextSteps: params.nextSteps,
-      readFiles: Array.from(params.readFilesSet),
-      modifiedFiles: [...params.workspaceFilesModified],
-      tokensBefore: params.tokensBefore,
-      tokensAfter: params.tokensAfter,
-      firstKeptEntryId: params.firstKeptEntryId,
-    },
-  });
-  return richSummary;
-}
-
 export function initializeLoopToolSurface(params: {
   options: LiveAgentLoopOptions;
   decision: HarnessDecision;
@@ -344,18 +216,12 @@ export function initializeLoopToolSurface(params: {
   hasCatchAllExtraExecutor: boolean;
 } {
   const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
-  const baseTools = options.tieredTools || subagentDepth > 0
-    ? buildHarnessToolSchemas(decision, {
-        tiered: Boolean(options.tieredTools),
-        surface,
-        adbConnected,
-        subagentDepth,
-        readonlyOnly: readonlySubagent,
-      })
-    : buildHarnessToolSchemas(decision);
-
-  const rawFullSurfaceTools = options.tieredTools && !readonlySubagent
-    ? buildHarnessToolSchemas(decision, { tiered: false, surface, adbConnected, subagentDepth, readonlyOnly: false })
+  const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
+  const baseTools = buildHarnessToolSchemas(decision, {
+    tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
+  });
+  const rawFullSurfaceTools = tiered && !readonlySubagent
+    ? buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth })
     : [];
   const fullSurfaceTools = surface === 'android'
     ? rawFullSurfaceTools.filter((s) => s.name !== 'desktop_inspect' && s.name !== 'desktop_act')
@@ -363,63 +229,43 @@ export function initializeLoopToolSurface(params: {
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => !baseTools.some((bt) => bt.name === s.name),
   );
+  const builtInNames = new Set([...baseTools, ...deferredToolPool].map(tool => tool.name));
   const extraFiltered = options.extraTools?.length && !readonlySubagent
-    ? options.extraTools.filter((et) => !baseTools.some((bt) => bt.name === et.name))
+    ? options.extraTools.filter(tool => !builtInNames.has(tool.name))
     : [];
-  const activeTools: WireToolSchema[] = [...baseTools, ...extraFiltered];
+  const activeTools: WireToolSchema[] = [...baseTools];
+  if (tiered && decision.resolvedMode === 'pi-sovereign') deferredToolPool.push(...extraFiltered);
+  else activeTools.push(...extraFiltered);
   if (deferredToolPool.length > 0 && !activeTools.some((t) => t.name === 'tool_search')) {
     activeTools.push(buildToolSearchSchema());
   }
   const toolSchemaMap = new Map<string, WireToolSchema>(activeTools.map((t) => [t.name, t]));
-  const extraToolNames = new Set((options.extraTools ?? []).map((t) => t.name));
-  const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && extraToolNames.size === 0 && !readonlySubagent);
-  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor };
-}
-
-export function resolveLoopSystemPromptWithCache(params: {
-  promptCache: PromptCachePort;
-  sessionId: string;
-  model: ModelDescriptor;
-  decision: HarnessDecision;
-  options: LiveAgentLoopOptions;
-  workspaceRoot: string;
-  activeToolNames: string[];
-  memoryStore: DeclarativeMemoryStorePort;
-  skillsRegistry: SkillsRegistryPort;
-  frozenMemory?: DeclarativeMemoryState;
-  frozenSkills?: SkillDocument[];
-}): { compiled: CompiledSystemPrompt; fromCache: boolean } {
-  const { promptCache, sessionId, model, decision, options, workspaceRoot, activeToolNames, memoryStore, skillsRegistry, frozenMemory, frozenSkills } = params;
-  const cached = promptCache.get(sessionId);
-  if (
-    isCachedPromptStillValid({
-      cached,
-      model,
-      decision,
-      strengthProfile: options.strengthProfile,
-      workspaceRoot,
-      toolSig: activeToolNames.join(','),
-      startInstruction: options.startInstruction,
-    })
-  ) {
-    return { compiled: cached!, fromCache: true };
+  // The session cache can point at a sibling branch. Replay the actual discoveries, even before a checkpoint.
+  if (options.priorEntries?.length && deferredToolPool.length && decision.resolvedMode === 'pi-sovereign') {
+    const available = new Map(deferredToolPool.map(tool => [tool.name, tool]));
+    const restore = (name: string) => {
+      const schema = available.get(name);
+      if (!schema || toolSchemaMap.has(name)) return;
+      activeTools.push(schema);
+      toolSchemaMap.set(name, schema);
+    };
+    const leaf = resolveEffectiveLeafId(options.priorEntries, options.activeLeafId);
+    for (const entry of sessionBranch(options.priorEntries, leaf)) {
+      if (entry.kind !== 'tool_result' || entry.harnessMode !== 'pi-sovereign' || !entry.toolName || entry.toolStatus === 'blocked') continue;
+      if (entry.toolName !== 'tool_search') {
+        restore(entry.toolName);
+        continue;
+      }
+      if (entry.isError || !entry.content) continue;
+      try {
+        const result = JSON.parse(entry.content);
+        if (Array.isArray(result?.activated)) for (const tool of result.activated) restore(tool?.name);
+      } catch { /* A truncated result cannot establish which tools were found. */ }
+    }
   }
-  const compiled = compileThreeTierSystemPrompt({
-    model,
-    decision,
-    diy: options.diy,
-    strengthProfile: options.strengthProfile,
-    capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot },
-    agentsMdContent: options.agentsMdContent,
-    skills: frozenSkills ?? skillsRegistry.list(),
-    memory: frozenMemory ?? memoryStore.getState(),
-    startInstruction: options.startInstruction,
-    activeToolNames,
-    conversationDate: options.conversationDate,
-    previousStablePrefixHash: promptCache.getLastPrefixHash?.(sessionId),
-  });
-  promptCache.set(sessionId, compiled);
-  return { compiled, fromCache: false };
+  const extraToolNames = new Set(extraFiltered.map(t => t.name));
+  const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !readonlySubagent);
+  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor };
 }
 
 export function executeProgressiveToolSearch(params: {
@@ -457,72 +303,6 @@ export function executeProgressiveToolSearch(params: {
     activated: matched.map((s) => ({ name: s.name, description: s.description.slice(0, 140) })),
     remainingDeferred: deferredToolPool.filter((s) => !toolSchemaMap.has(s.name)).map((s) => s.name),
   });
-}
-
-export function maybeApplyContextWatermarkCompaction(params: {
-  compactedThisTurn: boolean;
-  preemptiveFoldDone: boolean;
-  decision: HarnessDecision;
-  activeModel: ModelDescriptor;
-  compactionThresholdPct: number;
-  systemBlocks: string[];
-  messages: WireConversationMessage[];
-  entries: SessionTreeEntry[];
-  activeLeafId: string | null;
-  prompt: string;
-  keepRecentTokens: number;
-  currentTurnProtectedCount: number;
-  signal?: AbortSignal;
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-  performCompaction: (p: {
-    trigger: CompactionPayload['trigger'];
-    summary: string;
-    goal: string;
-    action: 'fold_outputs' | 'handoff_phase';
-    nextSteps: string[];
-    firstKeptEntryId: string | null;
-    preserveRecentMessages?: number;
-    aggressive?: boolean;
-  }) => void;
-}): boolean {
-  if (params.compactedThisTurn) return params.preemptiveFoldDone;
-  const estTokens = estimateTranscriptTokens(params.systemBlocks, params.messages);
-  const hardPct = Math.max(10, Math.min(100, params.compactionThresholdPct || 78));
-  const thresholdTokens = Math.floor(params.activeModel.contextWindow * (hardPct / 100));
-  const softWatermarkTokens = Math.floor(params.activeModel.contextWindow * Math.min(0.65, (hardPct - 10) / 100));
-
-  if (thresholdTokens > 0 && estTokens > thresholdTokens) {
-    params.performCompaction({
-      trigger: 'threshold-78pct',
-      summary: 'Auto-compacted verbose older tool outputs exceeding context threshold',
-      goal: params.prompt,
-      action: 'fold_outputs',
-      nextSteps: [],
-      firstKeptEntryId: findFirstKeptEntryId(params.entries, 2, params.keepRecentTokens, params.activeLeafId),
-      preserveRecentMessages: Math.max(6, params.currentTurnProtectedCount),
-    });
-    return params.preemptiveFoldDone;
-  }
-  if (!params.preemptiveFoldDone && params.decision.selfCompactionEnabled && softWatermarkTokens > 0 && estTokens > softWatermarkTokens) {
-    const softSummary = 'Preemptive 65% soft fold of older verbose tool outputs';
-    const softFence = runFenceAndTrackFoldedMessages({
-      systemBlocks: params.systemBlocks,
-      messages: params.messages,
-      summary: softSummary,
-      signal: params.signal,
-      preserveRecentMessages: Math.max(8, params.currentTurnProtectedCount),
-    });
-    if (softFence.committed && softFence.foldedToolCallIds.length > 0) {
-      appendFoldedContextEditEntries({
-        foldedToolCallIds: softFence.foldedToolCallIds,
-        entries: params.entries,
-        summary: softSummary,
-        appendEntry: params.appendEntry,
-      });
-    }
-    return true;
-  }
-  return params.preemptiveFoldDone;
 }
 
 export function maybeAutoActivateDeferredTool(params: {
@@ -592,55 +372,6 @@ export async function enforcePreToolApprovalGate(params: {
   return 'proceed';
 }
 
-export function executeContextCheckpointToolCall(params: {
-  call: WireToolCall;
-  callIdx: number;
-  prompt: string;
-  entries: SessionTreeEntry[];
-  activeLeafId: string | null;
-  messages: WireConversationMessage[];
-  keepRecentTokens: number;
-  runFenceAndTrackFolded: (p: { summary: string; preserveRecentMessages?: number }) => {
-    committed: boolean; tokensBefore: number; tokensAfter: number; foldedToolCallIds: string[];
-  };
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-  recordCompactionEntries: (p: {
-    trigger: CompactionPayload['trigger']; summary: string; goal: string; action: 'fold_outputs' | 'handoff_phase';
-    nextSteps: string[]; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; foldedToolCallIds?: string[];
-  }) => void;
-  emitToolEnd: (call: WireToolCall, status: 'completed' | 'blocked', isError: boolean, content: string) => void;
-}): boolean {
-  const { call, callIdx, prompt, entries, activeLeafId, messages, keepRecentTokens } = params;
-  const action = call.input.action === 'handoff_phase' ? 'handoff_phase' : 'fold_outputs';
-  const summary = typeof call.input.summary === 'string' && call.input.summary.trim() ? call.input.summary.trim() : 'Milestone context compacted';
-  const goal = typeof call.input.goal === 'string' && call.input.goal.trim() ? call.input.goal.trim() : prompt;
-  const nextSteps = Array.isArray(call.input.nextSteps) ? call.input.nextSteps.map((s) => String(s)) : [];
-  const fenced = params.runFenceAndTrackFolded({ summary, preserveRecentMessages: callIdx > 0 ? callIdx + 1 : 0 });
-  const cpPayload = JSON.stringify({
-    ok: fenced.committed, compacted: fenced.committed, tokensBefore: fenced.tokensBefore, tokensAfter: fenced.tokensAfter,
-  });
-  const callEntry = params.appendEntry({
-    kind: 'tool_call', title: `Context Checkpoint (${action})`, toolCallId: call.id,
-    toolName: 'context_checkpoint', toolInput: call.input, toolStatus: fenced.committed ? 'completed' : 'blocked',
-  });
-  params.appendEntry({
-    kind: 'tool_result',
-    title: fenced.committed ? 'Context compacted' : 'Context compaction aborted by signal fence',
-    toolCallId: call.id, toolName: 'context_checkpoint',
-    toolStatus: fenced.committed ? 'completed' : 'blocked', content: cpPayload,
-  });
-  messages.push({ role: 'tool_result', toolCallId: call.id, toolName: 'context_checkpoint', content: cpPayload, isError: false });
-  if (fenced.committed) {
-    params.recordCompactionEntries({
-      trigger: 'model-self-checkpoint', summary, goal, action, nextSteps,
-      firstKeptEntryId: findFirstKeptEntryId(entries, 2, keepRecentTokens, activeLeafId) ?? callEntry.id,
-      tokensBefore: fenced.tokensBefore, tokensAfter: fenced.tokensAfter, foldedToolCallIds: fenced.foldedToolCallIds,
-    });
-  }
-  params.emitToolEnd(call, fenced.committed ? 'completed' : 'blocked', false, cpPayload);
-  return fenced.committed;
-}
-
 export async function executeExtraToolSafely(params: {
   call: WireToolCall;
   executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']>;
@@ -665,56 +396,6 @@ export async function executeExtraToolSafely(params: {
     params.emitToolEnd(params.call, 'failed', true, errText);
     return false;
   }
-}
-
-export function runManualCompactShortcut(params: {
-  prompt: string;
-  subagentDepth: number;
-  entries: SessionTreeEntry[];
-  activeLeafId: string | null;
-  keepRecentTokens: number;
-  sessionId: string;
-  resolvedModel: string;
-  totalUsage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
-  performCompaction: (p: {
-    trigger: CompactionPayload['trigger']; summary: string; goal: string; action: 'fold_outputs' | 'handoff_phase';
-    nextSteps: string[]; firstKeptEntryId: string | null; preserveRecentMessages?: number; aggressive?: boolean;
-  }) => { committed: boolean; tokensBefore: number; tokensAfter: number };
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-  onLoopEvent?: LiveAgentLoopOptions['onLoopEvent'];
-  focus: string;
-}): void {
-  const touchedFiles = Array.from(
-    new Set(
-      params.entries
-        .filter((e) => e.kind === 'tool_call' && (e.toolName === 'write_file' || e.toolName === 'edit_file' || e.toolName === 'delete_file'))
-        .map((e) => (typeof e.toolInput?.path === 'string' ? e.toolInput.path.trim() : ''))
-        .filter(Boolean),
-    ),
-  ).slice(-12);
-  const fileNote = touchedFiles.length > 0 ? ` | Modified files: ${touchedFiles.join(', ')}` : '';
-  const focusText = `${params.focus || 'Manual /compact context compaction'}${fileNote}`;
-  const cp = params.performCompaction({
-    trigger: 'manual',
-    summary: focusText,
-    goal: params.focus || 'Preserve essential decisions, file state, and next steps',
-    action: 'handoff_phase',
-    nextSteps: params.focus ? [params.focus] : [],
-    firstKeptEntryId: findFirstKeptEntryId(params.entries, 2, params.keepRecentTokens, params.activeLeafId),
-    preserveRecentMessages: 2,
-    aggressive: true,
-  });
-  const reply = cp.committed
-    ? `已完成手动上下文压缩（${cp.tokensBefore} -> ${cp.tokensAfter} tokens）${params.focus ? `，保留聚焦指令：${params.focus}` : ''}。`
-    : '上下文压缩未提交（请求已中止）。';
-  params.appendEntry({ kind: 'assistant', title: 'Manual Compaction', content: reply });
-  params.onLoopEvent?.({
-    type: 'run_done',
-    sessionId: params.sessionId,
-    turnsExecuted: 0,
-    resolvedModel: params.resolvedModel,
-    usage: params.totalUsage,
-  });
 }
 
 export async function handlePostToolApprovalPause(params: {

@@ -209,11 +209,15 @@ function createTurnCollector(ctx: SseParserContext) {
       state.toolCalls.push(call);
       ctx.onEvent?.({ type: 'tool_call_ready', call });
     },
-    updateUsage(inp?: unknown, out?: unknown, read?: unknown, write?: unknown): void {
+    updateUsage(inp?: unknown, out?: unknown, read?: unknown, write?: unknown, separateCache = false): void {
       if (typeof inp === 'number') state.usage.inputTokens = inp;
       if (typeof out === 'number') state.usage.outputTokens = out;
       if (typeof read === 'number') state.usage.cacheReadTokens = read;
       if (typeof write === 'number') state.usage.cacheWriteTokens = write;
+      if (typeof read === 'number' || state.usage.cacheInputTokens !== undefined) {
+        const { inputTokens, cacheReadTokens, cacheWriteTokens } = state.usage;
+        state.usage.cacheInputTokens = inputTokens + (separateCache ? cacheReadTokens + cacheWriteTokens : 0);
+      }
       ctx.onEvent?.({ type: 'usage', usage: { ...state.usage } });
     },
     setStop(reason: WireStopReason): void {
@@ -253,7 +257,7 @@ export async function parseAnthropicMessagesSse(
 
   const applyUsage = (rawUsage: unknown): void => {
     const u = asRecord(rawUsage);
-    if (u) col.updateUsage(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens);
+    if (u) col.updateUsage(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, true);
   };
 
   let sawMessageStart = false;
@@ -479,7 +483,10 @@ export async function parseOpenAiResponsesSse(
         }
       }
       const u = asRecord(resp.usage);
-      if (u) col.updateUsage(u.input_tokens, u.output_tokens, asRecord(u.input_tokens_details)?.cached_tokens);
+      if (u) {
+        const details = asRecord(u.input_tokens_details);
+        col.updateUsage(u.input_tokens, u.output_tokens, details?.cached_tokens, details?.cache_write_tokens);
+      }
       const status = nonEmptyStr(resp.status, ev === 'response.incomplete' ? 'incomplete' : 'completed');
       col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
     } else if (ev === 'response.created' || ev === 'response.in_progress') {
@@ -591,7 +598,12 @@ export async function parseOpenAiCompletionsSse(
     }
 
     const u = asRecord(payload.usage);
-    if (u) col.updateUsage(u.prompt_tokens, u.completion_tokens, asRecord(u.prompt_tokens_details)?.cached_tokens);
+    if (u) {
+      const hit = asRecord(u.prompt_tokens_details)?.cached_tokens ?? u.prompt_cache_hit_tokens;
+      const total = u.prompt_tokens ?? (typeof hit === 'number' && typeof u.prompt_cache_miss_tokens === 'number'
+        ? hit + u.prompt_cache_miss_tokens : undefined);
+      col.updateUsage(total, u.completion_tokens, hit);
+    }
   }, signal, idleTimeoutMs);
 
   if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {

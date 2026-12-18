@@ -51,10 +51,6 @@
   .remote-welcome-chip:nth-child(4) { animation-delay: 125ms; }
   .remote-welcome-chip:hover { transform: translate3d(0, -2px, 0); }
 
-  .remote-message:not(.is-settled-turn) {
-    animation: osmat-spring-rise 240ms var(--ease-out) both;
-  }
-
   .remote-send-btn,
   .remote-icon-btn,
   .header-action-pill,
