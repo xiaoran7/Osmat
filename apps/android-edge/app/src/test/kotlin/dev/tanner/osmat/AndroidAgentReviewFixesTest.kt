@@ -51,6 +51,16 @@ class AndroidAgentReviewFixesTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun geminiKeepsTheFullGatewayModelId() {
+        fun url(modelId: String) = PhoneWireGeminiAndPayloads.resolveTargetUrl(
+            "https://gateway.example", PhoneDirectWireClient.WireProtocol.GEMINI, modelId,
+        )
+        assertEquals("https://gateway.example/v1beta/models/cloud%2Fgroup%2Fmodel%20a:streamGenerateContent?alt=sse", url("cloud/group/model a"))
+        assertEquals(url("gemini-2.5-pro"), url("google/models/gemini-2.5-pro"))
+        assertEquals(url("gemini-2.5-pro"), url("models/gemini-2.5-pro"))
+    }
+
+    @Test
     fun openAiReasoningGatingAndClaude5Gemini4ThinkingBudget() {
         assertFalse(PhoneWireGeminiAndPayloads.supportsOpenAiReasoningContent("google/gemini-2.5-pro", "http://127.0.0.1:3425"))
         assertFalse(PhoneWireGeminiAndPayloads.supportsOpenAiReasoningContent("gemini-2.5-flash", "http://127.0.0.1:3425"))

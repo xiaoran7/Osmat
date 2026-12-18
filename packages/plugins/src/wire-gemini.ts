@@ -15,15 +15,6 @@ import {
 
 let globalGeminiCallSeq = 0;
 
-function stripProviderPrefix(modelId: string): string {
-  let clean = modelId.trim().replace(/^models\//i, '');
-  const idx = clean.indexOf('/');
-  if (idx !== -1) {
-    clean = clean.slice(idx + 1).trim();
-  }
-  return clean.replace(/^models\//i, '').trim();
-}
-
 export function resolveGeminiStreamUrl(endpointBase: string, modelId: string): string {
   const cleanBase = endpointBase
     .trim()
@@ -31,8 +22,9 @@ export function resolveGeminiStreamUrl(endpointBase: string, modelId: string): s
     .replace(/\/v1beta$/i, '')
     .replace(/\/v1$/i, '')
     .replace(/\/+$/, '');
-  const bareModel = encodeURIComponent(stripProviderPrefix(modelId) || modelId);
-  return `${cleanBase}/v1beta/models/${bareModel}:streamGenerateContent?alt=sse`;
+  // Only remove Gemini aliases. The full gateway route is a single model ID.
+  const name = modelId.trim().replace(/^(?:google|gemini)\//i, '').replace(/^models\//i, '');
+  return `${cleanBase}/v1beta/models/${encodeURIComponent(name)}:streamGenerateContent?alt=sse`;
 }
 
 function sanitizeSchemaForGemini(schema: unknown): unknown {

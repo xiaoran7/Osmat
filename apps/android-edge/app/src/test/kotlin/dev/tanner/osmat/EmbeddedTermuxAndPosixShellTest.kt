@@ -107,6 +107,38 @@ class EmbeddedTermuxAndPosixShellTest {
     }
 
     @Test
+    fun bootstrapRepairsPackageScriptsOnExtractionAndUpgradeWithoutReinstalling() {
+        val root = Files.createTempDirectory("osmat-pkg-").toFile()
+        try {
+            val files = File(root, "files")
+            val legacy = "#!/bin/sh\nsource /data/data/com.termux/files/usr/bin/termux-setup-package-manager\n" +
+                "cache=/data/data/com.termux/cache/apt/archives\n"
+            val zip = buildZip(mapOf("bin/bash" to "#!/bin/sh\n", "bin/pkg" to legacy, "bin/termux-change-repo" to legacy))
+            val installer = EmbeddedTermuxBootstrap(files, "aarch64") { name ->
+                if (name.endsWith(".zip")) ByteArrayInputStream(zip) else null
+            }
+            assertTrue(installer.ensureInstalled().ready)
+            val pkg = File(files, "usr/bin/pkg")
+            val fixed = pkg.readText()
+            assertTrue(fixed.contains(File(files, "usr").absolutePath + "/bin/termux-setup-package-manager"))
+            assertTrue(fixed.contains(File(root, "cache").absolutePath + "/apt/archives"))
+            assertEquals(fixed, File(files, "usr/bin/termux-change-repo").readText())
+
+            pkg.writeText(legacy + "# local edit\n")
+            val upgrade = EmbeddedTermuxBootstrap(files, "aarch64") { error("Must preserve installed prefix") }
+            assertTrue(upgrade.ensureInstalledAsync().ready)
+            assertEquals(fixed + "# local edit\n", pkg.readText())
+            assertTrue(pkg.canExecute())
+            val custom = "#!/bin/sh\necho custom\n"
+            pkg.writeText(custom)
+            upgrade.ensureInstalled()
+            assertEquals(custom, pkg.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun bootstrap_confinesSymlinksAndBlocksSingleAndMultiHopEscapes() {
         val tempRoot = Files.createTempDirectory("osmat-confined-sym-").toFile()
         try {

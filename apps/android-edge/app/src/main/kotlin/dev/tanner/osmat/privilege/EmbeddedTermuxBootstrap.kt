@@ -10,11 +10,13 @@ import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -110,7 +112,7 @@ class EmbeddedTermuxBootstrap(
                 prefixPath = prefixDir.absolutePath,
                 homePath = homeDir.absolutePath,
                 bashPath = shell.absolutePath,
-                lastError = null,
+                lastError = lastErrorMessage,
             )
         }
         val state = when {
@@ -136,10 +138,7 @@ class EmbeddedTermuxBootstrap(
      * Immediately returns `READY`, `BOOTSTRAP_ARCHIVE_MISSING`, or `INSTALLING` (`status = "installing"`).
      */
     fun ensureInstalledAsync(): BootstrapStatus {
-        if (isInstalled()) {
-            ensureHomeAndTmp()
-            return status()
-        }
+        if (isInstalled()) return prepareInstalledPrefix()
         if (!hasBundledArchive()) {
             return status()
         }
@@ -177,10 +176,7 @@ class EmbeddedTermuxBootstrap(
      * verifying `SHA256SUMS` and confining all `SYMLINKS.txt` link paths and targets inside staging.
      */
     fun ensureInstalled(): BootstrapStatus = synchronized(installLock) {
-        if (isInstalled()) {
-            ensureHomeAndTmp()
-            return@synchronized status()
-        }
+        if (isInstalled()) return@synchronized prepareInstalledPrefix()
 
         val stream = archiveStreamProvider(expectedArchiveName)
         if (stream == null) {
@@ -298,6 +294,7 @@ class EmbeddedTermuxBootstrap(
                 createdSymlinkPaths.add(linkPath)
             }
 
+            repairPackageScripts(stagingDir)
             if (prefixDir.exists()) prefixDir.deleteRecursively()
             if (!stagingDir.renameTo(prefixDir)) {
                 throw IllegalStateException("Failed to atomically move ${stagingDir.absolutePath} -> ${prefixDir.absolutePath}")
@@ -310,6 +307,39 @@ class EmbeddedTermuxBootstrap(
             lastErrorMessage = "Termux bootstrap extraction failed: ${e.message ?: e::class.java.simpleName}"
         }
         return@synchronized status()
+    }
+
+    private fun prepareInstalledPrefix(): BootstrapStatus {
+        ensureHomeAndTmp()
+        lastErrorMessage = try {
+            repairPackageScripts(prefixDir)
+            null
+        } catch (e: IOException) {
+            "Termux package script update failed: ${e.message}"
+        }
+        return status()
+    }
+
+    // termux-tools can ship the stock app paths even when the binaries use our prefix.
+    private fun repairPackageScripts(root: File) {
+        val bin = File(root.canonicalFile, "bin")
+        for (name in listOf("pkg", "termux-change-repo")) {
+            val script = File(bin, name)
+            if (!script.isFile || script.canonicalFile != script) continue
+            val text = script.readText()
+            if (!text.startsWith("#!")) continue
+            val updated = text.replace("/data/data/com.termux/files/usr/", prefixDir.absolutePath + "/")
+                .replace("/data/data/com.termux/cache/", File(filesRoot.parentFile, "cache").absolutePath + "/")
+            if (updated == text) continue
+            val temp = File.createTempFile(name, ".tmp", bin)
+            try {
+                temp.writeText(updated)
+                applyExecutablePermissions(temp)
+                Files.move(temp.toPath(), script.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temp.delete()
+            }
+        }
     }
 
     fun buildEnvironment(existingPath: String? = System.getenv("PATH")): Map<String, String> {

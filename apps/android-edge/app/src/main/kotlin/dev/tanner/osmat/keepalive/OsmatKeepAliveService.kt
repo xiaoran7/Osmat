@@ -84,12 +84,8 @@ class OsmatKeepAliveService : Service() {
         activeInstance = this
         registerNetworkRecoveryCallback()
 
-        // Automatically extract bundled custom-prefix Termux distribution in background on first launch.
-        server.posixShell.termuxBootstrap?.let { bootstrap ->
-            if (!bootstrap.isInstalled() && bootstrap.hasBundledArchive()) {
-                bootstrap.ensureInstalledAsync()
-            }
-        }
+        // Existing installations also need the package scripts checked after an app update.
+        server.posixShell.termuxBootstrap?.ensureInstalledAsync()
     }
 
     fun embeddedTermuxStatus(): EmbeddedTermuxBootstrap.BootstrapStatus? =

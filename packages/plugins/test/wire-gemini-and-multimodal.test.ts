@@ -62,6 +62,16 @@ const OPENAI_MODEL: ModelDescriptor = {
 };
 
 describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropic thinkingBlocks', () => {
+  it('keeps routed model IDs intact and normalizes Gemini model names', () => {
+    const base = 'https://gateway.example/v1beta';
+    expect(resolveGeminiStreamUrl(base, 'cloud/group/model a')).toBe(
+      'https://gateway.example/v1beta/models/cloud%2Fgroup%2Fmodel%20a:streamGenerateContent?alt=sse',
+    );
+    expect(resolveGeminiStreamUrl(base, 'google/models/gemini-2.5-pro')).toBe(
+      resolveGeminiStreamUrl(base, 'gemini-2.5-pro'),
+    );
+  });
+
   it('captures Gemini thoughtSignature on functionCall/thought, detects unexpected EOF, and keeps functionResponse turns pure', async () => {
     expect(resolveGeminiStreamUrl('https://generativelanguage.googleapis.com/v1beta', 'models/gemini-2.5-pro')).toBe(
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse',

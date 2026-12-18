@@ -107,7 +107,8 @@ export function useProductStore(): OsmatProductStore {
   const [selectedWorkspacePath, setSelectedWorkspacePathState] = useState(initialComposer?.workspacePath ?? '');
 
   const [sessions, setSessions] = useState<PersistentChatSession[]>(initialBoot?.sessions ?? []);
-  const [sessionsUnavailable, setSessionsUnavailable] = useState(false);
+  // Until the first live list arrives, cached sessions are for display only.
+  const [sessionsUnavailable, setSessionsUnavailable] = useState<boolean>();
   const [history, setHistory] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');

@@ -29,6 +29,7 @@ internal object PhoneWireGeminiAndPayloads {
     val RETRY_DELAYS_MS: LongArray = longArrayOf(600L, 1500L)
 
     private val CLEAN_BASE_V1BETA_REGEX = Regex("/v1beta$", RegexOption.IGNORE_CASE)
+    private val GEMINI_NAME_PREFIX = Regex("^(?:(?:google|gemini)/)?(?:models/)?", RegexOption.IGNORE_CASE)
     private val CLEAN_BASE_V1_REGEX = Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
     private val ANTHROPIC_THINKING_MODEL_REGEX = Regex("claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])", RegexOption.IGNORE_CASE)
     private val GEMINI_MODEL_REGEX = Regex("(?:^|/)gemini-", RegexOption.IGNORE_CASE)
@@ -51,8 +52,9 @@ internal object PhoneWireGeminiAndPayloads {
         modelId: String,
     ): String {
         if (protocol != PhoneDirectWireClient.WireProtocol.GEMINI) return validatedBaseUrl + protocol.endpointPath
-        val bareModel = stripProviderPrefix(modelId).ifEmpty { modelId.trim() }
-        val encodedModel = URLEncoder.encode(bareModel, "UTF-8").replace("+", "%20")
+        // Keep gateway routes intact, including the first path segment.
+        val name = modelId.trim().replaceFirst(GEMINI_NAME_PREFIX, "")
+        val encodedModel = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
         return "$validatedBaseUrl/v1beta/models/$encodedModel:streamGenerateContent?alt=sse"
     }
 

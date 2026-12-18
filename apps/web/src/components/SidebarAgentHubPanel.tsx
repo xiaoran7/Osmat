@@ -94,8 +94,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn),
   [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn]);
   useEffect(() => {
+    if (store.sessionsUnavailable !== false) return;
     syncMirroredArchives(conversations, archiveStore.archivedKeys, store.archiveSession);
-  }, [conversations, archiveStore.archivedKeys, store.archiveSession]);
+  }, [conversations, archiveStore.archivedKeys, store.archiveSession, store.sessionsUnavailable]);
   const hasSeparateLocal = !localRunner && Boolean(store.sessions?.length);
   const deviceCount = sortedRunners.length + Number(hasSeparateLocal);
   const device = deviceCount > 1 && (sortedRunners.some(runner => runner.id === selectedRunnerId) ||
