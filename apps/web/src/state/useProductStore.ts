@@ -65,7 +65,10 @@ export function useProductStore(): OsmatProductStore {
   const setCheckpointsModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, checkpoints: open })), []);
   const setSettingsOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, settings: open })), []);
   const setLaunchModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, launch: open })), []);
-  const setFindInChatOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, find: open })), []);
+  const setFindInChatOpen = useCallback((open: boolean) => {
+    if (!open) setFindInChatQuery('');
+    setModals(m => m.find === open ? m : { ...m, find: open });
+  }, []);
 
   const setRightSidebarOpen = useCallback((open: boolean) => {
     setRightSidebarOpenState(open);

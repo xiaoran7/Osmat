@@ -41,7 +41,7 @@ export function DovetComposerPicker({
     void dovetPlugin.refreshRoom(room, { silent: true });
   }, [room, dovetPlugin.refreshRoom]);
 
-  const items = [...(dovetPlugin.messagesByRoom[room] ?? [])].slice(-8).reverse();
+  const items = (dovetPlugin.roomPages.get(room)?.items ?? []).slice(-8).reverse();
 
   const handlePick = async (item: DovetMessageItem) => {
     if (item.type === 'text') {

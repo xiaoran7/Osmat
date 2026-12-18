@@ -30,19 +30,29 @@ import {
   uploadDovetFileRemote,
   upsertDovetChannelRemote,
 } from '../lib/dovetPluginClient';
+import { clearScrollPositions, readMessageAnchor, readScrollPosition } from '../utils/experienceContinuity';
 
 const BUILTIN_CHANNELS_FALLBACK: readonly DovetChannelRecord[] = [
   { room: '', title: '设备互传', kind: 'device_pair', subtitle: '手机与电脑实时互传', accent: 'blue', pinned: true, builtin: true },
   { room: 'osmat', title: 'Osmat', kind: 'agent', subtitle: 'Osma 产物交付与素材投喂', accent: 'osmanthus', pinned: true, builtin: true },
 ];
 
+const PAGE_SIZE = 40;
+type RoomPage = { items: DovetMessageItem[]; hasMore: boolean; limit?: number };
+type PendingPage = { room: string; revoked: Set<number> };
+
+function roomKey(config: PublicDovetPluginConfig, room: string) {
+  return `dovet:${JSON.stringify([config.effectiveServerUrl, config.senderId, room])}`;
+}
+
 export interface DovetPluginStore {
   config: PublicDovetPluginConfig;
   channels: DovetChannelRecord[];
   activeRoom: string;
-  messagesByRoom: Record<string, DovetMessageItem[]>;
-  hasMoreByRoom: Record<string, boolean>;
-  unreadByRoom: Record<string, number>;
+  serviceRevision: number;
+  roomScopeKey: string;
+  roomPages: ReadonlyMap<string, RoomPage>;
+  unreadByRoom: ReadonlyMap<string, number>;
   totalUnread: number;
   osmatUnread: number;
   streamState: 'idle' | 'live' | 'poll' | 'reconnecting' | 'error';
@@ -70,14 +80,40 @@ export interface DovetPluginStore {
   markRoomRead: (room: string) => void;
 }
 
-function mergeMessageUnique(list: DovetMessageItem[], incoming: DovetMessageItem): DovetMessageItem[] {
-  const idx = list.findIndex((m) => m.id === incoming.id);
-  if (idx >= 0) {
-    const next = [...list];
-    next[idx] = incoming;
-    return next;
+function orderedMessages(items: DovetMessageItem[]) {
+  return Array.from(new Map(items.map(item => [item.id, item])).values()).sort((a, b) => a.id - b.id);
+}
+
+function trimPage(page: RoomPage, reading: boolean): RoomPage {
+  const limit = page.limit ?? PAGE_SIZE;
+  if (reading || page.items.length <= limit) return page;
+  return { ...page, items: page.items.slice(-limit), hasMore: true };
+}
+
+export function refreshRoomPage(current: RoomPage | undefined, page: RoomPage, before: RoomPage | undefined, reading = false): RoomPage {
+  const fresh = orderedMessages(page.items);
+  if (!current) return trimPage({ ...page, items: fresh }, reading);
+  // Replace the covered range, retaining earlier pages and live changes made during the request.
+  const firstId = fresh[0]?.id;
+  const earlier = page.hasMore && firstId !== undefined && current.items.some(item => item.id === firstId)
+    ? current.items.filter(item => item.id < firstId) : [];
+  const hasMore = earlier.length ? current.hasMore : page.hasMore;
+  const limit = current.limit;
+  if (current === before) {
+    const items = earlier.concat(fresh);
+    const next = hasMore === current.hasMore && items.length === current.items.length &&
+      fresh.every((item, i) => JSON.stringify(item) === JSON.stringify(current.items[earlier.length + i]))
+      ? current : { items, hasMore, limit };
+    return trimPage(next, reading);
   }
-  return [...list, incoming].sort((a, b) => a.id - b.id);
+  const merged = new Map([...earlier, ...fresh].map(item => [item.id, item]));
+  const original = new Map(before?.items.map(item => [item.id, item]));
+  for (const item of current.items) {
+    if (original.get(item.id) !== item) merged.set(item.id, item);
+    original.delete(item.id);
+  }
+  for (const removed of original.keys()) merged.delete(removed);
+  return trimPage({ items: Array.from(merged.values()).sort((a, b) => a.id - b.id), hasMore, limit }, reading);
 }
 
 export function useDovetPluginStore(params: {
@@ -90,9 +126,13 @@ export function useDovetPluginStore(params: {
   const [config, setConfig] = useState<PublicDovetPluginConfig>(DEFAULT_DOVET_PUBLIC_CONFIG);
   const [channels, setChannels] = useState<DovetChannelRecord[]>([...BUILTIN_CHANNELS_FALLBACK]);
   const [activeRoom, setActiveRoom] = useState<string>('osmat');
-  const [messagesByRoom, setMessagesByRoom] = useState<Record<string, DovetMessageItem[]>>({});
-  const [hasMoreByRoom, setHasMoreByRoom] = useState<Record<string, boolean>>({});
-  const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
+  const [roomPages, setRoomPages] = useState(() => new Map<string, RoomPage>());
+  const pendingPages = useRef(new Set<PendingPage>());
+  const serviceRevision = useRef(0);
+  const revision = serviceRevision.current;
+  const pagesRef = useRef(roomPages);
+  pagesRef.current = roomPages;
+  const [unreadByRoom, setUnreadByRoom] = useState(() => new Map<string, number>());
   const [streamState, setStreamState] = useState<'idle' | 'live' | 'poll' | 'reconnecting' | 'error'>('idle');
   const [loadingRoom, setLoadingRoom] = useState<boolean>(false);
   const [sending, setSending] = useState<boolean>(false);
@@ -107,16 +147,35 @@ export function useDovetPluginStore(params: {
   const stageActiveRef = useRef(isDovetStageActive);
   stageActiveRef.current = isDovetStageActive;
   const configRef = useRef(config);
-  configRef.current = config;
+
+  const applyConfig = useCallback((next: PublicDovetPluginConfig, authChanged = false) => {
+    const prev = configRef.current;
+    if (prev.enabled && (!next.enabled || prev.effectiveServerUrl !== next.effectiveServerUrl ||
+      prev.senderId !== next.senderId || prev.hasAuthCode !== next.hasAuthCode ||
+      prev.authCodePreview !== next.authCodePreview || authChanged)) {
+      serviceRevision.current++;
+      pendingPages.current.clear();
+      setRoomPages(new Map());
+      setUnreadByRoom(new Map());
+      setChannels([...BUILTIN_CHANNELS_FALLBACK]);
+      setActiveRoom(next.defaultRoom);
+      setLoadingRoom(false);
+      setSending(false);
+      clearScrollPositions('dovet:');
+    }
+    configRef.current = next;
+    setConfig(next);
+  }, []);
 
   const reloadConfig = useCallback(async () => {
     if (connectionMode === 'browser-local') return;
+    const previous = configRef.current;
     const cfg = await fetchDovetPluginConfig();
-    if (cfg) {
-      setConfig(cfg);
+    if (cfg && previous === configRef.current) {
+      applyConfig(cfg);
       setActiveRoom((prev) => (prev === 'osmat' && cfg.defaultRoom !== undefined ? cfg.defaultRoom : prev));
     }
-  }, [connectionMode]);
+  }, [connectionMode, applyConfig]);
 
   useEffect(() => {
     void reloadConfig();
@@ -124,54 +183,69 @@ export function useDovetPluginStore(params: {
 
   const refreshChannels = useCallback(async () => {
     if (!configRef.current.enabled || connectionMode === 'browser-local') return;
+    const startedAt = serviceRevision.current;
     const res = await fetchDovetChannels();
-    if (res.ok && res.data?.channels) {
+    if (startedAt === serviceRevision.current && res.ok && res.data?.channels) {
       setChannels(res.data.channels);
     }
   }, [connectionMode]);
 
+  // A revoke can arrive before this request's messages have ever entered the cache.
+  const requestPage = useCallback(async (room: string, { beforeId, silent }: { beforeId?: number; silent?: boolean } = {}) => {
+    const request: PendingPage = { room, revoked: new Set() };
+    pendingPages.current.add(request);
+    try {
+      const anchor = beforeId === undefined && !pagesRef.current.has(room)
+        ? readMessageAnchor(roomKey(configRef.current, room)) : undefined;
+      let cursor = beforeId;
+      const items: DovetMessageItem[] = [];
+      for (;;) {
+        const res = await fetchDovetMessages({ room, beforeId: cursor, limit: cursor === undefined ? PAGE_SIZE : 30 });
+        if (!pendingPages.current.has(request)) return;
+        if (!res.ok || !res.data) {
+          if (!silent && res.message) onToastRef.current(res.message);
+          return;
+        }
+        const page = res.data;
+        items.push(...page.items);
+        const first = Math.min(...page.items.map(item => item.id));
+        if (!anchor || !page.hasMore || !page.items.length || first <= anchor.id ||
+          (cursor !== undefined && first >= cursor)) {
+          return { items: items.filter(item => !request.revoked.has(item.id)), hasMore: page.hasMore };
+        }
+        cursor = first;
+      }
+    } finally {
+      pendingPages.current.delete(request);
+    }
+  }, []);
+
   const refreshRoom = useCallback(async (roomOverride?: string, opts?: { silent?: boolean }) => {
     if (!configRef.current.enabled || connectionMode === 'browser-local') return;
     const room = roomOverride ?? activeRoomRef.current;
+    const startedAt = serviceRevision.current;
     if (!opts?.silent) setLoadingRoom(true);
     try {
-      const res = await fetchDovetMessages({ room, limit: 40 });
-      if (res.ok && res.data) {
-        const ordered = [...res.data.items].sort((a, b) => a.id - b.id);
-        setMessagesByRoom((prev) => {
-          const cur = prev[room];
-          if (
-            cur &&
-            cur.length === ordered.length &&
-            cur.every(
-              (m, i) =>
-                m.id === ordered[i]!.id &&
-                m.time === ordered[i]!.time &&
-                m.text === ordered[i]!.text &&
-                m.name === ordered[i]!.name &&
-                m.size === ordered[i]!.size &&
-                m.meta?.summary === ordered[i]!.meta?.summary,
-            )
-          ) {
-            return prev;
-          }
-          return { ...prev, [room]: ordered };
+      const before = pagesRef.current.get(room);
+      const page = await requestPage(room, opts);
+      if (page) {
+        const reading = readScrollPosition(roomKey(configRef.current, room)) !== null;
+        setRoomPages(prev => {
+          const current = prev.get(room);
+          const next = refreshRoomPage(current, page, before, reading);
+          return next === current ? prev : new Map(prev).set(room, next);
         });
-        const nextHasMore = Boolean(res.data?.hasMore);
-        setHasMoreByRoom((prev) => (prev[room] === nextHasMore ? prev : { ...prev, [room]: nextHasMore }));
-      } else if (!opts?.silent && res.message) {
-        onToastRef.current(res.message);
       }
     } finally {
-      if (!opts?.silent) setLoadingRoom(false);
+      if (!opts?.silent && startedAt === serviceRevision.current) setLoadingRoom(false);
     }
-  }, [connectionMode]);
+  }, [connectionMode, requestPage]);
 
   const markRoomRead = useCallback((room: string) => {
     setUnreadByRoom((prev) => {
-      if (!prev[room]) return prev;
-      const next = { ...prev };
-      delete next[room];
+      if (!prev.has(room)) return prev;
+      const next = new Map(prev);
+      next.delete(room);
       return next;
     });
   }, []);
@@ -189,10 +263,21 @@ export function useDovetPluginStore(params: {
       markRoomRead(activeRoomRef.current);
       if (configRef.current.enabled) {
         void refreshChannels();
-        void refreshRoom(activeRoomRef.current, { silent: Boolean(messagesByRoom[activeRoomRef.current]?.length) });
+        void refreshRoom(activeRoomRef.current, { silent: Boolean(pagesRef.current.get(activeRoomRef.current)?.items.length) });
       }
     }
   }, [isDovetStageActive, markRoomRead, refreshChannels, refreshRoom]);
+
+  const removeMessage = useCallback((room: string, id: number) => {
+    for (const request of pendingPages.current) {
+      if (request.room === room) request.revoked.add(id);
+    }
+    setRoomPages(prev => {
+      const page = prev.get(room);
+      if (!page) return prev;
+      return new Map(prev).set(room, { ...page, items: page.items.filter(item => item.id !== id) });
+    });
+  }, []);
 
   // Real-time SSE live stream ONLY when plugin is explicitly enabled
   useEffect(() => {
@@ -219,6 +304,7 @@ export function useDovetPluginStore(params: {
 
     unsubscribe = subscribeDovetLiveStream({
       onEvent: (ev) => {
+        if (streamStopped || revision !== serviceRevision.current) return;
         if (ev.type === 'connected') {
           if (ev.mode === 'ws') {
             setStreamState('live');
@@ -235,13 +321,15 @@ export function useDovetPluginStore(params: {
         }
         if (ev.type === 'receive') {
           const msg = ev.message;
-          setMessagesByRoom((prev) => ({
-            ...prev,
-            [msg.room]: mergeMessageUnique(prev[msg.room] ?? [], msg),
-          }));
+          const reading = readScrollPosition(roomKey(configRef.current, msg.room)) !== null;
+          setRoomPages(prev => {
+            const page = prev.get(msg.room) ?? { items: [], hasMore: true };
+            const items = orderedMessages([...page.items, msg]);
+            return new Map(prev).set(msg.room, trimPage({ ...page, items }, reading));
+          });
           const viewingThisRoom = stageActiveRef.current && activeRoomRef.current === msg.room;
           if (!viewingThisRoom) {
-            setUnreadByRoom((prev) => ({ ...prev, [msg.room]: (prev[msg.room] ?? 0) + 1 }));
+            setUnreadByRoom(prev => new Map(prev).set(msg.room, (prev.get(msg.room) ?? 0) + 1));
           }
           if (msg.room === 'osmat' && msg.sender !== configRef.current.senderId && !viewingThisRoom) {
             onIncomingOsmatRef.current?.(msg);
@@ -249,11 +337,7 @@ export function useDovetPluginStore(params: {
           return;
         }
         if (ev.type === 'revoke') {
-          setMessagesByRoom((prev) => {
-            const list = prev[ev.room];
-            if (!list) return prev;
-            return { ...prev, [ev.room]: list.filter((m) => m.id !== ev.id) };
-          });
+          removeMessage(ev.room, ev.id);
           return;
         }
         if (ev.type === 'channelUpserted') {
@@ -290,22 +374,22 @@ export function useDovetPluginStore(params: {
       unsubscribe();
       setStreamState('idle');
     };
-  }, [config.enabled, config.effectiveServerUrl, connectionMode, refreshChannels, refreshRoom]);
+  }, [config.enabled, revision, connectionMode, refreshChannels, refreshRoom, removeMessage]);
 
   const loadOlderMessages = useCallback(async (roomOverride?: string) => {
     const room = roomOverride ?? activeRoomRef.current;
-    const current = messagesByRoom[room] ?? [];
-    const oldestId = current[0]?.id;
+    const oldestId = pagesRef.current.get(room)?.items[0]?.id;
     if (oldestId === undefined) return;
-    const res = await fetchDovetMessages({ room, limit: 30, beforeId: oldestId });
-    if (res.ok && res.data) {
-      const merged = new Map<number, DovetMessageItem>();
-      for (const m of [...res.data.items, ...current]) merged.set(m.id, m);
-      const sorted = Array.from(merged.values()).sort((a, b) => a.id - b.id);
-      setMessagesByRoom((prev) => ({ ...prev, [room]: sorted }));
-      setHasMoreByRoom((prev) => ({ ...prev, [room]: Boolean(res.data?.hasMore) }));
+    const page = await requestPage(room, { beforeId: oldestId });
+    if (page) {
+      setRoomPages(prev => {
+        const current = prev.get(room);
+        if (current?.items[0]?.id !== oldestId) return prev;
+        const items = orderedMessages([...page.items, ...current.items]);
+        return new Map(prev).set(room, { items, hasMore: page.hasMore, limit: Math.max(PAGE_SIZE, items.length) });
+      });
     }
-  }, [messagesByRoom]);
+  }, [requestPage]);
 
   const saveConfig = useCallback(async (patch: DovetPluginConfigPatch): Promise<boolean> => {
     setSavingConfig(true);
@@ -315,12 +399,12 @@ export function useDovetPluginStore(params: {
         onToastRef.current(res.message ?? '保存 Dovet 插件配置失败');
         return false;
       }
-      setConfig(res.data.config);
+      applyConfig(res.data.config, Boolean(patch.authCode || patch.clearAuthCode));
       return true;
     } finally {
       setSavingConfig(false);
     }
-  }, []);
+  }, [applyConfig]);
 
   const probeConnection = useCallback(
     (draft?: { serverUrl?: string; authCode?: string; clearAuthCode?: boolean }) => probeDovetPlugin(draft),
@@ -332,6 +416,7 @@ export function useDovetPluginStore(params: {
     setSending(true);
     try {
       const res = await sendDovetTextRemote({ text, room, summary: opts?.summary, sessionId: opts?.sessionId });
+      if (revision !== serviceRevision.current) return false;
       if (!res.ok) {
         onToastRef.current(res.message ?? '发送文本到 Dovet 失败');
         return false;
@@ -339,9 +424,9 @@ export function useDovetPluginStore(params: {
       void refreshRoom(room, { silent: true });
       return true;
     } finally {
-      setSending(false);
+      if (revision === serviceRevision.current) setSending(false);
     }
-  }, [refreshRoom]);
+  }, [refreshRoom, revision]);
 
   const deliverFile = useCallback(async (
     path: string,
@@ -356,6 +441,7 @@ export function useDovetPluginStore(params: {
         workspacePath: opts?.workspacePath,
         summary: opts?.summary,
       });
+      if (revision !== serviceRevision.current) return false;
       if (!res.ok) {
         onToastRef.current(res.message ?? '交付文件到 Dovet 失败');
         return false;
@@ -364,9 +450,9 @@ export function useDovetPluginStore(params: {
       void refreshRoom(room, { silent: true });
       return true;
     } finally {
-      setSending(false);
+      if (revision === serviceRevision.current) setSending(false);
     }
-  }, [refreshRoom]);
+  }, [refreshRoom, revision]);
 
   const uploadFiles = useCallback(async (
     files: File[],
@@ -385,6 +471,7 @@ export function useDovetPluginStore(params: {
           summary: opts?.summary,
           allowSidecar: opts?.allowSidecar,
         });
+        if (revision !== serviceRevision.current) return false;
         if (res.ok) {
           anyOk = true;
         } else {
@@ -394,9 +481,9 @@ export function useDovetPluginStore(params: {
       if (anyOk) void refreshRoom(room, { silent: true });
       return anyOk;
     } finally {
-      setSending(false);
+      if (revision === serviceRevision.current) setSending(false);
     }
-  }, [refreshRoom]);
+  }, [refreshRoom, revision]);
 
   const pullMessageToWorkspace = useCallback(async (p: {
     messageId: number;
@@ -404,15 +491,17 @@ export function useDovetPluginStore(params: {
     workspacePath?: string;
   }): Promise<DovetPullWorkspaceResult | null> => {
     const res = await pullDovetFileToWorkspaceRemote(p);
+    if (revision !== serviceRevision.current) return null;
     if (!res.ok || !res.data) {
       onToastRef.current(res.message ?? '拉取 Dovet 文件到工作区失败');
       return null;
     }
     return res.data;
-  }, []);
+  }, [revision]);
 
   const createChannel = useCallback(async (room: string, input: DovetChannelUpsertInput): Promise<boolean> => {
     const res = await upsertDovetChannelRemote(room, input);
+    if (revision !== serviceRevision.current) return false;
     if (!res.ok || !res.data?.channel) {
       onToastRef.current(res.message ?? '创建 Dovet 频道失败');
       return false;
@@ -429,10 +518,11 @@ export function useDovetPluginStore(params: {
     });
     selectRoom(created.room);
     return true;
-  }, [selectRoom]);
+  }, [selectRoom, revision]);
 
   const deleteChannel = useCallback(async (room: string): Promise<boolean> => {
     const res = await removeDovetChannelRemote(room);
+    if (revision !== serviceRevision.current) return false;
     if (!res.ok) {
       onToastRef.current(res.message ?? '删除频道失败');
       return false;
@@ -440,33 +530,32 @@ export function useDovetPluginStore(params: {
     setChannels((prev) => prev.filter((c) => c.room !== room));
     if (activeRoomRef.current === room) selectRoom('osmat');
     return true;
-  }, [selectRoom]);
+  }, [selectRoom, revision]);
 
   const revokeMessage = useCallback(async (id: number, room: string): Promise<boolean> => {
     const res = await revokeDovetMessageRemote(id, room);
+    if (revision !== serviceRevision.current) return false;
     if (!res.ok) {
       onToastRef.current(res.message ?? '撤回消息失败');
       return false;
     }
-    setMessagesByRoom((prev) => ({
-      ...prev,
-      [room]: (prev[room] ?? []).filter((m) => m.id !== id),
-    }));
+    removeMessage(room, id);
     return true;
-  }, []);
+  }, [removeMessage, revision]);
 
   const totalUnread = useMemo(
-    () => Object.values(unreadByRoom).reduce((sum, n) => sum + (n > 0 ? n : 0), 0),
+    () => Array.from(unreadByRoom.values()).reduce((sum, n) => sum + n, 0),
     [unreadByRoom],
   );
-  const osmatUnread = unreadByRoom.osmat ?? 0;
+  const osmatUnread = unreadByRoom.get('osmat') ?? 0;
 
   return {
     config,
+    serviceRevision: revision,
+    roomScopeKey: roomKey(config, activeRoom),
     channels,
     activeRoom,
-    messagesByRoom,
-    hasMoreByRoom,
+    roomPages,
     unreadByRoom,
     totalUnread,
     osmatUnread,

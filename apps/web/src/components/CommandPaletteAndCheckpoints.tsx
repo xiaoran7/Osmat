@@ -69,6 +69,7 @@ interface PaletteEntry {
 
 export function CommandPaletteModal({
   store,
+  localChatId,
   agentHub,
   isMobile = false,
   themeMode,
@@ -80,6 +81,7 @@ export function CommandPaletteModal({
   onToggleQuickTheme,
 }: {
   store: OsmatProductStore;
+  localChatId?: string;
   agentHub?: AgentHubGlobalStore;
   isMobile?: boolean;
   themeMode: OsmatThemeMode;
@@ -198,10 +200,6 @@ export function CommandPaletteModal({
         run: () => { close(); store.setCheckpointsModalOpen(true); },
       },
       {
-        id: 'act-find', group: '操作', label: '在当前对话中搜索关键词', badge: 'Ctrl+F', keywords: 'find search 查找 搜索',
-        run: () => { close(); onSwitchStage?.('local', { clearRemote: true }); store.setActivePage('chat'); store.setFindInChatOpen(true); },
-      },
-      {
         id: 'act-theme', group: '操作', label: `切换明暗主题（当前：${resolvedTheme === 'dark' ? '深色' : '浅色'}）`,
         keywords: 'theme dark light 主题 深色 浅色 外观',
         run: () => { close(); onToggleQuickTheme(); },
@@ -216,11 +214,14 @@ export function CommandPaletteModal({
       },
     ];
 
-    if (store.activeSession) {
-      const sid = store.activeSession.sessionId;
+    if (localChatId) {
+      list.push({
+        id: 'act-find', group: '操作', label: '在当前对话中搜索关键词', badge: 'Ctrl+F', keywords: 'find search 查找 搜索',
+        run: () => { close(); store.setFindInChatOpen(true); },
+      });
       list.push({
         id: 'act-export', group: '操作', label: '导出当前会话为 Markdown (.md)', keywords: 'export markdown md 导出',
-        run: () => { close(); void store.exportSessionMarkdown(sid); },
+        run: () => { close(); void store.exportSessionMarkdown(localChatId); },
       });
     }
 
@@ -241,7 +242,7 @@ export function CommandPaletteModal({
       });
     }
     return list;
-  }, [store, agentHub, resolvedTheme, showMobileOnly, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onSwitchStage]);
+  }, [store, localChatId, agentHub, resolvedTheme, showMobileOnly, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onSwitchStage]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -127,6 +127,10 @@ class EmbeddedTermuxAndPosixShellTest {
             pkg.writeText(legacy + "# local edit\n")
             val upgrade = EmbeddedTermuxBootstrap(files, "aarch64") { error("Must preserve installed prefix") }
             assertTrue(upgrade.ensureInstalledAsync().ready)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (pkg.readText() != fixed + "# local edit\n" && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+            }
             assertEquals(fixed + "# local edit\n", pkg.readText())
             assertTrue(pkg.canExecute())
             val custom = "#!/bin/sh\necho custom\n"

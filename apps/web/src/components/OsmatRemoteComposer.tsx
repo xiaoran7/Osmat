@@ -1,5 +1,5 @@
 import {
-  memo, useEffect, useMemo, useRef, useState,
+  memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
@@ -21,7 +21,7 @@ import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
-import { writeSessionDraft } from '../utils/experienceContinuity';
+import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import {
   attachFilesToComposerQuotes, ComposerApprovalBanner, ComposerDelegateFolderModal,
   ComposerFoldedPill, ComposerImageTray, ComposerQueuedBar, ComposerQuotesTray,
@@ -120,17 +120,14 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   composerTextRef.current = composerText;
 
   // Synchronize per-session & Welcome drafts across unmounted/mounted composer instances without overwrite bleed
-  useEffect(() => {
+  const { setComposerText } = store;
+  useLayoutEffect(() => {
     syncComposerDraftScope(draftScopeKey, composerTextRef.current, (next) => {
       composerTextRef.current = next;
-      store.setComposerText(next);
+      setComposerText(next);
     });
-  }, [draftScopeKey, store]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => writeSessionDraft(draftScopeKey, composerText), 240);
-    return () => window.clearTimeout(timer);
-  }, [draftScopeKey, composerText]);
+  }, [draftScopeKey, setComposerText]);
+  useDraftPersistence(draftScopeKey, composerText, composerTextRef);
 
   useEffect(() => {
     if (hasCustomAdvanced) setAdvOpen(true);

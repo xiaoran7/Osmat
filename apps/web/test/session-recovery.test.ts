@@ -17,8 +17,44 @@ import { applyPromptReceipt } from '../src/state/agentHubFsm';
 import { runningSendIntent } from '../src/lib/sendIntent';
 import { canStartQueuedTurn, queueCommand, remoteQueuePath } from '../src/state/useRemotePromptQueue';
 import { draftAction } from '../src/state/useSharedDraft';
+import { refreshRoomPage } from '../src/state/useDovetPluginStore';
 import { settleSessionQueue } from '../src/state/productSessionTree';
 import { externalLinkUrl, localPageUrl } from '../src/utils/externalLinks';
+
+describe('Dovet history refresh', () => {
+  const item = (id: number) => ({ id, room: 'test', type: 'text' as const, text: String(id), sender: 'peer', time: id });
+
+  it('bounds rolling refreshes while retaining the range chosen by a reader', () => {
+    const latest = (last: number) => ({
+      items: Array.from({ length: 40 }, (_, i) => item(last - 39 + i)), hasMore: true,
+    });
+    let current = latest(50);
+    for (let last = 51; last <= 150; last++) {
+      current = refreshRoomPage(current, latest(last), current);
+    }
+    expect(current.items).toEqual(latest(150).items);
+    const paused = refreshRoomPage(current, latest(151), current, true);
+    expect(paused.items).toEqual([...current.items, item(151)]);
+    const expanded = { ...paused, limit: 41 };
+    expect(refreshRoomPage(expanded, latest(152), expanded).items).toEqual([item(112), ...latest(152).items]);
+    expect(refreshRoomPage(paused, latest(152), paused).items).toEqual(latest(152).items);
+  });
+
+  it('retains older pages, new arrivals and revocations during a refresh', () => {
+    const before = { items: [2, 3, 4].map(item), hasMore: true };
+    const current = { items: [item(1), before.items[0]!, before.items[2]!, item(5)], hasMore: false };
+    const page = refreshRoomPage(current, { items: [4, 3, 2].map(item), hasMore: true }, before);
+    expect(page.items.map(message => message.id)).toEqual([1, 2, 4, 5]);
+    expect(page.hasMore).toBe(false);
+  });
+
+  it('honors a complete empty refresh and removes missing messages in the refreshed range', () => {
+    const current = { items: [1, 2, 3, 4].map(item), hasMore: false };
+    const page = refreshRoomPage(current, { items: [2, 4, 5].map(item), hasMore: true }, current);
+    expect(page.items.map(message => message.id)).toEqual([1, 2, 4, 5]);
+    expect(refreshRoomPage(current, { items: [], hasMore: false }, current).items).toEqual([]);
+  });
+});
 
 describe('Remote session recovery', () => {
   it('routes only local web pages to the session device', () => {

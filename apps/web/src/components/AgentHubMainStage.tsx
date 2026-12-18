@@ -29,7 +29,7 @@ import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
-import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { useSharedDraft } from '../state/useSharedDraft';
 import type { MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -158,10 +158,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     submission,
   });
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => writeSessionDraft(sessionScopeKey, promptDraft), 180);
-    return () => window.clearTimeout(timer);
-  }, [promptDraft, sessionScopeKey]);
+  useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
   useEffect(() => () => writeSessionDraft(sessionScopeKey, draftRef.current), [sessionScopeKey]);
 
   const resolvedRunner =
@@ -194,14 +191,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       });
     },
     [agentHub, session.currentTurnId],
-  );
-
-  const handleStageScroll = useCallback(
-    (event: UIEvent<HTMLDivElement>) => {
-      viewportStage.handleHostScroll(event.currentTarget);
-      onScroll?.(event);
-    },
-    [onScroll, viewportStage.handleHostScroll],
   );
 
   const handleComposerSubmit = useCallback(
@@ -335,7 +324,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         onView={viewDesktop} onClose={() => setPageUrl('')} />}
       <div className="remote-session-view">
         <RemoteLinkContext.Provider value={sameDevice ? null : setPageUrl}>
-        <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={handleStageScroll}>
+        <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={onScroll}>
           <div className="ah-stage-inner" id="osmat-stage-heading" tabIndex={-1} role="region" aria-label={readableWsPath}>
             {showContext ? <div className="ah-context-strip is-unified">
               <div className="ah-context-strip-meta">

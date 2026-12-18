@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import {
-  useEffect, useId, useMemo, useRef, useState,
+  useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import type { NativeShizukuLiveStatus, NativeTermuxLiveStatus, TerminalEngineKind } from '@osmat/protocol';
@@ -70,6 +70,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
   const baseId = useId().replace(/:/g, '');
   const cmdInputId = `${baseId}-terminal-cmd`;
   const wellRef = useRef<HTMLDivElement | null>(null);
+  const followOutput = useRef(true);
   const formRef = useRef<HTMLFormElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
 
@@ -145,10 +146,11 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
     return base;
   }, [isAndroidRuntime, primaryShellEngine, shizukuStatus.binderAlive, embeddedTermux.ready, embeddedTermux.state, termuxStatus.runCommandGranted]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = wellRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [store.terminalHistory.length, store.terminalBusy]);
+    if (!store.terminalHistory.length) followOutput.current = true;
+    if (el && followOutput.current) el.scrollTop = el.scrollHeight;
+  }, [store.terminalHistory]);
 
   const runPrivilegeTask = async (key: string, fn: () => Promise<void>) => {
     setActionBusy(key);
@@ -326,7 +328,12 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         ) : null}
 
         <div className="terminal-well code-block" style={{ padding: 0 }}>
-          <div ref={wellRef} className="terminal-output" role="log" aria-live="polite" aria-label="终端命令历史输出">
+          <div
+            ref={wellRef} className="terminal-output" role="log" aria-live="polite" aria-label="终端命令历史输出"
+            onScroll={({ currentTarget: el }) => {
+              followOutput.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+            }}
+          >
             {store.terminalHistory.length === 0 ? (
               <div className="muted-text" style={{ margin: 'auto 0', textAlign: 'center', fontFamily: 'var(--font-sans)' }}>
                 输入命令回车执行，输出结果可一键发往对话排障。

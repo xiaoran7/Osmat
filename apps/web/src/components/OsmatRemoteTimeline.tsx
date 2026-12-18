@@ -13,6 +13,7 @@ import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
+import { readHistoryStart, readScrollPosition, saveScrollPosition } from '../utils/experienceContinuity';
 import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { IconChevronRight, IconClose } from './Icons';
@@ -74,13 +75,6 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const isStreamingSession = liveRun !== null;
   const activeTodos = liveRun && liveRun.todos.length > 0 ? liveRun.todos : (session?.todos ?? []);
 
-  useEffect(() => {
-    setWindowLimit(INITIAL_WINDOW_BLOCKS);
-    setExpandClicks(0);
-    setEditingEntryId(null);
-    setEditingDraft('');
-  }, [sessionId]);
-
   const magpieEnabled = Boolean(magpiePlugin?.config.enabled);
   const fetchMagpieRoute = magpiePlugin?.fetchSessionRoute;
   useEffect(() => {
@@ -128,13 +122,21 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return '';
   }, [visibleBlocks]);
 
-  const hiddenEarlierCount = findQuery ? 0 : Math.max(0, visibleBlocks.length - windowLimit);
-  const { turns, latestUserTurnIndex } = useMemo(
+  const sessionScopeKey = session ? `local:${session.sessionId}` : '';
+  // While reading, keep the first rendered block fixed as new turns arrive.
+  const hiddenEarlierCount = findQuery ? 0 : Math.min(
+    readHistoryStart(sessionScopeKey) ?? visibleBlocks.length,
+    Math.max(0, visibleBlocks.length - windowLimit),
+  );
+  const expandHistory = (start: number) => {
+    setWindowLimit(visibleBlocks.length - start);
+    setExpandClicks(count => count + 1);
+    saveScrollPosition(sessionScopeKey, readScrollPosition(sessionScopeKey), start);
+  };
+  const { turns } = useMemo(
     () => groupVisibleIntoTurns(visibleBlocks, hiddenEarlierCount, (block) => block.kind === 'entry' && block.entry.kind === 'user'),
     [visibleBlocks, hiddenEarlierCount],
   );
-
-  const sessionScopeKey = session ? `local:${session.sessionId}` : '';
 
   const getScrollContainer = useCallback((): HTMLElement | null => {
     const el = timelineRef.current;
@@ -151,16 +153,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     isLoading: store.sessionHistory === 'loading' && !entries.length,
     isSearchActive: Boolean(findQuery),
     contentVersion,
-    submission: latestUserTurnIndex ?? -1,
+    submission: liveRun?.submittedEntryId,
+    historyStart: hiddenEarlierCount,
   });
-
-  useEffect(() => {
-    const host = getScrollContainer();
-    if (!host) return;
-    const onScroll = () => viewportStage.handleHostScroll(host);
-    host.addEventListener('scroll', onScroll, { passive: true });
-    return () => host.removeEventListener('scroll', onScroll);
-  }, [getScrollContainer, sessionScopeKey, viewportStage.handleHostScroll]);
 
   if (!session) return null;
 
@@ -388,11 +383,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             <input
               type="search" autoFocus placeholder={locale === 'en' ? 'Find in conversation…' : '在当前对话中搜索关键词…'} aria-label={t.findInChat}
               value={store.findInChatQuery} onChange={(e) => store.setFindInChatQuery(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); store.setFindInChatOpen(false); store.setFindInChatQuery(''); } }}
+              onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); store.setFindInChatOpen(false); } }}
             />
             {findQuery ? <span className="pill tabular">{visibleBlocks.length}</span> : null}
             {store.findInChatQuery ? <button type="button" className="remote-search-clear" aria-label={t.cancelBtn} onClick={() => store.setFindInChatQuery('')}><IconClose size={12} /></button> : null}
-            <button type="button" className="btn btn-compact" style={{ minHeight: 28, padding: '0 9px' }} onClick={() => { store.setFindInChatOpen(false); store.setFindInChatQuery(''); }}>{t.closeMenu}</button>
+            <button type="button" className="btn btn-compact" style={{ minHeight: 28, padding: '0 9px' }} onClick={() => store.setFindInChatOpen(false)}>{t.closeMenu}</button>
           </div>
         ) : null}
 
@@ -406,7 +401,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         {hiddenEarlierCount > 0 ? (
           <div style={{ display: 'flex', justifyContent: 'center', gap: 8, padding: '4px 0 8px' }}>
             {expandClicks >= 2 || hiddenEarlierCount <= INITIAL_WINDOW_BLOCKS ? (
-              <button type="button" className="btn btn-compact" onClick={() => setWindowLimit(visibleBlocks.length)}>
+              <button type="button" className="btn btn-compact" onClick={() => expandHistory(0)}>
                 {locale === 'en' ? `Expand all (${hiddenEarlierCount})` : `全部展开 (${hiddenEarlierCount})`}
               </button>
             ) : (
@@ -414,14 +409,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 <button
                   type="button"
                   className="btn btn-compact"
-                  onClick={() => {
-                    setWindowLimit((n) => n + INITIAL_WINDOW_BLOCKS);
-                    setExpandClicks((c) => c + 1);
-                  }}
+                  onClick={() => expandHistory(hiddenEarlierCount - INITIAL_WINDOW_BLOCKS)}
                 >
                   {locale === 'en' ? `Load ${Math.min(INITIAL_WINDOW_BLOCKS, hiddenEarlierCount)} earlier messages (${hiddenEarlierCount} hidden)` : `展开更早 ${Math.min(INITIAL_WINDOW_BLOCKS, hiddenEarlierCount)} 条消息（已折叠 ${hiddenEarlierCount} 条）`}
                 </button>
-                <button type="button" className="btn btn-compact" onClick={() => setWindowLimit(visibleBlocks.length)}>
+                <button type="button" className="btn btn-compact" onClick={() => expandHistory(0)}>
                   {locale === 'en' ? 'Expand all' : '全部展开'}
                 </button>
               </>

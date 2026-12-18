@@ -478,6 +478,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       activeRunSettledRef.current = runSettledPromise;
       const initRun: ActiveStreamingRun = {
         runId, sessionId: sid, startedAtMs: Date.now(), thinkingText: '', assistantText: '',
+        submittedEntryId: opts?.queuedId ? undefined : userEntry.id,
         activeTools: [], todos: curSession?.todos ?? [],
       };
       streamingRunRef.current = initRun;

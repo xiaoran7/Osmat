@@ -18,7 +18,9 @@ const SCROLL_STORAGE_KEY = 'osmat.v25.scroll-positions';
 const MAX_STORED_DRAFTS = 36;
 const MAX_SCROLL_ENTRIES = 48;
 
-const memoryScrollMap = new Map<string, number>();
+export interface MessageAnchor { id: number; offset: number }
+type ScrollPosition = number | { top: number; historyStart?: number; anchor?: MessageAnchor };
+const memoryScrollMap = new Map<string, ScrollPosition>();
 let scrollPersistTimer: number | null = null;
 let scrollFlushBound = false;
 
@@ -162,6 +164,25 @@ export function writeSessionDraft(scopeKey: string, text: string): void {
   safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
 }
 
+export function useDraftPersistence(scopeKey: string, text: string, latest: { current: string }) {
+  useEffect(() => {
+    const flush = () => {
+      cancel();
+      writeSessionDraft(scopeKey, latest.current);
+    };
+    const onVisibility = () => { if (document.hidden) flush(); };
+    const cancel = () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+    const timer = window.setTimeout(flush, 180);
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return cancel;
+  }, [scopeKey, text, latest]);
+}
+
 /* ==========================================================================
    3. Scroll Position Memory + SessionStorage Restoration
    ========================================================================== */
@@ -173,16 +194,22 @@ function hydrateScrollMap(): void {
   const raw = safeGetStorage('session', SCROLL_STORAGE_KEY);
   if (!raw) return;
   try {
-    const parsed = JSON.parse(raw) as Record<string, number>;
+    const parsed = JSON.parse(raw) as Record<string, ScrollPosition>;
     for (const [k, v] of Object.entries(parsed)) {
       if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
         memoryScrollMap.set(k, v);
+      } else if (v && typeof v === 'object' && Number.isFinite(v.top) && v.top >= 0) {
+        if (v.anchor && Number.isSafeInteger(v.anchor.id) && Number.isFinite(v.anchor.offset)) {
+          memoryScrollMap.set(k, { top: v.top, anchor: v.anchor });
+        } else if (v.historyStart !== undefined && Number.isSafeInteger(v.historyStart) && v.historyStart >= 0) {
+          memoryScrollMap.set(k, { top: v.top, historyStart: v.historyStart });
+        }
       }
     }
   } catch { /* ignore */ }
 }
 
-export function saveScrollPosition(scopeKey: string, scrollTop: number | null): void {
+export function saveScrollPosition(scopeKey: string, scrollTop: number | null, historyStart?: number, anchor?: MessageAnchor): void {
   if (!scopeKey || (scrollTop !== null && !Number.isFinite(scrollTop))) return;
   hydrateScrollMap();
   const removed = memoryScrollMap.delete(scopeKey);
@@ -190,7 +217,8 @@ export function saveScrollPosition(scopeKey: string, scrollTop: number | null): 
     if (removed) scheduleScrollPersistence();
     return;
   }
-  memoryScrollMap.set(scopeKey, Math.max(0, Math.round(scrollTop)));
+  const top = Math.max(0, Math.round(scrollTop));
+  memoryScrollMap.set(scopeKey, historyStart === undefined && !anchor ? top : { top, historyStart, anchor });
   while (memoryScrollMap.size > MAX_SCROLL_ENTRIES) {
     const first = memoryScrollMap.keys().next().value;
     if (first !== undefined) memoryScrollMap.delete(first);
@@ -203,7 +231,26 @@ export function readScrollPosition(scopeKey: string): number | null {
   if (!scopeKey) return null;
   hydrateScrollMap();
   const val = memoryScrollMap.get(scopeKey);
-  return typeof val === 'number' ? val : null;
+  return typeof val === 'number' ? val : val?.top ?? null;
+}
+
+export function readHistoryStart(scopeKey: string): number | undefined {
+  hydrateScrollMap();
+  const val = memoryScrollMap.get(scopeKey);
+  return typeof val === 'object' ? val.historyStart : undefined;
+}
+
+export function readMessageAnchor(scopeKey: string): MessageAnchor | undefined {
+  hydrateScrollMap();
+  const val = memoryScrollMap.get(scopeKey);
+  return typeof val === 'object' ? val.anchor : undefined;
+}
+
+export function clearScrollPositions(prefix: string): void {
+  hydrateScrollMap();
+  for (const key of memoryScrollMap.keys()) {
+    if (key.startsWith(prefix)) saveScrollPosition(key, null);
+  }
 }
 
 /* ==========================================================================

@@ -7,7 +7,7 @@
 import {
   memo,
   useCallback,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,6 +18,7 @@ import {
 } from 'react';
 import type { DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { buildDovetFileProxyUrl } from '../lib/dovetPluginClient';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
@@ -101,7 +102,8 @@ export const DovetStage = memo(function DovetStage({
   const { locale } = useI18n();
   const isEn = locale === 'en';
 
-  const [draft, setDraft] = useState('');
+  const [drafts, setDrafts] = useState(() => new Map<string, string>());
+  const [submission, setSubmission] = useState(0);
   const [search, setSearch] = useState('');
   const [dragging, setDragging] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
@@ -112,17 +114,19 @@ export const DovetStage = memo(function DovetStage({
   const [confirmRevokeItem, setConfirmRevokeItem] = useState<DovetMessageItem | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const streamEndRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
+  const getScrollHost = useCallback(() => streamRef.current, []);
   const lastCompEndRef = useRef<number | null>(null);
-  const prevCountRef = useRef<number>(0);
 
   const activeRoom = dovetPlugin.activeRoom;
+  const draft = drafts.get(activeRoom) ?? '';
   const activeChannel = useMemo(
     () => dovetPlugin.channels.find((c) => c.room === activeRoom) ?? dovetPlugin.channels[0],
     [dovetPlugin.channels, activeRoom],
   );
-  const rawMessages = dovetPlugin.messagesByRoom[activeRoom] ?? [];
-  const hasMore = Boolean(dovetPlugin.hasMoreByRoom[activeRoom]);
+  const page = dovetPlugin.roomPages.get(activeRoom);
+  const rawMessages = page?.items ?? [];
+  const hasMore = page?.hasMore;
 
   const messages = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -142,28 +146,32 @@ export const DovetStage = memo(function DovetStage({
     });
   }, [rawMessages, search]);
 
-  // Anchor to bottom on channel switch or new incoming message
-  useEffect(() => {
-    if (search.trim()) return;
-    const count = rawMessages.length;
-    if (count > 0 && count !== prevCountRef.current) {
-      streamEndRef.current?.scrollIntoView({ behavior: prevCountRef.current === 0 ? 'auto' : 'smooth', block: 'end' });
+  // At scrollTop 0 the browser doesn't anchor the first card when prepending a page.
+  const firstCard = useRef<{ node: HTMLElement; offset: number } | null>(null);
+  useLayoutEffect(() => {
+    const host = streamRef.current;
+    const previous = firstCard.current;
+    const node = host?.querySelector<HTMLElement>('.dovet-msg-card');
+    if (host && !host.scrollTop && previous?.node.isConnected && previous.node !== node) {
+      host.scrollTop = previous.node.offsetTop - previous.offset;
     }
-    prevCountRef.current = count;
-  }, [rawMessages.length, activeRoom, search]);
+    firstCard.current = node ? { node, offset: node.offsetTop } : null;
+  }, [activeRoom, messages[0]?.id, hasMore]);
 
-  useEffect(() => {
-    prevCountRef.current = 0;
-  }, [activeRoom]);
+  useOsmatChatViewportStage({
+    getScrollHost, sessionScopeKey: dovetPlugin.roomScopeKey, trackMessages: true,
+    hasItems: rawMessages.length > 0, isLoading: false, isSearchActive: Boolean(search.trim()),
+    contentVersion: rawMessages.length, submission,
+  });
 
   const handleSubmitText = async (e?: FormEvent) => {
     e?.preventDefault();
     const clean = draft.trim();
     if (!clean || dovetPlugin.sending) return;
-    const prev = draft;
-    setDraft('');
+    setDrafts(current => new Map(current).set(activeRoom, ''));
+    setSubmission(count => count + 1);
     const ok = await dovetPlugin.sendText(clean, { room: activeRoom });
-    if (!ok) setDraft(prev);
+    if (!ok) setDrafts(current => current.get(activeRoom) ? current : new Map(current).set(activeRoom, draft));
   };
 
   const handleComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -181,6 +189,7 @@ export const DovetStage = memo(function DovetStage({
   const handleFilesSelected = useCallback(async (list: FileList | File[]) => {
     const files = Array.from(list);
     if (files.length === 0) return;
+    setSubmission(count => count + 1);
     const ok = await dovetPlugin.uploadFiles(files, { room: activeRoom });
     if (ok) {
       store.pushToast(
@@ -300,7 +309,7 @@ export const DovetStage = memo(function DovetStage({
         <nav className="dovet-channel-list" aria-label={isEn ? 'Channels' : '互传对象'}>
           {dovetPlugin.channels.map((ch) => {
             const active = ch.room === activeRoom;
-            const unread = dovetPlugin.unreadByRoom[ch.room] ?? 0;
+            const unread = dovetPlugin.unreadByRoom.get(ch.room) ?? 0;
             return (
               <div key={ch.room || '_default'} className={`dovet-channel-item${active ? ' active' : ''}`}>
                 <button
@@ -368,7 +377,8 @@ export const DovetStage = memo(function DovetStage({
           </div>
         </header>
 
-        <div className="dovet-stream" role="log" aria-live="polite">
+        <div ref={streamRef} className="dovet-stream" role="log" aria-live="polite">
+          <div className="dovet-stream-body">
           {hasMore ? (
             <div className="dovet-load-more">
               <button type="button" className="btn btn-compact btn-subtle" onClick={() => void dovetPlugin.loadOlderMessages(activeRoom)}>
@@ -406,7 +416,7 @@ export const DovetStage = memo(function DovetStage({
               const pulling = pullingId === item.id;
 
               return (
-                <article key={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
+                <article key={`${activeRoom}:${item.id}`} data-message-id={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
                   <header className="dovet-msg-head">
                     <span className={`dovet-sender-pill is-${tone}`}>{resolveSenderLabel(item)}</span>
                     {item.meta?.summary ? <span className="dovet-meta-chip">{item.meta.summary}</span> : null}
@@ -489,7 +499,7 @@ export const DovetStage = memo(function DovetStage({
               );
             })
           )}
-          <div ref={streamEndRef} />
+          </div>
         </div>
 
         {/* Bottom Composer */}
@@ -517,7 +527,10 @@ export const DovetStage = memo(function DovetStage({
           <textarea
             rows={1}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setDrafts(current => new Map(current).set(activeRoom, value));
+            }}
             onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
             onKeyDown={handleComposerKeyDown}
             onPaste={handlePaste}

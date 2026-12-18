@@ -4,7 +4,7 @@
 
 **Osmat**（`dev.tanner.osmat`，专属形象 **Osma**）是面向 **Android + Windows + 自建 Web** 的高 DIY 自适应 Agent 工作台。项目由 **Tanner**（**Tangwg**）设计与维护，融合 `Pi` 极简主权与前缀缓存、`NousResearch/hermes-agent` 三层冻结提示词与定界记忆、`Oh My OpenAgent` 弱模型护栏与前沿 DAG 思想（SUL-1.0 净室重实现）、`RikkaApps/Shizuku` + 内置 `Termux` 端侧底座，以及 `@xiaoran7/agenthub-remote-core` 跨机工作站生态与 `onekb/OpenUU` 自建双路由远程桌面。
 
-- **当前版本** `v2.9.5` · **开源许可** MIT · **维护者** Tanner
+- **当前版本** `v2.9.8` · **开源许可** MIT · **维护者** Tanner
 - **架构总览**：[docs/00-INDEX.md](docs/00-INDEX.md) · **变更记录**：[CHANGELOG.md](CHANGELOG.md) · **真实待办**：[TODO.md](TODO.md)
 
 ### 会话和更新

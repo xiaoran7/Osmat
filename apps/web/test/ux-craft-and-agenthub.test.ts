@@ -252,6 +252,12 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(liveText).toBe('existing session 42 draft');
     expect(readSessionDraft('__welcome__')).toBe('updated welcome draft');
     expect(readSessionDraft('sess-42')).toBe('existing session 42 draft');
+    liveText = '';
+    syncComposerDraftScope('sess-42', liveText, setLiveText);
+    expect(liveText).toBe('');
+    syncComposerDraftScope('__welcome__', liveText, setLiveText);
+    expect(liveText).toBe('updated welcome draft');
+    expect(readSessionDraft('sess-42')).toBe('');
 
     saveScrollPosition('ah:hub:workstations', 342);
     expect(readScrollPosition('ah:hub:workstations')).toBe(342);

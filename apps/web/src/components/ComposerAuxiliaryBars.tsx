@@ -144,20 +144,13 @@ export function syncComposerDraftScope(
   currentText: string,
   setComposerText: (next: string) => void,
 ): void {
-  if (lastActiveDraftScopeKey !== null && lastActiveDraftScopeKey !== nextScopeKey) {
-    writeSessionDraft(lastActiveDraftScopeKey, currentText);
-    lastActiveDraftScopeKey = nextScopeKey;
-    const restored = readSessionDraft(nextScopeKey);
-    if (restored !== currentText) {
-      setComposerText(restored);
-    }
-    return;
-  }
+  if (lastActiveDraftScopeKey === nextScopeKey) return;
+  const previous = lastActiveDraftScopeKey;
   lastActiveDraftScopeKey = nextScopeKey;
-  if (!currentText) {
-    const restored = readSessionDraft(nextScopeKey);
-    if (restored) setComposerText(restored);
-  }
+  if (previous === null && currentText) return;
+  if (previous !== null) writeSessionDraft(previous, currentText);
+  const restored = readSessionDraft(nextScopeKey);
+  if (restored !== currentText) setComposerText(restored);
 }
 
 export async function attachFilesToComposerQuotes(

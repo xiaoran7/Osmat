@@ -395,10 +395,7 @@ export function App() {
       const curTop = el.scrollTop;
       const nextScrolled = headerLatchRef.current.update(curTop);
       setHeaderScrolledFast(nextScrolled);
-      if (!isMobile || primaryStage !== 'local' || store.activeSession === null) {
-        if (composerFolded) setComposerFolded(false);
-        return;
-      }
+      if (!isMobile || primaryStage !== 'local' || !store.activeSession || el.classList.contains('ah-stage-scroll')) return;
       const prevTop = lastScrollTopRef.current;
       lastScrollTopRef.current = curTop;
 
@@ -407,7 +404,7 @@ export function App() {
         if (composerFolded) setComposerFolded(false);
         return;
       }
-      if (curTop < prevTop - 16 && curTop > 40) {
+      if (curTop < prevTop - 16 && curTop > 40 && document.activeElement?.id !== 'osmat-remote-prompt') {
         if (!composerFolded) setComposerFolded(true);
       } else if (curTop > prevTop + 20) {
         if (composerFolded) setComposerFolded(false);
@@ -424,6 +421,9 @@ export function App() {
   switchStageRef.current = switchPrimaryStage;
   const dovetEnabledRef = useRef(dovetPlugin.config.enabled);
   dovetEnabledRef.current = dovetPlugin.config.enabled;
+  const localChatId = primaryStage === 'local' && !agentHub.activeSession ? store.activeSession?.sessionId : undefined;
+  const { setFindInChatOpen } = store;
+  useEffect(() => { setFindInChatOpen(false); }, [localChatId, setFindInChatOpen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -500,17 +500,15 @@ export function App() {
         return;
       }
 
-      if (mod && !event.altKey && key === 'f') {
-        if (s.activeSession !== null) {
-          event.preventDefault();
-          s.setFindInChatOpen(!s.findInChatOpen);
-        }
+      if (mod && !event.altKey && key === 'f' && localChatId && !s.commandPaletteOpen) {
+        event.preventDefault();
+        s.setFindInChatOpen(!s.findInChatOpen);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isCompactOverlay, isMobile]);
+  }, [isCompactOverlay, isMobile, localChatId]);
 
   useTauriDesktopLifecycle(
     `${primaryStage}:${store.activeSessionId}:${store.sidebarCollapsed}:${store.rightSidebarOpen}:${store.settingsOpen}:${settingsWarmed}:${prefs.chat.zoomPct}`,
@@ -635,6 +633,7 @@ export function App() {
                 >
                   <Suspense fallback={null}>
                     <DovetStage
+                      key={dovetPlugin.serviceRevision}
                       store={store}
                       dovetPlugin={dovetPlugin}
                       isMobile={isMobile}
@@ -692,7 +691,7 @@ export function App() {
                         }
                       />
                     ) : (
-                      <OsmatRemoteTimeline store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} />
+                      <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} />
                     )}
                   </div>
                 </div>
@@ -739,6 +738,7 @@ export function App() {
           <Suspense fallback={null}>
             <CommandPaletteModal
               store={store}
+              localChatId={localChatId}
               agentHub={agentHub}
               isMobile={isMobile}
               themeMode={themeMode}

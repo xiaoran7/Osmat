@@ -58,6 +58,7 @@ export type ProductSettingsPatch = Partial<ProductSettingsState> & {
 
 export interface ActiveStreamingRun {
   runId: string;
+  submittedEntryId?: string;
   sessionId: string;
   startedAtMs: number;
   thinkingText: string;

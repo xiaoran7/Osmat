@@ -309,12 +309,16 @@
   overflow-y: auto;
   scrollbar-gutter: stable;
   padding: 18px 20px 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
   width: 100%;
   max-width: 860px;
   margin: 0 auto;
+}
+
+.dovet-stream-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .dovet-load-more {
@@ -332,14 +336,6 @@
   border: 1px solid var(--remote-line);
   background: color-mix(in oklab, var(--remote-surface) 94%, transparent);
   box-shadow: 0 4px 18px -4px rgba(15, 23, 42, 0.05);
-  content-visibility: auto;
-  contain-intrinsic-size: auto 108px;
-}
-
-@supports not (content-visibility: auto) {
-  .dovet-msg-card {
-    contain: layout style paint;
-  }
 }
 
 :root[data-glass-active="true"] .dovet-msg-card {

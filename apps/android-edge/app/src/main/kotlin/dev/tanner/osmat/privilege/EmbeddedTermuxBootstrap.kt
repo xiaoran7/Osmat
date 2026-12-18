@@ -138,10 +138,8 @@ class EmbeddedTermuxBootstrap(
      * Immediately returns `READY`, `BOOTSTRAP_ARCHIVE_MISSING`, or `INSTALLING` (`status = "installing"`).
      */
     fun ensureInstalledAsync(): BootstrapStatus {
-        if (isInstalled()) return prepareInstalledPrefix()
-        if (!hasBundledArchive()) {
-            return status()
-        }
+        val installed = isInstalled()
+        if (!installed && !hasBundledArchive()) return status()
         if (installingFlag.compareAndSet(false, true)) {
             Thread(
                 {
@@ -159,6 +157,8 @@ class EmbeddedTermuxBootstrap(
                 start()
             }
         }
+        // A working shell stays available while the worker repairs package scripts.
+        if (installed) return status()
         return BootstrapStatus(
             ready = false,
             state = STATE_INSTALLING,
