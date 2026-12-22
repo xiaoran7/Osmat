@@ -13,6 +13,8 @@ import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { AgentHubToolCard, extractToolDiffStats, formatCleanToolHeader } from '../src/components/AgentHubToolCard';
 import { AgentHubTurnDiffRollup } from '../src/components/AgentHubTurnDiffRollup';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
+import { highlightCodeTokens } from '../src/components/MarkdownExtras';
+import { MarkdownView, stepStreamingMarkdownCache } from '../src/components/MarkdownView';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
@@ -589,5 +591,118 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('clears streaming badge and enables long-code collapse when unclosed fenced code stops streaming', () => {
+    const codeLines = Array.from({ length: 40 }, (_, i) => `const item_${i + 1} = "中文行_${i + 1}";`);
+    const rawCode = codeLines.join('\n');
+    const unclosedMd = `前导说明段落。\r\n\r\n\`\`\`ts\n${rawCode}`;
+
+    // Simulate incremental token-by-token streaming cache updates
+    let cache = { settledPrefix: '', settledBlocks: [] as string[] };
+    for (let pos = 16; pos <= unclosedMd.length; pos += 37) {
+      const step = stepStreamingMarkdownCache(cache, unclosedMd.slice(0, pos));
+      cache = step.nextCache;
+    }
+    const finalStep = stepStreamingMarkdownCache(cache, unclosedMd);
+    expect(finalStep.blocks).toHaveLength(2);
+
+    const renderMd = (content: string, isStreaming: boolean, locale: 'zh' | 'en' = 'zh') =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(MarkdownView, { content, isStreaming }),
+        ),
+      );
+
+    // While actively streaming: show streaming badge, suppress long-code expand toggle
+    const streamingZh = renderMd(unclosedMd, true, 'zh');
+    expect(streamingZh).toContain('40 行 · 生成中…');
+    expect(streamingZh).not.toContain('aria-expanded=');
+    const streamingEn = renderMd(unclosedMd, true, 'en');
+    expect(streamingEn).toContain('40 lines · streaming…');
+
+    // Once streaming stops (isStreaming: true -> false): badge clears, expand toggle appears, code verbatim
+    const stoppedZh = renderMd(unclosedMd, false, 'zh');
+    expect(stoppedZh).toContain('40 行');
+    expect(stoppedZh).not.toContain('生成中…');
+    expect(stoppedZh).toContain('aria-expanded="false"');
+    expect(stoppedZh).toContain('>展开<');
+    const stoppedEn = renderMd(unclosedMd, false, 'en');
+    expect(stoppedEn).toContain('40 lines');
+    expect(stoppedEn).not.toContain('streaming…');
+    expect(stoppedEn).toContain('>Expand<');
+
+    // Verify rendered <code> text preserves raw code verbatim
+    const codeMatch = /<code>([\s\S]*?)<\/code>/.exec(stoppedZh);
+    expect(codeMatch).not.toBeNull();
+    const strippedCode = codeMatch![1]!
+      .replace(/<[^>]+>/g, '')
+      .replace(/&quot;/g, '"')
+      .replace(/&#x27;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    expect(strippedCode).toBe(rawCode);
+
+    // Nested <details> also threads isStreaming into inner unclosed code blocks
+    const detailsMd = `<details open>\n<summary>详情</summary>\n\n\`\`\`ts\n${rawCode}\n</details>`;
+    expect(renderMd(detailsMd, true, 'zh')).toContain('生成中…');
+    const stoppedDetails = renderMd(detailsMd, false, 'zh');
+    expect(stoppedDetails).not.toContain('生成中…');
+    expect(stoppedDetails).toContain('>展开<');
+
+    // Edge cases: empty unclosed fence & nested 4-backtick fence
+    const emptyUnclosed = '```ts';
+    expect(renderMd(emptyUnclosed, true, 'zh')).toContain('1 行 · 生成中…');
+    const emptyStopped = renderMd(emptyUnclosed, false, 'zh');
+    expect(emptyStopped).toContain('1 行');
+    expect(emptyStopped).not.toContain('生成中…');
+    expect(emptyStopped).not.toContain('aria-expanded=');
+
+    const nestedFourBacktick = '````md\n```ts\nconst x = 1;\n```\n';
+    const nestedStopped = renderMd(nestedFourBacktick, false, 'zh');
+    expect(nestedStopped).not.toContain('生成中…');
+    expect(nestedStopped).toContain('const x = 1;');
+
+    // CJK + mixed linebreaks, long GFM table, and cross-chunk math
+    const tableRows = Array.from({ length: 12 }, (_, i) => `| 项目 ${i + 1} | ${i * 10} ms | 正常 |`).join('\r\n');
+    const mixedDoc = `第一段：中文与 English 混排。\r\n\r\n| 名称 | 耗时 | 状态 |\r\n| --- | ---: | :-: |\r\n${tableRows}\r\n\r\n\\[\nE = mc^2\n\\]`;
+    let mixedCache = { settledPrefix: '', settledBlocks: [] as string[] };
+    for (let pos = 10; pos <= mixedDoc.length; pos += 19) {
+      mixedCache = stepStreamingMarkdownCache(mixedCache, mixedDoc.slice(0, pos)).nextCache;
+    }
+    const mixedFinal = stepStreamingMarkdownCache(mixedCache, mixedDoc);
+    expect(mixedFinal.blocks.length).toBeGreaterThanOrEqual(3);
+    const mixedHtml = renderMd(mixedDoc, false, 'zh');
+    expect(mixedHtml).toContain('remote-md-table');
+    expect(mixedHtml).toContain('项目 12');
+    expect(mixedHtml).toContain('md-math-block-wrap');
+  });
+
+  it('highlights JSON keys vs string values, TypeScript strings, comments, and enforces 24k cap', () => {
+    const jsonCode = '{\n  "key": "value",\n  "escaped \\"quote\\" key" \t\r\n : "other:val"\n}';
+    const jsonHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens(jsonCode, 'json')));
+    expect(jsonHtml).toContain('<span class="md-tok-attr">&quot;key&quot;</span>');
+    expect(jsonHtml).toContain('<span class="md-tok-string">&quot;value&quot;</span>');
+    expect(jsonHtml).toContain('<span class="md-tok-attr">&quot;escaped \\&quot;quote\\&quot; key&quot;</span>');
+    expect(jsonHtml).toContain('<span class="md-tok-string">&quot;other:val&quot;</span>');
+
+    const tsCode = 'const obj = { "notAttr": "val" }; // note';
+    const tsHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens(tsCode, 'ts')));
+    expect(tsHtml).toContain('<span class="md-tok-string">&quot;notAttr&quot;</span>');
+    expect(tsHtml).not.toContain('md-tok-attr');
+    expect(tsHtml).toContain('<span class="md-tok-comment">// note</span>');
+
+    // Repeated calls across language variants reuse cached regexes with clean lastIndex reset
+    const pyHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens('# py comment\nreturn 1', 'py')));
+    expect(pyHtml).toContain('<span class="md-tok-comment"># py comment</span>');
+    const sqlHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens('-- sql comment\nSELECT 1', 'sql')));
+    expect(sqlHtml).toContain('<span class="md-tok-comment">-- sql comment</span>');
+    expect(sqlHtml).toContain('<span class="md-tok-keyword">SELECT</span>');
+
+    // Exceeding 24,000-character cap returns null cleanly
+    expect(highlightCodeTokens('a'.repeat(24_001), 'ts')).toBeNull();
   });
 });

@@ -121,7 +121,13 @@ export const MarkdownView = memo(function MarkdownView({
   return (
     <div className={`remote-md-content${isStreaming ? ' is-streaming' : ''}`}>
       {blocks.map((block, idx) => (
-        <MarkdownBlockItem key={`${keyPrefix}-b-${idx}`} block={block} findQuery={findQuery} blockKey={`${keyPrefix}-${idx}`} />
+        <MarkdownBlockItem
+          key={`${keyPrefix}-b-${idx}`}
+          block={block}
+          findQuery={findQuery}
+          blockKey={`${keyPrefix}-${idx}`}
+          isStreaming={isStreaming}
+        />
       ))}
     </div>
   );

@@ -500,11 +500,13 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
   findQuery,
   blockKey,
   nestDepth = 0,
+  isStreaming = false,
 }: {
   block: string;
   findQuery: string;
   blockKey: string;
   nestDepth?: number;
+  isStreaming?: boolean;
 }) {
   const { locale } = useI18n();
   const trimmed = block.trimStart();
@@ -531,6 +533,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
                 findQuery={findQuery}
                 blockKey={`${blockKey}-db-${idx}`}
                 nestDepth={nestDepth + 1}
+                isStreaming={isStreaming}
               />
             ))}
           </div>
@@ -544,7 +547,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     const marker = fenceStart[1]!;
     const lang = fenceStart[2]?.trim() ?? '';
     let body = fenceStart[3] ?? '';
-    let unclosed = true;
+    let hasClosingFence = false;
     const lastNl = body.lastIndexOf('\n');
     const lastLine = (lastNl === -1 ? body : body.slice(lastNl + 1)).trim();
     const fenceChar = marker[0] ?? '`';
@@ -559,13 +562,14 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     }
     if (isValidClosingFence) {
       body = lastNl === -1 ? '' : body.slice(0, lastNl);
-      unclosed = false;
+      hasClosingFence = true;
     }
+    const isStreamingUnclosed = !hasClosingFence && isStreaming;
     return (
       <FencedCodeBlock
         lang={lang}
         code={body}
-        unclosed={unclosed}
+        unclosed={isStreamingUnclosed}
         findQuery={findQuery}
       />
     );
@@ -665,6 +669,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
                   findQuery={findQuery}
                   blockKey={`${blockKey}-ab-${idx}`}
                   nestDepth={nestDepth + 1}
+                  isStreaming={isStreaming}
                 />
               ))}
             </div>
@@ -688,6 +693,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
               findQuery={findQuery}
               blockKey={`${blockKey}-qb-${idx}`}
               nestDepth={nestDepth + 1}
+              isStreaming={isStreaming}
             />
           ))
         ) : (
