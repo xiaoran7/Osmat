@@ -469,6 +469,14 @@ export class RepoArbiter {
   }): ArbiterWriteCheckResult {
     this.pruneExpired();
     const normPath = normalizeCollabRelPath(params.relPath);
+    if (!normPath) {
+      return {
+        allowed: false,
+        code: 'OUT_OF_SCOPE',
+        reason: 'Target relative path is empty or escapes the workspace root.',
+        recoveryInstruction: 'Provide a valid workspace-relative path inside the repository root.',
+      };
+    }
     const lease = this.getLease(params.runId);
     const caseInsensitive = process.platform === 'win32';
 

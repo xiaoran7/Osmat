@@ -49,6 +49,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
   }
 
   private async readDiskHash(relPath: string): Promise<{ exists: boolean; hash?: string }> {
+    if (!relPath) return { exists: false };
     const abs = resolve(this.rootDir, relPath);
     if (!existsSync(abs)) return { exists: false };
     try {

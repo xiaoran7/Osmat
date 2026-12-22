@@ -10,6 +10,7 @@ import {
   evaluateWriteScope,
   formatStaleConflictFeedback,
   formatWorkspaceDecisionsDelta,
+  normalizeCollabRelPath,
   parseOsc7501Status,
   recommendCollabDispatchMode,
 } from '../src/collab-guards.js';
@@ -37,6 +38,34 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     expect(evaluateWriteScope('package.json', { allowGlobs: ['package.json'] }).allowed).toBe(true);
     // Explicit allowHotspots opt-in permits wildcard edits
     expect(evaluateWriteScope('package.json', { allowGlobs: ['**'], allowHotspots: true }).allowed).toBe(true);
+  });
+
+  it('collapses dot and parent segments lexically and fails closed on root-escaping paths', () => {
+    expect(normalizeCollabRelPath('packages/harness/./src/./collab-guards.ts')).toBe('packages/harness/src/collab-guards.ts');
+    expect(normalizeCollabRelPath('packages/harness/src/../src/collab-guards.ts')).toBe('packages/harness/src/collab-guards.ts');
+    expect(normalizeCollabRelPath('packages\\harness\\..\\..\\package.json')).toBe('package.json');
+    expect(normalizeCollabRelPath('../outside.ts')).toBe('');
+    expect(normalizeCollabRelPath('packages/../../outside.ts')).toBe('');
+    expect(normalizeCollabRelPath('a/..')).toBe('');
+    expect(normalizeCollabRelPath('.')).toBe('');
+    expect(normalizeCollabRelPath('.env')).toBe('.env');
+    expect(normalizeCollabRelPath('src/foo..bar.ts')).toBe('src/foo..bar.ts');
+
+    const scope = { allowGlobs: ['packages/harness/**'] };
+    expect(evaluateWriteScope('packages/harness/./src/collab-guards.ts', scope).allowed).toBe(true);
+    expect(evaluateWriteScope('packages/harness/src/../src/collab-guards.ts', scope).allowed).toBe(true);
+
+    const escapedScope = evaluateWriteScope('packages/harness/../../package.json', scope);
+    expect(escapedScope.allowed).toBe(false);
+    expect(escapedScope.code).toBe('OUT_OF_SCOPE');
+
+    const escapedHotspot = evaluateWriteScope('packages/harness/../../package.json', { allowGlobs: ['**'] });
+    expect(escapedHotspot.allowed).toBe(false);
+    expect(escapedHotspot.code).toBe('HOTSPOT_PROTECTED');
+
+    const rootEscape = evaluateWriteScope('../outside.ts', { allowGlobs: ['**'], allowHotspots: true });
+    expect(rootEscape.allowed).toBe(false);
+    expect(rootEscape.code).toBe('OUT_OF_SCOPE');
   });
 
   it('detects overlapping vs disjoint WriteScopes accurately', () => {

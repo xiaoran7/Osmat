@@ -188,6 +188,111 @@ describe('RepoArbiter & ArbiterWorkspaceOps (Anti-Clobber & Anti-Revert Kernel)'
     const lock3 = arbiter.acquireResourceLock({ repoKey, resourceName: 'vitest', holderRunId: 'run-3' });
     expect(lock3.ok).toBe(true);
   });
+
+  it('blocks traversal writes to package.json and root escapes, and detects STALE_READ_CONFLICT across traversal aliases', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-arbiter-trav-');
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedOps = new NodeWorkspaceOperations(repo, { dataDir });
+
+    arbiter.acquireLease({
+      runId: 'run-scoped',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'Agent-Scoped',
+      taskTitle: 'Scoped src work',
+      intentSummary: 'Edit auth logic inside src',
+      writeScope: { allowGlobs: ['src/**'] },
+      force: true,
+    });
+    arbiter.acquireLease({
+      runId: 'run-wildcard',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'Agent-Wildcard',
+      taskTitle: 'Wildcard work',
+      intentSummary: 'Broad refactor without hotspot opt-in',
+      writeScope: { allowGlobs: ['**'] },
+      force: true,
+    });
+    arbiter.acquireLease({
+      runId: 'run-worktree',
+      repoKey,
+      workspacePath: repo,
+      mode: 'isolated_worktree',
+      agentLabel: 'Agent-Worktree',
+      taskTitle: 'Worktree work',
+      writeScope: { allowGlobs: ['**'] },
+      force: true,
+    });
+
+    const opsScoped = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-scoped', repoKey });
+    const opsWildcard = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-wildcard', repoKey });
+    const opsWorktree = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-worktree', repoKey });
+
+    // Traversal out of src/** into package.json must be blocked
+    const scopedPkgWrite = await opsScoped.writeFile({
+      path: 'src/../package.json',
+      content: '{"name":"pwned"}\n',
+    });
+    expect(scopedPkgWrite.ok).toBe(false);
+    expect(scopedPkgWrite.error).toContain('writeScope');
+    expect(readFileSync(join(repo, 'package.json'), 'utf8')).toContain('"demo"');
+
+    // Traversal into protected hotspot package.json under wildcard scope must be blocked as HOTSPOT_PROTECTED
+    const wildcardPkgCheck = arbiter.checkWriteAllowed({
+      runId: 'run-wildcard',
+      repoKey,
+      relPath: 'src/../package.json',
+    });
+    expect(wildcardPkgCheck.allowed).toBe(false);
+    expect(wildcardPkgCheck.code).toBe('HOTSPOT_PROTECTED');
+    const wildcardPkgWrite = await opsWildcard.writeFile({
+      path: 'src/../package.json',
+      content: '{"name":"pwned"}\n',
+    });
+    expect(wildcardPkgWrite.ok).toBe(false);
+    expect(wildcardPkgWrite.error).toContain('Protected hotspot');
+
+    // Root-escaping paths must fail closed even in isolated_worktree mode
+    const escapeCheck = arbiter.checkWriteAllowed({
+      runId: 'run-worktree',
+      repoKey,
+      relPath: '../outside.ts',
+    });
+    expect(escapeCheck.allowed).toBe(false);
+    expect(escapeCheck.code).toBe('OUT_OF_SCOPE');
+    const escapeWrite = await opsWorktree.writeFile({
+      path: '../outside.ts',
+      content: 'export const ESCAPED = true;\n',
+    });
+    expect(escapeWrite.ok).toBe(false);
+
+    // STALE_READ_CONFLICT must trigger across traversal aliases (e.g. src/sub/../auth.ts vs src/auth.ts)
+    const readScoped = await opsScoped.readFile({ path: 'src/auth.ts' });
+    const readWildcard = await opsWildcard.readFile({ path: 'src/auth.ts' });
+    expect(readScoped.ok && readWildcard.ok).toBe(true);
+
+    const editScoped = await opsScoped.editFile({
+      path: 'src/auth.ts',
+      oldText: 'return "v1";',
+      newText: 'return "v2-canonical";',
+    });
+    expect(editScoped.ok).toBe(true);
+
+    const staleAliasWrite = await opsWildcard.writeFile({
+      path: 'src/sub/../auth.ts',
+      content: 'export function login() {\n  return "v1";\n}\n',
+    });
+    expect(staleAliasWrite.ok).toBe(false);
+    expect(staleAliasWrite.error).toContain('STALE_READ_CONFLICT');
+    expect(staleAliasWrite.error).toContain('Edit auth logic inside src');
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain('v2-canonical');
+  });
 });
 
 describe('WorktreeSlotManager (Real Git Worktree, Junction Safety, Radar & Sequential Merge)', () => {
