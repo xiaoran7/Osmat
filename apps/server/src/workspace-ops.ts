@@ -715,6 +715,9 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       }
     }
     const timeoutMs = Math.max(50, Math.min(Math.floor(params.timeoutMs ?? 30_000), 600_000));
+    if (params.signal?.aborted) {
+      return { ok: false, command, exitCode: 130, stdout: '', stderr: '', truncated: false, durationMs: 0, timedOut: false, treeKilled: false, windowsHideApplied: true, error: 'Aborted' };
+    }
     const isWin = process.platform === 'win32';
     const winScript =
       `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\nexit $__ec`;
@@ -731,6 +734,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       let timedOut = false;
       let treeKilled = false;
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
 
       child.stdout?.on('data', (c: Buffer) => {
         stdoutRing.push(c);
@@ -744,7 +748,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       const finish = (exitCode: number, error?: string) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         params.signal?.removeEventListener('abort', onAbort);
         const stdoutBuf = stdoutRing.toUtf8();
         const stderrBuf = stderrRing.toUtf8();
@@ -772,12 +776,12 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       };
 
       const onAbort = () => terminateTree(false);
-      if (params.signal?.aborted) { terminateTree(false); return; }
-      params.signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => terminateTree(true), timeoutMs);
-      timer.unref();
       child.once('error', (e) => finish(1, e.message));
       child.once('close', (code) => { if (!treeKilled) finish(code ?? 1); });
+      if (params.signal?.aborted) { terminateTree(false); return; }
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => terminateTree(true), timeoutMs);
+      timer.unref();
     });
   }
 }

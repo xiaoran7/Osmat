@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import {
 import { applySmartEdit, checkPostEditSyntaxAndLines, extractCodeOutlineFromText, searchWorkspaceSymbols } from '../src/code-intel-and-edit.js';
 import { loadDiskSkillsFromOsmatHome, removeCustomSkillFromOsmatHome } from '../src/osmat-home.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
+import { executeInteractiveTerminal } from '../src/production-executors.js';
 import { sanitizeIncomingImages } from '../src/product-run-stream.js';
 
 const jsonHeaders = { 'Content-Type': 'application/json' };
@@ -519,6 +520,64 @@ describe('@osmat/server desktop agent runtime parity', () => {
       expect(seenUserMsgCounts).toEqual([1, 1]);
     } finally {
       if (prevShut !== undefined) process.env.OSMAT_HOST_SHUTDOWN_TOKEN = prevShut;
+    }
+  });
+
+  it('short-circuits pre-aborted execShell and executeInteractiveTerminal without spawning or unhandled rejections', async () => {
+    const dir = await makeTmp();
+    const wsDir = join(dir, 'ws');
+    mkdirSync(wsDir, { recursive: true });
+    const ws = new NodeWorkspaceOperations(wsDir);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const shellAbort = new AbortController();
+      shellAbort.abort();
+      const shellMarker = join(wsDir, 'should-not-exist-shell.txt');
+      const shellCmd = `node -e "require('node:fs').writeFileSync(${JSON.stringify(shellMarker)}, 'leaked')"`;
+      const shellRes = await ws.execShell({ command: shellCmd, signal: shellAbort.signal });
+      expect(shellRes).toEqual({
+        ok: false,
+        command: shellCmd,
+        exitCode: 130,
+        stdout: '',
+        stderr: '',
+        truncated: false,
+        durationMs: 0,
+        timedOut: false,
+        treeKilled: false,
+        windowsHideApplied: true,
+        error: 'Aborted',
+      });
+      expect(existsSync(shellMarker)).toBe(false);
+
+      const termAbort = new AbortController();
+      termAbort.abort();
+      const termMarker = join(wsDir, 'should-not-exist-term.txt');
+      const termCmd = `node -e "require('node:fs').writeFileSync(${JSON.stringify(termMarker)}, 'leaked')"`;
+      const termRes = await executeInteractiveTerminal(
+        { command: termCmd, engine: 'host-shell' },
+        { workspace: ws, sessionCwds: new Map(), signal: termAbort.signal },
+      );
+      expect(termRes).toEqual({
+        ok: false,
+        engine: 'host-shell',
+        cwd: ws.rootDir,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted',
+        durationMs: 0,
+        timedOut: false,
+      });
+      expect(existsSync(termMarker)).toBe(false);
+
+      await new Promise((r) => setTimeout(r, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
     }
   });
 });

@@ -308,6 +308,10 @@ export async function executeInteractiveTerminal(
     };
   }
 
+  if (ctx.signal?.aborted) {
+    return { ok: false, engine, cwd: activeCwd, exitCode: 130, stdout: '', stderr: 'Command aborted', durationMs: 0, timedOut: false };
+  }
+
   const isWin = process.platform === 'win32';
   const wrappedScript = isWin
     ? `$global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
@@ -325,6 +329,7 @@ export async function executeInteractiveTerminal(
     let timedOut = false;
     let settled = false;
     let killed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
     child.stdout?.on('data', (c: Buffer) => { stdoutRing.push(c); });
     child.stderr?.on('data', (c: Buffer) => { stderrRing.push(c); });
@@ -332,7 +337,7 @@ export async function executeInteractiveTerminal(
     const finalize = (exitCode: number, extraStderr?: string): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       ctx.signal?.removeEventListener('abort', onAbort);
 
       let cleanStdout = stdoutRing.toUtf8().replace(/\r\n/g, '\n');
@@ -374,18 +379,17 @@ export async function executeInteractiveTerminal(
     };
 
     const onAbort = () => killTree(false);
+    child.once('error', (err) => finalize(1, err.message));
+    child.once('close', (code) => {
+      if (!killed) finalize(code ?? 1);
+    });
     if (ctx.signal?.aborted) {
       killTree(false);
       return;
     }
     ctx.signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => killTree(true), timeoutMs);
+    timer = setTimeout(() => killTree(true), timeoutMs);
     timer.unref();
-
-    child.once('error', (err) => finalize(1, err.message));
-    child.once('close', (code) => {
-      if (!killed) finalize(code ?? 1);
-    });
   });
 }
 
