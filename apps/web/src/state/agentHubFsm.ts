@@ -12,6 +12,12 @@ import { codexDisplayItem } from '../lib/codexTranscript';
 import { isTerminalExecutionState, preserveFinishedCodexTurn, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import {
+  deleteScopedIntervention,
+  interventionKey,
+  reconcileSnapshotInterventions,
+} from './agentHubInterventions';
+export { interventionKey, reconcileSnapshotInterventions };
+import {
   formatRemoteErrorCode,
   mapCoreApproval,
   mapCoreQuestion,
@@ -385,10 +391,10 @@ export function extractInitialGlobalInterventions(
   const questions: Record<string, GlobalRemoteQuestion> = {};
   for (const runner of runners) {
     for (const app of runner.pendingApprovals ?? []) {
-      approvals[app.approvalId] = { ...app, runnerId: runner.id };
+      approvals[interventionKey(runner.id, app.hubSessionId, app.approvalId)] = { ...app, runnerId: runner.id };
     }
     for (const q of runner.pendingQuestions ?? []) {
-      questions[q.questionId] = { ...q, runnerId: runner.id };
+      questions[interventionKey(runner.id, q.hubSessionId, q.questionId)] = { ...q, runnerId: runner.id };
     }
   }
   return { approvals, questions };
@@ -441,7 +447,7 @@ export function applyGlobalStreamFrameToInterventions(
         }
         for (const raw of incoming) {
           const parsed = parseRawApproval(raw, String(raw.runner_id ?? frameRunner));
-          if (parsed) next[parsed.approvalId] = parsed;
+          if (parsed) next[interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)] = parsed;
         }
         return next;
       });
@@ -457,7 +463,7 @@ export function applyGlobalStreamFrameToInterventions(
         }
         for (const raw of incoming) {
           const parsed = parseRawQuestion(raw, String(raw.runner_id ?? frameRunner));
-          if (parsed) next[parsed.questionId] = parsed;
+          if (parsed) next[interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.questionId)] = parsed;
         }
         return next;
       });
@@ -467,13 +473,19 @@ export function applyGlobalStreamFrameToInterventions(
   const receipt = payload.receipt as Record<string, unknown> | undefined;
   if (receipt?.result && typeof receipt.result === 'object') {
     const resObj = receipt.result as Record<string, unknown>;
+    const receiptBinding = resObj.binding && typeof resObj.binding === 'object' ? (resObj.binding as Record<string, unknown>) : null;
+    const receiptHubSid =
+      (typeof receipt.hub_session_id === 'string' && receipt.hub_session_id) ||
+      (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
+      (typeof resObj.hub_session_id === 'string' && resObj.hub_session_id) ||
+      (typeof payload.hub_session_id === 'string' ? payload.hub_session_id : '');
     if (typeof resObj.approval_id === 'string' && receipt.status === 'accepted' && resObj.response_sent !== false) {
       const id = resObj.approval_id;
-      setApprovals((prev) => { if (!prev[id]) return prev; const c = { ...prev }; delete c[id]; return c; });
+      setApprovals((prev) => deleteScopedIntervention(prev, frameRunner, receiptHubSid, id, (item) => item.approvalId));
     }
     if (typeof resObj.question_id === 'string') {
       const id = resObj.question_id;
-      setQuestions((prev) => { if (!prev[id]) return prev; const c = { ...prev }; delete c[id]; return c; });
+      setQuestions((prev) => deleteScopedIntervention(prev, frameRunner, receiptHubSid, id, (item) => item.questionId));
     }
   }
 
@@ -489,20 +501,20 @@ export function applyGlobalStreamFrameToInterventions(
   if (kind === 'approval_requested' && native.approval && typeof native.approval === 'object') {
     const parsed = parseRawApproval(native.approval as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
-      setApprovals((prev) => ({ ...prev, [parsed.approvalId]: parsed }));
+      setApprovals((prev) => ({ ...prev, [interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)]: parsed }));
     }
   } else if (kind === 'approval_resolved' && typeof native.approval_id === 'string') {
     const id = native.approval_id;
-    setApprovals((prev) => { if (!prev[id]) return prev; const c = { ...prev }; delete c[id]; return c; });
+    setApprovals((prev) => deleteScopedIntervention(prev, evRunnerId, hubSid, id, (item) => item.approvalId));
   } else if (kind === 'question_requested' && native.question && typeof native.question === 'object') {
     const parsed = parseRawQuestion(native.question as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
       onWarnHaptic();
-      setQuestions((prev) => ({ ...prev, [parsed.questionId]: parsed }));
+      setQuestions((prev) => ({ ...prev, [interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.questionId)]: parsed }));
     }
   } else if (kind === 'question_resolved' && typeof native.question_id === 'string') {
     const id = native.question_id;
-    setQuestions((prev) => { if (!prev[id]) return prev; const c = { ...prev }; delete c[id]; return c; });
+    setQuestions((prev) => deleteScopedIntervention(prev, evRunnerId, hubSid, id, (item) => item.questionId));
   } else if (kind === 'turn/completed' && hubSid) {
     setApprovals((prev) => {
       const next: Record<string, GlobalRemoteApproval> = {};
@@ -678,27 +690,29 @@ export function mergeGlobalPendingApprovals(
     if (session && ((session.currentTurnId && app.turnId && session.currentTurnId !== app.turnId) ||
       (session.hostGeneration && app.hostGeneration && session.hostGeneration !== app.hostGeneration) ||
       isTerminalExecutionState(session.executionState) || session.executionState === 'idle')) continue;
-    merged.set(app.approvalId, {
+    merged.set(interventionKey(app.runnerId, app.hubSessionId, app.approvalId), {
       ...app,
       sessionTitle: sessionTitleMap.get(`${app.runnerId}::${app.hubSessionId}`),
     });
   }
   if (activeTarget) {
     for (const app of activePendingApprovals) {
-      const live = merged.get(app.approvalId);
+      const key = interventionKey(activeTarget.runnerId, app.hubSessionId, app.approvalId);
+      const live = merged.get(key);
       if (live && live.runnerId === activeTarget.runnerId && live.hubSessionId === app.hubSessionId &&
           live.turnId === app.turnId && live.hostGeneration === app.hostGeneration) {
-        merged.set(app.approvalId, { ...app, ...live });
+        merged.set(key, { ...app, ...live });
       }
     }
     for (const { command, receipt } of commands) {
       const action = command.command;
       if (action.action !== 'resolve_approval' || command.hub_session_id !== activeTarget.hubSessionId) continue;
-      const app = merged.get(action.approval_id);
+      const key = interventionKey(activeTarget.runnerId, command.hub_session_id, action.approval_id);
+      const app = merged.get(key);
       if (!app || app.runnerId !== activeTarget.runnerId || app.hubSessionId !== command.hub_session_id ||
         (command.host_generation && app.hostGeneration && command.host_generation !== app.hostGeneration)) continue;
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
-        merged.delete(app.approvalId);
+        merged.delete(key);
       } else {
         app.decision = { approved: action.approved, status: receipt ? 'failed' : 'pending' };
       }
@@ -715,14 +729,14 @@ export function mergeGlobalPendingQuestions(
 ): GlobalRemoteQuestion[] {
   const merged = new Map<string, GlobalRemoteQuestion>();
   for (const q of Object.values(globalQuestions)) {
-    merged.set(q.questionId, {
+    merged.set(interventionKey(q.runnerId, q.hubSessionId, q.questionId), {
       ...q,
       sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
     });
   }
   if (activeTarget) {
     for (const q of activePendingQuestions) {
-      merged.set(q.questionId, {
+      merged.set(interventionKey(activeTarget.runnerId, q.hubSessionId, q.questionId), {
         ...q,
         runnerId: activeTarget.runnerId,
         sessionTitle: sessionTitleMap.get(`${activeTarget.runnerId}::${q.hubSessionId}`),

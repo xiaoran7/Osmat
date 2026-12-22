@@ -24,6 +24,7 @@ import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
+  interventionKey,
   remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
@@ -618,10 +619,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         void refreshSnapshot({ silent: true, forceHello: true });
         return false;
       }
-      const guardKey = `approval:${rid}:${approval.hubSessionId}:${approval.approvalId}`;
+      const key = interventionKey(rid, approval.hubSessionId, approval.approvalId);
+      const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
-      setResolvingIds((prev) => new Set(prev).add(approval.approvalId));
+      setResolvingIds((prev) => new Set(prev).add(key));
       beginCmdBusy();
       let succeeded = false;
       try {
@@ -642,10 +644,10 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           }
           triggerTactileFeedback(approved ? 'confirm' : 'light');
           setGlobalApprovals((prev) => {
-            const current = prev[approval.approvalId];
+            const current = prev[key];
             if (current?.runnerId !== rid || current.hubSessionId !== approval.hubSessionId || current.turnId !== approval.turnId) return prev;
             const copy = { ...prev };
-            delete copy[approval.approvalId];
+            delete copy[key];
             return copy;
           });
           return 'confirmed';
@@ -654,7 +656,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         return false;
       } finally {
         idempotencyRef.current.release(guardKey, succeeded);
-        setResolvingIds((prev) => { const next = new Set(prev); next.delete(approval.approvalId); return next; });
+        setResolvingIds((prev) => { const next = new Set(prev); next.delete(key); return next; });
         endCmdBusy();
       }
     },
@@ -670,10 +672,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
         return false;
       }
-      const guardKey = `question:${question.questionId}`;
+      const key = interventionKey(rid, question.hubSessionId, question.questionId);
+      const guardKey = `question:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
-      setResolvingIds((prev) => new Set(prev).add(question.questionId));
+      setResolvingIds((prev) => new Set(prev).add(key));
       beginCmdBusy();
       let succeeded = false;
       try {
@@ -686,9 +689,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           succeeded = true;
           triggerTactileFeedback('confirm');
           setGlobalQuestions((prev) => {
-            if (!prev[question.questionId]) return prev;
+            if (!prev[key]) return prev;
             const copy = { ...prev };
-            delete copy[question.questionId];
+            delete copy[key];
             return copy;
           });
           onToastRef.current('已回复远端提问');
@@ -700,7 +703,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         return false;
       } finally {
         idempotencyRef.current.release(guardKey, succeeded);
-        setResolvingIds((prev) => { const next = new Set(prev); next.delete(question.questionId); return next; });
+        setResolvingIds((prev) => { const next = new Set(prev); next.delete(key); return next; });
         endCmdBusy();
       }
     },

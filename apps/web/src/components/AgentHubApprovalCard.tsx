@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { RemotePendingApproval, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import { interventionKey } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { IconCheck, IconClose, IconShieldKey } from './Icons';
 
@@ -16,7 +17,7 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
   const decision = approval.decision;
   const status = feedback?.status === 'pending' ? decision?.status ?? 'pending' : feedback?.status ?? decision?.status;
   const choice = feedback?.choice ?? (decision?.approved ? 'allow' : 'decline');
-  const busy = status === 'submitting' || agentHub.cmdBusy || agentHub.resolvingIds.has(approval.approvalId);
+  const busy = status === 'submitting' || agentHub.cmdBusy || agentHub.resolvingIds.has(interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId));
   const offline = !agentHub.browserOnline || !session.online;
   const stale = Boolean((session.currentTurnId && approval.turnId && session.currentTurnId !== approval.turnId) ||
     (approval.hostGeneration && session.hostGeneration && approval.hostGeneration !== session.hostGeneration));

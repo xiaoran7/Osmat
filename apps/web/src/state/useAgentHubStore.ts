@@ -23,8 +23,8 @@ import { syncPendingChoices } from './remoteSessionPreferences';
 import {
   applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt, countPendingInterventionsForSession,
   isRemoteFrameForSession,
-  deriveGatewayPhase, extractInitialGlobalInterventions, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
-  mergeOptimisticTranscript, pruneReconciledOptimisticPrompts,
+  deriveGatewayPhase, interventionKey, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
+  mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, reconcileSnapshotInterventions,
   type AgentHubControlPhase, type AgentHubGatewayPhase, type GlobalRemoteApproval,
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
@@ -230,16 +230,12 @@ export function useAgentHubStore(params: {
             sessions: sessionsRef.current,
           });
         }
-        setGlobalApprovals((prev) =>
-          reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-            (fresh.pendingApprovals ?? []).map((app) => [app.approvalId, { ...app, runnerId: fresh.id }]),
-          ),
-        );
-        setGlobalQuestions((prev) =>
-          reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-            (fresh.pendingQuestions ?? []).map((q) => [q.questionId, { ...q, runnerId: fresh.id }]),
-          ),
-        );
+        if (runner) {
+          setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
+            (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }])));
+          setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
+            (fresh.pendingQuestions ?? []).map((q) => [interventionKey(fresh.id, q.hubSessionId, q.questionId), { ...q, runnerId: fresh.id }])));
+        }
       });
     }
   }, [writeCache]);
@@ -263,7 +259,7 @@ export function useAgentHubStore(params: {
           resetConnection();
           return;
         }
-        if (!snap.gateway && globalCursorRef.current > cursorAtStart && snap.cursor < globalCursorRef.current) return;
+        if (snap.gateway !== 'unavailable' && globalCursorRef.current > cursorAtStart && snap.cursor < globalCursorRef.current) return;
         setConfigured(true);
         setLoading(false);
         const pending = snap.gateway === 'pending';
@@ -278,10 +274,11 @@ export function useAgentHubStore(params: {
             () => onToastRef.current('归档已保存在本机，稍后重试同步'));
         }
         if (!snap.gateway) syncPendingChoices(snap.sessions);
-        const merged = mergeSlimRunnersWithoutFlash(runnersRef.current, snap.runners);
-        const nextRunners = stabilizeRunners(runnersRef.current, merged);
+        const prevRunners = runnersRef.current;
+        const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
+        const nextRunners = stabilizeRunners(prevRunners, merged);
         const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions, snapshotStartedAt);
-        const runnersChanged = nextRunners !== runnersRef.current;
+        const runnersChanged = nextRunners !== prevRunners;
         const sessionsChanged = nextSessions !== sessionsRef.current;
         if (runnersChanged) {
           runnersRef.current = nextRunners;
@@ -292,9 +289,11 @@ export function useAgentHubStore(params: {
           setSessions(nextSessions);
         }
 
-        const initialInterventions = extractInitialGlobalInterventions(nextRunners);
-        setGlobalApprovals((prev) => stabilizeRecordMap(prev, initialInterventions.approvals));
-        setGlobalQuestions((prev) => stabilizeRecordMap(prev, initialInterventions.questions));
+        const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
+        setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
+          (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]))));
+        setGlobalQuestions((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
+          (r) => (r.pendingQuestions ?? []).map((q) => [interventionKey(r.id, q.hubSessionId, q.questionId), { ...q, runnerId: r.id }]))));
 
         const now = Date.now();
         if (runnersChanged || sessionsChanged || errorRef.current !== '' || fromCacheRef.current || lastSyncedAtRef.current === null) {

@@ -25,6 +25,7 @@ import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
 import {
   applyBindingUpdatesToSessions,
   applyGlobalStreamFrameToInterventions,
+  interventionKey,
   isRemoteFrameForSession,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
@@ -403,7 +404,7 @@ describe('AgentHub remote-core forward contract', () => {
     }
 
     let approvals: Record<string, GlobalRemoteApproval> = {
-      'app-r2': {
+      [interventionKey('r2', 'hub-r2', 'app-r2')]: {
         runnerId: 'r2',
         approvalId: 'app-r2',
         hubSessionId: 'hub-r2',
@@ -429,8 +430,11 @@ describe('AgentHub remote-core forward contract', () => {
       (upd) => { questions = upd(questions); },
       () => {},
     );
-    expect(Object.keys(approvals).sort()).toEqual(['app-r1', 'app-r2']);
-    expect(Object.keys(questions)).toEqual(['q-r1']);
+    expect(Object.keys(approvals).sort()).toEqual([
+      interventionKey('r1', 'hub-r1', 'app-r1'),
+      interventionKey('r2', 'hub-r2', 'app-r2'),
+    ]);
+    expect(Object.keys(questions)).toEqual([interventionKey('r1', 'hub-r1', 'q-r1')]);
 
     applyGlobalStreamFrameToInterventions(
       { runner_id: 'r1', payload: { type: 'host_lost' } },
@@ -438,7 +442,7 @@ describe('AgentHub remote-core forward contract', () => {
       (upd) => { questions = upd(questions); },
       () => {},
     );
-    expect(Object.keys(approvals)).toEqual(['app-r2']);
+    expect(Object.keys(approvals)).toEqual([interventionKey('r2', 'hub-r2', 'app-r2')]);
     expect(Object.keys(questions)).toEqual([]);
   });
 

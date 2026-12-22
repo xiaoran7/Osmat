@@ -32,7 +32,19 @@ import {
   formatCompactTokens,
   formatThroughputFloor,
   formatUsd,
+  type RemoteRunnerInfo,
 } from '../src/lib/agenthubRemoteClient';
+import { mergeSlimRunnersWithoutFlash } from '../src/state/agentHubDiff';
+import {
+  applyGlobalStreamFrameToInterventions,
+  extractInitialGlobalInterventions,
+  interventionKey,
+  mergeGlobalPendingApprovals,
+  mergeGlobalPendingQuestions,
+  reconcileSnapshotInterventions,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+} from '../src/state/agentHubFsm';
 import {
   resetAndroidLoopbackTokenCacheForTest,
   withAndroidLoopbackAuth,
@@ -684,5 +696,49 @@ describe('@osmat/web code-review regressions', () => {
     const fullHtml = renderToStaticMarkup(createElement(MarkdownView, { content: multilineMathDoc }));
     expect(fullHtml).toContain('md-math-block');
     expect(fullHtml).toContain('After math paragraph stays intact.');
+  });
+
+  it('isolates concurrent sessions sharing bare approval/question IDs and preserves slim runner queues', () => {
+    let approvals: Record<string, GlobalRemoteApproval> = {};
+    let questions: Record<string, GlobalRemoteQuestion> = {};
+    const apply = (frame: { runner_id: string; payload: Record<string, unknown> }) =>
+      applyGlobalStreamFrameToInterventions(frame, (u) => { approvals = u(approvals); }, (u) => { questions = u(questions); }, () => {});
+
+    for (const [hub, turn] of [['hub-A', 'tA'], ['hub-B', 'tB']] as const) {
+      apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'approval_requested', binding: { hub_session_id: hub, runner_id: 'r1' }, approval: { approval_id: 'same-id', hub_session_id: hub, host_generation: 'g1', turn_id: turn } } } });
+      apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'question_requested', binding: { hub_session_id: hub, runner_id: 'r1' }, question: { question_id: 'same-q', hub_session_id: hub, host_generation: 'g1', turn_id: turn, prompt: `${hub}?` } } } });
+    }
+    expect(mergeGlobalPendingApprovals(approvals, { runnerId: 'r1', hubSessionId: 'hub-A' }, [], new Map())).toHaveLength(2);
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-A' }, [], new Map())).toHaveLength(2);
+
+    // Resolving Session A leaves Session B intact for both approvals and questions
+    apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'approval_resolved', approval_id: 'same-id', binding: { hub_session_id: 'hub-A', runner_id: 'r1' } } } });
+    apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'question_resolved', question_id: 'same-q', binding: { hub_session_id: 'hub-A', runner_id: 'r1' } } } });
+    expect(Object.keys(approvals)).toEqual([interventionKey('r1', 'hub-B', 'same-id')]);
+    expect(Object.keys(questions)).toEqual([interventionKey('r1', 'hub-B', 'same-q')]);
+
+    // Slim runner snapshot with sameGen retains pendingApprovals/pendingQuestions and preserves live SSE cards
+    const prevRunner: RemoteRunnerInfo = {
+      id: 'r1', online: true, hostGeneration: 'g1', workspaces: ['/ws'], workspaceLabels: {}, candidates: [], hasFullDiscovery: true,
+      pendingApprovals: [{ approvalId: 'same-id', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB' }],
+      pendingQuestions: [{ questionId: 'same-q', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB', prompt: 'B?' }],
+    };
+    const slimSameGen: RemoteRunnerInfo = { id: 'r1', online: true, hostGeneration: 'g1', workspaces: [], workspaceLabels: {}, candidates: [], hasFullDiscovery: false, pendingApprovals: [], pendingQuestions: [] };
+    const mergedSlim = mergeSlimRunnersWithoutFlash([prevRunner], [slimSameGen]);
+    expect(mergedSlim[0]?.pendingApprovals).toHaveLength(1);
+    expect(mergedSlim[0]?.pendingQuestions).toHaveLength(1);
+    expect(Object.keys(extractInitialGlobalInterventions(mergedSlim).approvals)).toEqual([interventionKey('r1', 'hub-B', 'same-id')]);
+
+    const sseOnly = { [interventionKey('r1', 'hub-C', 'sse-1')]: { runnerId: 'r1', approvalId: 'sse-1', hubSessionId: 'hub-C', hostGeneration: 'g1', turnId: 'tC' } };
+    const extract = (r: RemoteRunnerInfo): Array<[string, GlobalRemoteApproval]> =>
+      (r.pendingApprovals ?? []).map((a) => [interventionKey(r.id, a.hubSessionId, a.approvalId), { ...a, runnerId: r.id }]);
+    const afterSlim = reconcileSnapshotInterventions(sseOnly, [{ ...prevRunner, pendingApprovals: [] }], [slimSameGen], [{ ...slimSameGen, pendingApprovals: [] }], { snapshotStale: false, gatewayPartial: false }, extract);
+    expect(Object.keys(afterSlim)).toEqual([interventionKey('r1', 'hub-C', 'sse-1')]);
+
+    // hostGeneration change clears stale interventions
+    const slimNewGen: RemoteRunnerInfo = { ...slimSameGen, hostGeneration: 'g2' };
+    const mergedNewGen = mergeSlimRunnersWithoutFlash([prevRunner], [slimNewGen]);
+    expect(mergedNewGen[0]?.pendingApprovals).toBeUndefined();
+    expect(Object.keys(reconcileSnapshotInterventions(sseOnly, [prevRunner], [slimNewGen], mergedNewGen, { snapshotStale: false, gatewayPartial: false }, extract))).toEqual([]);
   });
 });

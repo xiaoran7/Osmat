@@ -260,9 +260,7 @@ export function mergeSlimRunnersWithoutFlash(
     const sameGen = Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
     return {
       ...r,
-      ...(r.localDirect !== undefined || prev.localDirect !== undefined
-        ? { localDirect: r.localDirect ?? prev.localDirect }
-        : {}),
+      ...(r.localDirect !== undefined || prev.localDirect !== undefined ? { localDirect: r.localDirect ?? prev.localDirect } : {}),
       deviceName: r.deviceName ?? prev.deviceName,
       workspaces: r.workspaces.length > 0 ? r.workspaces : prev.workspaces,
       workspaceLabels: Object.keys(r.workspaceLabels).length > 0 ? r.workspaceLabels : prev.workspaceLabels,
@@ -275,6 +273,8 @@ export function mergeSlimRunnersWithoutFlash(
       sessionRelease: r.sessionRelease ?? prev.sessionRelease,
       attachRunning: r.attachRunning ?? prev.attachRunning,
       candidates: mergeDiscovery(prev, r),
+      pendingApprovals: r.pendingApprovals?.length ? r.pendingApprovals : (sameGen ? prev.pendingApprovals : undefined),
+      pendingQuestions: r.pendingQuestions?.length ? r.pendingQuestions : (sameGen ? prev.pendingQuestions : undefined),
       discoveryPending: r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
       hasFullDiscovery: Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
     };

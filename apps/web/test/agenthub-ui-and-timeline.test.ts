@@ -33,6 +33,7 @@ import {
   sanitizeSessionTitle,
 } from '../src/lib/agenthubSessionTree';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import { interventionKey } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore, MergedRemoteTranscriptItem } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -589,5 +590,81 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('scopes resolvingIds busy state by composite (runnerId, hubSessionId, id) across approval and question cards', () => {
+    const baseHub = {
+      configured: true,
+      browserOnline: true,
+      streamState: 'connected',
+      controlPhase: 'controlled',
+      cmdBusy: false,
+      loadingHistory: false,
+      hasPendingOptimisticPrompt: false,
+      activeRunner: { id: 'r1', deviceName: 'demo-pc', online: true },
+      activeItems: [{ id: 'u1', kind: 'user', text: 'check' }],
+      activePlanSteps: [],
+      queue: { items: [], attachments: [], setAttachments: () => {} },
+      activePendingApprovals: [
+        { approvalId: 'shared-app', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB', toolName: 'Bash', commandPreview: 'ls' },
+      ],
+      activePendingQuestions: [
+        { questionId: 'shared-q', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB', prompt: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] },
+      ],
+      resolvingIds: new Set<string>([
+        interventionKey('r1', 'hub-A', 'shared-app'),
+        interventionKey('r1', 'hub-A', 'shared-q'),
+      ]),
+      refreshActiveHistory: async () => {},
+      sendOptimisticPrompt: async () => true,
+      sendSessionCommand: async () => true,
+      resolveApproval: async () => 'confirmed',
+      answerQuestion: async () => true,
+      retryOptimisticPrompt: async () => true,
+      dismissOptimisticPrompt: () => {},
+    } as unknown as AgentHubGlobalStore;
+
+    const sessionB: RemoteSessionInfo = {
+      runnerId: 'r1',
+      hubSessionId: 'hub-B',
+      title: 'Session B',
+      agent: 'codex',
+      workspacePath: 'D:/DemoSpace',
+      executionState: 'awaiting_permission',
+      controlConnected: true,
+      hostGeneration: 'g1',
+      online: true,
+    };
+
+    // Session A resolving 'shared-app' & 'shared-q' must NOT disable Session B's approval or question controls
+    const htmlNotBusy = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, { agentHub: baseHub, session: sessionB, isMobile: false }),
+      ),
+    );
+    expect(htmlNotBusy).toContain('Allow once');
+    expect(htmlNotBusy).not.toMatch(/<button[^>]*disabled=""[^>]*>[^<]*Allow once/);
+
+    // Session B resolving its own composite key MUST disable Session B's approval button
+    const htmlBusySelf = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub: {
+            ...baseHub,
+            resolvingIds: new Set<string>([
+              interventionKey('r1', 'hub-B', 'shared-app'),
+              interventionKey('r1', 'hub-B', 'shared-q'),
+            ]),
+          } as unknown as AgentHubGlobalStore,
+          session: sessionB,
+          isMobile: false,
+        }),
+      ),
+    );
+    expect(htmlBusySelf).toMatch(/<button[^>]*disabled=""[^>]*>(?:<[^>]+>)*Allow once/);
   });
 });

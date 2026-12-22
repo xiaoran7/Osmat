@@ -19,7 +19,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
-import type { MergedRemoteTranscriptItem } from '../state/agentHubFsm';
+import { interventionKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
@@ -501,15 +501,18 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} />
           ))}
 
-          {activePendingQuestions.map(question => (
-            <AgentHubQuestionCard
-              key={question.questionId}
-              question={question}
-              busy={cmdBusy || resolvingIds.has(question.questionId)}
-              isEn={isEn}
-              onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
-            />
-          ))}
+          {activePendingQuestions.map(question => {
+            const qKey = interventionKey(session.runnerId, question.hubSessionId, question.questionId);
+            return (
+              <AgentHubQuestionCard
+                key={qKey}
+                question={question}
+                busy={cmdBusy || resolvingIds.has(qKey)}
+                isEn={isEn}
+                onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
+              />
+            );
+          })}
         </div>
         <AgentHubComposerDock
           agentHub={agentHub}
