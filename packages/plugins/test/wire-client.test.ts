@@ -565,4 +565,111 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('tracks active unindexed tool slots, reuses repeated ids, avoids sparse collisions, and handles cumulative vs incremental function names', async () => {
+    const sse = (frames: Array<Record<string, unknown> | '[DONE]'>): ReadableStream<Uint8Array> => {
+      const enc = new TextEncoder();
+      return new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          for (const f of frames) {
+            ctrl.enqueue(enc.encode(`data: ${typeof f === 'string' ? f : JSON.stringify(f)}\n\n`));
+          }
+          ctrl.close();
+        },
+      });
+    };
+
+    // Unindexed multi-tool stream: second tool opens with a new id, then argument chunks omit both index and id
+    const unindexedMulti = await parseOpenAiCompletionsSse(
+      sse([
+        { choices: [{ delta: { tool_calls: [{ id: 'call_1', function: { name: 'read_file', arguments: '{"path":' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ function: { arguments: '"a.ts"}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ id: 'call_2', function: { name: 'write_file', arguments: '{"path":' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ function: { arguments: '"b.ts"}' } }] } }] },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        '[DONE]',
+      ]),
+      { markFirstDelta: () => {} },
+    );
+    expect(unindexedMulti.streamError).toBeUndefined();
+    expect(unindexedMulti.toolCalls.map((t) => ({ id: t.id, name: t.name, input: t.input }))).toEqual([
+      { id: 'call_1', name: 'read_file', input: { path: 'a.ts' } },
+      { id: 'call_2', name: 'write_file', input: { path: 'b.ts' } },
+    ]);
+
+    // Repeated id deltas without index reuse their existing slots (including interleaved updates)
+    const repeatedIds = await parseOpenAiCompletionsSse(
+      sse([
+        { choices: [{ delta: { tool_calls: [{ id: 'call_a', function: { name: 'tool_a', arguments: '{"a":' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ id: 'call_b', function: { name: 'tool_b', arguments: '{"b":' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ id: 'call_a', function: { arguments: '1}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ id: 'call_b', function: { arguments: '2}' } }] } }] },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      ]),
+      { markFirstDelta: () => {} },
+    );
+    expect(repeatedIds.streamError).toBeUndefined();
+    expect(repeatedIds.toolCalls.map((t) => ({ id: t.id, name: t.name, input: t.input }))).toEqual([
+      { id: 'call_a', name: 'tool_a', input: { a: 1 } },
+      { id: 'call_b', name: 'tool_b', input: { b: 2 } },
+    ]);
+
+    // Mixed explicit sparse indices (0 and 2) + unindexed delta with new id does not collide with slot 2
+    const mixedSparse = await parseOpenAiCompletionsSse(
+      sse([
+        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_0', function: { name: 'first', arguments: '{"k":0}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 2, id: 'call_2', function: { name: 'second', arguments: '{"k":2}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ id: 'call_3', function: { name: 'third', arguments: '{"k":' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ function: { arguments: '3}' } }] } }] },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      ]),
+      { markFirstDelta: () => {} },
+    );
+    expect(mixedSparse.streamError).toBeUndefined();
+    expect(mixedSparse.toolCalls.map((t) => ({ id: t.id, name: t.name, input: t.input }))).toEqual([
+      { id: 'call_0', name: 'first', input: { k: 0 } },
+      { id: 'call_2', name: 'second', input: { k: 2 } },
+      { id: 'call_3', name: 'third', input: { k: 3 } },
+    ]);
+
+    // Multi-item unindexed frame without ids preserves arrPos fallback
+    const multiItemNoIds = await parseOpenAiCompletionsSse(
+      sse([
+        {
+          choices: [{
+            delta: {
+              tool_calls: [
+                { function: { name: 'alpha', arguments: '{"x":1}' } },
+                { function: { name: 'beta', arguments: '{"y":2}' } },
+              ],
+            },
+          }],
+        },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      ]),
+      { markFirstDelta: () => {} },
+    );
+    expect(multiItemNoIds.toolCalls.map((t) => ({ name: t.name, input: t.input }))).toEqual([
+      { name: 'alpha', input: { x: 1 } },
+      { name: 'beta', input: { y: 2 } },
+    ]);
+
+    // Cumulative function name prefixes replace cleanly while true incremental chunks concatenate
+    const nameModes = await parseOpenAiCompletionsSse(
+      sse([
+        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_cum', function: { name: 'read' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'read_file', arguments: '{"p":"x"}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'read_file' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_inc', function: { name: 'read' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 1, function: { name: '_file', arguments: '{"p":"y"}' } }] } }] },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      ]),
+      { markFirstDelta: () => {} },
+    );
+    expect(nameModes.streamError).toBeUndefined();
+    expect(nameModes.toolCalls.map((t) => ({ id: t.id, name: t.name, input: t.input }))).toEqual([
+      { id: 'call_cum', name: 'read_file', input: { p: 'x' } },
+      { id: 'call_inc', name: 'read_file', input: { p: 'y' } },
+    ]);
+  });
 });

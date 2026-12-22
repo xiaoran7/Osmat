@@ -515,6 +515,8 @@ export async function parseOpenAiCompletionsSse(
 ): Promise<ProtocolParseOutcome> {
   const col = createTurnCollector(ctx);
   const accumulators = new Map<number, { id: string; name: string; argChunks: string[]; emitted: boolean }>();
+  const idToIdx = new Map<string, number>();
+  let lastUnindexedIdx: number | undefined;
   let unflushedCount = 0;
   let sawAnyChoice = false;
   let sawFinishOrDone = false;
@@ -559,13 +561,26 @@ export async function parseOpenAiCompletionsSse(
           const tc = asRecord(delta.tool_calls[arrPos]);
           if (!tc) continue;
           const explicitIdx = typeof tc.index === 'number' ? tc.index : undefined;
-          let idx = explicitIdx ?? arrPos;
           const incomingId = nonEmptyStr(tc.id);
-          if (explicitIdx === undefined && incomingId) {
-            const existingSlot = accumulators.get(idx);
-            if (existingSlot && existingSlot.id && existingSlot.id !== incomingId) {
-              idx = accumulators.size;
+          let idx: number;
+          if (explicitIdx !== undefined) {
+            idx = explicitIdx;
+          } else if (incomingId) {
+            const knownIdx = idToIdx.get(incomingId);
+            if (knownIdx !== undefined) {
+              idx = knownIdx;
+            } else {
+              idx = arrPos;
+              const existingSlot = accumulators.get(idx);
+              if (existingSlot && existingSlot.id && existingSlot.id !== incomingId) {
+                idx = accumulators.size;
+                while (accumulators.has(idx)) idx += 1;
+              }
             }
+          } else if (delta.tool_calls.length === 1 && lastUnindexedIdx !== undefined) {
+            idx = lastUnindexedIdx;
+          } else {
+            idx = arrPos;
           }
           let acc = accumulators.get(idx);
           if (!acc) {
@@ -573,11 +588,15 @@ export async function parseOpenAiCompletionsSse(
             accumulators.set(idx, acc);
             unflushedCount += 1;
           }
-          if (incomingId) acc.id = incomingId;
+          if (incomingId) {
+            acc.id = incomingId;
+            idToIdx.set(incomingId, idx);
+          }
+          if (explicitIdx === undefined) lastUnindexedIdx = idx;
           const fn = asRecord(tc.function);
           if (typeof fn?.name === 'string' && fn.name.length > 0) {
-            if (!acc.name) acc.name = fn.name;
-            else if (acc.name !== fn.name) acc.name = `${acc.name}${fn.name}`;
+            if (!acc.name || fn.name.startsWith(acc.name)) acc.name = fn.name;
+            else acc.name = `${acc.name}${fn.name}`;
           }
           if (typeof fn?.arguments === 'string' && fn.arguments.length > 0) acc.argChunks.push(fn.arguments);
         }
