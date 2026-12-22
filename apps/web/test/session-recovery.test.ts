@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildAgentHubSidebarModel, enrichSessionsWithRunners, sanitizeSessionTitle, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { clearPromptImages, rememberSentImages } from '../src/state/remotePromptImages';
@@ -8,7 +8,7 @@ import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/l
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
-import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
+import { RemoteV3RequestError, createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
 import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { readFileAsRemoteAttachment } from '../src/components/AgentHubComposer';
 import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
@@ -16,7 +16,21 @@ import { remotePermissionSettings } from '../src/lib/composerPermissions';
 import { applyPromptReceipt } from '../src/state/agentHubFsm';
 import { runningSendIntent } from '../src/lib/sendIntent';
 import { canStartQueuedTurn, queueCommand, remoteQueuePath } from '../src/state/useRemotePromptQueue';
-import { draftAction } from '../src/state/useSharedDraft';
+import {
+  buildDraftStorageKey,
+  buildSessionDraftScopeKey,
+  classifyDraftError,
+  createSharedDraftSync,
+  draftAction,
+  getDraftEndpointCapability,
+  legacySessionDraftScopeKey,
+  readScopedSessionDraft,
+  resetDraftEndpointCapabilities,
+  type SharedDraftErrorKind,
+  type SharedDraftSnapshot,
+  type SharedDraftStatus,
+} from '../src/state/useSharedDraft';
+import { writeSessionDraft } from '../src/utils/experienceContinuity';
 import { refreshRoomPage } from '../src/state/useDovetPluginStore';
 import { settleSessionQueue } from '../src/state/productSessionTree';
 import { externalLinkUrl, localPageUrl } from '../src/utils/externalLinks';
@@ -613,5 +627,163 @@ describe('Remote session recovery', () => {
       payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } },
     }));
     expect(foldRemoteEvents(events, 'hub').items.at(-1)).toMatchObject({ text: '完成', durationMs: 12500 });
+  });
+
+  it('scopes local drafts by normalized endpoint and account with safe anonymous legacy fallback', () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    vi.stubGlobal('window', { localStorage: storage, sessionStorage: storage });
+    try {
+      const target = { runnerId: 'pc', hubSessionId: 'hub' };
+      const scopeA1 = { endpoint: 'https://GW.Example.com/', account: 'user:alice' };
+      const scopeA2 = { endpoint: 'https://gw.example.com', account: 'user:alice' };
+      const scopeB = { endpoint: 'https://gw.example.com', account: 'user:bob' };
+      const scopeOtherGw = { endpoint: 'https://other.example.com', account: 'user:alice' };
+
+      expect(buildSessionDraftScopeKey(target, scopeA1)).toBe(buildSessionDraftScopeKey(target, scopeA2));
+      expect(buildDraftStorageKey('/sessions/pc/hub/queue', scopeA1)).toBe(buildDraftStorageKey('/sessions/pc/hub/queue', scopeA2));
+      expect(buildDraftStorageKey('/sessions/pc/hub/queue', scopeA1)).not.toBe(buildDraftStorageKey('/sessions/pc/hub/queue', scopeB));
+      expect(buildDraftStorageKey('/sessions/pc/hub/queue', scopeA1)).not.toBe(buildDraftStorageKey('/sessions/pc/hub/queue', scopeOtherGw));
+
+      // Account A writes a draft; Account B never sees it; switching back to A restores it.
+      writeSessionDraft(buildSessionDraftScopeKey(target, scopeA1), 'Alice private draft');
+      expect(readScopedSessionDraft(target, scopeB)).toBe('');
+      expect(readScopedSessionDraft(target, scopeOtherGw)).toBe('');
+      expect(readScopedSessionDraft(target, scopeA2)).toBe('Alice private draft');
+
+      // Legacy unscoped draft is readable only in local/anonymous mode, never leaked to authenticated accounts.
+      writeSessionDraft(legacySessionDraftScopeKey(target), 'Legacy local-only draft');
+      expect(readScopedSessionDraft(target, { endpoint: 'https://gw.example.com' })).toBe('Legacy local-only draft');
+      expect(readScopedSessionDraft(target, scopeB)).toBe('');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('writes once per effective edit with text-only payload, recovers conflicts, and halts polling on 404/405/501', async () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    const winListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    vi.stubGlobal('window', {
+      localStorage: storage,
+      sessionStorage: storage,
+      addEventListener: (ev: string, fn: () => void) => { (winListeners.get(ev) ?? winListeners.set(ev, new Set()).get(ev)!).add(fn); },
+      removeEventListener: (ev: string, fn: () => void) => { winListeners.get(ev)?.delete(fn); },
+    });
+    vi.stubGlobal('document', {
+      hidden: false,
+      addEventListener: (ev: string, fn: () => void) => { (docListeners.get(ev) ?? docListeners.set(ev, new Set()).get(ev)!).add(fn); },
+      removeEventListener: (ev: string, fn: () => void) => { docListeners.get(ev)?.delete(fn); },
+    });
+    vi.useFakeTimers();
+    try {
+      resetDraftEndpointCapabilities();
+      const path = '/sessions/pc/hub/queue';
+      const scope = { endpoint: 'https://gw.example.com', account: 'user:alice' };
+      const calls: object[] = [];
+      let text = '';
+      let conflict: SharedDraftSnapshot | null = null;
+      let lastStatus: SharedDraftStatus = 'idle';
+      let lastError: SharedDraftErrorKind | null = null;
+      let serverDraft: SharedDraftSnapshot = { revision: 0, text: '' };
+
+      const engine = createSharedDraftSync({
+        path,
+        storageKey: buildDraftStorageKey(path, scope),
+        endpoint: scope.endpoint,
+        getText: () => text,
+        setText: (v) => { text = v; },
+        onConflict: (c) => { conflict = c; },
+        onStatus: (s, e) => { lastStatus = s; lastError = e; },
+        requestFn: async (_p, body) => {
+          calls.push(body);
+          const req = body as { action: string; text?: string; revision?: number };
+          if (req.action === 'draft') return { ...serverDraft };
+          if (req.revision !== serverDraft.revision) {
+            throw new RemoteV3RequestError('draft_conflict', 409, 'draft_conflict', { ...serverDraft });
+          }
+          serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
+          return { ...serverDraft };
+        },
+      });
+
+      engine.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toEqual([{ action: 'draft' }]);
+      expect(lastStatus).toBe('synced');
+
+      // Effective edit sends ONLY 1 save_draft POST with plain text only (no pre-write draft fetch, no attachments).
+      calls.length = 0;
+      text = 'a'.repeat(105);
+      engine.notifyLocalChange(false);
+      await vi.advanceTimersByTimeAsync(650);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toEqual({ action: 'save_draft', text: 'a'.repeat(105), revision: 0 });
+      expect(Object.keys(calls[0]!).sort()).toEqual(['action', 'revision', 'text']);
+
+      // Explicit 409 conflict surfaces conflict without extra fetch when remote draft is in payload; keepLocal writes once.
+      serverDraft = { revision: 2, text: 'from other device' };
+      calls.length = 0;
+      text = 'local diverged edit';
+      engine.notifyLocalChange(false);
+      await vi.advanceTimersByTimeAsync(650);
+      expect(calls).toHaveLength(1);
+      expect(conflict).toEqual({ revision: 2, text: 'from other device' });
+      expect(lastStatus).toBe('conflict');
+
+      calls.length = 0;
+      engine.resolveKeepLocal(2);
+      await vi.advanceTimersByTimeAsync(650);
+      expect(calls).toEqual([{ action: 'save_draft', text: 'local diverged edit', revision: 2 }]);
+      expect(conflict).toBeNull();
+      expect(lastStatus).toBe('synced');
+      engine.stop();
+
+      // Old gateway 404/405/501 stops the 20s poll timer immediately and preserves local text.
+      for (const status of [404, 405, 501] as const) {
+        resetDraftEndpointCapabilities();
+        const oldEndpoint = `https://old-${status}.example.com`;
+        let oldText = 'keep my local draft';
+        let oldCalls = 0;
+        const oldEngine = createSharedDraftSync({
+          path,
+          storageKey: buildDraftStorageKey(path, { endpoint: oldEndpoint, account: 'user:alice' }),
+          endpoint: oldEndpoint,
+          getText: () => oldText,
+          setText: (v) => { oldText = v; },
+          onConflict: () => {},
+          onStatus: (s, e) => { lastStatus = s; lastError = e; },
+          requestFn: async () => {
+            oldCalls += 1;
+            throw new RemoteV3RequestError(`HTTP_${status}`, status);
+          },
+        });
+        oldEngine.start();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(oldCalls).toBe(1);
+        expect(getDraftEndpointCapability(oldEndpoint)).toBe('unsupported');
+        expect(lastStatus).toBe('unsupported');
+        expect(lastError).toBe('unsupported');
+        expect(oldText).toBe('keep my local draft');
+        // Advancing 60s (3x 20s poll intervals) triggers zero further requests.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(oldCalls).toBe(1);
+        oldEngine.stop();
+      }
+      expect(classifyDraftError(new Error('not_implemented')).kind).toBe('unsupported');
+    } finally {
+      resetDraftEndpointCapabilities();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

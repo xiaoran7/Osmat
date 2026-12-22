@@ -9,7 +9,7 @@ import { isCodexGoalCommand } from '../lib/agentSlashCommands';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { useSharedDraft } from '../state/useSharedDraft';
+import { readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
 import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
@@ -20,6 +20,7 @@ export interface AgentHubComposerDockProps {
   agentHub: AgentHubGlobalStore;
   session: RemoteSessionInfo;
   sessionScopeKey: string;
+  draftScope?: DraftScopeIdentity;
   stageVisible?: boolean;
   runnerLabel: string;
   contextUsage?: ComposerProps['contextUsage'];
@@ -44,6 +45,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   agentHub,
   session,
   sessionScopeKey,
+  draftScope,
   stageVisible,
   runnerLabel,
   contextUsage,
@@ -63,7 +65,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   syncDrafts,
   onDispatchPayload,
 }: AgentHubComposerDockProps) {
-  const [promptDraft, setPromptDraft] = useState<string>(() => readSessionDraft(sessionScopeKey));
+  const [promptDraft, setPromptDraft] = useState<string>(() => readScopedSessionDraft(session, draftScope));
   const draftRef = useRef(promptDraft);
   draftRef.current = promptDraft;
 
@@ -72,7 +74,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const selectedIndex = Math.max(0, Math.min(queueIndex, queued.length - 1));
   const bufferedPayload = queued[selectedIndex];
 
-  const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft);
+  const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
   useEffect(() => () => writeSessionDraft(sessionScopeKey, draftRef.current), [sessionScopeKey]);
 
@@ -124,6 +126,15 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
             <button type="button" className="remote-card-mini-copy" onClick={sharedDraft.keepLocal}>{isEn ? 'Keep mine' : '保留本机'}</button>
             <button type="button" className="remote-card-mini-copy" onClick={sharedDraft.useRemote}>{isEn ? 'Use other' : '使用另一端'}</button>
           </div>
+        </div>
+      )}
+      {!sharedDraft.conflict && syncDrafts && sharedDraft.status === 'unsupported' && (
+        <div className="ah-queued-banner" role="status" data-draft-capability="unsupported">
+          <span className="ah-queued-text">
+            {isEn
+              ? 'Gateway does not support shared drafts · Local only'
+              : '当前网关不支持草稿同步，草稿仅保存在本机'}
+          </span>
         </div>
       )}
       <AgentHubComposer

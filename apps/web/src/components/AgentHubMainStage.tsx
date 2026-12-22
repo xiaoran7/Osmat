@@ -16,6 +16,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
@@ -81,7 +82,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 }: AgentHubMainStageProps) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
-  const sessionScopeKey = `ah:${session.runnerId}::${session.hubSessionId}`;
+  const sessionScopeKey = buildSessionDraftScopeKey(session, agentHub.draftScope);
   const [pageUrl, setPageUrl] = useState('');
   useEffect(() => setPageUrl(''), [sessionScopeKey, stageVisible]);
 
@@ -512,9 +513,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           ))}
         </div>
         <AgentHubComposerDock
+          key={sessionScopeKey}
           agentHub={agentHub}
           session={session}
           sessionScopeKey={sessionScopeKey}
+          draftScope={agentHub.draftScope}
           stageVisible={stageVisible}
           runnerLabel={runnerLabel}
           contextUsage={agentHub.activeContext}

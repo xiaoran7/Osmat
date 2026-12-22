@@ -76,7 +76,7 @@ export function useAgentHubStore(params: {
 }): AgentHubGlobalStore {
   const { agentHubBaseUrl, initialTarget = null, onToast } = params;
   const network = useNetworkStatus();
-  const { initial, endpointKey, writeCache } = useAgentHubEndpoint(params);
+  const { initial, endpointKey, draftScope, writeCache } = useAgentHubEndpoint(params);
   const cached = initial.cache;
 
   const [configured, setConfigured] = useState<boolean>(
@@ -775,7 +775,7 @@ export function useAgentHubStore(params: {
   const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
     activeSession, optimisticPrompts, pushToast);
   return useMemo<AgentHubGlobalStore>(() => ({
-    queue,
+    queue, draftScope,
     configured, loading, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,
     lastSyncedAt, fromCache, runners: titledRunners, onlineRunners, sessions: hydratedSessions, activeTarget, activeSession, activeRunner,
     activeItems, activeContext, activePlanSteps: activeFolded.planSteps, activeRetry: activeFolded.retry,
@@ -791,7 +791,7 @@ export function useAgentHubStore(params: {
     dismissOptimisticPrompt: actions.dismissOptimisticPrompt, resolveApproval: actions.resolveApproval,
     answerQuestion: actions.answerQuestion, delegateOsmatToRunner: actions.delegateOsmatToRunner, pushToast,
   }), [
-    queue, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activeRunner, activeSession, activeTarget,
+    queue, draftScope, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activeRunner, activeSession, activeTarget,
     allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, gatewayPhase,
     hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState, network.online, onlineRunners, switching,
     pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, selectRemoteSession, warmRemoteSession, streamState,

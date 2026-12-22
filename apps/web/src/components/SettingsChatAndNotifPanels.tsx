@@ -5,8 +5,10 @@
  */
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
+import { usePlatformGateway } from '../lib/platformGateway';
 import { openOsmatHomeFolder } from '../state/productConfigActions';
 import type { OsmatUiPreferences, RunningSendMode } from '../state/uiPreferences';
+import { resolveDraftScope, useDraftEndpointCapability } from '../state/useSharedDraft';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import {
@@ -49,6 +51,16 @@ export function SettingsChatPanel({
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const platformCtx = usePlatformGateway();
+  const draftScope = resolveDraftScope({
+    gatewayBaseUrl: store.gatewayBaseUrl,
+    agentHubBaseUrl: store.settings.agentHubBaseUrl,
+    hasAgentHubAuth: store.settings.hasAgentHubAuth,
+    agentHubTokenMasked: store.settings.agentHubTokenMasked,
+    platformUserId: platformCtx.account?.user.user_id,
+    workspaceOwnerId: platformCtx.account?.workspace?.workspace_owner_id,
+  });
+  const draftCapability = useDraftEndpointCapability(draftScope.endpoint);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [subView, setSubView] = useState<ChatSubView>('main');
@@ -338,6 +350,15 @@ export function SettingsChatPanel({
           checked={prefs.chat.syncDrafts === true}
           onChange={on => updateUiPrefs(p => ({ ...p, chat: { ...p.chat, syncDrafts: on } }))}
         />
+        {draftCapability === 'unsupported' ? (
+          <div className="settings-inline-pad" role="status" data-draft-capability="unsupported">
+            <p className="muted-text" style={{ margin: 0, fontSize: '0.8125rem', lineHeight: 1.5, fontWeight: 500 }}>
+              {isEn
+                ? 'Current gateway does not support shared drafts; unsent text stays saved on this device.'
+                : '当前网关不支持跨设备草稿同步，未发送文字仅保存在本机。'}
+            </p>
+          </div>
+        ) : null}
         <SettingsDivider />
         <SettingsFieldRow title={t.rowRunningSend} detail={t.rowRunningSendDetail}>
           <SegmentedControl<RunningSendMode>

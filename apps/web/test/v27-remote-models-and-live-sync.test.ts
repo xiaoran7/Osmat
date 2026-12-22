@@ -8,6 +8,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
+import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
+import { SettingsChatPanel } from '../src/components/SettingsChatAndNotifPanels';
+import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import { resetDraftEndpointCapabilities, setDraftEndpointCapability } from '../src/state/useSharedDraft';
 import { parseSharedComposer } from '../src/lib/agenthubRemoteClient';
 import { syncSessionChoice } from '../src/state/remoteSessionPreferences';
 import { COMPOSER_PERMISSIONS } from '../src/lib/composerPermissions';
@@ -596,5 +600,127 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
 
     const mobileRemoteChoices = resolveRunnerRemoteAgents(localRunner, { excludeOsmat: false });
     expect(mobileRemoteChoices.some((c) => c.brandId === 'osmat')).toBe(true);
+  });
+
+  it('defaults shared draft sync off and surfaces unsupported-gateway status in composer dock and settings', () => {
+    expect(DEFAULT_UI_PREFS.chat.syncDrafts).toBe(false);
+    resetDraftEndpointCapabilities();
+    const endpoint = 'https://legacy-gateway.example.com';
+    const session: RemoteSessionInfo = {
+      runnerId: 'dev_demo-pc',
+      hubSessionId: 'hub-draft-1',
+      agent: 'codex',
+      workspacePath: 'ws-demospace-12345678',
+      title: 'Draft check',
+      online: true,
+      controlConnected: true,
+      executionState: 'idle',
+    };
+    const fakeAgentHub = {
+      queue: {
+        items: [],
+        busy: false,
+        attachments: [],
+        setAttachments: vi.fn(),
+        enqueue: vi.fn(),
+        remove: vi.fn(),
+        steer: vi.fn(),
+      },
+      sendSessionCommand: vi.fn(),
+      pushToast: vi.fn(),
+    } as unknown as AgentHubGlobalStore;
+    const fakeStore = {
+      connectionMode: 'server-hub',
+      gatewayBaseUrl: endpoint,
+      hostCapabilities: { platform: 'browser', workspaceRoot: '/ws' },
+      settings: { startInstruction: '', agentHubBaseUrl: endpoint },
+      skills: [],
+      pushToast: vi.fn(),
+      updateSettings: vi.fn(async () => true),
+    } as unknown as OsmatProductStore;
+
+    try {
+      // Unsupported gateway capability notice appears in both composer dock (when syncDrafts on) and settings panel.
+      setDraftEndpointCapability(endpoint, 'unsupported');
+      const dockZh = renderToStaticMarkup(
+        createElement(AgentHubComposerDock, {
+          agentHub: fakeAgentHub,
+          session,
+          sessionScopeKey: 'ah:test',
+          draftScope: { endpoint, account: 'user:alice' },
+          runnerLabel: 'demo-pc',
+          modelOptions: [],
+          codexGoal: false,
+          canSendGoalNow: false,
+          isMobile: false,
+          isEn: false,
+          isRemoteRunning: false,
+          cmdBusy: false,
+          controlPending: false,
+          browserOnline: true,
+          canDeliverNow: true,
+          canSteer: false,
+          syncDrafts: true,
+          onDispatchPayload: async () => true,
+        }),
+      );
+      expect(dockZh).toContain('data-draft-capability="unsupported"');
+      expect(dockZh).toContain('role="status"');
+      expect(dockZh).toContain('当前网关不支持草稿同步');
+
+      const dockDisabled = renderToStaticMarkup(
+        createElement(AgentHubComposerDock, {
+          agentHub: fakeAgentHub,
+          session,
+          sessionScopeKey: 'ah:test',
+          draftScope: { endpoint, account: 'user:alice' },
+          runnerLabel: 'demo-pc',
+          modelOptions: [],
+          codexGoal: false,
+          canSendGoalNow: false,
+          isMobile: false,
+          isEn: true,
+          isRemoteRunning: false,
+          cmdBusy: false,
+          controlPending: false,
+          browserOnline: true,
+          canDeliverNow: true,
+          canSteer: false,
+          syncDrafts: false,
+          onDispatchPayload: async () => true,
+        }),
+      );
+      expect(dockDisabled).not.toContain('data-draft-capability="unsupported"');
+
+      const settingsHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh' },
+          createElement(SettingsChatPanel, {
+            store: fakeStore,
+            prefs: { ...DEFAULT_UI_PREFS, chat: { ...DEFAULT_UI_PREFS.chat, syncDrafts: true } },
+            updateUiPrefs: vi.fn(),
+          }),
+        ),
+      );
+      expect(settingsHtml).toContain('data-draft-capability="unsupported"');
+      expect(settingsHtml).toContain('当前网关不支持跨设备草稿同步');
+
+      setDraftEndpointCapability(endpoint, 'supported');
+      const supportedSettingsHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en' },
+          createElement(SettingsChatPanel, {
+            store: fakeStore,
+            prefs: { ...DEFAULT_UI_PREFS, chat: { ...DEFAULT_UI_PREFS.chat, syncDrafts: true } },
+            updateUiPrefs: vi.fn(),
+          }),
+        ),
+      );
+      expect(supportedSettingsHtml).not.toContain('data-draft-capability="unsupported"');
+    } finally {
+      resetDraftEndpointCapabilities();
+    }
   });
 });

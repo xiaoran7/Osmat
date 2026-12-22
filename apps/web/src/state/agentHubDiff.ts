@@ -59,7 +59,7 @@ export interface AgentHubGlobalStore {
   loadingHistory: boolean;
   historyFailed: boolean;
   hasPendingOptimisticPrompt: boolean;
-  queue: ReturnType<typeof useRemotePromptQueue>;
+  queue: ReturnType<typeof useRemotePromptQueue>; draftScope?: { endpoint?: string; account?: string };
   launchingKey: string | null;
   cmdBusy: boolean;
   resolvingIds: ReadonlySet<string>;

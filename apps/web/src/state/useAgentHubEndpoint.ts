@@ -1,7 +1,9 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
+import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
 import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
+import { resolveDraftScope } from './useSharedDraft';
 
 type Endpoint = NonNullable<CachedAgentHubSnapshot['endpoint']>;
 
@@ -16,11 +18,18 @@ export function useAgentHubEndpoint(settings: {
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
 }) {
+  const platformCtx = usePlatformGateway();
+  const platformUserId = platformCtx.account?.user.user_id;
+  const workspaceOwnerId = platformCtx.account?.workspace?.workspace_owner_id;
   const hub = computeDeterministicPrefixHash((settings.gatewayBaseUrl ?? getStoredGatewayBaseUrl()).trim());
-  const account = settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined
+  const account = settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined && !platformUserId
     ? undefined
     : computeDeterministicPrefixHash(JSON.stringify([
-        settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''), !!settings.hasAgentHubAuth, settings.agentHubTokenMasked ?? '',
+        settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''),
+        !!settings.hasAgentHubAuth,
+        settings.agentHubTokenMasked ?? '',
+        platformUserId ?? '',
+        workspaceOwnerId ?? '',
       ]));
   const [initial] = useState(() => {
     const cache = readCachedAgentHubSnapshot();
@@ -35,9 +44,20 @@ export function useAgentHubEndpoint(settings: {
   useLayoutEffect(() => {
     previous.current = { hub, account: changed ? account : account ?? previous.current.account, revision };
   }, [hub, account, changed, revision]);
+  const draftScope = useMemo(
+    () => resolveDraftScope({
+      gatewayBaseUrl: settings.gatewayBaseUrl,
+      agentHubBaseUrl: settings.agentHubBaseUrl,
+      hasAgentHubAuth: settings.hasAgentHubAuth,
+      agentHubTokenMasked: settings.agentHubTokenMasked,
+      platformUserId,
+      workspaceOwnerId,
+    }),
+    [settings.gatewayBaseUrl, settings.agentHubBaseUrl, settings.hasAgentHubAuth, settings.agentHubTokenMasked, platformUserId, workspaceOwnerId],
+  );
   const writeCache = useCallback((snapshot: CachedAgentHubSnapshot) => {
     const { hub, account } = previous.current;
     writeCachedAgentHubSnapshot({ ...snapshot, endpoint: { hub, account } });
   }, []);
-  return { initial, endpointKey: String(revision), writeCache };
+  return { initial, endpointKey: String(revision), draftScope, writeCache };
 }

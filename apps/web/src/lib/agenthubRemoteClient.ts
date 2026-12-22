@@ -88,10 +88,16 @@ export function makeClientCmdId(): string {
   return `osmat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export class RemoteV3RequestError extends Error {
+  constructor(message: string, readonly status: number, readonly code = message, readonly payload?: Record<string, unknown>) {
+    super(message); this.name = 'RemoteV3RequestError';
+  }
+}
+
 async function fetchRemoteJson<T>(
   path: string,
   init: RequestInit = {},
-): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string }> {
+): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string; errorPayload?: Record<string, unknown> }> {
   const url = resolveHubApiUrl(path);
   const reqInit: RequestInit = { credentials: init.credentials ?? 'same-origin', ...(init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) }) };
   const res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
@@ -104,7 +110,7 @@ async function fetchRemoteJson<T>(
   if (!res.ok) {
     const code = String(raw.error ?? raw.code ?? `HTTP_${res.status}`);
     const fallback = typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim() : code;
-    return { ok: false, status: res.status, data: null, errorCode: code, errorMessage: formatRemoteErrorCode(code, fallback) };
+    return { ok: false, status: res.status, data: null, errorCode: code, errorMessage: formatRemoteErrorCode(code, fallback), errorPayload: raw };
   }
   return { ok: true, status: res.status, data: raw as unknown as T };
 }
@@ -124,14 +130,15 @@ export async function requestRemoteV3Json<T>(
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: reqSignal }
     : { method: 'GET', signal: reqSignal };
   if (typeof init.body === 'string' && fullPath.endsWith('/queue') && exceedsUtf8Bytes(init.body)) {
-    throw new Error('payload_too_large');
+    throw new RemoteV3RequestError('payload_too_large', 413, 'payload_too_large');
   }
   const res = await fetchRemoteJson<T>(fullPath, init);
   if (!res.ok || res.data === null) {
     if (res.status === 401 || res.status === 403) {
-      throw new Error('authentication_required');
+      throw new RemoteV3RequestError('authentication_required', res.status, res.errorCode || 'authentication_required', res.errorPayload);
     }
-    throw new Error(res.errorCode || `HTTP_${res.status}`);
+    const code = res.errorCode || `HTTP_${res.status}`;
+    throw new RemoteV3RequestError(code, res.status, code, res.errorPayload);
   }
   return res.data;
 }
