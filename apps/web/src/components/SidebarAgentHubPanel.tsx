@@ -6,7 +6,6 @@ import {
 } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import { combineConversations, filterConversations, LOCAL_DEVICE, type Conversation } from '../lib/conversationList';
-import { LocalSessionActions, SessionRenameInput } from './LocalSessionActions';
 import { syncMirroredArchives, useArchivedRemoteSessions } from '../state/archivedSessionsStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
@@ -15,15 +14,13 @@ import { preloadAgentHubMain } from '../utils/viewPreloader';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
 import {
-  IconArchive,
-  IconCheck,
   IconCheckSquare,
   IconClose,
   IconMonitor,
-  IconRestore,
   IconSearch,
   IconShieldKey,
 } from './Icons';
+import { SidebarSessionRow } from './SidebarSessionRow';
 
 const PAGE_SIZE = 24;
 const EXPAND_ALL_AFTER_CLICKS = 2;
@@ -85,10 +82,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
         selectedAgentId: 'all',
         searchQuery: '',
         pendingCountForSession: agentHub.pendingCountForSession,
-        activeTarget: agentHub.activeTarget,
         isEn,
       }),
-    [agentHub.activeTarget, agentHub.pendingCountForSession, agentHub.sessions, isEn, sortedRunners],
+    [agentHub.pendingCountForSession, agentHub.sessions, isEn, sortedRunners],
   );
   const localRunner = sortedRunners.find(runner => runner.localDirect);
   const conversations = useMemo(() => combineConversations(store.sessions ?? [], remote.items, localRunner,
@@ -108,27 +104,29 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const cancelWarm = useCallback(() => {
     if (warmTimerRef.current !== null) { window.clearTimeout(warmTimerRef.current); warmTimerRef.current = null; }
   }, []);
+  const warmRemoteSession = agentHub.warmRemoteSession;
   const scheduleWarm = useCallback((item: Conversation, immediate = false) => {
     if (item.kind === 'local' || !item.canOpen) return;
     const run = () => {
       void preloadAgentHubMain().catch(() => {});
-      if (item.hubSessionId) agentHub.warmRemoteSession?.(item.runnerId, item.hubSessionId);
+      if (item.hubSessionId) warmRemoteSession?.(item.runnerId, item.hubSessionId);
     };
     cancelWarm();
     if (immediate) run();
     else warmTimerRef.current = window.setTimeout(run, 70);
-  }, [agentHub, cancelWarm]);
+  }, [warmRemoteSession, cancelWarm]);
   const model = useMemo(() => filterConversations(conversations, device, selectedAgentId, deferredSearchQuery, isEn),
     [conversations, device, selectedAgentId, deferredSearchQuery, isEn]);
+  const isRemoteArchived = archiveStore.isArchived;
   const { activeItemsList, archivedItemsList, pinnedItems } = useMemo(() => {
     const active: Conversation[] = [];
     const archived: Conversation[] = [];
     for (const item of model.items) {
-      if (item.kind === 'local' ? item.session.archived : archiveStore.isArchived(item)) archived.push(item);
+      if (item.kind === 'local' ? item.session.archived : isRemoteArchived(item)) archived.push(item);
       else active.push(item);
     }
     return { activeItemsList: active, archivedItemsList: archived, pinnedItems: active.filter(item => item.kind === 'local' && item.session.pinned) };
-  }, [archiveStore, model.items]);
+  }, [isRemoteArchived, model.items]);
 
   const displayedPool = showArchived ? archivedItemsList : showPinned ? pinnedItems : activeItemsList;
 
@@ -173,17 +171,41 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [agentHub.error, isEn],
   );
 
-  const toggleBatchKey = (key: string) => {
+  const toggleBatchKey = useCallback((key: string) => {
     setBatchSelectedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
       return next;
     });
+  }, []);
+
+  const openDepsRef = useRef({
+    batchMode,
+    isMobile,
+    onOpenLocalSession,
+    onOpenRemoteSession,
+    selectLocalSession: store.selectSession,
+    setDrawerOpen: store.setDrawerOpen,
+    selectRemoteSession: agentHub.selectRemoteSession,
+    runners: agentHub.runners,
+    resumeCandidate: agentHub.resumeCandidate,
+  });
+  openDepsRef.current = {
+    batchMode,
+    isMobile,
+    onOpenLocalSession,
+    onOpenRemoteSession,
+    selectLocalSession: store.selectSession,
+    setDrawerOpen: store.setDrawerOpen,
+    selectRemoteSession: agentHub.selectRemoteSession,
+    runners: agentHub.runners,
+    resumeCandidate: agentHub.resumeCandidate,
   };
 
-  const handleOpenItem = async (item: Conversation) => {
-    if (batchMode) {
+  const handleOpenItem = useCallback((item: Conversation) => {
+    const deps = openDepsRef.current;
+    if (deps.batchMode) {
       triggerTactileFeedback('tick');
       toggleBatchKey(item.key);
       return;
@@ -191,40 +213,72 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     if (!item.canOpen) return;
     triggerTactileFeedback('tick');
     if (item.kind === 'local') {
-      if (onOpenLocalSession) onOpenLocalSession(item.session.sessionId);
-      else store.selectSession(item.session.sessionId);
+      if (deps.onOpenLocalSession) deps.onOpenLocalSession(item.session.sessionId);
+      else deps.selectLocalSession(item.session.sessionId);
       return;
     }
     if (item.kind === 'bound' && item.hubSessionId) {
-      if (onOpenRemoteSession) onOpenRemoteSession(item.runnerId, item.hubSessionId);
-      else agentHub.selectRemoteSession(item.runnerId, item.hubSessionId);
-      if (isMobile) store.setDrawerOpen(false);
+      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(item.runnerId, item.hubSessionId);
+      else deps.selectRemoteSession(item.runnerId, item.hubSessionId);
+      if (deps.isMobile) deps.setDrawerOpen(false);
       return;
     }
     if (item.kind === 'candidate' && item.candidate) {
-      const runner = agentHub.runners.find((r) => r.id === item.runnerId);
+      const runner = deps.runners.find((r) => r.id === item.runnerId);
       if (!runner) return;
-      if (isMobile) store.setDrawerOpen(false);
-      await agentHub.resumeCandidate(runner, item.candidate, {
+      if (deps.isMobile) deps.setDrawerOpen(false);
+      void deps.resumeCandidate(runner, item.candidate, {
         onOptimisticOpen: (rid, hid) => {
-          if (onOpenRemoteSession) onOpenRemoteSession(rid, hid);
-          else agentHub.selectRemoteSession(rid, hid);
+          if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
+          else deps.selectRemoteSession(rid, hid);
         },
       });
     }
-  };
+  }, [toggleBatchKey]);
 
   const archiveLocation = archiveStore.localOnly ? (isEn ? ' on this device' : '（本机）') : '';
-  const handleToggleSingleArchive = (item: AgentHubSidebarItem) => {
-    triggerTactileFeedback('tick');
-    if (showArchived) {
-      archiveStore.unarchiveOne(item);
-      store.pushToast((isEn ? 'Session restored' : '已恢复会话') + archiveLocation);
-    } else {
-      archiveStore.archiveOne(item);
-      store.pushToast((isEn ? 'Session archived' : '已归档会话') + archiveLocation);
-    }
+  const archiveDepsRef = useRef({
+    showArchived,
+    isEn,
+    archiveLocation,
+    archiveOne: archiveStore.archiveOne,
+    unarchiveOne: archiveStore.unarchiveOne,
+    pushToast: store.pushToast,
+  });
+  archiveDepsRef.current = {
+    showArchived,
+    isEn,
+    archiveLocation,
+    archiveOne: archiveStore.archiveOne,
+    unarchiveOne: archiveStore.unarchiveOne,
+    pushToast: store.pushToast,
   };
+
+  const handleToggleSingleArchive = useCallback((item: AgentHubSidebarItem) => {
+    const deps = archiveDepsRef.current;
+    triggerTactileFeedback('tick');
+    if (deps.showArchived) {
+      deps.unarchiveOne(item);
+      deps.pushToast((deps.isEn ? 'Session restored' : '已恢复会话') + deps.archiveLocation);
+    } else {
+      deps.archiveOne(item);
+      deps.pushToast((deps.isEn ? 'Session archived' : '已归档会话') + deps.archiveLocation);
+    }
+  }, []);
+
+  const handleStartRename = useCallback((sessionId: string) => setRenamingId(sessionId), []);
+  const handleCloseRename = useCallback(() => setRenamingId(null), []);
+
+  const localActions = useMemo(
+    () => ({
+      renameSession: store.renameSession,
+      togglePinSession: store.togglePinSession,
+      exportSessionMarkdown: store.exportSessionMarkdown,
+      archiveSession: store.archiveSession,
+      deleteSession: store.deleteSession,
+    }),
+    [store.renameSession, store.togglePinSession, store.exportSessionMarkdown, store.archiveSession, store.deleteSession],
+  );
 
   const handleApplyBatchArchive = async () => {
     const picked = displayedPool.filter((it) => batchSelectedKeys.has(it.key));
@@ -449,109 +503,45 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           </div>
         ) : (
           <div className="ah-sb-list">
-            {visibleItems.map((item) => {
-              const activeSess = agentHub.activeSession;
-              const source = item.kind === 'local' ? item.mirror : item;
-              const isSelected = !batchMode && (agentHub.activeTarget
-                ? source?.runnerId === agentHub.activeTarget.runnerId &&
-                  (source.hubSessionId === agentHub.activeTarget.hubSessionId ||
-                    (!!source.providerSessionId && activeSess?.providerSessionId?.toLowerCase() === source.providerSessionId.toLowerCase()))
-                : item.kind === 'local' && item.session.sessionId === store.activeSessionId);
-              const isChecked = batchMode && batchSelectedKeys.has(item.key);
-              const reconnecting = isSelected && item.status.dotClass === 'running' && agentHub.activeRetry?.sinceMs !== undefined;
-              const isRunning = !showArchived && !reconnecting && item.status.dotClass === 'running';
-              const isLiveItem = !showArchived && (item.status.dotClass === 'running' || item.status.dotClass === 'waiting');
-              const pinned = item.kind === 'local' && item.session.pinned;
-              const showMetaRow = pinned || reconnecting ||
-                item.status.badgeKind === 'waiting' ||
-                item.status.badgeKind === 'reconnecting' ||
-                showDeviceTagOnRow;
-              return (
-                <div key={item.kind !== 'local' && item.providerSessionId
-                  ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/') : item.key} className="ah-tree-slot">
-                  <div
-                    className={`ah-tree-row${isSelected ? ' selected' : ''}${isChecked ? ' is-batch-checked' : ''}${isLiveItem ? ' is-live-active' : ''}${item.pendingCount > 0 ? ' has-pending' : ''}`}
-                  >
-                    {item.kind === 'local' && renamingId === item.session.sessionId ? (
-                      <SessionRenameInput session={item.session} store={store} onClose={() => setRenamingId(null)} />
-                    ) : (
-                    <button
-                      type="button"
-                      className="ah-tree-row-main"
-                      aria-current={isSelected ? 'page' : undefined}
-                      disabled={!batchMode && !item.canOpen}
-                      aria-pressed={batchMode ? isChecked : undefined}
-                      title={!batchMode && !item.canOpen ? (isEn ? 'Active on PC (preview unavailable)' : '电脑端运行中（暂不支持预览）') : undefined}
-                      onPointerEnter={(e) => { if (e.pointerType !== 'touch') scheduleWarm(item, false); }}
-                      onPointerLeave={cancelWarm}
-                      onFocus={() => scheduleWarm(item, false)}
-                      onBlur={cancelWarm}
-                      onClick={() => void handleOpenItem(item)}
-                    >
-                      {batchMode ? (
-                        <span className={`ah-tree-check${isChecked ? ' is-checked' : ''}`} aria-hidden="true">
-                          {isChecked ? <IconCheck size={11} /> : null}
-                        </span>
-                      ) : (
-                        <span className="ah-tree-lead" aria-hidden="true">
-                          <AgentHubBrandIcon agent={item.agent} size={15} />
-                        </span>
-                      )}
-
-                      <span className="ah-tree-copy">
-                        <span
-                          className={`ah-tree-title${isRunning ? ' is-running-shimmer' : ''}`}
-                          title={`${item.title}${item.workspacePath ? ` · ${item.workspacePath}` : ''}`}
-                        >
-                          {item.title}
-                        </span>
-                        {showMetaRow ? (
-                          <span className="ah-tree-meta">
-                            {pinned ? <span className="ah-tree-tag">{t.filterPinned}</span> : null}
-                            {item.status.badgeKind === 'waiting' ? (
-                              <span className="ah-tree-badge is-waiting">{item.status.badgeLabel}</span>
-                            ) : reconnecting || item.status.badgeKind === 'reconnecting' ? (
-                              <span className="ah-tree-badge is-reconnecting">{reconnecting ? (isEn ? 'Reconnecting' : '重连中') : item.status.badgeLabel}</span>
-                            ) : null}
-                            {showDeviceTagOnRow ? (
-                              <span className="ah-tree-tag">{item.runnerLabel}</span>
-                            ) : null}
-                          </span>
-                        ) : null}
-                      </span>
-                      {isRunning && (
-                        <span className="turn-progress-indicator" role="img" aria-label={item.status.badgeLabel} title={item.status.badgeLabel} />
-                      )}
-                    </button>
-                    )}
-
-                    {!batchMode && item.kind === 'local' ? (
-                      <LocalSessionActions session={item.session} store={store} onRename={() => setRenamingId(item.session.sessionId)} />
-                    ) : !batchMode && item.kind !== 'local' ? (
-                      <div className="ah-tree-trailing">
-                        {item.pendingCount > 0 ? (
-                          <span className="ah-tree-pending-dot tabular" title={isEn ? 'Needs attention' : '待处理'}>
-                            {item.pendingCount}
-                          </span>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="ah-tree-copy-btn"
-                          aria-label={showArchived ? (isEn ? 'Restore session' : '恢复会话') : (isEn ? 'Archive session' : '归档会话')}
-                          title={showArchived ? (isEn ? 'Restore to list' : '取消归档') : (isEn ? 'Archive (hide without deleting files)' : '归档会话（保留原文件）')}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleSingleArchive(item);
-                          }}
-                        >
-                          {showArchived ? <IconRestore size={12} /> : <IconArchive size={12} />}
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
+            {(() => {
+              const activeTarget = agentHub.activeTarget;
+              const activeProviderKey = agentHub.activeSession?.providerSessionId?.toLowerCase();
+              const hasActiveRetry = agentHub.activeRetry?.sinceMs !== undefined;
+              return visibleItems.map((item) => {
+                const source = item.kind === 'local' ? item.mirror : item;
+                const isSelected = !batchMode && (activeTarget
+                  ? source?.runnerId === activeTarget.runnerId &&
+                    (source.hubSessionId === activeTarget.hubSessionId ||
+                      (!!source.providerSessionId && activeProviderKey === source.providerSessionId.toLowerCase()))
+                  : item.kind === 'local' && item.session.sessionId === store.activeSessionId);
+                const isChecked = batchMode && batchSelectedKeys.has(item.key);
+                const reconnecting = isSelected && item.status.dotClass === 'running' && hasActiveRetry;
+                const isRenaming = item.kind === 'local' && renamingId === item.session.sessionId;
+                return (
+                  <SidebarSessionRow
+                    key={item.kind !== 'local' && item.providerSessionId
+                      ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/') : item.key}
+                    item={item}
+                    isSelected={isSelected}
+                    isChecked={isChecked}
+                    reconnecting={reconnecting}
+                    isRenaming={isRenaming}
+                    batchMode={batchMode}
+                    showArchived={showArchived}
+                    showDeviceTagOnRow={showDeviceTagOnRow}
+                    isEn={isEn}
+                    filterPinnedLabel={t.filterPinned}
+                    localActions={localActions}
+                    onOpen={handleOpenItem}
+                    onWarm={scheduleWarm}
+                    onCancelWarm={cancelWarm}
+                    onToggleArchive={handleToggleSingleArchive}
+                    onStartRename={handleStartRename}
+                    onCloseRename={handleCloseRename}
+                  />
+                );
+              });
+            })()}
 
             {remaining > 0 ? (
               shouldOfferExpandAllOnly(expandClicks, remaining) ? (

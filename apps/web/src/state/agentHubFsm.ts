@@ -747,3 +747,38 @@ export function countPendingInterventionsForSession(
   }
   return count;
 }
+
+export function stabilizePendingCounts(
+  prev: ReadonlyMap<string, number>,
+  approvals: ReadonlyArray<GlobalRemoteApproval>,
+  questions: ReadonlyArray<GlobalRemoteQuestion>,
+): ReadonlyMap<string, number> {
+  const next = new Map<string, number>();
+  for (const a of approvals) {
+    const key = `${a.runnerId || ''}::${a.hubSessionId}`;
+    next.set(key, (next.get(key) ?? 0) + 1);
+  }
+  for (const q of questions) {
+    const key = `${q.runnerId || ''}::${q.hubSessionId}`;
+    next.set(key, (next.get(key) ?? 0) + 1);
+  }
+  if (prev.size === next.size) {
+    let same = true;
+    for (const [key, value] of next) {
+      if (prev.get(key) !== value) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return prev;
+  }
+  return next;
+}
+
+export function lookupPendingCount(
+  counts: ReadonlyMap<string, number>,
+  runnerId: string,
+  hubSessionId: string,
+): number {
+  return (counts.get(`${runnerId}::${hubSessionId}`) ?? 0) + (runnerId ? (counts.get(`::${hubSessionId}`) ?? 0) : 0);
+}

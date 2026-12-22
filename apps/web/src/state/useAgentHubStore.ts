@@ -21,7 +21,7 @@ import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { syncRemoteArchives, disconnectArchiveSync } from './archivedSessionsStore';
 import { syncPendingChoices } from './remoteSessionPreferences';
 import {
-  applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt, countPendingInterventionsForSession,
+  applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt,
   isRemoteFrameForSession,
   deriveGatewayPhase, extractInitialGlobalInterventions, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
   mergeOptimisticTranscript, pruneReconciledOptimisticPrompts,
@@ -37,7 +37,7 @@ import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge } from './notificationsBridge';
-import { useVisibleApprovals } from './useVisibleApprovals';
+import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
 import { titleKey, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
 import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
@@ -751,11 +751,7 @@ export function useAgentHubStore(params: {
     () => mergeGlobalPendingQuestions(globalQuestions, activeTarget, activeFolded.pendingQuestions, sessionTitleMap),
     [activeFolded.pendingQuestions, activeTarget, globalQuestions, sessionTitleMap],
   );
-  const pendingCountForSession = useCallback(
-    (runnerId: string, hubSessionId: string) =>
-      countPendingInterventionsForSession(allPendingApprovals, allPendingQuestions, runnerId, hubSessionId),
-    [allPendingApprovals, allPendingQuestions],
-  );
+  const pendingCountForSession = useStablePendingCount(allPendingApprovals, allPendingQuestions);
   const gatewayPhase = useMemo(
     () => deriveGatewayPhase({
       configured, browserOnline: network.online, loading, error, streamState,

@@ -1,5 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { GlobalRemoteApproval } from './agentHubFsm';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lookupPendingCount,
+  stabilizePendingCounts,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+} from './agentHubFsm';
 import type { PendingRuntimeApproval } from '../types/product';
 
 const APPROVAL_SETTLE_MS = 450;
@@ -38,4 +43,19 @@ export function useVisibleApprovals<T extends GlobalRemoteApproval | PendingRunt
     return () => clearTimeout(timer);
   }, [keys]);
   return useMemo(() => requests.filter(request => visible.has(approvalKey(request))), [requests, visible]);
+}
+
+export function useStablePendingCount(
+  approvals: ReadonlyArray<GlobalRemoteApproval>,
+  questions: ReadonlyArray<GlobalRemoteQuestion>,
+) {
+  const countsRef = useRef<ReadonlyMap<string, number>>(new Map());
+  const counts = useMemo(
+    () => (countsRef.current = stabilizePendingCounts(countsRef.current, approvals, questions)),
+    [approvals, questions],
+  );
+  return useCallback(
+    (runnerId: string, hubSessionId: string) => lookupPendingCount(counts, runnerId, hubSessionId),
+    [counts],
+  );
 }

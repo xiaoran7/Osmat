@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 解耦侧栏会话模型构建与当前选中态：移除 `SidebarAgentHubPanel` 中 `buildAgentHubSidebarModel` 对 `activeTarget` 的依赖，保持 `isBetterBoundItem` 按活跃时间、状态优先级与 `controlConnected` 确定性去重并在渲染期按 `hubSessionId` / `providerSessionId` 解析高亮；在 `useAgentHubStore` 中稳定 `pendingCountForSession` 引用避免无待办变化时重建侧栏模型；抽离 `React.memo` 化的 `SidebarSessionRow` 并稳定行事件回调与归档分区记忆化，切换会话时仅重渲染 2 行。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

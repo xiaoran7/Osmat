@@ -502,7 +502,6 @@ export function buildAgentHubSidebarModel(params: {
     selectedAgentId,
     searchQuery,
     pendingCountForSession,
-    activeTarget = null,
     isEn = false,
   } = params;
   const onlineRunners = runners.filter((r) => r.online);
@@ -532,23 +531,12 @@ export function buildAgentHubSidebarModel(params: {
   }
 
   const isBetterBoundItem = (candidateItem: AgentHubSidebarItem, existingItem: AgentHubSidebarItem): boolean => {
-    const candIsActive = Boolean(
-      activeTarget &&
-        candidateItem.runnerId === activeTarget.runnerId &&
-        candidateItem.hubSessionId === activeTarget.hubSessionId,
-    );
-    const existIsActive = Boolean(
-      activeTarget &&
-        existingItem.runnerId === activeTarget.runnerId &&
-        existingItem.hubSessionId === activeTarget.hubSessionId,
-    );
-    if (candIsActive !== existIsActive) return candIsActive;
     const activityDiff = (candidateItem.lastActivityAtMs ?? 0) - (existingItem.lastActivityAtMs ?? 0);
     if (activityDiff !== 0) return activityDiff > 0;
     const priDiff = statusPriority(candidateItem) - statusPriority(existingItem);
     if (priDiff !== 0) return priDiff > 0;
     if (candidateItem.controlConnected !== existingItem.controlConnected) return candidateItem.controlConnected;
-    return (candidateItem.lastActivityAtMs ?? 0) > (existingItem.lastActivityAtMs ?? 0);
+    return false;
   };
 
   for (const sess of sessions) {
