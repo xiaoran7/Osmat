@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 加固 Android `AgentHubGatewayClient` 弱网韧性：为幂等 `GET` 增补 `408`/`429`/`529` 重试、有界 `Retry-After` 解析（上限 `2000 ms`）与等幅抖动退避（`401`/`403` 与非 `GET` 写请求严禁重试）；对 `SSLException` 快速失败，并将 `SocketTimeoutException` 重试收敛至最多 1 次（30 s 大读接口最坏卡顿由 90 s 降至 60 s）；`proxySseStream` 响应头写出前异常返回结构化 HTTP `502` JSON（`AGENTHUB_UPSTREAM_UNREACHABLE` + `causeCode`），写出后断流保持静默收口；`flightKey` 由 32 位 `hashCode()` 改为 SHA-256 摘要，并补齐 JVM 单测覆盖。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

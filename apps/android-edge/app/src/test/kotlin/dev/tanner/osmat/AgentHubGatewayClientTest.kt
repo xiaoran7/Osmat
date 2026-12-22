@@ -16,6 +16,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -352,6 +353,267 @@ class AgentHubGatewayClientTest {
             upstream.stop(0)
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun retries408_429WithRetryAfter_and529OnIdempotentGetWhileNeverRetrying401_403OrPost() {
+        // Direct computeRetryDelayMs verification: Retry-After clamping & equal jitter bounds
+        assertEquals(50L, AgentHubGatewayClient.computeRetryDelayMs(0, "0"))
+        assertEquals(500L, AgentHubGatewayClient.computeRetryDelayMs(0, "0.5"))
+        assertEquals(1_000L, AgentHubGatewayClient.computeRetryDelayMs(0, "1"))
+        assertEquals(AgentHubGatewayClient.MAX_RETRY_AFTER_MS, AgentHubGatewayClient.computeRetryDelayMs(0, "99999"))
+        assertEquals(AgentHubGatewayClient.MAX_RETRY_AFTER_MS, AgentHubGatewayClient.computeRetryDelayMs(0, "1e300"))
+        // Malformed / negative Retry-After falls back to jittered RETRY_BACKOFF_MS
+        assertEquals(100L, AgentHubGatewayClient.computeRetryDelayMs(0, "-5", randomUnit = 0.0))
+        assertEquals(200L, AgentHubGatewayClient.computeRetryDelayMs(0, "invalid", randomUnit = 1.0))
+        assertEquals(225L, AgentHubGatewayClient.computeRetryDelayMs(1, "NaN", randomUnit = 0.0))
+        assertEquals(450L, AgentHubGatewayClient.computeRetryDelayMs(1, null, randomUnit = 1.0))
+        // RFC 1123 HTTP-date Retry-After is clamped to [50, MAX_RETRY_AFTER_MS]
+        val now = 1_700_000_000_000L // Tue, 14 Nov 2023 22:13:20 GMT
+        assertEquals(50L, AgentHubGatewayClient.computeRetryDelayMs(0, "Tue, 14 Nov 2023 22:13:10 GMT", nowEpochMs = now))
+        assertEquals(AgentHubGatewayClient.MAX_RETRY_AFTER_MS, AgentHubGatewayClient.computeRetryDelayMs(0, "Tue, 14 Nov 2023 22:14:00 GMT", nowEpochMs = now))
+
+        val tempRoot = Files.createTempDirectory("osmat-ah-retry-").toFile()
+        val hits429 = AtomicInteger(0)
+        val hits408 = AtomicInteger(0)
+        val hits529 = AtomicInteger(0)
+        val hits401 = AtomicInteger(0)
+        val hits403 = AtomicInteger(0)
+        val postHits = AtomicInteger(0)
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            upstream.createContext("/v3/remote/rate-limited") { ex ->
+                val n = hits429.incrementAndGet()
+                val (code, body) = if (n == 1) {
+                    ex.responseHeaders.add("Retry-After", "0")
+                    429 to """{"ok":false,"error":"rate_limited"}"""
+                } else {
+                    200 to """{"ok":true,"recovered":true}"""
+                }
+                val b = body.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(code, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/timeout-status") { ex ->
+                val n = hits408.incrementAndGet()
+                val (code, body) = if (n == 1) 408 to """{"ok":false}""" else 200 to """{"ok":true}"""
+                val b = body.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(code, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/overloaded") { ex ->
+                val n = hits529.incrementAndGet()
+                val (code, body) = if (n == 1) 529 to """{"ok":false}""" else 200 to """{"ok":true}"""
+                val b = body.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(code, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/auth-401") { ex ->
+                hits401.incrementAndGet()
+                val b = """{"ok":false,"error":"unauthorized"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(401, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/auth-403") { ex ->
+                hits403.incrementAndGet()
+                val b = """{"ok":false,"error":"forbidden"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(403, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/runners/r1/commands") { ex ->
+                ex.requestBody.use { it.readBytes() }
+                postHits.incrementAndGet()
+                ex.responseHeaders.add("Retry-After", "0")
+                val b = """{"ok":false,"error":"rate_limited"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(429, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.start()
+
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${upstream.address.port}", token = "ah-tok")
+            val client = AgentHubGatewayClient(store, json)
+
+            val r429 = client.proxyJson("GET", "/v3/remote/rate-limited", null)
+            assertTrue(r429.ok)
+            assertEquals(200, r429.status)
+            assertEquals(2, hits429.get())
+
+            val r408 = client.proxyJson("GET", "/v3/remote/timeout-status", null)
+            assertTrue(r408.ok)
+            assertEquals(2, hits408.get())
+
+            val r529 = client.proxyJson("GET", "/v3/remote/overloaded", null)
+            assertTrue(r529.ok)
+            assertEquals(2, hits529.get())
+
+            val r401 = client.proxyJson("GET", "/v3/remote/auth-401", null)
+            assertFalse(r401.ok)
+            assertEquals(401, r401.status)
+            assertEquals(1, hits401.get())
+
+            val r403 = client.proxyJson("GET", "/v3/remote/auth-403", null)
+            assertFalse(r403.ok)
+            assertEquals(403, r403.status)
+            assertEquals(1, hits403.get())
+
+            val postRes = client.proxyJson("POST", "/v3/remote/runners/r1/commands", """{"action":"interrupt"}""")
+            assertFalse(postRes.ok)
+            assertEquals(429, postRes.status)
+            assertEquals(1, postHits.get())
+        } finally {
+            upstream.stop(0)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failsFastOnSslExceptionAndCapsSocketTimeoutRetriesToAtMostOne() {
+        val tempRoot = Files.createTempDirectory("osmat-ah-ssl-timeout-").toFile()
+        val sslAttempts = AtomicInteger(0)
+        val timeoutAttempts = AtomicInteger(0)
+        val releaseSlow = CountDownLatch(1)
+
+        // 1. Plaintext server speaking HTTP to an HTTPS client triggers SSLException immediately
+        val plainServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val plainThread = Thread {
+            while (!plainServer.isClosed) {
+                val sock = runCatching { plainServer.accept() }.getOrNull() ?: break
+                sslAttempts.incrementAndGet()
+                runCatching {
+                    sock.use {
+                        it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                        it.getOutputStream().flush()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        // 2. Stalling server that accepts TCP but never responds -> triggers SocketTimeoutException
+        val slowServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val slowSockets = java.util.Collections.synchronizedList(mutableListOf<Socket>())
+        val slowThread = Thread {
+            while (!slowServer.isClosed) {
+                val sock = runCatching { slowServer.accept() }.getOrNull() ?: break
+                timeoutAttempts.incrementAndGet()
+                slowSockets.add(sock)
+                Thread {
+                    releaseSlow.await(10, TimeUnit.SECONDS)
+                    runCatching { sock.close() }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            val client = AgentHubGatewayClient(store, json)
+
+            store.saveAgentHubConfig(baseUrl = "https://127.0.0.1:${plainServer.localPort}", token = "ah-tok")
+            val sslRes = client.proxyJson("GET", "/v3/remote/sessions", null)
+            assertFalse(sslRes.ok)
+            assertEquals(502, sslRes.status)
+            assertTrue(sslRes.bodyJson.contains("AGENTHUB_UNREACHABLE"))
+            assertEquals(1, sslAttempts.get())
+
+            store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${slowServer.localPort}", token = "ah-tok")
+            val timeoutRes = client.proxyJson("GET", "/v3/remote/sessions", null, readTimeoutMs = 1_000)
+            assertFalse(timeoutRes.ok)
+            assertEquals(502, timeoutRes.status)
+            assertTrue(timeoutRes.bodyJson.contains("UPSTREAM_TIMEOUT"))
+            // Max 1 retry on SocketTimeoutException -> exactly 2 total attempts (not 3)
+            assertEquals(2, timeoutAttempts.get())
+        } finally {
+            releaseSlow.countDown()
+            runCatching { plainServer.close() }
+            runCatching { slowServer.close() }
+            synchronized(slowSockets) { slowSockets.forEach { runCatching { it.close() } } }
+            runCatching { plainThread.join(500) }
+            runCatching { slowThread.join(500) }
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writesStructured502JsonOnPreHeaderSseFailureAndClosesCleanlyAfterHeaders() {
+        val tempRoot = Files.createTempDirectory("osmat-ah-sse-err-").toFile()
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+        val client = AgentHubGatewayClient(store, json)
+
+        // 1. Pre-header upstream connection refused -> HTTP 502 structured JSON
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:$closedPort", token = "ah-tok")
+        val preHeaderOut = ByteArrayOutputStream()
+        client.proxySseStream("", null, preHeaderOut, "127.0.0.1", 4391)
+        val preHeaderResp = preHeaderOut.toString(StandardCharsets.UTF_8.name())
+        assertTrue("Expected HTTP 502 status line, got: $preHeaderResp", preHeaderResp.startsWith("HTTP/1.1 502 "))
+        val preHeaderBody = preHeaderResp.substringAfter("\r\n\r\n", "")
+        val parsed = json.parseToJsonElement(preHeaderBody).jsonObject
+        assertEquals(false, parsed["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("AGENTHUB_UPSTREAM_UNREACHABLE", parsed["error"]?.jsonPrimitive?.content)
+        assertEquals("UPSTREAM_CONNECTION_REFUSED", parsed["causeCode"]?.jsonPrimitive?.content)
+
+        // 2. Post-header mid-stream TCP reset -> closes cleanly without appending 502 JSON into SSE body
+        val sseServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val sseThread = Thread {
+            val sock = runCatching { sseServer.accept() }.getOrNull() ?: return@Thread
+            runCatching {
+                sock.setSoLinger(true, 0) // Force TCP RST on close after flushing chunk
+                val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                val out = sock.getOutputStream()
+                val payload = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ping\n\n"
+                out.write(payload.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                Thread.sleep(50)
+                sock.close()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${sseServer.localPort}", token = "ah-tok")
+            val postHeaderOut = ByteArrayOutputStream()
+            client.proxySseStream("", null, postHeaderOut, "127.0.0.1", 4391)
+            val postHeaderResp = postHeaderOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue(postHeaderResp.startsWith("HTTP/1.1 200 OK\r\n"))
+            assertTrue(postHeaderResp.contains("data: ping\n\n"))
+            assertFalse(postHeaderResp.contains("AGENTHUB_UPSTREAM_UNREACHABLE"))
+            assertFalse(postHeaderResp.contains("HTTP/1.1 502"))
+        } finally {
+            runCatching { sseServer.close() }
+            runCatching { sseThread.join(500) }
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildFlightKeyUsesSha256AndAvoids32BitHashCodeCollisions() {
+        // Classic Java 32-bit hashCode() collision: "Aa".hashCode() == "BB".hashCode() == 2112
+        assertEquals("Aa".hashCode(), "BB".hashCode())
+        val url = "https://agenthub.example.com/v3/remote/sessions"
+        val cfgA = SecureConfigStore.AgentHubGatewayConfig(
+            baseUrl = "https://agenthub.example.com",
+            token = "Aa",
+            cookie = "session=secret-cookie-1",
+            cfClientId = "cf-id-1",
+            cfClientSecret = "cf-sec-1",
+        )
+        val cfgB = cfgA.copy(token = "BB")
+        val keyA = AgentHubGatewayClient.buildFlightKey(url, cfgA)
+        val keyB = AgentHubGatewayClient.buildFlightKey(url, cfgB)
+        assertTrue(keyA.matches(Regex("^[0-9a-f]{32}$")))
+        assertTrue(keyB.matches(Regex("^[0-9a-f]{32}$")))
+        assertFalse("SHA-256 flightKey must distinguish hashCode-colliding tokens", keyA == keyB)
+        assertFalse(keyA.contains("secret-cookie-1"))
+        assertFalse(keyA.contains("cf-id-1"))
     }
 
     private fun httpRequest(method: String, url: String, jsonBody: String? = null): Pair<Int, String> {
