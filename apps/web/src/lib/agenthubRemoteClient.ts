@@ -372,9 +372,12 @@ export async function fetchRemoteRunnerCapabilities(runnerId: string, force = fa
   );
 }
 
-export async function fetchRemotePlugins(runnerId?: string) {
-  const qs = runnerId ? `?runner=${encodeURIComponent(runnerId)}` : '';
-  return fetchRemoteJson<RemotePluginsResponse>(`/v3/remote/plugins${qs}`);
+export async function fetchRemotePlugins(runnerId?: string, force = false) {
+  const params = new URLSearchParams();
+  if (runnerId) params.set('runner', runnerId);
+  if (force) params.set('force', '1');
+  const qs = params.toString();
+  return fetchRemoteJson<RemotePluginsResponse>(`/v3/remote/plugins${qs ? `?${qs}` : ''}`);
 }
 
 export async function toggleRemotePlugin(pluginId: string, enabled: boolean) {

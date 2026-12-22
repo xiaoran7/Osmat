@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 AgentHub 洞察缓存新增按逻辑键单调递增代次守卫与缓存代次清理，防止慢速非强制请求覆写手动刷新结果；`fetchRemotePlugins` 与 `fetchCachedRemotePlugins` 透传 `force=1`；新增 `getCached*Meta` 元数据读取接口与 `InsightsApiResult` 时间戳/新鲜度字段；`AgentHubInsightsPanel` 按作用域隔离状态并在缓存未命中时立即清空旧节点数据、补齐卸载 `loadSeqRef` 守卫、统一插件扁平化逻辑、显示当前范围（含 Capabilities 默认工作站解析名）与更新/过期状态行，并将刷新失败改为不遮挡缓存数据的非阻塞告警横幅与重试按钮。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
