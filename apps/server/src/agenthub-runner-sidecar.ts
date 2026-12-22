@@ -22,51 +22,19 @@ import {
 } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
+import {
+  buildHostSupervisedStartBlockedResult,
+  isRunnerSupervisedByHost,
+  resolveHostSupervisedWaitMs,
+  resolveRunnerSupervisor,
+  waitForHostSupervisedRunner,
+  type DesktopRunnerState,
+  type DesktopRunnerStatus,
+  type RunnerActionResult,
+  type RunnerBindOutcome,
+} from './agenthub-runner-supervision.js';
 
-export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
-
-interface RunnerActionResult {
-  ok: boolean;
-  statusCode: number;
-  status: DesktopRunnerStatus;
-  error?: string;
-  message?: string;
-}
-
-interface RunnerBindOutcome {
-  ok: boolean;
-  alreadyBound?: boolean;
-  deviceId?: string | null;
-  boundGateway?: string | null;
-  status: DesktopRunnerStatus;
-  error?: string;
-  message?: string;
-}
-
-export interface DesktopRunnerStatus {
-  state: DesktopRunnerState;
-  running: boolean;
-  managedByOsmat: boolean;
-  supervisedBy: 'tauri-host' | 'osmat-server';
-  binaryFound: boolean;
-  binaryName: string | null;
-  binaryPath: string | null;
-  port: number;
-  consoleUrl: string;
-  deviceId: string | null;
-  deviceName: string | null;
-  boundGateway: string | null;
-  remoteConnected?: boolean | null;
-  remoteTransport?: string | null;
-  remoteEndpoint?: string | null;
-  hostGeneration?: string | null;
-  configDir: string;
-  configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
-  unifiedHomeActive: boolean;
-  legacyMigrationAvailable: boolean;
-  pid: number | null;
-  lastError: string | null;
-}
+export type { DesktopRunnerState, DesktopRunnerStatus };
 
 export interface AgentHubRunnerSidecarOptions {
   runnerBinPath?: string;
@@ -75,6 +43,7 @@ export interface AgentHubRunnerSidecarOptions {
   osmatRunnerDir?: string;
   agentHubHomeDir?: string;
   startupTimeoutMs?: number;
+  hostSupervisedWaitMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -125,6 +94,7 @@ export class AgentHubRunnerSidecarManager {
   private readonly osmatRunnerDir: string;
   private readonly agentHubHomeDir: string;
   private readonly startupTimeoutMs: number;
+  private readonly hostSupervisedWaitMs: number;
   private readonly fetchImpl: typeof fetch;
   private managedChild: ChildProcess | null = null;
   private lastError: string | null = null;
@@ -147,6 +117,7 @@ export class AgentHubRunnerSidecarManager {
         : join(resolveDefaultOsmatHomeDir(), 'runner');
     this.agentHubHomeDir = options.agentHubHomeDir?.trim() || join(homedir(), '.agenthub');
     this.startupTimeoutMs = Math.max(150, options.startupTimeoutMs ?? 6_000);
+    this.hostSupervisedWaitMs = resolveHostSupervisedWaitMs(options.hostSupervisedWaitMs);
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -410,7 +381,7 @@ export class AgentHubRunnerSidecarManager {
         state,
         running: state === 'managed_running' || state === 'external_running',
         managedByOsmat: state === 'managed_running',
-        supervisedBy: process.env.OSMAT_RUNNER_SUPERVISED_BY_HOST === '1' ? 'tauri-host' : 'osmat-server',
+        supervisedBy: resolveRunnerSupervisor(),
         binaryFound: Boolean(binaryPath),
         binaryName: binaryPath ? basename(binaryPath) : null,
         binaryPath,
@@ -464,6 +435,9 @@ export class AgentHubRunnerSidecarManager {
         status: current,
         message: '检测到本机已有外部 Runner 在运行，已自动复用该实例',
       };
+    }
+    if (isRunnerSupervisedByHost()) {
+      return buildHostSupervisedStartBlockedResult(current);
     }
     if (!current.binaryPath) {
       const msg = '未在本机找到 osmat-runner 可执行文件。请将其放在 ~/.Osmat/runner/、系统 PATH 或通过 OSMAT_RUNNER_BIN 指定路径。';
@@ -597,6 +571,9 @@ export class AgentHubRunnerSidecarManager {
 
   public async autoStartIfAvailable(workspaceDir?: string): Promise<DesktopRunnerStatus> {
     const current = await this.getStatus();
+    if (isRunnerSupervisedByHost()) {
+      return current;
+    }
     if (current.state === 'external_running' || current.state === 'managed_running' || !current.binaryFound) {
       return current;
     }
@@ -676,13 +653,12 @@ export class AgentHubRunnerSidecarManager {
     }
 
     if (!current.running) {
-      if (process.env.OSMAT_RUNNER_SUPERVISED_BY_HOST === '1') {
-        // Wait briefly for Tauri host supervision to bring up :4200 instead of spawning a competing runner
-        const deadline = Date.now() + 2_500;
-        while (Date.now() < deadline && !current.running) {
-          await new Promise((r) => setTimeout(r, 250));
-          current = await this.getStatus(true);
-        }
+      if (isRunnerSupervisedByHost()) {
+        current = await waitForHostSupervisedRunner(
+          current,
+          () => this.getStatus(true),
+          this.hostSupervisedWaitMs,
+        );
         if (!current.running) {
           return {
             ok: false,

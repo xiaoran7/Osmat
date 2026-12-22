@@ -43,4 +43,18 @@ export async function killProcessTreeSafe(
   } catch {
     // ignore
   }
+  if (child && child.exitCode === null && child.signalCode === null) {
+    await new Promise<void>((done) => {
+      const timer = setTimeout(() => {
+        child.off('exit', onDone);
+        done();
+      }, 500);
+      timer.unref?.();
+      const onDone = () => {
+        clearTimeout(timer);
+        done();
+      };
+      child.once('exit', onDone);
+    });
+  }
 }

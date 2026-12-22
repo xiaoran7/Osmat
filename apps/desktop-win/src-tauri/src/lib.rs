@@ -641,12 +641,14 @@ pub fn run_desktop_host() {
             if is_self_test {
                 spawn_self_test_runner(handle, opts.self_test_out.clone(), opts.self_test_stdout);
             } else {
-                // Start `osmat-runner` automatically with Osmat (including headless tray login mode)
+                // Start `osmat-runner` immediately without waiting for Codex CLI update latency
+                thread::spawn(|| {
+                    let _ = ensure_osmat_runner_online_if_enabled();
+                });
                 thread::spawn(|| {
                     if let Err(err) = osmat_runner::control_cli::manage("update") {
                         eprintln!("Osmat Codex CLI update: {err}");
                     }
-                    let _ = ensure_osmat_runner_online_if_enabled();
                 });
                 thread::spawn(|| {
                     let _ = ensure_local_hub_online();

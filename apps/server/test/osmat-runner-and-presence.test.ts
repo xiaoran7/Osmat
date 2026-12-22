@@ -475,4 +475,98 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     expect(rejected.error).toBe('HTTP_401');
     expect(rejected.message).toBe('Invalid local runner token');
   });
+
+  it('enforces single-supervisor guard under OSMAT_RUNNER_SUPERVISED_BY_HOST=1 and preserves external runner stop protection', async () => {
+    const root = makeTmp('osmat-runner-host-guard-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    const pidLogFile = join(root, 'unexpected-spawn.log');
+    writeFileSync(
+      join(root, 'web'),
+      `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(pidLogFile)}, String(process.pid) + '\\n');\nsetInterval(() => {}, 1000);\n`,
+      'utf8',
+    );
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '1');
+
+    let reachable = false;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
+      port: 14203,
+      osmatRunnerDir,
+      agentHubHomeDir: join(root, '.agenthub'),
+      fetchImpl: (async (url: string | URL | Request) => {
+        if (!reachable) throw new Error('ECONNREFUSED');
+        if (String(url).endsWith('/api/status')) {
+          return Response.json({ ok: true, result: { host_generation: 'tauri-host-gen' } });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const startSpy = vi.spyOn(sidecar, 'start');
+    const autoStatus = await sidecar.autoStartIfAvailable(root);
+    expect(autoStatus.running).toBe(false);
+    expect(autoStatus.supervisedBy).toBe('tauri-host');
+    expect(startSpy).not.toHaveBeenCalled();
+
+    const blocked = await sidecar.start(root);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.error).toBe('RUNNER_SUPERVISED_BY_HOST');
+    expect(blocked.status.supervisedBy).toBe('tauri-host');
+    expect(existsSync(pidLogFile)).toBe(false);
+
+    reachable = true;
+    const reused = await sidecar.start(root);
+    expect(reused.ok).toBe(true);
+    expect(reused.statusCode).toBe(200);
+    expect(reused.status.state).toBe('external_running');
+    expect(reused.status.pid).toBeNull();
+    expect(reused.status.supervisedBy).toBe('tauri-host');
+    expect(existsSync(pidLogFile)).toBe(false);
+
+    const stopRes = await sidecar.stop();
+    expect(stopRes.ok).toBe(false);
+    expect(stopRes.statusCode).toBe(409);
+    expect(stopRes.error).toBe('EXTERNAL_RUNNER_PROTECTED');
+  });
+
+  it('autoBindToGateway waits past 2.5s under OSMAT_RUNNER_SUPERVISED_BY_HOST=1 and succeeds when runner comes online at 3.1s', async () => {
+    const root = makeTmp('osmat-runner-boot-wait-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '1');
+
+    const startedAt = Date.now();
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      port: 14204,
+      osmatRunnerDir,
+      agentHubHomeDir: join(root, '.agenthub'),
+      hostSupervisedWaitMs: 9_000,
+      fetchImpl: (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (Date.now() - startedAt < 3_100) {
+          throw new Error('ECONNREFUSED');
+        }
+        if (u.endsWith('/api/status')) {
+          return Response.json({ ok: true, result: { host_generation: 'cold-boot-gen' } });
+        }
+        if (u.endsWith('/')) {
+          return new Response('<script>csrfToken: "abcdef0123456789abcdef0123456789"</script>', { status: 200 });
+        }
+        if (u.endsWith('/api/device/bind')) {
+          return Response.json({ ok: true, binding: { device_id: 'dev-boot-wait-3100' } });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const bound = await sidecar.autoBindToGateway('https://hub.example.test', 'BIND-3100');
+    expect(bound.ok).toBe(true);
+    expect(bound.deviceId).toBe('dev-boot-wait-3100');
+    expect(bound.status.state).toBe('external_running');
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(3_050);
+  }, 10_000);
 });

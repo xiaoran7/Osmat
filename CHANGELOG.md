@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 强化桌面端宿主托管边界与冷启动对齐：`OSMAT_RUNNER_SUPERVISED_BY_HOST=1` 下 `AgentHubRunnerSidecarManager` 禁止 Node Hub 拉起竞争子进程（未就绪返回 `409 RUNNER_SUPERVISED_BY_HOST`，已可达直接复用 `200`、`autoStartIfAvailable` 立即返回），并将 `autoBindToGateway` 等待窗口默认提升至可配置的 `9000 ms`（对齐 Rust 侧 `8000 ms` 启动超时）；Tauri 冷启动将 `control_cli::manage("update")` 拆分到独立后台线程，不再阻塞 `osmat-runner` 拉起。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
