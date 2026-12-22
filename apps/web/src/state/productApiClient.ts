@@ -17,11 +17,12 @@ import type {
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, formatAndroidTerminalExecResult,
-  getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
-  isAndroidLoopbackRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
-  patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
-  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, syncAndroidSessionOverlay,
-  withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
+  getAndroidLoopbackToken, getDesktopHubPort, getDesktopHubToken, getDesktopLocalHubOrigin,
+  isAndroidLoopbackHostRuntime, isAndroidLoopbackRequestUrl, mapAndroidRecordToSession,
+  parseAndroidProbedModels, patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson,
+  removeAndroidSessionOverlay, resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders,
+  setDesktopHubPort, setDesktopHubToken, syncAndroidSessionOverlay, withAndroidLoopbackAuth,
+  writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
   DEFAULT_PRODUCT_SETTINGS, compileStandalonePrompt, formatSessionMarkdown,
@@ -29,16 +30,19 @@ import {
   mutateStandaloneSkills, normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
-import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
+import { ensureDesktopLocalHub, getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
 
 export {
   DEFAULT_PRODUCT_SETTINGS,
   getAndroidLoopbackToken,
+  getDesktopHubPort,
+  getDesktopLocalHubOrigin,
   isAndroidLoopbackRequestUrl,
   resetAndroidLoopbackTokenCacheForTest,
   resolveLoopbackStreamAuthHeaders,
+  setDesktopHubPort,
   withAndroidLoopbackAuth,
   type ProductBootstrapPayload,
 };
@@ -91,8 +95,9 @@ export function resolveHubApiUrl(path: string): string {
   if (isPlatformGatewayBuild()) return clean;
   const custom = getStoredGatewayBaseUrl();
   if (custom) return `${custom}${clean}`;
+  if (isTauriOrigin() && !isAndroidOrigin()) return `${getDesktopLocalHubOrigin()}${clean}`;
   if (activeConn.mode !== 'browser-local' && activeConn.hubOrigin) return `${activeConn.hubOrigin}${clean}`;
-  if (isTauriOrigin() || isPreviewOrSandboxedOrigin()) return `${LOCAL_HUB_ORIGIN}${clean}`;
+  if (isPreviewOrSandboxedOrigin()) return `${getDesktopLocalHubOrigin()}${clean}`;
   return clean;
 }
 
@@ -203,9 +208,12 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
   }
   const customBase = getStoredGatewayBaseUrl();
   const onAndroid = isAndroidOrigin();
-  if (!onAndroid && isTauriOrigin() && isTauriDesktopHost() && !getDesktopHubToken()) {
-    const tok = await getDesktopLocalHubToken();
-    if (tok) setDesktopHubToken(tok);
+  if (!onAndroid && isTauriOrigin() && isTauriDesktopHost()) {
+    await ensureDesktopLocalHub();
+    if (!getDesktopHubToken()) {
+      const tok = await getDesktopLocalHubToken();
+      if (tok) setDesktopHubToken(tok);
+    }
   }
 
   const tryAndroidStandalone = async (origins: string[]): Promise<ProductBootstrapPayload | null> => {
@@ -259,12 +267,13 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
     if (fastAndroid) return fastAndroid;
   }
 
+  const localHubOrigin = getDesktopLocalHubOrigin();
   const hubCandidates = customBase ? [customBase]
-    : isTauriOrigin() || onAndroid || isPreviewOrSandboxedOrigin() ? [LOCAL_HUB_ORIGIN]
-    : ['', LOCAL_HUB_ORIGIN];
+    : isTauriOrigin() || onAndroid || isPreviewOrSandboxedOrigin() ? [localHubOrigin]
+    : ['', localHubOrigin];
 
   for (const origin of hubCandidates) {
-    const res = await fetchJson(`${origin}/v1/product/bootstrap?includeArchived=1&summary=1&fast=1`, {}, onAndroid && origin === LOCAL_HUB_ORIGIN ? 900 : 4_500);
+    const res = await fetchJson(`${origin}/v1/product/bootstrap?includeArchived=1&summary=1&fast=1`, {}, onAndroid && origin === localHubOrigin ? 900 : 4_500);
     if (res.ok && res.data?.ok === true && Array.isArray(res.data.sessions)) {
       activeConn = { mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null };
       const androidRes = onAndroid ? await fetchJson('/v1/android/status', {}, 1_200) : null;

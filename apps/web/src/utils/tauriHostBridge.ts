@@ -8,16 +8,28 @@
  */
 import { useEffect, useState } from 'react';
 import type { CssRect } from '@osmat/protocol';
+import { setDesktopHubPort, setDesktopHubToken } from '../state/productAndroidBridge';
 
 interface TauriInternalsBridge {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+  unregisterCallback?: (id: number) => void;
+}
+
+interface TauriGlobalEventBridge {
+  event?: {
+    listen?: (event: string, handler: (event: unknown) => void) => Promise<() => void>;
+  };
 }
 
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternalsBridge;
+    __TAURI__?: TauriGlobalEventBridge;
   }
 }
+
+export const DESKTOP_SYSTEM_RESUMED_EVENT = 'osmat://system-resumed';
 
 const INTERACTIVE_TOPBAR_SELECTOR =
   'button, select, input, textarea, a, summary, [role="button"], [role="tab"], [data-no-drag="true"]';
@@ -217,10 +229,89 @@ export interface DesktopLocalHubStatus {
 export async function ensureDesktopLocalHub(): Promise<DesktopLocalHubStatus | null> {
   if (!isTauriDesktopHost()) return null;
   try {
-    return await invokeTauriCommand<DesktopLocalHubStatus>('osmat_ensure_local_hub');
+    const status = await invokeTauriCommand<DesktopLocalHubStatus>('osmat_ensure_local_hub');
+    if (status) {
+      setDesktopHubPort(status.port);
+      const tok = status.apiToken || status.api_token;
+      if (tok) setDesktopHubToken(tok);
+    }
+    return status;
   } catch {
     return null;
   }
+}
+
+export function subscribeDesktopSystemResumed(onResumed: () => void): () => void {
+  if (typeof window === 'undefined' || !isTauriDesktopHost()) return () => {};
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  let callbackId: number | null = null;
+  let eventId: number | null = null;
+
+  const globalEventListen = window.__TAURI__?.event?.listen;
+  if (typeof globalEventListen === 'function') {
+    void globalEventListen(DESKTOP_SYSTEM_RESUMED_EVENT, () => {
+      if (!disposed) onResumed();
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+        }
+      })
+      .catch(() => undefined);
+  } else {
+    const internals = window.__TAURI_INTERNALS__;
+    if (typeof internals?.transformCallback === 'function' && typeof internals.invoke === 'function') {
+      const id = internals.transformCallback(() => {
+        if (!disposed) onResumed();
+      }, false);
+      callbackId = id;
+      void internals
+        .invoke<number>('plugin:event|listen', {
+          event: DESKTOP_SYSTEM_RESUMED_EVENT,
+          target: { kind: 'Any' },
+          handler: id,
+        })
+        .then((rid) => {
+          if (disposed) {
+            void internals
+              .invoke?.('plugin:event|unlisten', {
+                event: DESKTOP_SYSTEM_RESUMED_EVENT,
+                eventId: rid,
+              })
+              .catch(() => undefined);
+          } else if (typeof rid === 'number') {
+            eventId = rid;
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  return () => {
+    disposed = true;
+    if (unlistenFn) {
+      unlistenFn();
+      unlistenFn = null;
+    }
+    const internals = window.__TAURI_INTERNALS__;
+    if (eventId !== null && typeof internals?.invoke === 'function') {
+      const rid = eventId;
+      eventId = null;
+      void internals
+        .invoke('plugin:event|unlisten', {
+          event: DESKTOP_SYSTEM_RESUMED_EVENT,
+          eventId: rid,
+        })
+        .catch(() => undefined);
+    }
+    if (callbackId !== null) {
+      internals?.unregisterCallback?.(callbackId);
+      callbackId = null;
+    }
+  };
 }
 
 export async function getDesktopLocalHubToken(): Promise<string> {
@@ -494,8 +585,28 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       });
     });
 
+    let resumeRefreshInFlight = false;
+    const unsubscribeResume = subscribeDesktopSystemResumed(() => {
+      if (cancelled || resumeRefreshInFlight) return;
+      resumeRefreshInFlight = true;
+      void ensureDesktopLocalHub()
+        .then((status) => {
+          if (cancelled || typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+          try {
+            window.dispatchEvent(new CustomEvent('osmat:system-resumed', { detail: status }));
+            window.dispatchEvent(new Event('online'));
+          } catch {
+            // Ignore non-DOM environments
+          }
+        })
+        .finally(() => {
+          resumeRefreshInFlight = false;
+        });
+    });
+
     return () => {
       cancelled = true;
+      unsubscribeResume();
       window.cancelAnimationFrame(rafOuter);
       window.cancelAnimationFrame(rafInner);
     };

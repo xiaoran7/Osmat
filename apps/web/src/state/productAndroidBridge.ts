@@ -86,11 +86,34 @@ interface AndroidLoopbackBridge {
   getLoopbackToken?: () => string;
 }
 
+export const DEFAULT_LOCAL_HUB_PORT = 4390;
+
 let cachedUrlLoopbackToken: string | null = null;
 let cachedUrlTokenHostKey: string | null = null;
 let cachedBridgeRef: AndroidLoopbackBridge | null = null;
 let cachedBridgeToken = '';
 let cachedDesktopHubToken = '';
+let cachedDesktopHubPort = DEFAULT_LOCAL_HUB_PORT;
+
+function normalizeDesktopHubPort(port: number | null | undefined): number {
+  if (typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535) {
+    return port;
+  }
+  return DEFAULT_LOCAL_HUB_PORT;
+}
+
+export function setDesktopHubPort(port: number | null | undefined): number {
+  cachedDesktopHubPort = normalizeDesktopHubPort(port);
+  return cachedDesktopHubPort;
+}
+
+export function getDesktopHubPort(): number {
+  return cachedDesktopHubPort;
+}
+
+export function getDesktopLocalHubOrigin(): string {
+  return `http://127.0.0.1:${cachedDesktopHubPort}`;
+}
 
 export function setDesktopHubToken(token: string | null | undefined): void {
   const next = typeof token === 'string' ? token.trim() : '';
@@ -115,6 +138,7 @@ export function resetAndroidLoopbackTokenCacheForTest(): void {
   cachedBridgeRef = null;
   cachedBridgeToken = '';
   cachedDesktopHubToken = '';
+  cachedDesktopHubPort = DEFAULT_LOCAL_HUB_PORT;
 }
 
 /**
@@ -271,7 +295,10 @@ export function isDesktopLocalHubRequestUrl(url: string): boolean {
       const parsed = new URL(trimmed);
       if (parsed.protocol !== 'http:') return false;
       const host = parsed.hostname.toLowerCase();
-      return (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') && parsed.port === '4390';
+      return (
+        (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') &&
+        parsed.port === String(cachedDesktopHubPort)
+      );
     } catch {
       return false;
     }

@@ -1,28 +1,27 @@
 // Author: Tanner
 // Osmat v2.4.4 — Hub FloorJobCage Lifecycle, /v1/health Readiness & Authenticated Single-Instance IPC
 
+pub use crate::instance_ipc::{
+    generate_csprng_hex_token, DEFAULT_LOCAL_HUB_PORT as LOCAL_HUB_PORT,
+    DEFAULT_SINGLE_INSTANCE_PORT as SINGLE_INSTANCE_PORT,
+};
 use osmat_win_driver::{
     verify_floor_job_kernel_reap, FloorJobCage, FloorJobVerificationResult,
 };
 use serde::Serialize;
-use std::collections::hash_map::RandomState;
 use std::env;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-pub const SINGLE_INSTANCE_PORT: u16 = 4392;
-const LOCAL_HUB_PORT: u16 = 4390;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const SINGLE_INSTANCE_ACK: &str = "OSMAT_ACK";
 static HUB_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,11 +98,13 @@ fn reap_registered_hub_child() {
 
 pub fn stop_managed_hub_child() {
     HUB_STOP_REQUESTED.store(true, Ordering::SeqCst);
+    crate::power_wake::notify_watchdog_wake();
     let has_managed = managed_hub_child().lock().ok().map(|g| g.is_some()).unwrap_or(false);
     if has_managed {
+        let active_port = crate::instance_ipc::active_local_hub_port();
         let token = crate::hub_auth::local_hub_api_token();
         let shutdown_token = crate::hub_auth::local_hub_shutdown_token();
-        if crate::hub_auth::request_graceful_hub_shutdown(LOCAL_HUB_PORT, token, shutdown_token) {
+        if crate::hub_auth::request_graceful_hub_shutdown(active_port, token, shutdown_token) {
             let deadline = Instant::now() + Duration::from_millis(600);
             while Instant::now() < deadline {
                 let exited = managed_hub_child()
@@ -141,16 +142,18 @@ fn is_valid_osmat_health_http_response(raw: &[u8]) -> bool {
     body_lower.contains("osmat") && body_lower.contains("\"ok\"") && body_lower.contains("true")
 }
 
-pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], LOCAL_HUB_PORT));
+pub(crate) fn is_local_hub_healthy_on_port(port: u16, timeout_ms: u64) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_millis(timeout_ms);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:4390\r\nConnection: close\r\n\r\n";
-    if stream.write_all(req).is_err() {
+    let req = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
     let _ = stream.flush();
@@ -159,6 +162,10 @@ pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
         return false;
     }
     is_valid_osmat_health_http_response(&buf)
+}
+
+pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
+    is_local_hub_healthy_on_port(crate::instance_ipc::active_local_hub_port(), timeout_ms)
 }
 
 pub(crate) fn discover_dev_hub_entry(start: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -296,23 +303,17 @@ fn summarize_hub_boot_log(raw: &str) -> Option<String> {
 pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     let _boot_guard = hub_boot_lock().lock().unwrap_or_else(|e| e.into_inner());
     let hub_token = crate::hub_auth::local_hub_api_token().to_string();
+    let data_root = osmat_local_data_dir();
+    let current_port = crate::instance_ipc::active_local_hub_port();
     if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
+        return LocalHubBootStatus { ok: false, healthy: false, port: current_port, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
     }
-    if is_local_hub_healthy(1200) {
-        if !crate::hub_auth::verify_local_hub_token_accepted(LOCAL_HUB_PORT, &hub_token, 800) {
-            return LocalHubBootStatus {
-                ok: false,
-                healthy: true,
-                port: LOCAL_HUB_PORT,
-                node_path: None,
-                entry_path: None,
-                api_token: None,
-                error: Some("Existing local hub on :4390 rejected this desktop session token (possible orphaned hub).".to_string()),
-            };
-        }
+    if is_local_hub_healthy_on_port(current_port, 1200)
+        && crate::hub_auth::verify_local_hub_token_accepted(current_port, &hub_token, 800)
+    {
+        crate::instance_ipc::persist_active_hub_port(&data_root, current_port);
         crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-        return LocalHubBootStatus { ok: true, healthy: true, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+        return LocalHubBootStatus { ok: true, healthy: true, port: current_port, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
     }
 
     let existing_alive = managed_hub_child()
@@ -323,24 +324,48 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     if existing_alive {
         let wait_until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < wait_until && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            if is_local_hub_healthy(400) {
+            if is_local_hub_healthy_on_port(current_port, 400) {
+                crate::instance_ipc::persist_active_hub_port(&data_root, current_port);
                 crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-                return LocalHubBootStatus { ok: true, healthy: true, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+                return LocalHubBootStatus { ok: true, healthy: true, port: current_port, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
             }
             thread::sleep(Duration::from_millis(50));
         }
     }
     reap_registered_hub_child();
     if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
+        return LocalHubBootStatus { ok: false, healthy: false, port: current_port, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
     }
+
+    let target_port = match crate::instance_ipc::resolve_hub_port_for_profile(
+        &data_root,
+        current_port,
+        |p| is_local_hub_healthy_on_port(p, 800),
+        |p| crate::hub_auth::verify_local_hub_token_accepted(p, &hub_token, 800),
+    ) {
+        Ok(crate::instance_ipc::HubPortResolution::ReuseHealthy(port)) => {
+            crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
+            return LocalHubBootStatus { ok: true, healthy: true, port, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+        }
+        Ok(crate::instance_ipc::HubPortResolution::SpawnOn(port)) => port,
+        Err(e) => {
+            return LocalHubBootStatus {
+                ok: false,
+                healthy: false,
+                port: current_port,
+                node_path: None,
+                entry_path: None,
+                api_token: None,
+                error: Some(format!("Failed to allocate local hub loopback port: {e}")),
+            };
+        }
+    };
 
     let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
     let Some(node_bin) = resolve_node_binary(exe_dir.as_deref()) else {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Node.js runtime not found on PATH or standard install locations".to_string()) };
+        return LocalHubBootStatus { ok: false, healthy: false, port: target_port, node_path: None, entry_path: None, api_token: None, error: Some("Node.js runtime not found on PATH or standard install locations".to_string()) };
     };
 
-    let data_root = osmat_local_data_dir();
     let _ = fs::create_dir_all(&data_root);
     let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
     if let Some(env_entry) = env::var_os("OSMAT_HUB_ENTRY") {
@@ -372,7 +397,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     }
 
     if candidates.is_empty() {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: Some(node_bin.display().to_string()), entry_path: None, api_token: None, error: Some("Bundled hub/osmat-hub.mjs not found alongside osmat-desktop.exe".to_string()) };
+        return LocalHubBootStatus { ok: false, healthy: false, port: target_port, node_path: Some(node_bin.display().to_string()), entry_path: None, api_token: None, error: Some("Bundled hub/osmat-hub.mjs not found alongside osmat-desktop.exe".to_string()) };
     }
 
     let runner_sidecar_bin = crate::runner_runtime::discover_osmat_runner_binary(exe_dir.as_deref());
@@ -396,7 +421,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     for (entry, work_dir) in candidates {
         if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
             reap_registered_hub_child();
-            return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: Some(node_bin.display().to_string()), entry_path: Some(entry.display().to_string()), api_token: None, error: Some("Hub stop requested".to_string()) };
+            return LocalHubBootStatus { ok: false, healthy: false, port: target_port, node_path: Some(node_bin.display().to_string()), entry_path: Some(entry.display().to_string()), api_token: None, error: Some("Hub stop requested".to_string()) };
         }
         last_entry = Some(entry.display().to_string());
         let Ok(cage) = FloorJobCage::new() else {
@@ -412,6 +437,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         }
         cmd.arg(&entry)
             .current_dir(&work_dir)
+            .env("PORT", target_port.to_string())
             .env("OSMAT_HOST_PID", &host_pid_str)
             .env("OSMAT_API_TOKEN", &hub_token)
             .env("OSMAT_HOST_SHUTDOWN_TOKEN", crate::hub_auth::local_hub_shutdown_token())
@@ -456,7 +482,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         let mut online = false;
         let mut poll_ms = 25u64;
         while Instant::now() < deadline && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            if is_local_hub_healthy(350) {
+            if is_local_hub_healthy_on_port(target_port, 350) {
                 online = true;
                 break;
             }
@@ -473,11 +499,12 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         }
 
         if online && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
+            crate::instance_ipc::persist_active_hub_port(&data_root, target_port);
             crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
             return LocalHubBootStatus {
                 ok: true,
                 healthy: true,
-                port: LOCAL_HUB_PORT,
+                port: target_port,
                 node_path: Some(node_bin.display().to_string()),
                 entry_path: Some(entry.display().to_string()),
                 api_token: Some(hub_token),
@@ -489,208 +516,18 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         let tail = fs::read_to_string(&boot_log_path)
             .ok()
             .and_then(|s| summarize_hub_boot_log(&s));
-        last_err = tail.unwrap_or_else(|| "Local hub did not become healthy on :4390 within 8s".to_string());
+        last_err = tail.unwrap_or_else(|| format!("Local hub did not become healthy on :{target_port} within 8s"));
     }
 
     LocalHubBootStatus {
         ok: false,
         healthy: false,
-        port: LOCAL_HUB_PORT,
+        port: target_port,
         node_path: Some(node_bin.display().to_string()),
         entry_path: last_entry,
         api_token: None,
         error: Some(if last_err.is_empty() { "Local hub failed to start".to_string() } else { last_err }),
     }
-}
-
-fn instance_token_path() -> PathBuf {
-    osmat_local_data_dir().join("instance.token")
-}
-
-fn is_valid_instance_token(s: &str) -> bool {
-    (32..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-#[cfg(windows)]
-#[link(name = "bcrypt")]
-extern "system" {
-    fn BCryptGenRandom(
-        h_algorithm: *mut core::ffi::c_void,
-        pb_buffer: *mut u8,
-        cb_buffer: u32,
-        dw_flags: u32,
-    ) -> i32;
-}
-
-fn fill_os_csprng_bytes(buf: &mut [u8]) -> bool {
-    #[cfg(windows)]
-    {
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        return status == 0;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = buf;
-        false
-    }
-}
-
-pub(crate) fn generate_csprng_hex_token() -> String {
-    generate_instance_token()
-}
-
-fn generate_instance_token() -> String {
-    let mut bytes = [0u8; 16];
-    if fill_os_csprng_bytes(&mut bytes) {
-        let mut out = String::with_capacity(32);
-        for b in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        return out;
-    }
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u32(std::process::id());
-    h1.write_u128(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_usize(&h1 as *const _ as usize);
-    format!("{:016x}{:016x}", h1.finish(), h2.finish())
-}
-
-fn read_instance_token() -> Option<String> {
-    let raw = fs::read_to_string(instance_token_path()).ok()?;
-    let trimmed = raw.trim();
-    if is_valid_instance_token(trimmed) {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
-}
-
-pub fn load_or_create_instance_token() -> String {
-    if let Some(existing) = read_instance_token() {
-        return existing;
-    }
-    let token = generate_instance_token();
-    let dir = osmat_local_data_dir();
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(instance_token_path(), format!("{token}\n"));
-    token
-}
-
-fn parse_authenticated_ipc_line<'a>(line: &'a str, expected_token: &str) -> Option<&'a str> {
-    if expected_token.is_empty() {
-        return None;
-    }
-    let (cmd, rest) = line.trim().split_once(char::is_whitespace)?;
-    let provided = rest.trim();
-    if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
-        return None;
-    }
-    if cmd.eq_ignore_ascii_case("SHOW")
-        || cmd.eq_ignore_ascii_case("QUIT")
-        || cmd.eq_ignore_ascii_case("PING")
-    {
-        Some(cmd)
-    } else {
-        None
-    }
-}
-
-fn send_authenticated_command_to_port(port: u16, cmd: &str, token: &str) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(500);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_write_timeout(Some(timeout));
-    let _ = stream.set_read_timeout(Some(timeout));
-    let line = format!("{cmd} {token}\n");
-    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut ack = String::with_capacity(32);
-    let mut reader = BufReader::new(&stream).take(64);
-    if reader.read_line(&mut ack).is_err() {
-        return false;
-    }
-    ack.trim() == SINGLE_INSTANCE_ACK
-}
-
-pub fn send_single_instance_command(cmd: &str) -> bool {
-    let Some(token) = read_instance_token() else {
-        return false;
-    };
-    send_authenticated_command_to_port(SINGLE_INSTANCE_PORT, cmd, &token)
-}
-
-pub fn spawn_coalesced_instance_listener<S, Q>(
-    listener: TcpListener,
-    expected_token: String,
-    mut on_show: S,
-    on_quit: Q,
-) where
-    S: FnMut() + Send + 'static,
-    Q: FnOnce() + Send + 'static,
-{
-    let (show_tx, show_rx) = mpsc::sync_channel::<()>(1);
-    thread::spawn(move || {
-        while show_rx.recv().is_ok() {
-            on_show();
-        }
-    });
-
-    thread::spawn(move || {
-        let io_timeout = Some(Duration::from_millis(500));
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else { continue };
-            let _ = stream.set_read_timeout(io_timeout);
-            let _ = stream.set_write_timeout(io_timeout);
-            let mut line = String::with_capacity(64);
-            let mut reader = BufReader::new(&stream).take(128);
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            let Some(cmd) = parse_authenticated_ipc_line(&line, &expected_token) else {
-                continue;
-            };
-            let ack = format!("{SINGLE_INSTANCE_ACK}\n");
-            let _ = stream.write_all(ack.as_bytes());
-            let _ = stream.flush();
-
-            if cmd.eq_ignore_ascii_case("QUIT") {
-                on_quit();
-                break;
-            }
-            if cmd.eq_ignore_ascii_case("SHOW") {
-                let _ = show_tx.try_send(());
-            }
-        }
-    });
 }
 
 pub fn cached_verify_floor_job() -> FloorJobVerificationResult {
@@ -711,33 +548,6 @@ pub fn cached_verify_floor_job() -> FloorJobVerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn authenticated_ipc_parser_enforces_token_and_command_allowlist() {
-        let tok = generate_instance_token();
-        assert!(is_valid_instance_token(&tok));
-
-        assert_eq!(parse_authenticated_ipc_line(&format!("SHOW {tok}\n"), &tok), Some("SHOW"));
-        assert_eq!(parse_authenticated_ipc_line(&format!("quit {tok}\r\n"), &tok), Some("quit"));
-        assert_eq!(parse_authenticated_ipc_line("SHOW\n", &tok), None);
-        assert_eq!(parse_authenticated_ipc_line("SHOW wrongtoken\n", &tok), None);
-        assert_eq!(parse_authenticated_ipc_line(&format!("EXEC {tok}\n"), &tok), None);
-    }
-
-    #[test]
-    fn non_osmat_port_occupant_fails_handshake_instead_of_false_positive() {
-        let fake_server = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
-        let port = fake_server.local_addr().expect("local_addr").port();
-        let server_thread = thread::spawn(move || {
-            if let Ok((mut conn, _)) = fake_server.accept() {
-                let _ = conn.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-            }
-        });
-
-        let tok = generate_instance_token();
-        assert!(!send_authenticated_command_to_port(port, "SHOW", &tok));
-        let _ = server_thread.join();
-    }
 
     #[test]
     fn health_probe_verifies_osmat_and_ok_in_response_body() {

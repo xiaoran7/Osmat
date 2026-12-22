@@ -10,8 +10,8 @@ import type {
   FloorJobVerificationResult,
   LiveDesktopWindowInfo,
 } from '@osmat/protocol';
-import { LOCAL_HUB_ORIGIN, resolveHubApiUrl } from '../state/productApiClient';
-import { withAndroidLoopbackAuth } from '../state/productAndroidBridge';
+import { resolveHubApiUrl } from '../state/productApiClient';
+import { getDesktopLocalHubOrigin, withAndroidLoopbackAuth } from '../state/productAndroidBridge';
 import { invokeTauriCommand, isTauriDesktopHost } from './tauriHostBridge';
 
 export type DesktopTelemetrySource = 'tauri-ipc' | 'http-hub' | 'disconnected';
@@ -53,7 +53,7 @@ interface ControlProbe {
 }
 
 export async function probeDesktopControl(target?: { runnerId: string; hubSessionId: string } | null): Promise<ControlProbe> {
-  const base = isTauriDesktopHost() ? LOCAL_HUB_ORIGIN : '';
+  const base = isTauriDesktopHost() ? getDesktopLocalHubOrigin() : '';
   const query = target ? '?' + new URLSearchParams({ runnerId: target.runnerId, hubSessionId: target.hubSessionId }) : '';
   const report = await fetchDesktopJson(base + '/v1/desktop/control-status' + query, { method: 'POST' }, 22_000);
   if (report && !Array.isArray(report) && typeof report.ok === 'boolean') {

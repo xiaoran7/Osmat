@@ -5,6 +5,8 @@ mod dictation;
 mod desktop_actions;
 pub mod host_runtime;
 pub mod hub_auth;
+pub mod instance_ipc;
+pub mod power_wake;
 pub mod runner_runtime;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
@@ -12,9 +14,13 @@ pub mod win32_shell;
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
 use host_runtime::{
-    cached_verify_floor_job, ensure_local_hub_online, load_or_create_instance_token,
-    osmat_local_data_dir, send_single_instance_command, spawn_coalesced_instance_listener,
-    stop_managed_hub_child, LocalHubBootStatus, SINGLE_INSTANCE_PORT,
+    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir,
+    stop_managed_hub_child, LocalHubBootStatus,
+};
+use instance_ipc::{
+    acquire_single_instance_in, active_local_hub_port, cleanup_instance_ports,
+    send_single_instance_command_in, spawn_coalesced_instance_listener, SingleInstanceOutcome,
+    DEFAULT_SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -30,18 +36,18 @@ use osmat_win_driver::{
 };
 use std::env;
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::webview::Color;
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
     install_window_shell_hooks_raw, is_dark_theme_enabled, set_caption_hit_rects,
-    set_theme_preference_only, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    set_system_resume_callback, set_theme_preference_only, set_window_dark_theme_raw,
+    set_zoom_factor, CssRect,
 };
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -81,6 +87,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     thread::spawn(move || {
         stop_managed_runner();
         stop_managed_hub_child();
+        cleanup_instance_ports(&osmat_local_data_dir());
         handle.exit(0);
     });
 }
@@ -538,26 +545,25 @@ pub fn run_desktop_host() {
     let opts = parse_launch_options();
     let is_self_test = opts.self_test_out.is_some() || opts.self_test_stdout;
 
+    let data_dir = osmat_local_data_dir();
     if opts.quit_running {
-        let _ = send_single_instance_command("QUIT");
+        let _ = send_single_instance_command_in(&data_dir, "QUIT", DEFAULT_SINGLE_INSTANCE_PORT);
         return;
     }
 
     let instance_listener = if is_self_test {
         None
     } else {
-        match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
-            Ok(listener) => {
-                let token = load_or_create_instance_token();
-                Some((listener, token))
-            }
-            Err(_) => {
-                let probe_cmd = if opts.headless_tray { "PING" } else { "SHOW" };
-                if send_single_instance_command(probe_cmd) {
-                    return;
-                }
-                None
-            }
+        let probe_cmd = if opts.headless_tray { "PING" } else { "SHOW" };
+        match acquire_single_instance_in(
+            &data_dir,
+            probe_cmd,
+            DEFAULT_SINGLE_INSTANCE_PORT,
+            active_local_hub_port(),
+        ) {
+            Ok(SingleInstanceOutcome::Acquired { listener, token, .. }) => Some((listener, token)),
+            Ok(SingleInstanceOutcome::ForwardedToExisting { .. }) => return,
+            Err(_) => None,
         }
     };
 
@@ -619,6 +625,15 @@ pub fn run_desktop_host() {
         .setup(move |app| {
             let handle = app.handle().clone();
             setup_tray_icon(&handle)?;
+            let resume_handle = handle.clone();
+            set_system_resume_callback(move || {
+                let emit_handle = resume_handle.clone();
+                thread::spawn(move || {
+                    if let Some(win) = emit_handle.get_webview_window("main") {
+                        let _ = win.emit("osmat://system-resumed", ());
+                    }
+                });
+            });
             if let Some((listener, token)) = instance_listener {
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
@@ -669,12 +684,14 @@ pub fn run_desktop_host() {
             } else if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();
                 stop_managed_hub_child();
+                cleanup_instance_ports(&osmat_local_data_dir());
             }
         }
         RunEvent::Exit => {
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();
                 stop_managed_hub_child();
+                cleanup_instance_ports(&osmat_local_data_dir());
             }
         }
         _ => {}

@@ -510,7 +510,7 @@ fn start_osmat_runner_locked(workspace_path: Option<String>) -> RunnerActionOutc
         .env("OSMAT_RUNNER_HOME", &spec.env_osmat_runner_home)
         .env("OSMAT_EMBEDDED_RUNNER", "1")
         .env("AGENTHUB_NO_TRAY", "true")
-        .env("OSMAT_LOCAL_HUB_URL", "http://127.0.0.1:4390")
+        .env("OSMAT_LOCAL_HUB_URL", format!("http://127.0.0.1:{}", crate::instance_ipc::active_local_hub_port()))
         .env("OSMAT_LOCAL_HUB_TOKEN", crate::hub_auth::local_hub_api_token())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
