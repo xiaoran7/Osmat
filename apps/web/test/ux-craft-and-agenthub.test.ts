@@ -5,7 +5,7 @@
  */
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   resetComposerDraftScopeForTest,
   syncComposerDraftScope,
@@ -20,7 +20,13 @@ import {
   transitionControlFsm,
 } from '../src/state/agentHubFsm';
 import { setStreamingDeltaSnapshot } from '../src/state/ephemeralStores';
-import { DEFAULT_UI_PREFS, applyUiPrefsToDom } from '../src/state/uiPreferences';
+import {
+  DEFAULT_UI_PREFS,
+  applyUiPrefsToDom,
+  createUiPrefsPersister,
+  getCachedHapticsEnabled,
+  readStoredUiPrefs,
+} from '../src/state/uiPreferences';
 import type { OsmatProductStore } from '../src/types/product';
 import {
   createIdempotencyGuard,
@@ -333,5 +339,128 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(controlsHtml).toContain('win-caption-group');
     expect(controlsHtml).toContain('最小化窗口');
     expect(controlsHtml).toContain('关闭窗口');
+  });
+
+  it('persists discrete UI prefs synchronously, flushes debounced slider edits on lifecycle exit, and preserves legacy osmat.v24.ui-prefs compatibility', () => {
+    vi.useFakeTimers();
+    try {
+      const store = new Map<string, string>();
+      let setItemCalls = 0;
+      const winListeners = new Map<string, Set<() => void>>();
+      const docListeners = new Map<string, Set<() => void>>();
+      const docMock: { visibilityState: string; addEventListener: (t: string, cb: () => void) => void; removeEventListener: (t: string, cb: () => void) => void } = {
+        visibilityState: 'visible',
+        addEventListener: (t, cb) => {
+          const set = docListeners.get(t) ?? new Set();
+          set.add(cb);
+          docListeners.set(t, set);
+        },
+        removeEventListener: (t, cb) => {
+          docListeners.get(t)?.delete(cb);
+        },
+      };
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            setItemCalls += 1;
+            store.set(k, v);
+          },
+          removeItem: (k: string) => { store.delete(k); },
+        },
+        addEventListener: (t: string, cb: () => void) => {
+          const set = winListeners.get(t) ?? new Set();
+          set.add(cb);
+          winListeners.set(t, set);
+        },
+        removeEventListener: (t: string, cb: () => void) => {
+          winListeners.get(t)?.delete(cb);
+        },
+      };
+      (globalThis as { document?: unknown }).document = docMock;
+
+      const persister = createUiPrefsPersister(150);
+      const unbind = persister.bindLifecycleFlush();
+
+      // 1. Discrete preference change persists synchronously and updates haptics cache immediately
+      const discrete = {
+        ...DEFAULT_UI_PREFS,
+        pureBlack: true,
+        accent: 'blue' as const,
+        notifications: { ...DEFAULT_UI_PREFS.notifications, haptics: false },
+      };
+      persister.persistImmediate(discrete);
+      expect(setItemCalls).toBe(1);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).pureBlack).toBe(true);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).accent).toBe('blue');
+      expect(getCachedHapticsEnabled()).toBe(false);
+
+      // 2. Debounced slider drags coalesce within 150 ms and flush on pagehide
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, glassAlpha: 0.5 } });
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, glassAlpha: 0.36, veilPct: 42 } });
+      expect(setItemCalls).toBe(1);
+      winListeners.get('pagehide')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(2);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.glassAlpha).toBe(0.36);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.veilPct).toBe(42);
+      // Advancing timers after flush must NOT double-write
+      vi.advanceTimersByTime(200);
+      expect(setItemCalls).toBe(2);
+
+      // 3. Debounced edit flushes on beforeunload
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, diyColorA: '#123456' } });
+      expect(setItemCalls).toBe(2);
+      winListeners.get('beforeunload')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(3);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.diyColorA).toBe('#123456');
+
+      // 4. visibilitychange flushes only when hidden, not when visible
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, diyColorB: '#abcdef' } });
+      docMock.visibilityState = 'visible';
+      docListeners.get('visibilitychange')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(3);
+      docMock.visibilityState = 'hidden';
+      docListeners.get('visibilitychange')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(4);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.diyColorB).toBe('#abcdef');
+
+      // 5. Discrete immediate write cancels pending debounced timer so stale slider values cannot overwrite it
+      persister.persistDebounced({ ...discrete, pureBlack: true, background: { ...discrete.background, veilPct: 60 } });
+      persister.persistImmediate({ ...discrete, pureBlack: false });
+      expect(setItemCalls).toBe(5);
+      vi.advanceTimersByTime(200);
+      expect(setItemCalls).toBe(5);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).pureBlack).toBe(false);
+
+      // 6. Unmount cleanup flushes pending debounced write and removes listeners
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, diyColorC: '#fedcba' } });
+      unbind();
+      expect(setItemCalls).toBe(6);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.diyColorC).toBe('#fedcba');
+      expect(winListeners.get('pagehide')?.size ?? 0).toBe(0);
+      expect(winListeners.get('beforeunload')?.size ?? 0).toBe(0);
+      expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+
+      // 7. Legacy osmat.v24.ui-prefs schema payload migrates cleanly via readStoredUiPrefs
+      store.set(
+        'osmat.v24.ui-prefs',
+        JSON.stringify({
+          accent: 'forest',
+          pureBlack: true,
+          surfaceStyle: 'acrylic',
+          background: { mode: 'default', glassAlpha: 0.72, acrylicBlurPx: 22, veilPct: 14, specularPct: 64 },
+          chat: { wrapCode: true, showReasoning: true },
+        }),
+      );
+      const migrated = readStoredUiPrefs();
+      expect(migrated.pureBlack).toBe(true);
+      expect(migrated.accent).toBe('osmanthus');
+      expect(migrated.surfaceStyle).toBe('solid');
+      expect(migrated.background.mode).toBe('none');
+      expect(migrated.chat.wrapCode).toBe('always');
+      expect(migrated.chat.showReasoning).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

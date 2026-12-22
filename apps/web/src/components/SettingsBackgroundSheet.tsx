@@ -24,6 +24,7 @@ import {
   type DynamicPresetId,
   type MotionSpeedKind,
   type OsmatUiPreferences,
+  type UpdateUiPrefsFn,
 } from '../state/uiPreferences';
 import { IconClose, IconPlus } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
@@ -97,7 +98,7 @@ export function SettingsBackgroundSheet({
   resolvedTheme?: 'light' | 'dark';
   onClose: () => void;
   prefs: OsmatUiPreferences;
-  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+  updateUiPrefs: UpdateUiPrefsFn;
   customMediaObjectUrl: string;
   setCustomMediaObjectUrl: (url: string) => void;
   onToast: (msg: string) => void;
@@ -335,10 +336,13 @@ export function SettingsBackgroundSheet({
             step={1}
             value={transparencyPct}
             onChange={(pct) =>
-              updateUiPrefs((p) => ({
-                ...p,
-                background: { ...p.background, glassAlpha: Number(((100 - pct) / 100).toFixed(2)), glassSchemaVer: CURRENT_GLASS_SCHEMA_VER },
-              }))
+              updateUiPrefs(
+                (p) => ({
+                  ...p,
+                  background: { ...p.background, glassAlpha: Number(((100 - pct) / 100).toFixed(2)), glassSchemaVer: CURRENT_GLASS_SCHEMA_VER },
+                }),
+                { debounce: true },
+              )
             }
           />
         )}
@@ -353,10 +357,13 @@ export function SettingsBackgroundSheet({
           step={1}
           value={bg.veilPct}
           onChange={(veil) =>
-            updateUiPrefs((p) => ({
-              ...p,
-              background: { ...p.background, veilPct: veil },
-            }))
+            updateUiPrefs(
+              (p) => ({
+                ...p,
+                background: { ...p.background, veilPct: veil },
+              }),
+              { debounce: true },
+            )
           }
         />
       </div>
@@ -443,7 +450,9 @@ export function SettingsBackgroundSheet({
                   <input
                     type="color"
                     value={bg.diyColorA}
-                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorA: e.target.value } }))}
+                    onChange={(e) =>
+                      updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorA: e.target.value } }), { debounce: true })
+                    }
                   />
                   <span>{t.diyColorA}</span>
                 </label>
@@ -451,7 +460,9 @@ export function SettingsBackgroundSheet({
                   <input
                     type="color"
                     value={bg.diyColorB}
-                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorB: e.target.value } }))}
+                    onChange={(e) =>
+                      updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorB: e.target.value } }), { debounce: true })
+                    }
                   />
                   <span>{t.diyColorB}</span>
                 </label>
@@ -459,7 +470,9 @@ export function SettingsBackgroundSheet({
                   <input
                     type="color"
                     value={bg.diyColorC}
-                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorC: e.target.value } }))}
+                    onChange={(e) =>
+                      updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorC: e.target.value } }), { debounce: true })
+                    }
                   />
                   <span>{t.diyColorC}</span>
                 </label>

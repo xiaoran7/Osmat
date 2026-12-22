@@ -138,7 +138,18 @@ export interface OsmatUiPreferences {
   crossDevice?: OsmatCrossDevicePrefs;
 }
 
+export interface UpdateUiPrefsOptions {
+  /** Debounce localStorage writes (150 ms) for continuous controls; flushed on page lifecycle exit. */
+  debounce?: boolean;
+}
+
+export type UpdateUiPrefsFn = (
+  updater: (prev: OsmatUiPreferences) => OsmatUiPreferences,
+  options?: UpdateUiPrefsOptions,
+) => void;
+
 const PREFS_STORAGE_KEY = 'osmat.v24.ui-prefs';
+const PREFS_DEBOUNCE_MS = 150;
 const IDB_NAME = 'osmat_media_store_v1';
 const IDB_STORE = 'wallpapers';
 const IDB_KEY = 'custom_backdrop_blob';
@@ -406,6 +417,69 @@ function writeStoredUiPrefs(prefs: OsmatUiPreferences): void {
   } catch { /* ignore */ }
 }
 
+export function createUiPrefsPersister(debounceMs: number = PREFS_DEBOUNCE_MS) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pendingSnapshot: OsmatUiPreferences | null = null;
+
+  const cancelTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const flush = () => {
+    cancelTimer();
+    const snapshot = pendingSnapshot;
+    if (!snapshot) return;
+    pendingSnapshot = null;
+    writeStoredUiPrefs(snapshot);
+  };
+
+  const persistImmediate = (prefs: OsmatUiPreferences) => {
+    cancelTimer();
+    pendingSnapshot = null;
+    writeStoredUiPrefs(prefs);
+  };
+
+  const persistDebounced = (prefs: OsmatUiPreferences) => {
+    pendingSnapshot = prefs;
+    cancelTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      const snapshot = pendingSnapshot;
+      if (!snapshot) return;
+      pendingSnapshot = null;
+      writeStoredUiPrefs(snapshot);
+    }, debounceMs);
+  };
+
+  const bindLifecycleFlush = (): (() => void) => {
+    if (typeof window === 'undefined') return flush;
+    const handleFlush = () => flush();
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flush();
+      }
+    };
+    window.addEventListener('pagehide', handleFlush);
+    window.addEventListener('beforeunload', handleFlush);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      window.removeEventListener('pagehide', handleFlush);
+      window.removeEventListener('beforeunload', handleFlush);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      flush();
+    };
+  };
+
+  return { persistImmediate, persistDebounced, flush, bindLifecycleFlush };
+}
+
 const TEXT_SCALE_RATIO: Record<TextScaleStop, number> = {
   small: 0.875,
   default: 1,
@@ -573,8 +647,30 @@ export async function clearCustomBackdropBlob(): Promise<void> {
 export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
   const [prefs, setPrefs] = useState<OsmatUiPreferences>(readStoredUiPrefs);
   const [customMediaObjectUrl, setCustomMediaObjectUrlState] = useState<string>('');
+  const latestPrefsRef = useRef<OsmatUiPreferences>(prefs);
+  latestPrefsRef.current = prefs;
+  const persisterRef = useRef<ReturnType<typeof createUiPrefsPersister> | null>(null);
+  if (!persisterRef.current) {
+    persisterRef.current = createUiPrefsPersister(PREFS_DEBOUNCE_MS);
+  }
   const currentObjectUrlRef = useRef<string>('');
   const loadSeqRef = useRef<number>(0);
+
+  const flushPendingUiPrefs = useCallback(() => {
+    persisterRef.current?.flush();
+  }, []);
+
+  const updateUiPrefs = useCallback<UpdateUiPrefsFn>((updater, options) => {
+    const next = updater(latestPrefsRef.current);
+    if (Object.is(next, latestPrefsRef.current)) return;
+    latestPrefsRef.current = next;
+    setPrefs(next);
+    if (options?.debounce) {
+      persisterRef.current?.persistDebounced(next);
+    } else {
+      persisterRef.current?.persistImmediate(next);
+    }
+  }, []);
 
   const setCustomMediaObjectUrl = useCallback((nextUrl: string) => {
     loadSeqRef.current += 1;
@@ -593,7 +689,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
       const qPreset = params.get('bg') as DynamicPresetId | null;
       const qAlpha = params.get('alpha');
       if (qLang === 'en' || qLang === 'zh' || qSurface === 'acrylic' || qSurface === 'liquid' || qSurface === 'solid' || qPreset || qAlpha) {
-        setPrefs((prev) => {
+        updateUiPrefs((prev) => {
           let next: OsmatUiPreferences = {
             ...prev,
             ...(qLang === 'en' || qLang === 'zh' ? { locale: qLang } : {}),
@@ -614,17 +710,14 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
         });
       }
     } catch { /* ignore */ }
-  }, []);
+  }, [updateUiPrefs]);
 
   useEffect(() => {
     applyOsmatTheme(themeMode);
     applyUiPrefsToDom(prefs);
   }, [prefs, themeMode]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => writeStoredUiPrefs(prefs), 150);
-    return () => window.clearTimeout(timer);
-  }, [prefs]);
+  useEffect(() => persisterRef.current?.bindLifecycleFlush(), []);
 
   useEffect(() => {
     if (prefs.background.mode === 'media' && prefs.background.hasStoredBlob) {
@@ -634,7 +727,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
         if (seq !== loadSeqRef.current) return;
         if (!blob) {
           if (!isValidExternalMediaUrl(prefs.background.mediaExternalUrl)) {
-            setPrefs((prev) =>
+            updateUiPrefs((prev) =>
               prev.background.mode === 'media' && prev.background.hasStoredBlob
                 ? {
                     ...prev,
@@ -661,7 +754,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     } else if (currentObjectUrlRef.current) {
       setCustomMediaObjectUrl('');
     }
-  }, [prefs.background.mode, prefs.background.hasStoredBlob, prefs.background.mediaExternalUrl, setCustomMediaObjectUrl]);
+  }, [prefs.background.mode, prefs.background.hasStoredBlob, prefs.background.mediaExternalUrl, setCustomMediaObjectUrl, updateUiPrefs]);
 
   useEffect(
     () => () => {
@@ -673,10 +766,6 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     },
     [],
   );
-
-  const updateUiPrefs = useCallback((updater: (prev: OsmatUiPreferences) => OsmatUiPreferences) => {
-    setPrefs((prev) => updater(prev));
-  }, []);
 
   const resetAppearance = useCallback(async () => {
     await clearCustomBackdropBlob();
@@ -693,5 +782,5 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     }));
   }, [setCustomMediaObjectUrl, updateUiPrefs]);
 
-  return { prefs, updateUiPrefs, resetAppearance, customMediaObjectUrl, setCustomMediaObjectUrl };
+  return { prefs, updateUiPrefs, flushPendingUiPrefs, resetAppearance, customMediaObjectUrl, setCustomMediaObjectUrl };
 }
