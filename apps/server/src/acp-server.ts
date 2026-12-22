@@ -11,7 +11,21 @@ import type {
   WireStreamFn,
 } from '@osmat/protocol';
 import { parseContextPolicy } from '@osmat/protocol';
-import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, DeclarativeMemoryStore, SessionPromptCache } from '@osmat/harness';
+import {
+  analyzeTaskPrompt,
+  formatToolEndPreview,
+  isPrivateToolOutput,
+  routeTaskAndModel,
+  runAdaptiveAgentLoop,
+  DeclarativeMemoryStore,
+  SessionPromptCache,
+} from '@osmat/harness';
+import {
+  appendLoopEntriesToAcpHistory,
+  normalizeAcpSessionId,
+  redactAcpHistoryItems,
+  resolveAcpSession,
+} from './acp-session-helpers.js';
 import {
   DEFAULT_DIY_PROFILE,
   classifyMagpieModel,
@@ -147,6 +161,7 @@ export class OsmatAcpServer {
   private readonly promptCache = new SessionPromptCache();
   private readonly sessions = new Map<string, AcpSessionState>();
   private readonly activeAborts = new Map<string, AbortController>();
+  private readonly cancelGenerations = new Map<string, number>();
   private readonly sessionLocks = new Map<string, Promise<unknown>>();
   private readonly workspaces = new Map<string, NodeWorkspaceOperations>();
   private readonly sessionCwds = new Map<string, string>();
@@ -204,7 +219,7 @@ export class OsmatAcpServer {
   }
 
   getSession(sessionId: string): AcpSessionState | undefined {
-    return this.sessions.get(sessionId);
+    return resolveAcpSession(this.sessions, sessionId)?.session;
   }
 
   async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {
@@ -284,12 +299,13 @@ export class OsmatAcpServer {
 
     if (method === 'agenthub/history') {
       const sid = readStringParam(params, 'sessionId', 'session_id');
-      const session = this.sessions.get(sid);
+      const session = resolveAcpSession(this.sessions, sid)?.session;
       if (!session) {
         emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
         return out;
       }
-      emit(formatRpcResult(reqId, { sessionId: session.sessionId, items: session.history, history: session.history }));
+      const items = redactAcpHistoryItems(session.history);
+      emit(formatRpcResult(reqId, { sessionId: session.sessionId, items, history: items }));
       return out;
     }
 
@@ -329,6 +345,7 @@ export class OsmatAcpServer {
         if (evictId !== undefined) {
           this.activeAborts.get(evictId)?.abort();
           this.activeAborts.delete(evictId);
+          this.cancelGenerations.delete(evictId);
           this.sessionCwds.delete(evictId);
           this.sessions.delete(evictId);
           this.promptCache.invalidate(evictId);
@@ -341,7 +358,7 @@ export class OsmatAcpServer {
 
     if (method === 'session/load') {
       const sid = readStringParam(params, 'sessionId', 'session_id');
-      const session = this.sessions.get(sid);
+      const session = resolveAcpSession(this.sessions, sid)?.session;
       if (!session) {
         emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
         return out;
@@ -353,7 +370,7 @@ export class OsmatAcpServer {
           title: session.title,
           modelId: session.modelId,
           cancelled: session.cancelled,
-          items: session.history,
+          items: redactAcpHistoryItems(session.history),
         }),
       );
       return out;
@@ -361,13 +378,15 @@ export class OsmatAcpServer {
 
     if (method === 'session/cancel') {
       const sid = readStringParam(params, 'sessionId', 'session_id');
-      const session = this.sessions.get(sid);
-      if (!session) {
+      const resolved = resolveAcpSession(this.sessions, sid);
+      if (!resolved) {
         if (hasId) emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
         return out;
       }
+      const { session } = resolved;
+      this.cancelGenerations.set(session.sessionId, (this.cancelGenerations.get(session.sessionId) ?? 0) + 1);
       session.cancelled = true;
-      this.activeAborts.get(sid)?.abort();
+      this.activeAborts.get(session.sessionId)?.abort();
       session.updatedAt = new Date().toISOString();
       if (hasId) {
         emit(formatRpcResult(reqId, { sessionId: session.sessionId, cancelled: true, stopReason: 'cancelled' }));
@@ -377,8 +396,10 @@ export class OsmatAcpServer {
 
     if (method === 'session/prompt') {
       const sid = readStringParam(params, 'sessionId', 'session_id');
-      return await this.withSessionLock(sid || '__global__', () =>
-        this.handlePromptRequest(reqId, params, emit, out),
+      const lockKey = normalizeAcpSessionId(sid) || '__global__';
+      const cancelGen = this.cancelGenerations.get(lockKey) ?? 0;
+      return await this.withSessionLock(lockKey, () =>
+        this.handlePromptRequest(reqId, params, emit, out, cancelGen),
       );
     }
 
@@ -391,11 +412,16 @@ export class OsmatAcpServer {
     params: Record<string, unknown>,
     emit: (serialized: string) => void,
     out: string[],
+    expectedCancelGen: number,
   ): Promise<string[]> {
     const sid = readStringParam(params, 'sessionId', 'session_id');
-    const session = this.sessions.get(sid);
+    const session = resolveAcpSession(this.sessions, sid)?.session;
     if (!session) {
       emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+      return out;
+    }
+    if ((this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen) {
+      emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       return out;
     }
     const promptText = extractPromptText(params);
@@ -474,6 +500,15 @@ export class OsmatAcpServer {
     this.activeAborts.get(session.sessionId)?.abort();
     const abort = new AbortController();
     this.activeAborts.set(session.sessionId, abort);
+    if ((this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen) {
+      abort.abort();
+      if (this.activeAborts.get(session.sessionId) === abort) this.activeAborts.delete(session.sessionId);
+      emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
+      return out;
+    }
+    let currentTurn = 0;
+    let pendingTurnText = '';
+    let pendingTurnThinking = '';
     try {
       const hostHandlers = createServerHostToolHandlers({
         workspace,
@@ -530,9 +565,15 @@ export class OsmatAcpServer {
         priorEntries: session.entries,
         signal: abort.signal,
         onLoopEvent: (ev) => {
-          if (ev.type === 'thinking_delta' && ev.delta) {
+          if (ev.type === 'turn_start') {
+            currentTurn = ev.turn;
+            pendingTurnText = '';
+            pendingTurnThinking = '';
+          } else if (ev.type === 'thinking_delta' && ev.delta) {
+            pendingTurnThinking += ev.delta;
             pushUpdate('agent_thought_chunk', { content: { type: 'text', text: ev.delta } });
           } else if (ev.type === 'text_delta' && ev.delta) {
+            pendingTurnText += ev.delta;
             pushUpdate('agent_message_chunk', { content: { type: 'text', text: ev.delta } });
           } else if (ev.type === 'tool_start') {
             pushUpdate('tool_call', {
@@ -544,75 +585,65 @@ export class OsmatAcpServer {
               rawInput: ev.input,
             });
           } else if (ev.type === 'tool_output_delta' && ev.delta) {
-            pushUpdate('tool_call_update', {
-              toolCallId: ev.toolCallId,
-              toolName: ev.toolName,
-              status: 'in_progress',
-              content: [{ type: 'content', content: { type: 'text', text: ev.delta } }],
-            });
+            if (!isPrivateToolOutput(ev.toolName)) {
+              pushUpdate('tool_call_update', {
+                toolCallId: ev.toolCallId,
+                toolName: ev.toolName,
+                status: 'in_progress',
+                content: [{ type: 'content', content: { type: 'text', text: ev.delta } }],
+              });
+            }
           } else if (ev.type === 'tool_end') {
             pushUpdate('tool_call_update', {
               toolCallId: ev.toolCallId,
               toolName: ev.toolName,
               status: ev.isError ? 'failed' : 'completed',
-              rawOutput: ev.outputPreview,
+              rawOutput: formatToolEndPreview(ev.toolName, ev.outputPreview ?? '', {
+                isError: ev.isError,
+                status: ev.status,
+              }),
             });
           }
         },
       });
 
+      const wasCancelled =
+        session.cancelled ||
+        abort.signal.aborted ||
+        (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
       if (loopRes.entries.length > priorCount) {
         session.entries = loopRes.entries;
       }
-      if (session.cancelled || abort.signal.aborted) {
-        emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
-        return out;
+      const newEntries = session.entries.slice(priorCount);
+      if (wasCancelled && (pendingTurnText || pendingTurnThinking)) {
+        const recordedAssistantCount = newEntries.filter((e) => e.kind === 'assistant').length;
+        if (recordedAssistantCount < Math.max(1, currentTurn)) {
+          const partialEntry: SessionTreeEntry = {
+            id: `${session.sessionId}-aborted-${randomUUID().slice(0, 8)}`,
+            parentId: session.entries.at(-1)?.id ?? null,
+            timestamp: nowIso(),
+            harnessMode: decision.resolvedMode,
+            modelId: loopRes.resolvedModel || model.id,
+            kind: 'assistant',
+            title: 'Cancelled Partial Assistant Reply',
+            content: pendingTurnText,
+            ...(pendingTurnThinking ? { thinking: pendingTurnThinking } : {}),
+          };
+          session.entries = [...session.entries, partialEntry];
+          newEntries.push(partialEntry);
+        }
       }
-      if (!loopRes.ok) {
+      if (!wasCancelled && !loopRes.ok) {
         emit(formatRpcError(reqId, -32010, loopRes.errorMessage || 'Live model turn failed.'));
         return out;
       }
 
-      const newEntries = loopRes.entries.slice(priorCount);
-      for (const entry of newEntries) {
-        if (entry.kind === 'assistant') {
-          if (entry.thinking) {
-            session.history.push({
-              id: `${entry.id}_th`,
-              role: 'assistant',
-              kind: 'agent_thought_chunk',
-              content: entry.thinking,
-              timestamp: entry.timestamp,
-              harnessMode: decision.resolvedMode,
-              modelId: entry.modelId || loopRes.resolvedModel || model.id,
-            });
-          }
-          if (entry.content) {
-            session.history.push({
-              id: entry.id,
-              role: 'assistant',
-              kind: 'agent_message_chunk',
-              content: entry.content,
-              timestamp: entry.timestamp,
-              harnessMode: decision.resolvedMode,
-              modelId: entry.modelId || loopRes.resolvedModel || model.id,
-            });
-          }
-        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
-          session.history.push({
-            id: entry.id,
-            role: 'tool',
-            kind: entry.kind === 'tool_call' ? 'tool_call' : 'tool_call_update',
-            content: entry.content ?? '',
-            timestamp: entry.timestamp,
-            toolName: entry.toolName,
-            toolCallId: entry.toolCallId,
-            status: entry.toolStatus,
-            harnessMode: decision.resolvedMode,
-            modelId: entry.modelId || loopRes.resolvedModel || model.id,
-          });
-        }
-      }
+      appendLoopEntriesToAcpHistory({
+        history: session.history,
+        entries: newEntries,
+        resolvedMode: decision.resolvedMode,
+        fallbackModelId: loopRes.resolvedModel || model.id,
+      });
 
       const inputTokens = loopRes.totalUsage.inputTokens;
       const outputTokens = loopRes.totalUsage.outputTokens;
@@ -634,6 +665,10 @@ export class OsmatAcpServer {
       });
 
       session.updatedAt = nowIso();
+      if (wasCancelled) {
+        emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
+        return out;
+      }
       if (loopRes.pausedForApproval) {
         pushUpdate('agent_message_chunk', {
           content: {

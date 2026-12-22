@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 `OsmatAcpServer` 对 `osmat-runner` 剥离 `osmat_` 前缀后的会话 ID 返回 `-32004` 的问题，统一归一化到规范 `osmat_<uuid>` 会话；为 `session/cancel` 与 `withSessionLock`/桥接器响应头到达前竞态补充代次栅栏与待取消状态，外部 `run_error(aborted=true)` 与中断回合保留部分历史与用量并返回 `stopReason: "cancelled"`；提取同构隐私脱敏模块 `tool-output-privacy.ts`，压缩检查点无视长度折叠私密工具（如 `pc_control`）输出并保留续读游标，同步脱敏 `tool_end`、`tool_call_update`、`agenthub/history` 与 `session/load`。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

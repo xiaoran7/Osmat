@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { PRIVATE_TOOL_OUTPUT_NAMES } from '@osmat/harness';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
 export interface OsmatAcpPluginInstallOptions {
@@ -114,6 +115,7 @@ export function buildOsmatPluginManifest(version: string): Record<string, unknow
 export function buildOsmatAcpBridgeScript(version: string, defaultDataDir: string): string {
   const safeDataDir = JSON.stringify(defaultDataDir);
   const safeVersion = JSON.stringify(version);
+  const safePrivateTools = JSON.stringify([...PRIVATE_TOOL_OUTPUT_NAMES]);
   return `// Osmat Built-in ACP v1.0 Bridge for osmat-runner (Author: Tanner)
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -122,7 +124,9 @@ import { createInterface } from 'node:readline';
 
 const VERSION = ${safeVersion};
 const DEFAULT_DATA_DIR = ${safeDataDir};
+const PRIVATE_TOOL_OUTPUT_SET = new Set(${safePrivateTools});
 const activeRuns = new Map();
+const cancelGenerations = new Map();
 
 function readHubEndpoint() {
   const envUrl = (process.env.OSMAT_LOCAL_HUB_URL || '').trim().replace(/\\/+$/, '');
@@ -162,6 +166,29 @@ const sendRes = (id, result) => send({ jsonrpc: '2.0', id, result });
 const sendErr = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const stripPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid.slice(6) : String(sid || ''));
 const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid : 'osmat_' + String(sid || ''));
+
+function redactPrivateToolOutput(toolName, rawContent, status, isError) {
+  const name = typeof toolName === 'string' ? toolName.trim().toLowerCase() : '';
+  const text = typeof rawContent === 'string' ? rawContent : '';
+  if (!name || !PRIVATE_TOOL_OUTPUT_SET.has(name)) return text;
+  if (text.startsWith('[Redacted ') || text.startsWith('[Folded ')) return text;
+  const parts = [];
+  let parsedStatus = status;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      const data = parsed.data && typeof parsed.data === 'object' ? parsed.data : undefined;
+      if (typeof data?.status === 'string' && data.status.trim()) parsedStatus = data.status.trim();
+      else if (typeof parsed.ok === 'boolean' && !parsedStatus) parsedStatus = parsed.ok ? 'ok' : 'failed';
+      if (typeof data?.state === 'string' && data.state.trim()) parts.push('state=' + data.state.trim());
+      if (typeof data?.cursor === 'number' && Number.isSafeInteger(data.cursor)) parts.push('cursor=' + data.cursor);
+      if (Array.isArray(data?.replies)) parts.push('replies=' + data.replies.length);
+      if (typeof parsed.code === 'string' && parsed.code.trim()) parts.push('code=' + parsed.code.trim());
+    }
+  } catch { /* non-JSON private output */ }
+  const effectiveStatus = isError ? 'failed' : (parsedStatus || 'completed');
+  return '[Redacted ' + name + ' output: ' + ['status=' + effectiveStatus, ...parts].join(', ') + ']';
+}
 
 function extractPromptText(params) {
   if (typeof params?.prompt === 'string') return params.prompt.trim();
@@ -237,7 +264,10 @@ async function handleRequest(req) {
         if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
           items.push({ role, kind: 'message', title: '', text: entry.content, status: 'completed' });
         } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
-          items.push({ role: 'tool', kind: entry.kind, title: entry.toolName || 'tool', text: entry.content || '', status: entry.toolStatus || 'completed' });
+          const text = entry.kind === 'tool_result'
+            ? redactPrivateToolOutput(entry.toolName, entry.content || '', entry.toolStatus, entry.isError)
+            : (entry.content || '');
+          items.push({ role: 'tool', kind: entry.kind, title: entry.toolName || 'tool', text, status: entry.toolStatus || 'completed' });
         }
       }
       sendRes(id, { sessionId: addPrefix(sid), items });
@@ -276,12 +306,24 @@ async function handleRequest(req) {
   }
   if (method === 'session/cancel') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
+    cancelGenerations.set(sid, (cancelGenerations.get(sid) || 0) + 1);
     const rec = activeRuns.get(sid);
-    if (rec?.ac) rec.ac.abort();
-    if (rec?.runId) {
-      await hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+    if (rec) {
+      rec.cancelled = true;
+      if (rec.runId) {
+        if (!rec.abortSent) {
+          rec.abortSent = true;
+          await hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+        }
+        rec.ac.abort();
+      } else if (!rec.headerAbortTimer) {
+        rec.headerAbortTimer = setTimeout(() => {
+          if (!rec.runId) rec.ac.abort();
+        }, 1500);
+        rec.headerAbortTimer.unref?.();
+      }
     }
-    if (req.id !== undefined) sendRes(id, { cancelled: true, sessionId: addPrefix(sid) });
+    if (req.id !== undefined) sendRes(id, { cancelled: true, stopReason: 'cancelled', sessionId: addPrefix(sid) });
     return;
   }
   if (method === 'session/prompt') {
@@ -289,6 +331,11 @@ async function handleRequest(req) {
     const prompt = extractPromptText(params);
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
+    const expectedCancelGen = typeof req._cancelGen === 'number' ? req._cancelGen : (cancelGenerations.get(sid) || 0);
+    if ((cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+      sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
+      return;
+    }
     const cwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : undefined;
     if (cwd) {
       await hubFetch('/v1/workspaces/select', {
@@ -297,8 +344,12 @@ async function handleRequest(req) {
         body: JSON.stringify({ path: cwd }),
       }, 3000).catch(() => {});
     }
+    if ((cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+      sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
+      return;
+    }
     const ac = new AbortController();
-    const runState = { ac, runId: '' };
+    const runState = { ac, runId: '', cancelled: false, abortSent: false, headerAbortTimer: null };
     activeRuns.set(sid, runState);
     const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: addPrefix(sid), update: { sessionUpdate, ...extra } } });
     try {
@@ -317,10 +368,22 @@ async function handleRequest(req) {
         signal: ac.signal,
       }, 0);
       runState.runId = (r.headers.get('x-osmat-run-id') || '').trim();
+      if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
+      if (runState.cancelled || ac.signal.aborted || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+        if (runState.runId && !runState.abortSent) {
+          runState.abortSent = true;
+          await hubFetch('/v1/runs/' + encodeURIComponent(runState.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+        }
+        try { await r.body?.cancel(); } catch {}
+        ac.abort();
+        sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
+        return;
+      }
       if (!r.ok || !r.body) { sendErr(id, -32000, 'Osmat stream failed (HTTP ' + r.status + ')'); return; }
       const decoder = new TextDecoder();
       let buf = '';
       let evName = '';
+      let abortedExternally = false;
       for await (const chunk of r.body) {
         buf += decoder.decode(chunk, { stream: true });
         const lines = buf.split('\\n');
@@ -344,22 +407,36 @@ async function handleRequest(req) {
             if (evType === 'tool_start') {
               pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
             } else {
-              const text = String(payload.outputPreview || payload.preview || payload.output || '');
+              const failed = Boolean(payload.isError || payload.ok === false);
+              const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
+              const text = redactPrivateToolOutput(payload.toolName, rawText, failed ? 'failed' : 'completed', failed);
               pushUpdate('tool_call_update', {
-                toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
+                toolCallId, status: failed ? 'failed' : 'completed',
                 content: [{ type: 'content', content: { type: 'text', text } }],
               });
             }
-          } else if (evType === 'run_error' && typeof payload?.message === 'string') {
-            throw new Error(payload.message);
+          } else if (evType === 'run_error') {
+            if (payload?.aborted === true) {
+              abortedExternally = true;
+              runState.cancelled = true;
+              break;
+            }
+            if (typeof payload?.message === 'string') {
+              throw new Error(payload.message);
+            }
           }
         }
+        if (abortedExternally) {
+          try { await r.body.cancel(); } catch {}
+          break;
+        }
       }
-      sendRes(id, { stopReason: ac.signal.aborted ? 'cancelled' : 'end_turn', sessionId: addPrefix(sid) });
+      sendRes(id, { stopReason: (ac.signal.aborted || runState.cancelled || abortedExternally) ? 'cancelled' : 'end_turn', sessionId: addPrefix(sid) });
     } catch (err) {
-      if (ac.signal.aborted) { sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) }); }
+      if (ac.signal.aborted || runState.cancelled) { sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) }); }
       else { sendErr(id, -32000, err instanceof Error ? err.message : String(err)); }
     } finally {
+      if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
       if (activeRuns.get(sid) === runState) activeRuns.delete(sid);
     }
     return;
@@ -375,6 +452,10 @@ rl.on('line', (line) => {
   let parsed = null;
   try { parsed = JSON.parse(trimmed); } catch { sendErr(null, -32700, 'Parse error'); return; }
   if (parsed?.method === 'session/cancel') { void handleRequest(parsed).catch(() => {}); return; }
+  if (parsed?.method === 'session/prompt') {
+    const sid = stripPrefix(parsed?.params?.sessionId || parsed?.params?.session_id || '');
+    parsed._cancelGen = cancelGenerations.get(sid) || 0;
+  }
   chain = chain.then(() => handleRequest(parsed)).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
 });
 `;

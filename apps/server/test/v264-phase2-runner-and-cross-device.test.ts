@@ -10,6 +10,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { formatToolEndPreview, isPrivateToolOutput } from '@osmat/harness';
+import { prepareCheckpoint } from '../../../packages/harness/src/agent-context.js';
 import { createOsmatServer } from '../src/index.js';
 import {
   buildCrossDeviceAgentToolsRuntime,
@@ -483,5 +485,45 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
     });
     expect(timeout).toMatchObject({ ok: false, data: { status: 'indeterminate', commandId: dispatched[2]?.client_cmd_id } });
     expect(dispatched).toHaveLength(3);
+  });
+
+  it('folds short private pc_control tool outputs in prepareCheckpoint while keeping resume cursors and redacting tool_end previews', () => {
+    const shortPrivatePayload = JSON.stringify({
+      ok: true,
+      data: { runnerId: 'pc1', hubSessionId: 'hub1', cursor: 12, replies: [{ text: 'SECRET_99_CHAR' }] },
+    });
+    expect(shortPrivatePayload.length).toBeLessThanOrEqual(240);
+    expect(isPrivateToolOutput('pc_control')).toBe(true);
+
+    const preview = formatToolEndPreview('pc_control', shortPrivatePayload, { isError: false, status: 'completed' });
+    expect(preview).not.toContain('SECRET_99_CHAR');
+    expect(preview).toContain('[Redacted pc_control output:');
+    expect(preview).toContain('cursor=12');
+
+    const entries = [
+      { id: 'e1', parentId: null, kind: 'user' as const, title: 'u1', content: 'start', timestamp: '2026-12-22T00:00:00Z', harnessMode: 'pi-sovereign' as const },
+      { id: 'e2', parentId: 'e1', kind: 'assistant' as const, title: 'a1', content: 'check', timestamp: '2026-12-22T00:00:01Z', harnessMode: 'pi-sovereign' as const, toolCalls: [{ id: 'tc1', name: 'pc_control', input: { action: 'read_session' } }] },
+      { id: 'e3', parentId: 'e2', kind: 'tool_call' as const, title: 'tc1', toolCallId: 'tc1', toolName: 'pc_control', toolInput: { action: 'read_session' }, toolStatus: 'completed' as const, timestamp: '2026-12-22T00:00:02Z', harnessMode: 'pi-sovereign' as const },
+      { id: 'e4', parentId: 'e3', kind: 'tool_result' as const, title: 'tr1', toolCallId: 'tc1', toolName: 'pc_control', toolStatus: 'completed' as const, isError: false, content: shortPrivatePayload, timestamp: '2026-12-22T00:00:03Z', harnessMode: 'pi-sovereign' as const },
+      { id: 'e5', parentId: 'e4', kind: 'assistant' as const, title: 'a2', content: 'done', timestamp: '2026-12-22T00:00:04Z', harnessMode: 'pi-sovereign' as const },
+    ];
+    const checkpoint = prepareCheckpoint({
+      request: { trigger: 'model-self-checkpoint', summary: 'fold private outputs', goal: 'keep cursor', keepRecentTurns: 1, foldOnly: true },
+      entries,
+      leaf: 'e5',
+      messages: [],
+      system: ['sys'],
+      protocol: 'openai-chat',
+      currentPromptId: 'e1',
+      currentPrompt: 'start',
+      readFiles: new Set(),
+      modifiedFiles: [],
+      todos: [],
+      constraints: [],
+    });
+    expect(checkpoint.edits.length).toBeGreaterThanOrEqual(1);
+    const projectedJson = JSON.stringify(checkpoint.projected);
+    expect(projectedJson).not.toContain('SECRET_99_CHAR');
+    expect(checkpoint.summary).toContain('"after":12');
   });
 });

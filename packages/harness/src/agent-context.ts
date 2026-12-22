@@ -4,6 +4,7 @@ import type {
 } from '@osmat/protocol';
 import { buildStructuredCompactionSummary, estimateTranscriptTokens, findFirstKeptEntryId, messagesFromProjection } from './agent-loop-helpers.js';
 import { estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
+import { isPrivateToolOutput } from './tool-output-privacy.js';
 
 export interface CheckpointRequest {
   trigger: CompactionPayload['trigger'];
@@ -117,8 +118,11 @@ export function prepareCheckpoint(params: {
   for (let index = 0; index < protectedStart; index++) {
     const entry = kept[index]!;
     if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
-    if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
-    const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
+    const isPrivate = isPrivateToolOutput(entry.toolName);
+    if (!isPrivate && !entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
+    const foldedSummary = isPrivate
+      ? `[Folded private ${entry.toolName} output by context_checkpoint]`
+      : `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
     edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
       savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
     kept[index] = { ...entry, content: foldedSummary, images: undefined };

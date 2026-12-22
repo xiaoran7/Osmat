@@ -47,6 +47,7 @@ import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
+import { formatToolEndPreview } from './tool-output-privacy.js';
 
 export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
 
@@ -258,7 +259,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       status,
       isError,
       ...(recoverable !== undefined ? { recoverable } : {}),
-      outputPreview: content.slice(0, 600),
+      outputPreview: formatToolEndPreview(call.name, content, { isError, status, maxLength: 600 }),
       durationMs: Math.max(0, Date.now() - startedMs),
     });
   };

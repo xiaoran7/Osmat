@@ -149,3 +149,11 @@ export {
   seedPriorMessages,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+
+export {
+  PRIVATE_TOOL_OUTPUT_NAMES,
+  formatRedactedToolOutput,
+  formatToolEndPreview,
+  isPrivateToolOutput,
+} from './tool-output-privacy.js';
+export type { ToolOutputRedactionOptions } from './tool-output-privacy.js';

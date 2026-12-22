@@ -82,4 +82,62 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
     );
     expect(validateAcpJsonRpcResponse(JSON.parse(discoverLines[0]!)).ok).toBe(true);
   });
+
+  it('normalizes runner-stripped osmat_ session IDs across load, history, prompt, and cancel', async () => {
+    const server = new OsmatAcpServer(undefined, {
+      streamTurn: async (req) => {
+        req.onEvent?.({ type: 'text_delta', delta: 'Stripped ID reply' });
+        return {
+          ok: true,
+          protocolUsed: 'openai-chat',
+          stopReason: 'end_turn',
+          text: 'Stripped ID reply',
+          thinking: '',
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: 'openai',
+          ttftMs: 2,
+          usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const [newLine] = await server.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '.' } }),
+    );
+    const fullSid = (JSON.parse(newLine!) as { result: { sessionId: string } }).result.sessionId;
+    expect(fullSid.startsWith('osmat_')).toBe(true);
+    const strippedSid = fullSid.slice('osmat_'.length);
+
+    expect(server.getSession(strippedSid)?.sessionId).toBe(fullSid);
+
+    const [loadLine] = await server.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: strippedSid } }),
+    );
+    const loadParsed = JSON.parse(loadLine!) as { result?: { sessionId?: string } };
+    expect(validateAcpJsonRpcResponse(loadParsed).ok).toBe(true);
+    expect(loadParsed.result?.sessionId).toBe(fullSid);
+
+    const promptLines = await server.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: strippedSid, prompt: 'hello' } }),
+    );
+    const promptRes = JSON.parse(promptLines.at(-1)!) as { result?: { stopReason?: string; sessionId?: string } };
+    expect(validateAcpJsonRpcResponse(promptRes).ok).toBe(true);
+    expect(promptRes.result).toMatchObject({ stopReason: 'end_turn', sessionId: fullSid });
+
+    const [histLine] = await server.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'agenthub/history', params: { sessionId: strippedSid } }),
+    );
+    const histParsed = JSON.parse(histLine!) as { result?: { sessionId?: string; items?: Array<{ content: string }> } };
+    expect(validateAcpJsonRpcResponse(histParsed).ok).toBe(true);
+    expect(histParsed.result?.sessionId).toBe(fullSid);
+    expect(histParsed.result?.items?.some((i) => i.content.includes('Stripped ID reply'))).toBe(true);
+
+    const [cancelLine] = await server.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/cancel', params: { sessionId: strippedSid } }),
+    );
+    const cancelParsed = JSON.parse(cancelLine!) as { result?: { sessionId?: string; cancelled?: boolean; stopReason?: string } };
+    expect(validateAcpJsonRpcResponse(cancelParsed).ok).toBe(true);
+    expect(cancelParsed.result).toMatchObject({ sessionId: fullSid, cancelled: true, stopReason: 'cancelled' });
+  });
 });

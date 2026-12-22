@@ -1,5 +1,6 @@
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { isCancelRpcLine } from '../src/acp-server.js';
+import { buildOsmatAcpBridgeScript } from '../src/osmat-acp-plugin-bridge.js';
 import { OsmatAcpServer, SERVER_VERSION, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
 describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & ACP stdio', () => {
@@ -448,5 +450,218 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     const discLines = await cappedAcp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 999, method: 'agenthub/discover', params: {} }));
     const discSessions = (JSON.parse(discLines[0]!) as { result: { sessions: unknown[] } }).result.sessions;
     expect(discSessions).toHaveLength(256);
+  });
+
+  it('fences queued prompts on session/cancel, preserves partial history and usage, and redacts private tool outputs', async () => {
+    let streamCalls = 0;
+    let releaseFirstTurn!: () => void;
+    const firstTurnStarted = new Promise<void>((r) => {
+      releaseFirstTurn = r;
+    });
+    const acp = new OsmatAcpServer(undefined, {
+      streamTurn: async (req) => {
+        streamCalls += 1;
+        req.onEvent?.({ type: 'text_delta', delta: 'Partial answer before cancel' });
+        releaseFirstTurn();
+        await new Promise<void>((resolveWait) => {
+          if (req.signal?.aborted) return resolveWait();
+          req.signal?.addEventListener('abort', () => resolveWait(), { once: true });
+        });
+        return {
+          ok: false,
+          protocolUsed: 'anthropic-messages',
+          stopReason: 'error',
+          text: 'Partial answer before cancel',
+          thinking: '',
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: 'anthropic',
+          ttftMs: 3,
+          usage: { inputTokens: 30, outputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          errorMessage: 'aborted',
+        };
+      },
+    });
+
+    const [newLine] = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: {} }));
+    const fullSid = (JSON.parse(newLine!) as { result: { sessionId: string } }).result.sessionId;
+    const strippedSid = fullSid.slice('osmat_'.length);
+
+    const p1 = acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: strippedSid, prompt: 'First turn' } }));
+    await firstTurnStarted;
+    // Queue second prompt behind withSessionLock, then cancel using stripped ID
+    const p2 = acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: strippedSid, prompt: 'Queued turn' } }));
+    const [cancelLine] = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/cancel', params: { sessionId: strippedSid } }));
+    expect(JSON.parse(cancelLine!).result).toMatchObject({ sessionId: fullSid, cancelled: true, stopReason: 'cancelled' });
+
+    const [p1Lines, p2Lines] = await Promise.all([p1, p2]);
+    const p1Msgs = p1Lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const p2Msgs = p2Lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(p1Msgs.at(-1)?.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
+    expect(p1Msgs.some((m) => (m.params as { sessionUpdate?: string } | undefined)?.sessionUpdate === 'usage_update')).toBe(true);
+    expect(p2Msgs.at(-1)?.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
+    expect(streamCalls).toBe(1);
+
+    // Partial history and entries preserved
+    const session = acp.getSession(strippedSid)!;
+    expect(session.entries.some((e) => e.kind === 'assistant' && e.content?.includes('Partial answer before cancel'))).toBe(true);
+    // Inject a raw private tool_result into history to verify redaction on agenthub/history and session/load
+    session.history.push({
+      id: 'tr_priv_1',
+      role: 'tool',
+      kind: 'tool_call_update',
+      toolName: 'pc_control',
+      toolCallId: 'tc_priv_1',
+      status: 'completed',
+      content: JSON.stringify({ ok: true, data: { runnerId: 'pc1', hubSessionId: 'hub1', cursor: 9, replies: [{ text: 'TOP_SECRET_PC_TOKEN' }] } }),
+      timestamp: new Date().toISOString(),
+    });
+    const [histLine] = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'agenthub/history', params: { sessionId: strippedSid } }));
+    const [loadLine] = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'session/load', params: { sessionId: strippedSid } }));
+    expect(histLine).toContain('Partial answer before cancel');
+    expect(histLine).not.toContain('TOP_SECRET_PC_TOKEN');
+    expect(histLine).toContain('[Redacted pc_control output:');
+    expect(loadLine).not.toContain('TOP_SECRET_PC_TOKEN');
+    expect(loadLine).toContain('[Redacted pc_control output:');
+  });
+
+  it('plugin bridge fences pre-header cancel, maps aborted run_error to cancelled, and redacts private tool outputs', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-bridge-test-'));
+    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
+    const abortedRunIds: string[] = [];
+    let releaseHeaders!: () => void;
+    const headersBlocked = new Promise<void>((r) => {
+      releaseHeaders = r;
+    });
+    let markStream1Received!: () => void;
+    const stream1Received = new Promise<void>((r) => {
+      markStream1Received = r;
+    });
+    let streamCount = 0;
+
+    const mockHub = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const url = req.url ?? '/';
+        if (req.method === 'POST' && url === '/v1/runs/stream') {
+          streamCount += 1;
+          if (streamCount === 1) {
+            markStream1Received();
+            // Delay response headers to exercise pre-header cancel race
+            void headersBlocked.then(() => {
+              res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_preheader_1' });
+              res.write('event: text_delta\ndata: {"delta":"late"}\n\n');
+              res.end();
+            });
+            return;
+          }
+          // Second stream emits private tool_end + external run_error(aborted: true)
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_external_abort_2' });
+          res.write(
+            `event: tool_end\ndata: ${JSON.stringify({
+              toolCallId: 'tc_pc_1',
+              toolName: 'pc_control',
+              isError: false,
+              outputPreview: JSON.stringify({ ok: true, data: { cursor: 4, replies: [{ text: 'BRIDGE_SECRET_XYZ' }] } }),
+            })}\n\n`,
+          );
+          res.write(`event: run_error\ndata: ${JSON.stringify({ message: '已停止当前生成', aborted: true })}\n\n`);
+          res.end();
+          return;
+        }
+        const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
+        if (req.method === 'POST' && abortMatch) {
+          abortedRunIds.push(decodeURIComponent(abortMatch[1]!));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'GET' && url.startsWith('/v1/sessions/')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            session: {
+              entries: [
+                {
+                  kind: 'tool_result',
+                  toolName: 'pc_control',
+                  toolStatus: 'completed',
+                  content: JSON.stringify({ ok: true, data: { cursor: 7, replies: [{ text: 'HISTORY_SECRET_ABC' }] } }),
+                },
+              ],
+            },
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => mockHub.listen(0, '127.0.0.1', r));
+    cleanups.push(() => new Promise<void>((r) => mockHub.close(() => r())));
+    const port = (mockHub.address() as AddressInfo).port;
+
+    const scriptPath = join(tmpDir, 'bridge.mjs');
+    await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
+    const child = spawn(process.execPath, [scriptPath], {
+      env: { ...process.env, OSMAT_LOCAL_HUB_URL: `http://127.0.0.1:${port}`, OSMAT_DATA_DIR: tmpDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    cleanups.push(async () => {
+      if (!child.killed) child.kill();
+    });
+
+    const received: Array<Record<string, unknown>> = [];
+    const waiters: Array<() => void> = [];
+    let buf = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const ln of lines) {
+        if (!ln.trim()) continue;
+        received.push(JSON.parse(ln) as Record<string, unknown>);
+        while (waiters.length > 0) waiters.shift()!();
+      }
+    });
+    const waitFor = async (pred: () => boolean) => {
+      const deadline = Date.now() + 4000;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for bridge RPC response');
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 50);
+          waiters.push(() => { clearTimeout(t); r(); });
+        });
+      }
+    };
+    const send = (obj: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+
+    // 1) Pre-header cancel: start prompt, wait until hub receives stream request (before headers), then cancel and release headers
+    send({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'sess_bridge_1', prompt: 'slow' } });
+    await stream1Received;
+    send({ jsonrpc: '2.0', id: 2, method: 'session/cancel', params: { sessionId: 'sess_bridge_1' } });
+    await waitFor(() => received.some((m) => m.id === 2));
+    releaseHeaders();
+    await waitFor(() => received.some((m) => m.id === 1));
+    const prompt1Res = received.find((m) => m.id === 1);
+    expect(prompt1Res?.result).toMatchObject({ stopReason: 'cancelled', sessionId: 'osmat_sess_bridge_1' });
+    expect(abortedRunIds).toContain('run_preheader_1');
+
+    // 2) External run_error(aborted: true) -> stopReason: 'cancelled' (not -32000) & redacted tool_call_update
+    send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess_bridge_1', prompt: 'run2' } });
+    await waitFor(() => received.some((m) => m.id === 3));
+    const prompt2Res = received.find((m) => m.id === 3);
+    expect(prompt2Res?.error).toBeUndefined();
+    expect(prompt2Res?.result).toMatchObject({ stopReason: 'cancelled', sessionId: 'osmat_sess_bridge_1' });
+    const rawReceived = JSON.stringify(received);
+    expect(rawReceived).not.toContain('BRIDGE_SECRET_XYZ');
+    expect(rawReceived).toContain('[Redacted pc_control output:');
+
+    // 3) agenthub/history redacts private pc_control tool_result
+    send({ jsonrpc: '2.0', id: 4, method: 'agenthub/history', params: { sessionId: 'sess_bridge_1' } });
+    await waitFor(() => received.some((m) => m.id === 4));
+    const histRes = JSON.stringify(received.find((m) => m.id === 4));
+    expect(histRes).not.toContain('HISTORY_SECRET_ABC');
+    expect(histRes).toContain('[Redacted pc_control output:');
   });
 });
