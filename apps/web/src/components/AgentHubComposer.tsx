@@ -39,6 +39,12 @@ import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
+import {
+  createSerializedAttachmentQueue,
+  exceedsRemoteCommandBudget,
+  handleComposerPasteEvent,
+  type SerializedAttachmentQueue,
+} from '../lib/composerAttachmentIntake';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
@@ -147,6 +153,61 @@ export async function readFileAsRemoteAttachment(file: File): Promise<RemoteAtta
   });
 }
 
+export interface EnqueueAgentHubAttachmentsOptions {
+  queue: SerializedAttachmentQueue;
+  getAttachments: () => RemoteAttachmentPayload[];
+  getPromptDraft: () => string;
+  commitAttachments: (next: RemoteAttachmentPayload[]) => void;
+  session: Pick<RemoteSessionInfo, 'hubSessionId' | 'hostGeneration'>;
+  commandExtra?: Record<string, unknown>;
+  isEn: boolean;
+  onToast?: (message: string) => void;
+  readFile?: (file: File) => Promise<RemoteAttachmentPayload | null>;
+}
+
+export function enqueueAgentHubAttachments(
+  files: FileList | File[],
+  options: EnqueueAgentHubAttachmentsOptions,
+): Promise<boolean> {
+  const batch = Array.from(files);
+  if (batch.length === 0) return Promise.resolve(false);
+  return options.queue.enqueue(async () => {
+    const currentAttachments = options.getAttachments();
+    const currentDraft = options.getPromptDraft();
+    const reader = options.readFile ?? readFileAsRemoteAttachment;
+    const promptText = currentDraft.trim() || (options.isEn ? 'Inspect the attached file(s).' : '请查看附件内容。');
+    const next: RemoteAttachmentPayload[] = [];
+    for (const file of batch) {
+      if (file.size > MAX_REMOTE_ATTACHMENT_BYTES) {
+        options.onToast?.(options.isEn ? `${file.name} exceeds 6 MiB. No files added.` : `${file.name} 超过 6 MiB，本次选择未添加`);
+        return false;
+      }
+      const parsed = await reader(file);
+      if (!parsed) {
+        options.onToast?.(options.isEn ? `Cannot read ${file.name}. No files added.` : `${file.name} 为空或无法读取，本次选择未添加`);
+        return false;
+      }
+      if (exceedsRemoteCommandBudget({
+        hubSessionId: options.session.hubSessionId,
+        hostGeneration: options.session.hostGeneration ?? null,
+        promptText,
+        attachments: [...currentAttachments, ...next, parsed],
+        commandExtra: options.commandExtra,
+        mode: 'send_prompt',
+      }, MAX_REMOTE_COMMAND_BYTES)) {
+        options.onToast?.(options.isEn ? 'Message and attachments exceed 10 MiB. No files added.' : '消息与附件合计超过 10 MiB，本次选择未添加');
+        return false;
+      }
+      next.push(parsed);
+    }
+    if (next.length > 0) {
+      options.commitAttachments(next);
+      return true;
+    }
+    return false;
+  });
+}
+
 export const AgentHubComposer = memo(function AgentHubComposer({
   session,
   codexGoal,
@@ -201,6 +262,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const permBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
+  const attachmentsRef = useRef<RemoteAttachmentPayload[]>(attachments);
+  attachmentsRef.current = attachments;
+  const promptDraftRef = useRef<string>(promptDraft);
+  promptDraftRef.current = promptDraft;
+  const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
+  if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
 
   const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {
@@ -305,46 +372,42 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     };
   }, [openPopover]);
 
-  const addFiles = async (files: FileList | File[]) => {
-    let bytes = new Blob([JSON.stringify(attachments)]).size;
-    const next: RemoteAttachmentPayload[] = [];
-    for (const file of Array.from(files)) {
-      if (file.size > MAX_REMOTE_ATTACHMENT_BYTES) {
-        onToast?.(isEn ? `${file.name} exceeds 6 MiB. No files added.` : `${file.name} 超过 6 MiB，本次选择未添加`);
-        return;
-      }
-      const parsed = await readFileAsRemoteAttachment(file);
-      if (!parsed) {
-        onToast?.(isEn ? `Cannot read ${file.name}. No files added.` : `${file.name} 为空或无法读取，本次选择未添加`);
-        return;
-      }
-      bytes += new Blob([JSON.stringify(parsed)]).size + (attachments.length || next.length ? 1 : 0);
-      if (bytes > MAX_REMOTE_COMMAND_BYTES) {
-        onToast?.(isEn ? 'Encoded attachments exceed 10 MiB. No files added.' : '附件编码后超过 10 MiB，本次选择未添加');
-        return;
-      }
-      next.push(parsed);
-    }
-    if (next.length > 0) {
-      setAttachments((prev) => [...prev, ...next]);
-      triggerTactileFeedback('tick');
-    }
+  const addFiles = (files: FileList | File[]) => {
+    const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
+    return enqueueAgentHubAttachments(files, {
+      queue: intakeQueueRef.current!,
+      getAttachments: () => attachmentsRef.current,
+      getPromptDraft: () => promptDraftRef.current,
+      commitAttachments: (next) => {
+        attachmentsRef.current = [...attachmentsRef.current, ...next];
+        setAttachments((prev) => [...prev, ...next]);
+        triggerTactileFeedback('tick');
+      },
+      session,
+      commandExtra: {
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        permission_mode: permissionMode,
+      },
+      isEn,
+      onToast,
+    });
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const files: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-    if (files.length > 0) {
-      e.preventDefault();
-      void addFiles(files);
-    }
+    handleComposerPasteEvent(e, {
+      currentText: promptDraftRef.current,
+      textarea: textareaRef.current,
+      onTextChange: (nextText, nextCursor) => {
+        promptDraftRef.current = nextText;
+        setSlashIndex(0);
+        onPromptDraftChange(nextText);
+        setCursorIndex(nextCursor);
+      },
+      onFiles: (files) => {
+        void addFiles(files);
+      },
+    });
   };
 
   const submit = (alternate = false) => {

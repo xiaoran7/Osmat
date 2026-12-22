@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 为 `AgentHubComposer` 与 `OsmatRemoteComposer` 接入共享串行附件队列、完整远端指令 JSON 载荷 10 MiB UTF-8 预算校验（含提示词、引用片段与指令封装）及选区感知混合粘贴（保留 `text/plain` 并恢复光标位置），并在 `OsmatRemoteComposer` 区分 HEIC/SVG 等不支持的图片格式给出明确的中英双语提示。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

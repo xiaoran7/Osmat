@@ -4,8 +4,20 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
-import { AgentHubComposer } from '../src/components/AgentHubComposer';
+import {
+  AgentHubComposer,
+  enqueueAgentHubAttachments,
+  type RemoteAttachmentPayload,
+} from '../src/components/AgentHubComposer';
+import { attachFilesToComposerQuotes } from '../src/components/ComposerAuxiliaryBars';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
+import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
+import {
+  createSerializedAttachmentQueue,
+  estimateRemoteCommandEnvelopeBytes,
+  handleComposerPasteEvent,
+} from '../src/lib/composerAttachmentIntake';
+import type { ComposerImageAttachment } from '../src/types/product';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { OsmatErrorBoundary } from '../src/components/OsmatErrorBoundary';
 import { MessageActionRow } from '../src/components/TimelineMessageActions';
@@ -373,5 +385,267 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
       (globalThis as { window?: unknown }).window = prevWindow;
       resetAndroidLoopbackTokenCacheForTest();
     }
+  });
+
+  it('9. serializes concurrent multi-image intake in strict user order with fresh byte-budget accounting', async () => {
+    // 9a. AgentHubComposer intake queue: batch 1 resolves slower than batch 2
+    const ahQueue = createSerializedAttachmentQueue();
+    let ahAttachments: RemoteAttachmentPayload[] = [];
+    const ahToasts: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    const slowFile = new File([new Uint8Array([1, 2, 3])], 'first-slow.png', { type: 'image/png' });
+    const fastFile = new File([new Uint8Array([4, 5, 6])], 'second-fast.png', { type: 'image/png' });
+    const customReader = async (file: File): Promise<RemoteAttachmentPayload> => {
+      if (file.name === 'first-slow.png') await firstGate;
+      return { name: file.name, media_type: 'image/png', encoding: 'base64', data: 'AQID' };
+    };
+
+    const p1 = enqueueAgentHubAttachments([slowFile], {
+      queue: ahQueue,
+      getAttachments: () => ahAttachments,
+      getPromptDraft: () => 'check these images',
+      commitAttachments: (next) => { ahAttachments = [...ahAttachments, ...next]; },
+      session: { hubSessionId: 'hub_order', hostGeneration: 'gen-1' },
+      isEn: true,
+      onToast: (m) => ahToasts.push(m),
+      readFile: customReader,
+    });
+    const p2 = enqueueAgentHubAttachments([fastFile], {
+      queue: ahQueue,
+      getAttachments: () => ahAttachments,
+      getPromptDraft: () => 'check these images',
+      commitAttachments: (next) => { ahAttachments = [...ahAttachments, ...next]; },
+      session: { hubSessionId: 'hub_order', hostGeneration: 'gen-1' },
+      isEn: true,
+      onToast: (m) => ahToasts.push(m),
+      readFile: customReader,
+    });
+    releaseFirst();
+    await Promise.all([p1, p2]);
+    expect(ahAttachments.map((a) => a.name)).toEqual(['first-slow.png', 'second-fast.png']);
+    expect(ahToasts).toEqual([]);
+
+    // 9b. OsmatRemoteComposer (attachFilesToComposerQuotes): slow batch 1 vs fast batch 2 + fresh remote budget
+    const auxQueue = createSerializedAttachmentQueue();
+    let liveImages: ComposerImageAttachment[] = [];
+    const auxToasts: string[] = [];
+    let releaseAuxFirst!: () => void;
+    const auxFirstGate = new Promise<void>((resolve) => { releaseAuxFirst = resolve; });
+
+    const slowImg = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'slow-1.png', { type: 'image/png' });
+    Object.defineProperty(slowImg, 'arrayBuffer', {
+      value: async () => {
+        await auxFirstGate;
+        return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer;
+      },
+    });
+    const fastImg = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'fast-2.png', { type: 'image/png' });
+
+    const auxStore = {
+      addQuote: vi.fn(),
+      pushToast: (msg: string) => auxToasts.push(msg),
+      get attachedImages() { return liveImages; },
+      addImageAttachments: (imgs: ComposerImageAttachment[]) => { liveImages = [...liveImages, ...imgs]; },
+    };
+    const auxOpts = {
+      queue: auxQueue,
+      getLiveState: () => ({ attachedImages: liveImages, quotes: [], composerText: '' }),
+    };
+    const a1 = attachFilesToComposerQuotes([slowImg], auxStore, false, true, auxOpts);
+    const a2 = attachFilesToComposerQuotes([fastImg], auxStore, false, true, auxOpts);
+    releaseAuxFirst();
+    await Promise.all([a1, a2]);
+    expect(liveImages.map((img) => img.name)).toEqual(['slow-1.png', 'fast-2.png']);
+
+    // Concurrent batches that each fit under 10 MiB alone (~5.5 MiB base64) but exceed 10 MiB combined
+    const budgetQueue = createSerializedAttachmentQueue();
+    let budgetAttachments: RemoteAttachmentPayload[] = [];
+    const budgetToasts: string[] = [];
+    const bigData = 'A'.repeat(5_500_000);
+    const fA = new File(['x'], 'partA.png', { type: 'image/png' });
+    const fB = new File(['y'], 'partB.png', { type: 'image/png' });
+    const bigReader = async (file: File): Promise<RemoteAttachmentPayload> => ({
+      name: file.name, media_type: 'image/png', encoding: 'base64', data: bigData,
+    });
+    const b1 = enqueueAgentHubAttachments([fA], {
+      queue: budgetQueue,
+      getAttachments: () => budgetAttachments,
+      getPromptDraft: () => 'compare',
+      commitAttachments: (next) => { budgetAttachments = [...budgetAttachments, ...next]; },
+      session: { hubSessionId: 'hub_budget', hostGeneration: 'gen-1' },
+      isEn: false,
+      onToast: (m) => budgetToasts.push(m),
+      readFile: bigReader,
+    });
+    const b2 = enqueueAgentHubAttachments([fB], {
+      queue: budgetQueue,
+      getAttachments: () => budgetAttachments,
+      getPromptDraft: () => 'compare',
+      commitAttachments: (next) => { budgetAttachments = [...budgetAttachments, ...next]; },
+      session: { hubSessionId: 'hub_budget', hostGeneration: 'gen-1' },
+      isEn: false,
+      onToast: (m) => budgetToasts.push(m),
+      readFile: bigReader,
+    });
+    expect(await Promise.all([b1, b2])).toEqual([true, false]);
+    expect(budgetAttachments.map((a) => a.name)).toEqual(['partA.png']);
+    expect(budgetToasts.some((m) => m.includes('10 MiB'))).toBe(true);
+  });
+
+  it('10. rejects remote attachments before send when full command envelope (prompt + quotes + wrapper) exceeds 10 MiB', async () => {
+    // Existing attachment + candidate fit under 10 MiB raw, but prompt + quotes push full JSON envelope over MAX_REMOTE_COMMAND_BYTES
+    const existingData = 'B'.repeat(5_200_000);
+    const candidateData = 'C'.repeat(5_280_000); // ~10,480,000 raw (< 10,485,760 = 10 MiB)
+    const longPrompt = '请结合以下上下文分析这两张截图。'.repeat(200);
+    const quotes = [{ label: 'notes.md', text: 'quoted context line\n'.repeat(120) }];
+
+    const fullBytes = estimateRemoteCommandEnvelopeBytes({
+      hubSessionId: 'hub_env_1',
+      hostGeneration: 'gen-env',
+      promptText: longPrompt,
+      quotes,
+      attachments: [
+        { name: 'one.png', media_type: 'image/png', encoding: 'base64', data: existingData },
+        { name: 'two.png', media_type: 'image/png', encoding: 'base64', data: candidateData },
+      ],
+      mode: 'send_prompt',
+    });
+    expect(existingData.length + candidateData.length).toBeLessThan(MAX_REMOTE_COMMAND_BYTES);
+    expect(fullBytes).toBeGreaterThan(MAX_REMOTE_COMMAND_BYTES);
+
+    // AgentHubComposer rejects before committing
+    let ahAttachments: RemoteAttachmentPayload[] = [
+      { name: 'one.png', media_type: 'image/png', encoding: 'base64', data: existingData },
+    ];
+    const ahToasts: string[] = [];
+    const ok = await enqueueAgentHubAttachments([new File(['c'], 'two.png', { type: 'image/png' })], {
+      queue: createSerializedAttachmentQueue(),
+      getAttachments: () => ahAttachments,
+      getPromptDraft: () => longPrompt,
+      commitAttachments: (next) => { ahAttachments = [...ahAttachments, ...next]; },
+      session: { hubSessionId: 'hub_env_1', hostGeneration: 'gen-env' },
+      isEn: true,
+      onToast: (m) => ahToasts.push(m),
+      readFile: async () => ({ name: 'two.png', media_type: 'image/png', encoding: 'base64', data: candidateData }),
+    });
+    expect(ok).toBe(false);
+    expect(ahAttachments).toHaveLength(1);
+    expect(ahToasts[0]).toContain('10 MiB');
+
+    // OsmatRemoteComposer (attachFilesToComposerQuotes, remote = true) rejects before committing
+    const existingImg: ComposerImageAttachment = {
+      id: 'img_1',
+      name: 'one.png',
+      mediaType: 'image/png',
+      dataBase64: 'D'.repeat(MAX_REMOTE_COMMAND_BYTES - 4_000),
+      sizeBytes: 3_900_000,
+    };
+    const smallFile = new File([new Uint8Array(600)], 'tiny.png', { type: 'image/png' });
+    const added: ComposerImageAttachment[] = [];
+    const remoteToasts: string[] = [];
+    await attachFilesToComposerQuotes(
+      [smallFile],
+      {
+        addQuote: vi.fn(),
+        pushToast: (m) => remoteToasts.push(m),
+        attachedImages: [existingImg],
+        addImageAttachments: (imgs) => added.push(...imgs),
+      },
+      false,
+      true,
+      {
+        queue: createSerializedAttachmentQueue(),
+        getLiveState: () => ({
+          attachedImages: [existingImg],
+          quotes,
+          composerText: longPrompt,
+          remoteEnvelope: { mode: 'connect', hostGeneration: 'gen-env' },
+        }),
+      },
+    );
+    expect(added).toHaveLength(0);
+    expect(remoteToasts.some((m) => m.includes('10 MiB'))).toBe(true);
+  });
+
+  it('11. preserves text/plain at active selection on mixed clipboard paste in both composers and reports unsupported HEIC/SVG formats', async () => {
+    const pastedPng = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'clip.png', { type: 'image/png' });
+    const pastedHeic = new File([new Uint8Array([0, 0, 0, 24])], 'photo.heic', { type: 'image/heic' });
+    const preventDefault = vi.fn();
+    const setSelectionRange = vi.fn();
+    let draft = 'Hello WORLD!';
+    let cursor = 0;
+    const queuedFiles: File[] = [];
+
+    const handled = handleComposerPasteEvent(
+      {
+        preventDefault,
+        currentTarget: { selectionStart: 6, selectionEnd: 11, setSelectionRange },
+        clipboardData: {
+          items: [
+            { kind: 'string', type: 'text/plain', getAsFile: () => null },
+            { kind: 'file', type: 'image/png', getAsFile: () => pastedPng },
+            { kind: 'file', type: 'image/heic', getAsFile: () => pastedHeic },
+          ],
+          getData: (type: string) => (type === 'text/plain' ? 'Osmat' : ''),
+        },
+      },
+      {
+        currentText: draft,
+        onTextChange: (nextText, nextCursor) => {
+          draft = nextText;
+          cursor = nextCursor;
+        },
+        onFiles: (files) => queuedFiles.push(...files),
+      },
+    );
+    expect(handled).toBe(true);
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(draft).toBe('Hello Osmat!');
+    expect(cursor).toBe(11);
+    expect(setSelectionRange).toHaveBeenCalledWith(11, 11);
+    expect(queuedFiles.map((f) => f.name)).toEqual(['clip.png', 'photo.heic']);
+
+    // Verify both composers wire their paste handlers through handleComposerPasteEvent without image/* pre-filtering
+    const ahSrc = readFileSync(resolve(import.meta.dirname, '../src/components/AgentHubComposer.tsx'), 'utf8');
+    const orcSrc = readFileSync(resolve(import.meta.dirname, '../src/components/OsmatRemoteComposer.tsx'), 'utf8');
+    expect(ahSrc).toContain('handleComposerPasteEvent(');
+    expect(orcSrc).toContain('handleComposerPasteEvent(');
+    expect(orcSrc).not.toContain("item.type.startsWith('image/')");
+
+    // Verify HEIC and SVG produce format-specific bilingual toasts (and SVG is NOT attached as a text quote)
+    const heicFile = new File([new Uint8Array([0, 0, 0, 24])], 'IMG_001.heic', { type: 'image/heic' });
+    const svgFile = new File(['<svg xmlns="http://www.w3.org/2000/svg"></svg>'], 'diagram.svg', { type: 'image/svg+xml' });
+    const quotesZh: Array<{ label: string; text: string }> = [];
+    const imgsZh: ComposerImageAttachment[] = [];
+    const toastsZh: string[] = [];
+    await attachFilesToComposerQuotes(
+      [heicFile, svgFile],
+      {
+        addQuote: (label, text) => quotesZh.push({ label, text }),
+        pushToast: (m) => toastsZh.push(m),
+        attachedImages: [],
+        addImageAttachments: (imgs) => imgsZh.push(...imgs),
+      },
+      false,
+    );
+    expect(quotesZh).toHaveLength(0);
+    expect(imgsZh).toHaveLength(0);
+    expect(toastsZh).toContain('暂不支持该图片格式，仅支持 PNG、JPEG、WebP 和 GIF 图片');
+    expect(toastsZh.some((m) => m.includes('二进制文件'))).toBe(false);
+
+    const toastsEn: string[] = [];
+    await attachFilesToComposerQuotes(
+      [new File(['raw'], 'photo.heif', { type: '' }), new File(['<svg/>'], 'icon.svg', { type: '' })],
+      {
+        addQuote: vi.fn(),
+        pushToast: (m) => toastsEn.push(m),
+        attachedImages: [],
+        addImageAttachments: vi.fn(),
+      },
+      true,
+    );
+    expect(toastsEn).toContain('Unsupported image format. Only PNG, JPEG, WebP, and GIF images are supported.');
   });
 });

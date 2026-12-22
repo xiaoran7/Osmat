@@ -5,6 +5,7 @@ import {
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { localComposerPermission } from '../lib/composerPermissions';
+import { createSerializedAttachmentQueue, handleComposerPasteEvent } from '../lib/composerAttachmentIntake';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
   buildCleanRunnerWorkspaces,
@@ -217,6 +218,9 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.activeSession && store.streamingRun?.sessionId === store.activeSession.sessionId,
   );
   const attachedImages = store.attachedImages ?? [];
+  const intakeRef = useRef({ attachedImages, quotes: store.quotes, queue: createSerializedAttachmentQueue() });
+  intakeRef.current.attachedImages = attachedImages;
+  intakeRef.current.quotes = store.quotes;
   const canSendIdle = Boolean(composerText.trim() || store.quotes.length || attachedImages.length);
   const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning;
   useEffect(() => {
@@ -248,9 +252,31 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     };
   }, [openMenu]);
 
+  const enqueueComposerFiles = (files: FileList | File[]) => attachFilesToComposerQuotes(files, store, isEn, Boolean(activeRemoteLaunch), {
+    queue: intakeRef.current.queue,
+    getLiveState: () => ({
+      attachedImages: intakeRef.current.attachedImages,
+      quotes: intakeRef.current.quotes,
+      composerText: composerTextRef.current,
+      remoteEnvelope: activeRemoteLaunch ? {
+        mode: 'connect',
+        hostGeneration: activeRemoteRunner?.hostGeneration ?? null,
+        commandExtra: {
+          workspace_path: activeRemoteLaunch.workspacePath,
+          ...(activeRemoteAgentId && activeRemoteAgentId !== 'auto' ? { agent_type: activeRemoteAgentId } : {}),
+          ...(remoteModelId ? { model: remoteModelId } : {}),
+          ...(effectiveRemoteEffort ? { effort: effectiveRemoteEffort } : {}),
+          permission_mode: remotePermissionMode,
+        },
+      } : undefined,
+    }),
+    onCommitImages: (imgs) => { intakeRef.current.attachedImages = [...intakeRef.current.attachedImages, ...imgs]; },
+    onCommitQuote: (q) => { intakeRef.current.quotes = [...intakeRef.current.quotes, { id: '', ...q }]; },
+  });
+
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (files && files.length > 0) void attachFilesToComposerQuotes(files, store, isEn, Boolean(activeRemoteLaunch));
+    if (files && files.length > 0) void enqueueComposerFiles(files);
     e.target.value = '';
   };
 
@@ -265,23 +291,23 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     setDragHover(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       e.preventDefault();
-      void attachFilesToComposerQuotes(e.dataTransfer.files, store, isEn, Boolean(activeRemoteLaunch));
+      void enqueueComposerFiles(e.dataTransfer.files);
     }
   };
 
   const handleTextareaPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const pastedImages: File[] = [];
-    for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) pastedImages.push(f);
-      }
-    }
-    if (pastedImages.length > 0) {
-      e.preventDefault();
-      void attachFilesToComposerQuotes(pastedImages, store, isEn, Boolean(activeRemoteLaunch));
-    }
+    handleComposerPasteEvent(e, {
+      currentText: composerTextRef.current,
+      textarea: textareaRef.current,
+      onTextChange: (nextText) => {
+        composerTextRef.current = nextText;
+        writeSessionDraft(draftScopeKey, nextText);
+        store.setComposerText(nextText);
+      },
+      onFiles: (files) => {
+        void enqueueComposerFiles(files);
+      },
+    });
   };
 
   useEffect(() => {

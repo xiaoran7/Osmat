@@ -13,6 +13,13 @@ import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTE
 import type { ComposerImageAttachment, OsmatProductStore, PendingRuntimeApproval, QueuedFollowUpItem, QuotedSnippet } from '../types/product';
 import { useI18n } from '../i18n/messages';
 import { isCodexGoalCommand } from '../lib/agentSlashCommands';
+import {
+  exceedsRemoteCommandBudget,
+  isUnsupportedImageFile,
+  type RemoteAttachmentWireItem,
+  type RemoteCommandEnvelopeParams,
+  type SerializedAttachmentQueue,
+} from '../lib/composerAttachmentIntake';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
@@ -77,15 +84,23 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export interface RemoteImageEnvelopeBudget extends Omit<RemoteCommandEnvelopeParams, 'attachments'> {
+  existingAttachments?: ReadonlyArray<RemoteAttachmentWireItem>;
+}
+
 export async function readImageFilesAsAttachments(
   fileList: FileList | File[],
   existingBytes = 0,
   remote = false,
+  remoteEnvelope?: RemoteImageEnvelopeBudget,
 ): Promise<{ images: ComposerImageAttachment[]; rejected: Array<{ name: string; reason: string }> }> {
   const images: ComposerImageAttachment[] = [];
   const rejected: Array<{ name: string; reason: string }> = [];
   let total = existingBytes;
   const maxBytes = remote ? MAX_REMOTE_COMMAND_BYTES : MAX_IMAGE_TOTAL_BYTES;
+  const wireAttachments: RemoteAttachmentWireItem[] = remote && remoteEnvelope?.existingAttachments
+    ? [...remoteEnvelope.existingAttachments]
+    : [];
   for (const file of Array.from(fileList)) {
     const mediaType = inferImageMediaType(file);
     if (!mediaType) {
@@ -97,7 +112,7 @@ export async function readImageFilesAsAttachments(
       continue;
     }
     const bytes = remote ? 4 * Math.ceil(file.size / 3) : file.size;
-    if (total + bytes > maxBytes) {
+    if ((!remote || !remoteEnvelope) && total + bytes > maxBytes) {
       rejected.push({ name: file.name || 'image', reason: 'limit_exceeded' });
       continue;
     }
@@ -107,11 +122,29 @@ export async function readImageFilesAsAttachments(
         rejected.push({ name: file.name || 'image', reason: 'empty' });
         continue;
       }
+      const name = file.name || `image.${mediaType.split('/')[1]}`;
+      const dataBase64 = bytesToBase64(buf);
+      if (remote && remoteEnvelope) {
+        const candidateWire: RemoteAttachmentWireItem = {
+          name,
+          media_type: mediaType,
+          encoding: 'base64',
+          data: dataBase64,
+        };
+        if (exceedsRemoteCommandBudget({
+          ...remoteEnvelope,
+          attachments: [...wireAttachments, candidateWire],
+        }, MAX_REMOTE_COMMAND_BYTES)) {
+          rejected.push({ name, reason: 'limit_exceeded' });
+          continue;
+        }
+        wireAttachments.push(candidateWire);
+      }
       images.push({
         id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name || `image.${mediaType.split('/')[1]}`,
+        name,
         mediaType,
-        dataBase64: bytesToBase64(buf),
+        dataBase64,
         sizeBytes: buf.length,
       });
       total += bytes;
@@ -153,79 +186,132 @@ export function syncComposerDraftScope(
   if (restored !== currentText) setComposerText(restored);
 }
 
-export async function attachFilesToComposerQuotes(
+export interface AttachFilesToComposerOptions {
+  queue?: SerializedAttachmentQueue;
+  getLiveState?: () => {
+    attachedImages?: ReadonlyArray<ComposerImageAttachment>;
+    quotes?: ReadonlyArray<Pick<QuotedSnippet, 'label' | 'text'>>;
+    composerText?: string;
+    remoteEnvelope?: Omit<RemoteCommandEnvelopeParams, 'attachments' | 'promptText' | 'quotes'>;
+  };
+  onCommitImages?: (images: ComposerImageAttachment[]) => void;
+  onCommitQuote?: (quote: Pick<QuotedSnippet, 'label' | 'text'>) => void;
+}
+
+export function attachFilesToComposerQuotes(
   fileList: FileList | File[],
-  store: Pick<OsmatProductStore, 'addQuote' | 'pushToast' | 'attachedImages' | 'addImageAttachments'>,
+  store: Pick<OsmatProductStore, 'addQuote' | 'pushToast' | 'attachedImages' | 'addImageAttachments'>
+    & Partial<Pick<OsmatProductStore, 'quotes'>>,
   isEn: boolean,
   remote = false,
+  options?: AttachFilesToComposerOptions,
 ): Promise<void> {
   const items = Array.from(fileList);
-  if (items.length === 0) return;
-  let attachedText = 0;
-  let unsupportedCount = 0;
-  const imageFiles: File[] = [];
+  if (items.length === 0) return Promise.resolve();
+  const run = async (): Promise<void> => {
+    const live = options?.getLiveState?.();
+    const liveImages = live?.attachedImages ?? store.attachedImages ?? [];
+    const liveQuotes = live?.quotes ?? store.quotes ?? [];
+    const liveComposerText = live?.composerText ?? '';
+    let attachedText = 0;
+    let unsupportedImageCount = 0;
+    let unsupportedCount = 0;
+    const imageFiles: File[] = [];
+    const addedQuotes: Array<Pick<QuotedSnippet, 'label' | 'text'>> = [];
 
-  for (const file of items) {
-    if (inferImageMediaType(file)) {
-      imageFiles.push(file);
-      continue;
-    }
-    if (isTextAttachment(file)) {
-      try {
-        const maxReadBytes = MAX_TEXT_ATTACHMENT_CHARS * 4;
-        const raw =
-          typeof file.slice === 'function' ? await file.slice(0, maxReadBytes).text() : await file.text();
-        const truncated = raw.length > MAX_TEXT_ATTACHMENT_CHARS || file.size > maxReadBytes;
-        const clipped = truncated
-          ? `${raw.slice(0, MAX_TEXT_ATTACHMENT_CHARS)}\n...(已截断，原文件 ${formatBytesCompact(file.size)})`
-          : raw;
-        store.addQuote(file.name, clipped || `(${file.name}, 0 B)`);
-        attachedText += 1;
-      } catch {
-        store.pushToast(isEn ? `Failed to read ${file.name}` : `无法读取文件 ${file.name}`);
+    for (const file of items) {
+      if (inferImageMediaType(file)) {
+        imageFiles.push(file);
+        continue;
       }
-    } else {
-      unsupportedCount += 1;
+      if (isUnsupportedImageFile(file)) {
+        unsupportedImageCount += 1;
+        continue;
+      }
+      if (isTextAttachment(file)) {
+        try {
+          const maxReadBytes = MAX_TEXT_ATTACHMENT_CHARS * 4;
+          const raw =
+            typeof file.slice === 'function' ? await file.slice(0, maxReadBytes).text() : await file.text();
+          const truncated = raw.length > MAX_TEXT_ATTACHMENT_CHARS || file.size > maxReadBytes;
+          const clipped = truncated
+            ? `${raw.slice(0, MAX_TEXT_ATTACHMENT_CHARS)}\n...(已截断，原文件 ${formatBytesCompact(file.size)})`
+            : raw;
+          const quoteText = clipped || `(${file.name}, 0 B)`;
+          const quote = { label: file.name, text: quoteText };
+          options?.onCommitQuote?.(quote);
+          store.addQuote(file.name, quoteText);
+          addedQuotes.push(quote);
+          attachedText += 1;
+        } catch {
+          store.pushToast(isEn ? `Failed to read ${file.name}` : `无法读取文件 ${file.name}`);
+        }
+      } else {
+        unsupportedCount += 1;
+      }
     }
-  }
 
-  let attachedImgCount = 0;
-  if (imageFiles.length > 0 && store.addImageAttachments) {
-    const existing = store.attachedImages?.reduce((sum, image) => sum + (remote ? image.dataBase64.length : image.sizeBytes), 0);
-    const res = await readImageFilesAsAttachments(imageFiles, existing, remote);
-    const rejected = res.rejected[0];
-    if (rejected) {
-      const limit = rejected.reason === 'too_large' ? (remote ? 6 : 5) : (remote ? 10 : 20);
-      const reason = rejected.reason === 'too_large' ? (isEn ? 'Single image' : '单张图片')
-        : rejected.reason === 'limit_exceeded' ? (remote ? (isEn ? 'Encoded images' : '图片编码后合计') : (isEn ? 'Images' : '图片合计')) : '';
-      store.pushToast(reason
-        ? (isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`)
-        : (isEn ? `Cannot read ${rejected.name}. No images added.` : `无法读取 ${rejected.name}，本次图片未添加`));
-      return;
+    let attachedImgCount = 0;
+    if (imageFiles.length > 0 && store.addImageAttachments) {
+      const existing = liveImages.reduce((sum, image) => sum + image.sizeBytes, 0);
+      const remoteEnvelope: RemoteImageEnvelopeBudget | undefined = remote
+        ? {
+            mode: 'connect',
+            ...live?.remoteEnvelope,
+            promptText: liveComposerText,
+            quotes: [...liveQuotes, ...addedQuotes],
+            existingAttachments: liveImages.map((image) => ({
+              name: image.name,
+              media_type: image.mediaType,
+              encoding: 'base64' as const,
+              data: image.dataBase64,
+            })),
+          }
+        : undefined;
+      const res = await readImageFilesAsAttachments(imageFiles, existing, remote, remoteEnvelope);
+      const rejected = res.rejected[0];
+      if (rejected) {
+        const limit = rejected.reason === 'too_large' ? (remote ? 6 : 5) : (remote ? 10 : 20);
+        const reason = rejected.reason === 'too_large' ? (isEn ? 'Single image' : '单张图片')
+          : rejected.reason === 'limit_exceeded' ? (remote ? (isEn ? 'Message and attachments' : '消息与附件合计') : (isEn ? 'Images' : '图片合计')) : '';
+        store.pushToast(reason
+          ? (isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`)
+          : (isEn ? `Cannot read ${rejected.name}. No images added.` : `无法读取 ${rejected.name}，本次图片未添加`));
+        return;
+      }
+      if (res.images.length > 0) {
+        options?.onCommitImages?.(res.images);
+        store.addImageAttachments(res.images);
+        attachedImgCount = res.images.length;
+      }
     }
-    if (res.images.length > 0) {
-      store.addImageAttachments(res.images);
-      attachedImgCount = res.images.length;
-    }
-  }
 
-  if (unsupportedCount > 0) {
-    store.pushToast(
-      isEn
-        ? 'Unsupported binary file. Place it inside your workspace folder so the agent can inspect it directly.'
-        : '暂不支持直接附加该二进制文件，请放入工作区目录让智能体直接读取',
-    );
-  }
-  const totalAttached = attachedText + attachedImgCount;
-  if (totalAttached > 0) {
-    store.pushToast(
-      isEn
-        ? `Attached ${totalAttached} item(s)`
-        : attachedImgCount > 0 && attachedText === 0
-          ? `已添加 ${attachedImgCount} 张图片到本轮对话`
-          : `已附加 ${totalAttached} 项文件到对话上下文`,
-    );
-  }
+    if (unsupportedImageCount > 0) {
+      store.pushToast(
+        isEn
+          ? 'Unsupported image format. Only PNG, JPEG, WebP, and GIF images are supported.'
+          : '暂不支持该图片格式，仅支持 PNG、JPEG、WebP 和 GIF 图片',
+      );
+    }
+    if (unsupportedCount > 0) {
+      store.pushToast(
+        isEn
+          ? 'Unsupported binary file. Place it inside your workspace folder so the agent can inspect it directly.'
+          : '暂不支持直接附加该二进制文件，请放入工作区目录让智能体直接读取',
+      );
+    }
+    const totalAttached = attachedText + attachedImgCount;
+    if (totalAttached > 0) {
+      store.pushToast(
+        isEn
+          ? `Attached ${totalAttached} item(s)`
+          : attachedImgCount > 0 && attachedText === 0
+            ? `已添加 ${attachedImgCount} 张图片到本轮对话`
+            : `已附加 ${totalAttached} 项文件到对话上下文`,
+      );
+    }
+  };
+  return options?.queue ? options.queue.enqueue(run) : run();
 }
 
 export function ComposerImageTray({
