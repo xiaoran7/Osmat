@@ -32,6 +32,66 @@ import {
 
 export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
+const SQLITE_BUSY_CODE = 5;
+const SQLITE_LOCKED_CODE = 6;
+const DEFAULT_MAX_TRANSIENT_RETRIES = 8;
+const DEFAULT_MAX_TRANSIENT_BACKOFF_MS = 2000;
+const MAX_QUARANTINED_OPS = 50;
+const TRANSIENT_LOCK_RE = /SQLITE_BUSY|SQLITE_LOCKED|database(?: table| schema)? is locked|database is busy/i;
+
+export interface QuarantinedSqliteOp {
+  label: string;
+  timestamp: string;
+  error: string;
+}
+
+export class SqlitePermanentFlushError extends Error {
+  readonly quarantined: readonly QuarantinedSqliteOp[];
+
+  constructor(message: string, quarantined: readonly QuarantinedSqliteOp[]) {
+    super(message);
+    this.name = 'SqlitePermanentFlushError';
+    this.quarantined = quarantined;
+  }
+}
+
+interface PendingSqliteOp {
+  label: string;
+  run: () => void;
+}
+
+export function isTransientSqliteError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && TRANSIENT_LOCK_RE.test(err);
+  }
+  const e = err as { errcode?: unknown; errstr?: unknown; code?: unknown; message?: unknown };
+  if (typeof e.errcode === 'number') {
+    const baseCode = e.errcode & 0xff;
+    if (baseCode === SQLITE_BUSY_CODE || baseCode === SQLITE_LOCKED_CODE) return true;
+  }
+  if (typeof e.errstr === 'string' && TRANSIENT_LOCK_RE.test(e.errstr)) return true;
+  if (typeof e.code === 'string' && TRANSIENT_LOCK_RE.test(e.code)) return true;
+  if (typeof e.message === 'string' && TRANSIENT_LOCK_RE.test(e.message)) return true;
+  return false;
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+  let raw: string;
+  if (err instanceof Error) {
+    const extra = err as { errstr?: unknown; code?: unknown };
+    const prefix = typeof extra.errstr === 'string' && extra.errstr && !err.message.includes(extra.errstr)
+      ? `${extra.errstr}: `
+      : typeof extra.code === 'string' && extra.code && !err.message.includes(extra.code)
+        ? `${extra.code}: `
+        : '';
+    raw = `${prefix}${err.message}`;
+  } else {
+    raw = String(err);
+  }
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+}
+
 export class ProductSqliteEngine {
   readonly dbPath: string;
   private db: SqliteDatabaseLike;
@@ -70,16 +130,30 @@ export class ProductSqliteEngine {
   private stSetKv!: SqliteStatementLike;
 
   // Coalesced async batcher for write-behind durability
-  private readonly pendingOps: Array<() => void> = [];
+  private readonly pendingOps: PendingSqliteOp[] = [];
+  private readonly quarantinedOps: QuarantinedSqliteOp[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly debounceMs: number;
+  private readonly maxTransientRetries: number;
+  private readonly maxTransientBackoffMs: number;
+  private transientRetryCount = 0;
 
-  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number }) {
+  constructor(
+    readonly dataDir: string,
+    options?: {
+      debounceMs?: number;
+      maxCheckpoints?: number;
+      maxTransientRetries?: number;
+      maxTransientBackoffMs?: number;
+    },
+  ) {
     const sqlite = tryLoadNodeSqlite();
     if (!sqlite) throw new Error('node:sqlite is unavailable in this Node.js runtime');
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.dbPath = join(dataDir, 'osmat-product.db');
     this.debounceMs = Math.max(0, options?.debounceMs ?? 15);
+    this.maxTransientRetries = Math.max(1, options?.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES);
+    this.maxTransientBackoffMs = Math.max(1, options?.maxTransientBackoffMs ?? DEFAULT_MAX_TRANSIENT_BACKOFF_MS);
     this.db = new sqlite.DatabaseSync(this.dbPath);
     try {
       chmodSync(this.dbPath, 0o600);
@@ -236,20 +310,46 @@ export class ProductSqliteEngine {
       this.flushTimer = null;
       try {
         this.flushSync();
-      } catch {
-        // Pending batch was restored by flushSync(); schedule backoff retry without crashing Node.
-        if (!this.closed && this.pendingOps.length > 0) {
-          this.armFlushTimer(Math.max(25, this.debounceMs * 2));
+      } catch (err) {
+        if (!this.closed && this.pendingOps.length > 0 && isTransientSqliteError(err)) {
+          this.transientRetryCount += 1;
+          if (this.transientRetryCount <= this.maxTransientRetries) {
+            const base = Math.max(25, this.debounceMs * 2);
+            const backoffMs = Math.min(this.maxTransientBackoffMs, base * (2 ** (this.transientRetryCount - 1)));
+            this.armFlushTimer(backoffMs);
+          } else {
+            console.error(
+              `[ProductSqliteEngine] Stopped background flush retries after ${this.maxTransientRetries} transient lock failures (${this.pendingOps.length} pending ops): ${sanitizeErrorMessage(err)}`,
+            );
+          }
         }
       }
     }, delayMs);
     this.flushTimer.unref?.();
   }
 
-  private enqueue(op: () => void): void {
+  private enqueue(label: string, run: () => void): void {
     if (this.closed) return;
-    this.pendingOps.push(op);
+    this.pendingOps.push({ label, run });
     this.armFlushTimer(this.debounceMs);
+  }
+
+  private recordQuarantinedOp(label: string, err: unknown): QuarantinedSqliteOp {
+    const record: QuarantinedSqliteOp = {
+      label,
+      timestamp: new Date().toISOString(),
+      error: sanitizeErrorMessage(err),
+    };
+    this.quarantinedOps.push(record);
+    if (this.quarantinedOps.length > MAX_QUARANTINED_OPS) {
+      this.quarantinedOps.shift();
+    }
+    console.error(`[ProductSqliteEngine] Quarantined permanently failing write "${record.label}": ${record.error}`);
+    return record;
+  }
+
+  getQuarantinedOps(): readonly QuarantinedSqliteOp[] {
+    return [...this.quarantinedOps];
   }
 
   flushSync(): void {
@@ -261,10 +361,47 @@ export class ProductSqliteEngine {
     const batch = this.pendingOps.splice(0, this.pendingOps.length);
     try {
       this.runInTransaction(() => {
-        for (let i = 0; i < batch.length; i += 1) batch[i]!();
+        for (let i = 0; i < batch.length; i += 1) batch[i]!.run();
       });
+      this.transientRetryCount = 0;
+      return;
     } catch (err) {
-      this.pendingOps.unshift(...batch);
+      if (isTransientSqliteError(err)) {
+        this.pendingOps.unshift(...batch);
+        throw err;
+      }
+    }
+
+    const quarantined: QuarantinedSqliteOp[] = [];
+    for (let i = 0; i < batch.length; i += 1) {
+      const op = batch[i]!;
+      try {
+        this.runInTransaction(() => {
+          op.run();
+        });
+        this.transientRetryCount = 0;
+      } catch (opErr) {
+        if (isTransientSqliteError(opErr)) {
+          this.pendingOps.unshift(...batch.slice(i));
+          throw opErr;
+        }
+        quarantined.push(this.recordQuarantinedOp(op.label, opErr));
+      }
+    }
+    if (quarantined.length > 0) {
+      const summary = quarantined.map((q) => `${q.label}: ${q.error}`).join('; ');
+      throw new SqlitePermanentFlushError(
+        `ProductSqliteEngine quarantined ${quarantined.length} permanently failing write(s): ${summary}`,
+        quarantined,
+      );
+    }
+  }
+
+  private flushBeforeRead(): void {
+    try {
+      this.flushSync();
+    } catch (err) {
+      if (err instanceof SqlitePermanentFlushError) return;
       throw err;
     }
   }
@@ -337,7 +474,7 @@ export class ProductSqliteEngine {
   // ---- Public read APIs (flush pending writes first only if needed, keeping memory+DB coherent) ----
 
   getKvJson<T>(key: string): T | null {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return null;
     const row = this.stGetKv.get(key);
     if (!row || typeof row.v !== 'string') return null;
@@ -350,27 +487,27 @@ export class ProductSqliteEngine {
 
   setKvJson(key: string, value: unknown): void {
     const serialized = JSON.stringify(value);
-    this.enqueue(() => {
+    this.enqueue('setKvJson', () => {
       this.stSetKv.run(key, serialized);
     });
   }
 
   listSessionMeta(includeArchived: boolean): SessionSummaryRow[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const rows = includeArchived ? this.stSelectSessionsAll.all() : this.stSelectSessionsActive.all();
     return rows.map(rowToSessionMeta);
   }
 
   getSessionMeta(sessionId: string): SessionSummaryRow | undefined {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return undefined;
     const row = this.stSelectSessionMeta.get(sessionId);
     return row ? rowToSessionMeta(row) : undefined;
   }
 
   getSessionEntries(sessionId: string, opts?: { offset?: number; limit?: number }): SessionTreeEntry[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const rows = opts && typeof opts.limit === 'number'
       ? this.stSelectSessionEntriesPage.all(sessionId, Math.max(1, opts.limit), Math.max(0, opts.offset ?? 0))
@@ -388,12 +525,12 @@ export class ProductSqliteEngine {
       entries: [...session.entries],
       todos: [...session.todos],
     };
-    this.enqueue(() => this.writeSessionFullSync(snapshot));
+    this.enqueue('createSession', () => this.writeSessionFullSync(snapshot));
   }
 
   scheduleUpdateSessionMeta(meta: SessionSummaryRow): void {
     const snap = { ...meta, todos: [...meta.todos] };
-    this.enqueue(() => {
+    this.enqueue('upsertSession', () => {
       this.stUpsertSession.run(
         snap.sessionId, snap.title, snap.pinned ? 1 : 0, snap.archived ? 1 : 0,
         snap.workspaceLabel, snap.workspacePath ?? null,
@@ -423,7 +560,7 @@ export class ProductSqliteEngine {
       json: JSON.stringify(entry),
     }));
     const todosJson = JSON.stringify(stats.todos);
-    this.enqueue(() => {
+    this.enqueue('appendEntries', () => {
       for (let i = 0; i < rows.length; i += 1) {
         const r = rows[i]!;
         const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(sessionId, r.id) : undefined;
@@ -443,20 +580,20 @@ export class ProductSqliteEngine {
 
   scheduleUpdateTodos(sessionId: string, updatedAt: string, todos: TodoChecklistItem[]): void {
     const todosJson = JSON.stringify(todos);
-    this.enqueue(() => {
+    this.enqueue('updateTodos', () => {
       this.stUpdateSessionTodos.run(updatedAt, todosJson, sessionId);
     });
   }
 
   scheduleDeleteSession(sessionId: string): void {
-    this.enqueue(() => {
+    this.enqueue('deleteSession', () => {
       this.clearSessionFtsByRowIds(sessionId);
       this.stDeleteSession.run(sessionId);
     });
   }
 
   searchSessions(query: string, limit = 20): SessionSearchHit[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const clean = query.trim();
     if (!clean) return [];
@@ -491,17 +628,17 @@ export class ProductSqliteEngine {
 
   scheduleAddCheckpoint(cp: FileCheckpointRecord, maxCheckpoints: number): void {
     const snap = { ...cp };
-    this.enqueue(() => this.writeCheckpointSync(snap, maxCheckpoints));
+    this.enqueue('addCheckpoint', () => this.writeCheckpointSync(snap, maxCheckpoints));
   }
 
   scheduleMarkCheckpointRolledBack(checkpointId: string): void {
-    this.enqueue(() => {
+    this.enqueue('markCheckpointRolledBack', () => {
       this.stMarkCheckpointRolledBack.run(checkpointId);
     });
   }
 
   listCheckpointsMeta(sessionId?: string): FileCheckpointRecord[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const rows = sessionId?.trim()
       ? this.stSelectCheckpointsBySession.all(sessionId.trim())
@@ -510,7 +647,7 @@ export class ProductSqliteEngine {
   }
 
   getCheckpointWithBlobs(checkpointId: string): FileCheckpointRecord | undefined {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return undefined;
     const row = this.stSelectCheckpointById.get(checkpointId.trim());
     if (!row) return undefined;
@@ -524,7 +661,7 @@ export class ProductSqliteEngine {
   }
 
   checkpointExists(checkpointId: string): boolean {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return false;
     return this.stSelectCheckpointById.get(checkpointId.trim()) !== undefined;
   }

@@ -12,10 +12,15 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StaticAssetCache } from '../src/http-perf.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
+import {
+  isTransientSqliteError,
+  ProductSqliteEngine,
+  SqlitePermanentFlushError,
+  tryLoadNodeSqlite,
+} from '../src/product-sqlite.js';
 import { ProductStore } from '../src/product-store.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 import { runAdaptiveAgentLoop, analyzeTaskPrompt, routeTaskAndModel } from '@osmat/harness';
@@ -457,5 +462,165 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
       },
     });
     expect(overRes.checkpoints).toHaveLength(0);
+  });
+
+  it('classifies transient vs permanent SQLite errors, quarantines poison-pill writes, preserves mixed healthy writes/reads, and bounds transient retries', async () => {
+    // 1. Error classification checks
+    expect(isTransientSqliteError({ errcode: 5 })).toBe(true);
+    expect(isTransientSqliteError({ errcode: 261 })).toBe(true);
+    expect(isTransientSqliteError({ errcode: 6 })).toBe(true);
+    expect(isTransientSqliteError({ errcode: 262 })).toBe(true);
+    expect(isTransientSqliteError({ errstr: 'database is locked' })).toBe(true);
+    expect(isTransientSqliteError({ code: 'SQLITE_BUSY' })).toBe(true);
+    expect(isTransientSqliteError(new Error('SQLITE_LOCKED: database table is locked'))).toBe(true);
+    expect(isTransientSqliteError({ errcode: 19, errstr: 'constraint failed', message: 'SQLITE_CONSTRAINT' })).toBe(false);
+    expect(isTransientSqliteError({ errcode: 11, message: 'SQLITE_CORRUPT' })).toBe(false);
+    expect(isTransientSqliteError({ errcode: 20, message: 'SQLITE_MISMATCH' })).toBe(false);
+    expect(isTransientSqliteError({ errcode: 18, message: 'SQLITE_TOOBIG' })).toBe(false);
+    expect(isTransientSqliteError(new Error('unexpected failure'))).toBe(false);
+
+    if (!tryLoadNodeSqlite()) return;
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dataDir = makeTempDir('osmat-sqlite-poison-');
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 5_000 });
+    try {
+      const now = new Date().toISOString();
+      engine.scheduleCreateSession({
+        sessionId: 'sess_good',
+        title: 'Healthy Persisted Session',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'ws',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        executionPlane: 'cloud-hub',
+        createdAt: now,
+        updatedAt: now,
+        todos: [],
+        entries: [
+          {
+            id: 'e_good_1',
+            parentId: null,
+            timestamp: now,
+            kind: 'user',
+            harnessMode: 'pi-sovereign',
+            content: 'Healthy session entry content for search verification',
+          },
+        ],
+      });
+      engine.flushSync();
+
+      // Add a real SQLite trigger that raises SQLITE_CONSTRAINT for poison_* keys
+      const internalDb = (engine as unknown as { db: { exec: (sql: string) => void } }).db;
+      internalDb.exec(`
+        CREATE TRIGGER reject_poison_kv
+        BEFORE INSERT ON kv_store
+        WHEN NEW.k LIKE 'poison_%'
+        BEGIN
+          SELECT RAISE(ABORT, 'SQLITE_CONSTRAINT: poisoned kv write');
+        END;
+      `);
+
+      // 2. Mixed batch with multiple poison ops and multiple healthy ops
+      engine.setKvJson('poison_1', { bad: 1 });
+      engine.setKvJson('valid_1', { ok: 1 });
+      engine.setKvJson('poison_2', { bad: 2 });
+      engine.setKvJson('valid_2', { ok: 2 });
+
+      let thrown: unknown;
+      try {
+        engine.flushSync();
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(SqlitePermanentFlushError);
+      expect((thrown as SqlitePermanentFlushError).quarantined).toHaveLength(2);
+      expect(engine.getQuarantinedOps()).toHaveLength(2);
+      expect(engine.getQuarantinedOps().every((q) => q.label === 'setKvJson' && /SQLITE_CONSTRAINT/.test(q.error))).toBe(true);
+      expect(errSpy).toHaveBeenCalled();
+
+      // Healthy writes committed and healthy session reads succeed
+      expect(engine.getKvJson<{ ok: number }>('valid_1')).toEqual({ ok: 1 });
+      expect(engine.getKvJson<{ ok: number }>('valid_2')).toEqual({ ok: 2 });
+      expect(engine.getSessionMeta('sess_good')?.title).toBe('Healthy Persisted Session');
+      expect(engine.getSessionEntries('sess_good').map((e) => e.id)).toEqual(['e_good_1']);
+      expect(engine.searchSessions('Healthy', 5).some((h) => h.sessionId === 'sess_good')).toBe(true);
+
+      // 3. Read barrier quarantines poison op without blocking healthy reads
+      engine.setKvJson('poison_via_read', { bad: 3 });
+      engine.setKvJson('valid_via_read', { ok: 3 });
+      expect(engine.getSessionMeta('sess_good')?.title).toBe('Healthy Persisted Session');
+      expect(engine.getKvJson<{ ok: number }>('valid_via_read')).toEqual({ ok: 3 });
+      expect(engine.getQuarantinedOps()).toHaveLength(3);
+
+      // 4. Transient SQLITE_BUSY mid-replay requeues only the un-replayed tail
+      const origExec = internalDb.exec.bind(internalDb);
+      let beginCount = 0;
+      internalDb.exec = (sql: string) => {
+        if (sql === 'BEGIN IMMEDIATE') {
+          beginCount += 1;
+          // 1: combined batch (fails on poison_mid), 2: op0 valid_head (commits), 3: op1 poison_mid (quarantined), 4: op2 valid_tail (SQLITE_BUSY)
+          if (beginCount === 4) {
+            throw new Error('SQLITE_BUSY: database is locked');
+          }
+        }
+        return origExec(sql);
+      };
+      engine.setKvJson('valid_head', { head: true });
+      engine.setKvJson('poison_mid', { bad: 4 });
+      engine.setKvJson('valid_tail_after_busy', { tail: true });
+      expect(() => engine.flushSync()).toThrow(/SQLITE_BUSY/);
+      internalDb.exec = origExec;
+
+      // Tail commits on next read/flush without re-failing on already-quarantined poison_mid
+      expect(engine.getKvJson<{ head: boolean }>('valid_head')).toEqual({ head: true });
+      expect(engine.getKvJson<{ tail: boolean }>('valid_tail_after_busy')).toEqual({ tail: true });
+      expect(engine.getQuarantinedOps()).toHaveLength(4);
+
+      // 5. Quarantine ring buffer stays capped at 50 entries
+      for (let i = 0; i < 60; i += 1) {
+        engine.setKvJson(`poison_cap_${i}`, { i });
+        expect(() => engine.flushSync()).toThrow(SqlitePermanentFlushError);
+      }
+      expect(engine.getQuarantinedOps()).toHaveLength(50);
+    } finally {
+      engine.close();
+    }
+
+    // 6. Background timer retries under sustained SQLITE_BUSY stop after bounded retry cap
+    const busyDir = makeTempDir('osmat-sqlite-busy-cap-');
+    const busyEngine = new ProductSqliteEngine(busyDir, {
+      debounceMs: 5,
+      maxTransientRetries: 3,
+      maxTransientBackoffMs: 10,
+    });
+    try {
+      const busyDb = (busyEngine as unknown as { db: { exec: (sql: string) => void } }).db;
+      const origExec = busyDb.exec.bind(busyDb);
+      let attempts = 0;
+      busyDb.exec = (sql: string) => {
+        if (sql === 'BEGIN IMMEDIATE') {
+          attempts += 1;
+          throw new Error('SQLITE_BUSY: database is locked');
+        }
+        return origExec(sql);
+      };
+
+      busyEngine.setKvJson('stuck_busy_key', { v: 1 });
+      await new Promise((r) => setTimeout(r, 120));
+      const countAfterCap = attempts;
+      expect(countAfterCap).toBe(4); // 1 initial flush + 3 bounded retries
+      await new Promise((r) => setTimeout(r, 60));
+      expect(attempts).toBe(countAfterCap);
+      expect(errSpy.mock.calls.some((args) => String(args[0]).includes('Stopped background flush retries'))).toBe(true);
+
+      // Restoring lock allows pending op to commit cleanly on flush/read
+      busyDb.exec = origExec;
+      expect(busyEngine.getKvJson<{ v: number }>('stuck_busy_key')).toEqual({ v: 1 });
+    } finally {
+      busyEngine.close();
+      errSpy.mockRestore();
+    }
   });
 });

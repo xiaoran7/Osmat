@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 `ProductSqliteEngine.flushSync()` 将永久性 SQLite 写入错误（如 `SQLITE_CONSTRAINT`、`SQLITE_CORRUPT`）无差别重入队列导致后台重试死循环并阻塞健康会话读取的问题：按 `SQLITE_BUSY`/`SQLITE_LOCKED` 区分瞬时锁冲突与永久性错误，瞬时锁冲突保留有界指数退避重试，永久性错误按单条操作事务重放以提交混合批次中的健康写入、将毒丸操作记入有界隔离环形缓冲区并显式报错，同时保持健康会话读取与 `ProductStore.flush()` 显式错误语义。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
