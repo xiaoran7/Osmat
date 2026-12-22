@@ -255,25 +255,6 @@ export function OsmatContextSidebar({
         />
       ) : null}
 
-      {dockedResizable ? (
-        <div
-          className="context-sidebar-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整右侧栏宽度"
-          aria-valuemin={RIGHT_SIDEBAR_MIN_WIDTH}
-          aria-valuemax={RIGHT_SIDEBAR_MAX_WIDTH}
-          aria-valuenow={rightWidth}
-          tabIndex={0}
-          onPointerDown={handleResizerPointerDown}
-          onDoubleClick={() => store.setRightSidebarWidth?.(RIGHT_SIDEBAR_DEFAULT_WIDTH)}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowLeft') { e.preventDefault(); store.setRightSidebarWidth?.(rightWidth + 16); }
-            else if (e.key === 'ArrowRight') { e.preventDefault(); store.setRightSidebarWidth?.(rightWidth - 16); }
-          }}
-        />
-      ) : null}
-
       <aside
         ref={asideRef}
         id="osmat-context-sidebar"
@@ -282,6 +263,25 @@ export function OsmatContextSidebar({
         style={dockedStyle}
         aria-label={t.auxTitle}
       >
+        {dockedResizable ? (
+          <div
+            className="context-sidebar-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={isEn ? 'Resize context sidebar' : '调整右侧栏宽度'}
+            aria-valuemin={RIGHT_SIDEBAR_MIN_WIDTH}
+            aria-valuemax={RIGHT_SIDEBAR_MAX_WIDTH}
+            aria-valuenow={rightWidth}
+            tabIndex={0}
+            onPointerDown={handleResizerPointerDown}
+            onDoubleClick={() => store.setRightSidebarWidth?.(RIGHT_SIDEBAR_DEFAULT_WIDTH)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') { e.preventDefault(); store.setRightSidebarWidth?.(rightWidth + 16); }
+              else if (e.key === 'ArrowRight') { e.preventDefault(); store.setRightSidebarWidth?.(rightWidth - 16); }
+            }}
+          />
+        ) : null}
+
         {isMobile ? (
           <div className="ctx-sheet-handle-bar" {...dragBind}>
             <span className="ht-sheet-handle" aria-hidden="true" />

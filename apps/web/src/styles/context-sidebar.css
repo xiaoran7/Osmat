@@ -162,15 +162,15 @@
 
 /* Right Context Sidebar — Docked Resizable Panel Inside Bottom-Right Workspace DOM */
 .context-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
   width: 6px;
-  margin-inline: -3px;
-  flex-shrink: 0;
-  height: 100%;
   cursor: col-resize;
   z-index: 44;
   background: transparent;
   touch-action: none;
-  position: relative;
   transition: background-color 0.15s ease;
 }
 .context-sidebar-resizer::after {
@@ -194,6 +194,7 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
 }
 
 .osmat-context-sidebar {
+  position: relative;
   width: var(--ctx-sidebar-width, 356px);
   min-width: 280px;
   max-width: 580px;

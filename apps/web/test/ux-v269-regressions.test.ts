@@ -18,6 +18,8 @@ import {
   splitMarkdownBlocks,
   stepStreamingMarkdownCache,
 } from '../src/components/MarkdownView';
+import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
+import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { buildTimelineBlocks, ToolGroupCard } from '../src/components/TimelineToolGroupCard';
 import { I18nProvider } from '../src/i18n/messages';
@@ -472,5 +474,88 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
 
     // Reply notifications default ON for WeChat-style heads-up alerts
     expect(DEFAULT_UI_PREFS.notifications.notifyReplies).toBe(true);
+  });
+
+  it('contains both sidebar resizer separators inside their <aside> landmarks with localized aria-labels', () => {
+    const sidebarStore = {
+      drawerOpen: false,
+      sidebarCollapsed: false,
+      sidebarWidth: 280,
+      rightSidebarOpen: true,
+      rightSidebarTab: 'overview',
+      rightSidebarWidth: 356,
+      connectionMode: 'direct-local',
+      magpieConnected: true,
+      pendingApproval: null,
+      activeSession: null,
+      sessions: [],
+      sessionSearchQuery: '',
+      sessionFilter: 'active',
+      streamingRun: null,
+      checkpoints: [],
+      selectedWorkspacePath: '',
+      skills: [],
+      memory: { memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '' },
+      hostCapabilities: { platform: 'windows', workspaceRoot: 'D:/DemoSpace' },
+      setSessionSearchQuery: () => {},
+      setSessionFilter: () => {},
+      setSidebarWidth: () => {},
+      toggleSidebarCollapsed: () => {},
+      setDrawerOpen: () => {},
+      setCommandPaletteOpen: () => {},
+      setSettingsOpen: () => {},
+      setRightSidebarOpen: () => {},
+      setRightSidebarTab: () => {},
+      setRightSidebarWidth: () => {},
+      openWelcome: () => {},
+      selectSession: () => {},
+      refreshBootstrap: async () => {},
+    } as unknown as OsmatProductStore;
+
+    const sidebarHub = {
+      configured: false,
+      streamState: 'idle',
+      runners: [],
+      onlineRunners: [],
+      sessions: [],
+      activeTarget: null,
+      pendingApprovals: [],
+      pendingCountForSession: () => 0,
+      clearRemoteTarget: () => {},
+      refreshSnapshot: async () => {},
+    } as unknown as AgentHubGlobalStore;
+
+    for (const [locale, expectedLeftLabel, expectedRightLabel] of [
+      ['en', 'Resize sidebar', 'Resize context sidebar'],
+      ['zh', '调整侧栏宽度', '调整右侧栏宽度'],
+    ] as const) {
+      const leftHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(OsmatRemoteSidebar, { store: sidebarStore, agentHub: sidebarHub, isMobile: false }),
+        ),
+      );
+      const leftAside = /<aside\b[^>]*id="osmat-remote-sidebar"[^>]*>([\s\S]*?)<\/aside>/.exec(leftHtml);
+      expect(leftAside).not.toBeNull();
+      expect(leftAside![1]).toContain('role="separator"');
+      expect(leftAside![1]).toContain('remote-sidebar-resizer');
+      expect(leftAside![1]).toContain(`aria-label="${expectedLeftLabel}"`);
+      expect(leftHtml.replace(leftAside![0], '')).not.toContain('role="separator"');
+
+      const rightHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(OsmatContextSidebar, { store: sidebarStore, isMobile: false, isOverlay: false }),
+        ),
+      );
+      const rightAside = /<aside\b[^>]*id="osmat-context-sidebar"[^>]*>([\s\S]*?)<\/aside>/.exec(rightHtml);
+      expect(rightAside).not.toBeNull();
+      expect(rightAside![1]).toContain('role="separator"');
+      expect(rightAside![1]).toContain('context-sidebar-resizer');
+      expect(rightAside![1]).toContain(`aria-label="${expectedRightLabel}"`);
+      expect(rightHtml.replace(rightAside![0], '')).not.toContain('role="separator"');
+    }
   });
 });

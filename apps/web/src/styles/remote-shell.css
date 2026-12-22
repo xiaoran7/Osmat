@@ -22,6 +22,7 @@
 }
 
 .remote-sidebar {
+  position: relative;
   width: 280px;
   flex-shrink: 0;
   height: 100%;
@@ -53,10 +54,11 @@ body.is-resizing-sidebar .remote-sidebar { transition: none; }
 }
 
 .remote-sidebar-resizer {
-  width: 4px;
-  margin-inline: -2px;
-  flex-shrink: 0;
-  height: 100%;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 6px;
   cursor: col-resize;
   z-index: 25;
   background: transparent;
@@ -93,7 +95,7 @@ body.is-resizing-sidebar .remote-sidebar-resizer { background: var(--cds-clay); 
 .remote-sidebar-search-input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13px; color: var(--remote-ink); }
 .remote-sidebar-search-input::placeholder { color: var(--remote-muted); }
 .remote-search-clear {
-  display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+  display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; flex-shrink: 0;
   padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--remote-muted); cursor: pointer;
 }
 .remote-search-clear:hover { background: var(--remote-hover); color: var(--remote-ink); }

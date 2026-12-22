@@ -118,23 +118,23 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
             </button>
           </div>
         </div>
+        {!isMobile && !hidden ? (
+          <div role="separator" tabIndex={0} aria-orientation="vertical"
+            aria-label={locale === 'en' ? 'Resize sidebar' : '调整侧栏宽度'} aria-valuemin={248} aria-valuemax={400}
+            aria-valuenow={store.sidebarWidth} className="remote-sidebar-resizer"
+            title={locale === 'en' ? 'Drag to resize, double-click to reset' : '拖动调整宽度，双击恢复默认宽度'}
+            onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}
+            onPointerMove={resize}
+            onPointerUp={event => store.setSidebarWidth(clampWidth(event.clientX / getActiveCssZoom()))}
+            onPointerCancel={() => { if (sidebar.current) Object.assign(sidebar.current.style, { width: `${width}px`, minWidth: `${width}px`, maxWidth: `${width}px` }); }}
+            onDoubleClick={() => store.setSidebarWidth(280)}
+            onKeyDown={event => {
+              if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+              event.preventDefault();
+              store.setSidebarWidth(clampWidth(width + (event.key === 'ArrowLeft' ? -16 : 16)));
+            }} />
+        ) : null}
       </aside>
-      {!isMobile && !hidden ? (
-        <div role="separator" tabIndex={0} aria-orientation="vertical"
-          aria-label={locale === 'en' ? 'Resize sidebar' : '调整侧栏宽度'} aria-valuemin={248} aria-valuemax={400}
-          aria-valuenow={store.sidebarWidth} className="remote-sidebar-resizer"
-          title={locale === 'en' ? 'Drag to resize, double-click to reset' : '拖动调整宽度，双击恢复默认宽度'}
-          onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}
-          onPointerMove={resize}
-          onPointerUp={event => store.setSidebarWidth(clampWidth(event.clientX / getActiveCssZoom()))}
-          onPointerCancel={() => { if (sidebar.current) Object.assign(sidebar.current.style, { width: `${width}px`, minWidth: `${width}px`, maxWidth: `${width}px` }); }}
-          onDoubleClick={() => store.setSidebarWidth(280)}
-          onKeyDown={event => {
-            if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-            event.preventDefault();
-            store.setSidebarWidth(clampWidth(width + (event.key === 'ArrowLeft' ? -16 : 16)));
-          }} />
-      ) : null}
     </>
   );
 });

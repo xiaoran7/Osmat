@@ -490,7 +490,7 @@
   border: 1px solid color-mix(in oklab, var(--cds-clay) 28%, var(--remote-line));
   background: color-mix(in oklab, var(--cds-clay-soft) 55%, var(--remote-surface));
 }
-.ah-sb-batch-link { border: 0; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500; padding: 2px 4px; cursor: pointer; }
+.ah-sb-batch-link { display: inline-flex; align-items: center; min-width: 24px; min-height: 24px; border: 0; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500; padding: 2px 4px; cursor: pointer; }
 .ah-sb-batch-link:hover { color: var(--remote-ink); }
 .ah-sb-batch-apply {
   height: 26px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--cds-clay); color: #ffffff;
