@@ -175,7 +175,12 @@ function isHttpUrl(value: string): boolean {
   if (!trimmed || /\s|[<>"'`]/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }
@@ -248,7 +253,11 @@ export function parseAndPruneDiyJsonc(
     if (typeof val === 'string' && isHttpUrl(val)) {
       profile.selfHostedSiteUrl = val.trim();
     } else {
-      pruneLeaf(diagnostics, 'selfHostedSiteUrl', 'Expected an http:// or https:// URL.');
+      pruneLeaf(
+        diagnostics,
+        'selfHostedSiteUrl',
+        'Expected an http:// or https:// URL without embedded credentials.',
+      );
     }
   }
 
@@ -275,7 +284,11 @@ export function parseAndPruneDiyJsonc(
     if (typeof val === 'string' && (val.trim() === '' || isHttpUrl(val))) {
       profile.liveApiEndpoint = val.trim();
     } else {
-      pruneLeaf(diagnostics, 'liveApiEndpoint', 'Expected empty string or valid http(s) endpoint.');
+      pruneLeaf(
+        diagnostics,
+        'liveApiEndpoint',
+        'Expected empty string or valid http(s) endpoint without embedded credentials.',
+      );
     }
   }
 
@@ -318,17 +331,33 @@ export function parseAndPruneDiyJsonc(
   if ('tierOverrides' in record) {
     const rawOverrides = record.tierOverrides;
     if (rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)) {
-      const nextOverrides: Record<string, ModelCapabilityTier> = {};
-      for (const [modelId, tierVal] of Object.entries(rawOverrides as Record<string, unknown>)) {
-        const cleanId = modelId.trim();
-        const isProtoKey = cleanId === '__proto__' || cleanId === 'constructor' || cleanId === 'prototype';
-        if (cleanId && !isProtoKey && typeof tierVal === 'string' && VALID_TIERS.has(tierVal as ModelCapabilityTier)) {
-          nextOverrides[cleanId] = tierVal as ModelCapabilityTier;
-        } else {
-          pruneLeaf(diagnostics, `tierOverrides.${modelId}`, `Invalid tier override "${String(tierVal)}".`);
+      const entries = Object.entries(rawOverrides as Record<string, unknown>);
+      if (entries.length === 0) {
+        profile.tierOverrides = {};
+      } else {
+        const nextOverrides: Record<string, ModelCapabilityTier> = {};
+        for (const [modelId, tierVal] of entries) {
+          const cleanId = modelId.trim();
+          const isProtoKey = cleanId === '__proto__' || cleanId === 'constructor' || cleanId === 'prototype';
+          if (cleanId && !isProtoKey && typeof tierVal === 'string' && VALID_TIERS.has(tierVal as ModelCapabilityTier)) {
+            nextOverrides[cleanId] = tierVal as ModelCapabilityTier;
+          } else {
+            pruneLeaf(diagnostics, `tierOverrides.${modelId}`, `Invalid tier override "${String(tierVal)}".`);
+            if (
+              cleanId &&
+              !isProtoKey &&
+              !Object.prototype.hasOwnProperty.call(nextOverrides, cleanId) &&
+              Object.prototype.hasOwnProperty.call(profile.tierOverrides, cleanId)
+            ) {
+              const existingTier = profile.tierOverrides[cleanId];
+              if (existingTier) nextOverrides[cleanId] = existingTier;
+            }
+          }
+        }
+        if (Object.keys(nextOverrides).length > 0) {
+          profile.tierOverrides = nextOverrides;
         }
       }
-      profile.tierOverrides = nextOverrides;
     } else {
       pruneLeaf(diagnostics, 'tierOverrides', 'Expected object map of modelId -> tier.');
     }
@@ -345,7 +374,9 @@ export function parseAndPruneDiyJsonc(
           pruneLeaf(diagnostics, `forcedGuards[${idx}]`, `Unknown guardrail "${String(item)}".`);
         }
       });
-      profile.forcedGuards = validGuards;
+      if (rawGuards.length === 0 || validGuards.length > 0) {
+        profile.forcedGuards = validGuards;
+      }
     } else {
       pruneLeaf(diagnostics, 'forcedGuards', 'Expected array of GuardrailId.');
     }
@@ -362,7 +393,9 @@ export function parseAndPruneDiyJsonc(
           pruneLeaf(diagnostics, `enabledPlugins[${idx}]`, `Invalid plugin id "${String(item)}".`);
         }
       });
-      profile.enabledPlugins = validPlugins;
+      if (rawPlugins.length === 0 || validPlugins.length > 0) {
+        profile.enabledPlugins = validPlugins;
+      }
     } else {
       pruneLeaf(diagnostics, 'enabledPlugins', 'Expected array of plugin IDs.');
     }

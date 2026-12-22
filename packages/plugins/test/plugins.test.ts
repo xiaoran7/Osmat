@@ -171,4 +171,101 @@ describe('@osmat/plugins', () => {
     expect(protoPruned.profile.tierOverrides['model-a']).toBe('workhorse');
     expect(Object.prototype.hasOwnProperty.call(protoPruned.profile.tierOverrides, '__proto__')).toBe(false);
   });
+
+  it('preserves base profile collections when all incoming leaves are pruned, while honoring explicit empty overrides', () => {
+    const baseProfile = {
+      ...DEFAULT_DIY_PROFILE,
+      tierOverrides: { 'gpt-5.4': 'frontier' as const },
+    };
+
+    const badGuards = parseAndPruneDiyJsonc('{"forcedGuards": ["nonexistent-guard"]}', baseProfile);
+    expect(badGuards.profile.forcedGuards).toEqual(baseProfile.forcedGuards);
+    expect(badGuards.diagnostics).toEqual([
+      expect.objectContaining({ path: 'forcedGuards[0]', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const badPlugins = parseAndPruneDiyJsonc('{"enabledPlugins": ["INVALID PLUGIN!"]}', baseProfile);
+    expect(badPlugins.profile.enabledPlugins).toEqual(baseProfile.enabledPlugins);
+    expect(badPlugins.diagnostics).toEqual([
+      expect.objectContaining({ path: 'enabledPlugins[0]', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const badSameKeyTier = parseAndPruneDiyJsonc('{"tierOverrides": {"gpt-5.4": "bogus-tier"}}', baseProfile);
+    expect(badSameKeyTier.profile.tierOverrides).toEqual({ 'gpt-5.4': 'frontier' });
+    expect(badSameKeyTier.diagnostics).toEqual([
+      expect.objectContaining({ path: 'tierOverrides.gpt-5.4', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const badOtherKeyTier = parseAndPruneDiyJsonc('{"tierOverrides": {"other-model": "bogus-tier"}}', baseProfile);
+    expect(badOtherKeyTier.profile.tierOverrides).toEqual({ 'gpt-5.4': 'frontier' });
+    expect(badOtherKeyTier.diagnostics).toEqual([
+      expect.objectContaining({ path: 'tierOverrides.other-model', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const explicitEmpty = parseAndPruneDiyJsonc(
+      '{"forcedGuards": [], "enabledPlugins": [], "tierOverrides": {}}',
+      baseProfile,
+    );
+    expect(explicitEmpty.profile.forcedGuards).toEqual([]);
+    expect(explicitEmpty.profile.enabledPlugins).toEqual([]);
+    expect(explicitEmpty.profile.tierOverrides).toEqual({});
+    expect(explicitEmpty.diagnostics).toEqual([]);
+
+    const mixed = parseAndPruneDiyJsonc(
+      JSON.stringify({
+        forcedGuards: ['read-before-write-lock', 'bad-guard'],
+        enabledPlugins: ['magpie', 'BAD!'],
+        tierOverrides: {
+          'gpt-5.4': 'bogus-tier',
+          'local/qwen3-8b-termux': 'workhorse',
+        },
+      }),
+      baseProfile,
+    );
+    expect(mixed.profile.forcedGuards).toEqual(['read-before-write-lock']);
+    expect(mixed.profile.enabledPlugins).toEqual(['magpie']);
+    expect(mixed.profile.tierOverrides).toEqual({
+      'gpt-5.4': 'frontier',
+      'local/qwen3-8b-termux': 'workhorse',
+    });
+    expect(mixed.diagnostics.map((d) => d.path)).toEqual([
+      'tierOverrides.gpt-5.4',
+      'forcedGuards[1]',
+      'enabledPlugins[1]',
+    ]);
+  });
+
+  it('rejects URLs with embedded credentials in liveApiEndpoint and selfHostedSiteUrl', () => {
+    const baseProfile = {
+      ...DEFAULT_DIY_PROFILE,
+      selfHostedSiteUrl: 'https://hub.example.com',
+      liveApiEndpoint: 'https://api.example.com/v1',
+    };
+
+    const credentialedUrls = [
+      'https://user:secret@api.example.com/v1',
+      'https://user@api.example.com/v1',
+      'https://:secret@api.example.com/v1',
+    ];
+
+    for (const badUrl of credentialedUrls) {
+      const liveRes = parseAndPruneDiyJsonc(JSON.stringify({ liveApiEndpoint: badUrl }), baseProfile);
+      expect(liveRes.profile.liveApiEndpoint).toBe(baseProfile.liveApiEndpoint);
+      expect(liveRes.diagnostics).toHaveLength(1);
+      expect(liveRes.diagnostics[0]).toMatchObject({
+        path: 'liveApiEndpoint',
+        action: 'pruned_invalid_leaf',
+      });
+      expect(liveRes.diagnostics[0]?.message).toContain('embedded credentials');
+
+      const siteRes = parseAndPruneDiyJsonc(JSON.stringify({ selfHostedSiteUrl: badUrl }), baseProfile);
+      expect(siteRes.profile.selfHostedSiteUrl).toBe(baseProfile.selfHostedSiteUrl);
+      expect(siteRes.diagnostics).toHaveLength(1);
+      expect(siteRes.diagnostics[0]).toMatchObject({
+        path: 'selfHostedSiteUrl',
+        action: 'pruned_invalid_leaf',
+      });
+      expect(siteRes.diagnostics[0]?.message).toContain('embedded credentials');
+    }
+  });
 });
