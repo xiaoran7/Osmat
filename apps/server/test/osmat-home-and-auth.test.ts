@@ -1,9 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient, validateAgentHubBaseUrl } from '../src/agenthub-client.js';
 import { createOsmatServer, ProductStore } from '../src/index.js';
+import { buildOsmatHomeLayout, readOsmatConfigOverrides, readOsmatConfigOverridesWithDiagnostics } from '../src/osmat-home.js';
+import { loadPersistedSessions, safeFileSlug } from '../src/product-store-io.js';
 import { resolveEffectiveUpstreamBase } from '../src/routes-v2.js';
 
 describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardening', () => {
@@ -360,5 +362,235 @@ describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardeni
     });
     expect(probeRes.status).toBe(200);
     expect(seenHeaders[0]?.authorization).toBe('Bearer sk-real-secret-9988');
+  });
+
+  it('handles missing, malformed, and non-object config.json with clear diagnostics and without crashing or overwriting user files', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-config-diag-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    // 1. Missing config.json -> null with zero diagnostics and no console.warn
+    const missingLayout = buildOsmatHomeLayout(join(tmpRoot, 'missing'));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    const missingResult = readOsmatConfigOverridesWithDiagnostics(missingLayout);
+    expect(missingResult).toEqual({ overrides: null, diagnostics: [] });
+    expect(readOsmatConfigOverrides(missingLayout)).toBeNull();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // 2. Malformed JSON -> file-level diagnostic, startup succeeds, file is not overwritten
+    const malformedDir = join(tmpRoot, 'malformed');
+    mkdirSync(malformedDir, { recursive: true });
+    const malformedRaw = '{ "defaultModelId": "broken"';
+    writeFileSync(join(malformedDir, 'config.json'), malformedRaw, 'utf8');
+
+    const malformedResult = readOsmatConfigOverridesWithDiagnostics(buildOsmatHomeLayout(malformedDir));
+    expect(malformedResult.overrides).toBeNull();
+    expect(malformedResult.diagnostics).toHaveLength(1);
+    expect(malformedResult.diagnostics[0]?.code).toBe('CONFIG_INVALID_JSON');
+
+    warnSpy.mockClear();
+    const store = new ProductStore({ dataDir: malformedDir });
+    cleanups.push(() => store.close());
+    expect(readFileSync(join(malformedDir, 'config.json'), 'utf8')).toBe(malformedRaw);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Non-object JSON root -> file-level diagnostic
+    const arrayDir = join(tmpRoot, 'array-root');
+    mkdirSync(arrayDir, { recursive: true });
+    writeFileSync(join(arrayDir, 'config.json'), '["not-an-object"]', 'utf8');
+    const arrayResult = readOsmatConfigOverridesWithDiagnostics(buildOsmatHomeLayout(arrayDir));
+    expect(arrayResult.overrides).toBeNull();
+    expect(arrayResult.diagnostics).toHaveLength(1);
+    expect(arrayResult.diagnostics[0]?.code).toBe('CONFIG_INVALID_ROOT');
+  });
+
+  it('validates config.json fields individually, preserves valid siblings, allows empty URLs, and never leaks embedded credentials', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-config-fields-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    // Single invalid field + valid sibling fields
+    const singleErrDir = join(tmpRoot, 'single-err');
+    mkdirSync(singleErrDir, { recursive: true });
+    writeFileSync(
+      join(singleErrDir, 'config.json'),
+      JSON.stringify({
+        defaultModelId: 'openai/gpt-5.4',
+        defaultHarnessMode: 'omo-guarded',
+        defaultExecutionPlane: 'cloud-hub',
+        upstreamBaseUrl: 'javascript:alert(1)',
+        agentHubBaseUrl: 'https://hub.example.com',
+      }),
+      'utf8',
+    );
+    const singleResult = readOsmatConfigOverridesWithDiagnostics(buildOsmatHomeLayout(singleErrDir));
+    expect(singleResult.overrides).toEqual({
+      defaultModelId: 'openai/gpt-5.4',
+      defaultHarnessMode: 'omo-guarded',
+      defaultExecutionPlane: 'cloud-hub',
+      agentHubBaseUrl: 'https://hub.example.com',
+    });
+    expect(singleResult.diagnostics).toHaveLength(1);
+    expect(singleResult.diagnostics[0]).toMatchObject({ field: 'upstreamBaseUrl', code: 'INVALID_URL_SCHEME' });
+
+    // Embedded credentials, control chars, invalid enums & non-string modelId -> omit only invalid fields and never log secret
+    const multiErrDir = join(tmpRoot, 'multi-err');
+    mkdirSync(multiErrDir, { recursive: true });
+    writeFileSync(
+      join(multiErrDir, 'config.json'),
+      JSON.stringify({
+        defaultModelId: 'bad\nmodel',
+        defaultHarnessMode: 'unknown-mode',
+        defaultExecutionPlane: 'unknown-plane',
+        upstreamBaseUrl: 'https://api.example.com\r\nX-Inject: 1',
+        agentHubBaseUrl: 'https://alice:top-secret-password@hub.example.com',
+      }),
+      'utf8',
+    );
+    const multiLayout = buildOsmatHomeLayout(multiErrDir);
+    const multiResult = readOsmatConfigOverridesWithDiagnostics(multiLayout);
+    expect(multiResult.overrides).toEqual({});
+    expect(multiResult.diagnostics.map((d) => [d.field, d.code])).toEqual([
+      ['defaultModelId', 'INVALID_MODEL_ID'],
+      ['defaultHarnessMode', 'INVALID_HARNESS_MODE'],
+      ['defaultExecutionPlane', 'INVALID_EXECUTION_PLANE'],
+      ['upstreamBaseUrl', 'INVALID_URL_CONTROL_CHARS'],
+      ['agentHubBaseUrl', 'INVALID_URL_CREDENTIALS'],
+    ]);
+
+    warnSpy.mockClear();
+    const overrides = readOsmatConfigOverrides(multiLayout);
+    expect(overrides).toEqual({});
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warningMsg = String(warnSpy.mock.calls[0]?.[0] ?? '');
+    expect(warningMsg).not.toContain('top-secret-password');
+    expect(warningMsg).toContain('INVALID_URL_CREDENTIALS');
+
+    // Empty strings for URLs remain valid with zero diagnostics
+    const emptyUrlDir = join(tmpRoot, 'empty-urls');
+    mkdirSync(emptyUrlDir, { recursive: true });
+    writeFileSync(
+      join(emptyUrlDir, 'config.json'),
+      JSON.stringify({
+        defaultModelId: 'anthropic/claude-sonnet-4-5',
+        upstreamBaseUrl: '',
+        agentHubBaseUrl: '   ',
+      }),
+      'utf8',
+    );
+    const emptyUrlResult = readOsmatConfigOverridesWithDiagnostics(buildOsmatHomeLayout(emptyUrlDir));
+    expect(emptyUrlResult.diagnostics).toEqual([]);
+    expect(emptyUrlResult.overrides).toEqual({
+      defaultModelId: 'anthropic/claude-sonnet-4-5',
+      upstreamBaseUrl: '',
+      agentHubBaseUrl: '',
+    });
+  });
+
+  it('preserves legacy product-settings.json precedence over config.json overrides', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-legacy-settings-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    writeFileSync(
+      join(tmpRoot, 'product-settings.json'),
+      JSON.stringify({
+        defaultModelId: 'legacy/model-v1',
+        defaultHarnessMode: 'omo-dag',
+        upstreamBaseUrl: 'https://legacy.example.com',
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(tmpRoot, 'config.json'),
+      JSON.stringify({
+        defaultModelId: 'config/model-v2',
+        defaultHarnessMode: 'pi-sovereign',
+        upstreamBaseUrl: 'https://config.example.com',
+      }),
+      'utf8',
+    );
+
+    const store = new ProductStore({ dataDir: tmpRoot });
+    cleanups.push(() => store.close());
+    const pub = store.getPublicSettings();
+    expect(pub.defaultModelId).toBe('legacy/model-v1');
+    expect(pub.defaultHarnessMode).toBe('omo-dag');
+    expect(pub.upstreamBaseUrl).toBe('https://legacy.example.com');
+  });
+
+  it('backs up corrupt or non-array legacy product-sessions.json to 0o600 .bak while migrating valid legacy arrays', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-legacy-sessions-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    // 1. Malformed JSON in legacy product-sessions.json is backed up and preserved across full ProductStore SQLite startup
+    const corruptDir = join(tmpRoot, 'corrupt-sqlite');
+    mkdirSync(corruptDir, { recursive: true });
+    const corruptPayload = '[{"sessionId":"sess_lost"';
+    writeFileSync(join(corruptDir, 'product-sessions.json'), corruptPayload, 'utf8');
+
+    const store = new ProductStore({ dataDir: corruptDir });
+    cleanups.push(() => store.close());
+
+    expect(existsSync(join(corruptDir, 'product-sessions.json'))).toBe(false);
+    const corruptBackups = readdirSync(corruptDir).filter(
+      (f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'),
+    );
+    expect(corruptBackups).toHaveLength(1);
+    const backupFile = join(corruptDir, corruptBackups[0]!);
+    expect(readFileSync(backupFile, 'utf8')).toBe(corruptPayload);
+    if (process.platform !== 'win32') {
+      expect(statSync(backupFile).mode & 0o777).toBe(0o600);
+    }
+    expect(warnSpy.mock.calls.some((args) => String(args[0]).includes(backupFile))).toBe(true);
+
+    // 2. Non-array JSON in legacy product-sessions.json is also backed up instead of deleted
+    const nonArrayDir = join(tmpRoot, 'non-array');
+    mkdirSync(nonArrayDir, { recursive: true });
+    const nonArrayPayload = '{"sessions":[]}';
+    writeFileSync(join(nonArrayDir, 'product-sessions.json'), nonArrayPayload, 'utf8');
+    warnSpy.mockClear();
+
+    expect(loadPersistedSessions(nonArrayDir)).toEqual([]);
+    expect(existsSync(join(nonArrayDir, 'product-sessions.json'))).toBe(false);
+    const nonArrayBackups = readdirSync(nonArrayDir).filter(
+      (f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'),
+    );
+    expect(nonArrayBackups).toHaveLength(1);
+    expect(readFileSync(join(nonArrayDir, nonArrayBackups[0]!), 'utf8')).toBe(nonArrayPayload);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Valid legacy array still migrates to sessions/<slug>.json and removes product-sessions.json with no .bak
+    const validDir = join(tmpRoot, 'valid-legacy');
+    mkdirSync(validDir, { recursive: true });
+    const validSession = {
+      sessionId: 'sess_legacy_001',
+      title: 'Legacy Session',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'ws',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'pi-sovereign',
+      executionPlane: 'hybrid-auto',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      entries: [],
+      todos: [],
+    };
+    writeFileSync(join(validDir, 'product-sessions.json'), JSON.stringify([validSession]), 'utf8');
+    warnSpy.mockClear();
+
+    const migrated = loadPersistedSessions(validDir);
+    expect(migrated).toHaveLength(1);
+    expect(migrated[0]?.sessionId).toBe('sess_legacy_001');
+    expect(existsSync(join(validDir, 'product-sessions.json'))).toBe(false);
+    expect(existsSync(join(validDir, 'sessions', `${safeFileSlug('sess_legacy_001')}.json`))).toBe(true);
+    expect(readdirSync(validDir).filter((f) => f.endsWith('.bak'))).toHaveLength(0);
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 });

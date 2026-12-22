@@ -86,21 +86,150 @@ export function buildOsmatHomeLayout(rootDir: string): OsmatHomeLayout {
   };
 }
 
-export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<ProductSettings> | null {
-  if (!existsSync(layout.configFile)) return null;
-  const raw = readJsonFileSafe<Record<string, unknown>>(layout.configFile);
-  if (!raw || typeof raw !== 'object') return null;
+export interface OsmatConfigDiagnostic {
+  field?: string;
+  code: string;
+  message: string;
+}
+
+export interface OsmatConfigOverridesResult {
+  overrides: Partial<ProductSettings> | null;
+  diagnostics: OsmatConfigDiagnostic[];
+}
+
+const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+function validateConfigBaseUrl(
+  field: 'upstreamBaseUrl' | 'agentHubBaseUrl',
+  value: unknown,
+  diagnostics: OsmatConfigDiagnostic[],
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    diagnostics.push({ field, code: 'INVALID_URL_TYPE', message: `${field} must be a string` });
+    return undefined;
+  }
+  if (ASCII_CONTROL_CHAR_RE.test(value)) {
+    diagnostics.push({
+      field,
+      code: 'INVALID_URL_CONTROL_CHARS',
+      message: `${field} must not contain ASCII control characters`,
+    });
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    diagnostics.push({ field, code: 'INVALID_URL', message: `${field} must be a valid http(s) URL` });
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    diagnostics.push({
+      field,
+      code: 'INVALID_URL_SCHEME',
+      message: `${field} must use http: or https: scheme`,
+    });
+    return undefined;
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    diagnostics.push({
+      field,
+      code: 'INVALID_URL_CREDENTIALS',
+      message: `${field} must not contain embedded credentials`,
+    });
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function readOsmatConfigOverridesWithDiagnostics(layout: OsmatHomeLayout): OsmatConfigOverridesResult {
+  if (!existsSync(layout.configFile)) {
+    return { overrides: null, diagnostics: [] };
+  }
+  const diagnostics: OsmatConfigDiagnostic[] = [];
+  let rawText: string;
+  try {
+    rawText = readFileSync(layout.configFile, 'utf8').trim();
+  } catch {
+    diagnostics.push({ code: 'CONFIG_READ_ERROR', message: 'Failed to read config.json' });
+    return { overrides: null, diagnostics };
+  }
+  if (!rawText) {
+    diagnostics.push({ code: 'CONFIG_INVALID_JSON', message: 'config.json is empty or malformed JSON' });
+    return { overrides: null, diagnostics };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    diagnostics.push({ code: 'CONFIG_INVALID_JSON', message: 'Failed to parse config.json as JSON' });
+    return { overrides: null, diagnostics };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    diagnostics.push({ code: 'CONFIG_INVALID_ROOT', message: 'Expected config.json root to be a JSON object' });
+    return { overrides: null, diagnostics };
+  }
+
+  const raw = parsed as Record<string, unknown>;
   const out: Partial<ProductSettings> = {};
-  if (typeof raw.defaultModelId === 'string') out.defaultModelId = raw.defaultModelId.trim();
-  if (typeof raw.defaultHarnessMode === 'string' && VALID_MODES.has(raw.defaultHarnessMode as HarnessMode)) {
-    out.defaultHarnessMode = raw.defaultHarnessMode as HarnessMode;
+
+  if (raw.defaultModelId !== undefined) {
+    if (typeof raw.defaultModelId === 'string' && !ASCII_CONTROL_CHAR_RE.test(raw.defaultModelId)) {
+      out.defaultModelId = raw.defaultModelId.trim();
+    } else {
+      diagnostics.push({
+        field: 'defaultModelId',
+        code: 'INVALID_MODEL_ID',
+        message: 'defaultModelId must be a string without ASCII control characters',
+      });
+    }
   }
-  if (typeof raw.defaultExecutionPlane === 'string' && VALID_PLANES.has(raw.defaultExecutionPlane as ExecutionPlane)) {
-    out.defaultExecutionPlane = raw.defaultExecutionPlane as ExecutionPlane;
+
+  if (raw.defaultHarnessMode !== undefined) {
+    if (typeof raw.defaultHarnessMode === 'string' && VALID_MODES.has(raw.defaultHarnessMode as HarnessMode)) {
+      out.defaultHarnessMode = raw.defaultHarnessMode as HarnessMode;
+    } else {
+      diagnostics.push({
+        field: 'defaultHarnessMode',
+        code: 'INVALID_HARNESS_MODE',
+        message: `defaultHarnessMode must be one of: ${Array.from(VALID_MODES).join(', ')}`,
+      });
+    }
   }
-  if (typeof raw.upstreamBaseUrl === 'string') out.upstreamBaseUrl = raw.upstreamBaseUrl.trim();
-  if (typeof raw.agentHubBaseUrl === 'string') out.agentHubBaseUrl = raw.agentHubBaseUrl.trim();
-  return out;
+
+  if (raw.defaultExecutionPlane !== undefined) {
+    if (typeof raw.defaultExecutionPlane === 'string' && VALID_PLANES.has(raw.defaultExecutionPlane as ExecutionPlane)) {
+      out.defaultExecutionPlane = raw.defaultExecutionPlane as ExecutionPlane;
+    } else {
+      diagnostics.push({
+        field: 'defaultExecutionPlane',
+        code: 'INVALID_EXECUTION_PLANE',
+        message: `defaultExecutionPlane must be one of: ${Array.from(VALID_PLANES).join(', ')}`,
+      });
+    }
+  }
+
+  const upstreamBaseUrl = validateConfigBaseUrl('upstreamBaseUrl', raw.upstreamBaseUrl, diagnostics);
+  if (upstreamBaseUrl !== undefined) out.upstreamBaseUrl = upstreamBaseUrl;
+
+  const agentHubBaseUrl = validateConfigBaseUrl('agentHubBaseUrl', raw.agentHubBaseUrl, diagnostics);
+  if (agentHubBaseUrl !== undefined) out.agentHubBaseUrl = agentHubBaseUrl;
+
+  return { overrides: out, diagnostics };
+}
+
+export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<ProductSettings> | null {
+  const { overrides, diagnostics } = readOsmatConfigOverridesWithDiagnostics(layout);
+  if (diagnostics.length > 0) {
+    const summary = diagnostics
+      .map((d) => (d.field ? `${d.field} (${d.code}): ${d.message}` : `${d.code}: ${d.message}`))
+      .join('; ');
+    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): ${summary}`);
+  }
+  return overrides;
 }
 
 export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSettings): void {
