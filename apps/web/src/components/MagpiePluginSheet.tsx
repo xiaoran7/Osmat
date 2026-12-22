@@ -18,6 +18,15 @@ export interface MagpiePluginSheetProps {
   onOpenTelemetry: () => void;
 }
 
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function MagpiePluginSheet({
   open,
   inline = false,
@@ -33,61 +42,95 @@ export function MagpiePluginSheet({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [pinnedAccount, setPinnedAccount] = useState(config.pinnedAccount);
   const [probing, setProbing] = useState(false);
-  const probingRef = useRef(false);
   const [probeResult, setProbeResult] = useState<MagpieProbeOutcome | null>(null);
+  const dirtyRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const probeSeqRef = useRef(0);
+  const probeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open) {
+      dirtyRef.current = false;
+      probeSeqRef.current += 1;
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+      setProbing(false);
+      return;
+    }
+    if (!justOpened && dirtyRef.current) return;
     setEnabled(config.enabled);
     setReusePrimary(config.reusePrimaryEndpoint);
     setBaseUrl(config.baseUrl);
     setApiKeyDraft('');
     setPinnedAccount(config.pinnedAccount);
-    setProbeResult(null);
+    if (justOpened) setProbeResult(null);
   }, [open, config]);
+
+  useEffect(() => () => {
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+  }, []);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    const trimmedBaseUrl = baseUrl.trim();
+    if (enabled && !reusePrimary && (!trimmedBaseUrl || !isValidHttpUrl(trimmedBaseUrl))) {
+      onToast('请输入有效的 http:// 或 https:// Magpie 网关地址');
+      return;
+    }
     const ok = await magpiePlugin.saveConfig({
       enabled,
       reusePrimaryEndpoint: reusePrimary,
-      baseUrl: reusePrimary ? '' : baseUrl.trim(),
+      baseUrl: reusePrimary ? '' : trimmedBaseUrl,
       ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
       pinnedAccount: pinnedAccount.trim(),
     });
     if (ok) {
+      dirtyRef.current = false;
       setApiKeyDraft('');
       onToast(enabled ? 'Magpie 云端插件已保存并启用' : 'Magpie 云端插件已关闭');
     }
   };
 
   const handleProbe = async () => {
-    if (probingRef.current) return;
-    probingRef.current = true;
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    const seq = probeSeqRef.current;
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
     setProbing(true);
     setProbeResult(null);
     try {
-      const res = await magpiePlugin.probeConnection({
-        ...(!reusePrimary && baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
-        ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
-      });
+      const res = await magpiePlugin.probeConnection(
+        {
+          reusePrimaryEndpoint: reusePrimary,
+          ...(!reusePrimary && baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
+          ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
+        },
+        { signal: controller.signal },
+      );
+      if (seq !== probeSeqRef.current || controller.signal.aborted) return;
       setProbeResult(res);
       onToast(res.ok ? `已连通云端 Magpie（${res.modelsCount ?? 0} 个模型）` : (res.message ?? '探测失败'));
     } finally {
-      probingRef.current = false;
-      setProbing(false);
+      if (seq === probeSeqRef.current) {
+        setProbing(false);
+      }
     }
   };
 
   const formBody = (
-    <form className="mp-settings-form" onSubmit={(e) => void handleSave(e)}>
+    <form className="mp-settings-form" noValidate onSubmit={(e) => void handleSave(e)}>
       <div className="ht-settings-group">
         <SettingsSwitchRow
           icon={<IconSpark size={15} />}
           title="启用 Magpie 云端只读插件"
           detail="连接云端 Magpie 网关查询配额、用量、路由追踪与云端 MCP"
           checked={enabled}
-          onChange={setEnabled}
+          onChange={(next) => { dirtyRef.current = true; setEnabled(next); }}
         />
         <SettingsDivider />
         <SettingsSwitchRow
@@ -99,7 +142,7 @@ export function MagpiePluginSheet({
               : '当 Osmat 主模型接口已指向 Magpie 时可直接复用，无需重复填写'
           }
           checked={reusePrimary}
-          onChange={setReusePrimary}
+          onChange={(next) => { dirtyRef.current = true; setReusePrimary(next); }}
         />
       </div>
 
@@ -115,7 +158,7 @@ export function MagpiePluginSheet({
                 className="field-input mono"
                 placeholder="https://api.example.com 或内网网关地址"
                 value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                onChange={(e) => { dirtyRef.current = true; setBaseUrl(e.target.value); }}
               />
             </div>
           </label>
@@ -131,7 +174,7 @@ export function MagpiePluginSheet({
                 className="field-input mono"
                 placeholder={config.hasApiKey ? '留空保持已保存的 Key 不变' : '粘贴 Magpie 访问密钥'}
                 value={apiKeyDraft}
-                onChange={(e) => setApiKeyDraft(e.target.value)}
+                onChange={(e) => { dirtyRef.current = true; setApiKeyDraft(e.target.value); }}
               />
             </div>
           </label>
@@ -146,7 +189,7 @@ export function MagpiePluginSheet({
             className="field-input"
             placeholder="留空按网关自动路由"
             value={pinnedAccount}
-            onChange={(e) => setPinnedAccount(e.target.value)}
+            onChange={(e) => { dirtyRef.current = true; setPinnedAccount(e.target.value); }}
           />
         </div>
       </label>

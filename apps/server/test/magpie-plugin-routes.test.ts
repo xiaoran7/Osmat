@@ -389,6 +389,24 @@ describe('@osmat/server /v1/plugins/magpie/* cloud-only read-only plugin routes'
         quotas?: { cards: Array<{ label: string }> };
       };
       expect(dashAfterRefresh.quotas?.cards[0]?.label).toBe('After Refresh');
+
+      // 4. POST /probe with reusePrimaryEndpoint: true probes primary upstreamBaseUrl instead of saved custom baseUrl
+      await origFetch(`${url}/v1/product/settings`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ upstreamBaseUrl: 'https://primary-magpie.example.com', upstreamApiKey: 'sk-primary-1234' }),
+      });
+      seenProbeAuths.length = 0;
+      const reuseProbe = await origFetch(`${url}/v1/plugins/magpie/probe`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ reusePrimaryEndpoint: true }),
+      });
+      expect(reuseProbe.status).toBe(200);
+      const reuseProbeJson = (await reuseProbe.json()) as { ok: boolean; baseUrl?: string };
+      expect(reuseProbeJson.ok).toBe(true);
+      expect(reuseProbeJson.baseUrl).toBe('https://primary-magpie.example.com');
+      expect(seenProbeAuths.some((a) => a === 'Bearer sk-primary-1234')).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

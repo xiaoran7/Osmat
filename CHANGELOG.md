@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 Web Magpie 只读控制台的请求取消、可见性门控与诚实遥测展示：`magpiePluginClient.ts` 全读路径接入 `AbortSignal` 并透传真实 `ok` 状态；`useMagpiePluginStore.ts` 为 statusline、dashboard、quotas 增补单调代次与 `AbortController` 防迟到回写，禁用/切地址/切窗口/卸载即中断；`OsmatRemoteHeader` 与 `App.tsx`/`MagpieStage` 严格按 `config.enabled` 与可见态门控展示和拉取；`MagpieStage` 与 `MagpieTelemetrySheet` 诚实展示未知配额（`--`）、`0%` 零宽进度条、缺失 HTTP 状态（`--`）、`stale`、`degradedEndpoints`、`probedAt` 与 `dashboard.error`，内联视图切换时间窗口触发刷新；`MagpiePluginSheet` 保留未保存草稿、为探测增加序列取消、`reusePrimary` 开启时探测主端点（同步支持服务端 `/v1/plugins/magpie/probe` 的 `reusePrimaryEndpoint` 参数），并允许含无协议头地址时直接关闭保存。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

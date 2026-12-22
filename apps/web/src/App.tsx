@@ -513,7 +513,7 @@ export function App() {
   const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
   const showRemoteSession = primaryStage === 'local' && agentHub.activeSession !== null;
   const showDovetStage = !showRemoteSession && primaryStage === 'dovet' && dovetPlugin.config.enabled;
-  const showMagpieStage = !showRemoteSession && primaryStage === 'magpie';
+  const showMagpieStage = !showRemoteSession && primaryStage === 'magpie' && magpiePlugin.config.enabled;
   const isLocalStageVisible = !showRemoteSession && !showDovetStage && !showMagpieStage && !store.settingsOpen;
   const handleBringDovetToChat = useCallback((label: string, text: string) => {
     store.addQuote(label, text);
@@ -646,7 +646,7 @@ export function App() {
                 </div>
               ) : null}
 
-              {magpieStageMounted ? (
+              {magpieStageMounted && magpiePlugin.config.enabled ? (
                 <div
                   className={`osmat-stage-pane${showMagpieStage ? '' : ' is-cached-hidden'}`}
                   aria-hidden={!showMagpieStage ? true : undefined}
@@ -656,6 +656,7 @@ export function App() {
                     <MagpieStage
                       store={store}
                       magpiePlugin={magpiePlugin}
+                      visible={showMagpieStage}
                       onBackToChat={backStage}
                       onScroll={handleChatScroll}
                     />

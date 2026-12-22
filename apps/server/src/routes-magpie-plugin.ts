@@ -119,10 +119,15 @@ export async function handleMagpiePluginRoute(
   // 2. Live Connectivity Probe (supports draft URL/key override with strict same-origin secret isolation)
   if (method === 'POST' && pathname === '/v1/plugins/magpie/probe') {
     const body = await readJsonBody(req);
-    const eff = ctx.magpiePluginStore.resolveEffectiveConnection();
-    const overrideBase = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : '';
+    const savedEff = ctx.magpiePluginStore.resolveEffectiveConnection();
+    const reusePrimary = body.reusePrimaryEndpoint === true;
+    const eff = reusePrimary
+      ? ctx.magpiePluginStore.resolveEffectiveConnection({ reusePrimaryEndpoint: true })
+      : savedEff;
+    const overrideBase = !reusePrimary && typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : '';
     const targetBase = overrideBase || eff.baseUrl;
     const sameOrigin = !overrideBase || hasSameUrlOrigin(targetBase, eff.baseUrl);
+    const sameCfOrigin = hasSameUrlOrigin(targetBase, savedEff.baseUrl);
     const targetKey = body.clearApiKey === true
       ? ''
       : typeof body.apiKey === 'string' && body.apiKey.trim()
@@ -130,12 +135,12 @@ export async function handleMagpiePluginRoute(
         : (sameOrigin ? eff.apiKey : '');
     const targetCfId = typeof body.cfClientId === 'string' && body.cfClientId.trim()
       ? body.cfClientId.trim()
-      : (sameOrigin ? eff.cfClientId : '');
+      : (sameCfOrigin ? savedEff.cfClientId : '');
     const targetCfSecret = body.clearCfSecret === true
       ? ''
       : typeof body.cfClientSecret === 'string' && body.cfClientSecret.trim()
         ? body.cfClientSecret.trim()
-        : (sameOrigin ? eff.cfClientSecret : '');
+        : (sameCfOrigin ? savedEff.cfClientSecret : '');
 
     try {
       const client = new MagpieCloudClient({

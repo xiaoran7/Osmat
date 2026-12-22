@@ -315,7 +315,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             </button>
           ) : null}
 
-          {magpiePlugin?.config.enabled || store.magpieConnected ? (
+          {magpiePlugin?.config.enabled ? (
             <button
               type="button"
               className={`mp-header-icon-btn${inMagpie ? ' active' : ''}`}
@@ -326,7 +326,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
               onClick={() => onSwitchStage(inMagpie ? 'local' : 'magpie')}
             >
               <IconMagpie size={17} />
-              {magpiePlugin?.statusline?.ok || store.magpieConnected ? (
+              {magpiePlugin.statusline?.ok ? (
                 <span className="mp-header-status-dot" aria-hidden="true" />
               ) : null}
             </button>

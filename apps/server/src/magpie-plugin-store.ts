@@ -81,7 +81,7 @@ export class MagpiePluginStore {
     return { ...this.config, enabledMcpServers: [...this.config.enabledMcpServers] };
   }
 
-  public resolveEffectiveConnection(): {
+  public resolveEffectiveConnection(override?: { reusePrimaryEndpoint?: boolean }): {
     baseUrl: string;
     apiKey: string;
     cfClientId: string;
@@ -89,15 +89,16 @@ export class MagpiePluginStore {
     pinnedAccount: string;
   } {
     const primary = this.productStore.getSettings();
-    const usePrimary = this.config.reusePrimaryEndpoint && !this.config.baseUrl.trim();
+    const forcePrimary = override?.reusePrimaryEndpoint === true;
+    const usePrimary = forcePrimary || (this.config.reusePrimaryEndpoint && !this.config.baseUrl.trim());
     const baseUrl = (
       usePrimary
         ? (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '')
         : (this.config.baseUrl || primary.upstreamBaseUrl || this.fallbackMagpieUrl || '')
     ).trim();
 
-    let apiKey = this.config.apiKey.trim();
-    if (!apiKey && this.config.reusePrimaryEndpoint) {
+    let apiKey = forcePrimary ? '' : this.config.apiKey.trim();
+    if (!apiKey && (forcePrimary || this.config.reusePrimaryEndpoint)) {
       const primaryBase = (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '').trim();
       if (!baseUrl || !primaryBase || hasSameUrlOrigin(baseUrl, primaryBase)) {
         apiKey = primary.upstreamApiKey.trim();
