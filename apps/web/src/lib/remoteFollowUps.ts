@@ -40,14 +40,16 @@ export function replayUserSlots(commands: readonly RemoteCommandRecord[]) {
   };
 }
 
-export function commandsForTranscript(events: RemoteEvent[], commands: readonly RemoteCommandRecord[]) {
+const steeredCommandsCache = new WeakMap<readonly RemoteCommandRecord[], { key: string; result: RemoteCommandRecord[] }>();
+
+export function commandsForTranscript(events: RemoteEvent[], commands: readonly RemoteCommandRecord[]): RemoteCommandRecord[] {
   const steered = new Set<string>();
   for (const { command, receipt } of commands) {
     const action = command.command;
     if (action.action === 'send_prompt' && 'expected_turn_id' in action &&
       typeof action.expected_turn_id === 'string' && receipt?.status === 'accepted') steered.add(action.expected_turn_id);
   }
-  if (!steered.size) return [...commands];
+  if (!steered.size) return commands as RemoteCommandRecord[];
   const nativeUsers = new Map<string, Set<string>>();
   for (const { payload } of events) {
     const params = payload.event?.raw?.params;
@@ -58,10 +60,18 @@ export function commandsForTranscript(events: RemoteEvent[], commands: readonly 
     ids.add(item.id);
     nativeUsers.set(params.turnId, ids);
   }
-  return commands.filter(({ command, receipt }) => {
+  let cacheKey = String(commands.length);
+  for (const turnId of steered) {
+    cacheKey += `|${turnId}:${Math.min(2, nativeUsers.get(turnId)?.size ?? 0)}`;
+  }
+  const cached = steeredCommandsCache.get(commands);
+  if (cached && cached.key === cacheKey) return cached.result;
+  const filtered = commands.filter(({ command, receipt }) => {
     const action = command.command;
     if (action.action !== 'send_prompt' || receipt?.status !== 'accepted') return true;
     if ('expected_turn_id' in action) return false;
     return (nativeUsers.get(receipt.result?.turn?.id ?? '')?.size ?? 0) < 2;
   });
+  steeredCommandsCache.set(commands, { key: cacheKey, result: filtered });
+  return filtered;
 }

@@ -4,6 +4,7 @@ import { extractEventTurnId, type RemoteContextUsage } from '@xiaoran7/agenthub-
 import type { useRemotePromptQueue } from './useRemotePromptQueue';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import { sameTranscriptImages, toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import { sameEventEnvelope, sameSnapshotItems } from './agentHubEventCompare';
 import { firstPromptTitle, isCodexInterruptContext } from '../lib/codexTranscript';
 import type {
   PlanStepEntry,
@@ -463,17 +464,12 @@ export function stabilizeEvents(
     const prevItems = extractSnapshotItemsArray(prev[0]);
     const nextItems = extractSnapshotItemsArray(next[0]);
     if (prevItems && nextItems && prevItems.length === nextItems.length) {
-      if (prevItems === nextItems || JSON.stringify(prevItems) === JSON.stringify(nextItems)) return prev;
+      if (sameSnapshotItems(prevItems, nextItems)) return prev;
     }
   }
   if (prev.length !== next.length) return next;
   for (let i = 0; i < prev.length; i += 1) {
-    const a = prev[i]!;
-    const b = next[i]!;
-    if (a.cursor !== b.cursor || a.runner_id !== b.runner_id) return next;
-    if (a.payload !== b.payload) {
-      if (JSON.stringify(a.payload) !== JSON.stringify(b.payload)) return next;
-    }
+    if (!sameEventEnvelope(prev[i]!, next[i]!)) return next;
   }
   return prev;
 }

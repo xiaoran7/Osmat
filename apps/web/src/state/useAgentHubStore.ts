@@ -40,8 +40,7 @@ import { androidWorkBridge } from './notificationsBridge';
 import { useVisibleApprovals } from './useVisibleApprovals';
 import { titleKey, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
-import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
-import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import { latestContextUsageFromEnvelopes, toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import {
   useAgentHubActions, type ActiveRemoteTarget, type LaunchWorkspaceOptions, type SendRemotePromptOptions,
 } from './useAgentHubActions';
@@ -689,11 +688,10 @@ export function useAgentHubStore(params: {
   const activeContext = useMemo(() => {
     if (!activeSession) return null;
     const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
-    const events = activeTarget && historyVisible ? activeEvents.map(toCoreRemoteEvent) : [];
-    return latestContextUsage(events, candidate ? {
+    return latestContextUsageFromEnvelopes(activeTarget && historyVisible ? activeEvents : [], candidate ? {
       provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
       title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
-    } : null);
+    } : null, toCoreRemoteEvent);
   }, [activeEvents, activeRunner, activeSession, activeTarget, historyVisible]);
   const activeFolded = useMemo(() => {
     if (!activeTarget || !historyVisible) return { items: [], pendingApprovals: [], pendingQuestions: [], planSteps: [], nativeCommands: undefined, retry: undefined };

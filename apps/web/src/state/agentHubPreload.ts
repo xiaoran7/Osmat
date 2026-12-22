@@ -153,10 +153,20 @@ export function setCachedRemoteSessionEvents(
     promptTitle = promptTitleFromEvents(events) ||
       (launch?.action === 'connect' ? firstPromptTitle(launch.initial_prompt?.text ?? '') : undefined);
   }
-  const incremental = prev?.events.length && events[prev.events.length - 1] === prev.events.at(-1);
-  const retries = collectTurnRetries(incremental ? events.slice(prev.events.length) : events, hubSessionId,
+  const incremental = Boolean(
+    prev?.events.length &&
+    events.length >= prev.events.length &&
+    events[0] === prev.events[0] &&
+    events[prev.events.length - 1] === prev.events.at(-1),
+  );
+  const appended = incremental ? events.slice(prev!.events.length) : null;
+  const retries = collectTurnRetries(appended ?? events, hubSessionId,
     prev?.direct || options?.direct || prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch ? prev?.retries : undefined);
-  const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events)) : estimateEventsBytes(events);
+  const estBytes = prev?.events === events
+    ? (prev.estBytes ?? estimateEventsBytes(events))
+    : (appended && prev?.estBytes !== undefined
+        ? prev.estBytes + estimateEventsBytes(appended)
+        : estimateEventsBytes(events));
   const preservedPrepared = prev && prev.events === events && prev.commands === nextCommands ? prev.prepared : undefined;
   if (prev) totalCacheBytes = Math.max(0, totalCacheBytes - (prev.estBytes ?? 0));
   sessionEventCache.delete(key);
