@@ -4,6 +4,8 @@
  * Author: Tanner
  */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import '../styles/dovet-stage.css';
+import '../styles/dovet-overlays.css';
 import type { DovetProbeResult } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -240,7 +242,7 @@ export function DovetPluginSheet({
             disabled={probing}
             onClick={() => void handleProbe()}
           >
-            <IconRefresh size={14} className={probing ? 'spin' : undefined} />
+            <IconRefresh size={14} className={probing ? 'is-spinning' : undefined} />
             <span>{probing ? (isEn ? 'Probing…' : '检测中…') : (isEn ? 'Test Connection' : '检测连通与延迟')}</span>
           </button>
           <button type="submit" className="btn btn-primary" disabled={savingConfig}>

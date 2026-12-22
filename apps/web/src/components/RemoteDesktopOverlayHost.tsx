@@ -1,5 +1,5 @@
 /**
- * Global Device Detail Sheet & Lazy OpenUU Remote Desktop Overlay Host (`RemoteDesktopOverlayHost.tsx`).
+ * Global Device Detail Sheet & Lazy Runner-Tunneled Remote Control Overlay Host (`RemoteDesktopOverlayHost.tsx`).
  * Mounted once at app root so Remote Desktop and workstation telemetry details can be launched
  * seamlessly from the Right Context Sidebar, AgentHub stage, or Chat stage without duplicate dialogs.
  * Author: Tanner
@@ -7,8 +7,9 @@
 import { Suspense, lazy } from 'react';
 import { useI18n } from '../i18n/messages';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
-import { DeviceDetailSheet } from './DeviceDetailSheet';
-
+const DeviceDetailSheet = lazy(() =>
+  import('./DeviceDetailSheet').then((m) => ({ default: m.DeviceDetailSheet })),
+);
 const RemoteDesktopStage = lazy(() =>
   import('./RemoteDesktopStage').then((m) => ({ default: m.RemoteDesktopStage })),
 );
@@ -31,21 +32,24 @@ export function RemoteDesktopOverlayHost({
 
   return (
     <>
-      <DeviceDetailSheet
-        target={remoteDesktop.detailTarget}
-        remoteDesktop={remoteDesktop}
-        isEn={isEn}
-        onClose={remoteDesktop.closeDeviceDetail}
-        onToast={onToast}
-        onViewTasks={onViewTasks}
-      />
+      {remoteDesktop.detailTarget ? (
+        <Suspense fallback={null}>
+          <DeviceDetailSheet
+            target={remoteDesktop.detailTarget}
+            remoteDesktop={remoteDesktop}
+            isEn={isEn}
+            onClose={remoteDesktop.closeDeviceDetail}
+            onToast={onToast}
+            onViewTasks={onViewTasks}
+          />
+        </Suspense>
+      ) : null}
 
       {remoteDesktop.activeDesktopTarget ? (
-        <Suspense fallback={<div className="rd-overlay" aria-busy="true" />}>
+        <Suspense fallback={<div className="rd-overlay" aria-busy="true" style={{ position: 'fixed', inset: 0, zIndex: 1200, background: '#0d1016' }} />}>
           <RemoteDesktopStage
             key={remoteDesktop.activeDesktopTarget.deviceKey}
             target={remoteDesktop.activeDesktopTarget}
-            remoteDesktop={remoteDesktop}
             isMobile={isMobile}
             isEn={isEn}
             onClose={remoteDesktop.closeRemoteDesktop}

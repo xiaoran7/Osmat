@@ -16,8 +16,17 @@
     background-color 0.15s ease,
     border-color 0.15s ease,
     color 0.15s ease,
-    box-shadow 0.15s ease,
-    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow 0.15s ease;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --osmat-btn-transition:
+      background-color 0.15s ease,
+      border-color 0.15s ease,
+      color 0.15s ease,
+      box-shadow 0.15s ease,
+      transform var(--dur-fast) var(--ease-spring);
+  }
 }
 
 /* 1. Global Button Size & Style Unification */
@@ -181,6 +190,7 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  transition: opacity var(--dur-fast) ease;
 }
 
 .msg-action-row.is-align-end {
@@ -229,7 +239,9 @@
 }
 
 .msg-action-btn.is-copied,
-.ah-msg-copy-btn.is-copied {
+.ah-msg-copy-btn.is-copied,
+.remote-card-mini-copy.is-copied,
+.ah-mini-copy-btn.is-copied {
   color: var(--remote-green);
 }
 
@@ -265,6 +277,10 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
+  animation: osmat-fade-in 0.1s ease-out both;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .msg-more-menu { animation: osmat-popover-pop var(--dur-fast) var(--ease-out) both; }
 }
 
 .msg-more-item {
@@ -312,20 +328,20 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 2px 0 6px;
+  padding: 2px 4px 4px;
 }
 
 .ah-activity-progressive-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 28px;
+  min-block-size: 40px;
   padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--remote-line);
+  border-radius: 9px;
+  border: 0;
   background: var(--remote-surface);
   color: var(--remote-secondary);
-  font-size: 0.74rem;
+  font-size: 0.8125rem;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
@@ -338,13 +354,11 @@
 
 .ah-activity-progressive-btn.is-primary {
   background: var(--cds-clay-soft);
-  border-color: color-mix(in oklab, var(--cds-clay) 38%, transparent);
   color: var(--cds-clay-ink);
 }
 
 .ah-activity-progressive-btn.is-danger-active {
   background: color-mix(in oklab, var(--danger-tint) 65%, var(--remote-surface));
-  border-color: color-mix(in oklab, var(--remote-red) 42%, transparent);
   color: var(--remote-red);
 }
 
@@ -500,7 +514,9 @@
   background: transparent;
   box-shadow: none;
 }
-.ah-strip-action-btn { height: 28px; min-height: 28px; padding: 0 10px; }
+@media (pointer: coarse) {
+  .ah-context-strip .btn.ah-strip-action-btn, .ah-opt-actions .btn { min-block-size: 40px; }
+}
 
 /* 7. Antigravity Swarm & Subagent Coordination Panel */
 .ah-swarm-panel {

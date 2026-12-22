@@ -531,6 +531,12 @@ dialog.osmat-dialog:has(.session-link-detail) {
 .md-code-card.is-expanded pre {
   max-height: none;
 }
+@supports (interpolate-size: allow-keywords) {
+  .md-code-card.is-expanded pre { max-height: max-content; }
+  @media (prefers-reduced-motion: no-preference) {
+    .md-code-card pre { transition: max-height 0.24s var(--ease-out); }
+  }
+}
 
 /* Dual-theme syntax highlighting tokens */
 :root {

@@ -32,9 +32,10 @@ internal class LoopbackMagpieRoutes(
         output: OutputStream,
         loopbackHost: String,
         boundPort: Int,
+        keepAlive: Boolean = false,
     ): Boolean {
         fun reply(status: Int, body: String): Boolean {
-            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort)
+            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort, keepAlive)
             return true
         }
 

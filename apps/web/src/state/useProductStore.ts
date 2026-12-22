@@ -41,7 +41,7 @@ import {
 import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   RIGHT_SIDEBAR_OPEN_KEY, RIGHT_SIDEBAR_WIDTH_KEY, SIDEBAR_COLLAPSED_KEY, SIDEBAR_WIDTH_KEY,
-  clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, readInitialRightSidebarOpen,
+  clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession, readInitialRightSidebarOpen,
   readInitialRightSidebarWidth, readInitialSidebarCollapsed, readInitialSidebarWidth,
   resolveActiveQueuedPrompt, upsertDeduplicatedToast,
   useProductStoreAux,
@@ -275,21 +275,27 @@ export function useProductStore(): OsmatProductStore {
     try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next)); } catch { /* ignore */ }
   }, []);
 
+  const selectSessionAbortRef = useRef<AbortController | null>(null);
+  const hydratedSessionLruRef = useRef<string[]>([]);
   const loadHistory = useCallback(async (id: string) => {
     const seq = ++selectSessionSeqRef.current;
+    selectSessionAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    selectSessionAbortRef.current = ctrl;
     setHistory({ id, state: 'loading' });
-    const fresh = await fetchProductSession(id).catch(() => null);
+    const fresh = await fetchProductSession(id, ctrl.signal).catch(() => null);
     if (seq !== selectSessionSeqRef.current || activeSessionIdRef.current !== id || deletedSessionIdsRef.current.has(id)) return;
     if (!fresh || fresh.sessionId !== id || !Array.isArray(fresh.entries)) {
       setHistory({ id, state: 'failed' });
       return;
     }
     setHistory(null);
-    setSessions(previous => sortSessionsList(previous.map(session => {
+    recordHydratedSession(hydratedSessionLruRef.current, id);
+    setSessions(previous => pruneCachedSessionEntries(hydratedSessionLruRef.current, sortSessionsList(previous.map(session => {
       if (session.sessionId !== id) return session;
       return streamingRunRef.current?.sessionId === id
         ? { ...fresh, entries: mergeSessionEntriesPreservingLive(fresh.entries, session.entries) } : fresh;
-    })));
+    })), id, streamingRunRef.current?.sessionId ?? null, getActiveConnectionInfo().mode !== 'browser-local'));
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
@@ -408,6 +414,7 @@ export function useProductStore(): OsmatProductStore {
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 
   const selectSession = useCallback((id: string) => {
+    const alreadyActive = activeSessionIdRef.current === id;
     setActiveSessionId(id); setActivePageState('chat'); setDrawerOpen(false);
     const found = sessionsRef.current.find((s) => s.sessionId === id);
     if (found) {
@@ -427,7 +434,7 @@ export function useProductStore(): OsmatProductStore {
       }
     }
     void loadHistory(id);
-    void reattachActiveSessionRunRef.current(id);
+    if (alreadyActive) void reattachActiveSessionRunRef.current(id);
   }, [loadHistory, setActiveSessionId, setDrawerOpen]);
 
   const openWelcome = useCallback(() => {
@@ -562,8 +569,12 @@ export function useProductStore(): OsmatProductStore {
     if (typeof window === 'undefined' || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone')) return;
     let refreshing = false;
     let disposed = false;
-    const onWake = () => {
+    let lastWakeAt = 0;
+    const onWake = (ev?: Event) => {
       if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+      lastWakeAt = now;
       if (connectionMode === 'server-hub' && !refreshing) {
         refreshing = true;
         const before = sessionsRef.current;
@@ -577,10 +588,12 @@ export function useProductStore(): OsmatProductStore {
       if (sid && !streamingRunRef.current) void reattachActiveSessionRunRef.current(sid);
     };
     window.addEventListener('focus', onWake);
+    window.addEventListener('online', onWake);
     document.addEventListener('visibilitychange', onWake);
     return () => {
       disposed = true;
       window.removeEventListener('focus', onWake);
+      window.removeEventListener('online', onWake);
       document.removeEventListener('visibilitychange', onWake);
     };
   }, [connectionMode]);

@@ -330,6 +330,12 @@ impl ApiRequest<'_> {
                 };
                 send_json_response(stream, 200, &resp)?;
             }
+            ("GET", "/api/codex-control") => {
+                let resp = handler.handle(DaemonRequest::GetCodexControl {
+                    hub_session_id: query.get("hub_session_id").cloned(),
+                });
+                send_json_response(stream, 200, &resp)?;
+            }
             ("GET", "/api/status") => {
                 let resp = handler.handle(DaemonRequest::GetStatus);
                 let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));

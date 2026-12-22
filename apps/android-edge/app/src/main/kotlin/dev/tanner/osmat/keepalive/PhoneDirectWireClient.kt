@@ -272,6 +272,7 @@ open class PhoneDirectWireClient(
             useCaches = false
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "text/event-stream, application/json")
+            setRequestProperty("Accept-Encoding", "identity")
             setRequestProperty("User-Agent", "osmat-android/${LoopbackControlServer.SERVER_VERSION}")
             if (!request.apiKey.isNullOrBlank()) {
                 val key = request.apiKey.trim()

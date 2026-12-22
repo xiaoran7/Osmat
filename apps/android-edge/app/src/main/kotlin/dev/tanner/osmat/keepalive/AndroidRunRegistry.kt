@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AndroidRunRegistry(
     private val streamHub: GatewayStreamHub? = null,
     private val onApprovalDismissed: ((String) -> Unit)? = null,
-    private val onRunStarted: ((runId: String, sessionId: String, startedAtMs: Long) -> Unit)? = null,
+    private val onRunStarted: ((runId: String, sessionId: String) -> Unit)? = null,
     private val onRunEvent: ((runId: String, event: String, dataJson: String) -> Unit)? = null,
     private val onRunFinished: ((runId: String) -> Unit)? = null,
 ) : AutoCloseable {
@@ -257,8 +257,7 @@ class AndroidRunRegistry(
             cancelEntryExecution(old, "Superseded by a new run in this session.")
         }
 
-        val startedAtMs = System.currentTimeMillis()
-        runCatching { onRunStarted?.invoke(cleanRunId, cleanSessionId, startedAtMs) }
+        runCatching { onRunStarted?.invoke(cleanRunId, cleanSessionId) }
 
         val handle = RunHandle(entry)
         val job = scope.launch {

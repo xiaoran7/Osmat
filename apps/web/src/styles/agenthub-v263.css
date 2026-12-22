@@ -582,7 +582,7 @@
 
 .ah-tool-icon { display: inline-flex; color: var(--remote-muted); flex-shrink: 0; }
 .ah-tool-desc-copy { margin: 0; font-size: 0.84375rem; color: var(--remote-secondary); line-height: 1.5; overflow-wrap: anywhere; }
-.ah-tool-foot-actions { display: flex; justify-content: flex-end; }
+.ah-tool-foot-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .ah-mini-copy-btn {
   display: inline-flex;
   align-items: center;
@@ -645,9 +645,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 6px;
-  border-radius: 7px;
-  font-size: 12px;
+  min-height: 42px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  font-size: 0.8125rem;
   cursor: pointer;
   list-style: none;
 }

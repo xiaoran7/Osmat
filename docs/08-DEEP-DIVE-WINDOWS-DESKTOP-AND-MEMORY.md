@@ -13,7 +13,7 @@ Windows 交互桌面（`WinSta0\Default`）共享单一硬件光标与 Raw Input
 3. **L2 — 两跳投递屏障 `SendInput`**：对 Chromium/WinUI 3/WPF/Windows Terminal 等吞后台点击窗口及所有 `Ctrl/Alt/Shift/Win` 组合键，禁止后台 `PostMessageW`（防修饰键丢失退化为裸字符）；瞬时前台投递须经 RIT 路由确认与 `1x1` `InvalidateRect` + `GetUpdateRect == 0` 排空确认后才归还焦点。
 
 ### 桌面硬禁控红线（Fail-Closed）
-- **凭据库与系统安全界面黑名单**：硬阻断 `KeePassXC`、`KeePass`、`1Password`、`Bitwarden`、`Enpass`、`Dashlane`、`NordPass`、`ProtonPass`、`consent.exe` (UAC)、`CredentialUIBroker.exe`、`SmartScreen`、`lsass.exe`、`logonui.exe`、`pinentry*`、`git-credential-manager`；无条件禁止 `read_password` 读取密码明文，UIA 检视自动将 `isPassword` 控件脱敏为 `[REDACTED_PASSWORD_FIELD]`，截图输出路径全父链禁 NTFS 重解析点（Junction/Symlink）。
+- **凭据库与系统安全界面黑名单**：Rust 驱动 `PROTECTED_VAULT_BLACKLIST`（`safety_gate.rs`）硬阻断 `keepassxc.exe`、`keepass.exe`、`1password.exe`、`bitwarden.exe`、`enpass.exe`、`dashlane.exe`、`nordpass.exe`、`protonpass.exe`、`roboform.exe`、`keeper.exe`、`consent.exe` (UAC)、`credentialuibroker.exe`、`smartscreen.exe`、`logonui.exe`、`bioiso.exe`、`ngciso.exe`、`pinentry*.exe`、`git-credential-manager.exe`、`ssh-askpass.exe`、`msmpeng.exe`、`securityhealthui.exe`、`securityhealthsystray.exe`（TS 策略层 `windows-guard.ts` 另包含 `lsass.exe` 等系统敏感项）；无条件禁止 `read_password` 读取密码明文，UIA 检视自动将 `isPassword` 控件脱敏为 `[REDACTED_PASSWORD_FIELD]`，截图输出路径全父链禁 NTFS 重解析点（Junction/Symlink）。
 - **动态 `SelfSet` 防自控注入**：通过 `Toolhelp32` 进程树快照（结合 `OSMAT_HOST_PID` 穿透 `cmd.exe` 包装层）将 Osmat 自身、子进程及关联终端纳入禁控集，阻断屏幕 Prompt Injection 自点击审批或自敲终端。
 
 ---
@@ -27,4 +27,4 @@ Windows 交互桌面（`WinSta0\Default`）共享单一硬件光标与 Raw Input
 ## 3. `Kibitzer` 只读旁路记忆与定界存储门禁
 
 - **会话期前缀冻结**：`DeclarativeMemoryStore` 限定 `MEMORY.md <= 2,200` 字符、`USER.md <= 1,375` 字符（自动脱敏密钥并安全处理 `$` 替换字面量），会话中途写入不改写当轮根 System Prompt，待压缩边界统一刷新。
-- **纯陈述句与行数门禁（`evaluateKibitzerMemoryNudge`）**：计入笔记自身实际行数严卡 `<= 200` 行上限，拦截第二人称（`you/请你/你必须`）与多行祈使命令词（`must/never/必须/严禁/切勿`），并对人类规则文件（`AGENTS.md` / `CLAUDE.md`）实施物理硬只读。
+- **纯陈述句与行数门禁（`evaluateKibitzerMemoryNudge`）**：校验 `injectedLinesCount <= 200 && nudgeOwnLines <= 200` 上限，拦截第二人称（`you/your/yours/请你/你必须`）与祈使命令词（`must/always/never/do not/必须/严禁`），并对人类规则文件（`AGENTS.md` / `CLAUDE.md`）实施物理硬只读。

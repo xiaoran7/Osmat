@@ -5,8 +5,10 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { liveCodexEndpoint } from '../src/osmat-home.js';
 import {
   AgentHubRunnerSidecarManager,
   FcmPushService,
@@ -28,6 +30,7 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
       rmSync(d, { recursive: true, force: true });
     }
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('rechecks the local runner after a failed probe expires and shares only concurrent probes', async () => {
@@ -326,6 +329,15 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     writeFileSync(join(legacyDir, 'binding.json'), JSON.stringify({ gateway: 'https://platform.example.com' }), 'utf8');
     writeFileSync(join(legacyDir, 'local-web.token'), 'tok-live-999\n', 'utf8');
     writeFileSync(join(legacyDir, 'agenthub.db'), 'sqlite-bytes', 'utf8');
+    vi.stubEnv('AGENTHUB_CODEX_SHARED_STATE', undefined);
+    vi.stubEnv('AGENTHUB_CODEX_REMOTE', undefined);
+    vi.stubEnv('AGENTHUB_CODEX_SHARED', undefined);
+    const shared = createServer(socket => socket.end());
+    await new Promise<void>(resolve => shared.listen(0, '127.0.0.1', resolve));
+    const address = shared.address();
+    if (!address || typeof address === 'string') throw new Error('missing loopback listener');
+    const endpoint = `ws://127.0.0.1:${address.port}`;
+    writeFileSync(join(legacyDir, 'codex-shared.json'), JSON.stringify({ listen_url: endpoint }));
 
     const envLogFile = join(root, 'spawn-env.json');
     writeFileSync(
@@ -385,11 +397,15 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
       expect(captured.envIdentity).toBe(join(osmatRunnerDir, 'identity.json'));
       expect(captured.runnerHome).toBe(osmatRunnerDir);
       expect(captured.argv).toContain('--db');
+      expect(captured.argv).toContain('--codex-remote');
+      expect(captured.argv).toContain(endpoint);
       expect(captured.argv).toContain(join(osmatRunnerDir, 'agenthub.db'));
     } finally {
+      shared.close();
       await sidecar.stop();
       sidecar.shutdown();
     }
+    expect(await liveCodexEndpoint(legacyDir)).toBeNull();
   });
 
   it('autoBindToGateway retries fallback local-web.token across ~/.Osmat/runner and ~/.agenthub on 401', async () => {

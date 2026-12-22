@@ -332,11 +332,9 @@ export async function handleDovetPluginRoute(
     if (method === 'POST' && pathname === '/v1/plugins/dovet/probe') {
       const body = await readJsonBody(req);
       const eff = ctx.dovetPluginStore.resolveEffectiveConnection();
-      const serverUrl =
-        typeof body.serverUrl === 'string' && body.serverUrl.trim()
-          ? normalizeDovetServerUrl(body.serverUrl)
-          : eff.serverUrl;
-      const canReuseStoredAuth = !serverUrl || !eff.serverUrl || hasSameUrlOrigin(serverUrl, eff.serverUrl);
+      const hasOverrideUrl = typeof body.serverUrl === 'string' && body.serverUrl.trim().length > 0;
+      const serverUrl = hasOverrideUrl ? normalizeDovetServerUrl(body.serverUrl as string) : eff.serverUrl;
+      const canReuseStoredAuth = !hasOverrideUrl || (Boolean(eff.serverUrl) && hasSameUrlOrigin(serverUrl, eff.serverUrl));
       const authCode =
         body.clearAuthCode === true
           ? ''

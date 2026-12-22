@@ -40,6 +40,9 @@ pub enum DaemonRequest {
         server_url: Option<String>,
     },
     GetStatus,
+    GetCodexControl {
+        hub_session_id: Option<String>,
+    },
     GetModels,
     Discover,
     GetSessionConversation {
@@ -75,6 +78,7 @@ pub enum DaemonResponse {
         remote_connected: bool,
     },
     Models(Value),
+    CodexControl(Value),
     Discovery(Value),
     SessionConversation(Vec<Value>),
     Error {

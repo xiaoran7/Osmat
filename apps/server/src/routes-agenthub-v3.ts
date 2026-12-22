@@ -618,7 +618,7 @@ export async function handleEmbeddedAgentHubRoute(
       }
       const local = helloMatch
         ? await localDirect.enrichRemoteRunnerHelloResponse(decodeURIComponent(helloMatch[1]!), 404, unavailable, [])
-        : await localDirect.enrichRemoteSessionsResponse(404, unavailable, true);
+        : await localDirect.enrichRemoteSessionsResponse(404, unavailable, reqUrl.searchParams.get('osmat_local') === 'live' ? 'live' : true);
       sendJson(res, local.status, { ...local.body, gateway_pending: true });
       return true;
     }
@@ -657,8 +657,9 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
 
-    // Merge live local `osmat-runner` status & bindings into `/v3/remote/sessions`.
+    // Merge live local `osmat-runner` status & bindings into `/v3/remote/sessions` (prefetch local in parallel with cloud).
     if (method === 'GET' && safePath === '/v3/remote/sessions' && localDirect) {
+      localDirect.prefetchLightSnapshot();
       const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`);
       const enriched = await localDirect.enrichRemoteSessionsResponse(proxied.status, proxied.body);
       sendJson(res, enriched.status, enriched.body);
@@ -668,9 +669,11 @@ export async function handleEmbeddedAgentHubRoute(
     // Merge live local `osmat-runner` discovery (real-time running states) & models into `/hello`.
     if (helloMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(helloMatch[1]!);
+      const localMatches = await localDirect.matchesLocalRunnerId(targetRunnerId);
       const [proxied, osmatModels] = await Promise.all([
         agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`),
         resolveLiveOsmatModels(ctx),
+        ...(localMatches ? [localDirect.fetchLiveSnapshot().catch(() => null)] : []),
       ]);
       const enriched = await localDirect.enrichRemoteRunnerHelloResponse(
         targetRunnerId,
@@ -696,16 +699,25 @@ export async function handleEmbeddedAgentHubRoute(
     if (detailMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(detailMatch[1]!);
       const targetHubId = decodeURIComponent(detailMatch[2]!);
-      if (!gatewayHistory && await localDirect.matchesLocalRunnerId(targetRunnerId)) {
-        const localDetail = await localDirect.fetchLocalSessionDetailFallback(targetRunnerId, targetHubId);
-        if (localDetail.handled) {
-          sendJson(res, localDetail.status, localDetail.body);
-          return true;
+      const clientAbort = new AbortController();
+      const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+      if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+      else res.once('close', onClose);
+      try {
+        if (!gatewayHistory && await localDirect.matchesLocalRunnerId(targetRunnerId)) {
+          const localDetail = await localDirect.fetchLocalSessionDetailFallback(targetRunnerId, targetHubId);
+          if (localDetail.handled) {
+            if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localDetail.status, localDetail.body);
+            return true;
+          }
         }
+        if (clientAbort.signal.aborted) return true;
+        const proxied = await agentHubClient.proxyJson('GET', gatewayHistory ? safePath : `${safePath}${forwardSearch}`, undefined, { signal: clientAbort.signal });
+        if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body);
+        return true;
+      } finally {
+        res.off('close', onClose);
       }
-      const proxied = await agentHubClient.proxyJson('GET', gatewayHistory ? safePath : `${safePath}${forwardSearch}`);
-      sendJson(res, proxied.status, proxied.body);
-      return true;
     }
 
     // Local-First Events & Instant Conversation Snapshot: ~10-70ms loopback instead of waiting on Cloud replay.
@@ -716,53 +728,56 @@ export async function handleEmbeddedAgentHubRoute(
       const hintNativeId = reqUrl.searchParams.get('native_id') ?? undefined;
       const afterCur = Number(reqUrl.searchParams.get('after') ?? '0') || 0;
       const limit = Number(reqUrl.searchParams.get('limit') ?? '200') || 200;
-      const isLocalRunner = !gatewayHistory && reqRunner && await localDirect.matchesLocalRunnerId(reqRunner);
-
-      if (isLocalRunner && afterCur === 0 && reqHub) {
-        const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
-          reqRunner,
-          reqHub,
-          hintProvider,
-          hintNativeId,
-        );
-        if (convSnap.handled) {
-          sendJson(res, convSnap.status, convSnap.body);
+      const isSnapshotPreview = reqUrl.searchParams.get('osmat_snapshot') === '1';
+      const clientAbort = new AbortController();
+      const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+      if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+      else res.once('close', onClose);
+      try {
+        const isLocalRunner = !gatewayHistory && reqRunner && await localDirect.matchesLocalRunnerId(reqRunner);
+        if (isLocalRunner && afterCur === 0 && reqHub) {
+          const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
+            reqRunner, reqHub, hintProvider, hintNativeId, isSnapshotPreview,
+          );
+          if (convSnap.handled) {
+            if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, convSnap.status, convSnap.body);
+            return true;
+          }
+        }
+        if (isSnapshotPreview) {
+          if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
           return true;
         }
-      }
-      if (reqUrl.searchParams.get('osmat_snapshot') === '1') {
-        sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
+        if (isLocalRunner) {
+          const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);
+          const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
+          if (localEv.handled && (localEvents.length > 0 || afterCur > 0)) {
+            if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
+            return true;
+          }
+        }
+        if (clientAbort.signal.aborted) return true;
+        const cloudQs = new URLSearchParams(forwardSearch.startsWith('?') ? forwardSearch.slice(1) : forwardSearch);
+        cloudQs.delete('provider'); cloudQs.delete('native_id'); cloudQs.delete('osmat_gateway');
+        const cloudSearch = cloudQs.toString() ? `?${cloudQs.toString()}` : '';
+        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${cloudSearch}`, undefined, { signal: clientAbort.signal });
+        if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body);
         return true;
+      } finally {
+        res.off('close', onClose);
       }
-      if (isLocalRunner) {
-        const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);
-        const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
-        if (localEv.handled && (localEvents.length > 0 || afterCur > 0)) {
-          sendJson(res, localEv.status, localEv.body);
-          return true;
-        }
-      }
-
-      const cloudQs = new URLSearchParams(forwardSearch.startsWith('?') ? forwardSearch.slice(1) : forwardSearch);
-      cloudQs.delete('provider');
-      cloudQs.delete('native_id');
-      cloudQs.delete('osmat_gateway');
-      const cloudSearch = cloudQs.toString() ? `?${cloudQs.toString()}` : '';
-      const proxied = await agentHubClient.proxyJson('GET', `${safePath}${cloudSearch}`);
-      sendJson(res, proxied.status, proxied.body);
-      return true;
     }
 
     if (method === 'GET' || method === 'DELETE') {
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`);
-      sendJson(res, proxied.status, proxied.body);
+      sendJson(res, proxied.status, proxied.body, safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined);
       return true;
     }
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
       const queueRequest = method === 'POST' && /^\/v3\/remote\/sessions\/[^/]+\/[^/]+\/queue$/.test(safePath);
       const body = await readJsonBody(req, 30_000, queueRequest ? MAX_REMOTE_COMMAND_BYTES : undefined);
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`, body);
-      sendJson(res, proxied.status, proxied.body);
+      sendJson(res, proxied.status, proxied.body, safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined);
       return true;
     }
     sendJson(res, 405, { ok: false, error: 'method_not_allowed' });

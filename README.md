@@ -2,9 +2,9 @@
 
 ![Osma — Osmat Mascot Icon](assets/brand/osma-icon.png)
 
-**Osmat**（`dev.tanner.osmat`，专属形象 **Osma**）是面向 **Android + Windows + 自建 Web** 的高 DIY 自适应 Agent 工作台。项目由 **Tanner**（**Tangwg**）设计与维护，融合 `Pi` 极简主权与前缀缓存、`NousResearch/hermes-agent` 三层冻结提示词与定界记忆、`Oh My OpenAgent` 弱模型护栏与前沿 DAG 思想（SUL-1.0 净室重实现）、`RikkaApps/Shizuku` + 内置 `Termux` 端侧底座，以及 `@xiaoran7/agenthub-remote-core` 跨机工作站生态与 `onekb/OpenUU` 自建双路由远程桌面。
+**Osmat**（`dev.tanner.osmat`，专属形象 **Osma**）是面向 **Android + Windows + 自建 Web** 的高 DIY 自适应 Agent 工作台。项目由 **Tanner**（**Tangwg**）设计与维护，融合 `Pi` 极简主权与前缀缓存、`NousResearch/hermes-agent` 三层冻结提示词与定界记忆、`Oh My OpenAgent` 弱模型护栏与前沿 DAG 思想（SUL-1.0 净室重实现）、`RikkaApps/Shizuku` + 内置 `Termux` 端侧底座、`@xiaoran7/agenthub-remote-core` 跨机工作站生态，以及经 `osmat-runner` 隧道的远程操控。
 
-- **当前版本** `v2.9.8` · **开源许可** MIT · **维护者** Tanner
+- **当前版本** `v2.10.5` · **开源许可** MIT · **维护者** Tanner
 - **架构总览**：[docs/00-INDEX.md](docs/00-INDEX.md) · **变更记录**：[CHANGELOG.md](CHANGELOG.md) · **真实待办**：[TODO.md](TODO.md)
 
 ### 会话和更新
@@ -13,12 +13,12 @@
 - 在"设置 → 对话与交互 → Osmat 上下文"可选择由模型决定压缩时机，或设置 65%、78%、90% 的阈值及最近保留的轮数。输入 `/compact 保留接口约定和测试结果` 可直接保存检查点。点击输入框的上下文用量环，可查看服务商上报的上次运行缓存命中率。
 - Osmat 可把任务交给指定工作站，读取新增答复并接着提问。远程读回需要网关提供 `/v3/remote/sessions/:runner/:hub/replies`。
 
-- 远程队列和会话偏好同步需要支持对应接口的 AgentHub 网关（2.8.77）。网关确认入队后可以关闭客户端，执行仍需要工作站在线。每个会话最多 24 条、合计 16 MiB。审批和失败会暂停后续任务。本机对话需要保持客户端运行。
-- 远程文字草稿默认仅留在本机。在"设置 → 对话与交互 → 对话与发送"开启同步后，文字会保存到已连接的网关，未发送的附件不会上传。关闭同步不会删除已保存的文字。
-- 本机图片每张最多 5 MiB，合计最多 20 MiB。工作站每个文件最多 6 MiB，编码后连同文字和指令合计最多 10 MiB。发送超过 16 张小图需要 AgentHub 网关和工作站 2.8.78 或更新版本。
-- 在 Android 悬浮窗里点按会话就能查看完整对话，支持返回任务列表、全屏、图片预览和输入。点麦克风会打开同一会话全屏听写。
+- 远程队列和跨设备设置需要支持相应接口的 AgentHub 网关（2.8.77）。排队成功后可以关闭客户端，工作站恢复在线并完成上一轮后会继续处理。队列按会话保存，最多 24 条、合计 16 MiB。遇到审批或发送失败时，请先处理对应消息。仅在本机运行的对话需要保持客户端运行。
+- 在"设置 → 对话与交互 → 对话与发送"可开启远程文字草稿同步。默认仅保存在本机，未发送的附件不会上传。关闭同步不会删除已经保存到网关的文字。
+- 拍照或选图按大小限制。本机每张最多 5 MiB，合计最多 20 MiB。工作站每个文件最多 6 MiB，编码后连同文字与指令合计最多 10 MiB。发送超过 16 张小图需要 AgentHub 网关和工作站 2.8.78 或更新版本。
+- Android 悬浮窗点会话进入完整对话，返回任务列表或转到全屏。点麦克风会在前台听写。点对勾把文字写入草稿，点取消会丢弃本次听写。
 - Android 简体中文使用 [Vosk](https://github.com/alphacep/vosk-api) 和 [vosk-model-small-cn-0.22](https://alphacephei.com/vosk/models)（Apache-2.0）离线识别普通话。首次使用会解压模型，音频仅在内存中处理。其他地区和语言依赖系统语音服务。首次构建时 Gradle 下载并校验模型，离线构建可提前将同名 ZIP 放到 Gradle 用户目录下的 `caches/osmat/`。
-- "检查更新"仅在手动点击时访问官网下载清单，不传递工作站凭据。自建版本如需使用独立下载站，请修改 `apps/web/src/lib/clientRelease.ts` 中的下载地址。
+- 在"设置 → 桌面与关于"或"设备与关于"选择"检查更新"，默认读取同源 `/releases/osmat/latest.json`；构建前可通过 HTTPS 环境变量 `VITE_OSMAT_RELEASE_BASE` 指定独立更新目录（见 `apps/web/src/lib/clientRelease.ts`）。
 
 ---
 
@@ -26,7 +26,7 @@
 
 ```
 [UI 工作台 @osmat/web]   自建 Web (:5190) | Windows Tauri v2 无边框壳 (<60MB) | Android WebView 沉浸壳
-          |               AgentHub 主舞台 (@xiaoran7/agenthub-remote-core) · Dovet 互传台 · OpenUU 远程桌面
+          |               AgentHub 主舞台 (@xiaoran7/agenthub-remote-core) · Dovet 互传台 · Runner 隧道远程操控
 [同构核心 packages/*]    @osmat/protocol <- @osmat/harness | @osmat/mobile-bridge | @osmat/plugins (零 node:*/DOM)
           |
 [原生宿主与边缘驱动]     @osmat/server (:4390, Node 22+ SQLite WAL/FTS5 + quickjs-wasi 64MiB + ACP stdio)
@@ -41,7 +41,7 @@
 1. **Osmat Agent** 默认由模型选择工作步骤和结束时机。桌面端先提供文件读写、编辑、命令、记忆、上下文与工具搜索，手机端另提供启动应用、读屏和操作。其他工具按需加载，可手动选择 OMO 护栏或 DAG 编排。详见[运行与上下文](docs/03-ADAPTIVE-HARNESS.md)。
 2. **原生 SQLite WAL/FTS5 引擎与 `~/.Osmat` 主目录**：基于 `node:sqlite` 构建 WAL + CJK FTS5 检索、压缩检查点回滚与 Brotli/ETag/304 缓存；自动维护 `~/.Osmat/`（非密 `config.json`、`memory/{MEMORY,USER}.md`、`skills/`）。
 3. **AgentHub 一等主舞台、Magpie 只读看板与 Dovet 互传**：消费 `@xiaoran7/agenthub-remote-core` SSOT 对接远端工作站（含 Windows 内置 Runner、已有外部实例复用、韧性 SSE、跨机审批与洞察）；内置只读 Magpie `:3425` 插件（硬禁 `:3430`）与可选 Dovet Relay v2 工作台。
-4. **双端安全硬围栏与自建双路由远程桌面**：Android 端以 `:4391` `OsmatKeepAliveService` 破除息屏冻结，内置 `37.83 MB` Termux，绑定 StrongBox EC P-256 验签并由 `CashierHardFence` 硬阻断支付/密码页；Windows 端启用 `FloorJobCage` 零孤儿笼、禁控 `KeePassXC`/UAC/`SelfSet`，并按需懒加载 OpenUU 远程桌面（硬禁公共中继与公共 STUN，仅走 Tailnet/公网 443 自建双路由）。
+4. **双端安全硬围栏与远程操控**：Android 端通过 `:4391` `OsmatKeepAliveService`（默认关闭常驻通知，可选前台保活）应对息屏冻结，内置 `37.83 MiB` Termux，绑定 StrongBox/TEE EC P-256 验签并由 `CashierHardFence` 硬阻断支付/密码页；Windows 端启用 `FloorJobCage` 零孤儿笼、禁控 `KeePassXC`/UAC/`SelfSet`，远程操控复用已鉴权 `osmat-runner` 隧道传输 JPEG 增量帧（后端路由校验硬禁第三方公共中继与公共 STUN）。
 
 ---
 
@@ -65,17 +65,23 @@ Windows 桌面版在仓库根目录运行 `npm --workspace @osmat/desktop-win ru
 
 Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.79 源码](vendor/agenthub)，上游为 [xiaoran7/agenthub](https://github.com/xiaoran7/agenthub)，遵循 [MIT 许可](vendor/agenthub/LICENSE)。[源码锁](agenthub-compat.json) 记录上游提交和集成后的内容摘要。
 
+Windows 的内置 Runner 可为本机 Codex 会话加载桌面和隔离浏览器工具。在"设置 → 插件与工作站 → 本机执行器"点击"检测连接"，可查看本机组件和选中会话的工具状态。点击"为 CLI 启用"后，新开的普通 Codex CLI 也会加载这组工具。组件随 Windows 端升级，可在同一处修复或移除注册。手机接入该工作站后可让 Codex 调用 `control_status`。锁屏时隔离浏览器可继续工作，桌面操作需先解锁。浏览器由 [Microsoft Playwright](https://github.com/microsoft/playwright) 的 `playwright-core`（Apache-2.0）驱动本机 Chrome 或 Edge，每个控制进程使用独立的临时配置。
+
+CLI 配置编辑使用 [toml_edit](https://github.com/toml-rs/toml)，组件安装使用 [tempfile](https://github.com/Stebalien/tempfile) 和 [semver](https://github.com/dtolnay/semver) 管理临时文件和版本。
+
 常用校验命令与环境变量：
 
 | 命令 / 环境变量 | 说明 |
 | :--- | :--- |
-| `npm run check:lines` | 校验全仓源码与文档单文件 `<= 800` 行及纯 LF 换行 |
+| `npm run check:lines` | 校验全仓源码与文档单文件 `<= 800` 行，并对 CRLF 换行输出警告 |
 | `npm run sync:agenthub -- <上游提交哈希>` | 审核并更新仓内上游源码后，刷新版本、SHA-256 和依赖锁，运行全量校验 |
 | `npm --workspace @osmat/desktop-win run test:rust` | 测试桌面宿主、驱动和内置 Runner |
 | `npm test` | 运行工作区测试和 Remote Core 契约测试 |
 | `OSMAT_API_TOKEN` / `OSMAT_REQUIRE_AUTH=1` | 控制面常量时间 Bearer / `X-Osmat-Token` 访问令牌与强制鉴权开关（Docker 镜像默认开启） |
 | `OSMAT_ALLOWED_HOSTS` | 允许跨域访问控制面的受控域名/主机白名单（逗号分隔） |
-| `OSMAT_DATA_DIR` / `OSMAT_WORKSPACE_DIR` | 指定 SQLite/持久化状态目录（默认 `.osmat-data`）与默认受控工作区目录（默认 `.osmat-workspace`） |
+| `OSMAT_DATA_DIR` / `OSMAT_WORKSPACE_DIR` | 指定 SQLite/持久化状态目录（默认 `OSMAT_HOME` 或 `~/.Osmat`）与默认受控工作区目录（默认 `.osmat-workspace`） |
+| `VITE_OSMAT_RELEASE_BASE` | 前端构建期独立更新目录（仅允许无凭据/查询串/片段的 `https://`，默认 `/releases/osmat/`；支持写入已 gitignore 的 `apps/web/.env.local` 或 Docker `--build-arg`） |
+| `OSMAT_DOVET_CONFIG_PATH` / `DOVET_CONFIG_PATH` | Dovet 桌面端 `config.json` 只读自动发现路径（未设时回退 `~/.config/dovet/config.json` 或设置页手动配置） |
 
 ---
 
@@ -88,17 +94,17 @@ Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.79 源码](vendo
 | `@osmat/mobile-bridge` (`packages/mobile-bridge`) | 同构 TS ESM | Android `Tier 0..4` 选型、`[0, 1]` 快路径归纳、`SkillPiiScrubber` 与 Win32 门禁 |
 | `@osmat/plugins` (`packages/plugins`) | 同构 TS ESM | 四协议流式客户端、Magpie 5 维分级与 `:3425` 只读客户端、Dovet Relay v2 与 JSONC 剪枝 |
 | `@osmat/server` (`apps/server`) | Node.js 22+ | HTTP/SSE 控制面、SQLite WAL/FTS5、`quickjs-wasi` 沙箱、SSRF 防护、三插件代理与 ACP |
-| `@osmat/web` (`apps/web`) | Web / WebView | React 19 "桂花之色"亚克力工作台、AgentHub 主舞台、LaTeX 流式缓存与 OpenUU 远控台 |
+| `@osmat/web` (`apps/web`) | Web / WebView | React 19 工作台（默认纯色不透明画布 `solid`，可选亚克力/液态玻璃与壁纸）、AgentHub 主舞台、LaTeX 流式缓存与 Runner 隧道远控台 |
 | `apps/desktop-win` | Windows x64 | Rust + Tauri v2 无边框托盘壳 `osmat-desktop`（按需释放 WebView2）与 `osmat-win-driver` |
 | `apps/android-edge` | Android 8.0–17 | `dev.tanner.osmat`：`:4391` 回环 FGS、StrongBox P-256、Shizuku、`CashierHardFence` 与内置 Termux |
-| `deploy/` | Docker | 非 root + `tini` 控制面镜像 `hub.Dockerfile` 与自建 OpenUU 信令/中继模板 `openuu-relay/` |
+| `deploy/` | Docker | 非 root + `tini` 控制面镜像 `hub.Dockerfile` |
 
 ## Documentation
 
-模块化技术规范、威胁模型与跨端深水区设计详见 **[docs/00-INDEX.md](docs/00-INDEX.md)**（`01` 至 `10` 分册）与自建远控中继指南 **[deploy/openuu-relay/README.md](deploy/openuu-relay/README.md)**。
+模块化技术规范、威胁模型与跨端深水区设计详见 **[docs/00-INDEX.md](docs/00-INDEX.md)**（`01` 至 `12` 分册）。
 
 ## 开源溯源与许可证
 
-本项目基于 **MIT License** 开源（Author: **Tanner**）。致谢并遵循上游开源项目许可归属：`earendil-works/pi`（MIT）、`NousResearch/hermes-agent`（MIT）、`xiaoran7/agenthub` & `@xiaoran7/agenthub-remote-core`（MIT）、`ClawMobile`（MIT）、`RikkaApps/Shizuku-API`（Apache-2.0）、`termux/termux-packages` 及 `onekb/OpenUU v0.9.0`（MIT，见 [UPSTREAM.md](apps/web/public/vendor/openuu/UPSTREAM.md)）；`Oh My OpenAgent`（SUL-1.0）仅参考公开架构思想，本仓代码与提示词均为独立净室实现。
+本项目基于 **MIT License** 开源（Author: **Tanner**）。致谢并遵循上游开源项目许可归属：`earendil-works/pi`（MIT）、`NousResearch/hermes-agent`（MIT）、`xiaoran7/agenthub` & `@xiaoran7/agenthub-remote-core`（MIT）、`ClawMobile`（MIT）、`RikkaApps/Shizuku-API`（Apache-2.0）与 `termux/termux-packages`；`Oh My OpenAgent`（SUL-1.0）仅参考公开架构思想，本仓代码与提示词均为独立净室实现。
 
 界面图标使用 [Lucide React](https://github.com/lucide-icons/lucide)（ISC，含源自 Feather 的 MIT 图标）。

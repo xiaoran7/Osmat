@@ -4,29 +4,37 @@
  * zero boxed card, zero 3-dot pill chrome, zero fake timers, copy action only when expanded.
  * Author: Tanner
  */
-import { memo, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { IconCheck, IconChevronRight, IconCopy } from './Icons';
+import { copyTextUniversal } from './MarkdownCodeAndBlocks';
+import { MarkdownView } from './MarkdownView';
 
 export interface AgentHubThinkingAccordionProps {
   text: string;
+  title?: string;
   segmentCount?: number;
   isLive?: boolean;
   defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   isEn?: boolean;
 }
 
 export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion({
   text,
+  title,
   segmentCount = 1,
   isLive = false,
   defaultOpen = false,
+  onOpenChange,
   isEn = false,
 }: AgentHubThinkingAccordionProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
 
   const clean = text.trim();
-  if (!clean) return null;
+  if (!clean && !isLive) return null;
 
   const titleLabel = isLive
     ? (isEn ? 'Thinking' : '正在思考')
@@ -35,11 +43,11 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
       : (isEn ? 'Thought process' : '思考过程');
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(clean);
+    if (await copyTextUniversal(clean, isEn ? 'Thinking' : '思考过程')) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch { /* ignore */ }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    }
   };
 
   return (
@@ -49,10 +57,13 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
           type="button"
           className="cds-thinking-toggle"
           aria-expanded={open}
-          onClick={() => setOpen((p) => !p)}
+          onClick={() => {
+            setOpen(!open);
+            onOpenChange?.(!open);
+          }}
         >
           <span className={isLive ? 'remote-text-shimmer' : 'cds-thinking-title'}>
-            {titleLabel}
+            {title ?? titleLabel}
           </span>
           <span
             className={`cds-thinking-chevron${open ? ' open' : ''}`}
@@ -62,10 +73,10 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
           </span>
         </button>
 
-        {open ? (
+        {open && clean ? (
           <button
             type="button"
-            className="cds-thinking-copy"
+            className={`cds-thinking-copy${copied ? ' is-copied' : ''}`}
             onClick={() => void handleCopy()}
             aria-label={isEn ? 'Copy thinking' : '复制思考过程'}
           >
@@ -84,9 +95,11 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
         ) : null}
       </div>
 
-      <div className={`cds-thinking-body${open ? ' open' : ''}`}>
+      <div className={`cds-thinking-body${open ? ' open' : ''}`} aria-hidden={!open} inert={!open}>
         <div className="cds-thinking-body-inner">
-          <div className="cds-thinking-text">{clean}</div>
+          <div className="cds-thinking-text">
+            {open && <MarkdownView content={clean} keyPrefix="thinking" isStreaming={isLive} />}
+          </div>
         </div>
       </div>
     </div>

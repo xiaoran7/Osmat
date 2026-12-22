@@ -44,16 +44,41 @@ export function restoreRemoteTarget(runners: readonly RemoteRunnerInfo[], deskto
   };
 }
 
+export function pickDefaultRemoteTarget(runners: readonly RemoteRunnerInfo[], desktop: boolean): RemoteLaunchTarget | null {
+  const online = runners.filter(item => item.online);
+  for (const runner of online) {
+    const folders = buildCleanRunnerWorkspaces(runner);
+    const folder = folders[0];
+    if (!folder) continue;
+    const options = { excludeOsmat: desktop && runner.localDirect };
+    const agentType = resolveEffectiveRemoteAgent(readRememberedRemoteAgent(runner.id), runner, options);
+    if (!agentType) continue;
+    return {
+      runnerId: runner.id, runnerName: runner.deviceName || runner.id,
+      workspacePath: folder.wireWorkspaceId, displayPath: folder.displayPath, label: folder.name,
+      agentType,
+    };
+  }
+  return null;
+}
+
 export function useRemoteLaunchTarget(
   initial: RemoteLaunchTarget | null, runners: readonly RemoteRunnerInfo[] | undefined,
-  canRestore: boolean, desktop: boolean,
+  canRestore: boolean, desktop: boolean, requireRemote = false,
 ) {
   const [target, setTarget] = useState<RemoteLaunchTarget | null | undefined>(() => initial ?? readWelcomeTarget());
   useLayoutEffect(() => {
-    if (!canRestore || target !== undefined || !runners?.length) return;
-    const restored = restoreRemoteTarget(runners, desktop);
-    if (restored) setTarget(restored);
-  }, [canRestore, desktop, runners, target]);
+    if (!canRestore || !runners?.length) return;
+    if (target === undefined) {
+      const restored = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
+      if (restored) setTarget(restored);
+      return;
+    }
+    if (requireRemote && target === null) {
+      const fallback = restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
+      if (fallback) setTarget(fallback);
+    }
+  }, [canRestore, desktop, requireRemote, runners, target]);
 
   const selectTarget = useCallback((next: RemoteLaunchTarget | null) => {
     setTarget(next);

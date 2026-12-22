@@ -20,10 +20,11 @@ import {
   requestNotificationPermissionAction,
   setCachedHapticsEnabled,
   syncNativeAlertsEnabled,
-  triggerOsmatHaptic,
   type NotificationPermissionRequestResult,
   type NotificationPermissionState,
 } from './notificationsBridge';
+
+import { triggerTactileFeedback as triggerOsmatHaptic } from '../utils/interactionPhysics';
 
 export {
   dispatchOsmatNotification,
@@ -42,6 +43,8 @@ export {
   type NotificationPermissionState,
 };
 
+import { publicAssetUrl } from '../lib/platformGateway';
+
 export type SurfaceMaterialStyle = 'solid' | 'acrylic' | 'liquid';
 export type AccentPresetId = 'osmanthus' | 'forest' | 'teal' | 'blue' | 'violet' | 'amber' | 'rose';
 export type TextScaleStop = 'small' | 'default' | 'large' | 'largest';
@@ -51,8 +54,8 @@ export type DynamicPresetId = 'aurora' | 'bokeh' | 'ocean' | 'sunset' | 'prism' 
 export type MotionSpeedKind = 'paused' | 'calm' | 'vivid';
 export type BackdropStrengthKind = 'faint' | 'medium' | 'strong';
 
-export const DEFAULT_DESKTOP_WALLPAPER_URL = './wallpapers/osma-desktop.webp';
-export const DEFAULT_MOBILE_WALLPAPER_URL = './wallpapers/osma-mobile.webp';
+export const DEFAULT_DESKTOP_WALLPAPER_URL = publicAssetUrl('wallpapers/osma-desktop.webp');
+export const DEFAULT_MOBILE_WALLPAPER_URL = publicAssetUrl('wallpapers/osma-mobile.webp');
 export const CURRENT_GLASS_SCHEMA_VER = 7;
 export const CURRENT_PALETTE_VER = 2;
 export const CURRENT_NOTIF_SCHEMA_VER = 2;
@@ -475,10 +478,12 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
     const bridge = (window as unknown as {
       OsmatAndroidBridge?: {
         setSystemBarAppearance?: (darkTheme: boolean, darkTopBackdrop: boolean) => void;
+        setOverlayAppearance?: (dark: boolean, fill: string, ink: string) => void;
         setSystemBarTheme?: (dark: boolean) => void;
       };
     }).OsmatAndroidBridge;
     const darkTopBackdrop = prefs.background.mode === 'default';
+    bridge?.setOverlayAppearance?.(isDark, isDark ? pal.darkFill : pal.lightFill, isDark ? pal.darkInk : pal.lightInk);
     if (bridge?.setSystemBarAppearance) {
       bridge.setSystemBarAppearance(isDark, darkTopBackdrop);
     } else if (bridge?.setSystemBarTheme) {

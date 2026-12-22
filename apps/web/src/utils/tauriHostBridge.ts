@@ -511,11 +511,13 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     let syncRaf = 0;
     let delayedTimer = 0;
     let lastSignature = '';
+    let overlayActive = false;
     const observedEls = new Set<HTMLElement>();
 
     const pushCaptionRects = () => {
       const payload = resolveActiveCaptionPayload(topbarEl);
       if (!payload) return;
+      overlayActive = payload.barHeight === 0 && Boolean(document.querySelector('dialog[open], .ht-sheet-backdrop, .rd-overlay'));
       const signature = JSON.stringify(payload);
       if (signature === lastSignature) return;
       lastSignature = signature;
@@ -558,37 +560,52 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       scheduleSync();
     }, 80);
 
+    const OVERLAY_SELECTOR = 'dialog, .ht-sheet-backdrop, .rd-overlay, .ht-settings-header';
+    const hasOverlayNode = (list: NodeList): boolean => {
+      for (let i = 0; i < list.length; i += 1) {
+        const node = list[i];
+        if (!node || node.nodeType !== 1) continue;
+        const el = node as HTMLElement;
+        if (
+          el.tagName === 'DIALOG' ||
+          el.classList.contains('ht-sheet-backdrop') ||
+          el.classList.contains('rd-overlay') ||
+          el.classList.contains('settings-page') ||
+          (el.firstElementChild && el.querySelector(OVERLAY_SELECTOR))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
     const bodyObserver = new MutationObserver((records) => {
       let relevant = false;
       for (const rec of records) {
         if (rec.type === 'attributes') {
           if (rec.attributeName === 'open') {
-            relevant = true;
-            break;
+            if (rec.target.nodeName === 'DIALOG') { relevant = true; break; }
+            continue;
           }
           if (
-            rec.target instanceof HTMLElement &&
-            (rec.target.classList.contains('settings-page') ||
-              rec.target.classList.contains('remote-sidebar'))
+            rec.target.nodeType === 1 &&
+            ((rec.target as HTMLElement).classList.contains('settings-page') ||
+              (rec.target as HTMLElement).classList.contains('remote-sidebar'))
           ) {
             relevant = true;
             break;
           }
         } else if (rec.type === 'childList') {
-          for (const node of [...Array.from(rec.addedNodes), ...Array.from(rec.removedNodes)]) {
-            if (
-              node instanceof HTMLElement &&
-              (node.tagName === 'DIALOG' ||
-                node.classList.contains('ht-sheet-backdrop') ||
-                node.classList.contains('rd-overlay') ||
-                node.classList.contains('settings-page') ||
-                node.querySelector?.('dialog, .ht-sheet-backdrop, .rd-overlay, .ht-settings-header'))
-            ) {
-              relevant = true;
-              break;
-            }
+          if (
+            !(overlayActive && rec.removedNodes.length > 0) &&
+            rec.target.nodeType === 1 &&
+            (rec.target as HTMLElement).closest('.remote-md-content, .ah-timeline-list')
+          ) {
+            continue;
           }
-          if (relevant) break;
+          if (hasOverlayNode(rec.addedNodes) || hasOverlayNode(rec.removedNodes)) {
+            relevant = true;
+            break;
+          }
         }
       }
       if (relevant) {

@@ -81,7 +81,9 @@ val syncWebWorkbenchAssets = tasks.register<Sync>("syncWebWorkbenchAssets") {
         }
     }
     if (webDistDir.exists()) {
-        from(webDistDir)
+        from(webDistDir) {
+            exclude("wallpapers/osma-desktop.webp")
+        }
     }
     into(layout.buildDirectory.dir("generated/webAssets/web"))
 }
@@ -119,8 +121,8 @@ android {
         // allow native execve() of embedded Termux distribution binaries in filesDir/usr/bin.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 20980
-        versionName = "2.9.8"
+        versionCode = 21050
+        versionName = "2.10.5"
         buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServicesConfig.toString())
         buildConfigField("String", "WEB_ASSET_STAMP", "\"$webAssetStamp\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -130,14 +132,14 @@ android {
     productFlavors {
         create("arm64") {
             dimension = "abi"
-            versionCode = 20980
+            versionCode = 21050
             ndk {
                 abiFilters += "arm64-v8a"
             }
         }
         create("x86_64") {
             dimension = "abi"
-            versionCode = 20981
+            versionCode = 21051
             ndk {
                 abiFilters += "x86_64"
             }

@@ -281,7 +281,7 @@ export function fetchPinnedHttpResponse(
         path: reqPath,
         method: 'GET',
         agent: false,
-        headers: { ...headers, Host: parsedUrl.host, 'Accept-Encoding': 'identity' },
+        headers: { 'Accept-Encoding': 'gzip, deflate, br', ...headers, Host: parsedUrl.host },
         lookup: customLookup as never,
         ...(targets.length > 1 ? { autoSelectFamily: true } : {}),
         ...(isHttps && isIP(rawHost) === 0 ? { servername: rawHost } : {}),
@@ -310,20 +310,21 @@ export function fetchPinnedHttpResponse(
         }
 
         let bodyStream: Readable = res;
+        const zlibOpts = { maxOutputLength: 4 * 1024 * 1024 };
         if (contentEncoding === 'gzip' || contentEncoding === 'x-gzip') {
           respHeaders.delete('content-encoding');
           respHeaders.delete('content-length');
-          bodyStream = res.pipe(createGunzip());
+          bodyStream = res.pipe(createGunzip(zlibOpts));
           res.once('error', (err) => bodyStream.destroy(err));
         } else if (contentEncoding === 'deflate') {
           respHeaders.delete('content-encoding');
           respHeaders.delete('content-length');
-          bodyStream = res.pipe(createInflate());
+          bodyStream = res.pipe(createInflate(zlibOpts));
           res.once('error', (err) => bodyStream.destroy(err));
         } else if (contentEncoding === 'br') {
           respHeaders.delete('content-encoding');
           respHeaders.delete('content-length');
-          bodyStream = res.pipe(createBrotliDecompress());
+          bodyStream = res.pipe(createBrotliDecompress(zlibOpts));
           res.once('error', (err) => bodyStream.destroy(err));
         }
 
@@ -341,6 +342,7 @@ export function fetchPinnedHttpResponse(
               if (streamClosed) return;
               try {
                 controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                if ((controller.desiredSize ?? 0) <= 0) bodyStream.pause();
               } catch {
                 streamClosed = true;
                 signal.removeEventListener('abort', onStreamAbort);
@@ -358,6 +360,9 @@ export function fetchPinnedHttpResponse(
               signal.removeEventListener('abort', onStreamAbort);
               try { controller.error(err); } catch { /* already closed */ }
             });
+          },
+          pull() {
+            if (!streamClosed) bodyStream.resume();
           },
           cancel() {
             streamClosed = true;

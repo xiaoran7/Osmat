@@ -1,4 +1,4 @@
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { stat as fsStat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -40,7 +40,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
 } from './production-executors.js';
-import { executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
+import { disposeQuickJsWarmPool, executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
 import { handleEmbeddedAgentHubRoute } from './routes-agenthub-v3.js';
 import { handleDovetPluginRoute } from './routes-dovet-plugin.js';
 import { handleMagpiePluginRoute } from './routes-magpie-plugin.js';
@@ -50,7 +50,7 @@ import { handleOsmatM3Route } from './routes-m3.js';
 import { handleOsmatM4Route } from './routes-m4.js';
 import { handleOsmatProductRoute } from './routes-product.js';
 import { CollabRuntime, handleCollabRoute } from './routes-collab.js';
-import { HttpPayloadError, enforceCookieFreeOriginSafety, handleOsmatV2Route, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
+import { HttpPayloadError, SERVER_VERSION, enforceCookieFreeOriginSafety, handleOsmatV2Route, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
 import { OsmatHubStore, computeCanonicalSha256, normalizeCreateRunInput, type OsmatHubEvent, type StoredRunRecord } from './store.js';
 import { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -127,18 +127,7 @@ const MIME_TYPES: Record<string, string> = {
   '.map': 'application/json; charset=utf-8',
 };
 
-declare const __OSMAT_BUNDLED_VERSION__: string | undefined;
-
-const SERVER_PKG_PATH = resolve(fileURLToPath(new URL('.', import.meta.url)), '../package.json');
-export const SERVER_VERSION: string = (() => {
-  try {
-    const parsed = JSON.parse(readFileSync(SERVER_PKG_PATH, 'utf8')) as { version?: string };
-    if (parsed.version?.trim()) return parsed.version.trim();
-  } catch { /* bundled desktop hub has no sibling package.json */ }
-  return typeof __OSMAT_BUNDLED_VERSION__ === 'string' && __OSMAT_BUNDLED_VERSION__.trim()
-    ? __OSMAT_BUNDLED_VERSION__.trim()
-    : '0.0.0';
-})();
+export { SERVER_VERSION };
 
 function applyCommonHeaders(req: IncomingMessage, res: ServerResponse, boundPort?: number): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -162,7 +151,7 @@ function applyCommonHeaders(req: IncomingMessage, res: ServerResponse, boundPort
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1:4390');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar');
   res.setHeader('Access-Control-Expose-Headers', 'x-agenthub-replay-epoch, X-Osmat-Run-Id, X-Osmat-Session-Id, ETag');
 }
 
@@ -390,7 +379,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     streamTurnOverride: options.streamTurnOverride,
     fetchImpl: options.fetchImpl,
   };
-  const m2Options = { desktopBridge, workspace };
+  const m2Options = { desktopBridge, workspace, localRunnerDirect };
   const m3Options = { apkSearchDir: options.apkSearchDir, skipAdbProbe: options.skipAdbProbe };
   const configuredPort = options.port ?? (Number(process.env.PORT) || 4390);
   const defaultStaticDir = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../web/dist');
@@ -723,7 +712,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     await stopAllBackgroundProcesses();
     await Promise.all([store.flush(), productStore.flush()]);
     productStore.close();
-    collab.close();
+    collab.close(); disposeQuickJsWarmPool();
   };
   shutdownHubFn = shutdown;
 

@@ -1,4 +1,4 @@
-import { computeDeterministicPrefixHash } from '@osmat/harness';
+import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import type { RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 
 // Preserve the core fold's reference-based fast path when a stream appends to the same snapshot.

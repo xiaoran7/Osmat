@@ -8,7 +8,7 @@
  * - Osmat Native (`edit_file`, `write_file`, `delete_file`, Myers `diffStat.patch`)
  * Author: Tanner
  */
-import { buildUnifiedDiffPatch } from '@osmat/harness';
+import { buildUnifiedDiffPatch } from '@osmat/harness/unified-diff';
 
 export type DiffLineKind = 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
 

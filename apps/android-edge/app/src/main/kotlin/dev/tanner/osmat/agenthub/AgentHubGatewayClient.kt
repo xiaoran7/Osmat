@@ -402,6 +402,7 @@ class AgentHubGatewayClient(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = SSE_READ_TIMEOUT_MS
                 setRequestProperty("Accept", "text/event-stream")
+                setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("Cache-Control", "no-cache")
                 if (!lastEventId.isNullOrBlank()) setRequestProperty("Last-Event-ID", lastEventId)
                 attachCredentials(this, validated.isHttps, cfg)

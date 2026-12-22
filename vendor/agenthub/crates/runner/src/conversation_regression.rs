@@ -6,6 +6,95 @@ fn message(role: &str, text: &str) -> Value {
 }
 
 #[test]
+fn codex_reads_uuid_segments_alongside_the_original_rollout() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let thread = "11111111-2222-3333-4444-555555555555";
+    let segment = "22222222-3333-4444-5555-666666666666";
+    let first = dir.join(format!("rollout-2026-12-19T20-47-39-{thread}.jsonl"));
+    let next = dir.join(format!(
+        "rollout-2026-12-19T20-48-12-{thread}_{segment}.jsonl"
+    ));
+    let meta = json!({"type":"session_meta","payload":{"id":thread}});
+    let prompt = message("user", "check");
+    let answer = message("assistant", "done");
+    fs::write(&first, format!("{meta}\n{prompt}\n")).unwrap();
+    fs::write(&next, format!("{meta}\n{prompt}\n{answer}\n")).unwrap();
+
+    // A mirror restored after restart only knows the unchanged original file.
+    let previous = first.metadata().unwrap();
+    let saved = [(first, previous.len(), previous.modified().ok())];
+    let (files, items) =
+        load_session_conversation_if_changed(home.path(), AgentType::Codex, thread, None, &saved)
+            .unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["text"], "check");
+    assert_eq!(items[1]["text"], "done");
+    assert!(
+        load_session_conversation_if_changed(home.path(), AgentType::Codex, thread, None, &files)
+            .is_none()
+    );
+    assert!(load_session_conversation(home.path(), AgentType::Codex, segment).is_empty());
+}
+
+#[test]
+fn codex_watcher_adds_a_segment_to_an_open_date_only_rollout() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let thread = "11111111-2222-3333-4444-555555555555";
+    let segment = "22222222-3333-4444-5555-666666666666";
+    let meta = json!({"type":"session_meta","payload":{"id":thread}});
+    fs::write(
+        dir.join(format!("rollout-2026-12-18-{thread}.jsonl")),
+        format!("{meta}\n{}\n", message("user", "first")),
+    )
+    .unwrap();
+    let load = |known: &[TranscriptFileFingerprint]| {
+        load_session_conversation_if_changed(home.path(), AgentType::Codex, thread, None, known)
+    };
+    let (saved, initial) = load(&[]).unwrap();
+    assert_eq!(initial.len(), 1);
+    fs::write(
+        dir.join(format!(
+            "rollout-2026-12-19T20-48-12-{thread}_{segment}.jsonl"
+        )),
+        format!("{meta}\n{}\n", message("assistant", "new")),
+    )
+    .unwrap();
+    crate::live_watcher::bump_for_test();
+    let (files, items) = load(&saved).unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(items[0]["text"], "first");
+    assert_eq!(items[1]["text"], "new");
+    assert!(load(&files).is_none());
+}
+
+#[test]
+fn codex_short_continuation_keeps_middle_of_large_original_within_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let mut first = fs::File::create(dir.join("rollout-2026-12-18-parts.jsonl")).unwrap();
+    let padding = " ".repeat(6 * 1024 * 1024);
+    writeln!(first, "{}", message("user", "opening")).unwrap();
+    writeln!(first, "{padding}\n{}", message("assistant", "middle")).unwrap();
+    writeln!(first, "{padding}\n{padding}\n{}", message("user", "end")).unwrap();
+    drop(first);
+    fs::write(
+        dir.join("rollout-2026-12-19T20-48-12-parts_continuation.jsonl"),
+        message("assistant", "answer").to_string(),
+    )
+    .unwrap();
+    let items = load_session_conversation(home.path(), AgentType::Codex, "parts");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[1]["text"], "middle");
+    assert_eq!(items[3]["text"], "answer");
+}
+
+#[test]
 fn codex_turn_duration_survives_append_and_full_reload() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".codex/sessions");

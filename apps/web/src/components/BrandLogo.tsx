@@ -1,3 +1,5 @@
+import { publicAssetUrl } from '../lib/platformGateway';
+
 export interface BrandLogoProps {
   size?: number;
   variant?: 'badge' | 'mark' | 'mono';
@@ -37,7 +39,7 @@ export function BrandLogo({ size = 34, variant = 'badge', className }: BrandLogo
     );
   }
 
-  const iconSrc = size >= 40 ? './icons/osma-icon-192.png' : './icons/osma-icon-128.png';
+  const iconSrc = publicAssetUrl(size >= 40 ? 'icons/osma-icon-192.png' : 'icons/osma-icon-128.png');
   const radius = Math.max(6, Math.round(size * 0.24));
 
   return (

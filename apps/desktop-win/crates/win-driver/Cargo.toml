@@ -1,6 +1,6 @@
 [package]
 name = "osmat-win-driver"
-version = "2.9.8"
+version = "2.10.5"
 edition = "2021"
 authors = ["Tanner"]
 license = "MIT"
@@ -30,6 +30,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",

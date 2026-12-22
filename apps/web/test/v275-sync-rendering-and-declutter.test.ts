@@ -171,9 +171,12 @@ describe('Osmat v2.7.5 — Session Rendering, Sync Safety & UI Whitespace Cleanu
     expect(collapsedThinking).not.toContain('cds-thinking-copy');
 
     const openThinking = renderToStaticMarkup(
-      createElement(AgentHubThinkingAccordion, { text: 'Internal plan', isLive: false, defaultOpen: true, isEn: false }),
+      createElement(AgentHubThinkingAccordion, { text: '## 排查\n\n- **检查** `version`', isLive: false, defaultOpen: true, isEn: false }),
     );
     expect(openThinking).toContain('cds-thinking-copy');
+    expect(openThinking).toContain('md-h2');
+    expect(openThinking).toContain('<strong>检查</strong>');
+    expect(openThinking).toContain('md-inline-code');
     expect(openThinking).not.toContain('cds-thinking-dots');
 
     const localThinking = renderToStaticMarkup(

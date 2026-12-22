@@ -1,6 +1,7 @@
 /**
  * Osmat HTTP Response Compression, ETag/304 Cache & In-Memory Static Asset Cache (`http-perf.ts`).
- * - Adaptive Brotli (quality 4, TEXT mode) & Gzip (level 6) for JSON >= 1 KiB and text static assets
+ * - Adaptive Brotli (q=2 dynamic / q=5 static, TEXT mode) & Gzip (level 4 dynamic / level 6 static)
+ *   for JSON >= 1 KiB and compressible static assets (async off-thread compression for >= 64 KiB)
  * - Bounded LRU pre-serialized + pre-compressed response cache keyed by `(cacheKey, etag, encoding)`
  * - In-memory immutable static asset cache (zero disk stat/read/re-compress on hot static hits)
  * - Cached `OSMAT_ALLOWED_HOSTS` parser with automatic invalidation on env mutation
@@ -9,45 +10,117 @@
 import { readFile, stat as fsStat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname } from 'node:path';
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
+import { brotliCompress, brotliCompressSync, constants as zlibConstants, gzip, gzipSync } from 'node:zlib';
 
 export type NegotiatedEncoding = 'br' | 'gzip' | 'identity';
 
 const COMPRESS_MIN_BYTES = 1024;
+const ASYNC_COMPRESS_MIN_BYTES = 64 * 1024;
 const MAX_CACHED_STATIC_BYTES = 4 * 1024 * 1024;
 const MAX_STATIC_CACHE_TOTAL_BYTES = 24 * 1024 * 1024;
+const MAX_JSON_CACHE_TOTAL_BYTES = 16 * 1024 * 1024;
 const NON_IMMUTABLE_STAT_TTL_MS = 2_000;
+const NO_COMPRESS_HEADER = 'x-osmat-no-compress';
 
 const COMPRESSIBLE_STATIC_EXTS = new Set([
-  '.html', '.js', '.mjs', '.css', '.json', '.svg', '.txt', '.map', '.xml',
+  '.html', '.js', '.mjs', '.css', '.json', '.svg', '.txt', '.map', '.xml', '.wasm',
 ]);
 
 export function negotiateEncoding(req?: IncomingMessage): NegotiatedEncoding {
   if (!req) return 'identity';
   const raw = req.headers['accept-encoding'];
   if (typeof raw !== 'string' || !raw) return 'identity';
-  const lower = raw.toLowerCase();
-  if (lower.includes('br') && !lower.includes('br;q=0')) return 'br';
-  if (lower.includes('gzip') && !lower.includes('gzip;q=0')) return 'gzip';
+  let brQ = -1;
+  let gzipQ = -1;
+  let identityQ = -1;
+  let starQ = -1;
+  for (const part of raw.toLowerCase().split(',')) {
+    const segs = part.trim().split(';');
+    const token = segs[0]?.trim();
+    if (!token) continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i += 1) {
+      const kv = segs[i]!.trim().split('=');
+      if (kv[0]?.trim() === 'q' && kv[1] !== undefined) {
+        const parsed = Number.parseFloat(kv[1].trim());
+        q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+      }
+    }
+    if (token === 'br') brQ = q;
+    else if (token === 'gzip' || token === 'x-gzip') gzipQ = q;
+    else if (token === 'identity') identityQ = q;
+    else if (token === '*') starQ = q;
+  }
+  const effBr = brQ >= 0 ? brQ : Math.max(0, starQ);
+  const effGzip = gzipQ >= 0 ? gzipQ : Math.max(0, starQ);
+  const effId = identityQ >= 0 ? identityQ : (starQ >= 0 ? starQ : 1);
+  if (effBr > 0 && effBr >= effGzip && (brQ >= 0 || effBr > effId || starQ > 0)) {
+    if (identityQ < 0 || effBr >= identityQ) return 'br';
+  }
+  if (effGzip > 0 && (gzipQ >= 0 || effGzip > effId || starQ > 0)) {
+    if (identityQ < 0 || effGzip >= identityQ) return 'gzip';
+  }
   return 'identity';
 }
 
-export function compressBuffer(raw: Buffer, encoding: NegotiatedEncoding, quality = 2): { body: Buffer; encoding: NegotiatedEncoding } {
+function stripWeakTag(tag: string): string {
+  const t = tag.trim();
+  return t.startsWith('W/') || t.startsWith('w/') ? t.slice(2).trim() : t;
+}
+
+export function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  if (trimmed === etag) return true;
+  const target = stripWeakTag(etag);
+  for (const part of trimmed.split(',')) {
+    if (stripWeakTag(part) === target) return true;
+  }
+  return false;
+}
+
+function brotliOptions(rawLen: number, quality: number, binary = false) {
+  return {
+    params: {
+      [zlibConstants.BROTLI_PARAM_MODE]: binary ? zlibConstants.BROTLI_MODE_GENERIC : zlibConstants.BROTLI_MODE_TEXT,
+      [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
+      [zlibConstants.BROTLI_PARAM_SIZE_HINT]: rawLen,
+    },
+  };
+}
+
+export function compressBuffer(raw: Buffer, encoding: NegotiatedEncoding, quality = 2, binary = false): { body: Buffer; encoding: NegotiatedEncoding } {
   if (encoding === 'identity' || raw.length < COMPRESS_MIN_BYTES) {
     return { body: raw, encoding: 'identity' };
   }
   if (encoding === 'br') {
-    const compressed = brotliCompressSync(raw, {
-      params: {
-        [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
-        [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
-        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-      },
-    });
+    const compressed = brotliCompressSync(raw, brotliOptions(raw.length, quality, binary));
     return compressed.length < raw.length ? { body: compressed, encoding: 'br' } : { body: raw, encoding: 'identity' };
   }
   const compressed = gzipSync(raw, { level: quality >= 4 ? 6 : 4 });
   return compressed.length < raw.length ? { body: compressed, encoding: 'gzip' } : { body: raw, encoding: 'identity' };
+}
+
+function compressBufferAsync(
+  raw: Buffer,
+  encoding: NegotiatedEncoding,
+  quality: number,
+  done: (out: { body: Buffer; encoding: NegotiatedEncoding }) => void,
+  binary = false,
+): void {
+  if (encoding === 'identity' || raw.length < COMPRESS_MIN_BYTES) {
+    done({ body: raw, encoding: 'identity' });
+    return;
+  }
+  const cb = (err: Error | null, compressed?: Buffer) => {
+    if (!err && compressed && compressed.length < raw.length) done({ body: compressed, encoding });
+    else done({ body: raw, encoding: 'identity' });
+  };
+  if (encoding === 'br') brotliCompress(raw, brotliOptions(raw.length, quality, binary), cb);
+  else gzip(raw, { level: quality >= 4 ? 6 : 4 }, cb);
 }
 
 function appendVaryAcceptEncoding(res: ServerResponse, extraHeaders?: Record<string, string>): Record<string, string> {
@@ -59,6 +132,26 @@ function appendVaryAcceptEncoding(res: ServerResponse, extraHeaders?: Record<str
   return { ...(extraHeaders ?? {}), Vary: nextVary };
 }
 
+function writePayload(
+  res: ServerResponse,
+  req: IncomingMessage | undefined,
+  statusCode: number,
+  headers: Record<string, string>,
+  body: Buffer,
+  encoding: NegotiatedEncoding,
+): void {
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
+  headers['Content-Length'] = String(body.length);
+  if (encoding !== 'identity') headers['Content-Encoding'] = encoding;
+  try {
+    res.writeHead(statusCode, headers);
+    if (req?.method === 'HEAD') res.end();
+    else res.end(body);
+  } catch {
+    if (!res.destroyed) res.destroy();
+  }
+}
+
 export function sendOptimizedJson(
   res: ServerResponse,
   statusCode: number,
@@ -67,20 +160,27 @@ export function sendOptimizedJson(
 ): void {
   const raw = Buffer.from(JSON.stringify(payload), 'utf8');
   const req = (res as ServerResponse & { req?: IncomingMessage }).req;
-  const preferred = negotiateEncoding(req);
-  const { body, encoding } = compressBuffer(raw, preferred);
+  let cleanExtra = extraHeaders;
+  let skipCompress = false;
+  if (extraHeaders) {
+    const matchedKeys = Object.keys(extraHeaders).filter((k) => k.toLowerCase() === NO_COMPRESS_HEADER);
+    if (matchedKeys.length > 0) {
+      skipCompress = matchedKeys.some((k) => extraHeaders[k] === '1');
+      cleanExtra = { ...extraHeaders };
+      for (const k of matchedKeys) delete cleanExtra[k];
+    }
+  }
+  const preferred: NegotiatedEncoding = skipCompress ? 'identity' : negotiateEncoding(req);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(body.length),
-    ...(raw.length >= COMPRESS_MIN_BYTES ? appendVaryAcceptEncoding(res, extraHeaders) : (extraHeaders ?? {})),
+    ...(!skipCompress && raw.length >= COMPRESS_MIN_BYTES ? appendVaryAcceptEncoding(res, cleanExtra) : (cleanExtra ?? {})),
   };
-  if (encoding !== 'identity') headers['Content-Encoding'] = encoding;
-  res.writeHead(statusCode, headers);
-  if (req?.method === 'HEAD') {
-    res.end();
+  if (preferred !== 'identity' && raw.length >= ASYNC_COMPRESS_MIN_BYTES) {
+    compressBufferAsync(raw, preferred, 2, ({ body, encoding }) => writePayload(res, req, statusCode, headers, body, encoding));
     return;
   }
-  res.end(body);
+  const { body, encoding } = compressBuffer(raw, preferred);
+  writePayload(res, req, statusCode, headers, body, encoding);
 }
 
 interface CachedJsonEntry {
@@ -91,10 +191,27 @@ interface CachedJsonEntry {
   expiresAt: number;
 }
 
+function jsonEntryByteCost(entry: CachedJsonEntry): number {
+  return entry.raw.length + (entry.br && entry.br !== entry.raw ? entry.br.length : 0) + (entry.gzip && entry.gzip !== entry.raw ? entry.gzip.length : 0);
+}
+
 /** Bounded LRU cache for hot read-only JSON endpoints (zero stringify + zero re-compress on cache hit). */
 export class JsonResponseCache {
   private readonly map = new Map<string, CachedJsonEntry>();
-  constructor(private readonly maxEntries = 32) {}
+  private totalBytes = 0;
+  constructor(private readonly maxEntries = 32, private readonly maxTotalBytes = MAX_JSON_CACHE_TOTAL_BYTES) {}
+
+  private evictIfNeeded(preserveKey?: string): void {
+    while ((this.map.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) && this.map.size > 1) {
+      let victim: [string, CachedJsonEntry] | undefined;
+      for (const pair of this.map.entries()) {
+        if (pair[0] !== preserveKey) { victim = pair; break; }
+      }
+      if (!victim) break;
+      this.map.delete(victim[0]);
+      this.totalBytes = Math.max(0, this.totalBytes - jsonEntryByteCost(victim[1]));
+    }
+  }
 
   send(
     req: IncomingMessage,
@@ -105,8 +222,7 @@ export class JsonResponseCache {
     options?: { cacheControl?: string; ttlMs?: number; extraHeaders?: Record<string, string> },
   ): void {
     const cacheControl = options?.cacheControl ?? 'no-cache';
-    const ifNoneMatch = req.headers['if-none-match'];
-    if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim() === etag) {
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
       res.writeHead(304, {
         ETag: etag,
         'Cache-Control': cacheControl,
@@ -120,6 +236,7 @@ export class JsonResponseCache {
     let entry = this.map.get(cacheKey);
     if (!entry || entry.etag !== etag || (entry.expiresAt > 0 && entry.expiresAt <= now)) {
       const raw = Buffer.from(JSON.stringify(buildPayload()), 'utf8');
+      if (entry) this.totalBytes = Math.max(0, this.totalBytes - jsonEntryByteCost(entry));
       entry = {
         etag,
         raw,
@@ -127,51 +244,55 @@ export class JsonResponseCache {
       };
       this.map.delete(cacheKey);
       this.map.set(cacheKey, entry);
-      while (this.map.size > this.maxEntries) {
-        const oldest = this.map.keys().next().value;
-        if (oldest !== undefined) this.map.delete(oldest);
-        else break;
-      }
+      this.totalBytes += raw.length;
+      this.evictIfNeeded(cacheKey);
+    } else {
+      // Refresh LRU position on cache hit.
+      this.map.delete(cacheKey);
+      this.map.set(cacheKey, entry);
     }
 
     const preferred = negotiateEncoding(req);
-    let body = entry.raw;
-    let usedEncoding: NegotiatedEncoding = 'identity';
-    if (preferred === 'br' && entry.raw.length >= COMPRESS_MIN_BYTES) {
-      if (!entry.br) {
-        const resBr = compressBuffer(entry.raw, 'br');
-        entry.br = resBr.encoding === 'br' ? resBr.body : entry.raw;
-      }
-      if (entry.br !== entry.raw) {
-        body = entry.br;
-        usedEncoding = 'br';
-      }
-    } else if (preferred === 'gzip' && entry.raw.length >= COMPRESS_MIN_BYTES) {
-      if (!entry.gzip) {
-        const resGz = compressBuffer(entry.raw, 'gzip');
-        entry.gzip = resGz.encoding === 'gzip' ? resGz.body : entry.raw;
-      }
-      if (entry.gzip !== entry.raw) {
-        body = entry.gzip;
-        usedEncoding = 'gzip';
-      }
-    }
-
     const headers: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': String(body.length),
       ETag: etag,
       'Cache-Control': cacheControl,
       ...appendVaryAcceptEncoding(res, options?.extraHeaders),
     };
-    if (usedEncoding !== 'identity') headers['Content-Encoding'] = usedEncoding;
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') res.end();
-    else res.end(body);
+    const sendEncoded = (buf: Buffer | undefined, enc: 'br' | 'gzip') => {
+      if (buf) {
+        writePayload(res, req, 200, headers, buf, buf === entry!.raw ? 'identity' : enc);
+        return;
+      }
+      const finish = (out: { body: Buffer; encoding: NegotiatedEncoding }) => {
+        const stored = out.encoding === enc ? out.body : entry!.raw;
+        if (!entry![enc]) {
+          entry![enc] = stored;
+          if (stored !== entry!.raw && this.map.get(cacheKey) === entry) {
+            this.totalBytes += stored.length;
+            this.evictIfNeeded(cacheKey);
+          }
+        }
+        writePayload(res, req, 200, headers, stored, stored === entry!.raw ? 'identity' : enc);
+      };
+      if (entry!.raw.length >= ASYNC_COMPRESS_MIN_BYTES) compressBufferAsync(entry!.raw, enc, 2, finish);
+      else finish(compressBuffer(entry!.raw, enc));
+    };
+    if (preferred === 'br' && entry.raw.length >= COMPRESS_MIN_BYTES) return sendEncoded(entry.br, 'br');
+    if (preferred === 'gzip' && entry.raw.length >= COMPRESS_MIN_BYTES) return sendEncoded(entry.gzip, 'gzip');
+    writePayload(res, req, 200, headers, entry.raw, 'identity');
+  }
+
+  delete(cacheKey: string): void {
+    const entry = this.map.get(cacheKey);
+    if (!entry) return;
+    this.map.delete(cacheKey);
+    this.totalBytes = Math.max(0, this.totalBytes - jsonEntryByteCost(entry));
   }
 
   clear(): void {
     this.map.clear();
+    this.totalBytes = 0;
   }
 }
 
@@ -303,7 +424,7 @@ export class StaticAssetCache {
   }
 
   serveItem(req: IncomingMessage, res: ServerResponse, item: StaticCacheItem): void {
-    if (req.headers['if-none-match'] === item.etag) {
+    if (ifNoneMatchMatches(req.headers['if-none-match'], item.etag)) {
       res.writeHead(304, {
         ETag: item.etag,
         'Cache-Control': item.cacheControl,
@@ -313,50 +434,39 @@ export class StaticAssetCache {
       return;
     }
 
-    let body = item.raw;
-    let encoding: NegotiatedEncoding = 'identity';
-    if (item.compressible) {
-      const preferred = negotiateEncoding(req);
-      if (preferred === 'br') {
-        if (!item.br) {
-          const brRes = compressBuffer(item.raw, 'br', 5);
-          item.br = brRes.encoding === 'br' ? brRes.body : item.raw;
-          if (item.br !== item.raw && this.cache.get(item.filePath) === item) {
-            this.evictIfNeeded(item.br.length, item.filePath);
-            this.totalBytes += item.br.length;
-          }
-        }
-        if (item.br !== item.raw) {
-          body = item.br;
-          encoding = 'br';
-        }
-      } else if (preferred === 'gzip') {
-        if (!item.gzip) {
-          const gzRes = compressBuffer(item.raw, 'gzip', 6);
-          item.gzip = gzRes.encoding === 'gzip' ? gzRes.body : item.raw;
-          if (item.gzip !== item.raw && this.cache.get(item.filePath) === item) {
-            this.evictIfNeeded(item.gzip.length, item.filePath);
-            this.totalBytes += item.gzip.length;
-          }
-        }
-        if (item.gzip !== item.raw) {
-          body = item.gzip;
-          encoding = 'gzip';
-        }
-      }
-    }
-
     const headers: Record<string, string> = {
       'Content-Type': item.mimeType,
-      'Content-Length': String(body.length),
       ETag: item.etag,
       'Cache-Control': item.cacheControl,
       ...appendVaryAcceptEncoding(res),
     };
-    if (encoding !== 'identity') headers['Content-Encoding'] = encoding;
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') res.end();
-    else res.end(body);
+    if (item.compressible) {
+      const preferred = negotiateEncoding(req);
+      const serveEnc = (enc: 'br' | 'gzip', quality: number) => {
+        const cached = item[enc];
+        if (cached) {
+          writePayload(res, req, 200, headers, cached, cached === item.raw ? 'identity' : enc);
+          return;
+        }
+        const finish = (out: { body: Buffer; encoding: NegotiatedEncoding }) => {
+          const stored = out.encoding === enc ? out.body : item.raw;
+          if (!item[enc]) {
+            item[enc] = stored;
+            if (stored !== item.raw && this.cache.get(item.filePath) === item) {
+              this.evictIfNeeded(stored.length, item.filePath);
+              this.totalBytes += stored.length;
+            }
+          }
+          writePayload(res, req, 200, headers, stored, stored === item.raw ? 'identity' : enc);
+        };
+        const isBinary = item.mimeType === 'application/wasm';
+        if (item.raw.length >= ASYNC_COMPRESS_MIN_BYTES) compressBufferAsync(item.raw, enc, quality, finish, isBinary);
+        else finish(compressBuffer(item.raw, enc, quality, isBinary));
+      };
+      if (preferred === 'br') return serveEnc('br', 5);
+      if (preferred === 'gzip') return serveEnc('gzip', 6);
+    }
+    writePayload(res, req, 200, headers, item.raw, 'identity');
   }
 }
 

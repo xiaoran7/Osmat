@@ -5,6 +5,7 @@
  */
 import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { brotliDecompress, gunzip, inflate } from 'node:zlib';
 import { getParsedAllowedHosts, sendOptimizedJson } from './http-perf.js';
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -50,41 +51,50 @@ export async function readJsonBody(
   let total = 0;
   await new Promise<void>((resolveRead, rejectRead) => {
     let settled = false;
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (err?: unknown): void => {
       if (settled) return;
       settled = true;
-      rejectRead(new HttpPayloadError(408, 'request_body_timeout', 'Request body read timed out.'));
-      req.destroy?.();
-    }, timeoutMs);
-    timer.unref?.();
-
-    const finishErr = (err: unknown): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectRead(err);
+      clearTimers();
+      if (err) rejectRead(err);
+      else resolveRead();
     };
+    const maxTotalMs = Math.max(timeoutMs * 4, 120_000);
+    let totalTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      finish(new HttpPayloadError(408, 'request_body_timeout', 'Request body read timed out.'));
+      req.destroy?.();
+    }, maxTotalMs);
+    totalTimer.unref?.();
+    const clearTimers = (): void => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; }
+    };
+    const armIdleTimer = (): void => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      timer = setTimeout(() => {
+        finish(new HttpPayloadError(408, 'request_body_timeout', 'Request body read timed out.'));
+        req.destroy?.();
+      }, timeoutMs);
+      timer.unref?.();
+    };
+    armIdleTimer();
 
     req.on('data', (chunk: Buffer | Uint8Array) => {
       if (settled) return;
+      armIdleTimer();
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
         req.resume?.();
         const limitLabel = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MiB` : `${maxBytes} bytes`;
-        finishErr(new Error(`Request body exceeds ${limitLabel} limit.`));
+        finish(new HttpPayloadError(413, 'payload_too_large', `Request body exceeds ${limitLabel} limit.`));
         return;
       }
       chunks.push(buf);
     });
-    req.on('error', finishErr);
-    req.on('aborted', () => finishErr(new HttpPayloadError(400, 'request_aborted', 'Request body aborted before completion.')));
-    req.on('end', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveRead();
-    });
+    req.on('error', (err) => finish(err));
+    req.on('aborted', () => finish(new HttpPayloadError(400, 'request_aborted', 'Request body aborted before completion.')));
+    req.on('end', () => finish());
   });
 
   const rawContentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim().toLowerCase() : '';
@@ -96,7 +106,31 @@ export async function readJsonBody(
   ) {
     throw new HttpPayloadError(415, 'unsupported_media_type', 'Content-Type must be application/json for non-empty request bodies.');
   }
-  const raw = (chunks.length === 0 ? '' : chunks.length === 1 ? chunks[0]!.toString('utf8') : Buffer.concat(chunks, total).toString('utf8')).trim();
+  let rawBuf = chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  const contentEncoding = typeof req.headers['content-encoding'] === 'string' ? req.headers['content-encoding'].trim().toLowerCase() : '';
+  if (rawBuf.length > 0 && contentEncoding && contentEncoding !== 'identity') {
+    if (contentEncoding !== 'gzip' && contentEncoding !== 'x-gzip' && contentEncoding !== 'br' && contentEncoding !== 'deflate') {
+      throw new HttpPayloadError(415, 'unsupported_content_encoding', `Unsupported Content-Encoding: ${contentEncoding}`);
+    }
+    rawBuf = await new Promise<Buffer>((resolveDec, rejectDec) => {
+      const cb = (err: Error | null, out: Buffer): void => {
+        if (err) {
+          const isOverflow = (err as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE';
+          rejectDec(isOverflow
+            ? new HttpPayloadError(413, 'payload_too_large', 'Decompressed request body exceeds limit.')
+            : new HttpPayloadError(400, 'invalid_compressed_body', 'Invalid compressed request body.'));
+          return;
+        }
+        if (out.length > maxBytes) rejectDec(new HttpPayloadError(413, 'payload_too_large', 'Decompressed request body exceeds limit.'));
+        else resolveDec(out);
+      };
+      const opts = { maxOutputLength: maxBytes + 1 };
+      if (contentEncoding === 'br') brotliDecompress(rawBuf, opts, cb);
+      else if (contentEncoding === 'deflate') inflate(rawBuf, opts, cb);
+      else gunzip(rawBuf, opts, cb);
+    });
+  }
+  const raw = rawBuf.toString('utf8').trim();
   if (!raw) return {};
   const parsed: unknown = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -251,7 +285,7 @@ export function isApiTokenAuthorized(
   const customToken = typeof req.headers['x-osmat-token'] === 'string' ? req.headers['x-osmat-token'].trim() : '';
   const isSseGet =
     (req.method ?? 'GET').toUpperCase() === 'GET' &&
-    (reqUrl.pathname === '/v1/events' || reqUrl.pathname === '/v3/remote/stream');
+    (reqUrl.pathname === '/v1/events' || reqUrl.pathname === '/v3/remote/stream' || reqUrl.pathname === '/v1/plugins/dovet/stream');
   const queryToken = isSseGet ? (reqUrl.searchParams.get('osmat_token')?.trim() ?? '') : '';
   const candidate = customToken || bearer || queryToken;
   if (!candidate) return false;

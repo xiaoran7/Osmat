@@ -20,11 +20,7 @@ import {
   formatRunnerRemoteBadge,
   mapDomButtonToRunner,
 } from '../src/lib/remoteDesktopInput';
-import {
-  buildDefaultDeviceProfile,
-  EMPTY_REMOTE_DESKTOP_DEFAULTS,
-  type RemoteDesktopStore,
-} from '../src/state/useRemoteDesktopStore';
+import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
 import { buildHostTelemetryTargets } from '../src/components/ContextHostTelemetryCard';
 import { DeviceDetailSheet } from '../src/components/DeviceDetailSheet';
 import { RemoteDesktopStatusCard, RemoteDesktopTopbar } from '../src/components/RemoteDesktopStageChrome';
@@ -52,17 +48,12 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
 
   it('renders DeviceDetailSheet with native light-dismiss dialog, zero Tailnet/OpenUU forms, and Runner auth status', () => {
     const stubStore: RemoteDesktopStore = {
-      defaults: { ...EMPTY_REMOTE_DESKTOP_DEFAULTS },
-      profiles: {},
       detailTarget: null,
       activeDesktopTarget: null,
       openDeviceDetail: () => {},
       closeDeviceDetail: () => {},
       openRemoteDesktop: () => {},
       closeRemoteDesktop: () => {},
-      getDeviceProfile: (k) => buildDefaultDeviceProfile(k, EMPTY_REMOTE_DESKTOP_DEFAULTS),
-      saveDeviceProfile: (k) => buildDefaultDeviceProfile(k, EMPTY_REMOTE_DESKTOP_DEFAULTS),
-      saveGlobalDefaults: () => {},
     };
 
     const html = renderToStaticMarkup(

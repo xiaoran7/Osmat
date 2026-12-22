@@ -9,6 +9,7 @@
  * Author: Tanner
  */
 import { cleanAttachmentTitle, firstPromptTitle } from './codexTranscript';
+import { publicAssetUrl } from './platformGateway';
 import type {
   RemoteDiscoveryCandidate,
   RemoteRunnerInfo,
@@ -129,7 +130,7 @@ export function isValidRemoteWorkspaceId(raw: string | undefined): boolean {
 /**
  * Resolves a wire-safe `workspace_path` for `connect` commands:
  * 1) Preserves valid opaque `ws-*` IDs directly (required by Cloud Gateway `parseRemoteCommand`).
- * 2) Reverse-maps readable paths (e.g. `D:/DemoSpace`) back to their `ws-*` ID via `runner.workspaceLabels`.
+ * 2) Reverse-maps readable paths (e.g. `D:/Workspace`) back to their `ws-*` ID via `runner.workspaceLabels`.
  * 3) Falls back to the first advertised `ws-*` workspace ID instead of sending invalid `"."`.
  */
 export function resolveWireWorkspaceId(
@@ -250,23 +251,23 @@ export function getAgentBrandMeta(rawAgent: string | undefined): AgentBrandMeta 
   const id = normalizeAgentProviderId(rawAgent);
   switch (id) {
     case 'claude':
-      return { id: 'claude', label: 'Claude Code', iconSrc: './icons/models/claude-color.svg', mono: false };
+      return { id: 'claude', label: 'Claude Code', iconSrc: publicAssetUrl('icons/models/claude-color.svg'), mono: false };
     case 'codex':
-      return { id: 'codex', label: 'Codex', iconSrc: './icons/models/codex-color.svg', mono: false };
+      return { id: 'codex', label: 'Codex', iconSrc: publicAssetUrl('icons/models/codex-color.svg'), mono: false };
     case 'antigravity':
-      return { id: 'antigravity', label: 'Antigravity', iconSrc: './icons/models/antigravity-color.svg', mono: false };
+      return { id: 'antigravity', label: 'Antigravity', iconSrc: publicAssetUrl('icons/models/antigravity-color.svg'), mono: false };
     case 'gemini':
-      return { id: 'gemini', label: 'Gemini CLI', iconSrc: './icons/models/gemini-color.svg', mono: false };
+      return { id: 'gemini', label: 'Gemini CLI', iconSrc: publicAssetUrl('icons/models/gemini-color.svg'), mono: false };
     case 'deepseek':
-      return { id: 'deepseek', label: 'DeepSeek', iconSrc: './icons/models/deepseek-color.svg', mono: false };
+      return { id: 'deepseek', label: 'DeepSeek', iconSrc: publicAssetUrl('icons/models/deepseek-color.svg'), mono: false };
     case 'qwen':
-      return { id: 'qwen', label: 'Qwen Code', iconSrc: './icons/models/qwen-color.svg', mono: false };
+      return { id: 'qwen', label: 'Qwen Code', iconSrc: publicAssetUrl('icons/models/qwen-color.svg'), mono: false };
     case 'kimi':
-      return { id: 'kimi', label: 'Kimi', iconSrc: './icons/models/kimi.svg', mono: true };
+      return { id: 'kimi', label: 'Kimi', iconSrc: publicAssetUrl('icons/models/kimi.svg'), mono: true };
     case 'grok':
-      return { id: 'grok', label: 'Grok', iconSrc: './icons/models/grok.svg', mono: true };
+      return { id: 'grok', label: 'Grok', iconSrc: publicAssetUrl('icons/models/grok.svg'), mono: true };
     case 'osmat':
-      return { id: 'osmat', label: 'Osmat', iconSrc: './icons/osma-icon-64.png', mono: false };
+      return { id: 'osmat', label: 'Osmat', iconSrc: publicAssetUrl('icons/osma-icon-64.png'), mono: false };
     case 'opencode':
       return { id: 'opencode', label: 'OpenCode', iconSrc: null, mono: true };
     default:
@@ -410,7 +411,7 @@ export function enrichSessionsWithRunners(
     const candidateAt = cand?.lastActivityAtMs;
     const codexTurnKnown = cand?.provider === 'codex' && typeof cand.desktopActive === 'boolean';
     const bindingAt = staleBinding ? undefined : sess.bindingStateAtMs ?? sess.lastActivityAtMs;
-    const candCanDriveStatus = !controlConnected && !currentTurnId;
+    const candCanDriveStatus = !controlConnected && !currentTurnId && rawState !== 'releasing_control';
     const candIsNewer = bindingAt === undefined
       ? !isTerminalExecutionState(rawState) && !(codexTurnKnown && isAnyLiveExecutionState(rawState))
       : candidateAt !== undefined && (candidateAt > bindingAt ||
@@ -426,7 +427,10 @@ export function enrichSessionsWithRunners(
     const finishedControlledTurn = controlConnected && currentTurnId === null && rawState === 'running' &&
       codexTurnKnown && candState === 'idle' && cand?.desktopActive === false &&
       (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
-    if (finishedControlledTurn) {
+    // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
+    const idlePreview = rawState === 'unknown' && !controlConnected && currentTurnId === null && !sess.desktopActive &&
+      cand?.provider === 'codex' && cand.desktopActive === false && candState === 'idle';
+    if (finishedControlledTurn || idlePreview) {
       resolvedState = 'idle';
     } else if (candCanDriveStatus && candExplicitlySettled
         && (candIsNewer || (!codexTurnKnown && isAnyLiveExecutionState(rawState) && (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0)))) {

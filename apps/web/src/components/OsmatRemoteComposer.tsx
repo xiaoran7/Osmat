@@ -83,9 +83,10 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const launchingRemoteRef = useRef<boolean>(false);
   const [browseLaunchReq, setBrowseLaunchReq] = useState<{ runner: RemoteRunnerInfo; agentType: string } | null>(null);
   const isWelcomeComposer = store.activeSession === null;
-  const desktop = !isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const desktop = !isPlatformGateway && !isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [remoteLaunchTarget, setRemoteLaunchTarget] = useRemoteLaunchTarget(
-    initialRemoteLaunchTarget, agentHub?.runners, isWelcomeComposer && stageVisible && Boolean(agentHub?.configured), desktop,
+    initialRemoteLaunchTarget, agentHub?.runners, isWelcomeComposer && stageVisible && Boolean(agentHub?.configured), desktop, isPlatformGateway,
   );
   const activeRemoteLaunch = isWelcomeComposer ? remoteLaunchTarget : null;
   const activeRemoteRunner = useMemo(
@@ -412,6 +413,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         });
       return;
     }
+    if (isPlatformGateway) {
+      store.pushToast(isEn ? 'Select an online workstation and folder first.' : '请先选择一个在线工作站与工作目录');
+      setOpenMenu('workspace');
+      return;
+    }
     if (!checkLocalImages()) return;
     composerTextRef.current = '';
     writeSessionDraft(draftScopeKey, '');
@@ -549,6 +555,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               {openMenu === 'remote-agent' && (
                 <ComposerRemoteAgentPopover
                   runners={agentHub?.runners ?? []} localAgents={store.agents} desktop={desktop}
+                  hideLocalAgents={isPlatformGateway}
                   currentRunnerId={activeRemoteLaunch?.runnerId} currentAgentId={activeRemoteAgentId || store.selectedAgentId}
                   isEn={isEn} isMobile={isMobile} anchorRef={agentWrapRef}
                   onSelectLocal={id => {

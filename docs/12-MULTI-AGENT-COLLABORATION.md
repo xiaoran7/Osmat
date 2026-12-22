@@ -25,7 +25,7 @@
 | :--- | :--- | :--- |
 | `readonly` | 探索、检索、代码审查 | 硬禁所有写工具与破坏性 Shell 命令，无限并发 |
 | `scoped_shared` | 同仓非重叠模块的轻量快改（0 拷贝、0 重编译） | 必须声明排他 `writeScope`（glob 白名单）；与其他活跃写租约有交集时拒绝同树并发（自动建议升格 `isolated_worktree`）；命中热点文件 `protectedHotspots` 时拒绝直写 |
-| `isolated_worktree` | **双轨默认并行策略**：检测到同仓已有活跃写任务时自动选用，或重重构手动开启 | 独立 `git worktree` + `osmat/slot/<slotId>` 分支；Worker 永无权直接修改主工作树或 `merge main` |
+| `isolated_worktree` | **双轨默认并行策略**：检测到同仓已有活跃写任务时自动选用，或重重构手动开启 | 独立 `git worktree` + `osmat/slot/<slug>-<shortId>` 分支；Worker 永无权直接修改主工作树或 `merge main` |
 
 ### 铁律 2：带意图的乐观锁（Intent-CAS）与决策账本
 在 [workspace-ops.ts](../apps/server/src/workspace-ops.ts) 原有 `computeContentReadToken` 与 `LINE#HASH|` 基础上，建立单仓 SQLite WAL 仲裁内核 `RepoArbiter`：
@@ -43,19 +43,19 @@
 - 隔离 Worktree 槽位收尾统一进入 **Osmat 单一顺序合并队列**：
   1. 校验主分支工作区干净与槽位变更摘要；
   2. 将槽位分支在槽位内 `git rebase <baseBranch>`（若撞冲突立即 `rebase --abort` 并回传冲突文件清单与双方意图，绝不静默丢代码）；
-  3. 仅在无冲突时合回主分支（快进或 `--no-ff` 记录清晰意图提交），把本次任务写入 `workspace_decisions`；
+  3. 仅在无冲突时以 `git merge --no-ff` 合回主分支（保留清晰任务边界），默认把本次任务写入 `workspace_decisions`；
   4. 原子回收该槽位下挂进程并执行 `git worktree remove` + 清理临时分支。
 
 ### 铁律 4：Windows 友好型 Worktree 生命周期 + 跨树冲突雷达 + 命名资源锁
 针对 Windows（15.3G RAM + Node/Rust/Android 混合仓）真实痛点，由 `WorktreeSlotManager` 全自动托管：
 - **本地未追踪配置同步**：支持仓库根目录 `.worktreeinclude`（或安全默认白名单 `.env`, `.env.local`），建槽时仅复制受控相对路径，绝不越界逃逸或回写主目录。
-- **重依赖复用**：当槽位与主目录 `package-lock.json` 哈希一致且主目录存在 `node_modules` 时，在 Windows 上以无需管理员权限的 NTFS Junction（`fs.symlink(..., 'junction')`）挂载只读复用，避免每个槽位重装依赖；向槽位运行环境注入 `OSMAT_PORT_OFFSET`、共享 `CARGO_TARGET_DIR` / `GRADLE_USER_HOME` 提示。
+- **重依赖复用与端口偏移**：当槽位与主目录 `package-lock.json` 哈希一致且主目录存在 `node_modules` 时，在 Windows 上以无需管理员权限的 NTFS Junction（`fs.symlink(..., 'junction')`）挂载复用，避免每个槽位重装依赖（合并提交与删除前自动先 `unlink`）；支持通过 `OSMAT_WORKTREES_DIR` 指定槽位根目录。`WorktreeSlotManager` 为每个槽位分配并持久化整型 `portOffset`（默认从 `10` 起步、步长 `10`，供 UI `+{slot.portOffset}` 展示）；**当前代码不会自动向子进程注入 `OSMAT_PORT_OFFSET`、`CARGO_TARGET_DIR` 或 `GRADLE_USER_HOME` 环境变量**。
 - **跨树实时冲突雷达**：扫描主工作树及全部活跃槽位的 `git status --porcelain` / `git diff --name-only <baseBranch>...HEAD`，任意两个活跃工作面触碰同一文件立即生成 `OverlapConflictAlert` 红灯预警。
 - **命名资源锁**：同仓下 `cargo_build`、`vitest`、`gradle_build`、`dev_server` 等昂贵资源经 `resource_locks` 排队互斥，带 TTL 与持有者心跳防死锁。
 
 ### 铁律 5：内外 Agent 共用同一套仲裁接口与 OSC 7501 状态模型
 - **内部 Agent（`@osmat/harness`）**：通过 `ArbiterWorkspaceOps` 装饰器包装 `NodeWorkspaceOperations`（不膨胀 `workspace-ops.ts` 主体），所有 `readFile` / `writeFile` / `editFile` / `deleteFile` / `execShell` 均经同一套 `RepoArbiter` 门禁。
-- **外部 CLI（`osmat-runner` 派发的 Claude Code / Codex / Antigravity）**：派发到槽位时自动注册槽位目录至 `RegisteredWorkspaceBrowser`；服务端暴露 `/v1/arbiter/{check,record,read}` 供外部 `PreToolUse` / `PostToolUse` 钩子复用同一仲裁内核；状态模型统一对齐 Mitchell Hashimoto **OSC 7501**（`idle | working | blocked(permission|question|auth) | done | error | clear` + 层级 `id`）。
+- **外部 CLI（`osmat-runner` 派发的 Claude Code / Codex / Antigravity）**：派发到槽位时自动注册槽位目录至 `RegisteredWorkspaceBrowser`；服务端暴露 `/v1/arbiter/{read,check,record,shell}` 供外部 `PreToolUse` / `PostToolUse` 钩子复用同一仲裁内核；状态模型统一对齐 Mitchell Hashimoto **OSC 7501**（`idle | working | blocked(permission|question|auth) | done | error | clear` + 层级 `id`）。
 
 ---
 
@@ -77,18 +77,18 @@
 ## 4. API 契约速查
 
 - `GET /v1/collab/overview?workspacePath=...`：单仓全貌（推荐分流模式、活跃租约、Worktree 槽位、跨树冲突雷达、近期防回滚决策、变更账本、资源锁）
-- `POST /v1/collab/slots`：创建隔离 Worktree 槽位（自动同步 `.worktreeinclude`、挂载 Junction、登记为合法工作区）
+- `GET /v1/collab/slots` / `POST /v1/collab/slots`：列出或创建隔离 Worktree 槽位（自动同步 `.worktreeinclude`、挂载 Junction、登记为合法工作区）
 - `GET /v1/collab/slots/:slotId/diff`：查看槽位相对基准分支的改动文件与 Diff 补丁
-- `POST /v1/collab/slots/:slotId/merge`：进入单一顺序合并队列执行 Rebase & Merge，合入后写入决策并自动清理槽位
+- `POST /v1/collab/slots/:slotId/merge`：进入单一顺序合并队列执行 Rebase & `merge --no-ff`，合入后写入决策并自动清理槽位
 - `DELETE /v1/collab/slots/:slotId`：放弃并安全清理槽位与临时分支
-- `POST /v1/collab/leases` / `DELETE /v1/collab/leases/:runId`：签发/释放写入领地租约（检测交集冲突）
+- `GET /v1/collab/leases` / `POST /v1/collab/leases` / `DELETE /v1/collab/leases/:runId`：列出、签发或释放写入领地租约（检测交集冲突）
 - `POST /v1/collab/decisions` / `DELETE /v1/collab/decisions/:decisionId`：登记/撤销 `doNotRevert` 项目级决策
 - `POST /v1/collab/resources/acquire` / `POST /v1/collab/resources/release`：命名资源锁申请与释放
-- `POST /v1/arbiter/read` / `POST /v1/arbiter/check` / `POST /v1/arbiter/record`：统一供内部与外部 CLI Hook 接入的 CAS 读快照、写前门禁与写后落账接口
+- `POST /v1/arbiter/read` / `POST /v1/arbiter/check` / `POST /v1/arbiter/record` / `POST /v1/arbiter/shell`：统一供内部与外部 CLI Hook 接入的 CAS 读快照、写前门禁、写后落账与破坏性 Shell 校验接口
 
 ---
 
 ## 5. 分阶段验收里程碑
 
-1. **Phase 1 + Phase 2（当前落地）**：`docs/12` + `protocol/collaboration.ts` + `harness/collab-guards.ts` + `server/{repo-arbiter,worktree-slot-manager,routes-collab}.ts` + `routes-product-runtime.ts` 自动接入双轨仲裁 + 右侧栏 `ContextCollabPanel.tsx` + 全套单元/真实 Git Worktree 集成测试 + `npm run verify` 与 `npm run smoke:viewport` 全绿。
+1. **Phase 1 + Phase 2（当前落地）**：`docs/12-MULTI-AGENT-COLLABORATION.md` + `packages/protocol/src/collaboration.ts` + `packages/harness/src/collab-guards.ts` + `apps/server/src/{repo-arbiter,worktree-slot-manager,routes-collab}.ts` + `apps/server/src/routes-product-runtime.ts` 自动接入双轨仲裁 + 右侧栏 `apps/web/src/components/ContextCollabPanel.tsx`。
 2. **Phase 3（后续演进）**：在设置页提供显式一键开关，按需把本机 Antigravity `~/.gemini/config/hooks.json` 与 Claude Code `~/.claude/settings.json` 桥接到 `/v1/arbiter/*`；将 `omo-dag` 升级为自动划分不重叠 `writeScope` 并行派发可写 Worker + 异构 Reviewer 审 Diff 进合并台。

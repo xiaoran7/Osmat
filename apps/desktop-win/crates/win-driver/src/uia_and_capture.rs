@@ -379,6 +379,7 @@ pub(crate) fn check_hwnd_safety_gate(hwnd: HWND) -> Result<(), String> {
 pub(crate) fn check_hwnd_safety_gate_with_snapshot(
     hwnd: HWND,
 ) -> Result<(Vec<u32>, HashMap<u32, String>), String> {
+    crate::desktop_session::DesktopSession::current().require_ready()?;
     if hwnd.0.is_null() {
         return Err("HWND 0x0 is not a valid live window".to_string());
     }

@@ -1,5 +1,5 @@
 /**
- * Unified Device Telemetry, System Version & Dual-Route Remote Desktop Contracts (`device-telemetry.ts`).
+ * Unified Device Telemetry & System Version Contracts (`device-telemetry.ts`).
  * Zero runtime dependencies; shared across `@osmat/server`, `@osmat/web`, Android edge, and AgentHub Runner RPC.
  * Never carries plaintext remote desktop PINs or passwords over telemetry channels.
  * Author: Tanner
@@ -79,53 +79,4 @@ export interface DeviceSystemSnapshot {
   remoteDesktop?: DeviceRemoteDesktopHostInfo;
   sampledAt: string;
   error?: string;
-}
-
-export type RemoteDesktopRouteMode = 'auto' | 'tailnet' | 'public';
-
-export type RemoteDesktopEngine = 'openuu' | 'external';
-
-/**
- * Per-workstation remote desktop routing configuration persisted locally on the client.
- * Supports Tailnet-first + Public-fallback self-hosted routing without third-party lock-in.
- * PINs are intentionally excluded from synced/server payloads (OpenUU Ed25519 trust handles reconnects).
- */
-export interface DeviceRemoteDesktopProfile {
-  deviceKey: string;
-  engine: RemoteDesktopEngine;
-  routeMode: RemoteDesktopRouteMode;
-  openuuCode: string;
-  openuuTicket: string;
-  tailnetCoordUrl: string;
-  tailnetRelayUrl: string;
-  publicCoordUrl: string;
-  publicRelayUrl: string;
-  relayAuthToken: string;
-  preferSingleWindow: boolean;
-  mobileSnugAdaptive: boolean;
-  externalTailnetUri: string;
-  externalPublicUri: string;
-  updatedAt: string;
-}
-
-export interface RemoteDesktopGlobalDefaults {
-  routeMode: RemoteDesktopRouteMode;
-  tailnetCoordUrl: string;
-  tailnetRelayUrl: string;
-  publicCoordUrl: string;
-  publicRelayUrl: string;
-  relayAuthToken: string;
-  preferSingleWindow: boolean;
-  mobileSnugAdaptive: boolean;
-}
-
-export type RemoteDesktopResolvedRouteKind = 'tailnet' | 'public';
-
-export interface RemoteDesktopResolvedRoute {
-  kind: RemoteDesktopResolvedRouteKind;
-  coordUrl: string;
-  relayUrl: string;
-  relayAuthToken: string;
-  latencyMs: number | null;
-  reason: string;
 }

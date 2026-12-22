@@ -80,10 +80,11 @@ export function ComposerWorkspaceMenu({
 }: ComposerWorkspaceMenuProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [dirMode, setDirMode] = useState<'menu' | 'workspaces' | 'browse' | 'runners' | 'dovet' | 'git'>(initialMode);
   const [targetScope, setTargetScope] = useState<'local' | 'agenthub'>(() =>
-    allowRemoteCreate && remoteLaunchTarget ? 'agenthub' : 'local',
+    isPlatformGateway || (allowRemoteCreate && remoteLaunchTarget) ? 'agenthub' : 'local',
   );
   const [browseState, setBrowseState] = useState<WorkspaceBrowseResult | null>(null);
   const [browsePath, setBrowsePath] = useState<string>();
@@ -435,7 +436,7 @@ export function ComposerWorkspaceMenu({
         </div>
       ) : dirMode === 'workspaces' ? (
         <div className="composer-ws-picker">
-          {allowRemoteCreate && onSelectRemoteLaunchTarget ? (
+          {allowRemoteCreate && onSelectRemoteLaunchTarget && !isPlatformGateway ? (
             <div className="composer-scope-switch" role="tablist" aria-label={isEn ? 'Session target' : '会话运行位置'}>
               <button
                 type="button"

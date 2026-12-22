@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
+import { WindowsControlPanel } from './WindowsControlPanel';
 import {
   getDesktopOsmatRunnerStatus,
   isTauriDesktopHost,
@@ -24,9 +25,11 @@ import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop
 
 export function AgentHubRunnerSidecarCard({
   store,
+  target,
   onInspectLocalHost,
 }: {
   store: OsmatProductStore;
+  target?: { runnerId: string; hubSessionId: string } | null;
   onInspectLocalHost?: (deviceName: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
@@ -323,6 +326,12 @@ export function AgentHubRunnerSidecarCard({
           </div>
         ) : null}
 
+        {inTauri || store.hostCapabilities.platform === 'windows' ? (
+          <WindowsControlPanel
+            key={[status?.state, status?.pid, target?.runnerId, target?.hubSessionId].join('/')}
+            target={target}
+          />
+        ) : null}
         {inTauri && status ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--remote-line)' }}>
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, cursor: 'pointer' }}>

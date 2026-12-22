@@ -78,6 +78,7 @@ export interface AgentHubComposerProps {
   isControlled?: boolean;
   isRemoteRunning: boolean;
   cmdBusy: boolean;
+  controlPending?: boolean;
   browserOnline: boolean;
   canDeliverNow?: boolean;
   canSteer?: boolean;
@@ -158,6 +159,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   isControlled: _isControlled,
   isRemoteRunning,
   cmdBusy,
+  controlPending = false,
   browserOnline,
   canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning,
   canSendGoalNow = false,
@@ -347,6 +349,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   const submit = (alternate = false) => {
     if (voice.active || submitting.current) return;
+    if (controlPending) {
+      onToast?.(isEn ? 'Wait for session control to finish before sending.' : '请等控制权切换完成后再发送');
+      return;
+    }
     const text = promptDraft.trim();
     if (!text && attachments.length === 0) return;
     if (isGoalDraft && attachments.length) {
@@ -553,7 +559,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} canSend={canSend}
+        <ComposerToolbar voice={voice} canSend={canSend && !controlPending}
           sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
           onStop={isRemoteRunning ? onInterrupt : undefined} stopDisabled={cmdBusy}
           stopLabel={copy.stopBtn}>

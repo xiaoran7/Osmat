@@ -28,8 +28,15 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
   const sidebar = useRef<HTMLElement | null>(null);
   const hidden = isMobile ? !store.drawerOpen : store.sidebarCollapsed;
   const width = hidden ? 0 : clampWidth(store.sidebarWidth);
-  const online = store.connectionMode !== 'browser-local' || store.magpieConnected;
-  const connection = formatLocalizedConnectionLabel(store, locale, t);
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const online = isPlatformGateway
+    ? (agentHub.streamState === 'connected' || agentHub.onlineRunners.length > 0)
+    : (store.connectionMode !== 'browser-local' || store.magpieConnected);
+  const connection = isPlatformGateway
+    ? (agentHub.onlineRunners.length > 0
+      ? (locale === 'en' ? `${agentHub.onlineRunners.length} online` : `${agentHub.onlineRunners.length} 台工作站在线`)
+      : formatLocalizedConnectionLabel(store, locale, t))
+    : formatLocalizedConnectionLabel(store, locale, t);
   const approval = store.pendingApproval;
   const openLocal = (sessionId?: string) => {
     if (onSwitchStage) onSwitchStage('local', { clearRemote: true });
@@ -53,7 +60,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
       <aside ref={sidebar} id="osmat-remote-sidebar" aria-label={t.defaultChatGroup}
         className={`remote-sidebar${isMobile ? ` is-drawer${hidden ? '' : ' drawer-open'}` : hidden ? ' collapsed' : ''}`}
         aria-hidden={hidden || undefined} inert={hidden || undefined}
-        style={isMobile ? undefined : { width, minWidth: width, maxWidth: width }}>
+        style={isMobile ? undefined : { width }}>
         <div className="remote-sidebar-header" onMouseDown={isTauriDesktopHost() ? handleDesktopDragMouseDown : undefined}>
           <button type="button" className="remote-brand" onClick={() => openLocal()} title="Osmat">
             <BrandLogo size={26} variant="mark" /><strong>Osmat</strong>
@@ -99,7 +106,9 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           onOpenLocalSession={openLocal} onOpenRemoteSession={onOpenRemoteSession} />
         <div className="remote-sidebar-footer">
           <div className="sidebar-footer-row">
-            <button type="button" className="sidebar-quiet-status" onClick={() => void store.refreshBootstrap()} title={connection}>
+            <button type="button" className="sidebar-quiet-status"
+              onClick={() => void (isPlatformGateway ? agentHub.refreshSnapshot({ forceHello: true }) : store.refreshBootstrap())}
+              title={connection}>
               <span className={`remote-status-dot ${online ? 'online' : ''}`} /><span>{connection}</span>
             </button>
             <button type="button" className="sidebar-settings-btn" aria-label={t.settings}

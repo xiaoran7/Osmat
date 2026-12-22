@@ -51,7 +51,6 @@ dialog.v2-dialog {
 dialog.v2-dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: message-fade-up 0.18s var(--ease-out) both;
 }
 dialog.v2-dialog.checkpoints-dialog { width: min(780px, calc(100vw - 28px)); }
 dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height: min(540px, 82dvh); margin: 9dvh auto auto; }
@@ -141,7 +140,10 @@ dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height
 .session-menu-popover {
   position: absolute; right: 6px; top: calc(100% + 2px); z-index: 80; min-width: 156px; padding: 5px;
   border-radius: 12px; background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover);
-  display: flex; flex-direction: column; gap: 2px; animation: message-fade-up 0.14s var(--ease-out) both;
+  display: flex; flex-direction: column; gap: 2px; animation: osmat-fade-in 0.1s ease-out both;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .session-menu-popover { animation: message-fade-up 0.14s var(--ease-out) both; }
 }
 .session-menu-item {
   display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 9px;
@@ -246,6 +248,10 @@ dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height
 .timeline-find-bar {
   position: sticky; top: 0; z-index: 18; display: flex; align-items: center; gap: 8px; padding: 8px 12px;
   border-radius: 12px; border: 1px solid var(--cds-clay); background: var(--remote-surface); box-shadow: var(--cds-shadow-md);
+  animation: osmat-fade-in 0.1s ease-out both;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .timeline-find-bar { animation: cds-menu-drop var(--dur-base) var(--ease-out) both; }
 }
 .timeline-find-bar input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13.5px; color: var(--remote-ink); }
 mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padding: 0 2px; border-radius: 3px; }
@@ -272,23 +278,6 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padd
   .session-more-btn { opacity: 1; }
 }
 .todo-progress-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 13px; border: 1px solid var(--remote-line); background: var(--remote-surface); box-shadow: var(--cds-shadow-sm); }
-.live-tool-shimmer {
-  position: relative; overflow: hidden;
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; padding: 0 12px;
-  border-radius: 10px; border: 1px solid var(--remote-line); background: var(--step-surface-1); font-size: 12.5px;
-}
-.live-tool-shimmer::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: linear-gradient(90deg, transparent 0%, var(--remote-surface) 50%, transparent 100%);
-  opacity: 0.65; transform: translate3d(-100%, 0, 0);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .live-tool-shimmer::after {
-    animation: shimmer-slide 1.6s ease-in-out infinite;
-    will-change: transform;
-  }
-}
-@keyframes shimmer-slide { 0% { transform: translate3d(-100%, 0, 0); } 100% { transform: translate3d(100%, 0, 0); } }
 
 /* Composer: Folded Pill, Inline Approval, Quote Tray, Queue Bar & Steer/Queue */
 .remote-composer-folded {

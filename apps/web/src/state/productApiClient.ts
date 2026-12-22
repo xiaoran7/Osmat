@@ -30,6 +30,8 @@ import {
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
+import { isPlatformGatewayBuild } from '../lib/platformGateway';
+import { clientVersion } from '../lib/clientRelease';
 
 export {
   DEFAULT_PRODUCT_SETTINGS,
@@ -41,7 +43,7 @@ export {
   type ProductBootstrapPayload,
 };
 export const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
-const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';
+export const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';
 
 export const DEFAULT_HOST_CAPABILITIES: ProductHostCapabilities = { platform: 'browser', workspaceRoot: '' };
 
@@ -86,6 +88,7 @@ const isPreviewOrSandboxedOrigin = (): boolean =>
 export function resolveHubApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const clean = path.startsWith('/') ? path : `/${path}`;
+  if (isPlatformGatewayBuild()) return clean;
   const custom = getStoredGatewayBaseUrl();
   if (custom) return `${custom}${clean}`;
   if (activeConn.mode !== 'browser-local' && activeConn.hubOrigin) return `${activeConn.hubOrigin}${clean}`;
@@ -106,7 +109,8 @@ async function fetchJson(url: string, init: RequestInit = {}, timeoutMs = 3_500)
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const authedInit = withAndroidLoopbackAuth(url, init);
-    const res = await fetch(url, { ...authedInit, signal: authedInit.signal ?? ctrl.signal });
+    const signal = authedInit.signal ? AbortSignal.any([authedInit.signal, ctrl.signal]) : ctrl.signal;
+    const res = await fetch(url, { ...authedInit, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
     }
@@ -172,6 +176,31 @@ export function fetchProductBootstrap(): Promise<ProductBootstrapPayload> {
 }
 
 async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload> {
+  if (isPlatformGatewayBuild()) {
+    activeConn = { mode: 'platform-gateway', hubOrigin: '', androidOrigin: null };
+    const [mem, skills] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    return {
+      serverVersion: clientVersion,
+      connectionMode: 'platform-gateway',
+      connectionLabel: '云端网关已连接',
+      sessions: [],
+      memory: mem.getState(),
+      skills: skills.list(),
+      checkpoints: [],
+      settings: {
+        ...DEFAULT_PRODUCT_SETTINGS,
+        agentHubBaseUrl: origin,
+        hasAgentHubAuth: true,
+      },
+      hostCapabilities: DEFAULT_HOST_CAPABILITIES,
+      models: [],
+      magpieConnected: false,
+      androidStatus: null,
+      agents: DEFAULT_BUILTIN_AGENTS,
+      workspaces: [],
+    };
+  }
   const customBase = getStoredGatewayBaseUrl();
   const onAndroid = isAndroidOrigin();
   if (!onAndroid && isTauriOrigin() && isTauriDesktopHost() && !getDesktopHubToken()) {
@@ -185,7 +214,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
       if (st.ok && st.data?.ok === true) {
         activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
         const [sessRes, memRes, skillsRes] = await Promise.all([
-          fetchJson(`${origin}/v1/sessions`),
+          fetchJson(`${origin}/v1/sessions?summary=1`),
           fetchJson(`${origin}/v1/memory`),
           fetchJson(`${origin}/v1/skills`),
         ]);
@@ -440,13 +469,13 @@ export async function fetchHubSessionSummaries(): Promise<PersistentChatSession[
   return res.ok && Array.isArray(res.data?.sessions) ? res.data.sessions as PersistentChatSession[] : null;
 }
 
-export async function fetchProductSession(sessionId: string): Promise<PersistentChatSession | null> {
+export async function fetchProductSession(sessionId: string, signal?: AbortSignal): Promise<PersistentChatSession | null> {
   if (activeConn.mode === 'server-hub') {
-    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`));
+    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { signal }, 12_000);
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
   if (activeConn.mode === 'android-standalone') {
-    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`));
+    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { signal }, 12_000);
     if (!res.ok || !res.data?.session) return null;
     return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
   }

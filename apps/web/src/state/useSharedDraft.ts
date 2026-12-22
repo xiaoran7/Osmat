@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { remoteQueuePath } from './useRemotePromptQueue';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
@@ -17,14 +17,36 @@ export function useSharedDraft(session: RemoteSessionInfo, enabled: boolean, tex
   const path = remoteQueuePath(session);
   const storage = `osmat.draft-sync:${path}`;
   const [conflict, setConflict] = useState<Draft | null>(null);
+  const conflictRef = useRef<Draft | null>(null);
+  conflictRef.current = conflict;
   const latest = useRef(text);
   const sync = useRef<Sync | null>(null);
+  const syncLoadedKey = useRef('');
   const save = useRef<() => void>(() => {});
-  const remember = (revision: number, dirty: boolean) => {
+  const refreshFromStorage = useCallback((): Sync | null => {
+    const next = readLocalJson<Sync | null>(storage, null);
+    syncLoadedKey.current = storage;
+    sync.current = next;
+    return next;
+  }, [storage]);
+  const remember = useCallback((revision: number, dirty: boolean) => {
+    const prev = sync.current;
+    if (prev && prev.revision === revision && prev.dirty === dirty) return;
     sync.current = { revision, dirty };
     writeLocalJson(storage, sync.current);
-  };
+  }, [storage]);
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== storage) return;
+      syncLoadedKey.current = '';
+      sync.current = null;
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [storage]);
+  useEffect(() => {
+    if (enabled || syncLoadedKey.current !== storage) refreshFromStorage();
     if (!enabled) {
       latest.current = text;
       setConflict(null);
@@ -34,7 +56,6 @@ export function useSharedDraft(session: RemoteSessionInfo, enabled: boolean, tex
     let busy = false;
     let blocked = false;
     let timer = 0;
-    sync.current = readLocalJson<Sync | null>(storage, null);
     const request = (body: object) => requestRemoteV3Json<Draft>(path, body, undefined, undefined, AbortSignal.timeout(12_000));
     const schedule = () => {
       window.clearTimeout(timer);
@@ -47,7 +68,7 @@ export function useSharedDraft(session: RemoteSessionInfo, enabled: boolean, tex
       try {
         const remote = await request({ action: 'draft' });
         if (!active || initial !== latest.current) return;
-        const action = draftAction(initial, remote, sync.current);
+        const action = draftAction(initial, remote, refreshFromStorage());
         if (action === 'conflict') {
           blocked = true;
           setConflict(remote);
@@ -84,34 +105,34 @@ export function useSharedDraft(session: RemoteSessionInfo, enabled: boolean, tex
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [enabled, path]);
-  const change = (value: string) => {
+  }, [enabled, path, refreshFromStorage, remember, storage]);
+  const change = useCallback((value: string) => {
     latest.current = value;
+    const currentSync = syncLoadedKey.current === storage ? sync.current : refreshFromStorage();
     if (!enabled) {
-      const last = readLocalJson<Sync | null>(storage, null);
-      if (last) remember(last.revision, true);
+      if (currentSync) remember(currentSync.revision, true);
       return;
     }
-    remember(sync.current?.revision ?? 0, true);
-    if (!conflict) save.current();
-  };
+    remember(currentSync?.revision ?? 0, true);
+    if (!conflictRef.current) save.current();
+  }, [enabled, refreshFromStorage, remember, storage]);
   useEffect(() => {
     if (latest.current !== text) change(text);
-  }, [text]);
-  return {
-    conflict,
-    clear: () => change(''),
-    keepLocal: () => {
-      if (!conflict) return;
-      remember(conflict.revision, true);
-      save.current();
-    },
-    useRemote: () => {
-      if (!conflict) return;
-      latest.current = conflict.text;
-      setText(conflict.text);
-      remember(conflict.revision, false);
-      save.current();
-    },
-  };
+  }, [change, text]);
+  const clear = useCallback(() => change(''), [change]);
+  const keepLocal = useCallback(() => {
+    const cur = conflictRef.current;
+    if (!cur) return;
+    remember(cur.revision, true);
+    save.current();
+  }, [remember]);
+  const useRemote = useCallback(() => {
+    const cur = conflictRef.current;
+    if (!cur) return;
+    latest.current = cur.text;
+    setText(cur.text);
+    remember(cur.revision, false);
+    save.current();
+  }, [remember, setText]);
+  return useMemo(() => ({ conflict, clear, keepLocal, useRemote }), [conflict, clear, keepLocal, useRemote]);
 }

@@ -18,6 +18,7 @@ apps/desktop-win/src-tauri/binaries/
 apps/desktop-win/src-tauri/resources/runner/*.exe
 apps/desktop-win/src-tauri/resources/runner/osmat-runner
 apps/desktop-win/src-tauri/resources/hub/osmat-hub.mjs
+apps/desktop-win/src-tauri/resources/hub/osmat-control.mjs
 apps/desktop-win/src-tauri/resources/hub/quickjs.wasm
 
 # Secrets, Firebase & Android signing (never commit)

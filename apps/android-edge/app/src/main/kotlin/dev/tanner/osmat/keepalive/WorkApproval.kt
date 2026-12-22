@@ -1,16 +1,11 @@
 package dev.tanner.osmat.keepalive
 
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
-import java.util.UUID
 
 @Serializable
 data class WorkApproval(
@@ -24,17 +19,6 @@ data class WorkApproval(
     val canApprove: Boolean = true,
     val canDecline: Boolean = true,
 ) {
-    fun command(sessionId: String, approved: Boolean) = buildJsonObject {
-        put("client_cmd_id", UUID.randomUUID().toString())
-        put("hub_session_id", sessionId)
-        put("host_generation", generation)
-        putJsonObject("command") {
-            put("action", "resolve_approval")
-            put("approval_id", id)
-            put("approved", approved)
-        }
-    }.toString()
-
     companion object {
         private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
 
@@ -61,14 +45,6 @@ data class WorkApproval(
                 request.text("risk_level"), (request["can_approve"] as? JsonPrimitive)?.booleanOrNull != false,
                 (request["can_decline"] as? JsonPrimitive)?.booleanOrNull != false,
             )
-        }
-
-        fun accepted(body: String, id: String): Boolean {
-            val response = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return false
-            val receipt = response["receipt"] as? JsonObject ?: return false
-            val result = receipt["result"] as? JsonObject ?: return false
-            return receipt.text("status") == "accepted" && result.text("approval_id") == id &&
-                (result["response_sent"] as? JsonPrimitive)?.booleanOrNull == true
         }
     }
 }

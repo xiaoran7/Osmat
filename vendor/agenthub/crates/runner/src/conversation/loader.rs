@@ -41,7 +41,10 @@ pub fn load_session_conversation_if_changed(
     if validate_session_id(session_id).is_err() {
         return None;
     }
-    if transcript_fingerprints_unchanged(known_fingerprints) {
+    if transcript_fingerprints_unchanged(known_fingerprints)
+        && !(agent_type == AgentType::Codex
+            && has_new_codex_segment(home, session_id, known_fingerprints))
+    {
         return None;
     }
 
@@ -93,6 +96,8 @@ fn load_session_conversation_inner(
     if let Ok(guard) = conversation_cache().read()
         && let Some(entry) = guard.get(&cache_key)
         && !entry.fingerprints.is_empty()
+        && !(agent_type == AgentType::Codex
+            && has_new_codex_segment(home, raw_session_id, &entry.fingerprints))
     {
         if entry.fingerprints.len() == 1 {
             let (p, c_len, c_mtime) = &entry.fingerprints[0];
@@ -158,7 +163,7 @@ fn load_session_conversation_inner(
                     }
                 }
             }
-            if paths.is_empty() && !fresh_index {
+            if paths.is_empty() && !fresh_index && !is_watched_codex_root(&codex_root) {
                 let sessions_dir = codex_root.join("sessions");
                 let archived_dir = codex_root.join("archived_sessions");
                 if sessions_dir.is_dir() {
@@ -269,18 +274,17 @@ fn load_session_conversation_inner(
     {
         return (fingerprints, entry.messages.as_ref().clone());
     }
-    let mut omitted = paths.len() > 8;
-    if paths.len() > 8 {
-        let tail = paths.split_off(paths.len() - 4);
-        paths.truncate(4);
-        paths.extend(tail);
+    let mut sources: Vec<_> = fingerprints.iter().collect();
+    let mut omitted = sources.len() > 8;
+    if omitted {
+        sources.drain(4..sources.len() - 4);
     }
-    let multi_source = paths.len() > 1;
-    let file_budget = MAX_CONVERSATION_BYTES / paths.len().max(1) as u64;
+    let multi_source = sources.len() > 1;
+    let file_budget = transcript_file_budget(&sources);
     let mut records = Vec::new();
     let mut seen = HashMap::<String, usize>::new();
     let mut seen_uuids = std::collections::HashSet::<String>::new();
-    for (source, path) in paths.iter().enumerate() {
+    for (source, &(path, _, _)) in sources.iter().enumerate() {
         let (values, partial) = read_transcript_windows(path, file_budget);
         omitted |= partial;
         // A similarly named rollout must not contribute a different session.
@@ -407,6 +411,34 @@ fn load_session_conversation_inner(
         );
     }
     (fingerprints, output)
+}
+
+// Charge small files first so unused space benefits earlier and later segments
+// equally. A compressed file's on-disk length cannot bound the decoded bytes.
+fn transcript_file_budget(sources: &[&TranscriptFileFingerprint]) -> u64 {
+    if sources.len() <= 1 {
+        return MAX_CONVERSATION_BYTES;
+    }
+    let mut lengths: Vec<_> = sources
+        .iter()
+        .map(|(path, len, _)| {
+            if path.extension().is_some_and(|ext| ext == "zst") {
+                u64::MAX
+            } else {
+                *len
+            }
+        })
+        .collect();
+    lengths.sort_unstable();
+    let mut remaining = MAX_CONVERSATION_BYTES;
+    for (i, len) in lengths.into_iter().enumerate() {
+        let share = remaining / (sources.len() - i) as u64;
+        if len >= share {
+            return share;
+        }
+        remaining -= len;
+    }
+    MAX_CONVERSATION_BYTES
 }
 
 /// Reads the bounded head/tail windows of one transcript and returns the parsed

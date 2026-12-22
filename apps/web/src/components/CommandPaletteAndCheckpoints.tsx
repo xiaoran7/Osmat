@@ -60,7 +60,7 @@ function useSyncedModalDialog(
 
 interface PaletteEntry {
   id: string;
-  group: 'AgentHub' | '页面' | '操作' | '会话' | '技能';
+  group: 'AgentHub' | '工作站' | '页面' | '操作' | '会话' | '技能';
   label: string;
   badge?: string;
   keywords: string;
@@ -110,7 +110,9 @@ export function CommandPaletteModal({
   }, [store.commandPaletteOpen]);
 
   const resolvedTheme = resolveOsmatTheme(themeMode);
-  const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const showMobileOnly = !isPlatformGateway && isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
+  const remoteGroup = isPlatformGateway ? '工作站' : 'AgentHub';
 
   const allItems = useMemo<PaletteEntry[]>(() => {
     const close = () => dialogRef.current?.close();
@@ -131,18 +133,18 @@ export function CommandPaletteModal({
         ? ([
             {
               id: 'ah-insights',
-              group: 'AgentHub',
+              group: remoteGroup,
               label: '查看多机用量统计与能力洞察（设置）',
-              keywords: 'agenthub insights usage token cost heatmap mcp skills hooks 用量 统计 洞察',
+              keywords: 'agenthub osmat insights usage token cost heatmap mcp skills hooks 用量 统计 洞察',
               run: () => { close(); onOpenSettingsUsage(); },
             },
           ] as PaletteEntry[])
         : []),
-      ...(onOpenSettingsRunner && !showMobileOnly
+      ...(onOpenSettingsRunner && !showMobileOnly && !isPlatformGateway
         ? ([
             {
               id: 'ah-runner',
-              group: 'AgentHub',
+              group: remoteGroup,
               label: '管理本机 osmat-runner 执行器状态（设置）',
               keywords: 'agenthub osmat runner sidecar desktop local start stop 本机 托管 启动 执行器',
               run: () => { close(); onOpenSettingsRunner(); },
@@ -154,25 +156,29 @@ export function CommandPaletteModal({
             const runnerName = agentHub.runners.find((r) => r.id === sess.runnerId)?.deviceName || '';
             return {
               id: `ah-sess-${sess.runnerId}-${sess.hubSessionId}`,
-              group: 'AgentHub',
+              group: remoteGroup,
               label: `远端会话：${sess.title}`,
               badge: getAgentBrandMeta(sess.agent).label,
-              keywords: `agenthub remote ${sess.title} ${runnerName} ${sess.runnerId} ${sess.agent} ${sess.workspacePath}`,
+              keywords: `agenthub osmat remote ${sess.title} ${runnerName} ${sess.runnerId} ${sess.agent} ${sess.workspacePath}`,
               run: () => { close(); onOpenRemoteSession(sess.runnerId, sess.hubSessionId); },
             };
           })
         : []),
       {
         id: 'nav-overview', group: '页面',
-        label: showMobileOnly ? '打开右侧概览栏 (变更 / 文件 / 电脑与设备)' : '打开右侧概览栏 (文件 / 变更 / 技能与记忆)',
+        label: isPlatformGateway ? '打开右侧概览栏 (文件 / 变更 / 工作站远控)' : showMobileOnly ? '打开右侧概览栏 (变更 / 文件 / 电脑与设备)' : '打开右侧概览栏 (文件 / 变更 / 技能与记忆)',
         badge: 'Ctrl+I', keywords: 'overview sidebar 概览 侧栏 右侧',
         run: () => { close(); store.openContextSidebar('overview'); },
       },
-      {
-        id: 'nav-prompts', group: '页面', label: '在侧栏打开：技能与长期记忆',
-        badge: `${store.skills.filter((s) => s.enabled).length} 技能`, keywords: 'prompt skill memory 技能 记忆',
-        run: () => { close(); store.openContextSidebar('prompts'); },
-      },
+      ...(!isPlatformGateway
+        ? ([
+            {
+              id: 'nav-prompts', group: '页面', label: '在侧栏打开：技能与长期记忆',
+              badge: `${store.skills.filter((s) => s.enabled).length} 技能`, keywords: 'prompt skill memory 技能 记忆',
+              run: () => { close(); store.openContextSidebar('prompts'); },
+            },
+          ] as PaletteEntry[])
+        : []),
       ...(showMobileOnly
         ? ([
             {
@@ -186,27 +192,31 @@ export function CommandPaletteModal({
         id: 'act-welcome', group: '操作', label: '新建空白对话（直接聚焦输入框）', keywords: 'new chat welcome 新建 对话',
         run: () => { close(); onSwitchStage?.('local', { clearRemote: true }); store.openWelcome(); },
       },
-      {
-        id: 'act-tier-pi', group: '操作', label: '切换为：强模型 · Pi 极简分层', keywords: 'strong pi tier 强模型 极简',
-        run: () => { close(); store.setStrengthProfile('strong-pi'); },
-      },
-      {
-        id: 'act-tier-omo', group: '操作', label: '切换为：弱模型 · OMO 护栏分层', keywords: 'weak omo tier 弱模型 护栏',
-        run: () => { close(); store.setStrengthProfile('weak-omo'); },
-      },
-      {
-        id: 'act-checkpoints', group: '操作', label: '查看文件检查点与一键回滚',
-        badge: `${store.checkpoints.length}`, keywords: 'checkpoint diff rollback 检查点 回滚 补丁',
-        run: () => { close(); store.setCheckpointsModalOpen(true); },
-      },
+      ...(!isPlatformGateway
+        ? ([
+            {
+              id: 'act-tier-pi', group: '操作', label: '切换为：强模型 · Pi 极简分层', keywords: 'strong pi tier 强模型 极简',
+              run: () => { close(); store.setStrengthProfile('strong-pi'); },
+            },
+            {
+              id: 'act-tier-omo', group: '操作', label: '切换为：弱模型 · OMO 护栏分层', keywords: 'weak omo tier 弱模型 护栏',
+              run: () => { close(); store.setStrengthProfile('weak-omo'); },
+            },
+            {
+              id: 'act-checkpoints', group: '操作', label: '查看文件检查点与一键回滚',
+              badge: `${store.checkpoints.length}`, keywords: 'checkpoint diff rollback 检查点 回滚 补丁',
+              run: () => { close(); store.setCheckpointsModalOpen(true); },
+            },
+          ] as PaletteEntry[])
+        : []),
       {
         id: 'act-theme', group: '操作', label: `切换明暗主题（当前：${resolvedTheme === 'dark' ? '深色' : '浅色'}）`,
         keywords: 'theme dark light 主题 深色 浅色 外观',
         run: () => { close(); onToggleQuickTheme(); },
       },
       {
-        id: 'act-refresh', group: '操作', label: '重新同步控制面与端侧状态', keywords: 'refresh sync bootstrap 刷新 同步 重连',
-        run: () => { close(); void store.refreshBootstrap(); },
+        id: 'act-refresh', group: '操作', label: isPlatformGateway ? '刷新工作站与会话状态' : '重新同步控制面与端侧状态', keywords: 'refresh sync bootstrap 刷新 同步 重连',
+        run: () => { close(); void (isPlatformGateway && agentHub ? agentHub.refreshSnapshot({ forceHello: true }) : store.refreshBootstrap()); },
       },
       {
         id: 'act-settings', group: '操作', label: '打开系统与网关设置', keywords: 'settings api key magpie 设置 网关',
@@ -314,7 +324,7 @@ export function CommandPaletteModal({
                   onClick={item.run}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                    {item.group === 'AgentHub' ? <IconMonitor size={14} />
+                    {item.group === 'AgentHub' || item.group === '工作站' ? <IconMonitor size={14} />
                     : item.group === '页面' ? (
                       item.id === 'nav-terminal' ? <IconTerminal size={14} /> : item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
                     ) : item.group === '技能' ? <IconSpark size={14} />

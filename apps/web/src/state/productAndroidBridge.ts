@@ -124,11 +124,19 @@ export function resetAndroidLoopbackTokenCacheForTest(): void {
 export function syncAndroidLoopbackTokenFromNative(nextToken: string | null | undefined): void {
   const clean = typeof nextToken === 'string' ? nextToken.trim() : '';
   if (!clean) return;
+  const changed = clean !== cachedBridgeToken;
   cachedBridgeToken = clean;
   cachedUrlLoopbackToken = clean;
   if (typeof window !== 'undefined') {
     const bridge = (window as unknown as { OsmatAndroidBridge?: AndroidLoopbackBridge }).OsmatAndroidBridge;
     if (bridge && typeof bridge === 'object') cachedBridgeRef = bridge;
+    if (changed && typeof window.dispatchEvent === 'function') {
+      try {
+        window.dispatchEvent(new CustomEvent('osmat:hub-token-ready'));
+      } catch {
+        /* ignore non-DOM environments */
+      }
+    }
   }
 }
 
@@ -427,11 +435,13 @@ export function mapAndroidRecordToSession(
     ...(typeof m.thinking === 'string' && m.thinking ? { thinking: m.thinking } : {}),
     content: String(m.content ?? ''),
   }));
-  const entries = structuredEntries.length > 0
-    ? structuredEntries
-    : meta.entries && meta.entries.length >= legacyEntries.length
-      ? meta.entries
-      : legacyEntries;
+  const entries = raw.summary === true
+    ? []
+    : structuredEntries.length > 0
+      ? structuredEntries
+      : meta.entries && meta.entries.length >= legacyEntries.length
+        ? meta.entries
+        : legacyEntries;
 
   const structuredTodos = parseAndroidTodos(raw.todos);
   const todos = Array.isArray(raw.todos)
@@ -492,9 +502,9 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     ...(session.strengthProfile ? { strengthProfile: session.strengthProfile } : {}),
     ...(session.workspacePath !== undefined ? { workspacePath: session.workspacePath } : {}),
     workspaceLabel: session.workspaceLabel,
-    entries: session.entries,
     todos: session.todos,
   };
+  if (session.entries.length > 0) delete overlay[session.sessionId]!.entries;
   writeLocalJson(LS_PRODUCT_KEYS.androidOverlay, overlay);
 }
 
@@ -636,6 +646,10 @@ export function readBootstrapSwrSnapshot(deps: {
   }
 }
 
+let lastBootstrapSwrBody = '';
+let lastBootstrapSwrAt = 0;
+const BOOTSTRAP_SWR_REFRESH_MS = 60 * 60 * 1000;
+
 export function writeBootstrapSwrSnapshot(
   payload: ProductBootstrapPayload,
   sanitizeSettings: (settings: ProductSettingsState) => ProductSettingsState,
@@ -646,24 +660,25 @@ export function writeBootstrapSwrSnapshot(
     const slimCheckpoints = payload.checkpoints.slice(0, 32).map((c) => ({
       ...c, beforeContent: '', afterContent: '', diffPatch: '',
     }));
-    window.localStorage.setItem(
-      BOOTSTRAP_SWR_KEY,
-      JSON.stringify({
-        cachedAt: Date.now(),
-        serverVersion: payload.serverVersion,
-        connectionMode: payload.connectionMode,
-        connectionLabel: payload.connectionLabel,
-        sessions: slimSessions,
-        memory: payload.memory,
-        skills: payload.skills.slice(0, 40),
-        checkpoints: slimCheckpoints,
-        settings: sanitizeSettings(payload.settings),
-        hostCapabilities: payload.hostCapabilities,
-        models: payload.models.slice(0, 120),
-        magpieConnected: payload.magpieConnected,
-        agents: payload.agents,
-        workspaces: payload.workspaces.slice(0, 32),
-      }),
-    );
+    const body = JSON.stringify({
+      serverVersion: payload.serverVersion,
+      connectionMode: payload.connectionMode,
+      connectionLabel: payload.connectionLabel,
+      sessions: slimSessions,
+      memory: payload.memory,
+      skills: payload.skills.slice(0, 40),
+      checkpoints: slimCheckpoints,
+      settings: sanitizeSettings(payload.settings),
+      hostCapabilities: payload.hostCapabilities,
+      models: payload.models.slice(0, 120),
+      magpieConnected: payload.magpieConnected,
+      agents: payload.agents,
+      workspaces: payload.workspaces.slice(0, 32),
+    });
+    const now = Date.now();
+    if (body === lastBootstrapSwrBody && now - lastBootstrapSwrAt < BOOTSTRAP_SWR_REFRESH_MS && window.localStorage.getItem(BOOTSTRAP_SWR_KEY)) return;
+    window.localStorage.setItem(BOOTSTRAP_SWR_KEY, `{"cachedAt":${now},${body.slice(1)}`);
+    lastBootstrapSwrBody = body;
+    lastBootstrapSwrAt = now;
   } catch { /* ignore quota errors */ }
 }

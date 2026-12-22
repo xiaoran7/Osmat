@@ -19,8 +19,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { getCachedHapticsEnabled } from '../state/uiPreferences';
-import { useHoverIntent } from '../utils/interactionPhysics';
+import { triggerTactileFeedback, useHoverIntent } from '../utils/interactionPhysics';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { DetailHelpToggletip } from './DetailHelpTip';
@@ -35,20 +34,7 @@ interface AndroidBridgeWindow extends Window {
   };
 }
 
-function triggerControlHaptic(kind: 'tick' | 'confirm' = 'tick'): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (!getCachedHapticsEnabled()) return;
-    const bridge = (window as AndroidBridgeWindow).OsmatAndroidBridge;
-    if (bridge?.performHaptic) {
-      bridge.performHaptic(kind);
-      return;
-    }
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate(kind === 'confirm' ? 16 : 8);
-    }
-  } catch { /* ignore */ }
-}
+const triggerControlHaptic = (kind: 'tick' | 'confirm' = 'tick'): void => triggerTactileFeedback(kind);
 
 export function readStoredOsmatTheme(): OsmatThemeMode {
   if (typeof window === 'undefined') return 'light';
@@ -381,7 +367,7 @@ export function SettingsSwitchRow({
 }) {
   return (
     <div className="ht-row ht-row-interactive ht-row-host">
-      <button type="button" role="switch" aria-checked={checked} aria-label={title} className="ht-row-stretch-btn" onClick={() => onChange(!checked)} />
+      <button type="button" role="switch" aria-checked={checked} aria-label={title} className="ht-row-stretch-btn" onClick={() => { triggerTactileFeedback('tick'); onChange(!checked); }} />
       {icon ? <span className="ht-icon-tile">{icon}</span> : null}
       <span className="ht-row-main">
         <span className="ht-row-title">{title}</span>

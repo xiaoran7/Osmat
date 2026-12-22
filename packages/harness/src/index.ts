@@ -96,6 +96,8 @@ export {
   buildSearchToolSchemas,
   buildToolSearchSchema,
   buildUnifiedDiffPatch,
+  dispatchDesktopTool,
+  desktopActError,
   dispatchExtendedProductionTool,
   globToRegExp,
 } from './production-tools.js';

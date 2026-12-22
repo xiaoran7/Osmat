@@ -11,6 +11,7 @@ import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { IconBarChart, IconChat, IconSpark } from './Icons';
 import { SettingsDivider, SettingsInfoRow, SettingsNavRow, SettingsSection } from './Primitives';
+import { formatHostSummary } from './SettingsConnectionPanel';
 
 const AgentHubInsightsPanel = lazy(() =>
   import('./AgentHubInsightsPanel').then((m) => ({ default: m.AgentHubInsightsPanel })),
@@ -179,7 +180,11 @@ export function SettingsUsagePanel({
         <SettingsDivider />
         <SettingsInfoRow
           title={isEn ? 'Unified Account Source' : '统计数据源'}
-          value={agentHubConnected ? 'AgentHub' : (isEn ? 'Local Only' : '仅本机')}
+          value={
+            agentHubConnected
+              ? formatHostSummary(store.settings.agentHubBaseUrl) || 'AgentHub'
+              : (isEn ? 'Local Only' : '仅本机')
+          }
         />
       </SettingsSection>
     </div>

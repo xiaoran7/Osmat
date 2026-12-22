@@ -48,6 +48,19 @@ pub fn verify_local_hub_token_accepted(port: u16, api_token: &str, timeout_ms: u
     http_status_is_200(&buf)
 }
 
+pub fn resolve_control_mcp(dir: &Path) -> Option<PathBuf> {
+    let bundled = [r"hub\osmat-control.mjs", r"resources\hub\osmat-control.mjs"]
+        .iter()
+        .map(|rel| dir.join(rel))
+        .find(|path| path.is_file());
+    if cfg!(debug_assertions) && bundled.is_none() {
+        return crate::host_runtime::discover_dev_hub_entry(dir)
+            .map(|(entry, _)| entry.with_file_name("control-mcp.js"))
+            .filter(|path| path.is_file());
+    }
+    bundled
+}
+
 pub fn resolve_win_driver_binary(exe_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(env_bin) = std::env::var_os("OSMAT_WIN_DRIVER_BIN") {
         let p = PathBuf::from(env_bin);
@@ -117,8 +130,10 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
         .name("osmat-hub-watchdog".to_string())
         .spawn(move || {
             let mut consecutive_failures = 0u32;
+            let mut healthy_streak = 0u32;
             loop {
-                thread::sleep(Duration::from_secs(5));
+                let wait_secs = if healthy_streak >= 3 { 30 } else if healthy_streak >= 1 { 15 } else { 5 };
+                thread::sleep(Duration::from_secs(wait_secs));
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
@@ -126,8 +141,10 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
                     && verify_local_hub_token_accepted(4390, local_hub_api_token(), 600)
                 {
                     consecutive_failures = 0;
+                    healthy_streak = healthy_streak.saturating_add(1);
                     continue;
                 }
+                healthy_streak = 0;
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 if consecutive_failures > 5 {
                     for _ in 0..15 {

@@ -11,8 +11,8 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { describeFetchError } from '@osmat/plugins';
-import { requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
+import { computeRetryDelayMs, delayWithAbort, describeFetchError, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
+import { OSMAT_REUSED_SOCKET_ERROR_SYMBOL, requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
 import type { ProductStore } from './product-store.js';
 import { hasSameUrlOrigin } from './routes-v2.js';
 
@@ -38,7 +38,7 @@ const LARGE_PAYLOAD_TIMEOUT_MS = 30_000;
 const SSE_CONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_GET_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
-const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504, 520, 522, 524]);
+const RETRYABLE_GATEWAY_STATUSES = RETRYABLE_TRANSIENT_HTTP_STATUSES;
 const TAILNET_CONNECT_MS = 2_000;
 const TAILNET_RETRY_MS = 60_000;
 
@@ -148,13 +148,6 @@ function safeHostLabel(rawUrl: string): string {
   try { return new URL(rawUrl).host || rawUrl; } catch { return rawUrl; }
 }
 
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
-  });
-}
-
 function writeSseJsonError(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
   const buf = Buffer.from(JSON.stringify(payload), 'utf8');
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(buf.length) });
@@ -215,7 +208,10 @@ export class AgentHubGatewayClient {
       const parsed = new URL(url);
       const proxyUrl = params.direct ? null : resolveEnvProxyUrl(parsed);
       if (params.direct || proxyUrl || forceFreshSocket) {
-        return requestViaFreshNodeHttp({ url: parsed, method, headers, body, signal, proxyUrl, isSse });
+        return requestViaFreshNodeHttp({
+          url: parsed, method, headers, body, signal, proxyUrl, isSse,
+          keepAlive: Boolean(params.direct && !forceFreshSocket && !isSse && (method === 'GET' || method === 'HEAD')),
+        });
       }
     }
     return this.fetchImpl(url, {
@@ -246,7 +242,24 @@ export class AgentHubGatewayClient {
         this.retryAt.delete(route);
         return response;
       } catch (err) {
-        if (request.signal.aborted || !describeGatewayFetchError(err).retryable) throw err;
+        if (request.signal.aborted) throw err;
+        const isStaleReused = Boolean(err && typeof err === 'object' && (err as Record<symbol, unknown>)[OSMAT_REUSED_SOCKET_ERROR_SYMBOL]);
+        if (isStaleReused && !request.forceFreshSocket) {
+          try {
+            const retried = await this.sendUpstream({
+              ...request, url: route + path, headers, direct: true, forceFreshSocket: true,
+              signal: AbortSignal.any([request.signal, connect.signal]),
+            });
+            this.retryAt.delete(route);
+            return retried;
+          } catch (retryErr) {
+            if (request.signal.aborted || !describeGatewayFetchError(retryErr).retryable) throw retryErr;
+            this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+            if (request.method !== 'GET') throw retryErr;
+            continue;
+          }
+        }
+        if (!describeGatewayFetchError(err).retryable) throw err;
         this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
         if (request.method !== 'GET') throw err;
       } finally {
@@ -378,7 +391,7 @@ export class AgentHubGatewayClient {
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     pathWithQuery: string,
     payload?: Record<string, unknown>,
-    options: { timeoutMs?: number; maxRetries?: number; retryBaseDelayMs?: number } = {},
+    options: { timeoutMs?: number; maxRetries?: number; retryBaseDelayMs?: number; signal?: AbortSignal } = {},
   ): Promise<AgentHubProxyResponse> {
     const cfg = this.resolveValidatedConfig();
     if (!cfg.ok) return this.fail(cfg.code === 'AGENTHUB_NOT_CONFIGURED' ? 503 : 400, cfg.code, cfg.message);
@@ -391,6 +404,7 @@ export class AgentHubGatewayClient {
     const canCoalesce =
       method === 'GET' &&
       (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath)) &&
+      !options.signal &&
       options.timeoutMs === undefined && options.maxRetries === undefined && options.retryBaseDelayMs === undefined;
     const coalesceKey = canCoalesce ? `${cfg.baseUrl}\0${cfg.token}\0${cfg.cookie}\0${cfg.cfClientId}\0${safePath}${querySuffix}` : '';
     if (coalesceKey) {
@@ -417,10 +431,12 @@ export class AgentHubGatewayClient {
           : DEFAULT_RETRY_BASE_DELAY_MS;
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        if (options.signal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
         try {
+          const reqSignal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
           const response = await this.sendRemote(cfg.baseUrl, safePath + querySuffix, {
             method, headers, body: bodyStr,
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: reqSignal,
             forceFreshSocket: attempt > 0,
           });
           if (response.status >= 300 && response.status < 400) {
@@ -428,8 +444,10 @@ export class AgentHubGatewayClient {
             return this.fail(502, 'AGENTHUB_REDIRECT_BLOCKED', 'Refusing to follow HTTP redirect on AgentHub proxy request.');
           }
           if (method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
+            const retryAfter = response.headers.get('retry-after');
             await response.body?.cancel().catch(() => undefined);
-            if (baseDelayMs > 0) await delayMs(baseDelayMs * (attempt + 1));
+            const waitMs = computeRetryDelayMs(attempt, baseDelayMs, retryAfter);
+            if (waitMs > 0) await delayWithAbort(waitMs, options.signal);
             continue;
           }
           const parsed = parseJsonObject(await response.text(), 1024);
@@ -440,9 +458,14 @@ export class AgentHubGatewayClient {
             body: response.ok ? { ok: true, ...parsed } : { ok: false, ...parsed },
           };
         } catch (err) {
+          if (options.signal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.');
           const info = describeGatewayFetchError(err, timeoutMs);
           if (method === 'GET' && info.retryable && attempt < maxRetries && (!info.timedOut || attempt === 0)) {
-            if (baseDelayMs > 0) await delayMs(baseDelayMs * (attempt + 1));
+            const waitMs = computeRetryDelayMs(attempt, baseDelayMs);
+            if (waitMs > 0) {
+              try { await delayWithAbort(waitMs, options.signal); }
+              catch { return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.'); }
+            }
             continue;
           }
           return this.fail(502, 'AGENTHUB_UNREACHABLE', `AgentHub Gateway unreachable (${host}${safePath}): ${info.detail}`, {

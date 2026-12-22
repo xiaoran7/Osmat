@@ -37,9 +37,7 @@
 
 .remote-sidebar.collapsed {
   width: 0 !important;
-  min-width: 0 !important;
-  max-width: 0 !important;
-  padding: 0 !important;
+  padding-inline: 0 !important;
   border-right: 0 !important;
   opacity: 0;
   pointer-events: none;
@@ -47,6 +45,12 @@
 }
 
 body.is-resizing-sidebar { cursor: col-resize !important; user-select: none !important; }
+body.is-resizing-sidebar .remote-sidebar { transition: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .remote-sidebar:not(.is-drawer) {
+    transition: width 0.22s var(--ease-sheet), padding-inline 0.22s var(--ease-sheet), opacity 0.16s ease;
+  }
+}
 
 .remote-sidebar-resizer {
   width: 4px;
@@ -240,17 +244,29 @@ body.is-resizing-sidebar .remote-sidebar-resizer { background: var(--cds-clay); 
   backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); opacity: 0; pointer-events: none; transition: opacity 0.22s ease;
 }
 .remote-drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+@starting-style { .remote-drawer-backdrop.open { opacity: 0; } }
 
 .remote-sidebar.is-drawer {
   position: fixed; inset: 0 auto 0 0; width: min(75vw, 18.25rem); z-index: 101;
   border-radius: 0 20px 20px 0; overflow-y: auto;
   padding: calc(14px + var(--safe-top)) 14px calc(16px + var(--safe-bottom)) calc(14px + var(--safe-left));
-  visibility: hidden; pointer-events: none; transform: translate3d(-105%, 0, 0); overscroll-behavior: contain;
-  transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0.25s;
+  visibility: hidden; opacity: 0; pointer-events: none; overscroll-behavior: contain;
+  transition: opacity 0.16s ease, visibility 0s linear 0.16s;
 }
 .remote-sidebar.drawer-open {
-  visibility: visible; pointer-events: auto; transform: translate3d(0, 0, 0);
-  box-shadow: 12px 0 36px rgba(0, 0, 0, 0.26); transition: transform 0.25s cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0s;
+  visibility: visible; opacity: 1; pointer-events: auto;
+  box-shadow: 12px 0 36px rgba(0, 0, 0, 0.26); transition: opacity 0.16s ease, visibility 0s linear 0s;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .remote-sidebar.is-drawer {
+    opacity: 1;
+    transform: translate3d(-105%, 0, 0);
+    transition: transform 0.25s var(--ease-sheet), visibility 0s linear 0.25s;
+  }
+  .remote-sidebar.drawer-open {
+    transform: translate3d(0, 0, 0);
+    transition: transform 0.25s var(--ease-sheet), visibility 0s linear 0s;
+  }
 }
 @media (orientation: landscape) {
   .remote-sidebar.is-drawer .remote-session-tree { flex: 1 0 auto; overflow: visible; }

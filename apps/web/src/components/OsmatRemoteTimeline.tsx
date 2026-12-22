@@ -13,7 +13,7 @@ import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
-import { readHistoryStart, readScrollPosition, saveScrollPosition } from '../utils/experienceContinuity';
+import { readHistoryStart } from '../utils/experienceContinuity';
 import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { IconChevronRight, IconClose } from './Icons';
@@ -128,11 +128,6 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     readHistoryStart(sessionScopeKey) ?? visibleBlocks.length,
     Math.max(0, visibleBlocks.length - windowLimit),
   );
-  const expandHistory = (start: number) => {
-    setWindowLimit(visibleBlocks.length - start);
-    setExpandClicks(count => count + 1);
-    saveScrollPosition(sessionScopeKey, readScrollPosition(sessionScopeKey), start);
-  };
   const { turns } = useMemo(
     () => groupVisibleIntoTurns(visibleBlocks, hiddenEarlierCount, (block) => block.kind === 'entry' && block.entry.kind === 'user'),
     [visibleBlocks, hiddenEarlierCount],
@@ -156,6 +151,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     submission: liveRun?.submittedEntryId,
     historyStart: hiddenEarlierCount,
   });
+  const expandHistory = (start: number) => {
+    viewportStage.keepHistoryPosition(start);
+    setWindowLimit(visibleBlocks.length - start);
+    setExpandClicks(count => count + 1);
+  };
 
   if (!session) return null;
 
@@ -183,7 +183,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         ? images.map((img) => ({ media_type: img.mediaType, data: img.dataBase64, name: img.name }))
         : undefined;
       return (
-        <div key={entry.id} className="remote-user-row">
+        <div key={entry.id} data-message-id={entry.id} className="remote-user-row">
           {wireImages ? (
             <div className="user-msg-media-row">
               <RemoteMessageImages images={wireImages} align="user" isEn={locale === 'en'} />
@@ -258,7 +258,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         ? `${locale === 'en' ? 'Goal' : '阶段目标'}：${c.goal}\n${locale === 'en' ? 'Done' : '已完成'}：${c.done.join('；')}\n${locale === 'en' ? 'Next' : '下一步'}：${c.nextSteps.join('；')}`
         : (entry.content ?? (locale === 'en' ? 'Earlier context safely compacted.' : '早期工具回执与长上下文已安全折叠为结构化摘要。'));
       return (
-        <details key={entry.id} className="compaction-checkpoint">
+        <details key={entry.id} data-message-id={entry.id} className="compaction-checkpoint">
           <summary>
             <span>{locale === 'en' ? 'Context compacted automatically' : '上下文已自动折叠压缩'}</span>
             {c ? <span className="pill tabular">{c.tokensBefore} -&gt; {c.tokensAfter} tok</span> : <IconChevronRight size={13} />}
@@ -281,7 +281,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
 
     return (
-      <article key={entry.id} className="remote-message assistant">
+      <article key={entry.id} data-message-id={entry.id} className="remote-message assistant">
         {timeText ? (
           <div className="remote-turn-tag">{modelName} · {timeText}</div>
         ) : null}
@@ -429,7 +429,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             start?.kind === 'entry' && start.entry.kind === 'user' && answer?.kind === 'entry'
             ? Date.parse(answer.entry.timestamp) - Date.parse(start.entry.timestamp) : undefined;
           return (
-            <div key={turn.key} className="osmat-turn-group" data-turn-index={turn.turnIndex}>
+            <div key={start?.kind === 'entry' ? start.entry.id : start?.id ?? turn.key} className="osmat-turn-group" data-turn-index={turn.turnIndex}>
               {turn.items.map(block => renderBlock(block, block === answer && !(isLastTurn && isStreamingSession), durationMs))}
               {isLastTurn ? renderTurnTail() : null}
             </div>

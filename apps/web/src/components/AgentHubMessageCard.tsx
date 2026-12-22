@@ -36,6 +36,7 @@ export interface AgentHubMessageCardProps {
   optimisticError?: string;
   indeterminate?: boolean;
   durationMs?: number;
+  recoveryStatus?: string;
   recoveryAction?: { label: string; run: () => void };
   onRetryOptimistic?: (optimisticId: string) => void;
   onDismissOptimistic?: (optimisticId: string) => void;
@@ -61,6 +62,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   optimisticError,
   indeterminate,
   durationMs,
+  recoveryStatus,
   recoveryAction,
   onRetryOptimistic,
   onDismissOptimistic,
@@ -83,14 +85,14 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
     const showStatus = optimisticStatus === 'sending' || optimisticStatus === 'failed';
     const unavailable = imageNames?.filter(name => !item.images?.some(image => image.name === name));
     return (
-      <div className="ah-msg-row is-user">
+      <div className="ah-msg-row is-user" data-message-id={item.id}>
         {hasImages ? (
           <div className="user-msg-media-row">
             <RemoteMessageImages images={item.images} align="user" isEn={isEn} />
           </div>
         ) : null}
         {hasText || missingImageCount > 0 || showStatus ? (
-          <div className={`ah-user-bubble${showStatus ? ` is-opt-${optimisticStatus}` : ''}`}>
+          <div className={`ah-user-bubble${showStatus && !recoveryStatus ? ` is-opt-${optimisticStatus}` : ''}`}>
             {missingImageCount > 0 ? (
               <div className="ah-image-notice">
                 <ImageIcon size={15} aria-hidden="true" />
@@ -105,9 +107,9 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                   <span className="osmat-text-shimmer is-inline">{isEn ? 'Sending to PC…' : '正在送达工作站…'}</span>
                 ) : (
                   <>
-                    <span className="ah-opt-failed">{indeterminate
+                    <span className={recoveryStatus ? 'ah-opt-recovery' : 'ah-opt-failed'}>{recoveryStatus || (indeterminate
                       ? (isEn ? 'Delivery unconfirmed. Check the conversation before resending.' : '执行结果未知，请核对对话后再决定是否重发。')
-                      : optimisticError || (isEn ? 'Delivery failed' : '发送失败')}</span>
+                      : optimisticError || (isEn ? 'Delivery failed' : '发送失败'))}</span>
                     {optimisticId ? (
                       <span className="ah-opt-actions">
                         {recoveryAction ? (
@@ -115,9 +117,11 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                             {recoveryAction.label}
                           </button>
                         ) : null}
-                        <button type="button" className="btn btn-compact btn-subtle" disabled={retryDisabled} onClick={() => onRetryOptimistic?.(optimisticId)}>
-                          {indeterminate ? (isEn ? 'Send again' : '重新发送') : (isEn ? 'Retry' : '重试')}
-                        </button>
+                        {(!recoveryStatus || !retryDisabled) && (
+                          <button type="button" className="btn btn-compact btn-subtle" disabled={retryDisabled} onClick={() => onRetryOptimistic?.(optimisticId)}>
+                            {indeterminate ? (isEn ? 'Send again' : '重新发送') : (isEn ? 'Retry' : '重试')}
+                          </button>
+                        )}
                         <button type="button" className="btn btn-compact btn-subtle" onClick={() => onDismissOptimistic?.(optimisticId)}>
                           {isEn ? 'Dismiss' : '移除'}
                         </button>
@@ -170,7 +174,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   );
 
   return (
-    <article className={`ah-msg-row is-assistant${progress ? ' is-progress' : ''}${isContinuation ? ' is-continuation' : ''}`}>
+    <article data-message-id={item.id} className={`ah-msg-row is-assistant${progress ? ' is-progress' : ''}${isContinuation ? ' is-continuation' : ''}`}>
       {!isContinuation ? (
         <div className="ah-assistant-head">
           <AgentHubBrandIcon agent={agent} size={14} />

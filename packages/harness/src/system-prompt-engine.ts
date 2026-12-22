@@ -12,6 +12,7 @@ import type {
   SkillDocument,
   TieredArchitectureSummary,
 } from '@osmat/protocol';
+import { computeDeterministicPrefixHash } from './prefix-hash.js';
 import { PI_STRONG_CORE_TOOLS } from './adaptive-router.js';
 import { PRODUCTION_CODEMODE_DTS } from './production-tool-schemas.js';
 
@@ -71,25 +72,7 @@ export function estimatePromptTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-/**
- * Deterministic 64-bit dual-FNV-1a hex digest for cache prefix verification.
- */
-export function computeDeterministicPrefixHash(text: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    h1 ^= code;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= code + ((i & 0xff) << 1);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  h1 ^= h1 >>> 16;
-  h2 ^= h2 >>> 13;
-  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
-  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
-  return `pfx-${hex1}${hex2}`;
-}
+export { computeDeterministicPrefixHash };
 
 export function formatShanghaiDate(date: Date = new Date()): string {
   const shanghaiMs = date.getTime() + 8 * 60 * 60 * 1000;

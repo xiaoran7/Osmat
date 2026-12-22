@@ -51,6 +51,8 @@ import {
   type UsagePeriod,
 } from './agenthubRemoteFold';
 import { sanitizeSessionTitle } from './agenthubSessionTree';
+import { createGuardedStreamFetch } from './remoteStreamGuard';
+import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import type { SharedComposer } from './composerPermissions';
 
 export * from './agenthubRemoteFold';
@@ -91,31 +93,18 @@ async function fetchRemoteJson<T>(
   init: RequestInit = {},
 ): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string }> {
   const url = resolveHubApiUrl(path);
-  const res = await fetch(url, withAndroidLoopbackAuth(url, init));
-  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-  if (!contentType.includes('application/json')) {
-    return {
-      ok: false,
-      status: res.status,
-      data: null,
-      errorCode: `HTTP_${res.status}`,
-      errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})`,
-    };
+  const reqInit: RequestInit = { credentials: init.credentials ?? 'same-origin', ...(init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) }) };
+  const res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
+  if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
+  if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
+    return { ok: false, status: res.status, data: null, errorCode: `HTTP_${res.status}`, errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})` };
   }
   const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!raw) {
-    return { ok: false, status: res.status, data: null, errorCode: 'INVALID_JSON', errorMessage: '解析 AgentHub 响应失败' };
-  }
+  if (!raw) return { ok: false, status: res.status, data: null, errorCode: 'INVALID_JSON', errorMessage: '解析网关响应失败' };
   if (!res.ok) {
     const code = String(raw.error ?? raw.code ?? `HTTP_${res.status}`);
     const fallback = typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim() : code;
-    return {
-      ok: false,
-      status: res.status,
-      data: null,
-      errorCode: code,
-      errorMessage: formatRemoteErrorCode(code, fallback),
-    };
+    return { ok: false, status: res.status, data: null, errorCode: code, errorMessage: formatRemoteErrorCode(code, fallback) };
   }
   return { ok: true, status: res.status, data: raw as unknown as T };
 }
@@ -123,15 +112,18 @@ async function fetchRemoteJson<T>(
 export async function requestRemoteV3Json<T>(
   path: string,
   body?: unknown,
-  _timeoutMs?: number,
+  timeoutMs?: number,
   _userId?: string,
   signal?: AbortSignal,
 ): Promise<T> {
   const fullPath = path.startsWith('/v3/remote') ? path : `/v3/remote${path.startsWith('/') ? path : `/${path}`}`;
+  const reqSignal = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs))
+    : signal;
   const init: RequestInit = body !== undefined
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal }
-    : { method: 'GET', signal };
-  if (typeof init.body === 'string' && fullPath.endsWith('/queue') && exceedsCommandLimit(init.body)) {
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: reqSignal }
+    : { method: 'GET', signal: reqSignal };
+  if (typeof init.body === 'string' && fullPath.endsWith('/queue') && exceedsUtf8Bytes(init.body)) {
     throw new Error('payload_too_large');
   }
   const res = await fetchRemoteJson<T>(fullPath, init);
@@ -250,11 +242,11 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
 
 export async function fetchRemoteSessionsSnapshot(
   previous?: SessionList,
-  localOnly = false,
+  localOnly: boolean | 'live' = false,
   signal?: AbortSignal,
 ): Promise<RemoteSessionsSnapshot & { gateway?: GatewayState }> {
-  const path = '/v3/remote/sessions' + (localOnly ? '?osmat_local=1' : '');
-  const deadline = AbortSignal.timeout(12_000);
+  const path = '/v3/remote/sessions' + (localOnly ? `?osmat_local=${localOnly === 'live' ? 'live' : '1'}` : '');
+  const deadline = AbortSignal.timeout(22_000);
   const res = await fetchRemoteJson<Record<string, unknown>>(path, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
   if (!res.ok || !res.data) {
     if (res.errorCode === 'AGENTHUB_NOT_CONFIGURED') {
@@ -355,10 +347,10 @@ function historySignal(signal?: AbortSignal) {
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 
-export async function fetchRemoteSessionDetail(runnerId: string, hubSessionId: string, signal?: AbortSignal, gateway = false) {
+export async function fetchRemoteSessionDetail(runnerId: string, hubSessionId: string, signal?: AbortSignal, gateway = false, lowPriority = false) {
   return fetchRemoteJson<RemoteSessionDetail & { local_direct?: boolean }>(
     `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hubSessionId)}${gateway ? '?osmat_gateway=1' : ''}`,
-    { signal: historySignal(signal) },
+    { signal: historySignal(signal), ...(lowPriority ? { priority: 'low' } as RequestInit : {}) },
   );
 }
 
@@ -401,8 +393,7 @@ export async function runRemotePluginAction(runnerId: string, payload: Record<st
   });
 }
 
-function exceedsCommandLimit(payload: string) {
-  const maxBytes = MAX_REMOTE_COMMAND_BYTES;
+function exceedsUtf8Bytes(payload: string, maxBytes = MAX_REMOTE_COMMAND_BYTES) {
   return payload.length > maxBytes || (payload.length > maxBytes / 3 && new Blob([payload]).size > maxBytes);
 }
 
@@ -420,15 +411,20 @@ export async function dispatchRemoteCommand(
     host_generation: hostGeneration,
     command,
   });
-  if (exceedsCommandLimit(payload)) {
+  if (exceedsUtf8Bytes(payload)) {
     return { ok: false, status: 413, data: null, errorCode: 'payload_too_large', errorMessage: '远端单条消息的附件总量过大，请移除部分附件后重试' };
   }
-  const result = await fetchRemoteJson<{ receipt?: RemoteEvent['payload']['receipt']; hub_session_id?: string }>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, {
+  const result = await fetchRemoteJson<{
+    receipt?: RemoteEvent['payload']['receipt'];
+    hub_session_id?: string;
+    status?: string;
+    client_cmd_id?: string;
+  }>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: payload,
     signal,
-    ...(payload.length <= 60 * 1024 ? { keepalive: true } : {}),
+    ...(!exceedsUtf8Bytes(payload, 60 * 1024) ? { keepalive: true } : {}),
   }).catch(() => null);
   if (!result || (!result.ok && (result.status >= 500 || result.status === 408 || result.status < 400))) {
     return { ok: false, status: result?.status ?? 0, data: null, errorCode: 'command_outcome_unknown',
@@ -454,6 +450,7 @@ export async function fetchRemoteEventsPage(
   signal?: AbortSignal,
   localHints?: { provider?: string; providerSessionId?: string; snapshotOnly?: boolean },
   gateway = false,
+  lowPriority = false,
 ) {
   const qs = new URLSearchParams({ runner: runnerId, hub: hubSessionId, limit: '1000' });
   if (gateway) qs.set('osmat_gateway', '1');
@@ -464,7 +461,7 @@ export async function fetchRemoteEventsPage(
   if (after === 0 && localHints?.providerSessionId) qs.set('native_id', localHints.providerSessionId);
   return fetchRemoteJson<RemoteEventsBatchResponse & { cursor?: number; local_direct?: boolean }>(
     `/v3/remote/events?${qs.toString()}`,
-    { signal: historySignal(signal) },
+    { signal: historySignal(signal), ...(lowPriority ? { priority: 'low' } as RequestInit : {}) },
   );
 }
 
@@ -480,6 +477,7 @@ export async function fetchRemoteEvents(
   options?: {
     existingEvents?: ReadonlyArray<RemoteEventEnvelope>;
     gateway?: boolean;
+    lowPriority?: boolean;
     epoch?: string;
     resume?: RemoteSessionDetail['resume'];
     signal?: AbortSignal;
@@ -517,13 +515,14 @@ export async function fetchRemoteEvents(
             ? { provider: options?.provider, providerSessionId: options?.providerSessionId }
             : undefined,
           options?.gateway,
+          options?.lowPriority,
         );
         lastStatus = res.status;
         if (!res.ok || !res.data) {
           errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage };
           throw new Error(res.errorCode || `HTTP_${res.status}`);
         }
-        if (!res.data.truncated && (res.data.has_more || res.data.events?.length >= 256)
+        if (!res.data.truncated && (res.data.has_more || res.data.events?.length >= 1000)
             && !res.data.events?.some(event => event.cursor > pageAfter)) {
           throw new Error('history_cursor_stalled');
         }
@@ -543,6 +542,7 @@ export async function fetchRemoteEvents(
         accumulated = next;
       },
       startCursor: after,
+      pageLimit: 1000,
       resume: options?.resume,
       isStopped: () => Boolean(options?.signal?.aborted),
     });
@@ -724,6 +724,7 @@ export function subscribeRemoteStream(
     event: '*',
     initialAfter: afterCursor > 0 ? afterCursor : undefined,
     headers: (): Record<string, string> => resolveLoopbackStreamAuthHeaders(fullStreamUrl),
+    fetchImpl: createGuardedStreamFetch(),
     onConnected(connected) {
       onStatus?.(connected ? 'connected' : 'disconnected');
     },
@@ -733,11 +734,11 @@ export function subscribeRemoteStream(
         return;
       }
       onFrames?.(frames);
-      if (onReadyRunners) {
+      if (onReadyRunners && frames.some(f => f.data && f.data.includes('"ready"'))) {
         const readyIds = extractReadyRunnerIds(frames);
         if (readyIds.length > 0) onReadyRunners(readyIds);
       }
-      if (onBindingUpdates) {
+      if (onBindingUpdates && frames.some(f => f.data && f.data.includes('"binding"'))) {
         const floorCursor = getFloorCursor?.() ?? 0;
         const freshFrames = floorCursor > 0 ? frames.filter(frame => {
           const cursor = extractFrameCursorNum(frame);

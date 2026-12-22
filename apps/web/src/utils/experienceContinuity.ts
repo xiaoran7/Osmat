@@ -18,7 +18,7 @@ const SCROLL_STORAGE_KEY = 'osmat.v25.scroll-positions';
 const MAX_STORED_DRAFTS = 36;
 const MAX_SCROLL_ENTRIES = 48;
 
-export interface MessageAnchor { id: number; offset: number }
+export interface MessageAnchor { id: string | number; offset: number }
 type ScrollPosition = number | { top: number; historyStart?: number; anchor?: MessageAnchor };
 const memoryScrollMap = new Map<string, ScrollPosition>();
 let scrollPersistTimer: number | null = null;
@@ -199,11 +199,13 @@ function hydrateScrollMap(): void {
       if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
         memoryScrollMap.set(k, v);
       } else if (v && typeof v === 'object' && Number.isFinite(v.top) && v.top >= 0) {
-        if (v.anchor && Number.isSafeInteger(v.anchor.id) && Number.isFinite(v.anchor.offset)) {
-          memoryScrollMap.set(k, { top: v.top, anchor: v.anchor });
-        } else if (v.historyStart !== undefined && Number.isSafeInteger(v.historyStart) && v.historyStart >= 0) {
-          memoryScrollMap.set(k, { top: v.top, historyStart: v.historyStart });
-        }
+        const { anchor, historyStart } = v;
+        const validId = typeof anchor?.id === 'string' ? !!anchor.id : Number.isSafeInteger(anchor?.id);
+        memoryScrollMap.set(k, {
+          top: v.top,
+          historyStart: historyStart !== undefined && Number.isSafeInteger(historyStart) && historyStart >= 0 ? historyStart : undefined,
+          anchor: anchor && validId && Number.isFinite(anchor.offset) ? anchor : undefined,
+        });
       }
     }
   } catch { /* ignore */ }

@@ -85,7 +85,7 @@ export function AgentHubRemoteCard({
       />
 
       {activeTab === 'runner' ? (
-        <AgentHubRunnerSidecarCard store={store} />
+        <AgentHubRunnerSidecarCard store={store} target={agentHub?.activeTarget} />
       ) : !configured ? (
         <div className="muted-text" style={{ fontSize: 13, lineHeight: 1.6 }}>
           尚未配置外部 AgentHub 网关。请前往「设置 → 连接与模型 → AgentHub」填写网关地址并登录账号或配置 Token，即可在左侧栏和主舞台直接操控电脑工作站并查看多机用量。

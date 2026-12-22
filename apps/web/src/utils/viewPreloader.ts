@@ -207,28 +207,30 @@ export function scheduleIdlePreloads(opts?: {
   onSettingsWarmed?: () => void;
 }): () => void {
   if (typeof window === 'undefined') return () => {};
-  const conn = (navigator as unknown as { connection?: { saveData?: boolean } }).connection;
+  const conn = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
   const saveData = Boolean(conn?.saveData);
+  const slowNet = conn?.effectiveType === 'slow-2g' || conn?.effectiveType === '2g' || conn?.effectiveType === '3g';
+  const allowSpeculative = !saveData && !slowNet;
   const cancels: Array<() => void> = [];
   let disposed = false;
 
-  // Priority 1: Preload & pre-render Settings right after first paint so 1st Settings click is instant
-  const t1 = window.setTimeout(() => {
-    if (disposed) return;
-    cancels.push(
-      scheduleIdle(() => {
-        if (disposed) return;
-        void preloadSettingsPage()
-          .then(() => {
-            if (!disposed) opts?.onSettingsWarmed?.();
-          })
-          .catch(() => { /* ignore transient network failure; retry on click */ });
-      }, 900),
-    );
-  }, 260);
-  cancels.push(() => window.clearTimeout(t1));
+  if (allowSpeculative) {
+    // Priority 1: Preload & pre-render Settings right after first paint (skipped on saveData / slow links; loads on hover/click).
+    const t1 = window.setTimeout(() => {
+      if (disposed) return;
+      cancels.push(
+        scheduleIdle(() => {
+          if (disposed) return;
+          void preloadSettingsPage()
+            .then(() => {
+              if (!disposed) opts?.onSettingsWarmed?.();
+            })
+            .catch(() => { /* ignore transient network failure; retry on click */ });
+        }, 900),
+      );
+    }, 260);
+    cancels.push(() => window.clearTimeout(t1));
 
-  if (!saveData) {
     // Priority 2: Command Palette + high-frequency Context Sidebar panels
     const t2 = window.setTimeout(() => {
       if (disposed) return;

@@ -24,7 +24,7 @@
 
 ```
 [Layer 1: UI 工作台 @osmat/web]  自建 Web 站点 | Windows Tauri v2 无边框壳 | Android WebView 沉浸壳
-                 |  HTTP / SSE / WebCodecs (OpenUU 按需懒加载)
+                 |  HTTP / SSE（远程操控经 Runner 隧道 JPEG 增量流）
 [Layer 2: 纯同构核心 packages/*]  protocol (零依赖契约) <- harness | mobile-bridge | plugins (*Operations + WireStreamFn)
                  |
 [Layer 3: 原生边缘驱动 apps/*]    @osmat/server (Node 22+ SQLite WAL/FTS5 :4390)
@@ -32,6 +32,6 @@
                                  osmat-desktop / win-driver (Rust Win32 托盘 + FloorJobCage + 免抢焦点 UIA)
 ```
 
-- **Layer 1（`@osmat/web`）**：React 19 + TypeScript 5.7 + Vite 6，默认"桂花之色"暖米白/暖炭黑双主题（WCAG AA `>= 4.5:1`），`useSyncExternalStore` 60Hz 流式隔离，按需懒加载 KaTeX 与 OpenUU WASM。
+- **Layer 1（`@osmat/web`）**：React 19 + TypeScript 5.7 + Vite 6，默认纯色不透明画布（`surfaceStyle: 'solid'`、`background.mode: 'none'`、桂花主题色 `accent: 'osmanthus'`，可选亚克力/液态玻璃与壁纸；WCAG AA `>= 4.5:1`），`useSyncExternalStore` 流式隔离，按需懒加载 KaTeX 与 `RemoteDesktopStage`。
 - **Layer 2（`packages/*`）**：严禁引用 `node:*` 或 `window`/`document`，网络仅依赖标准 `fetch` / `ReadableStream` / `AbortSignal`。
-- **Layer 3（原生宿主）**：Android 端由常驻 `OsmatKeepAliveService` 破除 WebView 息屏冻结；Windows 端关闭主窗口即彻底销毁释放 `msedgewebview2.exe` 子进程，外部命令统一套入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 内核作业笼。
+- **Layer 3（原生宿主）**：Android 端由 `OsmatKeepAliveService`（默认关闭常驻通知 `DEFAULT_PERSISTENT_KEEPALIVE = false`，可选前台保活）应对 WebView 息屏冻结；Windows 端关闭主窗口即彻底销毁释放 `msedgewebview2.exe` 子进程，外部命令统一套入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 内核作业笼。

@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { computeDeterministicPrefixHash } from '@osmat/harness';
+import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { getStoredGatewayBaseUrl } from './productApiClient';
 import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
 

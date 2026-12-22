@@ -9,6 +9,7 @@
  */
 import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent } from 'react';
 import { useI18n } from '../i18n/messages';
+import { isAndroidLoopbackHostRuntime } from '../state/productAndroidBridge';
 import {
   CURRENT_GLASS_SCHEMA_VER,
   DEFAULT_DESKTOP_WALLPAPER_URL,
@@ -258,9 +259,14 @@ export function SettingsBackgroundSheet({
           <picture style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 0, pointerEvents: 'none' }}>
             <source media="(orientation: portrait)" srcSet={DEFAULT_MOBILE_WALLPAPER_URL} />
             <img
-              src={DEFAULT_DESKTOP_WALLPAPER_URL}
+              src={isAndroidLoopbackHostRuntime() ? DEFAULT_MOBILE_WALLPAPER_URL : DEFAULT_DESKTOP_WALLPAPER_URL}
               alt=""
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'center 40%' }}
+              onError={(e) => {
+                if (e.currentTarget.dataset.fallbackApplied || e.currentTarget.getAttribute('src') === DEFAULT_MOBILE_WALLPAPER_URL) return;
+                e.currentTarget.dataset.fallbackApplied = '1';
+                e.currentTarget.src = DEFAULT_MOBILE_WALLPAPER_URL;
+              }}
             />
           </picture>
         ) : bg.mode === 'media' && activeMediaPreview ? (

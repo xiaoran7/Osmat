@@ -1,0 +1,257 @@
+# Osmat Cloud Platform Web 前门：Osmat Web 静态产物托管 + 同源 Remote v3 网关反代。
+# 替代原 AgentHub Web 前门，保持与 :3101 Remote v3 网关（Cookie 白名单、头清洗、SSE 零缓冲、WS 升级）100% 协议与安全等价。
+# Author: Tanner
+
+map $http_cookie $osmat_cookie_plain {
+    default "";
+    "~(?:^|;[ \t]*)agent_pulse_session=([A-Za-z0-9_-]{43})(?:;|$)" "agent_pulse_session=$1";
+}
+
+map $http_cookie $osmat_cookie_host {
+    default "";
+    "~(?:^|;[ \t]*)__Host-agent_pulse_session=([A-Za-z0-9_-]{43})(?:;|$)" "__Host-agent_pulse_session=$1";
+}
+
+map $osmat_cookie_host $osmat_session_cookie {
+    default $osmat_cookie_host;
+    ""      $osmat_cookie_plain;
+}
+
+map "${GATEWAY_ACCESS_TOKEN}" $osmat_authorization {
+    default "";
+    "~.+" "Bearer ${GATEWAY_ACCESS_TOKEN}";
+}
+
+map $uri $osmat_accept {
+    default $http_accept;
+    "/v1/stream" "text/event-stream";
+    "/v3/remote/stream" "text/event-stream";
+}
+
+map $http_upgrade $osmat_connection {
+    default upgrade;
+    ""      "";
+}
+
+geo $osmat_trusted_peer {
+    default          0;
+    127.0.0.0/8      1;
+    10.0.0.0/8       1;
+    172.16.0.0/12    1;
+    192.168.0.0/16   1;
+    100.64.0.0/10    1;
+    ::1/128          1;
+    fc00::/7         1;
+    fe80::/10        1;
+}
+
+map "$osmat_trusted_peer:$http_x_forwarded_proto" $osmat_forwarded_proto {
+    default     $scheme;
+    "~^1:(.+)$" $1;
+}
+
+map "$osmat_trusted_peer:$http_x_forwarded_host" $osmat_forwarded_host {
+    default     $http_host;
+    "~^1:(.+)$" $1;
+}
+
+server {
+    listen ${WEB_HOST}:${WEB_PORT};
+    server_name _;
+    server_tokens off;
+
+    root ${WEB_ROOT};
+    index index.html;
+
+    client_max_body_size 12m;
+
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types
+        application/json
+        application/javascript
+        application/manifest+json
+        image/svg+xml
+        text/css
+        text/plain;
+
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_http_version 1.1;
+
+    proxy_set_header Host $proxy_host;
+    proxy_set_header Cookie $osmat_session_cookie;
+    proxy_set_header Authorization $osmat_authorization;
+    proxy_set_header X-User-Id "";
+    proxy_set_header Forwarded "";
+    proxy_set_header Accept $osmat_accept;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $osmat_connection;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $osmat_forwarded_proto;
+    proxy_set_header X-Forwarded-Host $osmat_forwarded_host;
+
+    error_page 413 @payload_too_large;
+    error_page 502 503 504 @gateway_unreachable;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    location @payload_too_large {
+        default_type application/json;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        return 413 '{"error":"payload_too_large","message":"Request body exceeds gateway 12 MiB limit"}';
+    }
+
+    location @gateway_unreachable {
+        default_type application/json;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        return 502 '{"error":"gateway_unreachable"}';
+    }
+
+    location = /health {
+        proxy_pass ${GATEWAY_ORIGIN};
+        proxy_read_timeout 10s;
+        proxy_send_timeout 10s;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+    }
+
+    location = /healthz {
+        proxy_pass ${GATEWAY_ORIGIN};
+        proxy_read_timeout 10s;
+        proxy_send_timeout 10s;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+    }
+
+    location ^~ /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        try_files $uri =404;
+    }
+
+    location ~* ^/(?:icons|wallpapers)/ {
+        add_header Cache-Control "public, max-age=604800, no-transform";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        try_files $uri =404;
+    }
+
+    location = /theme-boot.js {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        try_files $uri =404;
+    }
+
+    location = /sw.js {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        try_files $uri =404;
+    }
+
+    location = /manifest.webmanifest {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        try_files $uri =404;
+    }
+
+    location = /v1/stream {
+        proxy_pass ${GATEWAY_ORIGIN}/v1/stream;
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        add_header Cache-Control "no-store" always;
+        add_header X-Accel-Buffering no always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'" always;
+    }
+
+    location = /v3/remote/ws {
+        proxy_pass ${GATEWAY_ORIGIN};
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
+    location = /v3/remote/stream {
+        proxy_pass ${GATEWAY_ORIGIN};
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        add_header Cache-Control "no-store" always;
+        add_header X-Accel-Buffering no always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'" always;
+    }
+
+    location ^~ /v1/ {
+        proxy_pass ${GATEWAY_ORIGIN};
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'" always;
+    }
+
+    location ^~ /v3/remote/ {
+        proxy_pass ${GATEWAY_ORIGIN};
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'" always;
+    }
+
+    location ^~ /v3/ {
+        default_type application/json;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        return 404 '{"error":"not_found"}';
+    }
+
+    location / {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+        try_files $uri $uri/ /index.html;
+    }
+}

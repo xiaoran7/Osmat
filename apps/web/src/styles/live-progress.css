@@ -135,7 +135,8 @@
   appearance: none;
   border: 0;
   background: transparent;
-  min-height: 36px;
+  min-height: 40px;
+  border-radius: 8px;
   padding: 4px 2px;
   display: inline-flex;
   align-items: center;
@@ -198,10 +199,16 @@
   display: block;
   font-family: var(--font-mono);
   font-size: 0.8125rem;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow: auto;
+  scrollbar-gutter: stable;
   max-height: 8lh;
-  padding-block: 4px;
+  margin-block: 5px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--remote-code-bg);
+  color: var(--remote-ink);
 }
 
 .remote-turn-shimmer-row {
@@ -274,8 +281,7 @@
 }
 
 /* Keep bare inline Text Shimmer legible when floating directly over Osma dark moonlight wallpaper */
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-text-shimmer,
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .cds-thinking .remote-text-shimmer {
+:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-text-shimmer {
   background-image: linear-gradient(
     90deg,
     rgba(226, 236, 232, 0.72) 0%,
@@ -287,10 +293,14 @@
 }
 
 :root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-live-status-plain,
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-bg-tasks-chevron,
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .cds-thinking-toggle,
-:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .cds-thinking-chevron {
+:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-bg-tasks-chevron {
   color: rgba(232, 240, 236, 0.84);
+}
+
+:root[data-has-backdrop="true"] .cds-thinking {
+  background: color-mix(in srgb, var(--remote-surface) 96%, transparent);
+  border-radius: 12px;
+  padding-inline: 9px;
 }
 
 @media (prefers-reduced-motion: reduce) {

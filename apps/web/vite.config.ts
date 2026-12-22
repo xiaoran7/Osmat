@@ -1,13 +1,75 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+
+/** Drops redundant legacy KaTeX `.ttf`/`.woff` fonts when the exact same family+weight `.woff2` is emitted. */
+function pruneRedundantKatexFonts(): Plugin {
+  const woff2Re = /^(KaTeX_[A-Za-z0-9]+-[A-Za-z]+)-.+\.woff2$/;
+  const legacyRe = /^(KaTeX_[A-Za-z0-9]+-[A-Za-z]+)-.+\.(ttf|woff)$/;
+  return {
+    name: 'osmat-prune-katex-fonts',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      const woff2Faces = new Set<string>();
+      for (const fileName of Object.keys(bundle)) {
+        const m = woff2Re.exec(basename(fileName));
+        if (m) woff2Faces.add(m[1]!);
+      }
+      const removed = new Set<string>();
+      for (const fileName of Object.keys(bundle)) {
+        const base = basename(fileName);
+        const m = legacyRe.exec(base);
+        if (m && woff2Faces.has(m[1]!)) {
+          delete bundle[fileName];
+          removed.add(base);
+        }
+      }
+      if (removed.size === 0) return;
+      for (const [fileName, output] of Object.entries(bundle)) {
+        if (output.type !== 'asset' || !/^vendor-katex-.*\.css$/.test(basename(fileName)) || typeof output.source !== 'string') continue;
+        output.source = output.source.replace(/src:([^;}]+)/g, (_full, srcList: string) => {
+          const kept = srcList.split(',').filter((part) => {
+            const urlMatch = /url\((["']?)([^)"']+)\1\)/.exec(part);
+            if (!urlMatch) return true;
+            const ref = urlMatch[2]!;
+            return ref.startsWith('data:') || !removed.has(basename(ref));
+          });
+          return kept.length > 0 ? `src:${kept.join(',')}` : _full;
+        });
+      }
+    },
+  };
+}
+
+const isGatewayPlatformBuild = process.env.VITE_OSMAT_PLATFORM_MODE === 'gateway';
+
+function rewriteGatewayPlatformHtml(): Plugin {
+  return {
+    name: 'osmat-gateway-platform-html',
+    apply: 'build',
+    transformIndexHtml(html) {
+      if (!isGatewayPlatformBuild) return html;
+      return html
+        .replace('<title>Osmat Agent</title>', '<title>Osmat</title>')
+        .replace(/href="\.\/(favicon\.ico|icons\/[^"]+)"/g, 'href="/$1"')
+        .replace('src="./theme-boot.js"', 'src="/theme-boot.js"')
+        .replace(
+          '</head>',
+          '    <meta name="description" content="Osmat 云端工作台 — 随时接续电脑工作站与多端 Agent 会话。" />\n    <meta name="theme-color" content="#b8591e" />\n    <link rel="manifest" href="/manifest.webmanifest" />\n  </head>',
+        );
+    },
+  };
+}
 
 export default defineConfig({
-  base: './',
-  plugins: [react()],
+  base: isGatewayPlatformBuild ? '/' : './',
+  plugins: [react(), pruneRedundantKatexFonts(), rewriteGatewayPlatformHtml()],
   resolve: {
     alias: {
       '@osmat/protocol': resolve(__dirname, '../../packages/protocol/src/index.ts'),
+      '@osmat/harness/prefix-hash': resolve(__dirname, '../../packages/harness/src/prefix-hash.ts'),
+      '@osmat/harness/unified-diff': resolve(__dirname, '../../packages/harness/src/unified-diff.ts'),
       '@osmat/harness': resolve(__dirname, '../../packages/harness/src/index.ts'),
       '@osmat/mobile-bridge': resolve(__dirname, '../../packages/mobile-bridge/src/index.ts'),
       '@osmat/plugins': resolve(__dirname, '../../packages/plugins/src/index.ts')
@@ -31,9 +93,6 @@ export default defineConfig({
           }
           if (normalized.includes('/node_modules/katex/')) {
             return 'vendor-katex';
-          }
-          if (normalized.includes('/packages/harness/')) {
-            return 'osmat-harness';
           }
           if (normalized.includes('/packages/plugins/')) {
             return 'osmat-plugins';

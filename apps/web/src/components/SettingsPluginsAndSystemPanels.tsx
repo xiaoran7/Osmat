@@ -171,7 +171,7 @@ export function SettingsPluginsPanel({
         </div>
         <section className="ht-section" aria-label={isEn ? 'Desktop osmat-runner Supervision' : '桌面端 osmat-runner 一体化托管'}>
           <h2 className="ht-section-label">{isEn ? 'Desktop osmat-runner Supervision' : '桌面端 osmat-runner 一体化托管'}</h2>
-          <AgentHubRunnerSidecarCard store={store} />
+          <AgentHubRunnerSidecarCard store={store} target={agentHub?.activeTarget} />
         </section>
       </div>
     );

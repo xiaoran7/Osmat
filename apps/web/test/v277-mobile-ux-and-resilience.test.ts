@@ -346,7 +346,8 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
         }),
       ),
     );
-    expect(nativeHtml).toContain('展开更早 14 项（还有 14 项）');
+    expect(nativeHtml).toContain('展开更早 14 项');
+    expect(nativeHtml).not.toContain('全部展开');
     expect(nativeHtml).toContain('仅看异常 (1)');
     expect(nativeHtml).toContain('native_21.kt');
     expect(nativeHtml).not.toContain('native_0.kt');

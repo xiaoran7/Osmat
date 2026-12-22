@@ -1,6 +1,7 @@
 /**
  * Osmat v0.5.0 (Milestone M2) Desktop Control Plane HTTP Routes:
  * - `GET  /v1/desktop/host-status`
+ * - `POST /v1/desktop/control-status`
  * - `GET  /v1/desktop/windows`
  * - `POST /v1/desktop/inspect-uia`
  * - `POST /v1/desktop/capture-window`
@@ -12,12 +13,15 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WorkspaceOperations } from '@osmat/protocol';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
+import { probeControl } from './control-entry.js';
+import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 
 export interface OsmatM2RouteOptions {
   desktopBridge: DesktopNativeBridge;
   workspace: WorkspaceOperations;
+  localRunnerDirect: Pick<LocalOsmatRunnerDirectClient, 'codexControlStatus'>;
 }
 
 function parsePositiveHwnd(raw: unknown): number | null {
@@ -68,6 +72,18 @@ export async function handleOsmatM2Route(
 ): Promise<boolean> {
   const { pathname } = reqUrl;
   const { desktopBridge, workspace } = options;
+
+  if (req.method === 'POST' && pathname === '/v1/desktop/control-status') {
+    const [components, session] = await Promise.all([
+      probeControl().catch(() => ({ ok: false, error: '本机控制组件自检失败，请重试。' })),
+      options.localRunnerDirect.codexControlStatus(
+        reqUrl.searchParams.get('runnerId'), reqUrl.searchParams.get('hubSessionId'),
+      ).catch(() => ({ state: 'unavailable' })),
+    ]);
+    const ok = components.ok && session.state === 'ready';
+    sendJson(res, ok ? 200 : 503, { ...components, componentsOk: components.ok, session, ok });
+    return true;
+  }
 
   if (req.method === 'GET' && pathname === '/v1/desktop/host-status') {
     const report = await desktopBridge.doctor();

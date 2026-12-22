@@ -37,8 +37,6 @@ internal data class RemoteWork(
     val totalSteps: Int = 0,
     val activityAtMs: Long = 0,
     val approval: WorkApproval? = null,
-    val submitting: Boolean = false,
-    val approvalFailed: Boolean = false,
     val notifyOnFinish: Boolean = true,
     val reconnecting: Boolean = false,
     val pausedMs: Long = 0,
@@ -69,30 +67,6 @@ internal class RemoteWorkMonitor(
     private var slowCheck = false
 
     fun isWatching(id: String) = watching.values.any { it.overlayId == id }
-
-    fun decide(key: String, request: WorkApproval, approved: Boolean) {
-        val work = watching[key] ?: return
-        val gateway = client ?: return
-        if (!background || !networkAvailable || work.submitting || !work.waiting || work.approval != request ||
-            request.turnId.isBlank() || work.turnId != request.turnId || request.generation.isBlank() ||
-            !(if (approved) request.canApprove else request.canDecline)) return
-        watching[key] = work.copy(submitting = true, approvalFailed = false)
-        publish()
-        CoroutineScope(Dispatchers.Main).launch {
-            val runner = MobileNodeRelayWorker.encodeSegment(work.runnerId)
-            val path = "/v3/remote/runners/$runner"
-            val response = withContext(Dispatchers.IO) {
-                gateway.proxyJson("POST", "$path/commands", request.command(work.hubSessionId, approved))
-            }
-            val accepted = response.ok && WorkApproval.accepted(response.bodyJson, request.id)
-            if (!accepted && response.status == 202) delay(STATUS_CHECK_MS * 2)
-            val latest = watching[key] ?: return@launch
-            if (client !== gateway || latest.overlayId != work.overlayId || latest.approval != request) return@launch
-            watching[key] = if (accepted) latest.copy(approval = null, submitting = false, state = "running")
-                else latest.copy(submitting = false, approvalFailed = true)
-            publish()
-        }
-    }
 
     fun bind(gateway: AgentHubGatewayClient?) {
         client = gateway
@@ -127,9 +101,8 @@ internal class RemoteWorkMonitor(
                 if (previous == null || !sameTurn) return
                 if (work.completed || work.failed || work.stopped) {
                     watching.remove(work.key)
-                    if (background && previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
+                    if (previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
                 } else {
-                    val sameRequest = work.approval != null && work.approval == previous.approval
                     watching[work.key] = work.copy(
                         turnId = work.turnId.ifBlank { previous.turnId },
                         startedAtMs = previous.startedAtMs,
@@ -138,8 +111,6 @@ internal class RemoteWorkMonitor(
                         deviceName = work.deviceName.ifBlank { previous.deviceName },
                         agent = work.agent.ifBlank { previous.agent },
                         state = if (!fromSnapshot && background && work.running) previous.state else work.state,
-                        submitting = sameRequest && previous.submitting,
-                        approvalFailed = sameRequest && previous.approvalFailed,
                     )
                 }
             }

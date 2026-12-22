@@ -1,8 +1,8 @@
 /**
  * Osmat v2.5.2 — Dedicated Dovet Relay Plugin Config Store (`dovet-plugin-store.ts`).
  * - Persists config separately in `<dataDir>/dovet-plugin.json` (0600 atomic write).
- * - Supports zero-config read-only auto-discovery of local Dovet desktop config
- *   (`D:\SampleFiles\data\config.json` on Windows or `~/.config/dovet/config.json`).
+ * - Supports read-only auto-discovery of local Dovet config via `OSMAT_DOVET_CONFIG_PATH`,
+ *   `DOVET_CONFIG_PATH`, or `~/.config/dovet/config.json`.
  * - Automatically wipes stored `authCode` when `serverUrl` origin changes without new credentials.
  * - Never leaks plaintext `authCode` in `getPublicConfig()`.
  * Author: Tanner
@@ -75,7 +75,6 @@ export class DovetPluginStore {
     this.localConfigPaths = options.localConfigPaths ?? [
       ...(this.env.OSMAT_DOVET_CONFIG_PATH?.trim() ? [this.env.OSMAT_DOVET_CONFIG_PATH.trim()] : []),
       ...(this.env.DOVET_CONFIG_PATH?.trim() ? [this.env.DOVET_CONFIG_PATH.trim()] : []),
-      ...(process.platform === 'win32' ? ['D:\\SampleFiles\\data\\config.json'] : []),
       join(homedir(), '.config', 'dovet', 'config.json'),
     ];
     this.config = this.load();

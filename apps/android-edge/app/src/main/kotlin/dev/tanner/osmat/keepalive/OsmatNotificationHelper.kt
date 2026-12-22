@@ -95,7 +95,7 @@ internal fun evaluateOsmatAlertChannelReady(
 /**
  * Shared Osma notification channel manager and heads-up alert dispatcher for [MainActivity]
  * and [OsmatKeepAliveService]. Uses clean single-icon IM styling (no duplicate right-side
- * large icon) with explicit notification ringtone, vibration, and muted-channel acoustic fallback.
+ * large icon) with the system notification sound and vibration settings.
  *
  * Author: Tanner
  */
@@ -181,8 +181,10 @@ internal object OsmatNotificationHelper {
             .apply()
     }
 
+    val taskInForeground: Boolean get() = isForegroundVisible || OsmatWorkOverlayManager.showingSession
+
     fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
-        !isForegroundVisible && isAlertsEnabled(context) &&
+        isAlertsEnabled(context) &&
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(if (approval) KEY_APPROVALS else KEY_REPLIES, true) &&
             isNotificationPermissionGranted(context)
@@ -563,40 +565,60 @@ internal object OsmatNotificationHelper {
         return openAppNotificationSettings(context)
     }
 
-    fun playFallbackSoundIfChannelMuted(context: Context, nm: NotificationManager?) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || nm == null) return
-        val ch = runCatching { nm.getNotificationChannel(ALERT_CHANNEL_ID) }.getOrNull()
-        val channelReady = ch != null &&
-            ch.importance >= NotificationManager.IMPORTANCE_HIGH &&
-            ch.sound != null
-        if (channelReady) return
+    private fun channelSound(channel: NotificationChannel): Uri? {
+        if (channel.importance < NotificationManager.IMPORTANCE_DEFAULT) return null
+        channel.sound?.let { return it }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !channel.hasUserSetSound()) defaultAlertSoundUri() else null
+    }
+
+    fun playFallbackSoundIfChannelMuted(context: Context, nm: NotificationManager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !isAlertsEnabled(context)) return
+        val channel = nm.getNotificationChannel(ALERT_CHANNEL_ID) ?: return
+        if (channel.sound == null) channelSound(channel)?.let { playAlertTone(context, it) }
+    }
+
+    fun playAlertSound(context: Context): Boolean {
+        if (!isAlertsEnabled(context) || !isNotificationPermissionGranted(context)) return false
+        val sound = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = ensureAlertChannel(context)?.getNotificationChannel(ALERT_CHANNEL_ID) ?: return false
+            channelSound(channel) ?: return false
+        } else defaultAlertSoundUri()
+        return playAlertTone(context, sound)
+    }
+
+    private fun playAlertTone(context: Context, sound: Uri): Boolean {
+        if (RingtoneManager.isDefault(sound) &&
+            RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_NOTIFICATION) == null) return false
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (audio != null && audio.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
-        if (runCatching { nm.currentInterruptionFilter }.getOrDefault(NotificationManager.INTERRUPTION_FILTER_ALL) !=
-            NotificationManager.INTERRUPTION_FILTER_ALL
-        ) {
-            return
-        }
-        val now = System.currentTimeMillis()
+        if (audio != null && (audio.ringerMode != AudioManager.RINGER_MODE_NORMAL ||
+            audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) <= 0)) return false
+        val interruptionFilter = runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+        }.getOrDefault(NotificationManager.INTERRUPTION_FILTER_ALL)
+        if (interruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) return false
+        val now = android.os.SystemClock.elapsedRealtime()
         synchronized(this) {
-            if (now - lastFallbackToneAtMs < FALLBACK_TONE_DEBOUNCE_MS) return
+            if (lastFallbackToneAtMs != 0L && now - lastFallbackToneAtMs < FALLBACK_TONE_DEBOUNCE_MS) return false
             lastFallbackToneAtMs = now
         }
         val played = runCatching {
-            val ringtone = RingtoneManager.getRingtone(context.applicationContext, defaultAlertSoundUri()) ?: return@runCatching false
+            val ringtone = RingtoneManager.getRingtone(context.applicationContext, sound) ?: return@runCatching false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 ringtone.audioAttributes = defaultAlertAudioAttributes()
             }
             ringtone.play()
             true
         }.getOrDefault(false)
-        if (!played) {
-            runCatching {
-                val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+        if (played) return true
+        return runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+            try {
                 tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+            } finally {
                 Handler(Looper.getMainLooper()).postDelayed({ runCatching { tone.release() } }, 350L)
             }
-        }
+        }.getOrDefault(false)
     }
 
     @Suppress("UNUSED_PARAMETER")
@@ -615,7 +637,8 @@ internal object OsmatNotificationHelper {
         body: String,
         sessionId: String? = null,
     ): Boolean = runCatching {
-        if (!isNotificationPermissionGranted(context)) return false
+        if (!isAlertsEnabled(context) || !isNotificationPermissionGranted(context)) return false
+        if (sessionId != null && taskInForeground) return playAlertSound(context)
         val nm = ensureAlertChannel(context) ?: return false
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

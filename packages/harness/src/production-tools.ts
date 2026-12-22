@@ -218,6 +218,96 @@ function stripHtmlToReadableText(rawHtml: string): string {
     .trim();
 }
 
+export function desktopActError(input: Record<string, unknown>): string | undefined {
+  const { action, value, keys, mode, button } = input;
+  if ((typeof value === 'string' && value.includes('\0')) || (typeof keys === 'string' && keys.includes('\0'))) {
+    return 'Windows input cannot contain U+0000.';
+  }
+  if (action === 'set_value_uia' && typeof value !== 'string') {
+    return 'set_value_uia requires a string value. Use "" only to clear the field.';
+  }
+  if (action === 'set_value_uia' || action === 'invoke_uia') {
+    if (![input.refId, input.automationId, input.name].some(v => typeof v === 'string' && v.trim())) {
+      return 'A UIA selector (refId, automationId or name) is required.';
+    }
+  }
+  if (action === 'send_keys') {
+    if (typeof keys !== 'string' || !keys.length) return 'send_keys requires a non-empty keys string.';
+    if (mode !== undefined && mode !== 'text' && mode !== 'hotkey') return 'Invalid send_keys mode.';
+  }
+  if (action === 'click_point' && button !== undefined && button !== 'left' && button !== 'right' && button !== 'double') {
+    return 'Invalid click_point button.';
+  }
+  if (action === 'scroll_point') {
+    const deltas = [input.deltaX, input.deltaY].filter(v => v !== undefined);
+    if (!deltas.every(Number.isFinite) || !deltas.some(v => Math.round(Number(v)) !== 0)) {
+      return 'scroll_point requires a non-zero deltaX or deltaY.';
+    }
+  }
+}
+
+export async function dispatchDesktopTool(
+  name: 'desktop_inspect' | 'desktop_act',
+  input: Record<string, unknown>,
+  hostHandlers: ExtendedHostToolHandlers | undefined,
+  allowImages: boolean,
+): Promise<ToolDispatchOutcome> {
+  if (name === 'desktop_inspect') {
+    const action: DesktopInspectAction =
+      input.action === 'inspect_uia' || input.action === 'capture_window' ? input.action : 'list_windows';
+    const hwnd = typeof input.hwnd === 'string' && input.hwnd.trim() ? input.hwnd.trim() : undefined;
+    if (hostHandlers?.desktopInspect) {
+      const res = { ...(await hostHandlers.desktopInspect({ action, hwnd })) };
+      const ok = res.ok !== false;
+      let images: WireImageAttachment[] | undefined;
+      if (typeof res.screenshotPngBase64 === 'string' && res.screenshotPngBase64) {
+        const b64 = res.screenshotPngBase64;
+        delete res.screenshotPngBase64;
+        if (allowImages) {
+          res.screenshotAttached = true;
+          images = [{ mediaType: 'image/png', dataBase64: b64, name: `window-${hwnd ?? 'capture'}.png` }];
+        }
+      }
+      return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, ...(images ? { images } : {}), content: JSON.stringify(res) };
+    }
+    return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: false, action, driverAvailable: false, detail: 'Windows Desktop UIA/PrintWindow host driver is not attached.' }) };
+  }
+
+  const validActs = new Set<DesktopActAction>(['focus_window', 'invoke_uia', 'set_value_uia', 'click_point', 'scroll_point', 'drag_point', 'send_keys']);
+  const rawAct = typeof input.action === 'string' ? input.action : '';
+  if (!validActs.has(rawAct as DesktopActAction)) {
+    return { toolStatus: 'failed', isError: true, content: `Unsupported desktop_act action "${rawAct}".` };
+  }
+  const hwnd = typeof input.hwnd === 'string' || typeof input.hwnd === 'number' ? String(input.hwnd).trim() : '';
+  if (!/^\d+$/.test(hwnd) || !Number.isSafeInteger(Number(hwnd)) || Number(hwnd) <= 0) {
+    return { toolStatus: 'failed', isError: true, content: 'desktop_act requires a valid window handle "hwnd".' };
+  }
+  const error = desktopActError(input);
+  if (error) return { toolStatus: 'failed', isError: true, content: error };
+  if (hostHandlers?.desktopAct) {
+    const res = await hostHandlers.desktopAct({
+      action: rawAct as DesktopActAction,
+      hwnd,
+      refId: typeof input.refId === 'string' ? input.refId : undefined,
+      automationId: typeof input.automationId === 'string' ? input.automationId : undefined,
+      name: typeof input.name === 'string' ? input.name : undefined,
+      value: typeof input.value === 'string' ? input.value : undefined,
+      x: typeof input.x === 'number' ? input.x : undefined,
+      y: typeof input.y === 'number' ? input.y : undefined,
+      toX: typeof input.toX === 'number' ? input.toX : undefined,
+      toY: typeof input.toY === 'number' ? input.toY : undefined,
+      deltaY: typeof input.deltaY === 'number' ? input.deltaY : undefined,
+      deltaX: typeof input.deltaX === 'number' ? input.deltaX : undefined,
+      button: input.button === 'right' || input.button === 'double' ? input.button : 'left',
+      keys: typeof input.keys === 'string' ? input.keys : undefined,
+      mode: input.mode === 'hotkey' ? 'hotkey' : 'text',
+    });
+    const ok = res.ok !== false;
+    return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, content: JSON.stringify(res) };
+  }
+  return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, action: rawAct, driverAvailable: false, error: 'Windows desktop actuation driver is not attached in this runtime.' }) };
+}
+
 export async function dispatchExtendedProductionTool(params: {
   call: WireToolCall;
   decision: HarnessDecision;
@@ -543,59 +633,8 @@ export async function dispatchExtendedProductionTool(params: {
     return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: false, action, detail: 'Android MediaSession host bridge is not connected.' }) };
   }
 
-  if (call.name === 'desktop_inspect') {
-    const action: DesktopInspectAction =
-      input.action === 'inspect_uia' || input.action === 'capture_window' ? input.action : 'list_windows';
-    const hwnd = typeof input.hwnd === 'string' && input.hwnd.trim() ? input.hwnd.trim() : undefined;
-    if (hostHandlers?.desktopInspect) {
-      const res = { ...(await hostHandlers.desktopInspect({ action, hwnd })) };
-      const ok = res.ok !== false;
-      let images: WireImageAttachment[] | undefined;
-      if (typeof res.screenshotPngBase64 === 'string' && res.screenshotPngBase64) {
-        const b64 = res.screenshotPngBase64;
-        delete res.screenshotPngBase64;
-        if (!decision.enabledGuards.includes('multimodal-context-firewall')) {
-          res.screenshotAttached = true;
-          images = [{ mediaType: 'image/png', dataBase64: b64, name: `window-${hwnd ?? 'capture'}.png` }];
-        }
-      }
-      return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, ...(images ? { images } : {}), content: JSON.stringify(res) };
-    }
-    return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: false, action, driverAvailable: false, detail: 'Windows Desktop UIA/PrintWindow host driver is not attached.' }) };
-  }
-
-  if (call.name === 'desktop_act') {
-    const validActs = new Set<DesktopActAction>(['focus_window', 'invoke_uia', 'set_value_uia', 'click_point', 'scroll_point', 'drag_point', 'send_keys']);
-    const rawAct = String(input.action ?? '');
-    if (!validActs.has(rawAct as DesktopActAction)) {
-      return { toolStatus: 'failed', isError: true, content: `Unsupported desktop_act action "${rawAct}".` };
-    }
-    const hwnd = String(input.hwnd ?? '').trim();
-    if (!hwnd) {
-      return { toolStatus: 'failed', isError: true, content: 'desktop_act requires a valid window handle "hwnd".' };
-    }
-    if (hostHandlers?.desktopAct) {
-      const res = await hostHandlers.desktopAct({
-        action: rawAct as DesktopActAction,
-        hwnd,
-        refId: typeof input.refId === 'string' ? input.refId : undefined,
-        automationId: typeof input.automationId === 'string' ? input.automationId : undefined,
-        name: typeof input.name === 'string' ? input.name : undefined,
-        value: typeof input.value === 'string' ? input.value : undefined,
-        x: typeof input.x === 'number' ? input.x : undefined,
-        y: typeof input.y === 'number' ? input.y : undefined,
-        toX: typeof input.toX === 'number' ? input.toX : undefined,
-        toY: typeof input.toY === 'number' ? input.toY : undefined,
-        deltaY: typeof input.deltaY === 'number' ? input.deltaY : undefined,
-        deltaX: typeof input.deltaX === 'number' ? input.deltaX : undefined,
-        button: input.button === 'right' || input.button === 'double' ? input.button : 'left',
-        keys: typeof input.keys === 'string' ? input.keys : undefined,
-        mode: input.mode === 'hotkey' ? 'hotkey' : 'text',
-      });
-      const ok = res.ok !== false;
-      return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, content: JSON.stringify(res) };
-    }
-    return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, action: rawAct, driverAvailable: false, error: 'Windows desktop actuation driver is not attached in this runtime.' }) };
+  if (call.name === 'desktop_inspect' || call.name === 'desktop_act') {
+    return dispatchDesktopTool(call.name, input, hostHandlers, !decision.enabledGuards.includes('multimodal-context-firewall'));
   }
 
   if (call.name === 'todo_write') {

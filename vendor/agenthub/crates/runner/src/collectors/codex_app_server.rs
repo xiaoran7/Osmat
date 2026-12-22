@@ -43,6 +43,8 @@ pub struct CodexAppServer {
     next_request_id: u64,
     response_timeout: Duration,
     shared: bool,
+    #[cfg(windows)]
+    pub(crate) local_control: bool,
 }
 
 impl CodexAppServer {
@@ -94,6 +96,8 @@ impl CodexAppServer {
             next_request_id: 1,
             response_timeout,
             shared: true,
+            #[cfg(windows)]
+            local_control: false,
         };
         server.initialize(interactive)?;
         Ok(server)
@@ -155,6 +159,8 @@ impl CodexAppServer {
                             next_request_id: 1,
                             response_timeout,
                             shared: true,
+                            #[cfg(windows)]
+                            local_control: false,
                         };
                         server.initialize(interactive)?;
                         return Ok(server);
@@ -212,13 +218,15 @@ impl CodexAppServer {
             next_request_id: 1,
             response_timeout,
             shared,
+            #[cfg(windows)]
+            local_control: false,
         };
         server.initialize(interactive)?;
         Ok(server)
     }
 
     fn initialize(&mut self, interactive: bool) -> Result<(), CollectorError> {
-        self.request(
+        let _info = self.request(
             "initialize",
             json!({
                 "clientInfo": {
@@ -250,6 +258,11 @@ impl CodexAppServer {
                 }
             }),
         )?;
+        #[cfg(windows)]
+        {
+            self.local_control =
+                !self.shared || crate::remote_host::osmat_control::same_windows_home(&_info);
+        }
         self.send(&json!({"method": "initialized", "params": {}}))?;
         Ok(())
     }
@@ -281,6 +294,15 @@ impl CodexAppServer {
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value, CollectorError> {
+        self.request_with_timeout(method, params, self.response_timeout)
+    }
+
+    pub(crate) fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CollectorError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         self.send(&json!({
@@ -289,13 +311,13 @@ impl CodexAppServer {
             "params": params
         }))?;
 
-        let deadline = Instant::now() + self.response_timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(CollectorError::Timeout {
                     program: self.program.clone(),
-                    timeout_ms: self.response_timeout.as_millis(),
+                    timeout_ms: timeout.as_millis(),
                 });
             }
             let message = self.read_message(request_id, remaining)?;

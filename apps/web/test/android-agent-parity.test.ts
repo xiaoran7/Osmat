@@ -86,7 +86,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith('/v1/android/status')) return makeJsonResponse({ ok: true, config: {} });
-      if (url.endsWith('/v1/sessions')) {
+      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?summary=1')) {
         if (init?.method === 'POST') return makeJsonResponse({ ok: true, session });
         return list;
       }
@@ -227,7 +227,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
           config: { apiBaseUrl: 'http://127.0.0.1:3425', defaultModel: 'cloud/group/codex-business-fast' },
         });
       }
-      if (url.endsWith('/v1/sessions')) return makeJsonResponse({ ok: true, sessions: [] });
+      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?summary=1')) return makeJsonResponse({ ok: true, sessions: [] });
       if (url.endsWith('/v1/memory')) return makeJsonResponse({ ok: true, memoryMd: '', userMd: '' });
       if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [{ id: 'cloud/group/codex-business-fast' }] });
       if (url.endsWith('/v1/sessions/s1/truncate')) {
@@ -265,8 +265,9 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
 
     const truncated = await truncateProductSessionEntries('http://127.0.0.1:4391', 'android-standalone', 's1', { beforeEntryId: 'e2' });
     expect(truncated?.entries.map((e) => e.id)).toEqual(['e1']);
-    const overlayAfter = readLocalJson<Record<string, { entries?: Array<{ id: string }> }>>(LS_PRODUCT_KEYS.androidOverlay, {});
-    expect(overlayAfter.s1?.entries?.map((e) => e.id)).toEqual(['e1']);
+    const overlayAfter = readLocalJson<Record<string, { title?: string; entries?: Array<{ id: string }> }>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    expect(overlayAfter.s1?.title).toBe('S1');
+    expect(overlayAfter.s1?.entries).toBeUndefined();
 
     const images = [{ mediaType: 'image/png' as const, dataBase64: 'aW1n' }];
     expect(await steerActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-9', 'pivot now', images)).toBe(true);

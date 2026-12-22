@@ -629,7 +629,9 @@ export function applyBindingUpdatesToSessions(
       cur.executionState !== 'releasing_control' ? cur.executionState : nextExec;
     const stateChanged = cur.executionState !== resolvedExec || (cur.currentTurnId ?? null) !== nextTurnId
       || cur.controlConnected !== nextCtrl || cur.hostGeneration !== nextHostGen;
-    const bindingStateAtMs = observedAtMs !== undefined && stateChanged && nextExec !== 'unknown'
+    // A completed release is reported as unknown. Fence out older reads even though the execution state is empty.
+    const controlChanged = cur.controlConnected !== nextCtrl || cur.executionState === 'releasing_control';
+    const bindingStateAtMs = observedAtMs !== undefined && stateChanged && (nextExec !== 'unknown' || controlChanged)
       ? observedAtMs : cur.bindingStateAtMs;
     if (
       cur.executionState !== resolvedExec ||

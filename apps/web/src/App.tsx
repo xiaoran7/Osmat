@@ -1,15 +1,8 @@
-/**
- * Osmat v2.5.0 — Dual-Stage Conversation & First-Class AgentHub Product Root (`App.tsx`).
- * - Promotes built-in AgentHub to a persistent top-level stage (`local` | `agenthub`) with
- *   spatial View Transitions, mandatory accessibility focus routing, and cold-start restoration.
- * - Uses dual-threshold hysteresis for header elevation & mobile composer fold.
- * Author: Tanner
- */
+/** Osmat workbench and stage navigation. Author: Tanner */
 import { Suspense, lazy, useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
 import { DynamicBackdrop } from './components/DynamicBackdrop';
-import { localPageUrl } from './utils/externalLinks';
+import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
-import { bindExternalLinks } from './utils/externalLinks';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
@@ -106,8 +99,8 @@ function SettingsLoadingShell({ open }: { open: boolean }) {
 }
 
 export function App() {
-  const initialStageRef = useRef(readPersistedStageState());
-  const [primaryStage, setPrimaryStage] = useState<PrimaryStageId>(initialStageRef.current.stage);
+  const [initialStage] = useState(readPersistedStageState);
+  const [primaryStage, setPrimaryStage] = useState<PrimaryStageId>(initialStage.stage);
   const stageTrail = useRef<Array<{ stage: PrimaryStageId; plugin?: string }>>([]);
   const [settingsNavTarget, setSettingsNavTarget] = useState<SettingsExternalNavTarget | null>(null);
   const settingsNavSeqRef = useRef(0);
@@ -120,7 +113,7 @@ export function App() {
     agentHubBaseUrl: store.settings.agentHubBaseUrl,
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
     agentHubTokenMasked: store.settings.agentHubTokenMasked,
-    initialTarget: initialStageRef.current.lastRemoteTarget,
+    initialTarget: initialStage.lastRemoteTarget,
     onToast: store.pushToast,
   });
   const magpiePlugin = useMagpiePluginStore({
@@ -158,8 +151,8 @@ export function App() {
   themeModeRef.current = themeMode;
   const [composerFolded, setComposerFolded] = useState<boolean>(false);
   const [settingsWarmed, setSettingsWarmed] = useState<boolean>(isSettingsChunkReady);
-  const [dovetStageMounted, setDovetStageMounted] = useState<boolean>(() => initialStageRef.current.stage === 'dovet');
-  const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStageRef.current.stage === 'magpie');
+  const [dovetStageMounted, setDovetStageMounted] = useState<boolean>(() => initialStage.stage === 'dovet');
+  const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStage.stage === 'magpie');
   const lastScrollTopRef = useRef<number>(0);
   const headerLatchRef = useRef(createHysteresisLatch(12, 4, false));
 
@@ -185,12 +178,17 @@ export function App() {
     if (origin?.plugin) openSettingsAt('plugins', origin.plugin);
     return true;
   };
-  useMobileGesturesAndViewport(store, isMobile, backStage);
+  useMobileGesturesAndViewport(store, isMobile, () => {
+    if (backStage()) return true;
+    if (!document.documentElement.hasAttribute('data-osmat-floating') || !(agentHub.activeTarget || store.activeSession)) return false;
+    agentHub.clearRemoteTarget();
+    store.openWelcome();
+    return true;
+  });
   useEffect(() => bindExternalLinks(() => store.pushToast(
     prefs.locale === 'en' ? 'Could not open this link.' : '无法打开此链接，请检查默认应用',
   )), [prefs.locale, store.pushToast]);
 
-  // Idle preload lazy route chunks + pre-render Settings off-screen (`content-visibility: hidden`) for <16ms first click
   useEffect(() => {
     return scheduleIdlePreloads({
       magpieEnabled: magpiePlugin.config.enabled,
@@ -203,7 +201,6 @@ export function App() {
     if (store.settingsOpen && !settingsWarmed) setSettingsWarmed(true);
   }, [store.settingsOpen, settingsWarmed]);
 
-  // Route Magpie telemetry clicks directly into dedicated full-page MagpieStage
   useEffect(() => {
     if (!magpiePlugin.sheetOpen) return;
     magpiePlugin.setSheetOpen(false);
@@ -223,11 +220,10 @@ export function App() {
     });
   }, [primaryStage, agentHub.activeTarget]);
 
-  // Dynamic document title reflecting current stage (`accessibility` guide: SPA titles)
   useEffect(() => {
     if (typeof document === 'undefined') return;
     if (primaryStage === 'local' && agentHub.activeSession) {
-      document.title = `${agentHub.activeSession.title} · AgentHub | Osmat`;
+      document.title = `${agentHub.activeSession.title} | Osmat`;
     } else if (primaryStage === 'dovet') {
       document.title = 'Dovet 跨端互传 | Osmat';
     } else if (primaryStage === 'magpie') {
@@ -235,9 +231,9 @@ export function App() {
     } else if (store.activeSession) {
       document.title = `${store.activeSession.title} | Osmat`;
     } else {
-      document.title = 'Osmat Agent';
+      document.title = store.connectionMode === 'platform-gateway' ? 'Osmat' : 'Osmat Agent';
     }
-  }, [primaryStage, agentHub.activeSession, store.activeSession]);
+  }, [primaryStage, agentHub.activeSession, store.activeSession, store.connectionMode]);
 
   const openSettingsAt = useCallback(
     (category: SettingsCategoryId, subView?: string) => {
@@ -524,7 +520,13 @@ export function App() {
     switchPrimaryStage('local', { clearRemote: true });
   }, [store, switchPrimaryStage]);
 
+  const chatVisible = primaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
+    !store.checkpointsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
+    !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
   useAndroidPushAndDeepLink({
+    floatingSessionKey: !chatVisible ? '' : agentHub.activeSession
+      ? 'ah:' + agentHub.activeSession.runnerId + '::' + agentHub.activeSession.hubSessionId
+      : localChatId ?? '',
     connectionMode: store.connectionMode,
     agentHubConfigured: agentHub.configured,
     agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
@@ -781,10 +783,9 @@ export function App() {
           />
         </Suspense>
       ) : null}
-      <LocalIntegrationPromptDialog
-        store={store}
-        onRefreshMagpiePlugin={magpiePlugin.reloadConfig}
-      />
+      {store.connectionMode !== 'platform-gateway' ? (
+        <LocalIntegrationPromptDialog store={store} onRefreshMagpiePlugin={magpiePlugin.reloadConfig} />
+      ) : null}
       <RemoteDesktopOverlayHost
         remoteDesktop={remoteDesktop}
         isMobile={isMobile}

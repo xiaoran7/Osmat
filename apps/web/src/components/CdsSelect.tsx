@@ -303,6 +303,7 @@ export function CdsSelect({
               aria-label={label}
               tabIndex={-1}
               className="cds-select-menu"
+              data-placement={coords.bottom !== undefined ? 'top' : 'bottom'}
               data-match-width={matchTriggerWidth ? 'true' : undefined}
               style={{
                 left: `${coords.left}px`,

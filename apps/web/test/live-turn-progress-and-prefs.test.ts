@@ -242,6 +242,37 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(cssVars.get('--glass-backdrop-filter')).toBe('none');
   });
 
+  it('keeps focused browser and desktop quiet, while Android plays only the foreground alerts it owns', async () => {
+    const prefs = { ...DEFAULT_UI_PREFS.notifications, enabled: true, fcmEnabled: false, ntfyEnabled: false };
+    const desktop = vi.fn(async () => true);
+    const browser = vi.fn();
+    Object.assign(browser, { permission: 'granted' });
+    vi.stubGlobal('document', { hidden: false, hasFocus: () => true });
+    vi.stubGlobal('Notification', browser);
+    vi.stubGlobal('window', { Notification: browser, __TAURI_INTERNALS__: { invoke: desktop } });
+    await dispatchOsmatNotification('title', 'work', prefs);
+    expect(desktop).not.toHaveBeenCalled();
+    await dispatchOsmatNotification('title', 'test', prefs, true);
+    expect(desktop).toHaveBeenCalledTimes(1);
+    vi.stubGlobal('window', { Notification: browser });
+    await dispatchOsmatNotification('title', 'work', prefs);
+    expect(browser).not.toHaveBeenCalled();
+
+    const sound = vi.fn(() => true);
+    const post = vi.fn(() => true);
+    const bridge = { postAlertNotification: post, playAlertSound: sound, isAppInForeground: () => true };
+    vi.stubGlobal('window', { OsmatAndroidBridge: bridge });
+    await dispatchOsmatNotification('title', 'web', prefs);
+    await dispatchOsmatNotification('title', 'native', prefs, false, undefined, true);
+    await dispatchOsmatNotification('title', 'muted', { ...prefs, enabled: false });
+    expect(sound).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalled();
+    bridge.isAppInForeground = () => false;
+    await dispatchOsmatNotification('title', 'background', prefs);
+    expect(post).toHaveBeenCalledOnce();
+    expect(sound).toHaveBeenCalledOnce();
+  });
+
   it('handles Tauri desktop & Android notification permission FSMs, mute gating, and local integration fingerprints', async () => {
     const dispatched: CustomEvent[] = [];
     vi.stubGlobal('window', {

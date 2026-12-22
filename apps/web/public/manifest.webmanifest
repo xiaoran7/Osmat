@@ -1,0 +1,28 @@
+{
+  "name": "Osmat",
+  "short_name": "Osmat",
+  "description": "Osmat 云端工作台 — 随时接续电脑工作站与多端 Agent 会话",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f9fc",
+  "theme_color": "#b8591e",
+  "icons": [
+    {
+      "src": "/icons/osma-icon-64.png",
+      "sizes": "64x64",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/osma-icon-128.png",
+      "sizes": "128x128",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/osma-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

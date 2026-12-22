@@ -49,8 +49,10 @@ async function fetchMagpieJson<T>(
   init: RequestInit = {},
 ): Promise<{ ok: boolean; status: number; data: T | null; error?: string; message?: string }> {
   const url = resolveHubApiUrl(path);
+  const deadline = AbortSignal.timeout(15_000);
+  const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url, init));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { ...init, signal }));
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (!raw) return { ok: false, status: res.status, data: null, error: `HTTP_${res.status}`, message: `HTTP ${res.status}` };
     if (!res.ok) {

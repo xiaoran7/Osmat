@@ -11,7 +11,7 @@ import { IconClose } from './Icons';
 
 export function ProductToastViewport({ store }: { store: OsmatProductStore }) {
   const { locale } = useI18n();
-  if (store.toasts.length === 0 || typeof document === 'undefined') return null;
+  if (typeof document === 'undefined') return null;
 
   return createPortal(
     <div

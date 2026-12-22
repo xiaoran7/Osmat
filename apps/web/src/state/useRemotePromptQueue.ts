@@ -14,6 +14,8 @@ type Entry = {
 };
 type Snapshot = { revision: string; items?: Entry[] };
 type Attachments = NonNullable<RemoteDraft['attachments']>;
+const EMPTY_ITEMS: Entry[] = [];
+const EMPTY_ATTACHMENTS: Attachments = [];
 
 export function remoteQueuePath(target: Target) {
   return `/sessions/${encodeURIComponent(target.runnerId)}/${encodeURIComponent(target.hubSessionId)}/queue`;
@@ -51,22 +53,24 @@ export function useRemotePromptQueue(
   const [files, setFiles] = useState<Record<string, Attachments>>({});
   const current = useRef(scope);
   current.current = scope;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   useEffect(() => {
     setFiles({});
     retry.current.clear();
     setSaved({ key: '', items: [] });
   }, [endpoint]);
-  const setAttachments = (action: SetStateAction<Attachments>) => {
+  const setAttachments = useCallback((action: SetStateAction<Attachments>) => {
     if (!key) return;
     setFiles(previous => {
-      const items = typeof action === 'function' ? action(previous[key] ?? []) : action;
+      const items = typeof action === 'function' ? action(previous[key] ?? EMPTY_ATTACHMENTS) : action;
       if (items.length) return { ...previous, [key]: items };
       if (!previous[key]) return previous;
       const next = { ...previous };
       delete next[key];
       return next;
     });
-  };
+  }, [key]);
   const request = useCallback(async (body: { action: string; id?: string; command?: unknown; turn?: string }) => {
     const write = body.action !== 'list';
     if (!path || scope.writing || (!write && scope.loading)) return false;
@@ -100,7 +104,7 @@ export function useRemotePromptQueue(
       } else scope.loading = false;
     }
   }, [key, path, scope, toast]);
-  const items = saved.key === key ? saved.items : [];
+  const items = saved.key === key ? saved.items : EMPTY_ITEMS;
   const idle = active && canStartQueuedTurn(active, prompts);
   useEffect(() => {
     if (!ready || !path) return;
@@ -113,7 +117,7 @@ export function useRemotePromptQueue(
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [idle, items.length, path, ready, request]);
-  const enqueue = async (draft: RemoteDraft) => {
+  const enqueue = useCallback(async (draft: RemoteDraft) => {
     const command = queueCommand(draft);
     const body = JSON.stringify(command);
     const pending = retry.current.get(key);
@@ -122,13 +126,17 @@ export function useRemotePromptQueue(
     const ok = await request({ action: 'enqueue', id, command });
     if (ok) {
       retry.current.delete(key);
-      if (active && current.current === scope) rememberSentImages(active.runnerId, active.hubSessionId, id, draft.attachments);
+      const cur = activeRef.current;
+      if (cur && current.current === scope) rememberSentImages(cur.runnerId, cur.hubSessionId, id, draft.attachments);
     }
     return ok;
-  };
-  return {
-    items, enqueue, busy: mutating === key, attachments: files[key] ?? [], setAttachments,
-    remove: (id: string) => request({ action: 'remove', id }),
-    steer: (id: string, turn: string) => request({ action: 'steer', id, turn }),
-  };
+  }, [key, request, scope]);
+  const remove = useCallback((id: string) => request({ action: 'remove', id }), [request]);
+  const steer = useCallback((id: string, turn: string) => request({ action: 'steer', id, turn }), [request]);
+  const attachments = files[key] ?? EMPTY_ATTACHMENTS;
+  const busy = mutating === key;
+  return useMemo(
+    () => ({ items, enqueue, busy, attachments, setAttachments, remove, steer }),
+    [items, enqueue, busy, attachments, setAttachments, remove, steer],
+  );
 }

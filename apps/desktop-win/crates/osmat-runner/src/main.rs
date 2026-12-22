@@ -31,6 +31,16 @@ fn print_json<T: serde::Serialize>(value: &T) -> ExitCode {
 fn main() -> ExitCode {
     let cmd = env::args().nth(1).unwrap_or_else(|| "doctor".to_string());
     match cmd.as_str() {
+        "codex-control" => {
+            let action = env::args().nth(2).unwrap_or_else(|| "status".to_string());
+            match osmat_runner::control_cli::manage(&action) {
+                Ok(state) => print_json(&state),
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "{error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "doctor" => print_json(&build_osmat_runner_doctor()),
         "live-status" => {
             let port = configured_runner_port();
@@ -82,7 +92,7 @@ fn main() -> ExitCode {
         _ => {
             let _ = writeln!(
                 io::stderr(),
-                "Usage: osmat-runner-native [doctor|live-status|launch-spec|system-status|remote-control-status|discover|migrate-legacy [--include-db]|version]"
+                "Usage: osmat-runner-native [doctor|live-status|launch-spec|system-status|remote-control-status|codex-control [status|enable|repair|remove]|discover|migrate-legacy [--include-db]|version]"
             );
             ExitCode::from(2)
         }

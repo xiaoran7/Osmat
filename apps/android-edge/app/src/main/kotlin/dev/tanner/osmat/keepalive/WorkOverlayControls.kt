@@ -1,225 +1,97 @@
 package dev.tanner.osmat.keepalive
 
-import android.animation.ValueAnimator
-import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Rect
+import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.text.TextUtils
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
-import android.view.animation.PathInterpolator
-import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.widget.TextView
 import dev.tanner.osmat.R
-import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager.OverlaySnapshot
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
-internal class WorkOverlayControls(
-    private val ctx: Context,
-    prefsName: String,
-    private val ink: Int,
-    private val muted: Int,
-    private val onSelect: (OverlaySnapshot) -> Unit,
-) {
-    private val density = ctx.resources.displayMetrics.density
-    private fun dp(value: Int) = (value * density).roundToInt()
-    private val prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-    private var width = dp(prefs.getInt("overlay_width_dp", 326))
-    private var height = dp(prefs.getInt("overlay_height_dp", 0))
-    private val tabs = LinearLayout(ctx)
-    val strip = HorizontalScrollView(ctx).apply {
-        isHorizontalScrollBarEnabled = false
-        contentDescription = ctx.getString(R.string.work_sessions)
-        visibility = View.GONE
-        addView(tabs)
-    }
-    private var currentTabs = emptyList<Triple<String, String, Boolean>>()
-    private var selectedId: String? = null
-
-    fun sessions(snap: OverlaySnapshot, choices: List<OverlaySnapshot>) {
-        val next = choices.mapIndexedNotNull { index, item ->
-            val id = item.activeRunId ?: return@mapIndexedNotNull null
-            val title = if (item.isRemote) item.title else ctx.getString(R.string.work_session_number, index + 1)
-            Triple(id, title, item.approval != null)
-        }
-        if (next == currentTabs && selectedId == snap.activeRunId) return
-        val switching = selectedId != null && selectedId != snap.activeRunId
-        selectedId = snap.activeRunId
-        currentTabs = next
-        tabs.removeAllViews()
-        strip.visibility = if (next.size > 1) View.VISIBLE else View.GONE
-        if (next.size <= 1) return
-        for ((id, title, pending) in next) {
-            val chosen = id == selectedId
-            val label = TextView(ctx).apply {
-                text = if (pending) "• $title" else title
-                contentDescription = title
-                isSelected = chosen
-                gravity = Gravity.CENTER
-                textSize = 12.5f
-                maxWidth = dp(158)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setTextColor(if (chosen) ink else muted)
-                setPadding(dp(12), 0, dp(12), 0)
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    choices.firstOrNull { it.activeRunId == id }?.let(onSelect)
-                }
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                    setColor(if (chosen) (ink and 0x00ffffff) or 0x18000000 else 0)
-                }
-            }
-            tabs.addView(label, LinearLayout.LayoutParams(-2, dp(36)).apply { marginEnd = dp(4) })
-            if (chosen) label.post {
-                val offset = (label.left + label.width / 2 - strip.width / 2).coerceAtLeast(0)
-                if (switching && ValueAnimator.areAnimatorsEnabled()) strip.smoothScrollTo(offset, 0)
-                else strip.scrollTo(offset, 0)
-            }
-        }
-    }
-
-    fun width(bounds: Rect) = fitDimension(width, dp(268), bounds.width() - dp(16))
-
-    fun heightSpec(bounds: Rect): Int {
-        val limit = (bounds.height() - dp(16)).coerceAtLeast(1)
-        val minimum = dp(if (strip.visibility == View.VISIBLE) 224 else 184)
-        return if (height == 0) View.MeasureSpec.makeMeasureSpec(limit, View.MeasureSpec.AT_MOST)
-        else View.MeasureSpec.makeMeasureSpec(fitDimension(height, minimum, limit), View.MeasureSpec.EXACTLY)
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    fun resizeHandle(card: View, bounds: () -> Rect, resize: () -> Unit): View {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = muted
-            strokeWidth = 1.7f * density
-            strokeCap = Paint.Cap.ROUND
-        }
-        return object : View(ctx) {
-            private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
-            private var startX = 0f
-            private var startY = 0f
-            private var startWidth = 0
-            private var startHeight = 0
-            private var moved = false
-
-            init {
-                contentDescription = ctx.getString(R.string.work_resize)
-                layoutParams = LinearLayout.LayoutParams(dp(36), dp(44))
-                setOnClickListener {
-                    widthReset()
-                    resize()
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                }
-            }
-
-            override fun onDraw(canvas: Canvas) {
-                val edge = width - dp(5).toFloat()
-                val bottom = height - dp(7).toFloat()
-                for (length in intArrayOf(dp(6), dp(12))) canvas.drawLine(edge - length, bottom, edge, bottom - length, paint)
-            }
-
-            override fun onTouchEvent(event: MotionEvent): Boolean {
-                val deltaX = (event.rawX - startX).roundToInt()
-                val deltaY = (event.rawY - startY).roundToInt()
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startX = event.rawX
-                        startY = event.rawY
-                        startWidth = card.width
-                        startHeight = card.height
-                        moved = false
-                        isPressed = true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (!moved && maxOf(abs(deltaX), abs(deltaY)) > slop) {
-                            moved = true
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                        if (moved) {
-                            val area = bounds()
-                            this@WorkOverlayControls.width = fitDimension(startWidth + deltaX, dp(268), area.width() - dp(16))
-                            this@WorkOverlayControls.height = fitDimension(startHeight + deltaY, dp(184), area.height() - dp(16))
-                            resize()
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        isPressed = false
-                        if (moved) saveSize() else if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
-                    }
-                }
-                return true
-            }
-        }
-    }
-
-    private fun widthReset() {
-        width = dp(326)
-        height = 0
-        saveSize()
-    }
-
-    private fun saveSize() {
-        prefs.edit().putInt("overlay_width_dp", (width / density).roundToInt())
-            .putInt("overlay_height_dp", (height / density).roundToInt()).apply()
-    }
+internal data class OverlayColors(val dark: Boolean, val accent: Int, val accentInk: Int) {
+    val surface = if (dark) Color.rgb(14, 18, 27) else Color.rgb(247, 249, 252)
+    val ink = if (dark) Color.rgb(234, 239, 246) else Color.rgb(18, 24, 33)
+    val muted = if (dark) Color.rgb(170, 181, 196) else Color.rgb(85, 98, 117)
 
     companion object {
-        fun fitDimension(value: Int, minimum: Int, limit: Int) = minOf(maxOf(minimum, value), limit.coerceAtLeast(1))
+        fun system(ctx: Context): OverlayColors {
+            val night = ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+            return if (night) OverlayColors(true, Color.rgb(224, 139, 82), Color.rgb(242, 174, 114))
+            else OverlayColors(false, Color.rgb(184, 89, 30), Color.rgb(158, 72, 18))
+        }
     }
 }
 
-internal class WorkOverlayMotion {
-    private val easing = PathInterpolator(0.2f, 0f, 0f, 1f)
-    private var shown: View? = null
+internal class WorkOverlayControls(
+    private val ctx: Context,
+    onBack: () -> Unit,
+    onCollapse: () -> Unit,
+    onClose: () -> Unit,
+    onDrag: View.OnTouchListener,
+) {
+    private fun dp(value: Int) = (value * ctx.resources.displayMetrics.density).roundToInt()
 
-    fun show(target: View, modes: List<View>, right: Boolean, opening: Boolean) {
-        if (target == shown) return
-        val previous = shown
-        shown = target
-        val animate = previous != null && target.isAttachedToWindow && ValueAnimator.areAnimatorsEnabled()
-        for (mode in modes) {
-            mode.animate().cancel()
-            mode.pivotX = if (right) mode.width.toFloat() else 0f
-            mode.pivotY = 0f
-            when {
-                mode == target -> {
-                    if (mode.visibility != View.VISIBLE && animate) {
-                        mode.alpha = 0f
-                        mode.scaleX = if (opening) 0.88f else 0.94f
-                        mode.scaleY = if (opening) 0.72f else 0.94f
-                    }
-                    mode.visibility = View.VISIBLE
-                    if (animate) {
-                        mode.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(if (opening) 260 else 210)
-                            .setInterpolator(easing).start()
-                    } else {
-                        mode.alpha = 1f
-                        mode.scaleX = 1f
-                        mode.scaleY = 1f
-                    }
-                }
-                mode == previous && animate -> {
-                    mode.animate().alpha(0f).scaleX(0.92f).scaleY(if (opening) 0.9f else 0.76f)
-                        .setDuration(if (opening) 115 else 155).setInterpolator(easing)
-                        .withEndAction { if (mode != shown) mode.visibility = View.GONE }.start()
-                }
-                else -> mode.visibility = View.GONE
-            }
-        }
-        target.bringToFront()
+    private fun action(label: Int, icon: Int, click: () -> Unit) = ImageButton(ctx).apply {
+        contentDescription = ctx.getString(label)
+        setImageResource(icon)
+        val themeValue = android.util.TypedValue()
+        context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, themeValue, true)
+        setBackgroundResource(themeValue.resourceId)
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(40))
+        setOnClickListener { click() }
     }
 
-    fun clear() {
-        shown = null
+    val back = action(R.string.work_back, R.drawable.ic_work_expand, onBack).apply { rotation = 90f }
+    private val collapse = action(R.string.work_collapse, R.drawable.ic_work_expand, onCollapse)
+    private val close = action(R.string.work_close, R.drawable.ic_work_close, onClose)
+    private val grip = GradientDrawable().apply { cornerRadius = dp(2).toFloat() }
+    private val handleMark = GradientDrawable().apply { cornerRadius = dp(2).toFloat() }
+    private val handleSurface = GradientDrawable()
+    val toolbar = LinearLayout(ctx).apply {
+        orientation = LinearLayout.HORIZONTAL
+        addView(back)
+        addView(FrameLayout(ctx).apply {
+            contentDescription = ctx.getString(R.string.work_move)
+            setPadding(dp(44), 0, 0, 0)
+            setOnTouchListener(onDrag)
+            addView(View(ctx).apply { background = grip }, FrameLayout.LayoutParams(dp(38), dp(4), Gravity.CENTER))
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        addView(collapse)
+        addView(close)
+    }
+    val handle = FrameLayout(ctx).apply {
+        contentDescription = ctx.getString(R.string.work_restore)
+        background = handleSurface
+        isFocusable = true
+        setOnTouchListener(onDrag)
+        addView(View(ctx).apply { background = handleMark }, FrameLayout.LayoutParams(dp(4), dp(24), Gravity.CENTER))
+        visibility = View.GONE
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, width, height))
+            }
+        }
+    }
+
+    fun alignHandle(right: Boolean) {
+        val r = dp(15).toFloat()
+        handleSurface.cornerRadii = if (right) floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+            else floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+    }
+
+    fun applyColors(colors: OverlayColors, active: Boolean) {
+        for (button in listOf(back, collapse, close)) button.setColorFilter(colors.ink)
+        grip.setColor(colors.muted)
+        handleSurface.setColor(colors.surface)
+        handleSurface.setStroke(dp(1), (colors.muted and 0x00ffffff) or 0x40000000)
+        handleMark.setColor(if (active) colors.accentInk else colors.muted)
+    }
+
+    companion object {
+        fun fitDimension(size: Int, limit: Int) = minOf(size, limit.coerceAtLeast(1))
     }
 }

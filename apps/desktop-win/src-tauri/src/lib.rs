@@ -499,6 +499,14 @@ async fn osmat_runner_set_auto_start(enabled: bool) -> Result<OsmatRunnerStatus,
 }
 
 #[tauri::command]
+async fn osmat_codex_control(action: String) -> Result<osmat_runner::control_cli::State, String> {
+    tauri::async_runtime::spawn_blocking(move || osmat_runner::control_cli::manage(&action))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 async fn osmat_runner_migrate_legacy_config() -> Result<LegacyMigrationOutcome, String> {
     tauri::async_runtime::spawn_blocking(migrate_legacy_agenthub_config)
         .await
@@ -599,6 +607,7 @@ pub fn run_desktop_host() {
             osmat_notify_desktop,
             desktop_actions::osmat_open_external,
             osmat_runner_status,
+            osmat_codex_control,
             osmat_runner_start,
             osmat_runner_stop,
             osmat_runner_set_auto_start,
@@ -634,6 +643,9 @@ pub fn run_desktop_host() {
             } else {
                 // Start `osmat-runner` automatically with Osmat (including headless tray login mode)
                 thread::spawn(|| {
+                    if let Err(err) = osmat_runner::control_cli::manage("update") {
+                        eprintln!("Osmat Codex CLI update: {err}");
+                    }
                     let _ = ensure_osmat_runner_online_if_enabled();
                 });
                 thread::spawn(|| {

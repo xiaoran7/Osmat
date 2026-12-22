@@ -69,6 +69,7 @@ export interface AgentHubGlobalStore {
   refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
   refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
   selectRemoteSession: (runnerId: string, hubSessionId: string) => void;
+  warmRemoteSession?: (runnerId: string, hubSessionId: string) => void;
   clearRemoteTarget: () => void;
   launchWorkspaceSession: (
     runner: RemoteRunnerInfo,
@@ -81,6 +82,7 @@ export interface AgentHubGlobalStore {
     cand: RemoteDiscoveryCandidate,
     opts?: { onOptimisticOpen?: (runnerId: string, hubSessionId: string) => void },
   ) => Promise<string | null>;
+  changeSessionControl: ReturnType<typeof import('./useAgentHubActions').useAgentHubActions>['changeSessionControl'];
   sendSessionCommand: (command: Record<string, unknown>, label: string, hostGenOverride?: string) => Promise<boolean>;
   sendOptimisticPrompt: (text: string, acquireOrOpts?: boolean | SendRemotePromptOptions) => Promise<boolean>;
   retryOptimisticPrompt: (optimisticId: string) => Promise<boolean>;
@@ -337,7 +339,8 @@ export function stabilizeSessions(
     let session = incoming;
     if (snapshotStartedAt !== undefined && old && old.hostGeneration === incoming.hostGeneration &&
         old.providerSessionId === incoming.providerSessionId) {
-      const changed = old.executionState !== incoming.executionState || (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
+      const changed = old.controlConnected !== incoming.controlConnected || old.executionState !== incoming.executionState ||
+        (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
       if ((old.bindingStateAtMs ?? 0) > snapshotStartedAt) session = old;
       else if (changed || old.bindingStateAtMs !== undefined) {
         session = { ...incoming, bindingStateAtMs: changed ? snapshotStartedAt : old.bindingStateAtMs, desktopActive: false };

@@ -63,6 +63,8 @@ internal object SessionStoreSupport {
     private val json = Json { ignoreUnknownKeys = true }
     private val PLACEHOLDER_TITLES = setOf("New Session", "新建对话", "Untitled", "Mobile Session")
 
+    fun isPlaceholderTitle(title: String) = title.isBlank() || title in PLACEHOLDER_TITLES
+
     fun isToolRole(role: String): Boolean = role == "tool" || role == "tool_result"
 
     fun resolveHarnessMode(raw: String): String = when (raw.trim().lowercase()) {
@@ -127,7 +129,7 @@ internal object SessionStoreSupport {
         val trimmedMsgs = trimMessagesAtTurnBoundary(merged, MAX_STRUCTURED_MESSAGES_PER_SESSION)
 
         val currentTitle = current?.title?.trim().orEmpty()
-        val shouldDeriveTitle = currentTitle.isEmpty() || currentTitle in PLACEHOLDER_TITLES
+        val shouldDeriveTitle = isPlaceholderTitle(currentTitle)
         val candidateTitle = titleHint?.trim()?.take(48)?.takeIf { it.isNotEmpty() }
             ?: normalizedIncoming.firstOrNull { it.role == "user" && it.content.isNotBlank() }?.content?.trim()?.take(48)
         val finalTitle = if (shouldDeriveTitle && !candidateTitle.isNullOrEmpty()) {
@@ -416,7 +418,7 @@ internal object SessionStoreSupport {
         return "${sb.toString().trimEnd()}\n" to "osmat-$slug-${record.id.takeLast(6)}.md"
     }
 
-    fun sessionRecordToJson(record: SecureConfigStore.StoredSessionRecord): JsonObject = buildJsonObject {
+    fun sessionRecordToJson(record: SecureConfigStore.StoredSessionRecord, includeEntries: Boolean = true): JsonObject = buildJsonObject {
         put("id", record.id); put("sessionId", record.id); put("title", record.title); put("modelId", record.modelId)
         put("createdAt", record.createdAt); put("updatedAt", record.updatedAt); put("pinned", record.pinned); put("archived", record.archived)
         put("harnessMode", record.harnessMode); put("executionPlane", record.executionPlane); put("strengthProfile", record.strengthProfile)
@@ -425,8 +427,12 @@ internal object SessionStoreSupport {
         put("todos", buildJsonArray {
             record.todos.forEach { t -> add(buildJsonObject { put("id", t.id); put("title", t.title); put("status", t.status) }) }
         })
-        put("messages", buildJsonArray { record.messages.forEach { add(messageToJson(it)) } })
-        put("entries", buildSessionTreeEntriesJson(record))
+        if (includeEntries) {
+            put("entries", buildSessionTreeEntriesJson(record))
+        } else {
+            put("summary", true)
+            put("entries", buildJsonArray {})
+        }
     }
 
     private fun extractEffectiveThinking(msg: SecureConfigStore.StoredSessionMessage): String =
@@ -438,41 +444,6 @@ internal object SessionStoreSupport {
 
     private fun parseJsonObjectOrEmpty(raw: String): JsonObject =
         runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: buildJsonObject {}
-
-    private fun messageToJson(msg: SecureConfigStore.StoredSessionMessage): JsonObject = buildJsonObject {
-        put("role", msg.role)
-        put("content", msg.content)
-        put("timestampMs", msg.timestampMs)
-        if (msg.entryId.isNotBlank()) put("entryId", msg.entryId)
-        if (msg.thinking.isNotEmpty()) put("thinking", msg.thinking)
-        if (msg.reasoningContent.isNotEmpty()) put("reasoningContent", msg.reasoningContent)
-        if (msg.thinkingBlocks.isNotEmpty()) {
-            put("thinkingBlocks", buildJsonArray {
-                msg.thinkingBlocks.forEach { tb ->
-                    add(buildJsonObject {
-                        put("thinking", tb.thinking)
-                        put("signature", tb.signature)
-                        put("redactedData", tb.redactedData)
-                    })
-                }
-            })
-        }
-        if (msg.toolCalls.isNotEmpty()) {
-            put("toolCalls", buildJsonArray {
-                msg.toolCalls.forEach { tc ->
-                    add(buildJsonObject {
-                        put("id", tc.id); put("name", tc.name); put("argumentsJson", tc.argumentsJson)
-                        if (tc.thoughtSignature.isNotBlank()) put("thoughtSignature", tc.thoughtSignature)
-                    })
-                }
-            })
-        }
-        if (msg.toolCallId.isNotBlank()) put("toolCallId", msg.toolCallId)
-        if (msg.toolName.isNotBlank()) put("toolName", msg.toolName)
-        if (msg.isError) put("isError", true)
-        if (msg.durationMs > 0L) put("durationMs", msg.durationMs)
-        if (msg.imageCount > 0) put("imageCount", msg.imageCount)
-    }
 
     internal fun buildSessionTreeEntriesJson(record: SecureConfigStore.StoredSessionRecord): JsonArray {
         val jsonEntries = ArrayList<JsonObject>(record.messages.size + 4)
@@ -523,6 +494,9 @@ internal object SessionStoreSupport {
 
                 msg.role == "assistant" -> {
                     val effectiveThinking = extractEffectiveThinking(msg)
+                    val parsedToolArgs = if (collectJson != null && msg.toolCalls.isNotEmpty()) {
+                        msg.toolCalls.map { parseJsonObjectOrEmpty(it.argumentsJson) }
+                    } else emptyList()
                     if (msg.content.isNotEmpty() || effectiveThinking.isNotEmpty() || msg.toolCalls.isEmpty()) {
                         val eid = claimUniqueId(baseId, fallbackMsgId, usedEntryIds)
                         refs.add(ProjectedEntryRef(eid, listOf(fallbackMsgId, baseId), "assistant", idx))
@@ -539,10 +513,10 @@ internal object SessionStoreSupport {
                                 msg.thinkingBlocks.firstOrNull { it.redactedData.isNotBlank() }?.redactedData?.let { put("redactedThinking", it) }
                                 if (msg.toolCalls.isNotEmpty()) {
                                     put("toolCalls", buildJsonArray {
-                                        msg.toolCalls.forEach { tc ->
+                                        msg.toolCalls.forEachIndexed { tcIdx, tc ->
                                             add(buildJsonObject {
                                                 put("id", tc.id); put("name", tc.name); put("inputJson", tc.argumentsJson)
-                                                put("input", parseJsonObjectOrEmpty(tc.argumentsJson))
+                                                put("input", parsedToolArgs[tcIdx])
                                                 if (tc.thoughtSignature.isNotBlank()) put("thoughtSignature", tc.thoughtSignature)
                                             })
                                         }
@@ -574,7 +548,7 @@ internal object SessionStoreSupport {
                                 put("timestamp", isoTs); put("kind", "tool_call"); put("harnessMode", resolvedMode)
                                 if (record.modelId.isNotBlank()) put("modelId", record.modelId)
                                 put("title", "Tool Call (${tc.name})"); put("toolCallId", tc.id); put("toolName", tc.name)
-                                put("toolInput", parseJsonObjectOrEmpty(tc.argumentsJson)); put("toolStatus", status)
+                                put("toolInput", parsedToolArgs[tcIdx]); put("toolStatus", status)
                             })
                         }
                         prevEntryId = tcEntryId

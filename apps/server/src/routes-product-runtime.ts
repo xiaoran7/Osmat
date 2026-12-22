@@ -21,6 +21,7 @@ import {
 } from '@osmat/harness';
 import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
+import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
   createDetachedRunEventSink,
@@ -600,7 +601,7 @@ export async function handleProductRuntimeRoute(
                 apiKey: effMp.apiKey,
                 cfClientId: effMp.cfClientId,
                 cfClientSecret: effMp.cfClientSecret,
-                fetchImpl: options.fetchImpl,
+                fetchImpl: createProxyAwareServerFetch(options.fetchImpl),
               });
               const action = typeof call.input.action === 'string' ? call.input.action : 'call_tool';
               if (action === 'list_tools') {

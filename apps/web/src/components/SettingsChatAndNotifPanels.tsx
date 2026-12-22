@@ -49,6 +49,7 @@ export function SettingsChatPanel({
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [subView, setSubView] = useState<ChatSubView>('main');
   const [openingDir, setOpeningDir] = useState<boolean>(false);
@@ -267,9 +268,13 @@ export function SettingsChatPanel({
         <SettingsSwitchRow
           title={t.rowShowReasoning}
           detail={
-            isEn
-              ? 'When off, hides all thinking blocks in Local Osmat & AgentHub. When on, multiple thinking steps in a turn merge together.'
-              : '关闭后彻底隐藏所有思考过程（本机与 AgentHub 会话同步生效）；开启时同一轮多个思考过程自动合并展示'
+            isPlatformGateway
+              ? (isEn
+                ? 'When off, hides all thinking blocks across workstation sessions. When on, multiple thinking steps in a turn merge together.'
+                : '关闭后隐藏所有思考过程；开启时同一轮多个思考过程自动合并展示')
+              : (isEn
+                ? 'When off, hides all thinking blocks in Local Osmat & AgentHub. When on, multiple thinking steps in a turn merge together.'
+                : '关闭后彻底隐藏所有思考过程（本机与 AgentHub 会话同步生效）；开启时同一轮多个思考过程自动合并展示')
           }
           checked={prefs.chat.showReasoning}
           onChange={(on) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, showReasoning: on } }))}
@@ -298,31 +303,33 @@ export function SettingsChatPanel({
         />
       </SettingsSection>
 
-      <SettingsSection title={isEn ? 'Osmat context' : 'Osmat 上下文'}>
-        <SettingsFieldRow title={isEn ? 'Auto-compact at' : '自动压缩时机'}>
-          <SegmentedControl
-            ariaLabel={isEn ? 'Auto-compact at' : '自动压缩时机'}
-            value={String(prefs.chat.contextPolicy?.thresholdPct ?? 78)}
-            onChange={value => updateUiPrefs(p => ({ ...p, chat: { ...p.chat,
-              contextPolicy: { ...p.chat.contextPolicy, thresholdPct: Number(value) } } }))}
-            options={[
-              { value: '0', label: isEn ? 'Agent only' : '模型决定' },
-              { value: '65', label: '65%' }, { value: '78', label: '78%' }, { value: '90', label: '90%' },
-            ]}
-          />
-        </SettingsFieldRow>
-        <SettingsDivider />
-        <SettingsFieldRow title={isEn ? 'Keep recent turns' : '保留最近对话'}
-          detail={isEn ? 'Use /compact with a focus to save a checkpoint.' : '输入 /compact 加上要保留的重点，可手动保存检查点。'}>
-          <SegmentedControl
-            ariaLabel={isEn ? 'Keep recent turns' : '保留最近对话'}
-            value={String(prefs.chat.contextPolicy?.keepRecentTurns ?? 2)}
-            onChange={value => updateUiPrefs(p => ({ ...p, chat: { ...p.chat,
-              contextPolicy: { ...p.chat.contextPolicy, keepRecentTurns: Number(value) } } }))}
-            options={['1', '2', '4', '8'].map(value => ({ value, label: isEn ? value : value + ' 轮' }))}
-          />
-        </SettingsFieldRow>
-      </SettingsSection>
+      {!isPlatformGateway ? (
+        <SettingsSection title={isEn ? 'Osmat context' : 'Osmat 上下文'}>
+          <SettingsFieldRow title={isEn ? 'Auto-compact at' : '自动压缩时机'}>
+            <SegmentedControl
+              ariaLabel={isEn ? 'Auto-compact at' : '自动压缩时机'}
+              value={String(prefs.chat.contextPolicy?.thresholdPct ?? 78)}
+              onChange={value => updateUiPrefs(p => ({ ...p, chat: { ...p.chat,
+                contextPolicy: { ...p.chat.contextPolicy, thresholdPct: Number(value) } } }))}
+              options={[
+                { value: '0', label: isEn ? 'Agent only' : '模型决定' },
+                { value: '65', label: '65%' }, { value: '78', label: '78%' }, { value: '90', label: '90%' },
+              ]}
+            />
+          </SettingsFieldRow>
+          <SettingsDivider />
+          <SettingsFieldRow title={isEn ? 'Keep recent turns' : '保留最近对话'}
+            detail={isEn ? 'Use /compact with a focus to save a checkpoint.' : '输入 /compact 加上要保留的重点，可手动保存检查点。'}>
+            <SegmentedControl
+              ariaLabel={isEn ? 'Keep recent turns' : '保留最近对话'}
+              value={String(prefs.chat.contextPolicy?.keepRecentTurns ?? 2)}
+              onChange={value => updateUiPrefs(p => ({ ...p, chat: { ...p.chat,
+                contextPolicy: { ...p.chat.contextPolicy, keepRecentTurns: Number(value) } } }))}
+              options={['1', '2', '4', '8'].map(value => ({ value, label: isEn ? value : value + ' 轮' }))}
+            />
+          </SettingsFieldRow>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection title={isEn ? 'Conversation & Sending' : '对话与发送'}>
         <SettingsSwitchRow
@@ -345,23 +352,27 @@ export function SettingsChatPanel({
         </SettingsFieldRow>
       </SettingsSection>
 
-      <SettingsSection title={isEn ? 'Agent Capabilities & Reading' : '智能体能力与更多显示'}>
-        <SettingsNavRow
-          icon={<IconFileText size={15} />}
-          title={isEn ? 'Skills & Tools' : '技能与工具'}
-          detail={isEn ? 'Manage skills and inspect their registered tool descriptions' : '管理可用技能，点击可查看对应工具与描述'}
-          value={isEn ? `${enabledSkills} enabled` : `${enabledSkills} 项启用`}
-          onClick={() => setSubView('skills')}
-        />
-        <SettingsDivider />
-        <SettingsNavRow
-          icon={<IconFolder size={15} />}
-          title={isEn ? '.Osmat Config & Private Memory' : '.Osmat 本地配置与记忆'}
-          detail={isEn ? 'Standard local config file and file-only private agent memory' : '标准配置文件与本地私密记忆目录（仅文件查看）'}
-          value=".Osmat"
-          onClick={() => setSubView('osmat-home')}
-        />
-        <SettingsDivider />
+      <SettingsSection title={isPlatformGateway ? (isEn ? 'Reading & Formatting' : '阅读与排版') : (isEn ? 'Agent Capabilities & Reading' : '智能体能力与更多显示')}>
+        {!isPlatformGateway ? (
+          <>
+            <SettingsNavRow
+              icon={<IconFileText size={15} />}
+              title={isEn ? 'Skills & Tools' : '技能与工具'}
+              detail={isEn ? 'Manage skills and inspect their registered tool descriptions' : '管理可用技能，点击可查看对应工具与描述'}
+              value={isEn ? `${enabledSkills} enabled` : `${enabledSkills} 项启用`}
+              onClick={() => setSubView('skills')}
+            />
+            <SettingsDivider />
+            <SettingsNavRow
+              icon={<IconFolder size={15} />}
+              title={isEn ? '.Osmat Config & Private Memory' : '.Osmat 本地配置与记忆'}
+              detail={isEn ? 'Standard local config file and file-only private agent memory' : '标准配置文件与本地私密记忆目录（仅文件查看）'}
+              value=".Osmat"
+              onClick={() => setSubView('osmat-home')}
+            />
+            <SettingsDivider />
+          </>
+        ) : null}
         <SettingsNavRow
           icon={<IconSliders size={15} />}
           title={isEn ? 'Reading & Formatting' : '时间戳与排版偏好'}

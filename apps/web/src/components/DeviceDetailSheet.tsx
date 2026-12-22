@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import '../styles/device-remote.css';
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import {
   fetchLocalDesktopSystemStatus,

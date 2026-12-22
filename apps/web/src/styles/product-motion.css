@@ -17,7 +17,10 @@
 .sidebar-new-chat-btn > svg { flex-shrink: 0; }
 .sidebar-new-chat-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-new-chat-btn:hover, .sidebar-new-chat-btn.active {
-  border-color: var(--cds-clay); background: var(--cds-clay-soft); color: var(--cds-clay-ink); transform: translateY(-1px);
+  border-color: var(--cds-clay); background: var(--cds-clay-soft); color: var(--cds-clay-ink);
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .sidebar-new-chat-btn:hover { transform: translateY(-1px); }
 }
 
 .sidebar-folder-header {

@@ -161,7 +161,7 @@ pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
     is_valid_osmat_health_http_response(&buf)
 }
 
-fn discover_dev_hub_entry(start: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn discover_dev_hub_entry(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut cur = Some(start);
     for _ in 0..8 {
         let dir = cur?;

@@ -2,6 +2,7 @@
 // Osmat v0.5.0 (M2) — osmat-win-driver Library Surface & DesktopHostDoctorReport
 
 pub mod actuation;
+pub mod desktop_session;
 pub mod floor_job;
 pub mod safety_gate;
 pub mod system_telemetry;

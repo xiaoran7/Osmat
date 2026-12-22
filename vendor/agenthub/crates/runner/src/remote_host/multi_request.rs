@@ -18,6 +18,15 @@ impl MultiProviderTransport {
             .and_then(Value::as_str)
             .map(str::to_owned);
         if let Some(ref mut codex) = self.codex {
+            #[cfg(windows)]
+            let params = if matches!(method, "thread/start" | "thread/resume")
+                && codex.local_control
+                && std::env::var("OSMAT_EMBEDDED_RUNNER").as_deref() == Ok("1")
+            {
+                osmat_control::configure(codex, method, params)
+            } else {
+                params
+            };
             match codex.request(method, params) {
                 Ok(resp) => {
                     if matches!(

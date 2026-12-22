@@ -26,11 +26,26 @@ import kotlin.test.assertTrue
  */
 class WorkOverlayAndRecoveryTest {
     @Test
-    fun resizeRespectsInsetsEvenWhenKeyboardLeavesLessThanMinimum() {
-        assertEquals(268, WorkOverlayControls.fitDimension(24, 268, 360))
-        assertEquals(360, WorkOverlayControls.fitDimension(560, 268, 360))
-        assertEquals(150, WorkOverlayControls.fitDimension(310, 268, 150))
-        assertEquals(1, WorkOverlayControls.fitDimension(310, 268, -1))
+    fun fixedPanelOnlyShrinksOnSmallDisplays() {
+        assertEquals(312, WorkOverlayControls.fitDimension(312, 360))
+        assertEquals(468, WorkOverlayControls.fitDimension(468, 540))
+        assertEquals(150, WorkOverlayControls.fitDimension(300, 150))
+        assertEquals(1, WorkOverlayControls.fitDimension(300, -1))
+    }
+
+    @Test
+    fun foregroundCompletionAlertsOnceAndSkipsStoppedAndUnwatchedTurns() {
+        val finished = mutableListOf<String>()
+        val monitor = RemoteWorkMonitor({}, { finished.add(it.turnId) })
+        val task = RemoteWork("pc", "hub", "one", 100, state = "running", start = true)
+        monitor.update(task)
+        monitor.update(task.copy(start = false, state = "completed"))
+        monitor.update(task.copy(start = false, state = "idle"))
+        monitor.update(task.copy(turnId = "two"))
+        monitor.update(task.copy(turnId = "two", start = false, state = "stopped"))
+        monitor.update(task.copy(turnId = "three", notifyOnFinish = false))
+        monitor.update(task.copy(turnId = "three", start = false, state = "completed"))
+        assertEquals(listOf("one"), finished)
     }
 
     @Test
@@ -85,7 +100,7 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
-    fun `only the active generation and turn can be approved in the overlay`() {
+    fun `only the active generation and turn identify a pending approval`() {
         val work = RemoteWork("pc", "hub", "turn", 100, state = "running", start = true)
         val snapshot = """{"runners":[{"runner_id":"pc","hello":{"pending_approvals":[
           {"hub_session_id":"hub","turn_id":"old","host_generation":"g","approval_id":"stale"},
@@ -98,16 +113,10 @@ class WorkOverlayAndRecoveryTest {
         assertEquals("live", approval.id)
         assertEquals("echo hello", approval.target)
         assertFalse(approval.canDecline)
-        assertTrue(approval.command("hub", true).contains("\"approval_id\":\"live\""))
         val replaced = RemoteWorkMonitor.reconcile(mapOf(work.key to waiting), snapshot.replace("live", "next")).single()
         assertEquals("next", replaced.approval?.id)
         val wrongHost = snapshot.replace("\"host_generation\":\"g\",\"approval_id\"", "\"host_generation\":\"other\",\"approval_id\"")
         assertNull(RemoteWorkMonitor.reconcile(mapOf(work.key to waiting), wrongHost).single().approval)
-        val receipt = """{"receipt":{"status":"accepted","result":{"approval_id":"live","response_sent":true}}}"""
-        assertTrue(WorkApproval.accepted(receipt, "live"))
-        assertFalse(WorkApproval.accepted(receipt, "next"))
-        assertFalse(WorkApproval.accepted(receipt.replace("true", "false"), "live"))
-        assertFalse(WorkApproval.accepted("""{"ok":true}""", "live"))
     }
 
     @Test
@@ -116,6 +125,8 @@ class WorkOverlayAndRecoveryTest {
         assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(590, 300, 900, 12, 110, Dock.NONE))
         assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(450, 40, 900, 12, -410, Dock.RIGHT))
         assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(860, 40, 900, 12, 3, Dock.RIGHT))
+        assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(0, 40, 900, 12, -860, Dock.RIGHT))
+        assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(860, 40, 900, 12, 860, Dock.LEFT))
         assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(8, 884, 900, 12, 3, Dock.NONE))
         assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(12, 884, 900, 12, 45, Dock.NONE))
         assertEquals(64 to 180, OsmatWorkOverlayManager.clampOverlayPosition(
@@ -372,21 +383,12 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
-    fun `overlay event reducer tracks tool lifecycle, approvals, snippet and terminal phases`() {
-        var snap = OverlaySnapshot(
-            phase = RunPhase.RUNNING,
-            activeRunId = "run_1",
-            sessionId = "local-chat",
-            title = "Osmat 正在工作",
-            statusLabel = "正在思考",
-            startedAtMs = 1_700_000_000_000L,
-        )
-
-        snap = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "run_start", buildJsonObject { put("modelId", "model") })
-        assertEquals("model", snap.source)
+    fun `overlay event reducer tracks tool lifecycle, approvals and terminal phases`() {
+        var snap = OverlaySnapshot(sessionId = "local-chat")
+        snap = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_start", null)
+        assertEquals("正在思考", snap.statusLabel)
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
-            "run_1",
             "tool_start",
             buildJsonObject {
                 put("toolName", "phone_screen_observe")
@@ -400,7 +402,6 @@ class WorkOverlayAndRecoveryTest {
 
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
-            "run_1",
             "tool_end",
             buildJsonObject {
                 put("toolCallId", "call_1")
@@ -412,16 +413,13 @@ class WorkOverlayAndRecoveryTest {
 
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
-            "run_1",
             "text_delta",
             buildJsonObject { put("delta", "已读取当前学习通页面内容") },
         )
-        assertTrue(snap.previewSnippet.contains("已读取当前学习通页面内容"))
         assertTrue(snap.statusLabel.isBlank())
 
         snap = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
-            "run_1",
             "approval_needed",
             buildJsonObject { put("toolName", "phone_act"); put("approvalId", "approval"); put("reason", "请确认操作") },
         )
@@ -430,24 +428,23 @@ class WorkOverlayAndRecoveryTest {
         assertTrue(snap.statusLabel.contains("操作手机界面"))
         assertEquals("请确认操作", snap.approval?.reason)
         assertEquals("local-chat", snap.sessionId)
-        val concurrent = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "text_delta",
+        val concurrent = OsmatWorkOverlayManager.reduceLocalEvent(snap, "text_delta",
             buildJsonObject { put("delta", "更新") })
         assertEquals(RunPhase.APPROVAL, concurrent.phase)
         assertEquals(snap.approval, concurrent.approval)
-        assertEquals(snap, OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "approval_resolved",
+        assertEquals(snap, OsmatWorkOverlayManager.reduceLocalEvent(snap, "approval_resolved",
             buildJsonObject { put("approvalId", "other") }))
 
-        snap = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "approval_resolved", null)
+        snap = OsmatWorkOverlayManager.reduceLocalEvent(snap, "approval_resolved", null)
         assertNull(snap.approval)
         assertEquals(RunPhase.RUNNING, snap.phase)
 
-        val done = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_1", "run_done", null)
+        val done = OsmatWorkOverlayManager.reduceLocalEvent(snap, "run_done", null)
         assertEquals(RunPhase.COMPLETED, done.phase)
         assertEquals("已完成", done.statusLabel)
 
         val aborted = OsmatWorkOverlayManager.reduceLocalEvent(
             snap,
-            "run_1",
             "run_error",
             buildJsonObject { put("code", "RUN_ABORTED") },
         )
@@ -456,15 +453,10 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
-    fun `overlay humanizes tool labels and formats real elapsed seconds cleanly`() {
+    fun `overlay humanizes tool labels and clamps drag positions`() {
         assertEquals("观察手机屏幕", OsmatWorkOverlayManager.humanizeOverlayTool("phone_screen_observe"))
         assertEquals("操作手机界面", OsmatWorkOverlayManager.humanizeOverlayTool("phone_act"))
         assertEquals("执行终端命令", OsmatWorkOverlayManager.humanizeOverlayTool("termux_exec"))
-        assertEquals("0s", OsmatWorkOverlayManager.formatOverlayElapsed(-3))
-        assertEquals("42s", OsmatWorkOverlayManager.formatOverlayElapsed(42))
-        assertEquals("1m05s", OsmatWorkOverlayManager.formatOverlayElapsed(65))
-        assertEquals("1h02m", OsmatWorkOverlayManager.formatOverlayElapsed(3725))
-
         // Clamps overlay drag / expanded card strictly inside screen bounds
         assertEquals(
             200 to 1900,

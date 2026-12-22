@@ -83,6 +83,31 @@ describe('AgentHub multi-route reads', () => {
     expect(await (await full).json()).toMatchObject({ cursor: 19, sessions: [{ hub_session_id: 'chat' }] });
   });
 
+  it('preserves every binding on takeover, even when a cached preview of the same thread is idle', async () => {
+    let state = 'idle';
+    const base = await start(async input => {
+      const binding = { hub_session_id: 'chat', provider_session_id: 'native', execution_state: state };
+      switch (new URL(String(input)).pathname) {
+        case '/api/status': return Response.json({ host_generation: 'gen' });
+        case '/api/snapshot': return Response.json({ sessions: [
+          binding, { ...binding, hub_session_id: 'preview', execution_state: 'idle' },
+        ] });
+        case '/api/discover': return Response.json({ candidates: [binding] });
+        default: return Response.json({});
+      }
+    });
+    await fetch(base + '/runners/desk/hello?osmat_local=1');
+    state = 'running';
+    const fresh = await (await fetch(base + '/sessions?osmat_local=live')).json();
+    expect(fresh).toMatchObject({
+      sessions: [
+        { binding: { hub_session_id: 'chat', execution_state: 'running' } },
+        { binding: { hub_session_id: 'preview', execution_state: 'idle' } },
+      ],
+      runners: [{ local_direct: true, hello: { discovery: { candidates: [{ execution_state: 'running' }] } } }],
+    });
+  });
+
   it('fails over SSE on connect, preserves replay headers, then probes the preferred address again', async () => {
     const calls: Array<{ origin: string; headers: Headers }> = [];
     let failed = true;

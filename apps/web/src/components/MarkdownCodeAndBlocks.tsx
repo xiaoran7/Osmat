@@ -5,9 +5,10 @@
  * - Syncs per-block code wrap toggle cleanly with `:root[data-wrap-code]` without `!important` deadlocks
  * Author: Tanner
  */
-import { createContext, memo, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useI18n } from '../i18n/messages';
 import { localPageUrl } from '../utils/externalLinks';
+import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
 import {
   EXTENDED_LANG_LABELS,
@@ -37,12 +38,13 @@ export async function copyTextUniversal(text: string, label = 'Osmat'): Promise<
   try {
     const bridge = (window as unknown as AndroidClipboardWindow).OsmatAndroidBridge;
     if (bridge?.copyToClipboard && bridge.copyToClipboard(label, text)) {
-      bridge.performHaptic?.('confirm');
+      triggerTactileFeedback('confirm');
       return true;
     }
   } catch { /* fall through */ }
   try {
     await navigator.clipboard.writeText(text);
+    triggerTactileFeedback('confirm');
     return true;
   } catch {
     try {
@@ -54,6 +56,7 @@ export async function copyTextUniversal(text: string, label = 'Osmat'): Promise<
       ta.select();
       const ok = document.execCommand('copy');
       document.body.removeChild(ta);
+      if (ok) triggerTactileFeedback('confirm');
       return ok;
     } catch {
       return false;
@@ -352,6 +355,29 @@ function getGlobalWrapCodeSnapshot() {
   return mode === 'always' || mode === 'never' ? mode : narrowScreen?.matches ? 'narrow' : 'wide';
 }
 
+const MAX_HIGHLIGHT_CACHE = 128;
+const MAX_HIGHLIGHT_CACHE_CHARS = 24_000;
+const highlightTokensCache = new Map<string, Exclude<ReturnType<typeof highlightCodeTokens>, null>>();
+
+function getCachedHighlightedTokens(code: string, cleanLang: string): ReturnType<typeof highlightCodeTokens> {
+  if (code.length > MAX_HIGHLIGHT_CACHE_CHARS) return highlightCodeTokens(code, cleanLang);
+  const key = `${cleanLang}\0${code}`;
+  const hit = highlightTokensCache.get(key);
+  if (hit) {
+    highlightTokensCache.delete(key);
+    highlightTokensCache.set(key, hit);
+    return hit;
+  }
+  const nodes = highlightCodeTokens(code, cleanLang);
+  if (nodes === null) return null;
+  highlightTokensCache.set(key, nodes);
+  if (highlightTokensCache.size > MAX_HIGHLIGHT_CACHE) {
+    const oldest = highlightTokensCache.keys().next().value;
+    if (oldest !== undefined) highlightTokensCache.delete(oldest);
+  }
+  return nodes;
+}
+
 function countLinesFast(text: string): number {
   if (!text) return 1;
   let count = 1;
@@ -377,6 +403,8 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   const { locale, t } = useI18n();
   const globalWrap = useSyncExternalStore(subscribeGlobalWrapCode, getGlobalWrapCodeSnapshot, () => 'wide');
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
   const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -388,7 +416,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
   const diffLines = useMemo(() => (isDiff ? code.split('\n') : null), [isDiff, code]);
   const highlightedNodes = useMemo(
-    () => (!isDiff && !findQuery ? highlightCodeTokens(code, cleanLang) : null),
+    () => (!isDiff && !findQuery ? getCachedHighlightedTokens(code, cleanLang) : null),
     [isDiff, findQuery, code, cleanLang],
   );
   const lineCount = diffLines ? diffLines.length : countLinesFast(code);
@@ -430,9 +458,13 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
           </button>
           <button
             type="button"
-            className="remote-card-mini-copy"
+            className={`remote-card-mini-copy${copied ? ' is-copied' : ''}`}
             onClick={() => void copyTextUniversal(code, displayLang).then((ok) => {
-              if (ok) { setCopied(true); window.setTimeout(() => setCopied(false), 1600); }
+              if (ok) {
+                setCopied(true);
+                if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+              }
             })}
           >
             <span>{copied ? t.copiedBtn : t.copyBtn}</span>

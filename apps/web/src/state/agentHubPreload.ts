@@ -36,8 +36,64 @@ export interface CachedRemoteSessionEntry {
 
 export const REMOTE_PRELOAD_LIMIT = 3;
 const MAX_PRELOAD_ENTRIES = 16;
-const sessionEventCache = new Map<string, CachedRemoteSessionEntry>();
+const MAX_PRELOAD_BYTES = 12 * 1024 * 1024;
+const MAX_PRELOAD_CONCURRENCY = 2;
+const INTENT_PRELOAD_FRESH_MS = 15_000;
+const sessionEventCache = new Map<string, CachedRemoteSessionEntry & { estBytes?: number }>();
+let totalCacheBytes = 0;
 let cacheEpoch = 0;
+
+function estimateItemBytes(item: unknown): number {
+  if (!item || typeof item !== 'object') return 0;
+  const rec = item as Record<string, unknown>;
+  let bytes = 256;
+  for (const field of ['text', 'output', 'content', 'diff', 'patch', 'command', 'arguments', 'input', 'data']) {
+    const v = rec[field];
+    if (typeof v === 'string') bytes += v.length * 2;
+  }
+  if (Array.isArray(rec.content)) {
+    for (const part of rec.content as Array<{ text?: unknown }>) {
+      if (typeof part?.text === 'string') bytes += part.text.length * 2;
+    }
+  }
+  if (Array.isArray(rec.images)) {
+    for (const img of rec.images as Array<{ data?: unknown; url?: unknown }>) {
+      if (typeof img?.data === 'string') bytes += img.data.length * 2;
+      else if (typeof img?.url === 'string') bytes += img.url.length * 2;
+    }
+  }
+  return bytes;
+}
+
+function estimateEventsBytes(events: readonly RemoteEventEnvelope[]): number {
+  let bytes = 0;
+  for (const ev of events) {
+    bytes += 512;
+    const body = ev.payload?.event as { items?: unknown[]; raw?: { params?: { items?: unknown[]; item?: unknown; text?: string; delta?: string } } } | undefined;
+    if (Array.isArray(body?.items)) for (const item of body.items) bytes += estimateItemBytes(item);
+    const raw = body?.raw?.params;
+    if (!raw) continue;
+    if (typeof raw.delta === 'string') bytes += raw.delta.length * 2;
+    if (typeof raw.text === 'string') bytes += raw.text.length * 2;
+    if (raw.item) bytes += estimateItemBytes(raw.item);
+    if (Array.isArray(raw.items)) for (const item of raw.items) bytes += estimateItemBytes(item);
+  }
+  return bytes;
+}
+
+export function cachePreparedTranscript(
+  runnerId: string,
+  hubSessionId: string,
+  events: RemoteEventEnvelope[],
+  commands: RemoteCommandRecord[],
+  turn: string | null,
+  transcript: ReturnType<typeof foldRemoteEvents>,
+): void {
+  const entry = sessionEventCache.get(remoteSessionCacheKey(runnerId, hubSessionId));
+  if (entry && entry.events === events && entry.commands === commands) {
+    entry.prepared = { turn, transcript };
+  }
+}
 
 export function getRemotePreloadCacheEpoch(): number {
   return cacheEpoch;
@@ -100,6 +156,9 @@ export function setCachedRemoteSessionEvents(
   const incremental = prev?.events.length && events[prev.events.length - 1] === prev.events.at(-1);
   const retries = collectTurnRetries(incremental ? events.slice(prev.events.length) : events, hubSessionId,
     prev?.direct || options?.direct || prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch ? prev?.retries : undefined);
+  const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events)) : estimateEventsBytes(events);
+  const preservedPrepared = prev && prev.events === events && prev.commands === nextCommands ? prev.prepared : undefined;
+  if (prev) totalCacheBytes = Math.max(0, totalCacheBytes - (prev.estBytes ?? 0));
   sessionEventCache.delete(key);
   sessionEventCache.set(key, {
     direct: options?.direct ?? prev?.direct,
@@ -109,18 +168,23 @@ export function setCachedRemoteSessionEvents(
     commands: nextCommands,
     cursor,
     cursorMeta: nextMeta,
-    fetchedAt: Date.now(),
+    fetchedAt: options?.preserveHttpCursor ? (prev?.fetchedAt ?? 0) : Date.now(),
+    prepared: preservedPrepared,
+    estBytes,
   });
-  while (sessionEventCache.size > MAX_PRELOAD_ENTRIES) {
-    const oldest = sessionEventCache.keys().next().value;
-    if (oldest === undefined) break;
-    sessionEventCache.delete(oldest);
+  totalCacheBytes += estBytes;
+  while (sessionEventCache.size > 1 && (sessionEventCache.size > MAX_PRELOAD_ENTRIES || totalCacheBytes > MAX_PRELOAD_BYTES)) {
+    const oldest = sessionEventCache.entries().next().value;
+    if (!oldest) break;
+    sessionEventCache.delete(oldest[0]);
+    totalCacheBytes = Math.max(0, totalCacheBytes - (oldest[1].estBytes ?? 0));
   }
 }
 
 export function clearCachedRemoteSessionEvents(): void {
   cacheEpoch += 1;
   sessionEventCache.clear();
+  totalCacheBytes = 0;
   clearPromptImages();
 }
 
@@ -162,53 +226,106 @@ type WarmSession = ReturnType<typeof recentSessions>[number] & {
   refreshPending?: boolean;
 };
 
+function isSaveDataEnabled(): boolean {
+  const conn = typeof navigator !== 'undefined' ? (navigator as unknown as { connection?: { saveData?: boolean } }).connection : undefined;
+  return Boolean(conn?.saveData);
+}
+
+type InFlightPreload = { promise: Promise<boolean>; controller: AbortController; kind: 'pool' | 'warm' };
+
 export function createRemotePreloader(source: HistorySource) {
   const targets = new Map<string, WarmSession>();
+  const inFlight = new Map<string, InFlightPreload>();
+  const queue: string[] = [];
+  let activeCount = 0;
+  let lastActiveKey = '';
+
+  async function fetchAndCommit(target: ActiveRemoteTarget, turn: string | null, signal: AbortSignal): Promise<boolean> {
+    const epoch = cacheEpoch;
+    const cached = peekRemoteSession(target) ?? null;
+    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true);
+    if (!result || signal.aborted || epoch !== cacheEpoch) return false;
+    const live = peekRemoteSession(target)?.events ?? [];
+    const events = mergeHistoryWithLiveEvents(result, cached, live);
+    if (!events || shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct)) return false;
+    setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
+      Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
+    const entry = peekRemoteSession(target)!;
+    entry.prepared = {
+      turn,
+      transcript: foldRemoteEvents(events, target.hubSessionId, entry.commands, turn, entry.retries),
+    };
+    const transcript = entry.prepared.transcript;
+    transcript.items = restorePromptImages(transcript.items, target.runnerId, target.hubSessionId, entry.commands);
+    return true;
+  }
+
+  function drain() {
+    while (activeCount < MAX_PRELOAD_CONCURRENCY && queue.length > 0) {
+      const nextKey = queue.shift()!;
+      const nextTarget = targets.get(nextKey);
+      if (nextTarget && !nextTarget.request && !inFlight.has(nextKey)) startLoad(nextKey, nextTarget);
+    }
+  }
+
+  function startLoad(key: string, target: WarmSession) {
+    const epoch = cacheEpoch;
+    const request = new AbortController();
+    target.request = request;
+    activeCount += 1;
+    const promise = scheduleBackgroundTask(() => fetchAndCommit(target, target.turn, request.signal), request.signal)
+      .catch(() => { target.fingerprint = ''; return false; })
+      .finally(() => {
+        activeCount = Math.max(0, activeCount - 1);
+        target.request = undefined;
+        if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
+        if (target.refreshPending && !request.signal.aborted && epoch === cacheEpoch && targets.get(key) === target) {
+          target.refreshPending = false;
+          load(target);
+        } else {
+          drain();
+        }
+      });
+    inFlight.set(key, { promise, controller: request, kind: 'pool' });
+  }
 
   function load(target: WarmSession) {
     if (target.request) {
       target.refreshPending = true;
       return;
     }
-    const epoch = cacheEpoch;
-    const request = new AbortController();
-    target.request = request;
-    void scheduleBackgroundTask(async () => {
-      const cached = peekRemoteSession(target) ?? null;
-      const result = await readRemoteHistory(target, cached, request.signal, source);
-      if (!result || request.signal.aborted || epoch !== cacheEpoch) return;
-      const live = peekRemoteSession(target)?.events ?? [];
-      const events = mergeHistoryWithLiveEvents(result, cached, live);
-      if (!events || shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct)) return;
-      setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
-        Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
-      const entry = peekRemoteSession(target)!;
-      entry.prepared = {
-        turn: target.turn,
-        transcript: foldRemoteEvents(events, target.hubSessionId, entry.commands, target.turn, entry.retries),
-      };
-      const transcript = entry.prepared.transcript;
-      transcript.items = restorePromptImages(transcript.items, target.runnerId, target.hubSessionId, entry.commands);
-    }, request.signal).catch(() => {
-      target.fingerprint = '';
-    }).finally(() => {
-      target.request = undefined;
-      if (target.refreshPending && !request.signal.aborted && epoch === cacheEpoch) {
-        target.refreshPending = false;
-        load(target);
-      }
-    });
+    const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
+    if (inFlight.has(key)) return;
+    if (activeCount >= MAX_PRELOAD_CONCURRENCY) {
+      if (!queue.includes(key)) queue.push(key);
+      return;
+    }
+    startLoad(key, target);
   }
 
   function update(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
     const discovered = new Set(source().runners.filter(runner => runner.hasFullDiscovery).map(runner => runner.id));
-    const recent = recentSessions(sessions.filter(item => item.lastActivityAtMs || discovered.has(item.runnerId)), active);
+    const recent = isSaveDataEnabled()
+      ? []
+      : recentSessions(sessions.filter(item => item.lastActivityAtMs || discovered.has(item.runnerId)), active);
     const next = new Set(recent.map(item => remoteSessionCacheKey(item.runnerId, item.hubSessionId)));
+    const activeKey = active ? remoteSessionCacheKey(active.runnerId, active.hubSessionId) : '';
+    lastActiveKey = activeKey;
     for (const [key, target] of targets) {
       if (next.has(key)) continue;
-      target.request?.abort();
+      // Preserve an in-flight preload when the user clicks that exact session so refreshActiveHistory can adopt it.
+      if (key !== activeKey) {
+        target.request?.abort();
+        inFlight.delete(key);
+      }
       clearTimeout(target.reconcile);
       targets.delete(key);
+    }
+    for (const [key, entry] of inFlight) {
+      if (key === activeKey || next.has(key)) continue;
+      if (entry.kind === 'warm' && (sessions.length > 0 || active !== null)) continue;
+      entry.controller.abort();
+      inFlight.delete(key);
     }
     for (const item of recent) {
       const key = remoteSessionCacheKey(item.runnerId, item.hubSessionId);
@@ -222,10 +339,65 @@ export function createRemotePreloader(source: HistorySource) {
     }
   }
 
+  function warm(target: ActiveRemoteTarget) {
+    if (isSaveDataEnabled()) return;
+    const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
+    if (inFlight.has(key) || targets.get(key)?.request) return;
+    const cached = peekRemoteSession(target);
+    if (cached && hasTranscriptContent(cached.events) && Date.now() - cached.fetchedAt < INTENT_PRELOAD_FRESH_MS) return;
+    const session = source().sessions.find(s => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
+    if (!session?.online || !session.providerSessionId) return;
+    for (const [prevKey, prevEntry] of inFlight) {
+      if (prevEntry.kind === 'warm' && prevKey !== lastActiveKey) {
+        prevEntry.controller.abort();
+        inFlight.delete(prevKey);
+      }
+    }
+    const request = new AbortController();
+    const promise = fetchAndCommit(target, session.currentTurnId ?? null, request.signal)
+      .catch(() => false)
+      .finally(() => { if (inFlight.get(key)?.promise === promise) inFlight.delete(key); });
+    inFlight.set(key, { promise, controller: request, kind: 'warm' });
+  }
+
+  async function waitInFlight(target: ActiveRemoteTarget, signal?: AbortSignal): Promise<boolean> {
+    const pending = inFlight.get(remoteSessionCacheKey(target.runnerId, target.hubSessionId));
+    if (!pending) return false;
+    if (!signal) return pending.promise;
+    if (signal.aborted) return false;
+    let committed = false;
+    await new Promise<void>(resolve => {
+      const done = () => { signal.removeEventListener('abort', done); resolve(); };
+      signal.addEventListener('abort', done, { once: true });
+      void pending.promise.then((ok) => { committed = ok; }).finally(done);
+    });
+    return !signal.aborted && committed;
+  }
+
   function accept(frames: readonly StreamFrame[]) {
+    if (!frames.length) return;
+    let hasLiveTarget = false;
+    for (const target of targets.values()) if (target.live) { hasLiveTarget = true; break; }
+    if (!hasLiveTarget) return;
+    const seenHubs = new Set<string>();
+    let mustPassAll = false;
+    for (const frame of frames) {
+      if (!frame.data) { mustPassAll = true; break; }
+      try {
+        const payload = JSON.parse(frame.data) as { type?: unknown; event?: { hub_session_id?: unknown } };
+        if (payload?.type === 'event' && typeof payload.event?.hub_session_id === 'string') {
+          seenHubs.add(payload.event.hub_session_id);
+        } else {
+          mustPassAll = true; break;
+        }
+      } catch {
+        mustPassAll = true; break;
+      }
+    }
     for (const target of targets.values()) {
       if (!target.live) continue;
       const { runnerId, hubSessionId } = target;
+      if (!mustPassAll && !seenHubs.has(hubSessionId)) continue;
       const batch = parseDirectSseBatch(frames, runnerId, hubSessionId);
       if (!batch.relevant) continue;
       const incoming = batch.events.filter(event => isRemoteFrameForSession(event, target));
@@ -247,5 +419,5 @@ export function createRemotePreloader(source: HistorySource) {
     for (const target of targets.values()) if (target.live) load(target);
   }
 
-  return { update, accept, resync, clear: () => update([], null) };
+  return { update, accept, resync, warm, waitInFlight, clear: () => { queue.length = 0; for (const e of inFlight.values()) e.controller.abort(); inFlight.clear(); update([], null); } };
 }

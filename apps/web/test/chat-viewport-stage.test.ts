@@ -27,6 +27,15 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     expect(readHistoryStart('local:kept')).toBe(8);
   });
 
+  it('keeps a tool row and its history window together for the same session', () => {
+    const tool = { id: 'tool:call-a-17', offset: -32 };
+    saveScrollPosition('ah:runner::work', 280, 5, tool);
+    expect(readMessageAnchor('ah:runner::work')).toEqual(tool);
+    expect(readHistoryStart('ah:runner::work')).toBe(5);
+    saveScrollPosition('ah:runner::work', null);
+    expect(readMessageAnchor('ah:runner::work')).toBeUndefined();
+  });
+
   it('restores an explicit scroll to the top independently of another conversation', () => {
     saveScrollPosition('ah:first', 0);
     saveScrollPosition('ah:second', 452);

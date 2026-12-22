@@ -6,9 +6,10 @@
  *   local `<sessionId>`) for both cold-start consumption and warm `onNewIntent` events.
  * Author: Tanner
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { registerAgentHubFcmToken } from '../lib/agenthubRemoteClient';
 import type { ConnectionRuntimeMode } from '../types/product';
+import { androidWorkBridge } from './notificationsBridge';
 import { getActiveConnectionInfo } from './productApiClient';
 import {
   readAndroidFcmBridgeStatus,
@@ -157,6 +158,7 @@ export function useAndroidPushAndDeepLink(params: {
   connectionMode: ConnectionRuntimeMode;
   agentHubConfigured: boolean;
   agentHubFcmEnabled: boolean;
+  floatingSessionKey: string;
   agentHubSessions: ReadonlyArray<{ runnerId: string; hubSessionId: string }>;
   onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
   onOpenAgentHubLobby: () => void;
@@ -165,6 +167,10 @@ export function useAndroidPushAndDeepLink(params: {
 }): void {
   const handlersRef = useRef(params);
   handlersRef.current = params;
+
+  useLayoutEffect(() => {
+    androidWorkBridge()?.setFloatingSessionKey?.(params.floatingSessionKey);
+  }, [params.floatingSessionKey]);
 
   useEffect(() => {
     const syncAll = (force = false) => {

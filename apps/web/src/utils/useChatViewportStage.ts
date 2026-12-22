@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   computeAwayFromBottomState, prefersReducedMotion, resolveReadingTop, scrollToAsync,
 } from './chatViewportStage';
+import { getActiveCssZoom } from './tauriHostBridge';
 import { readMessageAnchor, readScrollPosition, saveScrollPosition } from './experienceContinuity';
 
 interface ChatViewportParams {
@@ -13,19 +14,20 @@ interface ChatViewportParams {
   contentVersion: number;
   submission?: number | string;
   historyStart?: number;
-  trackMessages?: boolean;
 }
 
 function visibleMessage(host: HTMLElement) {
-  const top = host.getBoundingClientRect().top;
+  const { top, bottom } = host.getBoundingClientRect();
   for (const card of host.querySelectorAll<HTMLElement>('[data-message-id]')) {
     const rect = card.getBoundingClientRect();
-    if (rect.bottom > top) return { id: Number(card.dataset.messageId), offset: rect.top - top };
+    if (rect.height && rect.bottom > top && rect.top < bottom && card.dataset.messageId) {
+      return { id: card.dataset.messageId, offset: (rect.top - top) / getActiveCssZoom() };
+    }
   }
 }
 
 export function useOsmatChatViewportStage({
-  getScrollHost, sessionScopeKey, hasItems, isLoading, isSearchActive = false, contentVersion, submission, historyStart, trackMessages,
+  getScrollHost, sessionScopeKey, hasItems, isLoading, isSearchActive = false, contentVersion, submission, historyStart,
 }: ChatViewportParams) {
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const readingTop = useRef<number | null>(null);
@@ -40,41 +42,40 @@ export function useOsmatChatViewportStage({
     if (readingTop.current === top) return;
     readingTop.current = top;
     const host = getScrollHost();
-    // While following, trimming the first turn must not masquerade as an upward scroll.
-    if (host) host.style.overflowAnchor = top === null ? 'none' : '';
-    const anchor = trackMessages && host && top !== null ? visibleMessage(host) : undefined;
+    const anchor = host && top !== null ? visibleMessage(host) : undefined;
     saveScrollPosition(sessionScopeKey, top, firstBlock.current, anchor);
-  }, [getScrollHost, sessionScopeKey, trackMessages]);
+  }, [getScrollHost, sessionScopeKey]);
 
   const notifyStreamingFrame = useCallback(() => {
     if (!ready || animation.current) return;
     const host = getScrollHost();
-    if (!host) return;
+    if (!host?.clientHeight) return;
     // Layout and stream callbacks can run before the pending native scroll event.
     const top = host.scrollTop;
     const maxTop = host.scrollHeight - host.clientHeight;
-    const saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop);
-    remember(saved);
+    let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop);
+    // A snapshot or a width change can move a row even when scrollTop stays put.
+    if (saved !== null && top === lastTop.current) {
+      const anchor = readMessageAnchor(sessionScopeKey);
+      const card = anchor && host.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(String(anchor.id))}"]`);
+      if (anchor && card?.offsetHeight) {
+        const offset = card.getBoundingClientRect().top - host.getBoundingClientRect().top;
+        saved = Math.max(0, top + offset / getActiveCssZoom() - anchor.offset);
+      }
+    }
     const target = saved === null ? maxTop : Math.min(saved, maxTop);
     if (Math.abs(top - target) > 1) host.scrollTop = target;
+    remember(saved);
     lastTop.current = host.scrollTop;
     const distFromBottom = maxTop - lastTop.current;
     setShowScrollToBottom(wasAway => saved !== null && computeAwayFromBottomState({ distFromBottom, wasAway }));
-  }, [getScrollHost, ready, remember]);
+  }, [getScrollHost, ready, remember, sessionScopeKey]);
 
   useLayoutEffect(() => {
     const host = getScrollHost();
     if (!host || !ready) return;
     readingTop.current = readScrollPosition(sessionScopeKey);
-    host.style.overflowAnchor = readingTop.current === null ? 'none' : '';
-    const anchor = trackMessages && readMessageAnchor(sessionScopeKey);
-    if (anchor) {
-      const card = host.querySelector(`[data-message-id="${anchor.id}"]`);
-      if (card) {
-        const offset = card.getBoundingClientRect().top - host.getBoundingClientRect().top;
-        readingTop.current = Math.max(0, host.scrollTop + offset - anchor.offset);
-      }
-    }
+    host.style.overflowAnchor = 'none';
     lastTop.current = host.scrollTop;
     previousSubmission.current = submission;
     const measure = () => host.style.setProperty('--chat-gutter', `${(host.offsetWidth - host.clientWidth) / 2}px`);
@@ -95,18 +96,32 @@ export function useOsmatChatViewportStage({
       remember(lastTop.current);
       notifyStreamingFrame();
     };
+    const readDetails = (event: Event) => {
+      const target = event.target;
+      if (target === host || !(target instanceof Element) || !target.closest(
+        'summary, button[aria-expanded], .ah-activity-unified, .cds-thinking, .md-code-card, .remote-bg-tasks-block',
+      )) return;
+      // Reading a disclosure or scrolling its output pauses follow even at the live edge.
+      interrupt(event);
+      lastTop.current = host.scrollTop;
+      remember(host.scrollTop);
+    };
+    host.addEventListener('click', readDetails, true);
+    host.addEventListener('scroll', readDetails, true);
     host.addEventListener('scroll', notifyStreamingFrame, { passive: true });
     host.addEventListener('wheel', interrupt, { passive: true });
     host.addEventListener('pointerdown', interrupt, { passive: true });
     return () => {
       host.style.overflowAnchor = '';
       observer?.disconnect();
+      host.removeEventListener('click', readDetails, true);
+      host.removeEventListener('scroll', readDetails, true);
       host.removeEventListener('scroll', notifyStreamingFrame);
       host.removeEventListener('wheel', interrupt);
       host.removeEventListener('pointerdown', interrupt);
       interrupt();
     };
-  }, [getScrollHost, notifyStreamingFrame, ready, remember, sessionScopeKey, trackMessages]);
+  }, [getScrollHost, notifyStreamingFrame, ready, remember, sessionScopeKey]);
 
   useLayoutEffect(() => {
     if (!ready) return;
@@ -116,7 +131,16 @@ export function useOsmatChatViewportStage({
     }
     previousSubmission.current = submission;
     notifyStreamingFrame();
-  }, [contentVersion, getScrollHost, notifyStreamingFrame, ready, remember, submission]);
+  }, [contentVersion, getScrollHost, historyStart, notifyStreamingFrame, ready, remember, sessionScopeKey, submission]);
+
+  // Capture the visible row before mounting earlier turns, including short conversations at the live edge.
+  const keepHistoryPosition = (start: number) => {
+    const host = getScrollHost();
+    if (!host) return;
+    lastTop.current = host.scrollTop;
+    readingTop.current = host.scrollTop;
+    saveScrollPosition(sessionScopeKey, host.scrollTop, start, visibleMessage(host));
+  };
 
   const scrollToBottom = useCallback(() => {
     const host = getScrollHost();
@@ -133,5 +157,5 @@ export function useOsmatChatViewportStage({
     });
   }, [getScrollHost, notifyStreamingFrame, remember]);
 
-  return { showScrollToBottom: ready && showScrollToBottom, notifyStreamingFrame, scrollToBottom };
+  return { showScrollToBottom: ready && showScrollToBottom, notifyStreamingFrame, scrollToBottom, keepHistoryPosition };
 }

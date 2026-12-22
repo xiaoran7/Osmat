@@ -4,6 +4,19 @@
 
 ---
 
+## Windows Runner 的 Codex Computer Use（2026-12-22）
+
+- [x] 普通 CLI 默认配置的真实模型已打开回环测试页，传入五个 `U+XXXX` 字符串，工具从输入框读回 `exactMatch = true`，点击完成。最终文字回执待复测。独占和共享连接恢复未加载线程时均能补齐四项工具，恢复已加载的共享线程保留禁用状态。
+- [x] 本机执行器接入 CLI 注册、修复、移除和启动时升级。新用户目录、中文空格路径、同名 HTTP、禁用、独占 / 共享 App Server、多条会话和其他客户端隔离均已验证。长页测试覆盖 36,500 个汉字后的按钮、快照续读、滚动、点击、截图和中文回执。
+- [x] 新配置的普通 CLI 真实模型调用 `control_status` 返回桌面锁定、浏览器可用。App Server 直接调用已验证表单提交和服务器实收码点。只读且审批策略为 `never` 的批处理进程拒绝需要审批的浏览器动作，测试表单收到零次提交。
+- [x] Windows 内置 Runner 提供会话级桌面和隔离浏览器工具。已用独立 Codex 配置验证建会话、恢复、锁屏拒绝、浏览器进程退出后原会话重连，以及缺少控制组件时普通任务仍可完成。
+- [x] 普通 Codex CLI 验证用户级注册。新进程与 Runner 合并配置时各可见一份服务，显式禁用后工具数为零。真实模型按码点填表并读回一次性回执。切换为直接列出工具后，普通请求成功打开页面。最终配置下通过 App Server 验证精确填表、截图、双标签页和重连。
+- [ ] 解锁后的整机验证。在只启动 Osmat 的电脑上，从手机接入 Windows Runner，读取窗口列表、恢复最小化的测试窗口并输入文字。锁屏再解锁后在同一会话重试。启动、退出和重启官方桌面端，核对两项检测和实际操作。已验证独立浏览器及桌面拒绝路径。
+
+## Codex 会话交接
+
+- [ ] 独立 Codex 桌面端通过私有 stdio 持锁时，当前 App Server 的 `thread/unsubscribe` 仅能退订本连接。待持锁端提供按线程安全交还的接口后，再接入主动释放。现有共享连接可直接接管，独立连接等待原端释放后重试。
+
 ## 会话闪屏与同步审计（2026-12-18，2.9.5 已回归）
 
 使用 Chrome 155、独立 Windows WebView2 159 逐帧回放 2.9.4 的触发顺序。受控回放使用脱敏数据。另用 WebView2 加载本机真实会话，在网关列表和事件流挂起、恢复及刷新时观察正文和选中项。
@@ -27,12 +40,12 @@
 ## P0 — 真机与实网闭环验收
 
 ### 1. `dev.tanner.osmat` 内置 Termux 真机冷启验收与可选 `x86_64` 构建
-- **现状**：Android 端锁定 `targetSdk = 28` 并移除外部 `com.termux` IPC，内置 `bootstrap-aarch64.zip` 已裁剪至 `37.83 MB`（95 个运行时包，408 个 ELF64 `DT_NEEDED` 零缺失，`RUNPATH` 指向 `/data/data/dev.tanner.osmat/files/usr/lib`）。
+- **现状**：Android 端锁定 `targetSdk = 28` 并移除外部 `com.termux` IPC，内置 `bootstrap-aarch64.zip` 已裁剪至 `37.83 MiB`（`39,663,767` 字节，95 个运行时包，`RUNPATH` 指向 `/data/data/dev.tanner.osmat/files/usr/lib`）。
 - **待办**：在未装外部 Termux 的 ARM64 真机全新安装 `arm64` APK，验收首次自动解压 `$PREFIX` 并跑通 `bash`/`pkg`/`git`/`curl`/`ssh`；模拟器按需执行 `build-osmat-termux-bootstrap.ps1 -Arch x86_64`。
 
 ### 2. Osmat Agent 与 AgentHub Remote v3 验收清单（2026-12-18）
 
-Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.79`，覆盖 `/v1/auth/login`、`/v3/remote/*`、`fs_guard` 目录启动、审批、提问与控制权围栏。桌面通过 `AgentHubRunnerSidecarManager` 只读复用已有 `:4200` 实例。
+Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.79`（源自 `vendor/agenthub`），覆盖 `/v1/auth/login`、`/v3/remote/*`、`fs_guard` 目录启动、审批、提问与控制权围栏。桌面由 Rust `runner_runtime.rs` 与服务端 `AgentHubRunnerSidecarManager` 只读复用已有 `:4200` 实例（`external_running`）。
 
 自动化已覆盖四协议的签名及工具结果回放、切分支和冷缓存重开、Android 160 条裁剪、归档回执乱序与切账号、委派超时和网关 SQLite 回执查询。下列勾选项留给真实宿主验收。每次记录日期、两端及网关提交、设备、模型、协议、实际结果与脱敏证据。
 
@@ -76,12 +89,6 @@ Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.79`，
 
 ## P1 — 未落地能力（当前显式返回 `501` / `503`）
 
-### 4. ACP `stdio` 协议扩展多轮本地工具循环（`v2.6.7` 已完成）
-- **现状**：`apps/server/src/acp-server.ts` 已全面接入 `runAdaptiveAgentLoop`、`NodeWorkspaceOperations`、`createServerHostToolHandlers` 与 `productionOnly: true` QuickJS-WASI 沙箱，支持多轮本地工具调用、`tool_call`/`tool_call_update` 实时推送、跨轮无损会话回放及 `session/cancel`（未配上游诚实返回 `-32005 acp_upstream_unconfigured`），已通过 `desktop-agent-runtime.test.ts` 回归验证。
-
-### 5. 手机端真机轨迹录制与技能自动归纳闭环
-- **现状**：`/v1/mobile/simulate`、`/v1/mobile/closed-loop`、`/v1/mobile/verify-migration` 与 `/v1/agenthub/relay-handoff` 已停用离线模拟实现并诚实返回 `501 NOT_IMPLEMENTED`。
+### 4. 手机端真机轨迹录制与技能自动归纳闭环
+- **现状**：`POST /v1/mobile/simulate`、`/v1/mobile/closed-loop`、`/v1/mobile/verify-migration` 与 `/v1/agenthub/relay-handoff` 已停用离线模拟实现并诚实返回 `501 NOT_IMPLEMENTED`（见 `apps/server/src/index.ts` 与 `apps/server/src/routes-m4.ts`）。
 - **待办**：基于真实 Shizuku/ADB UI 树与操作回执录制真机 Trace，经 `SkillPiiScrubber` 脱敏后归纳参数化 Skill 并接入真机回放漂移检测。
-
-### 6. Windows 桌面原生二进制 Release 自动打包（`v2.6.7` 已完成）
-- **现状**：`apps/desktop-win/package.json`（`build:driver` / `build:hub` / `build:host`）与 `scripts/bundle-desktop-hub.mjs`、`scripts/stage-agenthub-runner.mjs` 已自动化编译并封装 `osmat-win-driver.exe`（连同 `osmat-hub.mjs`、`node.exe`、`quickjs.wasm` 至 `src-tauri/resources/hub/`）及带 SHA-256 校验的 `osmat-runner`（至 `src-tauri/resources/runner/`）；独立开发态未检测到二进制时仍诚实返回 `DRIVER_BINARY_NOT_FOUND` / `RUNNER_BINARY_NOT_FOUND`。

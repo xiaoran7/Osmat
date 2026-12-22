@@ -35,9 +35,9 @@ const fn win32_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-// AgentHub Mint-Porcelain #f7faf8 -> RGB(247, 250, 248); Forest-Graphite #0f1110 -> RGB(15, 17, 16)
-const OSMAT_MINT_BG_COLORREF: COLORREF = win32_rgb(247, 250, 248);
-const OSMAT_FOREST_DARK_BG_COLORREF: COLORREF = win32_rgb(15, 17, 16);
+// Osmanthus Slate light #f7f9fc -> RGB(247, 249, 252); Deep Slate Night dark #0e121b -> RGB(14, 18, 27)
+const OSMAT_MINT_BG_COLORREF: COLORREF = win32_rgb(247, 249, 252);
+const OSMAT_FOREST_DARK_BG_COLORREF: COLORREF = win32_rgb(14, 18, 27);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

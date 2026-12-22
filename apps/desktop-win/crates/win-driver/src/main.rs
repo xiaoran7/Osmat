@@ -62,7 +62,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(subcmd) = args.first().map(|s| s.as_str()) else {
         emit_err_and_exit(
-            "Missing subcommand. Expected: doctor | system-status | list-windows | inspect-uia | capture-window | focus-window | invoke-uia | set-value-uia | click-point | send-keys | verify-floor-job | exec-jailed",
+            "Missing subcommand. Expected: doctor | system-status | desktop-session | list-windows | inspect-uia | capture-window | focus-window | invoke-uia | set-value-uia | click-point | send-keys | verify-floor-job | exec-jailed",
         );
     };
 
@@ -74,6 +74,11 @@ fn main() {
         "system-status" => {
             let snap = collect_system_snapshot();
             emit_json(&snap);
+        }
+        "desktop-session" => {
+            let state = osmat_win_driver::desktop_session::DesktopSession::current();
+            let error = state.require_ready().err();
+            emit_json(&serde_json::json!({"ok":error.is_none(), "state":state, "error":error}));
         }
         "list-windows" => {
             let windows = list_desktop_windows();
@@ -178,7 +183,7 @@ fn main() {
         "invoke-uia" | "set-value-uia" => {
             let mut hwnd: Option<u64> = None;
             let mut selector = UiaElementSelector::default();
-            let mut value = String::new();
+            let mut value = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -190,7 +195,7 @@ fn main() {
                     "--ref" => { i += 1; selector.ref_id = args.get(i).cloned(); }
                     "--automation-id" => { i += 1; selector.automation_id = args.get(i).cloned(); }
                     "--name" => { i += 1; selector.name = args.get(i).cloned(); }
-                    "--value" => { i += 1; value = args.get(i).cloned().unwrap_or_default(); }
+                    "--value" => { i += 1; value = args.get(i); }
                     other => emit_err_and_exit(format!("Unknown {subcmd} flag: {other}")),
                 }
                 i += 1;
@@ -199,7 +204,8 @@ fn main() {
             let res = if subcmd == "invoke-uia" {
                 invoke_window_uia(hwnd_val as usize, &selector)
             } else {
-                set_value_window_uia(hwnd_val as usize, &selector, &value)
+                let value = value.unwrap_or_else(|| emit_err_and_exit("set-value-uia requires --value <text>"));
+                set_value_window_uia(hwnd_val as usize, &selector, value)
             };
             let ok = res.ok;
             emit_json(&res);
@@ -216,7 +222,7 @@ fn main() {
                     "--hwnd" => { i += 1; hwnd = Some(parse_u64_arg(args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"))).unwrap_or_else(|e| emit_err_and_exit(e))); }
                     "--x" => { i += 1; x = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--x requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}")))); }
                     "--y" => { i += 1; y = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--y requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}")))); }
-                    "--button" => { i += 1; button = args.get(i).cloned().unwrap_or_else(|| "left".to_string()); }
+                    "--button" => { i += 1; button = args.get(i).cloned().unwrap_or_else(|| emit_err_and_exit("--button requires a value")); }
                     other => emit_err_and_exit(format!("Unknown click-point flag: {other}")),
                 }
                 i += 1;
@@ -298,7 +304,7 @@ fn main() {
                 match args[i].as_str() {
                     "--hwnd" => { i += 1; hwnd = Some(parse_u64_arg(args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"))).unwrap_or_else(|e| emit_err_and_exit(e))); }
                     "--keys" => { i += 1; keys = args.get(i).cloned().unwrap_or_default(); }
-                    "--mode" => { i += 1; mode = args.get(i).cloned().unwrap_or_else(|| "text".to_string()); }
+                    "--mode" => { i += 1; mode = args.get(i).cloned().unwrap_or_else(|| emit_err_and_exit("--mode requires a value")); }
                     other => emit_err_and_exit(format!("Unknown send-keys flag: {other}")),
                 }
                 i += 1;

@@ -1,13 +1,22 @@
 {
   "name": "@osmat/harness",
-  "version": "2.9.8",
+  "version": "2.10.5",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./prefix-hash": {
+      "types": "./dist/prefix-hash.d.ts",
+      "import": "./dist/prefix-hash.js"
+    },
+    "./unified-diff": {
+      "types": "./dist/unified-diff.d.ts",
+      "import": "./dist/unified-diff.js"
     }
   },
   "dependencies": {

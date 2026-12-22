@@ -9,6 +9,7 @@
  * Author: Tanner
  */
 import type { CSSProperties } from 'react';
+import { publicAssetUrl } from '../lib/platformGateway';
 import { IconSpark } from './Icons';
 
 export interface ResolvedModelIcon {
@@ -180,7 +181,7 @@ export function ModelVendorIcon({
     return <IconSpark size={Math.max(12, size - 1)} className={className ? `optical-icon ${className}` : 'optical-icon'} />;
   }
 
-  const src = `./icons/models/${resolved.icon}.svg`;
+  const src = publicAssetUrl(`icons/models/${resolved.icon}.svg`);
 
   if (resolved.color) {
     return (

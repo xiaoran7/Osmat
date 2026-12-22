@@ -22,7 +22,30 @@ export interface FetchErrorInfo {
  */
 export const OSMAT_FRESH_SOCKET_SYMBOL = Symbol.for('osmat.freshSocket');
 
-export const RETRYABLE_TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504, 520, 522, 524]);
+export const RETRYABLE_TRANSIENT_HTTP_STATUSES = new Set([408, 429, 502, 503, 504, 520, 522, 524, 529]);
+
+/** Parses RFC 9110 `Retry-After` (delta seconds or HTTP-date) and applies exponential backoff with equal jitter. */
+export function computeRetryDelayMs(
+  attempt: number,
+  baseDelayMs: number,
+  retryAfterHeader?: string | null,
+  maxDelayMs = 10_000,
+): number {
+  const trimmed = retryAfterHeader?.trim();
+  if (trimmed) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(maxDelayMs, Math.max(50, Math.round(secs * 1000)));
+    }
+    const when = Date.parse(trimmed);
+    if (Number.isFinite(when)) {
+      return Math.min(maxDelayMs, Math.max(50, when - Date.now()));
+    }
+  }
+  if (baseDelayMs <= 0) return 0;
+  const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt));
+  return Math.round(cap * (0.5 + Math.random() * 0.5));
+}
 
 const NON_RETRYABLE_TLS_CODES = new Set([
   'CERT_HAS_EXPIRED',
@@ -214,8 +237,10 @@ export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): P
     try {
       const res = await params.fetchImpl(params.url, attemptInit);
       if (isIdempotentRead && RETRYABLE_TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
+        const retryAfter = res.headers.get('retry-after');
         await res.body?.cancel().catch(() => undefined);
-        if (baseDelayMs > 0) await delayWithAbort(baseDelayMs * (attempt + 1), params.externalSignal);
+        const waitMs = computeRetryDelayMs(attempt, baseDelayMs, retryAfter);
+        if (waitMs > 0) await delayWithAbort(waitMs, params.externalSignal);
         continue;
       }
       return res;
@@ -225,7 +250,8 @@ export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): P
       const info = describeFetchError(err, params.timeoutMs);
       const canRetry = isIdempotentRead && info.retryable && attempt < maxRetries && (!info.timedOut || attempt === 0);
       if (!canRetry) throw err;
-      if (baseDelayMs > 0) await delayWithAbort(baseDelayMs * (attempt + 1), params.externalSignal);
+      const waitMs = computeRetryDelayMs(attempt, baseDelayMs);
+      if (waitMs > 0) await delayWithAbort(waitMs, params.externalSignal);
     }
   }
   throw lastErr;

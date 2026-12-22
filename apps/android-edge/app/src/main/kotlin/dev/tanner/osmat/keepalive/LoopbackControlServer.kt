@@ -144,7 +144,9 @@ class LoopbackControlServer(
             onApprovalDismissed?.invoke(approvalId)
             OsmatKeepAliveService.cancelInlineApproval(context, approvalId)
         },
-        onRunStarted = context?.let { OsmatWorkOverlayManager::onLocalRunStarted },
+        onRunStarted = if (context == null) null else { runId, sessionId ->
+            OsmatWorkOverlayManager.onLocalRunStarted(runId, sessionId, configStore.getSession(sessionId)?.title)
+        },
         onRunEvent = context?.let { OsmatWorkOverlayManager::onLocalRunEvent },
         onRunFinished = context?.let { OsmatWorkOverlayManager::onLocalRunFinished },
     )
@@ -156,7 +158,7 @@ class LoopbackControlServer(
         streamHub = streamHub, magpieClient = magpieClient, dovetClient = dovetClient, crossDeviceBridge = crossDeviceBridge,
     )
     private val sessionAndRunRoutes = LoopbackSessionAndRunRoutes(
-        context = context, json = json, configStore = configStore, agentRunner = agentRunner,
+        json = json, configStore = configStore, agentRunner = agentRunner,
         runRegistry = runRegistry, runCounter = runCounter,
         onRunWakeAcquire = onRunWakeAcquire, onRunWakeRelease = onRunWakeRelease,
         onInlineApprovalNeeded = onInlineApprovalNeeded,
@@ -309,7 +311,7 @@ class LoopbackControlServer(
                 trackedOut.resetTurn()
                 sock.soTimeout = if (handled == 0) 30_000 else KEEPALIVE_IDLE_TIMEOUT_MS
                 val keepAlive = try {
-                    dispatchClientRequest(sock, input, trackedOut)
+                    dispatchClientRequest(sock, input, trackedOut, allowKeepAlive = handled + 1 < MAX_KEEPALIVE_REQUESTS)
                 } catch (_: java.io.IOException) {
                     false
                 } catch (err: Exception) {
@@ -336,6 +338,7 @@ class LoopbackControlServer(
         sock: Socket,
         input: BufferedInputStream,
         output: OutputStream,
+        allowKeepAlive: Boolean,
     ): Boolean {
         val req = try {
             LoopbackHttpCodec.readRequest(input) ?: return false
@@ -349,9 +352,14 @@ class LoopbackControlServer(
             return false
         }
         val isHead = req.method == "HEAD"
-        val connHeader = headerValue(req.rawHeaders, "connection")
-        val canKeepAlive = connectionPool.activeCount < 32 &&
-            (connHeader == null || !connHeader.equals("close", ignoreCase = true))
+        val connTokens = req.rawHeaders.entries
+            .filter { it.key.equals("connection", ignoreCase = true) }
+            .flatMap { it.value.split(',') }
+            .map { it.trim().lowercase(java.util.Locale.US) }
+            .filter { it.isNotEmpty() }
+        val wantsKeepAlive = "close" !in connTokens &&
+            (req.httpVersion == "HTTP/1.1" || "keep-alive" in connTokens)
+        val canKeepAlive = allowKeepAlive && connectionPool.activeCount < 32 && wantsKeepAlive
 
         val port = boundPort
         val hostHeader = headerValue(req.rawHeaders, "host")
@@ -421,13 +429,16 @@ class LoopbackControlServer(
                 return false
             }
 
-            magpieRoutes.tryHandle(req, output, LOOPBACK_HOST, port) -> return false
+            magpieRoutes.tryHandle(req, output, LOOPBACK_HOST, port, canKeepAlive) -> return canKeepAlive
 
-            dovetRoutes.tryHandle(req, output, LOOPBACK_HOST, port) -> return false
+            dovetRoutes.tryHandle(req, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v1/plugins/dovet/stream" && !req.path.startsWith("/v1/plugins/dovet/file/")) ->
+                return canKeepAlive && req.path != "/v1/plugins/dovet/stream" && !req.path.startsWith("/v1/plugins/dovet/file/")
 
-            sessionAndRunRoutes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port) -> return false
+            sessionAndRunRoutes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v1/runs/stream" && !req.path.endsWith("/events")) ->
+                return canKeepAlive && req.path != "/v1/runs/stream" && !req.path.endsWith("/events")
 
-            v2Routes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port) -> return false
+            v2Routes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v3/remote/stream") ->
+                return canKeepAlive && req.path != "/v3/remote/stream"
 
             req.method == "GET" && req.path == "/v1/runs" -> {
                 val snapshot = synchronized(runs) { runs.values.toList() }
@@ -706,7 +717,7 @@ class LoopbackControlServer(
         private const val LOG_TAG = "OsmatLoopback"
         const val LOOPBACK_HOST = "127.0.0.1"
         const val DEFAULT_PORT = 4391
-        const val SERVER_VERSION = "2.9.8"
+        const val SERVER_VERSION = "2.10.5"
         private const val MAX_STORED_RUNS = 200
         private const val MAX_KEEPALIVE_REQUESTS = 100
         private const val KEEPALIVE_IDLE_TIMEOUT_MS = 12_000
