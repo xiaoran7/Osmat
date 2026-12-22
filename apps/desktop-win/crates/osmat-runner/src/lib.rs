@@ -7,6 +7,7 @@ pub mod control_cli;
 pub mod discovery;
 pub mod process_probe;
 pub mod remote_control;
+pub mod watchdog;
 
 pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
@@ -33,6 +34,10 @@ pub use process_probe::{
     RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
+pub use watchdog::{
+    RunnerWatchdogState, WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS,
+    FAST_BACKOFFS_MS, HEALTHY_RESET_SECS,
+};
 
 use serde::Serialize;
 

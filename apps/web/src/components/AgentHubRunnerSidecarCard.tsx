@@ -23,6 +23,79 @@ import {
 } from '../utils/tauriHostBridge';
 import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
 
+export function normalizeGatewayUrl(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return `${protocol}//${host}${path}${parsed.search}`.replace(/\/+$/, '');
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function isGatewayMismatch(
+  boundGateway: string | null | undefined,
+  configuredBaseUrl: string | null | undefined,
+): boolean {
+  const bound = normalizeGatewayUrl(boundGateway);
+  const configured = normalizeGatewayUrl(configuredBaseUrl);
+  return Boolean(bound && configured && bound !== configured);
+}
+
+export function resolveRunnerStateBadge(status: DesktopOsmatRunnerStatus | null): { cls: string; label: string } {
+  if (status?.state === 'managed_running') {
+    if (status.remoteConnected === false) {
+      return { cls: 'pill-warn', label: '本地运行 · 远程离线' };
+    }
+    return { cls: 'pill-ok', label: '内置运行中' };
+  }
+  if (status?.state === 'external_running') {
+    return { cls: 'pill-warn', label: '检测到外部独立 Runner' };
+  }
+  if (status?.state === 'stopped') {
+    return { cls: 'pill-muted', label: '已内置 · 待启动' };
+  }
+  return { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+}
+
+export async function requestAutoBindRunner(
+  forceRebind: boolean,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  status?: DesktopOsmatRunnerStatus;
+  message?: string;
+  error?: string;
+}> {
+  const url = resolveHubApiUrl('/v1/desktop/osmat-runner/auto-bind');
+  const res = await fetchImpl(
+    url,
+    withAndroidLoopbackAuth(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(forceRebind ? { forceRebind: true } : {}),
+    }),
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    status?: DesktopOsmatRunnerStatus;
+    message?: string;
+    error?: string;
+  };
+  return {
+    ok: res.ok && data.ok !== false,
+    statusCode: res.status,
+    status: data.status,
+    message: data.message,
+    error: data.error,
+  };
+}
+
 export function AgentHubRunnerSidecarCard({
   store,
   target,
@@ -126,27 +199,21 @@ export function AgentHubRunnerSidecarCard({
     }
   };
 
-  const handleAutoBindRunner = async () => {
+  const handleAutoBindRunner = async (forceRebind = false) => {
     setActionBusy(true);
     try {
-      const url = resolveHubApiUrl('/v1/desktop/osmat-runner/auto-bind');
-      const res = await fetch(
-        url,
-        withAndroidLoopbackAuth(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
-        }),
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        status?: DesktopOsmatRunnerStatus;
-        message?: string;
-        error?: string;
-      };
+      const data = await requestAutoBindRunner(forceRebind);
       if (data.status) setStatus(data.status);
       else await loadStatus();
-      store.pushToast(data.message ?? data.error ?? (res.ok ? '已复用平台账号绑定本机 osmat-runner' : `绑定失败 (HTTP ${res.status})`));
+      store.pushToast(
+        data.message ??
+          data.error ??
+          (data.ok
+            ? forceRebind
+              ? '已重新绑定本机 osmat-runner 至当前平台网关'
+              : '已复用平台账号绑定本机 osmat-runner'
+            : `绑定失败 (HTTP ${data.statusCode})`),
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`复用平台账号绑定失败：${msg || '无法连接本机服务'}`);
@@ -246,14 +313,9 @@ export function AgentHubRunnerSidecarCard({
     );
   }
 
-  const stateBadge =
-    status?.state === 'managed_running'
-      ? { cls: 'pill-ok', label: '内置运行中' }
-      : status?.state === 'external_running'
-        ? { cls: 'pill-warn', label: '检测到外部独立 Runner' }
-        : status?.state === 'stopped'
-          ? { cls: 'pill-muted', label: '已内置 · 待启动' }
-          : { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+  const stateBadge = resolveRunnerStateBadge(status);
+  const gatewayMismatch = isGatewayMismatch(status?.boundGateway, store.settings.agentHubBaseUrl);
+  const configuredGateway = normalizeGatewayUrl(store.settings.agentHubBaseUrl);
 
   const configSourceText =
     status?.configSource === 'osmat-home'
@@ -270,7 +332,11 @@ export function AgentHubRunnerSidecarCard({
             <strong style={{ fontSize: 13.5 }}>本机内置执行器 (osmat-runner)</strong>
             {status ? (
               <span className={`pill ${stateBadge.cls}`}>
-                {status.running ? <IconCheck size={11} /> : null}
+                {status.running && stateBadge.cls === 'pill-ok' ? (
+                  <IconCheck size={11} />
+                ) : stateBadge.cls === 'pill-warn' ? (
+                  <IconAlertFence size={11} />
+                ) : null}
                 <span>{stateBadge.label}</span>
               </span>
             ) : null}
@@ -298,6 +364,14 @@ export function AgentHubRunnerSidecarCard({
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
                 <span className="muted-text" style={{ flexShrink: 0 }}>绑定网关</span>
                 <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.boundGateway}</span>
+              </div>
+            ) : null}
+            {gatewayMismatch ? (
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--warn-ink)', fontSize: 12, minWidth: 0 }}>
+                <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                  当前平台网关（{configuredGateway}）与已绑定网关不一致，请点击下方按钮重新绑定。
+                </span>
               </div>
             ) : null}
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
@@ -378,14 +452,22 @@ export function AgentHubRunnerSidecarCard({
               <span>{actionBusy ? '停止中…' : '停止托管 Runner'}</span>
             </button>
           ) : null}
-          {store.settings.hasAgentHubAuth && status && !status.boundGateway ? (
+          {store.settings.hasAgentHubAuth && status && (!status.boundGateway || gatewayMismatch) ? (
             <button
               type="button"
               className="btn btn-compact btn-primary"
-              disabled={actionBusy || !status.binaryFound}
-              onClick={() => void handleAutoBindRunner()}
+              disabled={actionBusy || (!status.running && !status.binaryFound)}
+              onClick={() => void handleAutoBindRunner(gatewayMismatch)}
             >
-              <span>{actionBusy ? '绑定中…' : '复用平台账号一键绑定'}</span>
+              <span>
+                {actionBusy
+                  ? gatewayMismatch
+                    ? '重新绑定中…'
+                    : '绑定中…'
+                  : gatewayMismatch
+                    ? '重新绑定当前网关'
+                    : '复用平台账号一键绑定'}
+              </span>
             </button>
           ) : null}
           {status?.legacyMigrationAvailable ? (

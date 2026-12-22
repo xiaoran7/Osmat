@@ -8,7 +8,7 @@ use osmat_runner::{
     ensure_runner_identity_initialized, inspect_runner_meta, is_ephemeral_workspace_path,
     legacy_agenthub_home_dir, load_runner_prefs_from, migrate_legacy_config_between,
     migrate_legacy_runtime_state_between, osmat_runner_home_dir, probe_local_runner_live,
-    save_runner_prefs_to, terminate_verified_legacy_runner, OsmatRunnerPrefs,
+    save_runner_prefs_to, terminate_verified_legacy_runner, OsmatRunnerPrefs, RunnerWatchdogState,
 };
 use osmat_win_driver::FloorJobCage;
 use serde::Serialize;
@@ -19,7 +19,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,12 +35,12 @@ static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static RUNNER_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_RESET_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn check_shutdown_guard(shutting_down: &AtomicBool) -> Option<RunnerActionOutcome> {
     if shutting_down.load(Ordering::SeqCst) {
         return Some(RunnerActionOutcome {
-            ok: false,
-            status: get_osmat_runner_status(),
+            ok: false, status: get_osmat_runner_status(),
             message: "Osmat 正在退出，已取消启动 osmat-runner".to_string(),
             error: Some("APP_SHUTTING_DOWN".to_string()),
         });
@@ -386,49 +386,41 @@ fn spawn_runner_watchdog_once() {
         return;
     }
     thread::spawn(|| {
-        let backoffs_ms = [2_000u64, 5_000, 15_000, 30_000];
-        let mut consecutive_restarts = 0usize;
-        let mut healthy_since = Instant::now();
-        let mut idle_streak = 0u32;
+        let mut wd = RunnerWatchdogState::new(Instant::now(), WATCHDOG_RESET_GEN.load(Ordering::SeqCst));
         loop {
-            let wait_secs = if idle_streak >= 3 { 30 } else if idle_streak >= 1 { 15 } else { 5 };
-            thread::sleep(Duration::from_secs(wait_secs));
-            if APP_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                break;
-            }
-            if !WATCHDOG_ARMED.load(Ordering::SeqCst)
-                || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst)
-                || !load_runner_prefs().auto_start_with_osmat
-            {
-                idle_streak = idle_streak.saturating_add(1);
+            thread::sleep(wd.poll_interval());
+            if APP_SHUTTING_DOWN.load(Ordering::SeqCst) { break; }
+            wd.sync_reset_epoch(WATCHDOG_RESET_GEN.load(Ordering::SeqCst), Instant::now());
+            if !WATCHDOG_ARMED.load(Ordering::SeqCst) || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst) || !load_runner_prefs().auto_start_with_osmat {
+                wd.record_idle();
                 continue;
             }
             if is_managed_runner_alive().is_some() {
-                if healthy_since.elapsed() >= Duration::from_secs(60) {
-                    consecutive_restarts = 0;
-                }
-                idle_streak = idle_streak.saturating_add(1);
+                if wd.record_healthy(Instant::now(), true) { set_last_error(None); }
                 continue;
             }
-            idle_streak = 0;
+            wd.record_unmanaged_check();
             let port = configured_runner_port();
             let live_now = probe_local_runner_live(port, &osmat_runner_home_dir(), &legacy_agenthub_home_dir());
             if live_now.http_reachable || live_now.running_pid.is_some() {
-                if healthy_since.elapsed() >= Duration::from_secs(60) {
-                    consecutive_restarts = 0;
-                }
+                if wd.record_healthy(Instant::now(), false) { set_last_error(None); }
                 continue;
             }
-            if consecutive_restarts >= backoffs_ms.len() { continue; }
-            let wait_ms = backoffs_ms[consecutive_restarts];
-            consecutive_restarts += 1;
-            thread::sleep(Duration::from_millis(wait_ms));
+            let decision = wd.next_restart_decision(Instant::now(), WATCHDOG_RESET_GEN.load(Ordering::SeqCst));
+            if let Some(msg) = decision.cooldown_message { set_last_error(Some(msg.to_string())); }
+            thread::sleep(decision.delay);
             if APP_SHUTTING_DOWN.load(Ordering::SeqCst) || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst) { continue; }
+            if wd.sync_reset_epoch(WATCHDOG_RESET_GEN.load(Ordering::SeqCst), Instant::now()) { continue; }
             let live_after = probe_local_runner_live(port, &osmat_runner_home_dir(), &legacy_agenthub_home_dir());
-            if live_after.http_reachable || live_after.running_pid.is_some() { continue; }
+            if live_after.http_reachable || live_after.running_pid.is_some() {
+                if wd.record_healthy(Instant::now(), false) { set_last_error(None); }
+                continue;
+            }
+            let expected_self_gen = WATCHDOG_RESET_GEN.load(Ordering::SeqCst).wrapping_add(1);
             let res = start_osmat_runner(None);
-            if res.ok {
-                healthy_since = Instant::now();
+            let gen_after = WATCHDOG_RESET_GEN.load(Ordering::SeqCst);
+            if let Some(msg) = wd.record_restart_outcome(res.ok, Instant::now(), expected_self_gen, gen_after) {
+                set_last_error(Some(msg.to_string()));
             }
         }
     });
@@ -438,6 +430,7 @@ fn start_osmat_runner_locked(workspace_path: Option<String>) -> RunnerActionOutc
     if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
         return outcome;
     }
+    WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
     RUNNER_STOP_REQUESTED.store(false, Ordering::SeqCst);
 
     let current = get_osmat_runner_status();
@@ -610,6 +603,7 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
     if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
         return outcome;
     }
+    WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
     let _guard = runner_lock().lock().unwrap_or_else(|e| e.into_inner());
     if is_managed_runner_alive().is_some() {
         return RunnerActionOutcome {
@@ -710,6 +704,7 @@ pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {
 }
 
 pub fn restart_osmat_runner() -> RunnerActionOutcome {
+    WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
     let stop_res = stop_osmat_runner_interactive();
     if !stop_res.ok {
         return stop_res;

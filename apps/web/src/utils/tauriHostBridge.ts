@@ -255,6 +255,9 @@ export interface DesktopOsmatRunnerStatus {
   deviceId: string | null;
   deviceName: string | null;
   boundGateway: string | null;
+  remoteConnected?: boolean | null;
+  remoteTransport?: string | null;
+  remoteEndpoint?: string | null;
   configDir?: string;
   configSource?: 'osmat-home' | 'agenthub-legacy' | 'none';
   legacyMigrationAvailable?: boolean;
