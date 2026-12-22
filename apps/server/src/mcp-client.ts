@@ -8,14 +8,23 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 
+export type LocalMcpConfigSource = 'env' | 'home' | 'project';
+
+export interface LocalMcpLoadOptions {
+  configPath?: string;
+  osmatHomeDir?: string | null;
+  workspaceRoot?: string | null;
+}
+
 export interface LocalMcpServerConfig {
   name: string;
   transport: 'stdio' | 'http';
+  source?: LocalMcpConfigSource;
   disabled?: boolean;
   command?: string;
   args?: string[];
@@ -49,55 +58,123 @@ function toStringRecord(raw: unknown): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function resolveLocalMcpConfigPath(homeDirOverride?: string): string {
+export function resolveLocalMcpConfigPath(input?: string | LocalMcpLoadOptions): string {
+  const opts: LocalMcpLoadOptions = typeof input === 'string' ? { osmatHomeDir: input } : (input ?? {});
+  const explicitPath = opts.configPath?.trim();
+  if (explicitPath) return explicitPath;
   const envPath = (process.env.OSMAT_MCP_CONFIG ?? '').trim();
   if (envPath) return envPath;
-  return join(homeDirOverride?.trim() || resolveDefaultOsmatHomeDir(), 'mcp.json');
+  const wsRoot = opts.workspaceRoot?.trim();
+  if (wsRoot) {
+    const projectPath = join(wsRoot, '.Osmat', 'mcp.json');
+    if (existsSync(projectPath)) return projectPath;
+  }
+  const homeDir = opts.osmatHomeDir?.trim();
+  if (homeDir) return join(homeDir, 'mcp.json');
+  return join(resolveDefaultOsmatHomeDir(), 'mcp.json');
 }
 
-export function loadLocalMcpServers(configPathOverride?: string): LocalMcpServerConfig[] {
-  const filePath = configPathOverride ?? resolveLocalMcpConfigPath();
-  if (!existsSync(filePath)) return [];
+function readRawMcpServerEntries(filePath: string): Record<string, unknown> | null {
+  if (!filePath || !existsSync(filePath)) return null;
   try {
     const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw) as unknown;
-    if (!isPlainRecord(parsed)) return [];
-    const mapRaw = isPlainRecord(parsed.mcpServers) ? parsed.mcpServers : parsed;
-    const servers: LocalMcpServerConfig[] = [];
-    for (const [rawName, val] of Object.entries(mapRaw)) {
-      const name = rawName.trim();
-      if (!name || !isPlainRecord(val) || val.disabled === true || val.enabled === false) continue;
-      const command = typeof val.command === 'string' ? val.command.trim() : '';
-      const url = typeof val.url === 'string' ? val.url.trim() : '';
-      const timeoutMs =
-        typeof val.timeoutMs === 'number' && Number.isFinite(val.timeoutMs)
-          ? Math.max(2_000, Math.min(MAX_MCP_TIMEOUT_MS, Math.round(val.timeoutMs)))
-          : DEFAULT_MCP_TIMEOUT_MS;
-      if (command) {
-        const args = Array.isArray(val.args) ? val.args.filter((a): a is string => typeof a === 'string') : [];
-        servers.push({
-          name,
-          transport: 'stdio',
-          command,
-          args,
-          env: toStringRecord(val.env),
-          cwd: typeof val.cwd === 'string' && val.cwd.trim() ? val.cwd.trim() : undefined,
-          timeoutMs,
-        });
-      } else if (/^https?:\/\//i.test(url)) {
-        servers.push({
-          name,
-          transport: 'http',
-          url,
-          headers: toStringRecord(val.headers),
-          timeoutMs,
-        });
-      }
-    }
-    return servers;
+    if (!isPlainRecord(parsed)) return null;
+    return isPlainRecord(parsed.mcpServers) ? parsed.mcpServers : parsed;
   } catch {
-    return [];
+    return null;
   }
+}
+
+function parseSingleMcpServer(
+  name: string,
+  val: Record<string, unknown>,
+  source: LocalMcpConfigSource,
+): LocalMcpServerConfig | null {
+  const command = typeof val.command === 'string' ? val.command.trim() : '';
+  const url = typeof val.url === 'string' ? val.url.trim() : '';
+  const timeoutMs =
+    typeof val.timeoutMs === 'number' && Number.isFinite(val.timeoutMs)
+      ? Math.max(2_000, Math.min(MAX_MCP_TIMEOUT_MS, Math.round(val.timeoutMs)))
+      : DEFAULT_MCP_TIMEOUT_MS;
+  if (command) {
+    const args = Array.isArray(val.args) ? val.args.filter((a): a is string => typeof a === 'string') : [];
+    return {
+      name,
+      transport: 'stdio',
+      source,
+      command,
+      args,
+      env: toStringRecord(val.env),
+      cwd: typeof val.cwd === 'string' && val.cwd.trim() ? val.cwd.trim() : undefined,
+      timeoutMs,
+    };
+  }
+  if (/^https?:\/\//i.test(url)) {
+    return {
+      name,
+      transport: 'http',
+      source,
+      url,
+      headers: toStringRecord(val.headers),
+      timeoutMs,
+    };
+  }
+  return null;
+}
+
+function mergeMcpConfigLayer(
+  merged: Map<string, LocalMcpServerConfig>,
+  filePath: string,
+  source: LocalMcpConfigSource,
+): void {
+  const mapRaw = readRawMcpServerEntries(filePath);
+  if (!mapRaw) return;
+  for (const [rawName, val] of Object.entries(mapRaw)) {
+    const name = rawName.trim();
+    if (!name || !isPlainRecord(val)) continue;
+    if (val.disabled === true || val.enabled === false) {
+      merged.delete(name);
+      continue;
+    }
+    const parsed = parseSingleMcpServer(name, val, source);
+    if (parsed) merged.set(name, parsed);
+  }
+}
+
+export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): LocalMcpServerConfig[] {
+  const opts: LocalMcpLoadOptions = typeof input === 'string' ? { configPath: input } : (input ?? {});
+  const merged = new Map<string, LocalMcpServerConfig>();
+
+  const explicitPath = opts.configPath?.trim();
+  const envPath = (process.env.OSMAT_MCP_CONFIG ?? '').trim();
+  const homeDir = opts.osmatHomeDir?.trim();
+  let baseFile = '';
+  let baseSource: LocalMcpConfigSource = 'home';
+  if (explicitPath) {
+    baseFile = explicitPath;
+    baseSource = 'env';
+  } else if (envPath) {
+    baseFile = envPath;
+    baseSource = 'env';
+  } else if (homeDir) {
+    baseFile = join(homeDir, 'mcp.json');
+    baseSource = 'home';
+  } else {
+    baseFile = join(resolveDefaultOsmatHomeDir(), 'mcp.json');
+    baseSource = 'home';
+  }
+  if (baseFile) mergeMcpConfigLayer(merged, baseFile, baseSource);
+
+  const wsRoot = opts.workspaceRoot?.trim();
+  if (wsRoot) {
+    const projectFile = join(wsRoot, '.Osmat', 'mcp.json');
+    if (!baseFile || resolve(projectFile) !== resolve(baseFile)) {
+      mergeMcpConfigLayer(merged, projectFile, 'project');
+    }
+  }
+
+  return Array.from(merged.values());
 }
 
 function extractMcpTextContent(result: unknown): string {
@@ -291,10 +368,12 @@ async function invokeHttpMcp(
       return { ok: false, error: `HTTP ${res.status}: ${text.trim().slice(0, 300) || res.statusText}` };
     }
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+    const isNotification = payload.id === undefined;
     if (ct.includes('text/event-stream')) {
       const msgs = parseSseJsonRpcMessages(text);
       const target = msgs.find((m) => m.id === payload.id) ?? msgs[msgs.length - 1];
-      return target ? { ok: true, msg: target, sessionId: nextSessionId } : { ok: false, error: 'Empty SSE MCP response.' };
+      if (target) return { ok: true, msg: target, sessionId: nextSessionId };
+      return isNotification ? { ok: true, sessionId: nextSessionId } : { ok: false, error: 'Empty SSE MCP response.' };
     }
     if (!text.trim()) return { ok: true, sessionId: nextSessionId };
     const parsed = JSON.parse(text);
@@ -303,6 +382,7 @@ async function invokeHttpMcp(
       : { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server.' };
   };
 
+  let activeSessionId: string | undefined;
   try {
     const init = await postRpc({
       jsonrpc: '2.0',
@@ -310,8 +390,19 @@ async function invokeHttpMcp(
       method: 'initialize',
       params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'osmat', version: '2.6.8' } },
     });
+    if (init.sessionId) activeSessionId = init.sessionId;
     if (!init.ok) return { ok: false, error: init.error };
-    const call = await postRpc({ jsonrpc: '2.0', id: 2, method, params }, init.sessionId);
+    if (init.msg && isPlainRecord(init.msg.error)) {
+      return { ok: false, error: String(init.msg.error.message ?? JSON.stringify(init.msg.error)) };
+    }
+    const initialized = await postRpc(
+      { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+      activeSessionId,
+    );
+    if (initialized.sessionId) activeSessionId = initialized.sessionId;
+    if (!initialized.ok) return { ok: false, error: initialized.error };
+    const call = await postRpc({ jsonrpc: '2.0', id: 2, method, params }, activeSessionId);
+    if (call.sessionId) activeSessionId = call.sessionId;
     if (!call.ok) return { ok: false, error: call.error };
     if (call.msg && isPlainRecord(call.msg.error)) {
       return { ok: false, error: String(call.msg.error.message ?? JSON.stringify(call.msg.error)) };
@@ -321,6 +412,25 @@ async function invokeHttpMcp(
     return { ok: !isToolErr, result, ...(isToolErr ? { error: extractMcpTextContent(result) } : {}) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (activeSessionId) {
+      const teardownTimeoutMs = Math.min(timeoutMs, 3_000);
+      const teardownHeaders: Record<string, string> = {
+        ...(cfg.headers ?? {}),
+        'mcp-session-id': activeSessionId,
+      };
+      try {
+        const delRes = await fn(cfg.url!, {
+          method: 'DELETE',
+          headers: teardownHeaders,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(teardownTimeoutMs),
+        });
+        await delRes.body?.cancel().catch(() => undefined);
+      } catch {
+        /* best-effort bounded session teardown */
+      }
+    }
   }
 }
 
@@ -337,14 +447,21 @@ export async function invokeLocalMcpServer(
 
 export function buildLocalMcpToolsRuntime(options?: {
   configPath?: string;
+  osmatHomeDir?: string | null;
+  workspaceRoot?: string | null;
   servers?: LocalMcpServerConfig[];
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
 }): {
+  runtimeId: string;
   tools: WireToolSchema[];
   execute: (call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 } | null {
-  const servers = options?.servers ?? loadLocalMcpServers(options?.configPath);
+  const servers = options?.servers ?? loadLocalMcpServers({
+    configPath: options?.configPath,
+    osmatHomeDir: options?.osmatHomeDir,
+    workspaceRoot: options?.workspaceRoot,
+  });
   if (servers.length === 0) return null;
   const byName = new Map(servers.map((s) => [s.name, s]));
   const names = servers.map((s) => s.name);
@@ -356,7 +473,7 @@ export function buildLocalMcpToolsRuntime(options?: {
       inputSchema: {
         type: 'object',
         properties: {
-          server: { type: 'string', enum: names, description: 'Configured MCP server name from ~/.Osmat/mcp.json.' },
+          server: { type: 'string', enum: names, description: 'Configured MCP server name.' },
           action: { type: 'string', enum: ['list_tools', 'call_tool'], description: 'list_tools or call_tool (default call_tool).' },
           tool: { type: 'string', description: 'MCP tool name when action=call_tool.' },
           arguments: { type: 'object', description: 'JSON object arguments for the MCP tool.' },
@@ -388,7 +505,11 @@ export function buildLocalMcpToolsRuntime(options?: {
       return {
         ok: res.ok,
         isError: !res.ok,
-        content: JSON.stringify(res.ok ? { ok: true, server: cfg.name, transport: cfg.transport, tools: compact } : { ok: false, server: cfg.name, error: res.error }).slice(0, 16_000),
+        content: JSON.stringify(
+          res.ok
+            ? { ok: true, server: cfg.name, ...(cfg.source ? { source: cfg.source } : {}), transport: cfg.transport, tools: compact }
+            : { ok: false, server: cfg.name, ...(cfg.source ? { source: cfg.source } : {}), error: res.error },
+        ).slice(0, 16_000),
       };
     }
     const toolName = typeof call.input.tool === 'string' ? call.input.tool.trim() : '';
@@ -404,5 +525,5 @@ export function buildLocalMcpToolsRuntime(options?: {
     };
   };
 
-  return { tools, execute };
+  return { runtimeId: 'local_mcp', tools, execute };
 }

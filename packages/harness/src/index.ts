@@ -149,3 +149,8 @@ export {
   seedPriorMessages,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+
+export {
+  initializeLoopToolSurface,
+  type ExtraToolSurfaceCollision,
+} from './agent-loop-turn-helpers.js';

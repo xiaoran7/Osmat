@@ -6,7 +6,8 @@
  * - Composes cleanly alongside Magpie MCP tools via `composeExtraToolRuntimes`.
  * Author: Tanner
  */
-import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, WireToolSchema } from '@osmat/protocol';
+import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, HarnessDecision, WireToolSchema } from '@osmat/protocol';
+import { initializeLoopToolSurface } from '@osmat/harness';
 import { DovetRelayClient, DovetRelayError, describeFetchError } from '@osmat/plugins';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
@@ -18,33 +19,108 @@ export type ExtraToolExecutor = (call: {
 }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 
 export interface ExtraToolRuntime {
+  runtimeId?: string;
   tools: WireToolSchema[];
   execute: ExtraToolExecutor;
 }
 
+export interface ExtraToolCollision {
+  originalName: string;
+  exposedName: string;
+  runtimeIndex: number;
+  runtimeId: string;
+  firstRuntimeIndex: number;
+  firstRuntimeId: string;
+}
+
+function sanitizeRuntimeScope(raw: string | undefined, runtimeIndex: number): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || `rt${runtimeIndex + 1}`;
+}
+
 export function composeExtraToolRuntimes(
   runtimes: Array<ExtraToolRuntime | null | undefined>,
-): { extraTools?: WireToolSchema[]; extraToolExecutor?: ExtraToolExecutor } {
+): {
+  extraTools?: WireToolSchema[];
+  extraToolExecutor?: ExtraToolExecutor;
+  collisions: ExtraToolCollision[];
+} {
   const active = runtimes.filter((r): r is ExtraToolRuntime => Boolean(r && r.tools.length > 0));
-  if (active.length === 0) return {};
+  if (active.length === 0) return { collisions: [] };
+
   const extraTools: WireToolSchema[] = [];
-  const seen = new Set<string>();
-  for (const rt of active) {
+  const collisions: ExtraToolCollision[] = [];
+  const ownerByExposedName = new Map<string, { originalName: string; execute: ExtraToolExecutor }>();
+  const firstOwnerByOriginal = new Map<string, { runtimeIndex: number; runtimeId: string }>();
+
+  for (let runtimeIndex = 0; runtimeIndex < active.length; runtimeIndex += 1) {
+    const rt = active[runtimeIndex]!;
+    const runtimeId = sanitizeRuntimeScope(rt.runtimeId, runtimeIndex);
     for (const tool of rt.tools) {
-      if (!seen.has(tool.name)) {
-        seen.add(tool.name);
-        extraTools.push(tool);
+      let exposedName = tool.name;
+      if (ownerByExposedName.has(exposedName)) {
+        const first = firstOwnerByOriginal.get(tool.name) ?? { runtimeIndex: 0, runtimeId: 'rt1' };
+        let candidate = `${tool.name}__${runtimeId}`;
+        let suffix = 2;
+        while (ownerByExposedName.has(candidate)) {
+          candidate = `${tool.name}__${runtimeId}_${suffix}`;
+          suffix += 1;
+        }
+        exposedName = candidate;
+        collisions.push({
+          originalName: tool.name,
+          exposedName,
+          runtimeIndex,
+          runtimeId,
+          firstRuntimeIndex: first.runtimeIndex,
+          firstRuntimeId: first.runtimeId,
+        });
+      } else {
+        firstOwnerByOriginal.set(tool.name, { runtimeIndex, runtimeId });
       }
+      ownerByExposedName.set(exposedName, { originalName: tool.name, execute: rt.execute });
+      extraTools.push(exposedName === tool.name ? tool : { ...tool, name: exposedName });
     }
   }
+
   const extraToolExecutor: ExtraToolExecutor = async (call) => {
-    for (const rt of active) {
-      const res = await rt.execute(call);
-      if (res !== null) return res;
-    }
-    return null;
+    const binding = ownerByExposedName.get(call.name);
+    if (!binding) return null;
+    return binding.execute(
+      binding.originalName === call.name ? call : { ...call, name: binding.originalName },
+    );
   };
-  return { extraTools, extraToolExecutor };
+  return { extraTools, extraToolExecutor, collisions };
+}
+
+export function pruneSessionAllowedTools(params: {
+  allowedTools: readonly string[] | undefined;
+  tieredTools: boolean;
+  extraTools?: WireToolSchema[];
+  extraToolExecutor?: ExtraToolExecutor;
+  decision: HarnessDecision;
+  adbDevicesCount?: number;
+}): { pruned: string[]; changed: boolean } {
+  const current = params.allowedTools;
+  if (!current || current.length === 0) return { pruned: [], changed: false };
+  const planned = initializeLoopToolSurface({
+    options: {
+      tieredTools: params.tieredTools,
+      extraTools: params.extraTools,
+      extraToolExecutor: params.extraToolExecutor,
+    },
+    decision: params.decision,
+    surface: params.decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop',
+    adbConnected: (params.adbDevicesCount ?? 0) > 0,
+    subagentDepth: 0,
+    readonlySubagent: false,
+  });
+  const available = new Set([...planned.activeTools, ...planned.deferredToolPool].map((t) => t.name));
+  const pruned = current.filter((name) => available.has(name));
+  return { pruned, changed: pruned.length !== current.length };
 }
 
 export function buildDovetAgentToolsRuntime(params: {

@@ -34,7 +34,7 @@ import {
 } from './production-executors.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
-import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-agent-tools.js';
+import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes, pruneSessionAllowedTools } from './dovet-agent-tools.js';
 import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { maskSecretKey } from './product-store.js';
@@ -637,8 +637,9 @@ export async function handleProductRuntimeRoute(
       });
       const crossDeviceRuntime = buildCrossDeviceAgentToolsRuntime(options.crossDeviceBridge);
       const localMcpRuntime = buildLocalMcpToolsRuntime({
-        fetchImpl: options.fetchImpl,
-        signal: runCtrl.abortController.signal,
+        osmatHomeDir: productStore.osmatHome?.rootDir ?? productStore.dataDir,
+        workspaceRoot: effectiveWorkspace.rootDir,
+        fetchImpl: options.fetchImpl, signal: runCtrl.abortController.signal,
       });
       const bgProcessRuntime = buildBgProcessToolsRuntime({
         workspaceRoot: effectiveWorkspace.rootDir,
@@ -654,6 +655,14 @@ export async function handleProductRuntimeRoute(
       ]);
 
       const useTieredTools = body.tieredTools !== false;
+      const allowedCheck = pruneSessionAllowedTools({
+        allowedTools: session.allowedTools, tieredTools: useTieredTools, extraTools: composedExtras.extraTools,
+        extraToolExecutor: composedExtras.extraToolExecutor, decision, adbDevicesCount: hostCapabilities.adbDevicesCount,
+      });
+      if (allowedCheck.changed) {
+        productStore.updateSession(session.sessionId, { allowedTools: allowedCheck.pruned });
+        session.allowedTools = allowedCheck.pruned;
+      }
       const priorCount = session.entries.length;
       const effectivePermissionPolicy: PermissionPolicy =
         permissionPolicy ??

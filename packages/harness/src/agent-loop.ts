@@ -113,7 +113,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const adbConnected = (options.hostCapabilities?.adbDevicesCount ?? 0) > 0;
   const readonlySubagent = subagentDepth > 0 && options.readonlySubagent === true;
 
-  const { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor } =
+  const { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, extraToolAliases, hasCatchAllExtraExecutor } =
     initializeLoopToolSurface({ options, decision, surface, adbConnected, subagentDepth, readonlySubagent });
 
   const currentToolNames = (): string[] => activeTools.map((t) => t.name);
@@ -627,8 +627,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolExchange(call, st, subOutcome.content, !subOutcome.ok);
         emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
       } else if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
+        const originalExtraName = extraToolAliases.get(call.name);
+        const executor = originalExtraName
+          ? (c: WireToolCall) => options.extraToolExecutor!({ ...c, name: originalExtraName })
+          : options.extraToolExecutor;
         const ranExtra = await executeExtraToolSafely({
-          call, executor: options.extraToolExecutor,
+          call, executor,
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });

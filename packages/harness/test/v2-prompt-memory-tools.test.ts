@@ -25,6 +25,7 @@ import {
   dispatchExtendedProductionTool,
   formatHashlines,
   globToRegExp,
+  initializeLoopToolSurface,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
   runCompressionCommitFence,
@@ -577,5 +578,81 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     });
     expect(isoBlocked?.toolStatus).toBe('blocked');
     expect(isoBlocked?.isError).toBe(true);
+  });
+
+  it('disambiguates extra tools colliding with built-in names, routes back to extraToolExecutor, and preserves tool ordering across tool_search', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('inspect workspace and custom tools', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createV2Workspace({ 'notes.txt': 'workspace-file-content\n' });
+
+    const extraTools = [
+      { name: 'read_file', description: 'Custom external read_file provider', inputSchema: { type: 'object', properties: { key: { type: 'string' } } } },
+      { name: 'local_mcp', description: 'Invoke configured MCP server', inputSchema: { type: 'object', properties: { server: { type: 'string' } } } },
+    ];
+
+    const surface = initializeLoopToolSurface({
+      options: { tieredTools: true, extraTools, extraToolExecutor: async () => null },
+      decision,
+      surface: 'desktop',
+      adbConnected: false,
+      subagentDepth: 0,
+      readonlySubagent: false,
+    });
+    expect(surface.extraToolCollisions).toEqual([
+      { originalName: 'read_file', exposedName: 'extra__read_file', reason: 'builtin_collision' },
+    ]);
+    expect(surface.extraToolAliases.get('extra__read_file')).toBe('read_file');
+    expect(surface.deferredToolPool.map((t) => t.name).slice(-2)).toEqual(['extra__read_file', 'local_mcp']);
+    const initialActiveOrder = surface.activeTools.map((t) => t.name);
+
+    const extraCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
+    const observedToolOrders: string[][] = [];
+    const { streamTurn } = createScriptedStream([
+      (req) => {
+        observedToolOrders.push(req.tools.map((t) => t.name));
+        return { toolCalls: [makeCall('ts1', 'tool_search', { query: 'read_file' })] };
+      },
+      (req) => {
+        observedToolOrders.push(req.tools.map((t) => t.name));
+        return {
+          toolCalls: [
+            makeCall('builtin1', 'read_file', { path: 'notes.txt' }),
+            makeCall('extra1', 'extra__read_file', { key: 'doc-42' }),
+          ],
+        };
+      },
+      (req) => {
+        const results = req.messages.filter((m) => m.role === 'tool_result');
+        expect(results[1]?.content).toContain('workspace-file-content');
+        expect(results[2]?.content).toContain('extra-read-ok:doc-42');
+        return { text: 'Disambiguated extra tool and built-in read_file both succeeded.' };
+      },
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Search and invoke both built-in read_file and extra read_file',
+      sessionId: 'sess-collision-disambig',
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      tieredTools: true,
+      extraTools,
+      extraToolExecutor: async (call) => {
+        extraCalls.push(call);
+        if (call.name === 'read_file') return { ok: true, content: `extra-read-ok:${String(call.input.key ?? '')}` };
+        return null;
+      },
+      streamTurn,
+      workspace,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(extraCalls.map((c) => ({ name: c.name, input: c.input }))).toEqual([{ name: 'read_file', input: { key: 'doc-42' } }]);
+    const expectedActivated = surface.deferredToolPool
+      .filter((t) => t.name.toLowerCase().includes('read_file') || t.description.toLowerCase().includes('read_file'))
+      .map((t) => t.name);
+    expect(expectedActivated).toContain('extra__read_file');
+    expect(observedToolOrders[0]).toEqual(initialActiveOrder);
+    expect(observedToolOrders[1]).toEqual([...initialActiveOrder, ...expectedActivated]);
   });
 });

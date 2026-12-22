@@ -201,8 +201,14 @@ export function evaluatePostTurnCompletionGuards(params: {
   return false;
 }
 
+export interface ExtraToolSurfaceCollision {
+  originalName: string;
+  exposedName: string;
+  reason: 'builtin_collision' | 'duplicate_extra';
+}
+
 export function initializeLoopToolSurface(params: {
-  options: LiveAgentLoopOptions;
+  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
@@ -213,6 +219,8 @@ export function initializeLoopToolSurface(params: {
   deferredToolPool: WireToolSchema[];
   toolSchemaMap: Map<string, WireToolSchema>;
   extraToolNames: Set<string>;
+  extraToolAliases: Map<string, string>;
+  extraToolCollisions: ExtraToolSurfaceCollision[];
   hasCatchAllExtraExecutor: boolean;
 } {
   const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
@@ -229,13 +237,37 @@ export function initializeLoopToolSurface(params: {
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => !baseTools.some((bt) => bt.name === s.name),
   );
-  const builtInNames = new Set([...baseTools, ...deferredToolPool].map(tool => tool.name));
-  const extraFiltered = options.extraTools?.length && !readonlySubagent
-    ? options.extraTools.filter(tool => !builtInNames.has(tool.name))
-    : [];
+  const builtInNames = new Set([...baseTools, ...deferredToolPool].map((tool) => tool.name));
+  builtInNames.add('tool_search');
+  const usedNames = new Set<string>(builtInNames);
+  const extraResolved: WireToolSchema[] = [];
+  const extraToolAliases = new Map<string, string>();
+  const extraToolCollisions: ExtraToolSurfaceCollision[] = [];
+  if (options.extraTools?.length && !readonlySubagent) {
+    for (const tool of options.extraTools) {
+      if (!usedNames.has(tool.name)) {
+        usedNames.add(tool.name);
+        extraResolved.push(tool);
+        continue;
+      }
+      const reason: ExtraToolSurfaceCollision['reason'] = builtInNames.has(tool.name)
+        ? 'builtin_collision'
+        : 'duplicate_extra';
+      let exposedName = `extra__${tool.name}`;
+      let suffix = 2;
+      while (usedNames.has(exposedName)) {
+        exposedName = `extra__${tool.name}__${suffix}`;
+        suffix += 1;
+      }
+      usedNames.add(exposedName);
+      extraToolAliases.set(exposedName, tool.name);
+      extraToolCollisions.push({ originalName: tool.name, exposedName, reason });
+      extraResolved.push({ ...tool, name: exposedName });
+    }
+  }
   const activeTools: WireToolSchema[] = [...baseTools];
-  if (tiered && decision.resolvedMode === 'pi-sovereign') deferredToolPool.push(...extraFiltered);
-  else activeTools.push(...extraFiltered);
+  if (tiered && decision.resolvedMode === 'pi-sovereign') deferredToolPool.push(...extraResolved);
+  else activeTools.push(...extraResolved);
   if (deferredToolPool.length > 0 && !activeTools.some((t) => t.name === 'tool_search')) {
     activeTools.push(buildToolSearchSchema());
   }
@@ -263,9 +295,17 @@ export function initializeLoopToolSurface(params: {
       } catch { /* A truncated result cannot establish which tools were found. */ }
     }
   }
-  const extraToolNames = new Set(extraFiltered.map(t => t.name));
+  const extraToolNames = new Set(extraResolved.map(t => t.name));
   const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !readonlySubagent);
-  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor };
+  return {
+    activeTools,
+    deferredToolPool,
+    toolSchemaMap,
+    extraToolNames,
+    extraToolAliases,
+    extraToolCollisions,
+    hasCatchAllExtraExecutor,
+  };
 }
 
 export function executeProgressiveToolSearch(params: {

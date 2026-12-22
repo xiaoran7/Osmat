@@ -31,6 +31,7 @@ import { NodeWorkspaceOperations } from './workspace-ops.js';
 export interface OsmatAcpServerOptions {
   apiBaseUrl?: string;
   apiKey?: string;
+  osmatHomeDir?: string;
   streamTurn?: WireStreamFn;
 }
 
@@ -170,7 +171,9 @@ export class OsmatAcpServer {
     this.apiKey = (options.apiKey || this.diyProfile.liveApiKey || process.env.MAGPIE_API_KEY || '').trim();
     this.hasCustomStreamer = typeof options.streamTurn === 'function';
     this.streamTurn = options.streamTurn ?? createMultiProtocolWireStreamer();
-    this.protectedDataDir = resolveDefaultOsmatHomeDir();
+    this.protectedDataDir = options.osmatHomeDir?.trim()
+      ? resolve(options.osmatHomeDir.trim())
+      : resolveDefaultOsmatHomeDir();
   }
 
   private resolveWorkspace(cwd: string): NodeWorkspaceOperations {
@@ -485,7 +488,11 @@ export class OsmatAcpServer {
 
       const priorCount = session.entries.length;
       const acpExtras = composeExtraToolRuntimes([
-        buildLocalMcpToolsRuntime({ signal: abort.signal }),
+        buildLocalMcpToolsRuntime({
+          osmatHomeDir: this.protectedDataDir,
+          workspaceRoot: workspace.rootDir,
+          signal: abort.signal,
+        }),
         buildBgProcessToolsRuntime({ workspaceRoot: workspace.rootDir }),
       ]);
       const loopRes = await runAdaptiveAgentLoop({
