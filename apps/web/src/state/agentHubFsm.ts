@@ -230,16 +230,22 @@ export function remoteUserKey(item: RemoteTranscriptItem): string {
 }
 
 function promptWithReceipt(item: OptimisticRemotePrompt, receipt: NonNullable<RemoteCommandRecord['receipt']>): OptimisticRemotePrompt {
-  if (receipt.status === 'accepted') {
+  const status = receipt.status.trim().toLowerCase();
+  if (status === 'accepted' || status === 'running' || status === 'succeeded') {
     const turnId = receipt.result?.turn?.id ?? item.turnId;
-    return item.status === 'sent' && item.turnId === turnId ? item : {
-      ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: undefined,
+    const nextRetry = status === 'running' ? item.retryCommand : undefined;
+    return item.status === 'sent' && item.turnId === turnId && !item.errorCode && item.retryCommand === nextRetry ? item : {
+      ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: nextRetry,
     };
   }
-  if (!['failed', 'rejected', 'indeterminate'].includes(receipt.status)) return item;
-  const errorCode = receipt.status === 'indeterminate' ? 'indeterminate' : receipt.code ?? undefined;
-  if (item.status === 'failed' && item.errorCode === errorCode) return item;
-  return { ...item, status: 'failed', errorCode, retryCommand: undefined,
+  if (!['failed', 'rejected', 'indeterminate'].includes(status)) return item;
+  // Stale receipts from an earlier interrupted attempt must never overwrite a prompt already bound to a turn.
+  if (item.status === 'sent' && Boolean(item.turnId)) return item;
+  const isIndeterminate = status === 'indeterminate';
+  const errorCode = isIndeterminate ? 'indeterminate' : receipt.code ?? undefined;
+  const nextRetry = isIndeterminate ? item.retryCommand : undefined;
+  if (item.status === 'failed' && item.errorCode === errorCode && item.retryCommand === nextRetry) return item;
+  return { ...item, status: 'failed', errorCode, retryCommand: nextRetry,
     errorMessage: formatRemoteErrorCode(errorCode, '远端工作站拒绝了消息') };
 }
 
@@ -247,7 +253,11 @@ export function applyPromptReceipt(
   prompts: OptimisticRemotePrompt[], runnerId: string, receipt: RemoteEvent['payload']['receipt'],
 ): OptimisticRemotePrompt[] {
   if (!receipt?.client_cmd_id) return prompts;
-  const target = prompts.find(item => item.runnerId === runnerId && item.clientCmdId === receipt.client_cmd_id);
+  const receiptHubId = receipt.result?.binding?.hub_session_id;
+  const target = prompts.find(item =>
+    item.runnerId === runnerId &&
+    item.clientCmdId === receipt.client_cmd_id &&
+    (!receiptHubId || item.hubSessionId === receiptHubId));
   if (!target) return prompts;
   const updated = promptWithReceipt(target, receipt);
   return updated === target ? prompts : prompts.map(item => item === target ? updated : item);

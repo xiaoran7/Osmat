@@ -53,6 +53,7 @@ import {
   stabilizeSessions,
 } from '../src/state/agentHubDiff';
 import { writeCachedAgentHubSnapshot } from '../src/state/agentHubFsm';
+import { executeUnknownOutcomeRetry, resolveRemoteCommandRetryStatus } from '../src/lib/remoteCommandRetry';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -690,5 +691,68 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
     expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+  });
+
+  it('locks rapid double-click Retry in flight, transitions to sending immediately, and fires at most one request', async () => {
+    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '双击重试' } };
+    const failedPrompt = {
+      id: 'opt_dbl',
+      runnerId: 'pc',
+      hubSessionId: 'hub_dbl',
+      text: '双击重试',
+      clientCmdId: 'cmd_dbl_1',
+      createdAt: 1,
+      status: 'failed' as const,
+      errorCode: 'indeterminate',
+      retryCommand,
+    };
+    let prompts = [failedPrompt];
+    const inFlightIds = new Set<string>();
+    let resolveDetail!: (value: { ok: boolean; status: number; data: { commands: [] } }) => void;
+    let detailCalls = 0;
+    let dispatchCalls = 0;
+
+    const firstAttempt = executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      inFlightIds,
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => {
+        detailCalls += 1;
+        return new Promise((resolve) => { resolveDetail = resolve; });
+      },
+      dispatchCommand: async () => {
+        dispatchCalls += 1;
+        return { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn_dbl' } } } } };
+      },
+    });
+
+    // Immediately marked as sending before network call resolves
+    expect(prompts[0]?.status).toBe('sending');
+    expect(inFlightIds.has('opt_dbl')).toBe(true);
+
+    // Rapid second tap while in flight is ignored
+    const secondAttempt = await executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      inFlightIds,
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => { detailCalls += 1; return { ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }; },
+      dispatchCommand: async () => { dispatchCalls += 1; return { ok: true, status: 200, data: null }; },
+    });
+    expect(secondAttempt).toBe('locked');
+    expect(detailCalls).toBe(1);
+    expect(dispatchCalls).toBe(0);
+
+    resolveDetail({ ok: true, status: 200, data: { commands: [] } });
+    expect(await firstAttempt).toBe('resent_ok');
+    expect(detailCalls).toBe(1);
+    expect(dispatchCalls).toBe(1);
+    expect(inFlightIds.has('opt_dbl')).toBe(false);
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_dbl' });
+    expect(resolveRemoteCommandRetryStatus(null, 'cmd_dbl_1', 'hub_dbl')).toEqual({
+      action: 'resend',
+      reason: 'detail_unavailable',
+    });
   });
 });

@@ -17,6 +17,7 @@ import {
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
 import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
+import { executeUnknownOutcomeRetry, isUnknownOutcomeError } from '../lib/remoteCommandRetry';
 import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -114,6 +115,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [cmdBusy, setCmdBusy] = useState<boolean>(false);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const cmdBusyCountRef = useRef<number>(0);
+  const retryingPromptIdsRef = useRef<Set<string>>(new Set());
 
   const beginCmdBusy = useCallback(() => {
     cmdBusyCountRef.current += 1;
@@ -174,6 +176,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         };
         const hostGeneration = runner.hostGeneration;
         const firstId = supportsAtomicInitialPrompt ? launchCmdId : makeClientCmdId();
+        const initialPromptCommand = !supportsAtomicInitialPrompt && firstPrompt
+          ? { action: 'send_prompt', acquire_control: true, ...firstPrompt } : command;
         const open = () => {
           if (navEpoch !== navigationEpochRef.current) return;
           const custom = Boolean(cleanModel && explicitAgent &&
@@ -188,6 +192,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
             id: `opt_${firstId}`, runnerId: runner.id, hubSessionId: newHubId,
             text: cleanPrompt, rawText: cleanPrompt, clientCmdId: firstId, createdAt: Date.now(),
             status: 'sending', acquireControl: true,
+            retryCommand: { hostGeneration, command: initialPromptCommand },
             model: cleanModel, effort: cleanEffort, permissionMode: cleanPerm, attachments,
             ...(supportsAtomicInitialPrompt ? { launch: { workspacePath, label, agentType: explicitAgent } } : {}),
           }]);
@@ -199,7 +204,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         }
         const openedEpoch = navigationEpochRef.current;
         const created = await dispatchRemoteCommand(runner.id, newHubId, hostGeneration, command, launchCmdId);
-        succeeded = created.ok || created.errorCode === 'command_outcome_unknown';
+        succeeded = created.ok || isUnknownOutcomeError(created.errorCode);
         if (!openedEarly && !succeeded) {
           triggerTactileFeedback('reject');
           onToastRef.current(created.errorMessage ?? '远端新建会话失败');
@@ -211,13 +216,20 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         }
         if (firstPrompt) {
           const separate = !supportsAtomicInitialPrompt && created.ok;
-          const promptCommand = separate ? { action: 'send_prompt', acquire_control: true, ...firstPrompt } : command;
+          const promptCommand = separate ? initialPromptCommand : command;
           const result = separate
             ? await dispatchRemoteCommand(runner.id, newHubId, hostGeneration, promptCommand, firstId) : created;
           setOptimisticPrompts(prev => prev.map(item => {
             if (item.clientCmdId !== firstId || item.status !== 'sending') return item;
-            if (result.ok) return { ...item, status: 'sent', turnId: result.data?.receipt?.result?.turn?.id };
-            const retryCommand = result.errorCode === 'command_outcome_unknown' && (separate || supportsAtomicInitialPrompt)
+            if (result.ok) {
+              return {
+                ...item,
+                status: 'sent',
+                turnId: result.data?.receipt?.result?.turn?.id ?? item.turnId,
+                retryCommand: result.status === 202 ? item.retryCommand : undefined,
+              };
+            }
+            const retryCommand = isUnknownOutcomeError(result.errorCode) && (separate || supportsAtomicInitialPrompt)
               ? { hostGeneration, command: promptCommand } : undefined;
             return { ...item, status: 'failed', errorCode: result.errorCode, errorMessage: result.errorMessage, retryCommand };
           }));
@@ -481,6 +493,17 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const hubSessionId = target.hubSessionId;
       const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
       const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
+      const command = {
+        action: 'send_prompt',
+        text,
+        acquire_control: acquireControl,
+        ...(opts.expectedTurnId ? { expected_turn_id: opts.expectedTurnId } : {
+          permission_mode: remotePermissionSettings(opts.permissionMode).permission_mode,
+          ...(opts.model ? { model: opts.model } : {}),
+          ...(effort ? { effort } : {}),
+        }),
+        ...(hasAttachments ? { attachments: opts.attachments } : {}),
+      };
       rememberSentImages(runnerId, hubSessionId, clientCmdId, opts.attachments);
       setOptimisticPrompts((prev) => [
         ...retainUnreconciled(prev),
@@ -493,6 +516,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           clientCmdId,
           createdAt: Date.now(),
           status: 'sending',
+          retryCommand: { hostGeneration: hostGen, command },
           acquireControl,
           expectedTurnId: opts.expectedTurnId,
           priorUserKeys: selected ? new Set(canonicalItems.filter(item => item.kind === 'user')
@@ -509,23 +533,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       triggerTactileFeedback('tick');
       beginCmdBusy();
       try {
-        const command = {
-          action: 'send_prompt',
-          text,
-          acquire_control: acquireControl,
-          ...(opts.expectedTurnId ? { expected_turn_id: opts.expectedTurnId } : {
-            permission_mode: remotePermissionSettings(opts.permissionMode).permission_mode,
-            ...(opts.model ? { model: opts.model } : {}),
-            ...(effort ? { effort } : {}),
-          }),
-          ...(hasAttachments ? { attachments: opts.attachments } : {}),
-        };
         const res = await dispatchRemoteCommand(runnerId, hubSessionId, hostGen, command, clientCmdId);
         if (res.ok) {
           triggerTactileFeedback('confirm');
           const turnId = res.data?.receipt?.result?.turn?.id;
           setOptimisticPrompts(prev => prev.map(item => item.id === optId && item.status === 'sending'
-            ? { ...item, status: 'sent', turnId } : item));
+            ? { ...item, status: 'sent', turnId: turnId ?? item.turnId, retryCommand: res.status === 202 ? item.retryCommand : undefined } : item));
           if (acquireControl && res.status !== 202) {
             if (selected) setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
             setSessions((prev) =>
@@ -544,10 +557,10 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         triggerTactileFeedback('reject');
         setOptimisticPrompts((prev) =>
           prev.map((it) => (it.id === optId && it.status === 'sending' ? { ...it, status: 'failed', errorMessage: errMsg,
-            errorCode: res.errorCode, retryCommand: res.errorCode === 'command_outcome_unknown'
+            errorCode: res.errorCode, retryCommand: isUnknownOutcomeError(res.errorCode)
               ? { hostGeneration: hostGen, command } : undefined } : it)),
         );
-        if (res.errorCode === 'command_outcome_unknown') void refreshActiveHistory(true, { background: true });
+        if (isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
         if (selected) setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: target.controlConnected }));
         onToastRef.current(errMsg);
         return false;
@@ -567,43 +580,54 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
   const retryOptimisticPrompt = useCallback(
     async (optimisticId: string) => {
+      if (retryingPromptIdsRef.current.has(optimisticId)) return false;
       const found = optimisticPrompts.find((it) => it.id === optimisticId);
       if (!found || found.status !== 'failed' || found.hubSessionId !== activeSession?.hubSessionId ||
           found.runnerId !== activeSession.runnerId) return false;
-      if (found.errorCode === 'command_outcome_unknown' && found.retryCommand && found.clientCmdId) {
-        const { hostGeneration, command } = found.retryCommand;
+      if (isUnknownOutcomeError(found.errorCode) && found.clientCmdId) {
         beginCmdBusy();
         try {
-          const result = await dispatchRemoteCommand(found.runnerId, found.hubSessionId, hostGeneration, command, found.clientCmdId);
-          setOptimisticPrompts(prev => prev.map(item => item.id === found.id ? {
-            ...item, status: result.ok ? 'sent' : 'failed', turnId: result.data?.receipt?.result?.turn?.id,
-            errorCode: result.errorCode, errorMessage: result.errorMessage,
-          } : item));
-          await refreshActiveHistory(true);
-          return result.ok;
+          const outcome = await executeUnknownOutcomeRetry({
+            prompt: found,
+            inFlightIds: retryingPromptIdsRef.current,
+            setOptimisticPrompts,
+            refreshActiveHistory,
+            onHaptic: triggerTactileFeedback,
+          });
+          if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
+          if (outcome === 'resent_failed' || outcome === 'locked') return false;
         } finally {
           endCmdBusy();
         }
       }
-      if (found.launch && !activeSession.providerSessionId) {
-        const runner = runners.find((item) => item.id === found.runnerId && item.online);
-        if (!runner) return false;
-        const hubId = await launchWorkspaceSession(runner, found.launch.workspacePath, found.launch.label, {
-          agentType: found.launch.agentType, initialPrompt: found.rawText, model: found.model,
-          effort: found.effort, permissionMode: found.permissionMode, attachments: found.attachments,
+      retryingPromptIdsRef.current.add(optimisticId);
+      try {
+        if (found.launch && !activeSession.providerSessionId) {
+          const runner = runners.find((item) => item.id === found.runnerId && item.online);
+          if (!runner) return false;
+          setOptimisticPrompts(prev => prev.map(item => item.id === found.id && item.status === 'failed'
+            ? { ...item, status: 'sending', errorMessage: undefined } : item));
+          const hubId = await launchWorkspaceSession(runner, found.launch.workspacePath, found.launch.label, {
+            agentType: found.launch.agentType, initialPrompt: found.rawText, model: found.model,
+            effort: found.effort, permissionMode: found.permissionMode, attachments: found.attachments,
+          });
+          if (hubId) dismissOptimisticPrompt(optimisticId);
+          else setOptimisticPrompts(prev => prev.map(item => item.id === found.id && item.status === 'sending'
+            ? { ...item, status: 'failed', errorCode: found.errorCode, errorMessage: found.errorMessage } : item));
+          return Boolean(hubId);
+        }
+        dismissOptimisticPrompt(optimisticId);
+        return sendOptimisticPrompt(found.rawText ?? found.text, {
+          acquireControl: found.acquireControl ?? true,
+          expectedTurnId: found.expectedTurnId,
+          ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
+          ...(found.model ? { model: found.model } : {}),
+          ...(found.effort ? { effort: found.effort } : {}),
+          ...(found.attachments && found.attachments.length > 0 ? { attachments: found.attachments } : {}),
         });
-        if (hubId) dismissOptimisticPrompt(optimisticId);
-        return Boolean(hubId);
+      } finally {
+        retryingPromptIdsRef.current.delete(optimisticId);
       }
-      dismissOptimisticPrompt(optimisticId);
-      return sendOptimisticPrompt(found.rawText ?? found.text, {
-        acquireControl: found.acquireControl ?? true,
-        expectedTurnId: found.expectedTurnId,
-        ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
-        ...(found.model ? { model: found.model } : {}),
-        ...(found.effort ? { effort: found.effort } : {}),
-        ...(found.attachments && found.attachments.length > 0 ? { attachments: found.attachments } : {}),
-      });
     },
     [activeSession, beginCmdBusy, dismissOptimisticPrompt, endCmdBusy, launchWorkspaceSession, optimisticPrompts,
       refreshActiveHistory, runners, sendOptimisticPrompt, setOptimisticPrompts],

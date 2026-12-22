@@ -1,11 +1,13 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { I18nProvider } from '../src/i18n/messages';
 import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
 import { firstPromptTitle } from '../src/lib/codexTranscript';
+import { executeUnknownOutcomeRetry, isUnknownOutcomeError, resolveRemoteCommandRetryStatus } from '../src/lib/remoteCommandRetry';
 import { collectTurnRetries, reconnectLabel } from '../src/lib/remoteTurnRetry';
+import { applyPromptReceipt, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { promptTitleFromEvents } from '../src/state/remoteSessionTitles';
 
@@ -82,5 +84,131 @@ describe('First prompt titles', () => {
     expect(promptTitleFromEvents([frame(2, 'item/completed', { item: { type: 'userMessage', content: [{ text }] } })])).toBe(title);
     expect(firstPromptTitle('[附件 secret.jpg: image/jpeg')).toBe('');
     expect(firstPromptTitle('请帮我优化图库滚动。还有别的事情')).toBe('优化图库滚动');
+  });
+});
+
+describe('Remote v3 command status check before retry', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves retryCommand and clientCmdId on indeterminate receipt and ignores stale receipts on turn-bound prompts', () => {
+    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '继续执行' } };
+    const sending: OptimisticRemotePrompt = {
+      id: 'opt_1', runnerId: 'pc', hubSessionId: 'hub', text: '继续执行',
+      clientCmdId: 'cmd_ind_1', createdAt: 1, status: 'sending', retryCommand,
+    };
+    const indeterminate = applyPromptReceipt([sending], 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'indeterminate', code: 'host_lost',
+    });
+    expect(indeterminate[0]).toMatchObject({
+      status: 'failed',
+      errorCode: 'indeterminate',
+      clientCmdId: 'cmd_ind_1',
+      retryCommand,
+    });
+    expect(isUnknownOutcomeError(indeterminate[0]?.errorCode)).toBe(true);
+
+    // Terminal failure clears retryCommand
+    const rejected = applyPromptReceipt([sending], 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'rejected', code: 'turn_changed',
+    });
+    expect(rejected[0]?.retryCommand).toBeUndefined();
+
+    // Stale failed/indeterminate receipt must never overwrite a prompt already bound to a turn
+    const confirmed = applyPromptReceipt(indeterminate, 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'accepted', result: { turn: { id: 'turn_99' } },
+    });
+    expect(confirmed[0]).toMatchObject({ status: 'sent', turnId: 'turn_99', retryCommand: undefined });
+    expect(applyPromptReceipt(confirmed, 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'failed', code: 'host_lost',
+    })).toBe(confirmed);
+    expect(applyPromptReceipt(confirmed, 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'indeterminate',
+    })).toBe(confirmed);
+  });
+
+  it('resolves already-succeeded/accepted/running commands via detail lookup with zero extra POST writes', async () => {
+    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '修复重试' } };
+    const failedPrompt: OptimisticRemotePrompt = {
+      id: 'opt_ok', runnerId: 'pc', hubSessionId: 'hub', text: '修复重试',
+      clientCmdId: 'cmd_done_1', createdAt: 1, status: 'failed', errorCode: 'indeterminate', retryCommand,
+    };
+    let prompts = [failedPrompt];
+    const postBodies: unknown[] = [];
+    const detailUrls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        postBodies.push(JSON.parse(String(init.body)));
+        return Response.json({ receipt: { status: 'accepted' } });
+      }
+      detailUrls.push(url);
+      return Response.json({
+        binding: null,
+        cursor: 12,
+        commands: [{
+          command: { client_cmd_id: 'cmd_done_1', hub_session_id: 'hub', host_generation: 'g1', command: retryCommand.command },
+          receipt: { status: 'succeeded', result: { turn: { id: 'turn_42' } } },
+        }],
+      });
+    });
+
+    const refreshed = vi.fn(async () => {});
+    const outcome = await executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: refreshed,
+    });
+    expect(outcome).toBe('reconciled');
+    expect(detailUrls).toHaveLength(1);
+    expect(detailUrls[0]).toContain('/v3/remote/sessions/pc/hub?osmat_gateway=1');
+    expect(postBodies).toHaveLength(0);
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_42', errorCode: undefined, retryCommand: undefined });
+    expect(refreshed).toHaveBeenCalledWith(true);
+
+    // Pure helper covers accepted, running, in-flight (null receipt), terminal failed, and absent
+    expect(resolveRemoteCommandRetryStatus({
+      commands: [{ command: { client_cmd_id: 'c1', hub_session_id: 'hub', host_generation: 'g1', command: { action: 'interrupt' } }, receipt: null }],
+    }, 'c1', 'hub')).toMatchObject({ action: 'reconcile', reason: 'in_flight' });
+    expect(resolveRemoteCommandRetryStatus({
+      commands: [{ command: { client_cmd_id: 'c2', hub_session_id: 'hub', host_generation: 'g1', command: { action: 'interrupt' } }, receipt: { status: 'failed', code: 'runner_offline' } }],
+    }, 'c2', 'hub')).toMatchObject({ action: 'resend', reason: 'terminal_failure' });
+  });
+
+  it('replays with exact original clientCmdId and retryCommand when absent on server (including launch)', async () => {
+    const launchCmd = { action: 'connect', mode: 'create', workspace_path: 'ws-1', initial_prompt: { text: '启动任务' } };
+    const failedLaunch: OptimisticRemotePrompt = {
+      id: 'opt_launch', runnerId: 'pc', hubSessionId: 'hub_new', text: '启动任务',
+      clientCmdId: 'cmd_launch_1', createdAt: 1, status: 'failed', errorCode: 'command_outcome_unknown',
+      retryCommand: { hostGeneration: 'g1', command: launchCmd },
+      launch: { workspacePath: 'ws-1', label: 'Repo' },
+    };
+    let prompts = [failedLaunch];
+    const postBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        postBodies.push(body);
+        return Response.json({ receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted', result: { turn: { id: 'turn_new' } } } });
+      }
+      return Response.json({ binding: null, cursor: 0, commands: [] });
+    });
+
+    const outcome = await executeUnknownOutcomeRetry({
+      prompt: failedLaunch,
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+    });
+    expect(outcome).toBe('resent_ok');
+    expect(postBodies).toHaveLength(1);
+    expect(postBodies[0]).toMatchObject({
+      client_cmd_id: 'cmd_launch_1',
+      hub_session_id: 'hub_new',
+      host_generation: 'g1',
+      command: launchCmd,
+    });
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_new', retryCommand: undefined });
   });
 });
