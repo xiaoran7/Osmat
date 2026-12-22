@@ -534,7 +534,7 @@ export async function handleEmbeddedAgentHubRoute(
 
   if (method === 'GET' && pathname === '/v1/workspaces/browse') {
     const pathParam = reqUrl.searchParams.get('path') ?? undefined;
-    sendJson(res, 200, workspaceBrowser.browseDirectory(pathParam));
+    sendJson(res, 200, await workspaceBrowser.browseDirectory(pathParam));
     return true;
   }
 
@@ -542,13 +542,13 @@ export async function handleEmbeddedAgentHubRoute(
     const workspacePath = reqUrl.searchParams.get('workspacePath') ?? undefined;
     const readFile = reqUrl.searchParams.get('readFile');
     if (readFile) {
-      const preview = workspaceBrowser.readWorkspaceFilePreview(workspacePath, readFile);
+      const preview = await workspaceBrowser.readWorkspaceFilePreview(workspacePath, readFile);
       sendJson(res, preview.status, preview);
       return true;
     }
     const subPath = reqUrl.searchParams.get('subPath') ?? undefined;
     const recursive = reqUrl.searchParams.get('recursive') === '1' || reqUrl.searchParams.get('recursive') === 'true';
-    const listed = workspaceBrowser.listWorkspaceFiles(workspacePath, subPath, recursive);
+    const listed = await workspaceBrowser.listWorkspaceFiles(workspacePath, subPath, recursive);
     if (!listed.ok) {
       sendJson(res, 403, { ok: false, error: listed.error ?? 'workspace_not_registered', files: [] });
       return true;
@@ -559,7 +559,7 @@ export async function handleEmbeddedAgentHubRoute(
 
   if (method === 'GET' && pathname === '/v1/workspaces/diff') {
     const rawWs = reqUrl.searchParams.get('workspacePath') ?? undefined;
-    let resolvedRoot = workspaceBrowser.resolveRegisteredWorkspacePath(rawWs);
+    let resolvedRoot = await workspaceBrowser.resolveRegisteredWorkspacePathAsync(rawWs);
     if (!resolvedRoot && rawWs?.trim() && ctx.localRunnerDirect) {
       const liveSnap = await ctx.localRunnerDirect.fetchLiveSnapshot().catch(() => null);
       const absReq = resolve(rawWs.trim());

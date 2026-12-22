@@ -5,9 +5,10 @@
  * Author: Tanner
  */
 import { execFile } from 'node:child_process';
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { open, realpath, stat } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { buildUnifiedDiffPatch } from '@osmat/harness';
+import { mapWithConcurrency, pathExists } from './workspace-fs-helpers.js';
 
 export interface WorkspaceGitFileDiff {
   filePath: string;
@@ -32,6 +33,7 @@ export interface WorkspaceGitDiffResponse {
 const MAX_FILES = 60;
 const MAX_PATCH_LINES_PER_FILE = 320;
 const MAX_UNTRACKED_BYTES = 48 * 1024;
+const UNTRACKED_READ_CONCURRENCY = 12;
 const FORBIDDEN_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
 const SENSITIVE_BASENAMES: readonly RegExp[] = [
   /^(?:\.env(?:\..+)?|.+\.env)$/i,
@@ -130,14 +132,16 @@ function splitMultiFileGitDiff(rawDiff: string): Map<string, { added: number; re
   return map;
 }
 
-function readUntrackedFileDiff(rootDir: string, relPath: string): WorkspaceGitFileDiff | null {
+async function readUntrackedFileDiff(
+  rootDir: string,
+  realRoot: string,
+  relPath: string,
+): Promise<WorkspaceGitFileDiff | null> {
   if (isSensitiveRelPath(relPath)) return null;
   const abs = resolve(rootDir, relPath);
-  let realRoot: string;
   let realTarget: string;
   try {
-    realRoot = realpathSync(rootDir);
-    realTarget = realpathSync(abs);
+    realTarget = await realpath(abs);
   } catch {
     return null;
   }
@@ -148,7 +152,7 @@ function readUntrackedFileDiff(rootDir: string, relPath: string): WorkspaceGitFi
   }
   let st;
   try {
-    st = statSync(realTarget);
+    st = await stat(realTarget);
   } catch {
     return null;
   }
@@ -158,11 +162,14 @@ function readUntrackedFileDiff(rootDir: string, relPath: string): WorkspaceGitFi
   const buf = Buffer.alloc(bytesToRead);
   let bytesRead = 0;
   try {
-    const fd = openSync(realTarget, 'r');
+    const fh = await open(realTarget, 'r');
     try {
-      if (bytesToRead > 0) bytesRead = readSync(fd, buf, 0, bytesToRead, 0);
+      if (bytesToRead > 0) {
+        const res = await fh.read(buf, 0, bytesToRead, 0);
+        bytesRead = res.bytesRead;
+      }
     } finally {
-      closeSync(fd);
+      await fh.close();
     }
   } catch {
     return null;
@@ -192,7 +199,7 @@ function readUntrackedFileDiff(rootDir: string, relPath: string): WorkspaceGitFi
 }
 
 export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<WorkspaceGitDiffResponse> {
-  if (!workspaceDir || !existsSync(workspaceDir)) {
+  if (!workspaceDir || !(await pathExists(workspaceDir))) {
     return { ok: true, workspacePath: workspaceDir, isGitRepo: false, totalAdded: 0, totalRemoved: 0, files: [] };
   }
   const probe = await execGit(workspaceDir, ['rev-parse', '--show-toplevel']);
@@ -200,10 +207,11 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
     return { ok: true, workspacePath: workspaceDir, isGitRepo: false, totalAdded: 0, totalRemoved: 0, files: [] };
   }
   const gitRoot = probe.stdout.trim();
-  const [branchRes, statusRes, headCheck] = await Promise.all([
+  const [branchRes, statusRes, headCheck, realGitRoot] = await Promise.all([
     execGit(gitRoot, ['branch', '--show-current']),
     execGit(gitRoot, ['status', '--porcelain=v1', '--untracked-files=all']),
     execGit(gitRoot, ['rev-parse', '--verify', 'HEAD']),
+    realpath(gitRoot).catch(() => null),
   ]);
   const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : undefined;
 
@@ -225,6 +233,7 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
   let truncatedFiles = 0;
 
   const statusLines = statusRes.ok ? statusRes.stdout.split(/\r?\n/).filter((l) => l.length >= 4) : [];
+  const pending: Array<{ xy: string; relPath: string }> = [];
   for (const line of statusLines) {
     const xy = line.slice(0, 2);
     let rawPath = line.slice(3).trim();
@@ -234,40 +243,55 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
     const relPath = unquoteGitPath(rawPath).replace(/\\/g, '/');
     if (!relPath || seen.has(relPath) || isSensitiveRelPath(relPath)) continue;
     seen.add(relPath);
+    pending.push({ xy, relPath });
+  }
 
-    if (files.length >= MAX_FILES) {
-      truncatedFiles += 1;
-      continue;
+  let cursor = 0;
+  while (cursor < pending.length && files.length < MAX_FILES) {
+    const slice = pending.slice(cursor, cursor + (MAX_FILES - files.length));
+    cursor += slice.length;
+    const untrackedIndices: number[] = [];
+    for (let i = 0; i < slice.length; i += 1) {
+      if (slice[i]!.xy === '??') untrackedIndices.push(i);
     }
-
-    if (xy === '??') {
-      const untracked = readUntrackedFileDiff(gitRoot, relPath);
-      if (untracked) files.push(untracked);
-      continue;
+    const untrackedResults = new Map<number, WorkspaceGitFileDiff | null>();
+    if (realGitRoot && untrackedIndices.length > 0) {
+      await mapWithConcurrency(untrackedIndices, UNTRACKED_READ_CONCURRENCY, async (sliceIdx) => {
+        const diff = await readUntrackedFileDiff(gitRoot, realGitRoot, slice[sliceIdx]!.relPath);
+        untrackedResults.set(sliceIdx, diff);
+      });
     }
-
-    const hit = parsedDiffs.get(relPath);
-    const status: WorkspaceGitFileDiff['status'] =
-      xy.includes('D') ? 'deleted' : xy.includes('A') ? 'added' : xy.includes('R') ? 'renamed' : 'modified';
-    if (hit) {
-      files.push({
-        filePath: relPath,
-        status,
-        added: hit.added,
-        removed: hit.removed,
-        patch: hit.patch,
-        ...(hit.truncated ? { truncated: true } : {}),
-      });
-    } else {
-      files.push({
-        filePath: relPath,
-        status,
-        added: 0,
-        removed: 0,
-        patch: `--- a/${relPath}\n+++ b/${relPath}\n@@ -0,0 +0,0 @@\n(${status})`,
-      });
+    for (let i = 0; i < slice.length && files.length < MAX_FILES; i += 1) {
+      const { xy, relPath } = slice[i]!;
+      if (xy === '??') {
+        const untracked = untrackedResults.get(i) ?? null;
+        if (untracked) files.push(untracked);
+        continue;
+      }
+      const hit = parsedDiffs.get(relPath);
+      const status: WorkspaceGitFileDiff['status'] =
+        xy.includes('D') ? 'deleted' : xy.includes('A') ? 'added' : xy.includes('R') ? 'renamed' : 'modified';
+      if (hit) {
+        files.push({
+          filePath: relPath,
+          status,
+          added: hit.added,
+          removed: hit.removed,
+          patch: hit.patch,
+          ...(hit.truncated ? { truncated: true } : {}),
+        });
+      } else {
+        files.push({
+          filePath: relPath,
+          status,
+          added: 0,
+          removed: 0,
+          patch: `--- a/${relPath}\n+++ b/${relPath}\n@@ -0,0 +0,0 @@\n(${status})`,
+        });
+      }
     }
   }
+  truncatedFiles += pending.length - cursor;
 
   for (const [filePath, entry] of parsedDiffs.entries()) {
     if (seen.has(filePath)) continue;

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 将服务端工作区浏览（`workspace-browser.ts`）与 Git 差异采集（`workspace-git-diff.ts`）请求路径上的同步文件系统调用全面改为有界并发的 `node:fs/promises` 与 `FileHandle` 读取，消除 `/v1/workspaces`、`/v1/workspaces/browse`、`/v1/workspaces/files` 与 `/v1/workspaces/diff` 对事件循环和 SSE 流式推送的阻塞，并补充事件循环延迟与零同步 I/O 回归测试。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

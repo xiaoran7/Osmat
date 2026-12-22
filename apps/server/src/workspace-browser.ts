@@ -1,23 +1,13 @@
 /**
  * Osmat v2.4.0 — Registered Multi-Workspace Browser & Safe File Preview (`workspace-browser.ts`).
  * - Strictly confines `/v1/workspaces/files` reads to explicitly registered workspaces (blocks arbitrary host reads)
- * - Enforces `realpathSync` containment (blocks symlink escape) and bounded chunk reads (blocks large-file OOM)
+ * - Enforces `realpath` containment (blocks symlink escape) and bounded chunk reads (blocks large-file OOM)
  * Author: Tanner
  */
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import type {
@@ -26,6 +16,7 @@ import type {
   WorkspaceDirectoryEntry,
   WorkspaceTreeFileItem,
 } from '@osmat/protocol';
+import { isDirectoryAsync, mapWithConcurrency, pathExists, safeRealpath, safeRealpathAsync } from './workspace-fs-helpers.js';
 
 const MAX_PREVIEW_BYTES = 64 * 1024;
 const MAX_PREVIEW_CHARS = 24_000;
@@ -118,36 +109,36 @@ function parseRepoNameFromRemote(rawUrl: string): string | undefined {
   }
 }
 
-function readFastGitHeadAndOrigin(cwd: string): { isGitRepo: boolean; branch?: string; repoName?: string } {
+async function readFastGitHeadAndOrigin(cwd: string): Promise<{ isGitRepo: boolean; branch?: string; repoName?: string }> {
   const dotGit = join(cwd, '.git');
-  if (!existsSync(dotGit)) return { isGitRepo: false };
+  let st;
   try {
-    const st = statSync(dotGit);
+    st = await stat(dotGit);
+  } catch {
+    return { isGitRepo: false };
+  }
+  try {
     let gitDir = dotGit;
     if (st.isFile()) {
-      const ptr = readFileSync(dotGit, 'utf8').trim();
+      const ptr = (await readFile(dotGit, 'utf8')).trim();
       if (ptr.startsWith('gitdir:')) {
         gitDir = resolve(cwd, ptr.slice(7).trim());
       }
     }
     let branch: string | undefined;
-    const headPath = join(gitDir, 'HEAD');
-    if (existsSync(headPath)) {
-      const head = readFileSync(headPath, 'utf8').trim();
+    const headRaw = await readFile(join(gitDir, 'HEAD'), 'utf8').catch(() => null);
+    if (headRaw !== null) {
+      const head = headRaw.trim();
       if (head.startsWith('ref: refs/heads/')) branch = head.slice('ref: refs/heads/'.length).trim() || undefined;
       else if (head.length >= 7) branch = head.slice(0, 7);
     }
     let repoName: string | undefined;
-    let cfgPath = join(gitDir, 'config');
-    if (!existsSync(cfgPath)) {
-      const commonDirFile = join(gitDir, 'commondir');
-      if (existsSync(commonDirFile)) {
-        const commonRel = readFileSync(commonDirFile, 'utf8').trim();
-        if (commonRel) cfgPath = join(resolve(gitDir, commonRel), 'config');
-      }
+    let cfgText = await readFile(join(gitDir, 'config'), 'utf8').catch(() => null);
+    if (cfgText === null) {
+      const commonRel = (await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => '')).trim();
+      if (commonRel) cfgText = await readFile(join(resolve(gitDir, commonRel), 'config'), 'utf8').catch(() => null);
     }
-    if (existsSync(cfgPath)) {
-      const cfgText = readFileSync(cfgPath, 'utf8');
+    if (cfgText !== null) {
       const remoteOriginBlock = /\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/.exec(cfgText);
       const urlMatch = remoteOriginBlock ? /^\s*url\s*=\s*(.+)$/m.exec(remoteOriginBlock[1]!) : null;
       if (urlMatch?.[1]) repoName = parseRepoNameFromRemote(urlMatch[1]);
@@ -162,7 +153,7 @@ async function readWorkspaceGitMetadata(cwd: string, force = false): Promise<Wor
   const cached = gitMetaCache.get(cwd);
   if (!force && cached && Date.now() - cached.at < GIT_META_TTL_MS) return { ...cached.meta };
 
-  const fast = readFastGitHeadAndOrigin(cwd);
+  const fast = await readFastGitHeadAndOrigin(cwd);
   if (!fast.isGitRepo) {
     const nonGit: WorkspaceGitMeta = { isGitRepo: false };
     gitMetaCache.set(cwd, { at: Date.now(), meta: nonGit });
@@ -238,23 +229,8 @@ async function readWorkspaceGitMetadata(cwd: string, force = false): Promise<Wor
 }
 
 const GIT_PROBE_CONCURRENCY = 4;
-
-async function mapWithConcurrency<T>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  let cursor = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const idx = cursor;
-      cursor += 1;
-      await worker(items[idx]!);
-    }
-  });
-  await Promise.all(runners);
-}
+const BROWSE_PROBE_CONCURRENCY = 8;
+const TREE_STAT_CONCURRENCY = 12;
 
 function applyGitMeta(ws: WorkspaceDirectoryEntry, meta: WorkspaceGitMeta): void {
   ws.isGitRepo = meta.isGitRepo;
@@ -265,14 +241,6 @@ function applyGitMeta(ws: WorkspaceDirectoryEntry, meta: WorkspaceGitMeta): void
   ws.gitRepoName = meta.gitRepoName;
   ws.gitLastCommitHash = meta.gitLastCommitHash;
   ws.gitLastCommitSubject = meta.gitLastCommitSubject;
-}
-
-function safeRealpath(target: string): string | null {
-  try {
-    return realpathSync(target);
-  } catch {
-    return null;
-  }
 }
 
 function isPathInsideRoot(realRoot: string, realTarget: string): boolean {
@@ -337,6 +305,16 @@ export class RegisteredWorkspaceBrowser {
     return Boolean(this.protectedDataDirReal && realCand && isPathInsideRoot(this.protectedDataDirReal, realCand));
   }
 
+  private async isInsideProtectedDataDirAsync(candidatePath: string, skipRealpath = false): Promise<boolean> {
+    if (!this.protectedDataDir) return false;
+    const abs = resolve(candidatePath);
+    if (isPathInsideRoot(this.protectedDataDir, abs)) return true;
+    if (this.protectedDataDirReal && isPathInsideRoot(this.protectedDataDirReal, abs)) return true;
+    if (skipRealpath) return false;
+    const realCand = await safeRealpathAsync(abs);
+    return Boolean(this.protectedDataDirReal && realCand && isPathInsideRoot(this.protectedDataDirReal, realCand));
+  }
+
   private loadSeedWorkspaces(): void {
     this.registerWorkspaceSync(this.defaultWorkspaceRoot);
     const parent = dirname(this.defaultWorkspaceRoot);
@@ -388,6 +366,14 @@ export class RegisteredWorkspaceBrowser {
     return real;
   }
 
+  private async getCachedRealPathAsync(absPath: string): Promise<string | null> {
+    const cached = this.realPathCache.get(absPath);
+    if (cached !== undefined) return cached;
+    const real = await safeRealpathAsync(absPath);
+    if (real) this.realPathCache.set(absPath, real);
+    return real;
+  }
+
   public async listWorkspaces(forceRefresh = false): Promise<WorkspaceDirectoryEntry[]> {
     const now = Date.now();
     if (!forceRefresh && this.cachedWorkspaceList && now - this.cachedWorkspaceList.at < 5_000) {
@@ -395,7 +381,7 @@ export class RegisteredWorkspaceBrowser {
     }
     const list = Array.from(this.workspaces.values());
     await mapWithConcurrency(list, GIT_PROBE_CONCURRENCY, async (ws) => {
-      ws.exists = existsSync(ws.path);
+      ws.exists = await pathExists(ws.path);
       if (ws.exists) {
         applyGitMeta(ws, await readWorkspaceGitMetadata(ws.path, forceRefresh));
       } else {
@@ -552,39 +538,74 @@ export class RegisteredWorkspaceBrowser {
     );
   }
 
-  public browseDirectory(rawPath?: string): WorkspaceBrowseResult {
+  public async resolveRegisteredWorkspacePathAsync(pathOrId?: string): Promise<string | null> {
+    if (!pathOrId?.trim()) return this.defaultWorkspaceRoot;
+    const clean = pathOrId.trim();
+    const byId = this.workspaces.get(clean);
+    if (byId && (await pathExists(byId.path))) return byId.path;
+
+    const abs = resolve(clean);
+    const candidateReal = await this.getCachedRealPathAsync(abs);
+    const normAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    for (const ws of this.workspaces.values()) {
+      const wsNorm = process.platform === 'win32' ? ws.path.toLowerCase() : ws.path;
+      if (wsNorm === normAbs && (await pathExists(ws.path))) return ws.path;
+      if (candidateReal) {
+        const wsReal = await this.getCachedRealPathAsync(ws.path);
+        if (wsReal && isPathInsideRoot(wsReal, candidateReal) && isPathInsideRoot(candidateReal, wsReal)) {
+          return ws.path;
+        }
+      }
+    }
+    return null;
+  }
+
+  public async browseDirectory(rawPath?: string): Promise<WorkspaceBrowseResult> {
     const home = homedir();
     const roots: string[] = [];
     if (process.platform === 'win32') {
-      for (const letter of ['C', 'D', 'E', 'F']) {
-        const drive = `${letter}:\\`;
-        if (existsSync(drive)) roots.push(drive);
+      const drives = ['C', 'D', 'E', 'F'].map((letter) => `${letter}:\\`);
+      const existsFlags = await Promise.all(drives.map((drive) => pathExists(drive)));
+      for (let i = 0; i < drives.length; i += 1) {
+        if (existsFlags[i]) roots.push(drives[i]!);
       }
     } else {
       roots.push('/');
     }
-    if (existsSync(home) && !roots.includes(home)) roots.unshift(home);
+    if ((await pathExists(home)) && !roots.includes(home)) roots.unshift(home);
 
     const target = rawPath?.trim() ? resolve(rawPath.trim()) : dirname(this.defaultWorkspaceRoot);
-    const safeCurrent = existsSync(target) && statSync(target).isDirectory() ? target : this.defaultWorkspaceRoot;
+    const safeCurrent = (await isDirectoryAsync(target)) ? target : this.defaultWorkspaceRoot;
     const parsed = parse(safeCurrent);
     const parentPath = safeCurrent !== parsed.root ? dirname(safeCurrent) : null;
 
     const entries: WorkspaceBrowseEntry[] = [];
     try {
-      const dirents = readdirSync(safeCurrent, { withFileTypes: true });
-      for (const d of dirents) {
-        if (!d.isDirectory() || d.name.startsWith('$') || d.name === 'System Volume Information') continue;
-        if (d.name === 'node_modules' || FORBIDDEN_PATH_SEGMENTS.has(d.name.toLowerCase()) || d.name === 'target') continue;
-        const full = join(safeCurrent, d.name);
-        if (this.isInsideProtectedDataDir(full)) continue;
-        let hasChildren = false;
-        const isGitRepo = existsSync(join(full, '.git'));
-        try {
-          hasChildren = readdirSync(full, { withFileTypes: true }).some((c) => c.isDirectory() && !c.name.startsWith('.'));
-        } catch { /* ignore */ }
-        entries.push({ name: d.name, path: full, hasChildren, ...(isGitRepo ? { isGitRepo: true } : {}) });
-        if (entries.length >= 80) break;
+      const dirents = await readdir(safeCurrent, { withFileTypes: true });
+      const candidates = dirents.filter((d) => {
+        if (!d.isDirectory() || d.name.startsWith('$') || d.name === 'System Volume Information') return false;
+        if (d.name === 'node_modules' || FORBIDDEN_PATH_SEGMENTS.has(d.name.toLowerCase()) || d.name === 'target') return false;
+        return true;
+      });
+      let cursor = 0;
+      while (cursor < candidates.length && entries.length < 80) {
+        const slice = candidates.slice(cursor, cursor + (80 - entries.length));
+        cursor += slice.length;
+        const probed = new Array<WorkspaceBrowseEntry | null>(slice.length).fill(null);
+        await mapWithConcurrency(slice, BROWSE_PROBE_CONCURRENCY, async (d, idx) => {
+          const full = join(safeCurrent, d.name);
+          if (await this.isInsideProtectedDataDirAsync(full)) return;
+          const [isGitRepo, hasChildren] = await Promise.all([
+            pathExists(join(full, '.git')),
+            readdir(full, { withFileTypes: true })
+              .then((kids) => kids.some((c) => c.isDirectory() && !c.name.startsWith('.')))
+              .catch(() => false),
+          ]);
+          probed[idx] = { name: d.name, path: full, hasChildren, ...(isGitRepo ? { isGitRepo: true } : {}) };
+        });
+        for (const item of probed) {
+          if (item && entries.length < 80) entries.push(item);
+        }
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
     } catch { /* ignore */ }
@@ -592,16 +613,16 @@ export class RegisteredWorkspaceBrowser {
     return { ok: true, currentPath: safeCurrent, parentPath, roots, entries };
   }
 
-  public listWorkspaceFiles(
+  public async listWorkspaceFiles(
     workspacePath?: string,
     subPath?: string,
     recursive = false,
-  ): { ok: boolean; error?: string; workspacePath?: string; files: WorkspaceTreeFileItem[] } {
-    const root = this.resolveRegisteredWorkspacePath(workspacePath);
+  ): Promise<{ ok: boolean; error?: string; workspacePath?: string; files: WorkspaceTreeFileItem[] }> {
+    const root = await this.resolveRegisteredWorkspacePathAsync(workspacePath);
     if (!root) {
       return { ok: false, error: 'workspace_not_registered', files: [] };
     }
-    const realRoot = this.getCachedRealPath(root);
+    const realRoot = await this.getCachedRealPathAsync(root);
     if (!realRoot) return { ok: true, workspacePath: root, files: [] };
 
     const rel = (subPath ?? '').replace(/^[/\\]+/, '');
@@ -609,11 +630,11 @@ export class RegisteredWorkspaceBrowser {
       return { ok: false, error: 'forbidden_path', files: [] };
     }
     const target = rel ? resolve(root, rel) : root;
-    const realTarget = rel ? safeRealpath(target) : realRoot;
-    if (!realTarget || !isPathInsideRoot(realRoot, realTarget) || !statSync(realTarget).isDirectory()) {
+    const realTarget = rel ? await safeRealpathAsync(target) : realRoot;
+    if (!realTarget || !isPathInsideRoot(realRoot, realTarget) || !(await isDirectoryAsync(realTarget))) {
       return { ok: true, workspacePath: root, files: [] };
     }
-    if (rel && (hasForbiddenPathSegment(relative(realRoot, realTarget)) || this.isInsideProtectedDataDir(realTarget))) {
+    if (rel && (hasForbiddenPathSegment(relative(realRoot, realTarget)) || (await this.isInsideProtectedDataDirAsync(realTarget)))) {
       return { ok: false, error: 'forbidden_path', files: [] };
     }
 
@@ -628,7 +649,7 @@ export class RegisteredWorkspaceBrowser {
     while (queue.length > 0 && items.length < maxItems) {
       const curr = queue.shift()!;
       try {
-        const dirents = readdirSync(curr.dir, { withFileTypes: true });
+        const dirents = await readdir(curr.dir, { withFileTypes: true });
         const candidates: Array<{ name: string; isDir: boolean; isSymlink: boolean }> = [];
         for (let i = 0; i < dirents.length; i += 1) {
           const ent = dirents[i]!;
@@ -638,34 +659,47 @@ export class RegisteredWorkspaceBrowser {
         }
         candidates.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-        for (let i = 0; i < candidates.length && items.length < maxItems; i += 1) {
-          const cand = candidates[i]!;
-          const full = join(curr.dir, cand.name);
-          if (this.isInsideProtectedDataDir(full)) continue;
-          let st;
-          try { st = statSync(full); } catch { continue; }
-          let itemRel: string;
-          let childRealDir = full;
-          if (cand.isSymlink) {
-            const entReal = safeRealpath(full);
-            if (!entReal || !isPathInsideRoot(realRoot, entReal) || this.isInsideProtectedDataDir(entReal)) continue;
-            itemRel = relative(realRoot, entReal).replace(/\\/g, '/');
-            if (hasForbiddenPathSegment(itemRel)) continue;
-            childRealDir = entReal;
-          } else {
-            itemRel = curr.prefix + cand.name;
-          }
-          const isDir = st.isDirectory();
-          items.push({
-            path: itemRel,
-            name: cand.name,
-            isDir,
-            sizeBytes: isDir ? 0 : st.size,
-            updatedAt: st.mtime.toISOString(),
+        let cursor = 0;
+        while (cursor < candidates.length && items.length < maxItems) {
+          const remaining = maxItems - items.length;
+          const slice = candidates.slice(cursor, cursor + remaining);
+          cursor += slice.length;
+          const probed = new Array<{ item: WorkspaceTreeFileItem; childRealDir: string } | null>(slice.length).fill(null);
+          await mapWithConcurrency(slice, TREE_STAT_CONCURRENCY, async (cand, idx) => {
+            const full = join(curr.dir, cand.name);
+            if (await this.isInsideProtectedDataDirAsync(full)) return;
+            const st = await stat(full).catch(() => null);
+            if (!st) return;
+            let itemRel: string;
+            let childRealDir = full;
+            if (cand.isSymlink) {
+              const entReal = await safeRealpathAsync(full);
+              if (!entReal || !isPathInsideRoot(realRoot, entReal) || (await this.isInsideProtectedDataDirAsync(entReal))) return;
+              itemRel = relative(realRoot, entReal).replace(/\\/g, '/');
+              if (hasForbiddenPathSegment(itemRel)) return;
+              childRealDir = entReal;
+            } else {
+              itemRel = curr.prefix + cand.name;
+            }
+            const isDir = st.isDirectory();
+            probed[idx] = {
+              childRealDir,
+              item: {
+                path: itemRel,
+                name: cand.name,
+                isDir,
+                sizeBytes: isDir ? 0 : st.size,
+                updatedAt: st.mtime.toISOString(),
+              },
+            };
           });
-          if (recursive && isDir && curr.depth < maxDepth && !visitedDirs.has(childRealDir)) {
-            visitedDirs.add(childRealDir);
-            queue.push({ dir: childRealDir, prefix: `${itemRel}/`, depth: curr.depth + 1 });
+          for (const entry of probed) {
+            if (!entry || items.length >= maxItems) continue;
+            items.push(entry.item);
+            if (recursive && entry.item.isDir && curr.depth < maxDepth && !visitedDirs.has(entry.childRealDir)) {
+              visitedDirs.add(entry.childRealDir);
+              queue.push({ dir: entry.childRealDir, prefix: `${entry.item.path}/`, depth: curr.depth + 1 });
+            }
           }
         }
       } catch { /* ignore */ }
@@ -673,16 +707,16 @@ export class RegisteredWorkspaceBrowser {
     return { ok: true, workspacePath: root, files: items };
   }
 
-  public readWorkspaceFilePreview(
+  public async readWorkspaceFilePreview(
     workspacePath: string | undefined,
     relFile: string,
-  ): { ok: boolean; status: number; error?: string; path: string; content: string; truncated: boolean } {
-    const root = this.resolveRegisteredWorkspacePath(workspacePath);
+  ): Promise<{ ok: boolean; status: number; error?: string; path: string; content: string; truncated: boolean }> {
+    const root = await this.resolveRegisteredWorkspacePathAsync(workspacePath);
     const clean = relFile.replace(/^[/\\]+/, '');
     if (!root) {
       return { ok: false, status: 403, error: 'workspace_not_registered', path: clean, content: '未注册的工作区目录，已拦截读取', truncated: false };
     }
-    const realRoot = safeRealpath(root);
+    const realRoot = await safeRealpathAsync(root);
     if (!realRoot) {
       return { ok: false, status: 404, error: 'workspace_missing', path: clean, content: '工作区目录不存在', truncated: false };
     }
@@ -690,23 +724,23 @@ export class RegisteredWorkspaceBrowser {
       return { ok: false, status: 403, error: 'forbidden_path', path: clean, content: '敏感文件或目录已拦截读取', truncated: false };
     }
     const target = resolve(root, clean);
-    if (this.isInsideProtectedDataDir(target)) {
+    if (await this.isInsideProtectedDataDirAsync(target)) {
       return { ok: false, status: 403, error: 'forbidden_path', path: clean, content: '敏感数据目录已拦截读取', truncated: false };
     }
-    const realTarget = safeRealpath(target);
+    const realTarget = await safeRealpathAsync(target);
     if (!realTarget || !isPathInsideRoot(realRoot, realTarget)) {
       return { ok: false, status: 403, error: 'forbidden_path', path: clean, content: '越界路径已拦截', truncated: false };
     }
     if (
       hasForbiddenPathSegment(relative(realRoot, realTarget)) ||
       isSensitivePreviewFile(realTarget) ||
-      this.isInsideProtectedDataDir(realTarget)
+      (await this.isInsideProtectedDataDirAsync(realTarget))
     ) {
       return { ok: false, status: 403, error: 'forbidden_path', path: clean, content: '敏感文件或目录已拦截读取', truncated: false };
     }
     let st;
     try {
-      st = statSync(realTarget);
+      st = await stat(realTarget);
     } catch {
       return { ok: false, status: 404, error: 'not_found', path: clean, content: '文件不存在', truncated: false };
     }
@@ -717,11 +751,14 @@ export class RegisteredWorkspaceBrowser {
     const bytesToRead = Math.min(st.size, MAX_PREVIEW_BYTES);
     const buf = Buffer.alloc(bytesToRead);
     let bytesRead = 0;
-    const fd = openSync(realTarget, 'r');
+    const fh = await open(realTarget, 'r');
     try {
-      if (bytesToRead > 0) bytesRead = readSync(fd, buf, 0, bytesToRead, 0);
+      if (bytesToRead > 0) {
+        const res = await fh.read(buf, 0, bytesToRead, 0);
+        bytesRead = res.bytesRead;
+      }
     } finally {
-      closeSync(fd);
+      await fh.close();
     }
     const slice = buf.subarray(0, bytesRead);
     if (slice.includes(0)) {
