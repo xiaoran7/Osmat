@@ -16,6 +16,7 @@ import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PersistentChatSession, WorkspaceDirectoryEntry } from '@osmat/protocol';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
 import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
 import { I18nProvider } from '../src/i18n/messages';
@@ -25,7 +26,9 @@ import {
   selectRemoteFsWorkspace,
   type RemoteRunnerInfo,
 } from '../src/lib/agenthubRemoteClient';
+import { composerKey } from '../src/state/composerPreferences';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
+import { executeSelectWorkspacePath } from '../src/state/useProductStoreAux';
 import type { OsmatProductStore } from '../src/types/product';
 
 describe('Frontend Workspace & Remote Folder Fixes', () => {
@@ -145,6 +148,7 @@ describe('Frontend Workspace & Remote Folder Fixes', () => {
     const storeAuxSrc = readFileSync(resolve(__dirname, '../src/state/useProductStoreAux.ts'), 'utf8');
     expect(storeAuxSrc).toContain('selectWorkspaceSeqRef');
     expect(storeAuxSrc).toContain('const targetSessionId = activeSessionIdRef.current;');
+    expect(storeAuxSrc).toContain('if (activeSessionIdRef.current === targetSessionId)');
     expect(storeAuxSrc).toContain('同步会话工作区失败');
     expect(storeAuxSrc).toContain('/^[a-zA-Z]:[/\\\\]/.test(updated.path)');
 
@@ -160,5 +164,185 @@ describe('Frontend Workspace & Remote Folder Fixes', () => {
     expect(folderModalSrc).toContain('loadAbortRef');
     expect(folderModalSrc).toContain('actionBusyRef');
     expect(folderModalSrc).toContain('const canActOnCurrentDir = !busy && !loading && !errorMsg && Boolean(listing?.current_path);');
+  });
+
+  it('does not leak selectedWorkspacePath, terminalCwd, or localStorage when switching sessions mid-request (#9)', async () => {
+    const storageMap = new Map<string, string>();
+    const fakeLocalStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    };
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, 'window', {
+      value: { localStorage: fakeLocalStorage },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const wsKey = composerKey('workspace');
+      let selectedWorkspacePath = '/work/old-a';
+      let terminalCwd = '/work/old-a';
+      let workspaces: WorkspaceDirectoryEntry[] = [];
+      let sessions: PersistentChatSession[] = [
+        {
+          sessionId: 'session-a',
+          title: 'Session A',
+          pinned: false,
+          archived: false,
+          workspacePath: '/work/old-a',
+          workspaceLabel: 'old-a',
+          agentId: 'osmat',
+          strengthProfile: 'auto',
+          modelId: 'gpt-5',
+          effort: '',
+          harnessMode: 'classic',
+          executionPlane: 'server-hub',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          entries: [],
+          todos: [],
+        },
+        {
+          sessionId: 'session-b',
+          title: 'Session B',
+          pinned: false,
+          archived: false,
+          workspacePath: '/work/proj-b',
+          workspaceLabel: 'proj-b',
+          agentId: 'osmat',
+          strengthProfile: 'auto',
+          modelId: 'gpt-5',
+          effort: '',
+          harnessMode: 'classic',
+          executionPlane: 'server-hub',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          entries: [],
+          todos: [],
+        },
+      ];
+
+      const selectWorkspaceSeqRef = { current: 0 };
+      const activeSessionIdRef = { current: 'session-a' };
+      const workspaceExplicitlyClearedRef = { current: false };
+      const setSelectedWorkspacePathState = vi.fn((next: string | ((prev: string) => string)) => {
+        selectedWorkspacePath = typeof next === 'function' ? next(selectedWorkspacePath) : next;
+      });
+      const setTerminalCwd = vi.fn((next: string | ((prev: string) => string)) => {
+        terminalCwd = typeof next === 'function' ? next(terminalCwd) : next;
+      });
+      const setWorkspaces = vi.fn((next: WorkspaceDirectoryEntry[] | ((prev: WorkspaceDirectoryEntry[]) => WorkspaceDirectoryEntry[])) => {
+        workspaces = typeof next === 'function' ? next(workspaces) : next;
+      });
+      const setSessions = vi.fn((next: PersistentChatSession[] | ((prev: PersistentChatSession[]) => PersistentChatSession[])) => {
+        sessions = typeof next === 'function' ? next(sessions) : next;
+      });
+      const pushToast = vi.fn();
+
+      type SelectWorkspaceResult = {
+        ok: boolean;
+        created?: boolean;
+        workspace?: WorkspaceDirectoryEntry;
+        workspaces?: WorkspaceDirectoryEntry[];
+        error?: string;
+      };
+      let resolveSelect!: (value: SelectWorkspaceResult) => void;
+      const selectWorkspaceApi = vi.fn(
+        () => new Promise<SelectWorkspaceResult>((resolveFn) => { resolveSelect = resolveFn; }),
+      );
+      const updateSessionApi = vi.fn(async (sessionId: string, patch: Partial<PersistentChatSession>) => {
+        const found = sessions.find((s) => s.sessionId === sessionId);
+        return found ? { ...found, ...patch } : null;
+      });
+
+      const pending = executeSelectWorkspacePath({
+        path: '/work/proj-a',
+        selectWorkspaceSeqRef,
+        activeSessionIdRef,
+        workspaceExplicitlyClearedRef,
+        setSelectedWorkspacePathState,
+        setTerminalCwd,
+        setWorkspaces,
+        setSessions,
+        pushToast,
+        selectWorkspaceApi,
+        updateSessionApi,
+      });
+
+      // User switches to session-b before selectProductWorkspace resolves
+      activeSessionIdRef.current = 'session-b';
+      selectedWorkspacePath = '/work/proj-b';
+      terminalCwd = '/work/proj-b';
+      workspaceExplicitlyClearedRef.current = true;
+      storageMap.set(wsKey, '/work/proj-b');
+
+      const wsEntryA: WorkspaceDirectoryEntry = {
+        id: 'ws-a',
+        path: '/work/proj-a',
+        label: 'proj-a',
+        exists: true,
+      };
+      resolveSelect({ ok: true, created: false, workspace: wsEntryA, workspaces: [wsEntryA] });
+
+      const result = await pending;
+      expect(result).toEqual({ ok: true });
+
+      // Workspaces list and original target session-a ARE updated
+      expect(workspaces).toEqual([wsEntryA]);
+      expect(sessions.find((s) => s.sessionId === 'session-a')?.workspacePath).toBe('/work/proj-a');
+      expect(sessions.find((s) => s.sessionId === 'session-a')?.workspaceLabel).toBe('proj-a');
+      expect(sessions.find((s) => s.sessionId === 'session-b')?.workspacePath).toBe('/work/proj-b');
+      expect(updateSessionApi).toHaveBeenCalledTimes(1);
+      expect(updateSessionApi).toHaveBeenCalledWith('session-a', {
+        workspacePath: '/work/proj-a',
+        workspaceLabel: 'proj-a',
+      });
+
+      // Active session-b workspace state, terminalCwd, explicitlyClearedRef, and localStorage are NOT overwritten
+      expect(setSelectedWorkspacePathState).not.toHaveBeenCalled();
+      expect(setTerminalCwd).not.toHaveBeenCalled();
+      expect(selectedWorkspacePath).toBe('/work/proj-b');
+      expect(terminalCwd).toBe('/work/proj-b');
+      expect(workspaceExplicitlyClearedRef.current).toBe(true);
+      expect(storageMap.get(wsKey)).toBe('/work/proj-b');
+
+      // Positive control: when staying on session-b, active workspace state IS updated
+      const wsEntryB2: WorkspaceDirectoryEntry = {
+        id: 'ws-b2',
+        path: '/work/proj-b2',
+        label: 'proj-b2',
+        exists: true,
+      };
+      const sameSessionRes = await executeSelectWorkspacePath({
+        path: '/work/proj-b2',
+        selectWorkspaceSeqRef,
+        activeSessionIdRef,
+        workspaceExplicitlyClearedRef,
+        setSelectedWorkspacePathState,
+        setTerminalCwd,
+        setWorkspaces,
+        setSessions,
+        pushToast,
+        selectWorkspaceApi: vi.fn(async () => ({ ok: true, created: false, workspace: wsEntryB2, workspaces: [wsEntryB2, wsEntryA] })),
+        updateSessionApi,
+      });
+      expect(sameSessionRes).toEqual({ ok: true });
+      expect(selectedWorkspacePath).toBe('/work/proj-b2');
+      expect(terminalCwd).toBe('/work/proj-b2');
+      expect(workspaceExplicitlyClearedRef.current).toBe(false);
+      expect(storageMap.get(wsKey)).toBe('/work/proj-b2');
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        Object.defineProperty(globalThis, 'window', {
+          value: originalWindow,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
   });
 });
