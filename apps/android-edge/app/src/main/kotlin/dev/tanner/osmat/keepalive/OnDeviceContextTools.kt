@@ -6,10 +6,71 @@ import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentToolSpec
 import dev.tanner.osmat.security.SecureConfigStore.StoredContext
 import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+private val UNRESOLVED_COMMAND_STATUSES = setOf("queued", "indeterminate", "pending")
+private val PC_CONTROL_PERSIST_KEYS = listOf("ok", "runnerId", "hubSessionId", "cursor", "commandId", "status", "state", "code", "local")
+
+private fun isUnresolvedCommandStatus(status: String?): Boolean =
+    status.isNullOrBlank() || status.lowercase() in UNRESOLVED_COMMAND_STATUSES
+
+private data class PcSessionMergeState(
+    val runnerId: String,
+    val hubSessionId: String,
+    val cursor: Long,
+    val commandId: String? = null,
+    val status: String? = null,
+    val state: String? = null,
+    val code: String? = null,
+)
+
+internal fun compactPcControlForPersistence(rawJson: String, maxChars: Int = 16_000): String {
+    if (rawJson.length <= maxChars) return rawJson
+    val obj = Json.parseObjectOrNull(rawJson) ?: return rawJson.take(maxChars)
+
+    fun buildPayload(messageValue: String?, repliesSlice: List<JsonElement>?): String = buildJsonObject {
+        for (key in PC_CONTROL_PERSIST_KEYS) obj[key]?.let { put(key, it) }
+        if (messageValue != null) put("message", messageValue)
+        put("truncated", true)
+        val repliesArr = obj["replies"] as? JsonArray
+        if (repliesArr != null) {
+            put("replyCount", repliesArr.size)
+            if (repliesSlice != null) {
+                put("replies", buildJsonArray { repliesSlice.forEach { add(it) } })
+            }
+        }
+    }.toString()
+
+    val rawMessage = obj["message"].strOrNull()
+    val repliesArr = obj["replies"] as? JsonArray
+    val baseNoMsg = buildPayload(null, null)
+    val msgBudget = (maxChars - baseNoMsg.length - 64).coerceAtLeast(0)
+    val boundedMessage = rawMessage?.take(minOf(rawMessage.length, msgBudget, 512))?.takeIf { it.isNotEmpty() }
+
+    if (repliesArr != null && repliesArr.isNotEmpty()) {
+        val kept = ArrayList<JsonElement>()
+        for (item in repliesArr) {
+            kept.add(item)
+            val candidate = buildPayload(boundedMessage, kept)
+            if (candidate.length > maxChars) {
+                kept.removeAt(kept.lastIndex)
+                break
+            }
+        }
+        val withReplies = buildPayload(boundedMessage, kept)
+        if (withReplies.length <= maxChars) return withReplies
+    }
+
+    val withMsg = buildPayload(boundedMessage, null)
+    return if (withMsg.length <= maxChars) withMsg else baseNoMsg
+}
 
 internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext {
     val last = history.indexOfLast { it.role == "compaction" && it.checkpointContext != null }
@@ -17,7 +78,26 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
     val first = previous?.initialRequest?.takeIf { it.isNotEmpty() }
         ?: history.firstOrNull { it.role == "user" }?.content?.take(220).orEmpty()
     val tools = previous?.tools.orEmpty().toMutableSet()
-    val sessions = previous?.pcSessions.orEmpty().toMutableList()
+    val sessionMap = LinkedHashMap<Pair<String, String>, PcSessionMergeState>()
+
+    for (saved in previous?.pcSessions.orEmpty()) {
+        val runner = saved["runnerId"].strOrNull()?.trim().orEmpty()
+        val hub = saved["hubSessionId"].strOrNull()?.trim().orEmpty()
+        val cursor = (saved["after"] ?: saved["cursor"]).longOrNull() ?: continue
+        if (runner.isEmpty() || hub.isEmpty() || cursor < 0L) continue
+        val key = runner to hub
+        sessionMap.remove(key)
+        sessionMap[key] = PcSessionMergeState(
+            runnerId = runner,
+            hubSessionId = hub,
+            cursor = cursor,
+            commandId = saved["commandId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+            status = saved["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+            state = saved["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+            code = saved["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
     for (i in last + 1 until history.size) {
         val entry = history[i]
         if (entry.role != "tool" && entry.role != "tool_result") continue
@@ -27,19 +107,77 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
         }
         if (entry.toolName != "pc_control") continue
         val page = Json.parseObjectOrNull(entry.content) ?: continue
-        val runner = page["runnerId"].strOrNull() ?: continue
-        val hub = page["hubSessionId"].strOrNull() ?: continue
-        val cursor = page["cursor"].longOrNull() ?: continue
+        val runner = page["runnerId"].strOrNull()?.trim().orEmpty()
+        val hub = page["hubSessionId"].strOrNull()?.trim().orEmpty()
+        val rawCursor = page["cursor"].longOrNull() ?: continue
+        if (runner.isEmpty() || hub.isEmpty() || rawCursor < 0L) continue
         tools.add("pc_control")
-        sessions.removeAll { it["runnerId"] == page["runnerId"] && it["hubSessionId"] == page["hubSessionId"] }
-        sessions.add(buildJsonObject {
-            put("runnerId", runner)
-            put("hubSessionId", hub)
-            put("after", cursor)
-            for (key in listOf("commandId", "status", "state", "code")) page[key]?.let { put(key, it) }
-        })
+
+        val key = runner to hub
+        val prev = sessionMap[key]
+        val cursor = if (prev != null) maxOf(prev.cursor, rawCursor) else rawCursor
+        val isLocal = (page["local"] as? JsonPrimitive)?.booleanOrNull == true
+        val incomingCommandId = page["commandId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val incomingStatus = page["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val incomingState = page["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val incomingCode = page["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+        val mergedCommandId: String?
+        val mergedStatus: String?
+        val mergedCode: String?
+        when {
+            isLocal -> {
+                mergedCommandId = null
+                mergedStatus = incomingStatus
+                mergedCode = incomingCode
+            }
+            incomingCommandId != null -> {
+                mergedCommandId = incomingCommandId
+                val sameCmd = prev != null && prev.commandId == incomingCommandId
+                mergedStatus = incomingStatus ?: if (sameCmd) prev.status else null
+                mergedCode = incomingCode ?: if (sameCmd && incomingStatus == null) prev.code else null
+            }
+            incomingStatus != null && !isUnresolvedCommandStatus(incomingStatus) -> {
+                mergedCommandId = null
+                mergedStatus = incomingStatus
+                mergedCode = incomingCode
+            }
+            prev?.commandId != null && isUnresolvedCommandStatus(prev.status) -> {
+                mergedCommandId = prev.commandId
+                mergedStatus = incomingStatus ?: prev.status
+                mergedCode = incomingCode ?: prev.code
+            }
+            else -> {
+                mergedCommandId = null
+                mergedStatus = incomingStatus
+                mergedCode = incomingCode
+            }
+        }
+
+        sessionMap.remove(key)
+        sessionMap[key] = PcSessionMergeState(
+            runnerId = runner,
+            hubSessionId = hub,
+            cursor = cursor,
+            commandId = mergedCommandId,
+            status = mergedStatus,
+            state = incomingState ?: prev?.state,
+            code = mergedCode,
+        )
     }
-    return StoredContext(first, tools.toList(), sessions.takeLast(3))
+
+    val sessions = sessionMap.values.toList().takeLast(3).map { s ->
+        buildJsonObject {
+            put("runnerId", s.runnerId)
+            put("hubSessionId", s.hubSessionId)
+            put("after", s.cursor)
+            s.commandId?.let { put("commandId", it) }
+            s.status?.let { put("status", it) }
+            s.state?.let { put("state", it) }
+            s.code?.let { put("code", it) }
+        }
+    }
+    return StoredContext(first, tools.toList(), sessions)
 }
 
 internal class OnDeviceContextTools(

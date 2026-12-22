@@ -44,24 +44,83 @@ export function contextMeter(system: string[], tools: WireToolSchema[], messages
     ? { cacheReadTokens: usage.cacheReadTokens, cacheInputTokens: usage.cacheInputTokens } : {}) };
 }
 
-// Rebuild from original results so a later page replaces the previous cursor, even across repeated folds.
+const UNRESOLVED_COMMAND_STATUSES = new Set(['queued', 'indeterminate', 'pending']);
+
+function isUnresolvedCommandStatus(status?: string): boolean {
+  return !status || UNRESOLVED_COMMAND_STATUSES.has(status.toLowerCase());
+}
+
+interface PcSessionState {
+  runnerId: string;
+  hubSessionId: string;
+  cursor: number;
+  commandId?: string;
+  status?: string;
+  state?: string;
+  code?: string;
+}
+
+// Rebuild chronologically per (runnerId, hubSessionId) with monotonic max(cursor) and unresolved commandId retention.
 function pcSessionNotes(branch: SessionTreeEntry[]) {
-  const notes: string[] = [];
-  const sessions = new Set<string>();
-  for (let i = branch.length - 1; i >= 0 && sessions.size < 3; i--) {
-    const entry = branch[i]!;
+  const sessions = new Map<string, PcSessionState>();
+  for (const entry of branch) {
     if (entry.kind !== 'tool_result' || entry.toolName !== 'pc_control' || !entry.content) continue;
-    let data;
+    let data: Record<string, unknown> | undefined;
     try { data = JSON.parse(entry.content)?.data; } catch { continue; }
-    if (!data?.runnerId || !data.hubSessionId || !Number.isSafeInteger(data.cursor)) continue;
-    const { runnerId, hubSessionId, cursor, status, state, code } = data;
-    const key = JSON.stringify([runnerId, hubSessionId]);
-    if (sessions.has(key)) continue;
-    sessions.add(key);
-    const commandId = data.local ? undefined : data.commandId;
-    notes.push(`pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`);
+    if (
+      typeof data?.runnerId !== 'string' || !data.runnerId ||
+      typeof data.hubSessionId !== 'string' || !data.hubSessionId ||
+      typeof data.cursor !== 'number' || !Number.isSafeInteger(data.cursor) || data.cursor < 0
+    ) continue;
+    const key = JSON.stringify([data.runnerId, data.hubSessionId]);
+    const prev = sessions.get(key);
+    const cursor = prev ? Math.max(prev.cursor, data.cursor) : data.cursor;
+    const isLocal = data.local === true;
+    const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
+    const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
+    const incomingState = typeof data.state === 'string' && data.state.trim() ? data.state.trim() : undefined;
+    const incomingCode = typeof data.code === 'string' && data.code.trim() ? data.code.trim() : undefined;
+
+    let commandId: string | undefined;
+    let status: string | undefined;
+    let code: string | undefined;
+    if (isLocal) {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    } else if (incomingCommandId) {
+      commandId = incomingCommandId;
+      const sameCmd = prev?.commandId === incomingCommandId;
+      status = incomingStatus ?? (sameCmd ? prev?.status : undefined);
+      code = incomingCode ?? (sameCmd && !incomingStatus ? prev?.code : undefined);
+    } else if (incomingStatus && !isUnresolvedCommandStatus(incomingStatus)) {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    } else if (prev?.commandId && isUnresolvedCommandStatus(prev.status)) {
+      commandId = prev.commandId;
+      status = incomingStatus ?? prev.status;
+      code = incomingCode ?? prev.code;
+    } else {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    }
+
+    sessions.delete(key);
+    sessions.set(key, {
+      runnerId: data.runnerId,
+      hubSessionId: data.hubSessionId,
+      cursor,
+      commandId,
+      status,
+      state: incomingState ?? prev?.state,
+      code,
+    });
   }
-  return notes;
+  return Array.from(sessions.values()).slice(-3).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
+    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
+  );
 }
 
 // A checkpoint is a view of the active branch. Original tool outputs remain searchable.

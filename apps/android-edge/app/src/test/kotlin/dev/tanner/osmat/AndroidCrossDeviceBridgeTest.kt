@@ -2,6 +2,8 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.keepalive.compactPcControlForPersistence
+import dev.tanner.osmat.keepalive.sessionContext
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
@@ -565,6 +567,154 @@ class AndroidCrossDeviceBridgeTest {
             assertEquals("Spoofed 100.evil.com must be rejected", "", plan["tailnetRelayUrl"]?.jsonPrimitive?.contentOrNull)
             assertEquals("Blocked openuu.org skipped; clean coord_url kept", "https://rc.example.com/coord", plan["publicCoordUrl"]?.jsonPrimitive?.contentOrNull)
             assertEquals("wss://rc.example.com/relay", plan["publicRelayUrl"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            stopServer()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun readSessionEnrichesIdsRejectsRegressiveCursorMaps400AndCompactsLargeJsonMonotonically() {
+        val (server, stopServer) = startMockHub { method, target, _ ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-ok/replies?after=10" ->
+                    200 to """{"cursor":18,"state":"running","replies":[{"cursor":18,"text":"page-2"}]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-regress/replies?after=18" ->
+                    200 to """{"cursor":3,"state":"running","replies":[]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-bad/replies?after=5" ->
+                    200 to """{"cursor":"bad","state":"running","replies":[]}"""
+                else -> 404 to """{"ok":false,"error":"not_found"}"""
+            }
+        }
+        val tempDir = Files.createTempDirectory("osmat-cursor-monotone-").toFile()
+        try {
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x37 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-cur")
+            val bridge = AndroidCrossDeviceBridge(
+                context = null,
+                configStore = configStore,
+                agentHubClient = AgentHubGatewayClient(configStore = configStore),
+                posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+
+            // 1. Enriched read_session injects runnerId and hubSessionId
+            val (okPage, pageBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-ok")
+                put("after", 10)
+            })!!
+            assertTrue(okPage)
+            val pageObj = json.parseToJsonElement(pageBody).jsonObject
+            assertEquals("pc-1", pageObj["runnerId"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("hub-ok", pageObj["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("18", pageObj["cursor"]?.jsonPrimitive?.contentOrNull)
+
+            // 2. Regressive cursor (3 < 18) fails closed with CURSOR_REGRESSION
+            val (regOk, regBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-regress")
+                put("after", 18)
+            })!!
+            assertFalse(regOk)
+            assertEquals("CURSOR_REGRESSION", json.parseToJsonElement(regBody).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+
+            // 3. Malformed gateway cursor fails closed with INVALID_SESSION_CURSOR
+            val (badOk, badBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-bad")
+                put("after", 5)
+            })!!
+            assertFalse(badOk)
+            assertEquals("INVALID_SESSION_CURSOR", json.parseToJsonElement(badBody).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+
+            // 4. Loopback /v1/cross-device/invoke maps INVALID_SESSION_CURSOR -> HTTP 400
+            var invokeStatus = 0
+            var invokePayload = ""
+            assertTrue(
+                bridge.tryHandleLoopbackRoute(
+                    "POST",
+                    "/v1/cross-device/invoke",
+                    """{"tool":"pc_control","input":{"runnerId":"pc-1","action":"read_session","hubSessionId":"hub-ok","after":-1}}""",
+                ) { st, payload -> invokeStatus = st; invokePayload = payload },
+            )
+            assertEquals(400, invokeStatus)
+            assertEquals("INVALID_SESSION_CURSOR", json.parseToJsonElement(invokePayload).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+
+            // 5. >16,000-char pc_control JSON compaction keeps valid JSON & metadata, and sessionContext merges monotonically
+            val hugeText = "A".repeat(20_000)
+            val hugePayload = buildJsonObject {
+                put("ok", true)
+                put("runnerId", "pc-1")
+                put("hubSessionId", "hub-ok")
+                put("cursor", 18)
+                put("state", "running")
+                put("replies", JsonArray(listOf(buildJsonObject { put("cursor", 18); put("text", hugeText) })))
+            }.toString()
+            assertTrue(hugePayload.length > 16_000)
+            val compacted = compactPcControlForPersistence(hugePayload, 16_000)
+            assertTrue("Compacted JSON must fit within 16_000 chars", compacted.length <= 16_000)
+            val parsedCompacted = json.parseToJsonElement(compacted).jsonObject
+            assertEquals("pc-1", parsedCompacted["runnerId"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("hub-ok", parsedCompacted["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("18", parsedCompacted["cursor"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("running", parsedCompacted["state"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(true, parsedCompacted["truncated"]?.jsonPrimitive?.booleanOrNull)
+
+            val historyUnresolved = listOf(
+                SecureConfigStore.StoredSessionMessage("user", "delegate"),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-ok","commandId":"cmd-9","cursor":10,"status":"queued"}""",
+                    toolName = "pc_control",
+                ),
+                // Legacy read_session without runnerId/hubSessionId is skipped safely
+                SecureConfigStore.StoredSessionMessage("tool", """{"cursor":15,"state":"running"}""", toolName = "pc_control"),
+                SecureConfigStore.StoredSessionMessage("tool", compacted, toolName = "pc_control"),
+                // Out-of-order lower cursor does not regress max(cursor)
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-ok","cursor":12,"state":"running"}""",
+                    toolName = "pc_control",
+                ),
+            )
+            val ctxUnresolved = sessionContext(historyUnresolved)
+            val s1 = ctxUnresolved.pcSessions.single()
+            assertEquals("18", s1["after"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("cmd-9", s1["commandId"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("queued", s1["status"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("running", s1["state"]?.jsonPrimitive?.contentOrNull)
+
+            // After resolved status arrives, a subsequent read_session omitting commandId clears it; local=true clears immediately
+            val historyResolved = historyUnresolved + listOf(
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-ok","commandId":"cmd-9","cursor":20,"status":"accepted"}""",
+                    toolName = "pc_control",
+                ),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-ok","cursor":24,"state":"idle"}""",
+                    toolName = "pc_control",
+                ),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-2","hubSessionId":"hub-local","commandId":"cmd-loc","cursor":6,"status":"accepted","local":true}""",
+                    toolName = "pc_control",
+                ),
+            )
+            val ctxResolved = sessionContext(historyResolved)
+            val byHub = ctxResolved.pcSessions.associateBy { it["hubSessionId"]?.jsonPrimitive?.contentOrNull }
+            assertEquals("24", byHub["hub-ok"]?.get("after")?.jsonPrimitive?.contentOrNull)
+            assertNull(byHub["hub-ok"]?.get("commandId"))
+            assertEquals("idle", byHub["hub-ok"]?.get("state")?.jsonPrimitive?.contentOrNull)
+            assertEquals("6", byHub["hub-local"]?.get("after")?.jsonPrimitive?.contentOrNull)
+            assertNull(byHub["hub-local"]?.get("commandId"))
         } finally {
             stopServer()
             tempDir.deleteRecursively()

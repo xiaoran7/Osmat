@@ -14,6 +14,7 @@ import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayC
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
+import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
@@ -317,22 +318,7 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     const result = await ctx.crossDeviceBridge.executeTool(toolName, input);
-    const errStatus =
-      result.ok
-        ? 200
-        : result.code === 'CROSS_DEVICE_TOOL_DISABLED'
-          ? 403
-          : result.code === 'MISSING_RUNNER_ID' ||
-              result.code === 'PROMPT_REQUIRED' ||
-              result.code === 'INVALID_WORKSPACE_ID' ||
-              result.code === 'INVALID_MEDIA_ACTION' ||
-              result.code === 'UNSUPPORTED_ACTION' ||
-              result.code === 'UNKNOWN_CROSS_DEVICE_TOOL'
-            ? 400
-            : result.code === 'RUNNER_OFFLINE' || result.code === 'NO_ONLINE_PHONE_NODE'
-              ? 404
-              : 502;
-    sendJson(res, errStatus, result);
+    sendJson(res, crossDeviceToolErrorStatus(result), result);
     return true;
   }
 

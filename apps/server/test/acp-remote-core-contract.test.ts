@@ -12,6 +12,7 @@ import {
   validateAcpSessionUpdateNotification,
 } from '@xiaoran7/agenthub-remote-core/acp';
 import { getUnconnectedAgentHubFleet } from '@osmat/plugins';
+import { prepareCheckpoint } from '../../../packages/harness/src/agent-context.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
 
 describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp', () => {
@@ -81,5 +82,69 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'agenthub/discover', params: {} }),
     );
     expect(validateAcpJsonRpcResponse(JSON.parse(discoverLines[0]!)).ok).toBe(true);
+  });
+
+  it('merges pc_control compaction cursors monotonically, preserves unresolved commandId, and tolerates legacy entries', () => {
+    const mkEntry = (id: string, parentId: string | null, data: Record<string, unknown>) => ({
+      id,
+      parentId,
+      kind: 'tool_result' as const,
+      toolName: 'pc_control',
+      content: JSON.stringify({ ok: true, data }),
+      timestampMs: 1,
+    });
+    const baseEntries = [
+      { id: 'u1', parentId: null, kind: 'user' as const, content: 'delegate', timestampMs: 1 },
+      mkEntry('t1', 'u1', { runnerId: 'pc-1', hubSessionId: 'hub-1', commandId: 'cmd-1', cursor: 10, status: 'queued' }),
+      // Legacy persisted read_session entry without runnerId/hubSessionId must be ignored safely
+      mkEntry('t2', 't1', { cursor: 14, state: 'running', replies: [] }),
+      // Enriched read_session omitting commandId preserves unresolved cmd-1 and advances cursor to 18
+      mkEntry('t3', 't2', { runnerId: 'pc-1', hubSessionId: 'hub-1', cursor: 18, state: 'running' }),
+      // Out-of-order lower cursor cannot regress max(cursor) below 18
+      mkEntry('t4', 't3', { runnerId: 'pc-1', hubSessionId: 'hub-1', cursor: 12, state: 'running' }),
+      { id: 'u2', parentId: 't4', kind: 'user' as const, content: 'continue', timestampMs: 2 },
+    ];
+    const cpUnresolved = prepareCheckpoint({
+      request: { trigger: 'manual', summary: 'compact', goal: 'delegate', keepRecentTurns: 1 },
+      entries: baseEntries,
+      leaf: 'u2',
+      messages: [],
+      system: [],
+      protocol: 'openai-chat',
+      currentPromptId: 'u2',
+      currentPrompt: 'continue',
+      readFiles: new Set(),
+      modifiedFiles: [],
+      todos: [],
+      constraints: [],
+    });
+    expect(cpUnresolved.summary).toContain('"runnerId":"pc-1","hubSessionId":"hub-1","commandId":"cmd-1","after":18,"status":"queued","state":"running"');
+
+    // Once resolved status arrives and a subsequent read_session omits commandId, commandId is cleared
+    const resolvedEntries = [
+      ...baseEntries,
+      mkEntry('t5', 'u2', { runnerId: 'pc-1', hubSessionId: 'hub-1', commandId: 'cmd-1', cursor: 20, status: 'accepted' }),
+      mkEntry('t6', 't5', { runnerId: 'pc-1', hubSessionId: 'hub-1', cursor: 25, state: 'idle' }),
+      mkEntry('t7', 't6', { runnerId: 'pc-2', hubSessionId: 'hub-local', commandId: 'cmd-loc', cursor: 7, status: 'accepted', local: true }),
+      { id: 'u3', parentId: 't7', kind: 'user' as const, content: 'done', timestampMs: 3 },
+    ];
+    const cpResolved = prepareCheckpoint({
+      request: { trigger: 'manual', summary: 'compact', goal: 'delegate', keepRecentTurns: 1 },
+      entries: resolvedEntries,
+      leaf: 'u3',
+      messages: [],
+      system: [],
+      protocol: 'openai-chat',
+      currentPromptId: 'u3',
+      currentPrompt: 'done',
+      readFiles: new Set(),
+      modifiedFiles: [],
+      todos: [],
+      constraints: [],
+    });
+    expect(cpResolved.summary).toContain('"runnerId":"pc-1","hubSessionId":"hub-1","after":25,"state":"idle"');
+    expect(cpResolved.summary).not.toContain('"commandId":"cmd-1"');
+    expect(cpResolved.summary).toContain('"runnerId":"pc-2","hubSessionId":"hub-local","after":7,"status":"accepted"');
+    expect(cpResolved.summary).not.toContain('"commandId":"cmd-loc"');
   });
 });

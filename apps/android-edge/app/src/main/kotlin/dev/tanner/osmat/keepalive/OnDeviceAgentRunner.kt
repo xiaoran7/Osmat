@@ -432,8 +432,13 @@ class OnDeviceAgentRunner(
                         toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
                         images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
                     ))
+                    val persistedContent = if (call.name == "pc_control") {
+                        compactPcControlForPersistence(sseOutput, 16_000)
+                    } else {
+                        sseOutput.take(16_000)
+                    }
                     pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                        role = "tool", content = sseOutput.take(16_000), timestampMs = System.currentTimeMillis(),
+                        role = "tool", content = persistedContent, timestampMs = System.currentTimeMillis(),
                         entryId = "${call.id}_res", toolCallId = call.id, toolName = call.name,
                         isError = !toolOk, durationMs = dur, imageCount = if (screenshotAttachment != null) 1 else 0,
                     ))

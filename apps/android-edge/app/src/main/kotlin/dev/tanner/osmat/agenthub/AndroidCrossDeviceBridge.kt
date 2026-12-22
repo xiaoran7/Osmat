@@ -298,6 +298,7 @@ class AndroidCrossDeviceBridge(
                 "MISSING_RUNNER_ID",
                 "PROMPT_REQUIRED",
                 "UNSUPPORTED_ACTION",
+                "INVALID_SESSION_CURSOR",
                 "INVALID_WORKSPACE",
                 "NO_AUTHORIZED_WORKSPACE",
                 "MISSING_HOST_GENERATION",

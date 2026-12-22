@@ -15,6 +15,7 @@ import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.j
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
+import { parseReadSessionCursor, validateAndEnrichReadSessionPage } from './cross-device-session-helpers.js';
 
 export interface CrossDeviceConfig {
   enablePcControlTools: boolean;
@@ -493,8 +494,8 @@ export class CrossDeviceBridge {
       }
       if (action === 'read_session') {
         const hub = String(input.hubSessionId ?? '').trim();
-        const after = input.after ?? 0;
-        if (!hub || !Number.isSafeInteger(after) || Number(after) < 0) {
+        const after = parseReadSessionCursor(input.after);
+        if (!hub || after === null) {
           return { ok: false, code: 'INVALID_SESSION_CURSOR', message: 'Provide hubSessionId and a non-negative cursor.' };
         }
         const path = '/v3/remote/sessions/' + encodeURIComponent(runnerId) + '/' + encodeURIComponent(hub);
@@ -503,10 +504,7 @@ export class CrossDeviceBridge {
         if (commandId) query.set('commandId', commandId);
         const page = await this.agentHubClient.proxyJson('GET', path + '/replies?' + query);
         if (!page.ok) return { ok: false, code: page.code ?? 'HTTP_' + page.status, message: 'Cannot read the delegated session.' };
-        if (commandId && (page.body.commandId !== commandId || !page.body.status)) {
-          return { ok: false, code: 'COMMAND_STATUS_UNAVAILABLE', message: 'Gateway did not return the requested command status.' };
-        }
-        return { ok: true, data: page.body };
+        return validateAndEnrichReadSessionPage({ runnerId, hubSessionId: hub, after, commandId, body: page.body });
       }
       if (action === 'system_status') {
         const res = await this.agentHubClient.proxyJson('GET', `/v3/remote/runners/${encodeURIComponent(runnerId)}/system`);

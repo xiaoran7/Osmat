@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复桌面端与 Android 跨设备 `pc_control(action="read_session")` 在上下文压缩后游标回退的问题：为 `read_session` 响应补齐 `runnerId`/`hubSessionId` 并校验网关返回游标为满足 `cursor >= after` 的安全非负整数（异常回退返回 `CURSOR_REGRESSION`/`INVALID_SESSION_CURSOR`，并将 `INVALID_SESSION_CURSOR` 映射为 HTTP 400）；桌面端与 Android 上下文压缩按 `(runnerId, hubSessionId)` 使用 `max(cursor)` 单调合并，保留未决 `commandId` 直至收到已决状态或 `local=true`；Android 端对超过 16,000 字符的 `pc_control` 结果改为合法 JSON 压缩持久化，保留关键会话元数据。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

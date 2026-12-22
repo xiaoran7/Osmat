@@ -3,6 +3,7 @@ package dev.tanner.osmat.agenthub
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
 import dev.tanner.osmat.keepalive.parseObjectOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -83,19 +84,40 @@ internal class AndroidCrossDevicePcClient(
         return when (action) {
             "read_session" -> {
                 val hub = args["hubSessionId"].asStringOrNull()?.trim().orEmpty()
-                val after = args["after"]?.let { it.asStringOrNull()?.toLongOrNull() ?: -1L } ?: 0L
-                if (hub.isEmpty() || after !in 0L..9_007_199_254_740_991L) return false to """{"ok":false,"code":"INVALID_SESSION_CURSOR"}"""
+                val after = when (val rawAfter = args["after"]) {
+                    null, JsonNull -> 0L
+                    is JsonPrimitive -> if (rawAfter.isString) -1L else rawAfter.content.toLongOrNull() ?: -1L
+                    else -> -1L
+                }
+                if (hub.isEmpty() || after !in 0L..9_007_199_254_740_991L) {
+                    return false to """{"ok":false,"code":"INVALID_SESSION_CURSOR","message":"Provide hubSessionId and a non-negative cursor."}"""
+                }
                 val commandId = args["commandId"].asStringOrNull()?.trim().orEmpty()
                 val path = "/v3/remote/sessions/$encoded/${MobileNodeRelayWorker.encodeSegment(hub)}/replies?after=$after"
                 val query = if (commandId.isEmpty()) "" else "&commandId=${MobileNodeRelayWorker.encodeSegment(commandId)}"
                 val page = agentHubClient.proxyJson("GET", path + query, null)
-                if (commandId.isNotEmpty() && page.ok) {
-                    val receipt = json.parseObjectOrNull(page.bodyJson)
-                    if (receipt?.get("commandId").asStringOrNull() != commandId || receipt?.get("status").asStringOrNull().isNullOrBlank()) {
+                if (!page.ok) return false to page.bodyJson
+                val receipt = json.parseObjectOrNull(page.bodyJson)
+                    ?: return false to """{"ok":false,"code":"INVALID_SESSION_CURSOR","message":"Gateway returned malformed read_session payload."}"""
+                val cursorPrim = receipt["cursor"] as? JsonPrimitive
+                val returnedCursor = if (cursorPrim != null && !cursorPrim.isString) cursorPrim.content.toLongOrNull() else null
+                if (returnedCursor == null || returnedCursor !in 0L..9_007_199_254_740_991L) {
+                    return false to """{"ok":false,"code":"INVALID_SESSION_CURSOR","message":"Gateway returned an invalid session cursor."}"""
+                }
+                if (returnedCursor < after) {
+                    return false to """{"ok":false,"code":"CURSOR_REGRESSION","message":"Gateway returned regressive session cursor $returnedCursor < $after."}"""
+                }
+                if (commandId.isNotEmpty()) {
+                    if (receipt["commandId"].asStringOrNull() != commandId || receipt["status"].asStringOrNull().isNullOrBlank()) {
                         return false to """{"ok":false,"code":"COMMAND_STATUS_UNAVAILABLE"}"""
                     }
                 }
-                page.ok to page.bodyJson
+                val enriched = buildJsonObject {
+                    for ((key, value) in receipt) put(key, value)
+                    put("runnerId", runnerId)
+                    put("hubSessionId", hub)
+                }
+                true to enriched.toString()
             }
             "system_status" -> executeSystemStatus(encoded)
             "remote_control_info" -> {

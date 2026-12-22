@@ -484,4 +484,103 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
     expect(timeout).toMatchObject({ ok: false, data: { status: 'indeterminate', commandId: dispatched[2]?.client_cmd_id } });
     expect(dispatched).toHaveLength(3);
   });
+
+  it('enriches read_session with runnerId/hubSessionId, rejects regressive/invalid cursors, and maps INVALID_SESSION_CURSOR to HTTP 400', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'osmat-p2-cursor-'));
+    cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
+
+    const fakePlatform = await startJsonServer((method, url) => {
+      if (method === 'POST' && url === '/v1/auth/login') {
+        return {
+          status: 200,
+          headers: { 'Set-Cookie': ['agent_pulse_session=sess-cursor; Path=/; HttpOnly'] },
+          body: { ok: true },
+        };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions/pc-1/hub-ok/replies?after=10') {
+        return { status: 200, body: { cursor: 18, state: 'running', replies: [{ cursor: 18, text: 'page-2' }] } };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions/pc-1/hub-regress/replies?after=18') {
+        return { status: 200, body: { cursor: 3, state: 'running', replies: [] } };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions/pc-1/hub-bad/replies?after=5') {
+        return { status: 200, body: { cursor: 'not-a-number', state: 'running', replies: [] } };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+    cleanups.push(fakePlatform.close);
+
+    const hub = createOsmatServer({
+      workspaceDir: tempDir,
+      dataDir: tempDir,
+      agentHubHomeDir: join(tempDir, 'legacy-agenthub'),
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    const started = await hub.start(0, '127.0.0.1');
+    cleanups.push(() => hub.shutdown());
+    const base = started.url;
+
+    const loginResp = await fetch(`${base}/v1/agenthub/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: `http://127.0.0.1:${fakePlatform.port}`,
+        email: 'tanner@example.test',
+        password: 'pw',
+      }),
+    });
+    expect(loginResp.status).toBe(200);
+
+    // Enriched read_session injects runnerId and hubSessionId
+    const okResp = await fetch(`${base}/v1/cross-device/invoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'pc_control',
+        input: { runnerId: 'pc-1', action: 'read_session', hubSessionId: 'hub-ok', after: 10 },
+      }),
+    });
+    expect(okResp.status).toBe(200);
+    expect(await okResp.json()).toMatchObject({
+      ok: true,
+      data: { runnerId: 'pc-1', hubSessionId: 'hub-ok', cursor: 18, state: 'running' },
+    });
+
+    // Regressive gateway cursor (3 < 18) fails closed with CURSOR_REGRESSION (502)
+    const regResp = await fetch(`${base}/v1/cross-device/invoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'pc_control',
+        input: { runnerId: 'pc-1', action: 'read_session', hubSessionId: 'hub-regress', after: 18 },
+      }),
+    });
+    expect(regResp.status).toBe(502);
+    expect(await regResp.json()).toMatchObject({ ok: false, code: 'CURSOR_REGRESSION' });
+
+    // Malformed gateway cursor fails closed with INVALID_SESSION_CURSOR
+    const badGwResp = await fetch(`${base}/v1/cross-device/invoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'pc_control',
+        input: { runnerId: 'pc-1', action: 'read_session', hubSessionId: 'hub-bad', after: 5 },
+      }),
+    });
+    expect(badGwResp.status).toBe(400);
+    expect(await badGwResp.json()).toMatchObject({ ok: false, code: 'INVALID_SESSION_CURSOR' });
+
+    // Caller sending invalid negative cursor maps INVALID_SESSION_CURSOR -> HTTP 400
+    const badReqResp = await fetch(`${base}/v1/cross-device/invoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'pc_control',
+        input: { runnerId: 'pc-1', action: 'read_session', hubSessionId: 'hub-ok', after: -1 },
+      }),
+    });
+    expect(badReqResp.status).toBe(400);
+    expect(await badReqResp.json()).toMatchObject({ ok: false, code: 'INVALID_SESSION_CURSOR' });
+  });
 });
