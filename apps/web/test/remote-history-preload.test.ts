@@ -190,13 +190,99 @@ describe('Remote session history on slow connections', () => {
     expect(shared?.cursorMeta.cursor).toBe(20);
   });
 
-  it('rejects a partially written local snapshot without rejecting a replacement conversation', () => {
+  it('rejects a partially written snapshot on both local and gateway paths without rejecting a replacement conversation', () => {
     const first = snapshot('live', 1);
     const full = structuredClone(first);
     full.payload.event.raw.params.items.push({ kind: 'message', role: 'assistant', id: 'answer', text: 'more' });
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], true)).toBe(true);
-    expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], false)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], false)).toBe(true);
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [snapshot('replacement', 5)], true)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot([full], [snapshot('replacement', 5)], false)).toBe(false);
+  });
+
+  it('preserves active streaming deltas across stale snapshots and accepts snapshots that confirm or advance past the turn', () => {
+    const base = {
+      cursor: 10, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'history/snapshot', hub_session_id: 'live', raw: { params: { items: [
+          { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Question 1' },
+          { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Answer 1' },
+        ] } },
+      } },
+    };
+    const delta = {
+      cursor: 11, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'item/agentMessage/delta', hub_session_id: 'live', raw: { params: {
+          turnId: 't2', itemId: 'a2', delta: 'Streaming part 1',
+        } },
+      } },
+    };
+    const cached = { events: [base], direct: false, cursor: 10, commands: [], fetchedAt: 1,
+      cursorMeta: { cursor: 10, lastPolledGlobalCursor: 10 } };
+    const live = mergeStreamFrames(cached, cached.events, [delta]);
+    const staleSame = { ...base, cursor: 12 };
+    const staleTrimmed = {
+      ...base, cursor: 13, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Question 1' },
+        { kind: 'tool', role: 'assistant', text: 'trimmed' },
+        { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Answer 1' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(cached, live, [staleSame])).toEqual(live);
+    expect(mergeStreamFrames(cached, live, [staleTrimmed])).toEqual(live);
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: [staleSame], truncatedReset: false, direct: false, commands: [],
+        cursorMeta: { cursor: 12, lastPolledGlobalCursor: 12 } },
+      cached, live,
+    )).toBeNull();
+    const confirmed = {
+      ...base, cursor: 14, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        ...base.payload.event.raw.params.items,
+        { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Streaming part 1 complete' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(cached, live, [confirmed]).at(-1)).toEqual(confirmed);
+    const advanced = {
+      ...base, cursor: 16, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        { kind: 'message', role: 'user', id: 'u3', turn_id: 't3', text: 'Next prompt' },
+        { kind: 'message', role: 'assistant', id: 'a3', turn_id: 't3', text: 'Next reply' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(cached, live, [advanced]).at(-1)).toEqual(advanced);
+  });
+
+  it('preserves cold-session live completed turns when a delayed snapshot omits them', () => {
+    const liveCompleted = {
+      cursor: 40, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'item/completed', hub_session_id: 'cold', raw: { params: {
+          turnId: 't2', item: { type: 'agentMessage', id: 'a2', text: 'Cold live answer' },
+        } },
+      } },
+    };
+    const delayedOlder = {
+      cursor: 45, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'history/snapshot', hub_session_id: 'cold', raw: { params: { items: [
+          { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Earlier prompt' },
+          { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Earlier answer' },
+        ] } },
+      } },
+    };
+    expect(mergeStreamFrames(null, [liveCompleted], [delayedOlder])).toEqual([liveCompleted]);
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: [delayedOlder], truncatedReset: false, direct: false, commands: [],
+        cursorMeta: { cursor: 45, lastPolledGlobalCursor: 45 } },
+      null, [liveCompleted],
+    )).toBeNull();
+    const confirming = {
+      ...delayedOlder, cursor: 46, payload: { ...delayedOlder.payload, event: { ...delayedOlder.payload.event, raw: { params: { items: [
+        ...delayedOlder.payload.event.raw.params.items,
+        { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Cold live answer' },
+      ] } } } },
+    };
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: [confirming], truncatedReset: false, direct: false, commands: [],
+        cursorMeta: { cursor: 46, lastPolledGlobalCursor: 46 } },
+      null, [liveCompleted],
+    )).toEqual([confirming]);
   });
 
   it('keeps a completed window through equal-size replays ending in an untagged tool and accepts the next turn', () => {
@@ -417,7 +503,9 @@ describe('Recent remote sessions', () => {
       const hub = url.searchParams.get('hub');
       if (!hub) return Response.json(detail(sessions.find(item => path.endsWith('/' + item.hubSessionId))!, cursor));
       requests.push(hub);
-      return Response.json({ events: [snapshot(hub, cursor)] });
+      const snap = snapshot(hub, cursor);
+      if (hub === 'live' && cursor === 13) snap.payload.event.raw.params.items[0]!.text = 'live continued';
+      return Response.json({ events: [snap] });
     });
     loader.update(sessions, active);
     await vi.advanceTimersByTimeAsync(5);

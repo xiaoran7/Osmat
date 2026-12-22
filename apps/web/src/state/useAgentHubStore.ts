@@ -395,7 +395,7 @@ export function useAgentHubStore(params: {
       const merged = mergeHistoryWithLiveEvents(result, cachedHit, activeEventsRef.current);
       outcome = 'ready';
       if (!merged) return;
-      if (isBackground && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
+      if (isBackground && !result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
       const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
       if (detail?.binding && (current?.bindingStateAtMs ?? 0) <= detailRequestedAt) {
         applyBindings([{ runnerId: target.runnerId, binding: detail.binding, provider: detail.provider }], detailRequestedAt);

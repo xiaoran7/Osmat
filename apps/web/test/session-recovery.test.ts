@@ -7,7 +7,8 @@ import { combineConversations, filterConversations, nativeSessionId } from '../s
 import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/lib/agenthubWorkspaceFormat';
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
-import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
+import { hasTranscriptContent, includePendingLaunches, shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
+import { mergeHistoryWithLiveEvents } from '../src/state/agentHubHistory';
 import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
 import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { readFileAsRemoteAttachment } from '../src/components/AgentHubComposer';
@@ -613,5 +614,42 @@ describe('Remote session recovery', () => {
       payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } },
     }));
     expect(foldRemoteEvents(events, 'hub').items.at(-1)).toMatchObject({ text: '完成', durationMs: 12500 });
+  });
+
+  it('rejects regressive gateway snapshots for Claude, ACP, and Osmat while allowing forward windows and truncatedReset', () => {
+    const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
+      cursor, runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub', raw: { params: { items } } } },
+    });
+    const twoTurns = [snap(20, [
+      { kind: 'message', role: 'user', id: 'u1', text: '第一问' },
+      { kind: 'message', role: 'assistant', id: 'a1', text: '第一答' },
+      { kind: 'message', role: 'user', id: 'u2', text: '第二问' },
+      { kind: 'message', role: 'assistant', id: 'a2', text: '第二答' },
+    ])];
+    const regressiveShorter = [snap(25, [
+      { kind: 'message', role: 'user', id: 'u1', text: '第一问' },
+      { kind: 'message', role: 'assistant', id: 'a1', text: '第一答' },
+    ])];
+    const regressiveSameLenWindow = [snap(26, [
+      { kind: 'message', role: 'user', id: 'u0', text: '第零问' },
+      { kind: 'message', role: 'assistant', id: 'a0', text: '第零答' },
+      { kind: 'message', role: 'user', id: 'u1', text: '第一问' },
+      { kind: 'message', role: 'assistant', id: 'a1', text: '第一答' },
+    ])];
+    const forwardWindow = [snap(30, [
+      { kind: 'message', role: 'user', id: 'u2', text: '第二问' },
+      { kind: 'message', role: 'assistant', id: 'a2', text: '第二答' },
+      { kind: 'message', role: 'user', id: 'u3', text: '第三问' },
+      { kind: 'message', role: 'assistant', id: 'a3', text: '第三答' },
+    ])];
+    expect(shouldRejectRegressiveBackgroundSnapshot(twoTurns, regressiveShorter, false)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot(twoTurns, regressiveSameLenWindow, false)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot(twoTurns, forwardWindow, false)).toBe(false);
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: regressiveShorter, truncatedReset: true, direct: false, commands: [],
+        cursorMeta: { cursor: 25, lastPolledGlobalCursor: 25 } },
+      null, twoTurns,
+    )).toEqual(regressiveShorter);
   });
 });

@@ -247,7 +247,7 @@ export function createRemotePreloader(source: HistorySource) {
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
     const live = peekRemoteSession(target)?.events ?? [];
     const events = mergeHistoryWithLiveEvents(result, cached, live);
-    if (!events || shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct)) return false;
+    if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
     setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
       Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
     const entry = peekRemoteSession(target)!;

@@ -160,22 +160,97 @@ function confirmedMessageIndex(events: RemoteEventEnvelope[], items: HistoryItem
   });
 }
 
+function snapshotConfirmsStreamingTail(
+  before: HistoryItem[] | null,
+  after: HistoryItem[],
+  missing: RemoteEventEnvelope[],
+): boolean {
+  const streamTurns = new Set<string>();
+  const streamItemIds = new Set<string>();
+  let streamDeltaText = '';
+  for (const frame of missing) {
+    const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
+    if (!params) continue;
+    const turnId = extractEventTurnId(params);
+    if (turnId) streamTurns.add(turnId);
+    const item = params.item as { id?: string } | undefined;
+    const itemId = item?.id
+      ?? (typeof params.itemId === 'string' ? params.itemId : undefined)
+      ?? (typeof params.item_id === 'string' ? params.item_id : undefined);
+    if (itemId) streamItemIds.add(itemId);
+    if (typeof params.delta === 'string') streamDeltaText += params.delta;
+  }
+
+  if (streamItemIds.size > 0) {
+    for (const entry of after) {
+      if (!entry.id || !streamItemIds.has(entry.id)) continue;
+      const prior = before?.find(item => item.id === entry.id);
+      if (!prior && typeof entry.text === 'string' && entry.text.trim()) return true;
+      if (prior && entry.text !== prior.text) return true;
+    }
+  }
+
+  if (streamTurns.size > 0) {
+    for (const turnId of streamTurns) {
+      const afterTurnAssistants = after.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim());
+      if (!afterTurnAssistants.length) continue;
+      const beforeTurnAssistants = before?.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim()) ?? [];
+      if (afterTurnAssistants.length > beforeTurnAssistants.length) return true;
+      const lastAfter = afterTurnAssistants.at(-1);
+      const lastBefore = beforeTurnAssistants.at(-1);
+      if (lastAfter && lastBefore && lastAfter.text !== lastBefore.text) return true;
+    }
+    if (before) {
+      const beforeTurns = new Set(before.map(item => item.turn_id).filter((id): id is string => Boolean(id)));
+      const lastAfterTurn = after.findLast(item => item.turn_id)?.turn_id;
+      if (lastAfterTurn && !beforeTurns.has(lastAfterTurn) && !streamTurns.has(lastAfterTurn)) return true;
+    }
+    return false;
+  }
+
+  if (streamItemIds.size > 0) {
+    if (before) {
+      const beforeIds = new Set(before.map(item => item.id).filter((id): id is string => Boolean(id)));
+      const lastAfterMsg = after.findLast(item => item.role === 'assistant' && item.text?.trim());
+      if (lastAfterMsg?.id && !beforeIds.has(lastAfterMsg.id)) return true;
+    }
+    return false;
+  }
+
+  const trimmedDelta = streamDeltaText.trim();
+  if (!before) {
+    return Boolean(trimmedDelta && after.some(item => item.role === 'assistant' && item.text?.includes(trimmedDelta)));
+  }
+  const beforeAssistants = before.filter(item => item.role === 'assistant' && item.text?.trim());
+  const afterAssistants = after.filter(item => item.role === 'assistant' && item.text?.trim());
+  if (afterAssistants.length > beforeAssistants.length) return true;
+  const lastBefore = beforeAssistants.at(-1);
+  const lastAfter = afterAssistants.at(-1);
+  return Boolean(lastAfter && (!lastBefore || lastAfter.text !== lastBefore.text));
+}
+
 function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEventEnvelope) {
   const after = extractSnapshotItemsArray(snapshot);
   if (!after) return false;
   const index = events.findLastIndex(event => extractSnapshotItemsArray(event));
-  if (index < 0 || index === events.length - 1) return false;
-  const tail = events.slice(index + 1);
+  if (index >= 0 && index === events.length - 1) return false;
+  const tail = index < 0 ? events : events.slice(index + 1);
   if (!hasTranscriptContent(tail)) return false;
   const missing = tail.slice(confirmedMessageIndex(tail, after) + 1);
   if (!hasTranscriptContent(missing)) return false;
+  const before = index >= 0 ? extractSnapshotItemsArray(events[index]) : null;
+  if (before && JSON.stringify(before) === JSON.stringify(after)) return true;
   const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
-  // An HTTP-verified gateway cursor can acknowledge earlier deltas during compaction.
-  if (!completed && snapshot.cursor > 0) return false;
-  const before = extractSnapshotItemsArray(events[index]);
+  if (!completed) return !snapshotConfirmsStreamingTail(before, after, missing);
+  if (!before) return true;
   const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
-  if (completed && lastTurn && before?.some(item => item.turn_id === lastTurn)) return true;
-  return !!before && JSON.stringify(before) === JSON.stringify(after);
+  if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
+  if (!lastTurn) {
+    const beforeKeys = new Set(before.map(item => item.id || `${item.role ?? ''}:${item.text ?? ''}`));
+    const hasNewMessage = after.some(item => item.kind !== 'tool' && !beforeKeys.has(item.id || `${item.role ?? ''}:${item.text ?? ''}`));
+    if (!hasNewMessage) return true;
+  }
+  return false;
 }
 
 export function mergeStreamFrames(
