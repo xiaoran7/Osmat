@@ -101,10 +101,18 @@ export function ComposerRemoteTargetPicker({
     () => currentTarget?.agentType || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
   );
 
-  const effectiveAgent = useMemo(
-    () => pickedAgent || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
-    [activeRunner, excludeOsmat, pickedAgent],
-  );
+  const effectiveAgent = useMemo(() => {
+    if (pickedAgent && agentChoices.some((choice) => choice.id === pickedAgent && choice.launchable)) {
+      return pickedAgent;
+    }
+    return resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat });
+  }, [activeRunner, agentChoices, excludeOsmat, pickedAgent]);
+
+  useEffect(() => {
+    if (pickedAgent !== effectiveAgent) {
+      setPickedAgent(effectiveAgent);
+    }
+  }, [effectiveAgent, pickedAgent]);
 
   const effectiveAgentChoice = useMemo(
     () => agentChoices.find((choice) => choice.id === effectiveAgent && choice.launchable),

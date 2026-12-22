@@ -36,7 +36,8 @@ import {
   composerKey, localComposerDefaults, rememberLocalMode, rememberLocalModel,
 } from '../src/state/composerPreferences';
 import {
-  readRemoteChoice, readWelcomeTarget, rememberedFolderLaunch, rememberRemoteSession, resolveRemoteChoice, restoreRemoteTarget,
+  readRemoteChoice, readWelcomeTarget, reconcilePendingRemotePermission, rememberedFolderLaunch, rememberRemoteSession,
+  resolveRemoteChoice, resolveValidatedLaunchTarget, restoreRemoteTarget,
 } from '../src/state/useRemoteComposerPreferences';
 import { mergeHelloRunners, mergeSlimRunnersWithoutFlash, stabilizeSessions, type AgentHubGlobalStore } from '../src/state/agentHubDiff';
 import type { OsmatProductStore } from '../src/types/product';
@@ -155,7 +156,7 @@ describe('New conversation preferences', () => {
     expect(restoreRemoteTarget([runner], true)).toMatchObject({ runnerId: 'pc', workspacePath, agentType: 'codex' });
     const temporarilyUnavailable = { ...runner, availableAgents: runner.availableAgents!.map(agent =>
       agent.id === 'codex' ? { ...agent, available: false, launchable: false } : agent) };
-    expect(restoreRemoteTarget([temporarilyUnavailable], true)?.agentType).toBe('codex');
+    expect(restoreRemoteTarget([temporarilyUnavailable], true)).toBeNull();
     expect(rememberedFolderLaunch(temporarilyUnavailable, workspacePath)).toBeUndefined();
     expect(restoreRemoteTarget([{ ...runner, online: false }], true)).toBeNull();
     expect(restoreRemoteTarget([{ ...runner, workspaces: [] }], true)).toBeNull();
@@ -212,6 +213,51 @@ describe('New conversation preferences', () => {
     expect(resolveRemoteChoice({ ...choice, custom: true }, options)).toMatchObject({ selectedModel: 'gone', effectiveEffort: '' });
     expect(resolveRemoteChoice({ ...choice, model: '', effort: 'gone' }, options).effectiveEffort).toBe('');
     expect(resolveRemoteChoice({ ...choice, model: '' }, options).effectiveEffort).toBe('high');
+  });
+
+  it('INV-8 & INV-10: validates persisted Welcome targets on startup and preserves pending permissionMode when picking a remote folder', () => {
+    const offlineRunner = makeRunner({ id: 'pc-offline', online: false });
+    const onlineRunner = makeRunner({ id: 'pc-online', online: true });
+    window.localStorage.setItem(composerKey('target'), JSON.stringify({
+      runnerId: 'pc-offline', runnerName: 'Offline PC', workspacePath, label: 'DemoSpace', agentType: 'codex',
+    }));
+
+    // Startup validation clears offline target when requireRemote=false, and falls back when requireRemote=true
+    expect(resolveValidatedLaunchTarget([offlineRunner, onlineRunner], true, false)).toBeNull();
+    expect(resolveValidatedLaunchTarget([offlineRunner, onlineRunner], true, true)).toMatchObject({
+      runnerId: 'pc-online', workspacePath, agentType: 'claude_code',
+    });
+
+    // Pending permissionMode chosen before folder selection is preserved & persisted on empty/dot -> folder transition
+    const pending = { runnerId: 'pc-online', agent: 'codex', permissionMode: 'auto' as const };
+    const stillEmpty = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'codex', workspacePath: '' }, '', pending,
+    );
+    expect(stillEmpty.choice.permissionMode).toBe('auto');
+    expect(stillEmpty.nextPending).toEqual(pending);
+
+    const afterFolder = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'codex', workspacePath }, '', pending,
+    );
+    expect(afterFolder.choice.permissionMode).toBe('auto');
+    expect(afterFolder.nextPending).toBeNull();
+    expect(window.localStorage.getItem(composerKey('permission', 'pc-online', 'codex', workspacePath))).toBe('auto');
+
+    // Dot workspacePath transition also preserves pending permissionMode
+    const afterDotFolder = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'codex', workspacePath: 'ws-other-2' }, '.', {
+        runnerId: 'pc-online', agent: 'codex', permissionMode: 'plan',
+      },
+    );
+    expect(afterDotFolder.choice.permissionMode).toBe('plan');
+    expect(window.localStorage.getItem(composerKey('permission', 'pc-online', 'codex', 'ws-other-2'))).toBe('plan');
+
+    // Switching agent discards pending permission from the prior agent
+    const switchedAgent = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'claude_code', workspacePath }, '', pending,
+    );
+    expect(switchedAgent.choice.permissionMode).toBe('bypassPermissions');
+    expect(switchedAgent.nextPending).toBeNull();
   });
 });
 

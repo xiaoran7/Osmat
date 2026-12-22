@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复本地与远端输入框的斜杠/`@file` 自动补全边界、工作区文件缓存失效与目标刷新：`codexGoal` 开启时合并并按小写去重 `/goal` 与工作站原生命令；`resolveComposerAutocomplete` 向前扫描至空白边界计算 `tokenEnd`，`AgentHubComposer.openSlashMenu` 对已有或前导空白斜杠草稿将光标定位到命令词末尾；`useComposerAutocompleteController` 在工作区或会话/Agent 切换时立即清空文件缓存并重置光标、高亮与关闭状态，拉取失败时重置缓存键支持重试；`ComposerSlashAndFileMenu` 补充 `onClick` 触控/键盘选择防重触发与当前项 `scrollIntoView({ block: 'nearest' })`；Welcome 启动时校验持久化远端目标并排除不可用 Agent，选择远端目录时保留并持久化此前选中的权限模式，`ComposerRemoteTargetPicker` 在工作站切换或回退时重新校验当前选中的 Agent。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

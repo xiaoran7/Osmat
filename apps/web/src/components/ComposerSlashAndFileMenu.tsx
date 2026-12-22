@@ -34,7 +34,8 @@ function fuzzyScore(candidate: string, query: string): number {
   const lower = candidate.toLowerCase();
   const q = query.toLowerCase();
   if (lower === q) return 1000;
-  const base = lower.split('/').pop() ?? lower;
+  const slashIdx = lower.lastIndexOf('/');
+  const base = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
   if (base.startsWith(q)) return 800 - base.length;
   if (lower.startsWith(q)) return 650 - lower.length;
   const idx = lower.indexOf(q);
@@ -44,6 +45,16 @@ function fuzzyScore(candidate: string, query: string): number {
     if (lower[i] === q[qi]) qi += 1;
   }
   return qi === q.length ? 200 - lower.length * 0.2 : -1;
+}
+
+function findTokenEnd(text: string, cursor: number): number {
+  let end = cursor;
+  while (end < text.length) {
+    const ch = text.charCodeAt(end);
+    if (ch === 32 || (ch >= 9 && ch <= 13) || (ch >= 0x80 && /\s/.test(text[end]!))) break;
+    end += 1;
+  }
+  return end;
 }
 
 export function resolveComposerAutocomplete(params: {
@@ -66,11 +77,21 @@ export function resolveComposerAutocomplete(params: {
   const slashMatch = /^\/([^\s]*)$/.exec(beforeCursor);
   if (slashMatch) {
     const query = (slashMatch[1] ?? '').trim().toLowerCase();
-    const remoteCommands = codexGoal ? [{
-      name: 'goal',
-      description: isEn ? 'View or set a goal. Use pause, resume, edit or clear to manage it.'
-        : '查看或设置任务目标，可暂停、恢复、编辑或清除',
-    }] : nativeCommands ?? [];
+    const rawRemoteCommands: NativeSlashCommand[] = [
+      ...(codexGoal ? [{
+        name: 'goal',
+        description: isEn ? 'View or set a goal. Use pause, resume, edit or clear to manage it.'
+          : '查看或设置任务目标，可暂停、恢复、编辑或清除',
+      }] : []),
+      ...(nativeCommands ?? []),
+    ];
+    const seenRemoteCommands = new Set<string>();
+    const remoteCommands = rawRemoteCommands.filter((cmd) => {
+      const key = cmd.name.trim().toLowerCase();
+      if (!key || seenRemoteCommands.has(key)) return false;
+      seenRemoteCommands.add(key);
+      return true;
+    });
     const builtins: ComposerAutocompleteItem[] =
       !localOsmat
         ? remoteCommands.map((cmd) => ({
@@ -145,7 +166,7 @@ export function resolveComposerAutocomplete(params: {
       .map((x) => x.item);
 
     if (scored.length === 0) return null;
-    return { mode: 'slash', tokenStart: 0, tokenEnd: cursor, query, items: scored };
+    return { mode: 'slash', tokenStart: 0, tokenEnd: findTokenEnd(text, cursor), query, items: scored };
   }
 
   // 2. `@file` fuzzy workspace path & directory mention anywhere after start-of-string or whitespace.
@@ -155,13 +176,14 @@ export function resolveComposerAutocomplete(params: {
     const query = atMatch[2] ?? '';
     const leadingLen = atMatch[1]?.length ?? 0;
     const tokenStart = atMatch.index + leadingLen;
-    const scored = workspaceFiles
-      .map((f) => {
-        const candidate = f.isDir ? `${f.path}/` : f.path;
-        const baseScore = fuzzyScore(candidate, query);
-        return { item: f, score: baseScore > 0 ? baseScore + (f.isDir ? 0 : 10) : -1 };
-      })
-      .filter((x) => x.score > 0)
+    const matched: Array<{ item: WorkspaceTreeFileItem; score: number }> = [];
+    for (let i = 0; i < workspaceFiles.length; i += 1) {
+      const f = workspaceFiles[i]!;
+      const candidate = f.isDir ? `${f.path}/` : f.path;
+      const baseScore = fuzzyScore(candidate, query);
+      if (baseScore > 0) matched.push({ item: f, score: baseScore + (f.isDir ? 0 : 10) });
+    }
+    const scored = matched
       .sort((a, b) => b.score - a.score)
       .slice(0, 8)
       .map<ComposerAutocompleteItem>(({ item }) => ({
@@ -175,7 +197,7 @@ export function resolveComposerAutocomplete(params: {
       }));
 
     if (scored.length === 0) return null;
-    return { mode: 'file', tokenStart, tokenEnd: cursor, query, items: scored };
+    return { mode: 'file', tokenStart, tokenEnd: findTokenEnd(text, cursor), query, items: scored };
   }
 
   return null;
@@ -187,7 +209,10 @@ export function applyAutocompleteSelectionWithCursor(
   item: ComposerAutocompleteItem,
 ): { nextText: string; nextCursor: number } {
   const replacement = item.insertText ?? `${item.label} `;
-  const nextText = `${text.slice(0, match.tokenStart)}${replacement}${text.slice(match.tokenEnd)}`;
+  const afterStart = replacement.endsWith(' ') && text[match.tokenEnd] === ' '
+    ? match.tokenEnd + 1
+    : match.tokenEnd;
+  const nextText = `${text.slice(0, match.tokenStart)}${replacement}${text.slice(afterStart)}`;
   return { nextText, nextCursor: match.tokenStart + replacement.length };
 }
 
@@ -227,10 +252,36 @@ export function useComposerAutocompleteController(params: {
   const [cursorIndex, setCursorIndex] = useState<number>(composerText.length);
   const [acIndex, setAcIndex] = useState<number>(0);
   const [dismissedTokenKey, setDismissedTokenKey] = useState<string | null>(null);
-  const [wsFilesCache, setWsFilesCache] = useState<WorkspaceTreeFileItem[]>([]);
+  const [wsFilesState, setWsFilesState] = useState<{ path: string; files: WorkspaceTreeFileItem[] }>(() => ({
+    path: currentWsPath,
+    files: [],
+  }));
+  const wsFilesCache = wsFilesState.path === currentWsPath ? wsFilesState.files : [];
   const wsCacheKeyRef = useRef<string>('');
   const wsReqSeqRef = useRef<number>(0);
   const fetchedSubDirsRef = useRef<Set<string>>(new Set());
+  const prevWsPathRef = useRef<string>(currentWsPath);
+  const prevScopeAgentRef = useRef<string>(`${draftScopeKey}\0${agentId ?? ''}`);
+
+  useEffect(() => {
+    if (prevWsPathRef.current === currentWsPath) return;
+    prevWsPathRef.current = currentWsPath;
+    wsReqSeqRef.current += 1;
+    wsCacheKeyRef.current = '';
+    fetchedSubDirsRef.current.clear();
+    setWsFilesState({ path: currentWsPath, files: [] });
+    setAcIndex(0);
+    setDismissedTokenKey(null);
+  }, [currentWsPath]);
+
+  useEffect(() => {
+    const nextKey = `${draftScopeKey}\0${agentId ?? ''}`;
+    if (prevScopeAgentRef.current === nextKey) return;
+    prevScopeAgentRef.current = nextKey;
+    setCursorIndex(composerTextRef.current.length);
+    setAcIndex(0);
+    setDismissedTokenKey(null);
+  }, [draftScopeKey, agentId, composerTextRef]);
 
   const syncCursorFromTextarea = useCallback((el?: HTMLTextAreaElement | null) => {
     const target = el ?? textareaRef.current;
@@ -263,7 +314,7 @@ export function useComposerAutocompleteController(params: {
   useEffect(() => {
     if (disabled || activeAtQuery === null) return;
     if (!currentWsPath) {
-      if (wsFilesCache.length > 0) setWsFilesCache([]);
+      if (wsFilesCache.length > 0) setWsFilesState({ path: '', files: [] });
       wsCacheKeyRef.current = '';
       fetchedSubDirsRef.current.clear();
       return;
@@ -272,9 +323,18 @@ export function useComposerAutocompleteController(params: {
       wsCacheKeyRef.current = cacheKey;
       fetchedSubDirsRef.current.clear();
       const seq = ++wsReqSeqRef.current;
-      void store.listWorkspaceTree('', { recursive: true, workspacePath: currentWsPath }).then((files) => {
-        if (seq === wsReqSeqRef.current && Array.isArray(files)) setWsFilesCache(files);
-      });
+      void store.listWorkspaceTree('', { recursive: true, workspacePath: currentWsPath }).then(
+        (files) => {
+          if (seq === wsReqSeqRef.current && Array.isArray(files)) {
+            setWsFilesState({ path: currentWsPath, files });
+          }
+        },
+        () => {
+          if (seq === wsReqSeqRef.current && wsCacheKeyRef.current === cacheKey) {
+            wsCacheKeyRef.current = '';
+          }
+        },
+      );
       return;
     }
     const slashIdx = activeAtQuery.lastIndexOf('/');
@@ -283,14 +343,22 @@ export function useComposerAutocompleteController(params: {
       if (subDir && !fetchedSubDirsRef.current.has(subDir) && !wsFilesCache.some((f) => f.path.startsWith(`${subDir}/`))) {
         fetchedSubDirsRef.current.add(subDir);
         const seq = ++wsReqSeqRef.current;
-        void store.listWorkspaceTree(subDir, { recursive: false, workspacePath: currentWsPath }).then((more) => {
-          if (seq !== wsReqSeqRef.current || !Array.isArray(more) || more.length === 0) return;
-          setWsFilesCache((prev) => {
-            const seen = new Set(prev.map((x) => x.path));
-            const added = more.filter((x) => !seen.has(x.path));
-            return added.length > 0 ? [...prev, ...added] : prev;
-          });
-        });
+        void store.listWorkspaceTree(subDir, { recursive: false, workspacePath: currentWsPath }).then(
+          (more) => {
+            if (seq !== wsReqSeqRef.current || !Array.isArray(more) || more.length === 0) return;
+            setWsFilesState((prev) => {
+              if (prev.path !== currentWsPath) return prev;
+              const seen = new Set(prev.files.map((x) => x.path));
+              const added = more.filter((x) => !seen.has(x.path));
+              return added.length > 0 ? { path: currentWsPath, files: [...prev.files, ...added] } : prev;
+            });
+          },
+          () => {
+            if (seq === wsReqSeqRef.current) {
+              fetchedSubDirsRef.current.delete(subDir);
+            }
+          },
+        );
       }
     }
   }, [disabled, activeAtQuery, currentWsPath, cacheKey, store, wsFilesCache]);
@@ -378,10 +446,19 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
   agentId?: string;
   agentLabel?: string;
 }) {
+  const activeOptionRef = useRef<HTMLButtonElement | null>(null);
+  const mouseDownSelectedIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (match && activeIndex >= match.items.length) {
-      onHoverIndex(0);
+    if (!match || match.items.length === 0) {
+      mouseDownSelectedIdRef.current = null;
+      return;
     }
+    if (activeIndex >= match.items.length) {
+      onHoverIndex(0);
+      return;
+    }
+    activeOptionRef.current?.scrollIntoView?.({ block: 'nearest' });
   }, [activeIndex, match, onHoverIndex]);
 
   if (!match || match.items.length === 0) return null;
@@ -432,12 +509,22 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
         return (
           <button
             key={item.id}
+            ref={selected ? activeOptionRef : undefined}
             type="button"
             role="option"
             aria-selected={selected}
             onMouseEnter={() => onHoverIndex(idx)}
             onMouseDown={(e) => {
               e.preventDefault();
+              mouseDownSelectedIdRef.current = item.id;
+              onSelect(item);
+            }}
+            onClick={() => {
+              if (mouseDownSelectedIdRef.current === item.id) {
+                mouseDownSelectedIdRef.current = null;
+                return;
+              }
+              mouseDownSelectedIdRef.current = null;
               onSelect(item);
             }}
             style={{

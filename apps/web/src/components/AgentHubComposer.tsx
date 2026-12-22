@@ -147,6 +147,18 @@ export async function readFileAsRemoteAttachment(file: File): Promise<RemoteAtta
   });
 }
 
+export function computeOpenSlashDraft(draft: string): { nextText: string; nextCursor: number } {
+  const trimmedStart = draft.trimStart();
+  if (trimmedStart.startsWith('/')) {
+    const wsIdx = trimmedStart.search(/\s/);
+    return {
+      nextText: trimmedStart,
+      nextCursor: wsIdx >= 0 ? wsIdx : trimmedStart.length,
+    };
+  }
+  return { nextText: `/${draft}`, nextCursor: 1 };
+}
+
 export const AgentHubComposer = memo(function AgentHubComposer({
   session,
   codexGoal,
@@ -233,6 +245,17 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const [cursorIndex, setCursorIndex] = useState<number>(promptDraft.length);
   const [slashIndex, setSlashIndex] = useState<number>(0);
   const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
+  const promptDraftRef = useRef<string>(promptDraft);
+  promptDraftRef.current = promptDraft;
+  const sessionScopeKey = `${session.runnerId}\0${session.hubSessionId}\0${session.agent}`;
+  const prevSessionScopeRef = useRef<string>(sessionScopeKey);
+  useEffect(() => {
+    if (prevSessionScopeRef.current === sessionScopeKey) return;
+    prevSessionScopeRef.current = sessionScopeKey;
+    setCursorIndex(promptDraftRef.current.length);
+    setSlashIndex(0);
+    setDismissedSlashKey(null);
+  }, [sessionScopeKey]);
   const attachMenuOpen = openPopover === 'attach';
   const permMenuOpen = openPopover === 'perm';
   const modelMenuOpen = openPopover === 'model';
@@ -408,16 +431,16 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       if (slashTokenKey) setDismissedSlashKey(slashTokenKey);
       return;
     }
-    const next = promptDraft.trim().startsWith('/') ? promptDraft : `/${promptDraft}`;
+    const { nextText, nextCursor } = computeOpenSlashDraft(promptDraft);
     setDismissedSlashKey(null);
     setSlashIndex(0);
-    onPromptDraftChange(next);
-    setCursorIndex(1);
+    onPromptDraftChange(nextText);
+    setCursorIndex(nextCursor);
     window.requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
       el.focus();
-      try { el.setSelectionRange(1, 1); } catch { /* ignore */ }
+      try { el.setSelectionRange(nextCursor, nextCursor); } catch { /* ignore */ }
     });
   };
 

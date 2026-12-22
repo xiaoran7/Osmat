@@ -15,7 +15,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
+import { computeOpenSlashDraft } from '../src/components/AgentHubComposer';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
+import {
+  applyAutocompleteSelectionWithCursor,
+  resolveComposerAutocomplete,
+} from '../src/components/ComposerSlashAndFileMenu';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
@@ -690,5 +695,85 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
     expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+  });
+
+  it('INV-7 & INV-10: merges codexGoal with nativeCommands, replaces full mid-word tokens, fixes openSlashMenu caret, and re-validates pickedAgent on runner fallback', () => {
+    // 1. codexGoal merges and deduplicates with nativeCommands (case-insensitive)
+    const codexSlash = resolveComposerAutocomplete({
+      text: '/',
+      cursorIndex: 1,
+      skills: [],
+      workspaceFiles: [],
+      isEn: true,
+      agentId: 'codex',
+      codexGoal: true,
+      nativeCommands: [
+        { name: 'review', description: 'Review current diff' },
+        { name: 'GOAL', description: 'Duplicate goal from runner' },
+      ],
+    });
+    expect(codexSlash?.items.map((item) => item.label)).toEqual(['/goal', '/review']);
+
+    // 2. Mid-word @file and /slash replacement replaces entire whitespace-delimited token cleanly
+    const files = [
+      { path: 'src/components/App.tsx', name: 'App.tsx', isDir: false, sizeBytes: 120, updatedAt: '' },
+      { path: 'src/components/Button.tsx', name: 'Button.tsx', isDir: false, sizeBytes: 120, updatedAt: '' },
+    ];
+    const fileDraft = 'Check @src/components/App.tsx please';
+    const fileMatch = resolveComposerAutocomplete({ text: fileDraft, cursorIndex: 11, skills: [], workspaceFiles: files, isEn: true });
+    expect(fileMatch?.tokenEnd).toBe(29);
+    const buttonItem = fileMatch!.items.find((item) => item.label === '@src/components/Button.tsx')!;
+    const fileApplied = applyAutocompleteSelectionWithCursor(fileDraft, fileMatch!, buttonItem);
+    expect(fileApplied.nextText).toBe('Check @src/components/Button.tsx please');
+    expect(fileApplied.nextCursor).toBe('Check @src/components/Button.tsx '.length);
+
+    const slashDraft = '/review notes';
+    const slashMatch = resolveComposerAutocomplete({ text: slashDraft, cursorIndex: 4, skills: [], workspaceFiles: [], isEn: true, agentId: 'osmat' });
+    expect(slashMatch?.tokenEnd).toBe(7);
+    const slashApplied = applyAutocompleteSelectionWithCursor(slashDraft, slashMatch!, {
+      id: 'cmd:compact', mode: 'slash', label: '/compact', description: '', action: 'compact', insertText: '/compact ',
+    });
+    expect(slashApplied.nextText).toBe('/compact notes');
+    expect(slashApplied.nextCursor).toBe('/compact '.length);
+
+    // 3. openSlashMenu places caret at end of existing or leading-whitespace slash token
+    expect(computeOpenSlashDraft('/rev')).toEqual({ nextText: '/rev', nextCursor: 4 });
+    expect(computeOpenSlashDraft('  /rev foo')).toEqual({ nextText: '/rev foo', nextCursor: 4 });
+    expect(computeOpenSlashDraft('')).toEqual({ nextText: '/', nextCursor: 1 });
+
+    // 4. ComposerRemoteTargetPicker re-validates pickedAgent when activeRunner falls back to another runner
+    const fallbackRunner = makeRunner({
+      id: 'dev_fallback',
+      deviceName: 'fallback-pc',
+      availableAgents: [
+        { id: 'codex', label: 'Codex', kind: 'native', available: true, launchable: true },
+        { id: 'antigravity', label: 'Antigravity', kind: 'native', available: false, launchable: false },
+      ],
+    });
+    const fallbackHub = {
+      configured: true, loading: false, error: '', runners: [fallbackRunner], onlineRunners: [fallbackRunner],
+      sessions: [], activeTarget: null, allPendingApprovals: [], allPendingQuestions: [],
+      pendingCountForSession: () => 0, refreshSnapshot: async () => {},
+    } as unknown as AgentHubGlobalStore;
+    const fallbackHtml = renderToStaticMarkup(
+      createElement(ComposerRemoteTargetPicker, {
+        store: createStubStore(),
+        agentHub: fallbackHub,
+        currentTarget: {
+          runnerId: 'dev_gone',
+          runnerName: 'gone-pc',
+          workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+          label: 'Example-App',
+          agentType: 'antigravity',
+        },
+        isEn: true,
+        onSelectTarget: () => {},
+        onBrowseRemoteFolder: () => {},
+        onOpenGatewaySettings: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(fallbackHtml).toContain('Codex</span>');
+    expect(fallbackHtml).not.toContain('No agent is ready on this device.');
   });
 });

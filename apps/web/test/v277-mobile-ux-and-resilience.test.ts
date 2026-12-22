@@ -374,4 +374,21 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
       resetAndroidLoopbackTokenCacheForTest();
     }
   });
+
+  it('9. INV-8: clears autocomplete workspace cache on switch, retries on rejection, resets on scope/agent change, and wires touch onClick + scrollIntoView', () => {
+    const acSrc = readFileSync(resolve(import.meta.dirname, '../src/components/ComposerSlashAndFileMenu.tsx'), 'utf8');
+    // Workspace cache is keyed by currentWsPath and cleared immediately on currentWsPath changes
+    expect(acSrc).toContain('wsFilesState.path === currentWsPath ? wsFilesState.files : []');
+    expect(acSrc).toContain('prevWsPathRef.current === currentWsPath');
+    expect(acSrc).toContain('fetchedSubDirsRef.current.clear()');
+    // Rejection resets wsCacheKeyRef so subsequent retries can fetch again
+    expect(acSrc).toContain('wsCacheKeyRef.current === cacheKey');
+    // Scope/agent change resets cursorIndex, acIndex, and dismissedTokenKey
+    expect(acSrc).toContain('prevScopeAgentRef.current === nextKey');
+    expect(acSrc).toContain('setCursorIndex(composerTextRef.current.length)');
+    // Touch/keyboard onClick with duplicate guard and active option scrollIntoView
+    expect(acSrc).toContain('mouseDownSelectedIdRef');
+    expect(acSrc).toContain('onClick={() => {');
+    expect(acSrc).toContain("scrollIntoView?.({ block: 'nearest' })");
+  });
 });
