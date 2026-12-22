@@ -17,8 +17,8 @@ import type {
 } from '../types/product';
 import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
-  getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
-  resolveAttachmentScopeKey, settleSessionQueue,
+  appendLiveEntryToSession, getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
+  resolveAttachmentScopeKey, resolveSessionActiveLeafId, settleSessionQueue,
 } from './productSessionTree';
 import {
   createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
@@ -155,17 +155,16 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       deltaRafId = window.requestAnimationFrame(() => { deltaRafId = null; flushStreamDelta(); });
     };
 
-    const pushEntry = (entry: SessionTreeEntry) => {
-      if (deletedSessionIdsRef.current.has(ctx.sid) || knownEntryIds.has(entry.id)) return;
+    const pushEntry = (draft: Omit<SessionTreeEntry, 'parentId'>) => {
+      if (deletedSessionIdsRef.current.has(ctx.sid) || knownEntryIds.has(draft.id)) return;
+      const cur = sessionsRef.current.find((s) => s.sessionId === ctx.sid);
+      const entry: SessionTreeEntry = {
+        ...draft,
+        parentId: liveEntries.at(-1)?.id ?? (cur ? resolveSessionActiveLeafId(cur.entries, cur.activeLeafId) : null),
+      };
       knownEntryIds.add(entry.id);
       liveEntries.push(entry);
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.sessionId === ctx.sid && !s.entries.some((x) => x.id === entry.id)
-            ? { ...s, activeLeafId: entry.id, entries: [...s.entries, entry], updatedAt: entry.timestamp }
-            : s,
-        ),
-      );
+      setSessions((prev) => prev.map((s) => (s.sessionId === ctx.sid ? appendLiveEntryToSession(s, entry) : s)));
     };
 
     const flushCompletedAssistantSegment = () => {
@@ -174,7 +173,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       assistantSegmentSeq += 1;
       pushEntry({
         id: `${effectiveRunId}_assistant_t${assistantSegmentSeq}`,
-        parentId: liveEntries.at(-1)?.id ?? null,
         timestamp: new Date().toISOString(),
         kind: 'assistant',
         harnessMode: resolvedMode,
@@ -221,7 +219,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         }));
         pushEntry({
           id: ev.toolCallId,
-          parentId: liveEntries.at(-1)?.id ?? null,
           timestamp: new Date().toISOString(),
           kind: 'tool_call',
           harnessMode: resolvedMode,
@@ -248,7 +245,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         }));
         pushEntry({
           id: `${ev.toolCallId}_res`,
-          parentId: liveEntries.at(-1)?.id ?? ev.toolCallId,
           timestamp: new Date().toISOString(),
           kind: 'tool_result',
           harnessMode: resolvedMode,
@@ -268,7 +264,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         flushStreamDelta();
         pushEntry({
           id: `${effectiveRunId}_compact_${Date.now()}`,
-          parentId: liveEntries.at(-1)?.id ?? null,
           timestamp: new Date().toISOString(),
           kind: 'compaction',
           harnessMode: resolvedMode,
@@ -324,7 +319,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
           pushEntry({
             id: `${effectiveRunId}_assistant`,
-            parentId: liveEntries.at(-1)?.id ?? null,
             timestamp: new Date().toISOString(),
             kind: 'assistant',
             harnessMode: resolvedMode,

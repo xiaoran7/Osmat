@@ -20,7 +20,7 @@ import type {
 } from '../types/product';
 import {
   appendQueuedItemToRecord, clearSessionQueueInRecord, createQueuedFollowUpItem,
-  mergeSessionEntriesPreservingLive, removeQueuedItemFromRecord, resolveAttachmentScopeKey,
+  mergeStreamingSessionHistory, removeQueuedItemFromRecord, resolveAttachmentScopeKey,
   WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
@@ -294,7 +294,7 @@ export function useProductStore(): OsmatProductStore {
     setSessions(previous => pruneCachedSessionEntries(hydratedSessionLruRef.current, sortSessionsList(previous.map(session => {
       if (session.sessionId !== id) return session;
       return streamingRunRef.current?.sessionId === id
-        ? { ...fresh, entries: mergeSessionEntriesPreservingLive(fresh.entries, session.entries) } : fresh;
+        ? mergeStreamingSessionHistory(fresh, session) : fresh;
     })), id, streamingRunRef.current?.sessionId ?? null, getActiveConnectionInfo().mode !== 'browser-local'));
   }, []);
 

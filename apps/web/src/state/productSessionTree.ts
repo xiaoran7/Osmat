@@ -3,7 +3,7 @@
  * Extracted from `useProductStore.ts` / `productRunActions.ts` to keep every file clean and <= 800 lines.
  * Author: Tanner
  */
-import type { SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
+import type { PersistentChatSession, SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
 
 export interface QueuedFollowUpItem {
   paused?: boolean;
@@ -123,24 +123,83 @@ export function buildSiblingBranchIndex(
 }
 
 /**
+ * Resolves the active leaf entry ID for a session, falling back to the last entry
+ * when `activeLeafId` is unset or no longer present in `entries`.
+ */
+export function resolveSessionActiveLeafId(
+  entries: ReadonlyArray<SessionTreeEntry>,
+  activeLeafId?: string | null,
+): string | null {
+  if (entries.length === 0) return null;
+  if (activeLeafId && entries.some((e) => e.id === activeLeafId)) return activeLeafId;
+  return entries[entries.length - 1]!.id;
+}
+
+/**
+ * Appends a live streaming entry to a session, resolving a null parentId from the
+ * session's current active leaf so reattached runs stay linked to prior history.
+ */
+export function appendLiveEntryToSession(
+  session: PersistentChatSession,
+  entry: SessionTreeEntry,
+): PersistentChatSession {
+  if (session.entries.some((x) => x.id === entry.id)) return session;
+  const parentId = entry.parentId ?? (entry.kind !== 'user' ? resolveSessionActiveLeafId(session.entries, session.activeLeafId) : null);
+  const linked = parentId === entry.parentId ? entry : { ...entry, parentId };
+  return {
+    ...session,
+    activeLeafId: linked.id,
+    entries: [...session.entries, linked],
+    updatedAt: linked.timestamp,
+  };
+}
+
+/**
  * Merges a freshly fetched server session with any newer live-streaming local entries
- * so `selectSession` never wipes in-flight streaming entries.
+ * so `selectSession` / `loadHistory` never wipes in-flight streaming entries and
+ * re-anchors leading orphan non-user live entries onto the hydrated active leaf.
  */
 export function mergeSessionEntriesPreservingLive(
   freshEntries: readonly SessionTreeEntry[],
   existingEntries: readonly SessionTreeEntry[],
+  freshActiveLeafId?: string | null,
 ): SessionTreeEntry[] {
   if (existingEntries.length === 0) return [...freshEntries];
   if (freshEntries.length === 0) return [...existingEntries];
   const merged = [...freshEntries];
   const knownIds = new Set(freshEntries.map((e) => e.id));
+  const anchorLeafId = resolveSessionActiveLeafId(freshEntries, freshActiveLeafId);
+  let sawLiveEntry = false;
   for (const e of existingEntries) {
     if (!knownIds.has(e.id)) {
       knownIds.add(e.id);
+      if (!sawLiveEntry) {
+        sawLiveEntry = true;
+        if (!e.parentId && e.kind !== 'user' && anchorLeafId) {
+          merged.push({ ...e, parentId: anchorLeafId });
+          continue;
+        }
+      }
       merged.push(e);
     }
   }
   return merged;
+}
+
+/**
+ * Merges freshly loaded history into an active streaming session, re-anchoring orphan
+ * live entries onto the hydrated active leaf and keeping `activeLeafId` on the latest live entry.
+ */
+export function mergeStreamingSessionHistory(
+  fresh: PersistentChatSession,
+  existing: PersistentChatSession,
+): PersistentChatSession {
+  const entries = mergeSessionEntriesPreservingLive(fresh.entries, existing.entries, fresh.activeLeafId);
+  const hasPreservedLive = entries.length > fresh.entries.length;
+  const activeLeafId = hasPreservedLive
+    ? (entries.at(-1)?.id ?? existing.activeLeafId ?? fresh.activeLeafId)
+    : (fresh.activeLeafId ?? existing.activeLeafId);
+  return activeLeafId !== undefined ? { ...fresh, entries, activeLeafId } : { ...fresh, entries };
 }
 
 export function createQueuedFollowUpItem(
