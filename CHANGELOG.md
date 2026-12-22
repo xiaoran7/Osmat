@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 `POST /v1/prompt/compile` 遗漏服务端 `extraTools` 与分支已发现延迟工具并覆写 `productStore.promptCache` 导致后续实时回合 KV-Cache 失效的问题：`@osmat/harness` 导出同构 `resolveLoopToolSurface` 与只读缓存探测 `peekSessionPromptCache`/`previewSessionPrompt`，`@osmat/server` 在 `prompt-preview.ts` 复用 `buildServerExtraToolRuntimes` 并使预览对活跃会话缓存严格只读（冷会话预览冻结隔离至独立预览缓存）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -71,8 +71,11 @@ export {
   SessionPromptCache,
   compileThreeTierSystemPrompt,
   computeDeterministicPrefixHash,
+  computePromptConfigurationHash,
   estimatePromptTokens,
   formatShanghaiDate,
+  peekSessionPromptCache,
+  previewSessionPrompt,
   resolvePromptTierArchitecture,
   truncateAgentsMdSmart,
 } from './system-prompt-engine.js';
@@ -139,6 +142,14 @@ export {
   parseOsc7501Status,
   recommendCollabDispatchMode,
 } from './collab-guards.js';
+
+export {
+  resolveLoopToolSurface,
+} from './agent-loop-turn-helpers.js';
+export type {
+  ResolveLoopToolSurfaceParams,
+  ResolvedLoopToolSurface,
+} from './agent-loop-turn-helpers.js';
 
 export {
   evaluateToolApprovalRequirement,

@@ -25,6 +25,9 @@ import {
   dispatchExtendedProductionTool,
   formatHashlines,
   globToRegExp,
+  peekSessionPromptCache,
+  previewSessionPrompt,
+  resolveLoopToolSurface,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
   runCompressionCommitFence,
@@ -577,5 +580,117 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     });
     expect(isoBlocked?.toolStatus).toBe('blocked');
     expect(isoBlocked?.isError).toBe(true);
+  });
+
+  it('resolves branch-scoped tool surfaces and peeks prompt cache without mutating live cache', () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Inspect workspace'), diy, 'pi-sovereign');
+    const extraTools = [
+      {
+        name: 'bg_process',
+        description: 'Manage background tasks',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+      },
+    ];
+
+    const coldSurface = resolveLoopToolSurface({
+      decision,
+      surface: 'desktop',
+      adbConnected: false,
+      tieredTools: true,
+      extraTools,
+    });
+    expect(coldSurface.activeTools.map((t) => t.name)).toContain('tool_search');
+    expect(coldSurface.activeTools.map((t) => t.name)).not.toContain('bg_process');
+    expect(coldSurface.deferredToolPool.map((t) => t.name)).toContain('bg_process');
+
+    const priorEntries = [
+      {
+        id: 'e1',
+        parentId: null,
+        timestamp: '2026-12-22T00:00:00.000Z',
+        kind: 'user' as const,
+        title: 'User',
+        content: 'Search tools',
+        harnessMode: 'pi-sovereign' as const,
+      },
+      {
+        id: 'e2-main',
+        parentId: 'e1',
+        timestamp: '2026-12-22T00:00:01.000Z',
+        kind: 'tool_result' as const,
+        title: 'tool_search',
+        toolName: 'tool_search',
+        content: JSON.stringify({ ok: true, activated: [{ name: 'bg_process' }, { name: 'grep_search' }] }),
+        harnessMode: 'pi-sovereign' as const,
+      },
+      {
+        id: 'e2-sibling',
+        parentId: 'e1',
+        timestamp: '2026-12-22T00:00:02.000Z',
+        kind: 'tool_result' as const,
+        title: 'tool_search',
+        toolName: 'tool_search',
+        content: JSON.stringify({ ok: true, activated: [{ name: 'glob_files' }] }),
+        harnessMode: 'pi-sovereign' as const,
+      },
+    ];
+
+    // Branch-scoped replay along e2-main restores bg_process + grep_search, not sibling glob_files
+    const mainBranchSurface = resolveLoopToolSurface({
+      decision,
+      surface: 'desktop',
+      adbConnected: false,
+      tieredTools: true,
+      extraTools,
+      priorEntries,
+      activeLeafId: 'e2-main',
+    });
+    expect(mainBranchSurface.activeTools.map((t) => t.name)).toContain('bg_process');
+    expect(mainBranchSurface.activeTools.map((t) => t.name)).toContain('grep_search');
+    expect(mainBranchSurface.activeTools.map((t) => t.name)).not.toContain('glob_files');
+
+    // Legacy session without activeLeafId defaults to tail entry (e2-sibling)
+    const legacySurface = resolveLoopToolSurface({
+      decision,
+      surface: 'desktop',
+      adbConnected: false,
+      tieredTools: true,
+      extraTools,
+      priorEntries,
+    });
+    expect(legacySurface.activeTools.map((t) => t.name)).toContain('glob_files');
+    expect(legacySurface.activeTools.map((t) => t.name)).not.toContain('bg_process');
+
+    // Read-only peek & preview never write to SessionPromptCache
+    const cache = new SessionPromptCache();
+    const baseParams = {
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      strengthProfile: 'strong-pi' as const,
+      capabilities: { platform: 'linux' as const, workspaceRoot: '/tmp/ws' },
+      activeToolNames: mainBranchSurface.activeTools.map((t) => t.name),
+    };
+    const coldPreview = previewSessionPrompt(cache, 'sess-ro', baseParams);
+    expect(coldPreview.fromCache).toBe(false);
+    expect(cache.has('sess-ro')).toBe(false);
+
+    const live = cache.getOrCompile('sess-ro', baseParams);
+    expect(live.fromCache).toBe(false);
+    const peekHit = peekSessionPromptCache(cache, 'sess-ro', baseParams);
+    expect(peekHit.fromCache).toBe(true);
+    expect(peekHit.prompt?.configurationHash).toBe(live.prompt.configurationHash);
+
+    const overrideDecision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Inspect workspace'), diy, 'omo-guarded');
+    const overridePreview = previewSessionPrompt(cache, 'sess-ro', {
+      ...baseParams,
+      decision: overrideDecision,
+      strengthProfile: 'weak-omo',
+    });
+    expect(overridePreview.fromCache).toBe(false);
+    expect(overridePreview.prompt.cachePrefixPreserved).toBe(false);
+    // Live cache entry remains completely untouched
+    expect(cache.get('sess-ro')?.configurationHash).toBe(live.prompt.configurationHash);
   });
 });

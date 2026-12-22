@@ -410,22 +410,53 @@ export function compileThreeTierSystemPrompt(
   };
 }
 
-// Memory, skills and transient device/git state stay frozen until a checkpoint or explicit refresh.
-export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
+export function computePromptConfigurationHash(params: CompileSystemPromptParams): string {
   const { model, decision, capabilities } = params;
-  const configurationHash = computeDeterministicPrefixHash(JSON.stringify([
+  return computeDeterministicPrefixHash(JSON.stringify([
     model.id, model.provider, decision.resolvedMode, decision.executionPlane, params.strengthProfile ?? 'auto',
     decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
     capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
     params.activeToolNames ?? decision.activeTools, params.conversationDate,
   ]));
+}
+
+export function peekSessionPromptCache(
+  cache: PromptCachePort,
+  sessionId: string,
+  params: CompileSystemPromptParams,
+): { configurationHash: string; prompt?: CompiledSystemPrompt; fromCache: boolean } {
+  const configurationHash = computePromptConfigurationHash(params);
   const cached = cache.get(sessionId);
-  if (cached?.configurationHash === configurationHash) return { prompt: cached, fromCache: true };
+  if (cached?.configurationHash === configurationHash) {
+    return { configurationHash, prompt: cached, fromCache: true };
+  }
+  return { configurationHash, fromCache: false };
+}
+
+export function previewSessionPrompt(
+  cache: PromptCachePort,
+  sessionId: string,
+  params: CompileSystemPromptParams,
+): { prompt: CompiledSystemPrompt; fromCache: boolean } {
+  const peeked = peekSessionPromptCache(cache, sessionId, params);
+  if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
+  const prompt = compileThreeTierSystemPrompt({
+    ...params,
+    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId),
+  });
+  prompt.configurationHash = peeked.configurationHash;
+  return { prompt, fromCache: false };
+}
+
+// Memory, skills and transient device/git state stay frozen until a checkpoint or explicit refresh.
+export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
+  const peeked = peekSessionPromptCache(cache, sessionId, params);
+  if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
   const prompt = compileThreeTierSystemPrompt({
     ...params, previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId),
   });
-  prompt.configurationHash = configurationHash;
+  prompt.configurationHash = peeked.configurationHash;
   cache.set(sessionId, prompt);
   return { prompt, fromCache: false };
 }
@@ -469,6 +500,13 @@ export class SessionPromptCache implements PromptCachePort {
   public clear(): void {
     this.cache.clear();
     this.lastPrefixHashes.clear();
+  }
+
+  public peek(
+    sessionId: string,
+    params: CompileSystemPromptParams,
+  ): { configurationHash: string; prompt?: CompiledSystemPrompt; fromCache: boolean } {
+    return peekSessionPromptCache(this, sessionId, params);
   }
 
   public getOrCompile(

@@ -201,22 +201,30 @@ export function evaluatePostTurnCompletionGuards(params: {
   return false;
 }
 
-export function initializeLoopToolSurface(params: {
-  options: LiveAgentLoopOptions;
+export interface ResolveLoopToolSurfaceParams {
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
-  subagentDepth: number;
-  readonlySubagent: boolean;
-}): {
+  tieredTools?: boolean;
+  extraTools?: readonly WireToolSchema[];
+  priorEntries?: readonly SessionTreeEntry[];
+  activeLeafId?: string | null;
+  subagentDepth?: number;
+  readonlySubagent?: boolean;
+}
+
+export interface ResolvedLoopToolSurface {
   activeTools: WireToolSchema[];
   deferredToolPool: WireToolSchema[];
   toolSchemaMap: Map<string, WireToolSchema>;
   extraToolNames: Set<string>;
-  hasCatchAllExtraExecutor: boolean;
-} {
-  const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
-  const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
+}
+
+export function resolveLoopToolSurface(params: ResolveLoopToolSurfaceParams): ResolvedLoopToolSurface {
+  const { decision, surface, adbConnected } = params;
+  const subagentDepth = params.subagentDepth ?? 0;
+  const readonlySubagent = params.readonlySubagent === true;
+  const tiered = params.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
   const baseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
   });
@@ -229,9 +237,9 @@ export function initializeLoopToolSurface(params: {
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => !baseTools.some((bt) => bt.name === s.name),
   );
-  const builtInNames = new Set([...baseTools, ...deferredToolPool].map(tool => tool.name));
-  const extraFiltered = options.extraTools?.length && !readonlySubagent
-    ? options.extraTools.filter(tool => !builtInNames.has(tool.name))
+  const builtInNames = new Set([...baseTools, ...deferredToolPool].map((tool) => tool.name));
+  const extraFiltered = params.extraTools?.length && !readonlySubagent
+    ? params.extraTools.filter((tool) => !builtInNames.has(tool.name))
     : [];
   const activeTools: WireToolSchema[] = [...baseTools];
   if (tiered && decision.resolvedMode === 'pi-sovereign') deferredToolPool.push(...extraFiltered);
@@ -241,16 +249,18 @@ export function initializeLoopToolSurface(params: {
   }
   const toolSchemaMap = new Map<string, WireToolSchema>(activeTools.map((t) => [t.name, t]));
   // The session cache can point at a sibling branch. Replay the actual discoveries, even before a checkpoint.
-  if (options.priorEntries?.length && deferredToolPool.length && decision.resolvedMode === 'pi-sovereign') {
-    const available = new Map(deferredToolPool.map(tool => [tool.name, tool]));
-    const restore = (name: string) => {
+  if (params.priorEntries?.length && deferredToolPool.length && decision.resolvedMode === 'pi-sovereign') {
+    const priorEntries = params.priorEntries as SessionTreeEntry[];
+    const available = new Map(deferredToolPool.map((tool) => [tool.name, tool]));
+    const restore = (name: unknown) => {
+      if (typeof name !== 'string') return;
       const schema = available.get(name);
       if (!schema || toolSchemaMap.has(name)) return;
       activeTools.push(schema);
       toolSchemaMap.set(name, schema);
     };
-    const leaf = resolveEffectiveLeafId(options.priorEntries, options.activeLeafId);
-    for (const entry of sessionBranch(options.priorEntries, leaf)) {
+    const leaf = resolveEffectiveLeafId(priorEntries, params.activeLeafId);
+    for (const entry of sessionBranch(priorEntries, leaf)) {
       if (entry.kind !== 'tool_result' || entry.harnessMode !== 'pi-sovereign' || !entry.toolName || entry.toolStatus === 'blocked') continue;
       if (entry.toolName !== 'tool_search') {
         restore(entry.toolName);
@@ -263,9 +273,32 @@ export function initializeLoopToolSurface(params: {
       } catch { /* A truncated result cannot establish which tools were found. */ }
     }
   }
-  const extraToolNames = new Set(extraFiltered.map(t => t.name));
+  const extraToolNames = new Set(extraFiltered.map((t) => t.name));
+  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames };
+}
+
+export function initializeLoopToolSurface(params: {
+  options: LiveAgentLoopOptions;
+  decision: HarnessDecision;
+  surface: 'desktop' | 'android';
+  adbConnected: boolean;
+  subagentDepth: number;
+  readonlySubagent: boolean;
+}): ResolvedLoopToolSurface & { hasCatchAllExtraExecutor: boolean } {
+  const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
+  const resolved = resolveLoopToolSurface({
+    decision,
+    surface,
+    adbConnected,
+    tieredTools: options.tieredTools,
+    extraTools: options.extraTools,
+    priorEntries: options.priorEntries,
+    activeLeafId: options.activeLeafId,
+    subagentDepth,
+    readonlySubagent,
+  });
   const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !readonlySubagent);
-  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor };
+  return { ...resolved, hasCatchAllExtraExecutor };
 }
 
 export function executeProgressiveToolSearch(params: {
