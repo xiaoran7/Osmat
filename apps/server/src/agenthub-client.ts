@@ -333,8 +333,8 @@ export class AgentHubGatewayClient {
 
       this.productStore.updateSettings({
         agentHubBaseUrl: validated.baseUrl,
-        ...(cookie ? { agentHubCookie: cookie } : {}),
-        ...(bodyToken ? { agentHubToken: bodyToken } : {}),
+        agentHubCookie: cookie ?? '',
+        agentHubToken: bodyToken,
         ...(cfId ? { agentHubCfClientId: cfId } : {}),
         ...(cfSecret ? { agentHubCfClientSecret: cfSecret } : {}),
       });

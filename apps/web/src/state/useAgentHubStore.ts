@@ -70,7 +70,7 @@ export function useAgentHubStore(params: {
   gatewayBaseUrl?: string;
   agentHubBaseUrl?: string;
   hasAgentHubAuth?: boolean;
-  agentHubTokenMasked?: string;
+  agentHubTokenMasked?: string; agentHubAuthFingerprint?: string;
   initialTarget?: ActiveRemoteTarget | null;
   onToast: (message: string) => void;
 }): AgentHubGlobalStore {

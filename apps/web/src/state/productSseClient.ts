@@ -182,6 +182,14 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       : hasAgentHubAuth
         ? (saved.agentHubTokenMasked ?? '')
         : '';
+  const agentHubAuthFingerprint =
+    typeof src.agentHubAuthFingerprint === 'string'
+      ? src.agentHubAuthFingerprint
+      : typeof src.agentHubTokenMasked === 'string'
+        ? ''
+        : hasAgentHubAuth
+          ? (saved.agentHubAuthFingerprint ?? '')
+          : '';
   return {
     startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : (saved.startInstruction ?? ''),
     defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, saved.defaultModelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId),
@@ -197,6 +205,7 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     agentHubToken,
     hasAgentHubAuth,
     agentHubTokenMasked,
+    agentHubAuthFingerprint,
     sidebarPages: pages.length > 0 ? pages : [...DEFAULT_PRODUCT_SETTINGS.sidebarPages],
   };
 }

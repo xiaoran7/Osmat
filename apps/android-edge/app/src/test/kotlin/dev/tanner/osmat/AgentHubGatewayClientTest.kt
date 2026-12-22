@@ -12,6 +12,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -350,6 +351,59 @@ class AgentHubGatewayClientTest {
             assertTrue(errRes.bodyJson.contains("UPSTREAM_CONNECTION_REFUSED"))
         } finally {
             upstream.stop(0)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sameOriginCredentialSwitchClearsOppositeCredentialAndRotatesFingerprint() {
+        val tempRoot = Files.createTempDirectory("osmat-ah-cred-iso").toFile()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            val url = "https://gateway.example.org"
+            val tokenA = "agen-account-a-bearer-9999"
+            val cookieB = "agent_pulse_session=acct-b-9999"
+            val tokenC = "agen-account-c-bearer-9999"
+
+            // Account A: bearer token
+            val cfgA = store.saveAgentHubConfig(baseUrl = url, token = tokenA)
+            assertEquals(tokenA, cfgA.token)
+            assertEquals("", cfgA.cookie)
+            val fpA = store.getGatewayConfig().agentHubAuthFingerprint
+            assertEquals(16, fpA.length)
+            assertEquals(SecureConfigStore.computeAgentHubAuthFingerprint(tokenA, ""), fpA)
+            assertFalse(cfgA.toPublicJson().toString().contains(tokenA))
+
+            // Account B: cookie-only save on the SAME origin must clear bearer token and rotate fingerprint
+            val cfgB = store.saveAgentHubConfig(baseUrl = url, cookie = cookieB)
+            assertEquals("", cfgB.token)
+            assertEquals(cookieB, cfgB.cookie)
+            val fpB = store.getGatewayConfig().agentHubAuthFingerprint
+            assertEquals(16, fpB.length)
+            assertNotEquals(fpA, fpB)
+            assertEquals(SecureConfigStore.computeAgentHubAuthFingerprint("", cookieB), fpB)
+            assertFalse(cfgB.toPublicJson().toString().contains(cookieB))
+
+            // Masked placeholder save on same origin must NOT clear active cookie
+            val cfgMasked = store.saveAgentHubConfig(baseUrl = url, token = "agen••••9999")
+            assertEquals("", cfgMasked.token)
+            assertEquals(cookieB, cfgMasked.cookie)
+            assertEquals(fpB, store.getGatewayConfig().agentHubAuthFingerprint)
+
+            // Account C: token-only save on the SAME origin must clear cookie and rotate fingerprint
+            val cfgC = store.saveAgentHubConfig(baseUrl = url, token = tokenC)
+            assertEquals(tokenC, cfgC.token)
+            assertEquals("", cfgC.cookie)
+            val fpC = store.getGatewayConfig().agentHubAuthFingerprint
+            assertEquals(16, fpC.length)
+            assertNotEquals(fpB, fpC)
+
+            // clearAuth resets both credentials and fingerprint
+            store.saveAgentHubConfig(clearAuth = true)
+            assertEquals("", store.getAgentHubConfig().token)
+            assertEquals("", store.getAgentHubConfig().cookie)
+            assertEquals("", store.getGatewayConfig().agentHubAuthFingerprint)
+        } finally {
             tempRoot.deleteRecursively()
         }
     }

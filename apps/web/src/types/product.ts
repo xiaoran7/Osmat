@@ -47,6 +47,7 @@ export interface ProductSettingsState {
   agentHubToken?: string;
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
+  agentHubAuthFingerprint?: string;
   sidebarPages: MainPageId[];
 }
 

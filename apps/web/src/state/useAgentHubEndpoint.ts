@@ -10,18 +10,27 @@ export function changedEndpoint(previous: Endpoint, next: Endpoint) {
     (previous.account !== undefined && next.account !== undefined && previous.account !== next.account);
 }
 
-export function useAgentHubEndpoint(settings: {
+export interface AgentHubEndpointSettings {
   gatewayBaseUrl?: string;
   agentHubBaseUrl?: string;
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
-}) {
+  agentHubAuthFingerprint?: string;
+}
+
+export function computeAgentHubEndpoint(settings: AgentHubEndpointSettings): Endpoint {
   const hub = computeDeterministicPrefixHash((settings.gatewayBaseUrl ?? getStoredGatewayBaseUrl()).trim());
+  const authIdentity = settings.agentHubAuthFingerprint || settings.agentHubTokenMasked || '';
   const account = settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined
     ? undefined
     : computeDeterministicPrefixHash(JSON.stringify([
-        settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''), !!settings.hasAgentHubAuth, settings.agentHubTokenMasked ?? '',
+        settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''), !!settings.hasAgentHubAuth, authIdentity,
       ]));
+  return { hub, account };
+}
+
+export function useAgentHubEndpoint(settings: AgentHubEndpointSettings) {
+  const { hub, account } = computeAgentHubEndpoint(settings);
   const [initial] = useState(() => {
     const cache = readCachedAgentHubSnapshot();
     const changed = cache?.endpoint && changedEndpoint(cache.endpoint, { hub, account });

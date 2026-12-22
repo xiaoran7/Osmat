@@ -3,7 +3,7 @@
  * Extracted from `product-store.ts` to keep every source module clean and below 800 lines.
  * Author: Tanner
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { isReasoningEffort } from '@osmat/protocol';
 import type {
@@ -42,6 +42,7 @@ export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamAp
   agentHubCfClientSecret: '';
   hasAgentHubAuth: boolean;
   agentHubTokenMasked: string;
+  agentHubAuthFingerprint: string;
   hasAgentHubCfSecret: boolean;
 }
 
@@ -323,6 +324,13 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
   };
 }
 
+export function computeAgentHubAuthFingerprint(agentHubToken: string, agentHubCookie: string): string {
+  const token = agentHubToken.trim();
+  const cookie = agentHubCookie.trim();
+  if (!token && !cookie) return '';
+  return createHash('sha256').update(`${token}\0${cookie}`).digest('hex').slice(0, 16);
+}
+
 export function toPublicProductSettings(settings: ProductSettings): PublicProductSettings {
   const { upstreamApiKey, agentHubToken, agentHubCookie, agentHubCfClientSecret, ...rest } = settings;
   return {
@@ -336,6 +344,7 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
     agentHubCfClientSecret: '',
     hasAgentHubAuth: agentHubToken.trim().length > 0 || agentHubCookie.trim().length > 0,
     agentHubTokenMasked: maskSecretKey(agentHubToken || agentHubCookie),
+    agentHubAuthFingerprint: computeAgentHubAuthFingerprint(agentHubToken, agentHubCookie),
     hasAgentHubCfSecret: agentHubCfClientSecret.trim().length > 0,
   };
 }

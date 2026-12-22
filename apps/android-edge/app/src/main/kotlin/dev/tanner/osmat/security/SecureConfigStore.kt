@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -71,11 +72,13 @@ class SecureConfigStore private constructor(
         val agentHubBaseUrl: String = "",
         val hasAgentHubAuth: Boolean = false,
         val agentHubTokenMasked: String = "",
+        val agentHubAuthFingerprint: String = "",
     ) {
         fun toPublicJson(): JsonObject = buildJsonObject {
             put("apiBaseUrl", apiBaseUrl); put("hasApiKey", apiKey.isNotBlank()); put("apiKeyMasked", maskApiKey(apiKey))
             put("wireProtocol", wireProtocol); put("defaultModel", defaultModel); put("startInstruction", startInstruction)
             put("agentHubBaseUrl", agentHubBaseUrl); put("hasAgentHubAuth", hasAgentHubAuth); put("agentHubTokenMasked", agentHubTokenMasked)
+            put("agentHubAuthFingerprint", agentHubAuthFingerprint)
         }
     }
 
@@ -90,6 +93,7 @@ class SecureConfigStore private constructor(
             put("agentHubBaseUrl", baseUrl)
             put("hasAgentHubAuth", token.isNotBlank() || cookie.isNotBlank())
             put("agentHubTokenMasked", maskApiKey(token.ifBlank { cookie }))
+            put("agentHubAuthFingerprint", computeAgentHubAuthFingerprint(token, cookie))
             put("hasAgentHubCfSecret", cfClientSecret.isNotBlank())
         }
     }
@@ -246,6 +250,7 @@ class SecureConfigStore private constructor(
             agentHubBaseUrl = hub.baseUrl,
             hasAgentHubAuth = hub.token.isNotBlank() || hub.cookie.isNotBlank(),
             agentHubTokenMasked = maskApiKey(hub.token.ifBlank { hub.cookie }),
+            agentHubAuthFingerprint = computeAgentHubAuthFingerprint(hub.token, hub.cookie),
         )
     }
 
@@ -272,8 +277,10 @@ class SecureConfigStore private constructor(
         if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
             removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
         } else {
-            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, originChanged && effToken.isNullOrBlank())
-            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, originChanged && effCookie.isNullOrBlank())
+            val hasNewToken = !effToken.isNullOrBlank()
+            val hasNewCookie = !effCookie.isNullOrBlank()
+            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, (originChanged || hasNewCookie) && !hasNewToken)
+            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, (originChanged || hasNewToken) && !hasNewCookie)
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
         updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
@@ -542,6 +549,16 @@ class SecureConfigStore private constructor(
         private fun maskApiKey(key: String): String {
             val t = key.trim()
             return when { t.isEmpty() -> ""; t.length <= 8 -> "••••"; else -> "${t.take(4)}••••${t.takeLast(4)}" }
+        }
+
+        @JvmStatic
+        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String {
+            val cleanToken = token.trim()
+            val cleanCookie = cookie.trim()
+            if (cleanToken.isEmpty() && cleanCookie.isEmpty()) return ""
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("$cleanToken\u0000$cleanCookie".toByteArray(StandardCharsets.UTF_8))
+            return digest.take(8).joinToString("") { "%02x".format(it) }
         }
 
         @JvmStatic

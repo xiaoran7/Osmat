@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复同网关切换账号或轮换凭据时的残留凭据与端点隔离问题：`agenthub-client.ts` 登录成功仅返回 Cookie 或仅返回 Bearer Token 时同步清空对侧旧凭据；Android `SecureConfigStore.saveAgentHubConfig` 同源保存新 Token 或 Cookie 时清空对侧凭据；`toPublicProductSettings` 与 Android 公开配置暴露 16 位 SHA-256 非敏感 `agentHubAuthFingerprint`，`useAgentHubEndpoint` 优先按该指纹派生账号身份（兼容旧服务端回退 `agentHubTokenMasked`），确保同网关切换账号必触发 `endpointKey` 递增并重置缓存、游标、SSE 与在途请求。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
