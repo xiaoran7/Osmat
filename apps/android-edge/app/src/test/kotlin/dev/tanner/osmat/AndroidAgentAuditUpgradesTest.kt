@@ -183,6 +183,11 @@ class AndroidAgentAuditUpgradesTest {
         assertTrue(tail.last().jsonObject.containsKey("cache_control"))
         assertEquals(1, tail.count { it.jsonObject.containsKey("cache_control") })
         assertEquals("session-a", body(PhoneDirectWireClient.WireProtocol.RESPONSES)["prompt_cache_key"]!!.jsonPrimitive.content)
+        val respInput = body(PhoneDirectWireClient.WireProtocol.RESPONSES)["input"]!!.jsonArray
+        val firstOutIdx = respInput.indexOfFirst { it.jsonObject["type"]?.jsonPrimitive?.content == "function_call_output" }
+        assertTrue(firstOutIdx >= 0)
+        assertEquals(listOf("a", "b"), listOf(respInput[firstOutIdx], respInput[firstOutIdx + 1]).map { it.jsonObject["call_id"]!!.jsonPrimitive.content })
+        assertEquals("user", respInput[firstOutIdx + 2].jsonObject["role"]!!.jsonPrimitive.content)
         assertFalse(body(PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS).containsKey("prompt_cache_key"))
 
         val usage = PhoneDirectWireClient().parseSsePayloadForTest(
@@ -193,6 +198,7 @@ data: [DONE]
 """).usage
         assertEquals(128, usage.cacheInputTokens)
         assertEquals(96, usage.cacheReadTokens)
+        assertEquals(null, usage.cacheWriteTokens)
     }
 
     @Test

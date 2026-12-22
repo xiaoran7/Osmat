@@ -201,7 +201,7 @@ class OnDeviceAgentRunner(
                 put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)
                 put("modelId", resolvedModel); put("resolvedModel", resolvedModel)
                 put("turns", 0); put("turnsExecuted", 0); put("text", reply); put("todos", currentTodos)
-                put("usage", buildJsonObject { put("inputTokens", 0); put("outputTokens", 0); put("cacheReadTokens", 0); put("cacheWriteTokens", 0) })
+                put("usage", buildJsonObject { put("inputTokens", 0); put("outputTokens", 0) })
             })
             return@withContext AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, 0, reply, currentTodos)
         }
@@ -223,14 +223,21 @@ class OnDeviceAgentRunner(
         var lastTurnText = ""
         var completedTurns = 0
         var endedOnToolExecution = false
-        var totalInputTokens = 0; var totalOutputTokens = 0; var totalCacheReadTokens = 0; var totalCacheWriteTokens = 0
-        var totalCacheInputTokens = 0
+        var totalInputTokens: Int? = null; var totalOutputTokens: Int? = null
+        var totalCacheReadTokens: Int? = null; var totalCacheWriteTokens: Int? = null
+        var totalCacheInputTokens: Int? = null
         var lastCallSig: String? = null
         var consecutiveRepeats = 0
         var boulderNudgeSent = false
         var steerSeq = 0
         var assistantSegmentSeq = 0
         val sessionAllowedTools = HashSet<String>()
+
+        fun addOpt(acc: Int?, delta: Int?): Int? = when {
+            delta == null -> acc
+            acc == null -> delta
+            else -> acc + delta
+        }
 
         fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens, totalCacheInputTokens)
 
@@ -299,11 +306,11 @@ class OnDeviceAgentRunner(
                     checkCancelled()
                 }
 
-                totalInputTokens += turnOutcome.usage.inputTokens
-                totalOutputTokens += turnOutcome.usage.outputTokens
-                totalCacheInputTokens += turnOutcome.usage.cacheInputTokens
-                totalCacheReadTokens += turnOutcome.usage.cacheReadTokens
-                totalCacheWriteTokens += turnOutcome.usage.cacheWriteTokens
+                totalInputTokens = addOpt(totalInputTokens, turnOutcome.usage.inputTokens)
+                totalOutputTokens = addOpt(totalOutputTokens, turnOutcome.usage.outputTokens)
+                totalCacheInputTokens = addOpt(totalCacheInputTokens, turnOutcome.usage.cacheInputTokens)
+                totalCacheReadTokens = addOpt(totalCacheReadTokens, turnOutcome.usage.cacheReadTokens)
+                totalCacheWriteTokens = addOpt(totalCacheWriteTokens, turnOutcome.usage.cacheWriteTokens)
 
                 if (!turnOutcome.ok) {
                     val errText = turnOutcome.errorMessage ?: "Model wire turn failed."
@@ -464,9 +471,11 @@ class OnDeviceAgentRunner(
                 put("turns", completedTurns); put("turnsExecuted", completedTurns)
                 put("text", lastTurnText); put("todos", currentTodos)
                 put("usage", buildJsonObject {
-                    put("inputTokens", usageObj.inputTokens); put("outputTokens", usageObj.outputTokens)
-                    if (usageObj.cacheInputTokens > 0) put("cacheInputTokens", usageObj.cacheInputTokens)
-                    put("cacheReadTokens", usageObj.cacheReadTokens); put("cacheWriteTokens", usageObj.cacheWriteTokens)
+                    usageObj.inputTokens?.let { put("inputTokens", it) }
+                    usageObj.outputTokens?.let { put("outputTokens", it) }
+                    usageObj.cacheInputTokens?.let { put("cacheInputTokens", it) }
+                    usageObj.cacheReadTokens?.let { put("cacheReadTokens", it) }
+                    usageObj.cacheWriteTokens?.let { put("cacheWriteTokens", it) }
                 })
             })
             AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, usage = usageObj)

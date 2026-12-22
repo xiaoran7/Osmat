@@ -71,6 +71,14 @@ class AndroidAgentV265ParityTest {
     fun fourProtocolPayloadsGeminiSseThinkingSignaturesAndMultimodalImages() {
         assertEquals(PhoneDirectWireClient.WireProtocol.GEMINI, PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol("", "https://generativelanguage.googleapis.com"))
         assertEquals(PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS, PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol("", "https://generativelanguage.googleapis.com/v1beta/openai"))
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            dev.tanner.osmat.keepalive.PhoneWireGeminiAndPayloads.resolveTargetUrl(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                "gemini-2.5-pro",
+            ),
+        )
         assertEquals(PhoneDirectWireClient.WireProtocol.MESSAGES, PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol("", "https://api.anthropic.com"))
         assertEquals(PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS, PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol("chat_completions", "http://127.0.0.1:3425"))
 
@@ -101,6 +109,7 @@ class AndroidAgentV265ParityTest {
             msgs, listOf(toolSpec, emptyObjSpec), PhoneDirectWireClient.WireProtocol.GEMINI, reasoningEffort = "high",
         ))
         assertTrue(geminiRaw.contains("\"inlineData\"") && geminiRaw.contains("\"functionCall\"") && geminiRaw.contains("\"functionResponse\"") && geminiRaw.contains("\"_note\""))
+        assertTrue(geminiRaw.contains("\"thoughtSignature\":\"sig_abc\""))
         assertFalse(geminiRaw.contains("\"additionalProperties\"") || geminiRaw.contains("\"\$schema\"") || geminiRaw.contains("\"default\""))
 
         // 2. Anthropic payload: image block + thinking/signature + redacted_thinking replay
@@ -152,9 +161,7 @@ class AndroidAgentV265ParityTest {
 
         // 5. Anthropic SSE parsing: thinking + signature_delta + redacted_thinking + usage
         val anthSse = listOf(
-            """event: message_start""",
-            """data: {"type":"message_start","message":{"usage":{"input_tokens":80,"cache_read_input_tokens":20,"cache_creation_input_tokens":10}}}""",
-            "",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":80,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":10}}}",
             """data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}""",
             """data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step1"}}""",
             """data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_xyz"}}""",
@@ -163,7 +170,7 @@ class AndroidAgentV265ParityTest {
             """data: {"type":"content_block_stop","index":1}""",
             """data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"done"}}""",
             """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}""",
-        ).joinToString("\n") + "\n\n"
+        ).joinToString("\n\n") + "\n\n"
         val aOut = wire.parseSsePayloadForTest(anthSse, PhoneDirectWireClient.WireProtocol.MESSAGES)
         assertTrue(aOut.ok)
         assertEquals(2, aOut.thinkingBlocks.size)

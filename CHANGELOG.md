@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 Android Edge 原生多协议客户端（`PhoneDirectWireClient.kt`、`PhoneWireGeminiAndPayloads.kt`、`OnDeviceAgentRunner.kt`、`OnDeviceContextTools.kt`）与 TypeScript 端对齐：按空行/EOF 合并多行 SSE `data:` 帧；忽略 Chat Completions 与 Gemini 响应中的 `"error": null`；按数字索引排序刷新 `toolAccumulators` 并将重复 ID 去重限定于 `WireProtocol.RESPONSES`；在 `response.completed`/`response.incomplete` 清空 `pendingResponses` 并在 `output_item.done` 优先采用 `pending?.id`；对 `WireProtocol.MESSAGES` 无条件发送 `anthropic-version: 2023-06-01`；修复 `buildResponsesPayload` 连续 `ToolResult` 聚合顺序、`buildAnthropicPayload` 纯图片工具结果省略空文本块及 `/openai` 基址拼接 `/chat/completions`；补齐 Gemini `thoughtSignature`/`thought_signature` 捕获与重放、`thoughtsTokenCount` 计入输出 token 及 `cacheWriteTokens` 标记 `cacheReported`；将 `AgentTokenUsage` 改为可空以区分未上报与显式 `0`。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

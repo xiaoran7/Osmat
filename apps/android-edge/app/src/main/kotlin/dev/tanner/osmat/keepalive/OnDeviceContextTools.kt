@@ -91,9 +91,9 @@ internal class OnDeviceContextTools(
                 "inspect" -> buildJsonObject {
                     put("estimatedTokens", estimatedTokens)
                     put("window", contextWindow)
-                    if (usage.cacheInputTokens > 0) {
-                        put("cacheInputTokens", usage.cacheInputTokens)
-                        put("cacheReadTokens", usage.cacheReadTokens)
+                    if ((usage.cacheInputTokens ?: 0) > 0) {
+                        usage.cacheInputTokens?.let { put("cacheInputTokens", it) }
+                        usage.cacheReadTokens?.let { put("cacheReadTokens", it) }
                     }
                 }
                 "recall" -> {
