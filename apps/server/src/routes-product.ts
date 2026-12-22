@@ -22,6 +22,7 @@ import { SERVER_VERSION } from './index.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
+import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
@@ -335,7 +336,9 @@ export async function handleOsmatProductRoute(
     const hasExplicitKey =
       rawBodyKey.length > 0 && !isMaskedApiKeyPlaceholder(rawBodyKey, maskSecretKey(saved.upstreamApiKey));
 
-    const effMagpie = options.magpiePluginStore?.resolveEffectiveConnection();
+    const effMagpie = options.magpiePluginStore?.getRawConfig().enabled
+      ? options.magpiePluginStore.resolveEffectiveConnection()
+      : undefined;
     const sameOriginWithPlugin = Boolean(effMagpie?.baseUrl && hasSameUrlOrigin(effectiveBase, effMagpie.baseUrl));
     const effectiveKey = hasExplicitKey
       ? rawBodyKey
@@ -437,6 +440,7 @@ export async function handleOsmatProductRoute(
     };
     productStore.updateSettings(patch);
     invalidateMagpieDiscoveryCache();
+    invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;
   }

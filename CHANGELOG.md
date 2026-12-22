@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 `@osmat/server` Magpie 插件跨源凭据泄漏与仪表盘缓存陈旧问题：在 `magpie-plugin-store.ts` 持久化内部 `credentialOrigin`（兼容旧版 `magpie-plugin.json`），主端点切换或 `originChanged` 时隔离并清理 `apiKey`、`cfClientId`、`cfClientSecret`（避免切回 `http://127.0.0.1:3425` 误报 `MAGPIE_CF_REQUIRES_HTTPS`），关闭 `reusePrimaryEndpoint` 且 `baseUrl` 为空时不回退主端点、主地址为空时不复用主 `upstreamApiKey`；`POST /v1/models/probe` 仅在 Magpie 插件启用时读取其凭据；`routes-magpie-plugin.ts` 将模块级仪表盘缓存改为按 `MagpiePluginStore` 隔离的 `WeakMap` 代次缓存，修复 `refresh=1` 未回写缓存及配置/配额/主设置失效期间在途请求回填旧快照的问题。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
