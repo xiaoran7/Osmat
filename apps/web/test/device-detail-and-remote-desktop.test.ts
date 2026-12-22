@@ -15,14 +15,17 @@ import {
 import {
   advanceTouchMove,
   clampTrackpadNorm,
+  computeIdleBackoffMs,
   createTouchGestureState,
   finishTouchGesture,
   formatRunnerRemoteBadge,
   mapDomButtonToRunner,
+  pruneAndComputeHudFps,
 } from '../src/lib/remoteDesktopInput';
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
 import { buildHostTelemetryTargets } from '../src/components/ContextHostTelemetryCard';
 import { DeviceDetailSheet } from '../src/components/DeviceDetailSheet';
+import { drawJpegBase64ToCanvas } from '../src/components/RemoteDesktopStage';
 import { RemoteDesktopStatusCard, RemoteDesktopTopbar } from '../src/components/RemoteDesktopStageChrome';
 
 describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () => {
@@ -243,5 +246,84 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('guards canvas draw against stale slow decodes, closes discarded bitmaps, and rejects corrupt frames', async () => {
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const drawnSources: unknown[] = [];
+    let closedCount = 0;
+    const ratioProps: Record<string, string> = {};
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      parentElement: { style: { setProperty: (k: string, v: string) => { ratioProps[k] = v; } } },
+      getContext: () => ({
+        drawImage: (source: unknown) => {
+          drawnSources.push(source);
+        },
+      }),
+    } as unknown as HTMLCanvasElement;
+
+    try {
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+      let call = 0;
+      globalThis.createImageBitmap = (async () => {
+        call += 1;
+        const id = call;
+        if (id === 1) await firstGate;
+        if (id === 3) throw new Error('corrupt_jpeg');
+        return {
+          id,
+          width: 640,
+          height: 360,
+          close: () => { closedCount += 1; },
+        } as unknown as ImageBitmap;
+      }) as typeof createImageBitmap;
+
+      let latestSeq = 0;
+      const seq1 = ++latestSeq;
+      const slowFirst = drawJpegBase64ToCanvas(fakeCanvas, btoa('frame1'), () => seq1 === latestSeq);
+
+      const seq2 = ++latestSeq;
+      const fastSecond = await drawJpegBase64ToCanvas(fakeCanvas, btoa('frame2'), () => seq2 === latestSeq);
+      expect(fastSecond).toBe(true);
+
+      releaseFirst();
+      const firstResult = await slowFirst;
+      expect(firstResult).toBe(false);
+      expect(drawnSources).toHaveLength(1);
+      expect((drawnSources[0] as { id: number }).id).toBe(2);
+      expect(closedCount).toBe(2);
+      expect(ratioProps['--rd-ratio']).toBe(String(640 / 360));
+
+      await expect(drawJpegBase64ToCanvas(fakeCanvas, btoa('corrupt'), () => true)).rejects.toThrow('corrupt_jpeg');
+    } finally {
+      globalThis.createImageBitmap = origCreateImageBitmap;
+    }
+  });
+
+  it('backs off static idle polls progressively and reports accurate 0fps HUD when unchanged', () => {
+    expect(computeIdleBackoffMs(1)).toBe(340);
+    expect(computeIdleBackoffMs(2)).toBe(600);
+    expect(computeIdleBackoffMs(3)).toBe(1200);
+    expect(computeIdleBackoffMs(4)).toBe(2000);
+    expect(computeIdleBackoffMs(10)).toBe(2000);
+
+    let state = pruneAndComputeHudFps([], 1000, true);
+    expect(state.fps).toBe(1);
+    state = pruneAndComputeHudFps(state.timestamps, 1200, true);
+    state = pruneAndComputeHudFps(state.timestamps, 1400, true);
+    state = pruneAndComputeHudFps(state.timestamps, 1600, true);
+    expect(state.fps).toBe(2);
+
+    // Unchanged polls must not push timestamps and must decay to 0fps after 2000ms.
+    state = pruneAndComputeHudFps(state.timestamps, 3700, false);
+    expect(state.timestamps).toHaveLength(0);
+    expect(state.fps).toBe(0);
+
+    expect(formatRunnerRemoteBadge(28, 0, 'hd', false)).toBe('公网 · 复用 Runner · 高清 · 28ms · 0fps');
+    expect(formatRunnerRemoteBadge(28, 0, 'smooth', true)).toBe('Public · Runner Tunnel · Smooth · 28ms · 0fps');
+    expect(formatRunnerRemoteBadge(0, 0, 'hd', false)).toBe('公网 · 复用 Runner · 高清');
   });
 });

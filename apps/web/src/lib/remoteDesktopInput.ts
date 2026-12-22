@@ -164,6 +164,25 @@ export function finishTouchGesture(
   ];
 }
 
+export const IDLE_BACKOFF_STEPS_MS = [340, 600, 1200, 2000] as const;
+
+export function computeIdleBackoffMs(idleStreak: number): number {
+  const idx = Math.max(0, Math.min(IDLE_BACKOFF_STEPS_MS.length - 1, Math.floor(idleStreak) - 1));
+  return IDLE_BACKOFF_STEPS_MS[idx]!;
+}
+
+export function pruneAndComputeHudFps(
+  timestamps: readonly number[],
+  now: number,
+  didDraw: boolean,
+  windowMs = 2000,
+): { timestamps: number[]; fps: number } {
+  const next = timestamps.filter((t) => now - t <= windowMs);
+  if (didDraw) next.push(now);
+  const fps = Math.round(next.length / (windowMs / 1000));
+  return { timestamps: next, fps };
+}
+
 export function formatRunnerRemoteBadge(
   rttMs: number,
   hudFps: number,
@@ -173,6 +192,6 @@ export function formatRunnerRemoteBadge(
   const base = isEn ? 'Public · Runner Tunnel' : '公网 · 复用 Runner';
   const qual = quality === 'hd' ? (isEn ? 'HD' : '高清') : (isEn ? 'Smooth' : '流畅');
   const rttPart = rttMs > 0 ? ` · ${rttMs}ms` : '';
-  const fpsPart = hudFps > 0 ? ` · ${hudFps}fps` : '';
+  const fpsPart = rttMs > 0 || hudFps > 0 ? ` · ${Math.max(0, hudFps)}fps` : '';
   return `${base} · ${qual}${rttPart}${fpsPart}`;
 }
