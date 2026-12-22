@@ -14,6 +14,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
+import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
@@ -690,5 +691,57 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
     expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+  });
+
+  it('shows an actionable Stop button before first receipt while cmdBusy is true and disables only when interruptBusy is true', () => {
+    const session: RemoteSessionInfo = {
+      runnerId: 'dev_demo-pc',
+      hubSessionId: 'hub_pre_receipt',
+      title: 'Pre-receipt Stop',
+      agent: 'codex',
+      workspacePath: 'D:/DemoSpace/Project/Example-App',
+      executionState: 'idle',
+      controlConnected: true,
+      online: true,
+      hostGeneration: 'gen-live-2',
+      currentTurnId: null,
+    };
+    const renderComposer = (overrides: Record<string, unknown> = {}) =>
+      renderToStaticMarkup(createElement(AgentHubComposer, {
+        session,
+        runnerLabel: 'demo-pc',
+        isMobile: false,
+        isEn: false,
+        isRemoteRunning: false,
+        hasPendingOptimisticPrompt: true,
+        cmdBusy: true,
+        interruptBusy: false,
+        browserOnline: true,
+        promptDraft: '',
+        queuedPrompt: '',
+        attachments: [],
+        setAttachments: () => {},
+        onPromptDraftChange: () => {},
+        onSubmitPrompt: async () => {},
+        onInterrupt: () => {},
+        onFlushQueuedNow: () => {},
+        onEditQueued: () => {},
+        onCancelQueued: () => {},
+        ...overrides,
+      }));
+
+    // Pre-receipt while send POST is in flight (cmdBusy=true, isRemoteRunning=false)
+    const sendingHtml = renderComposer({ isRemoteRunning: false, hasPendingOptimisticPrompt: true, cmdBusy: true, interruptBusy: false });
+    expect(sendingHtml).toContain('remote-interrupt-btn');
+    expect(sendingHtml).not.toMatch(/remote-interrupt-btn[^>]*disabled/);
+
+    // Rapid double-click guard: Stop button disables when interruptBusy=true
+    const stoppingHtml = renderComposer({ isRemoteRunning: false, hasPendingOptimisticPrompt: true, cmdBusy: true, interruptBusy: true });
+    expect(stoppingHtml).toContain('remote-interrupt-btn');
+    expect(stoppingHtml).toMatch(/remote-interrupt-btn[^>]*disabled/);
+
+    // Idle with no pending prompt: Stop button is hidden
+    const idleHtml = renderComposer({ isRemoteRunning: false, hasPendingOptimisticPrompt: false, cmdBusy: false, interruptBusy: false });
+    expect(idleHtml).not.toContain('remote-interrupt-btn');
   });
 });

@@ -77,7 +77,9 @@ export interface AgentHubComposerProps {
   stageVisible?: boolean;
   isControlled?: boolean;
   isRemoteRunning: boolean;
+  hasPendingOptimisticPrompt?: boolean;
   cmdBusy: boolean;
+  interruptBusy?: boolean;
   controlPending?: boolean;
   browserOnline: boolean;
   canDeliverNow?: boolean;
@@ -158,7 +160,9 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   stageVisible = true,
   isControlled: _isControlled,
   isRemoteRunning,
+  hasPendingOptimisticPrompt = false,
   cmdBusy,
+  interruptBusy = false,
   controlPending = false,
   browserOnline,
   canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning,
@@ -401,6 +405,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const canSend = Boolean(promptDraft.trim() || attachments.length > 0);
+  const canStopRemote = isRemoteRunning || hasPendingOptimisticPrompt;
 
   const openSlashMenu = () => {
     setOpenPopover(null);
@@ -561,7 +566,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
         <ComposerToolbar voice={voice} canSend={canSend && !controlPending}
           sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
-          onStop={isRemoteRunning ? onInterrupt : undefined} stopDisabled={cmdBusy}
+          onStop={canStopRemote ? onInterrupt : undefined} stopDisabled={interruptBusy}
           stopLabel={copy.stopBtn}>
           <button
             ref={plusBtnRef}
@@ -596,7 +601,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         permissionMode={permissionMode}
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
-        onStop={isRemoteRunning && canSend && !cmdBusy ? onInterrupt : undefined}
+        onStop={canStopRemote && canSend && !interruptBusy ? onInterrupt : undefined}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}

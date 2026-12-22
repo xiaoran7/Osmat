@@ -782,7 +782,7 @@ export function useAgentHubStore(params: {
     activePendingApprovals,
     activeNativeCommands: activeFolded.nativeCommands,
     activePendingQuestions: activeFolded.pendingQuestions, loadingHistory, historyFailed: !switching && historyState === 'failed', hasPendingOptimisticPrompt,
-    launchingKey: actions.launchingKey, cmdBusy: actions.cmdBusy, resolvingIds: actions.resolvingIds,
+    launchingKey: actions.launchingKey, cmdBusy: actions.cmdBusy, interruptBusy: actions.interruptBusy, resolvingIds: actions.resolvingIds,
     allPendingApprovals, allPendingQuestions, pendingCountForSession, refreshSnapshot, refreshActiveHistory,
     selectRemoteSession, warmRemoteSession, clearRemoteTarget, launchWorkspaceSession: actions.launchWorkspaceSession,
     changeSessionControl: actions.changeSessionControl,

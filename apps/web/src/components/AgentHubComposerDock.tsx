@@ -81,16 +81,22 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       const original = draftRef.current;
       const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
       const defer = !goal && !canDeliverNow && (!canSteer || queue || payload.prompt.startsWith('/'));
+      const clearDraft = () => {
+        if (draftRef.current === original) {
+          draftRef.current = '';
+          setPromptDraft('');
+          if (readSessionDraft(sessionScopeKey) === original) writeSessionDraft(sessionScopeKey, '');
+          sharedDraft.clear();
+        }
+        if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
+      };
+      if (!defer) clearDraft();
       const accepted = defer ? await agentHub.queue.enqueue(payload) : await onDispatchPayload(payload, !goal && canSteer);
       if (!accepted) return;
-      if (defer) triggerTactileFeedback('confirm');
-      if (draftRef.current === original) {
-        draftRef.current = '';
-        setPromptDraft('');
-        if (readSessionDraft(sessionScopeKey) === original) writeSessionDraft(sessionScopeKey, '');
-        sharedDraft.clear();
+      if (defer) {
+        triggerTactileFeedback('confirm');
+        clearDraft();
       }
-      if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
     [agentHub.queue, canDeliverNow, canSendGoalNow, canSteer, onDispatchPayload, sessionScopeKey, sharedDraft],
   );
@@ -138,7 +144,9 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         isMobile={isMobile}
         isEn={isEn}
         isRemoteRunning={isRemoteRunning}
+        hasPendingOptimisticPrompt={agentHub.hasPendingOptimisticPrompt}
         cmdBusy={cmdBusy}
+        interruptBusy={Boolean(agentHub.interruptBusy)}
         controlPending={controlPending}
         browserOnline={browserOnline}
         canDeliverNow={canDeliverNow}

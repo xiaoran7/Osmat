@@ -3,11 +3,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { I18nProvider } from '../src/i18n/messages';
+import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
 import { firstPromptTitle } from '../src/lib/codexTranscript';
 import { collectTurnRetries, reconnectLabel } from '../src/lib/remoteTurnRetry';
+import { applyPromptReceipt, type AgentHubControlPhase, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
+import { createTimerBag } from '../src/state/ephemeralStores';
 import { promptTitleFromEvents } from '../src/state/remoteSessionTitles';
+import { isPreReceiptOptimisticPrompt, useAgentHubActions } from '../src/state/useAgentHubActions';
+import { createIdempotencyGuard } from '../src/utils/experienceContinuity';
 
 const target = { runnerId: 'pc', hubSessionId: 'hub' };
 const frame = (cursor: number, kind: string, params: object, hub = 'hub') => ({
@@ -82,5 +87,197 @@ describe('First prompt titles', () => {
     expect(promptTitleFromEvents([frame(2, 'item/completed', { item: { type: 'userMessage', content: [{ text }] } })])).toBe(title);
     expect(firstPromptTitle('[附件 secret.jpg: image/jpeg')).toBe('');
     expect(firstPromptTitle('请帮我优化图库滚动。还有别的事情')).toBe('优化图库滚动');
+  });
+});
+
+describe('Pre-receipt remote Stop and stale receipt isolation', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  function createActionsHarness(fetchImpl: typeof fetch) {
+    globalThis.fetch = fetchImpl;
+    const runner: RemoteRunnerInfo = {
+      id: 'pc',
+      deviceName: 'demo-pc',
+      online: true,
+      hostGeneration: 'gen-1',
+      workspaces: ['/repo'],
+      candidates: [],
+    };
+    const initialSession: RemoteSessionInfo = {
+      runnerId: 'pc',
+      hubSessionId: 'hub',
+      title: 'Remote Stop Test',
+      agent: 'codex',
+      workspacePath: '/repo',
+      executionState: 'idle',
+      controlConnected: true,
+      hostGeneration: 'gen-1',
+      online: true,
+      currentTurnId: null,
+    };
+    let sessions: RemoteSessionInfo[] = [initialSession];
+    let optimisticPrompts: OptimisticRemotePrompt[] = [];
+    let controlPhase: AgentHubControlPhase = 'controlled';
+    const toasts: string[] = [];
+    const sessionsRef = { current: sessions };
+    const navigationEpochRef = { current: 1 };
+    const idempotencyRef = { current: createIdempotencyGuard(500) };
+    const timersRef = { current: createTimerBag() };
+    const onToastRef = { current: (msg: string) => { toasts.push(msg); } };
+    let actions!: ReturnType<typeof useAgentHubActions>;
+
+    function Harness() {
+      actions = useAgentHubActions({
+        runners: [runner],
+        sessionsRef,
+        navigationEpochRef,
+        activeSession: sessions[0]!,
+        activeRunner: runner,
+        canonicalItems: [],
+        optimisticPrompts,
+        setOptimisticPrompts: (updater) => {
+          optimisticPrompts = typeof updater === 'function' ? updater(optimisticPrompts) : updater;
+        },
+        setSessions: (updater) => {
+          sessions = typeof updater === 'function' ? updater(sessions) : updater;
+          sessionsRef.current = sessions;
+        },
+        setActiveTarget: () => {},
+        setControlPhase: (updater) => {
+          controlPhase = typeof updater === 'function' ? updater(controlPhase) : updater;
+        },
+        setGlobalApprovals: () => {},
+        setGlobalQuestions: () => {},
+        refreshSnapshot: async () => {},
+        refreshActiveHistory: async () => {},
+        idempotencyRef,
+        timersRef,
+        onToastRef,
+      });
+      return null;
+    }
+
+    renderToStaticMarkup(createElement(Harness));
+    return {
+      actions,
+      getSessions: () => sessions,
+      getOptimisticPrompts: () => optimisticPrompts,
+      setOptimisticPromptsDirectly: (next: OptimisticRemotePrompt[]) => { optimisticPrompts = next; },
+      getControlPhase: () => controlPhase,
+      getToasts: () => toasts,
+      cleanup: () => timersRef.current.clearAll(),
+    };
+  }
+
+  it('deduplicates rapid double-click Stop while sending and ignores stale receipts from the stopped prompt', async () => {
+    let resolveFirstPrompt!: () => void;
+    let firstCmdId = '';
+    let interruptPosts = 0;
+
+    const harness = createActionsHarness(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        client_cmd_id: string;
+        command: { action: string; text?: string };
+      };
+      if (body.command.action === 'send_prompt' && body.command.text === 'first prompt') {
+        firstCmdId = body.client_cmd_id;
+        return await new Promise<Response>((resolve) => {
+          resolveFirstPrompt = () => resolve(new Response(JSON.stringify({
+            receipt: { client_cmd_id: firstCmdId, status: 'accepted', result: { turn: { id: 'turn-1' } } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } }));
+        });
+      }
+      if (body.command.action === 'interrupt') {
+        interruptPosts += 1;
+        await new Promise((r) => setTimeout(r, 5));
+        return new Response(JSON.stringify({ status: 'accepted' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({
+        receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted', result: { turn: { id: 'turn-2' } } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    try {
+      const firstSend = harness.actions.sendOptimisticPrompt('first prompt');
+      expect(harness.getOptimisticPrompts()).toHaveLength(1);
+      expect(isPreReceiptOptimisticPrompt(harness.getOptimisticPrompts()[0]!)).toBe(true);
+
+      // Rapid double-click Stop fires only one interrupt POST and clears pre-receipt optimistic prompt
+      const [firstStop, secondStop] = await Promise.all([
+        harness.actions.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次'),
+        harness.actions.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次'),
+      ]);
+      expect(firstStop).toBe(true);
+      expect(secondStop).toBe(false);
+      expect(interruptPosts).toBe(1);
+      expect(harness.getOptimisticPrompts()).toHaveLength(0);
+
+      // Immediately send a second prompt
+      const secondOk = await harness.actions.sendOptimisticPrompt('second prompt');
+      expect(secondOk).toBe(true);
+      expect(harness.getSessions()[0]?.currentTurnId).toBe('turn-2');
+      expect(harness.getSessions()[0]?.executionState).toBe('running');
+
+      // Delayed HTTP receipt from the stopped first prompt arrives after second turn started
+      resolveFirstPrompt();
+      expect(await firstSend).toBe(false);
+      expect(harness.getSessions()[0]?.currentTurnId).toBe('turn-2');
+      expect(harness.getOptimisticPrompts().map((p) => p.text)).toEqual(['second prompt']);
+
+      // Delayed SSE receipt from the stopped first prompt also does not touch the second turn
+      const afterSse = applyPromptReceipt(harness.getOptimisticPrompts(), 'pc', {
+        client_cmd_id: firstCmdId,
+        status: 'rejected',
+        code: 'interrupted',
+      });
+      expect(afterSse).toEqual(harness.getOptimisticPrompts());
+      expect(afterSse[0]?.status).toBe('sent');
+      expect(afterSse[0]?.turnId).toBe('turn-2');
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('allows Stop after HTTP 202 acceptance before receipt and handles runner error cleanly without throwing', async () => {
+    const actionsSent: string[] = [];
+    const harness = createActionsHarness(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        client_cmd_id: string;
+        command: { action: string };
+      };
+      actionsSent.push(body.command.action);
+      if (body.command.action === 'send_prompt') {
+        return new Response(JSON.stringify({ status: 'queued' }), {
+          status: 202, headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'no_active_turn', message: '当前无执行中轮次' }), {
+        status: 409, headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const sent = await harness.actions.sendOptimisticPrompt('queued prompt');
+      expect(sent).toBe(true);
+      // HTTP 202 leaves executionState idle and optimistic prompt in pre-receipt 'sent' state
+      expect(harness.getSessions()[0]?.executionState).toBe('idle');
+      expect(harness.getOptimisticPrompts()).toHaveLength(1);
+      expect(isPreReceiptOptimisticPrompt(harness.getOptimisticPrompts()[0]!)).toBe(true);
+
+      // Clicking Stop before runner persists the prompt delivers interrupt and returns false without throwing
+      const stopped = await harness.actions.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次');
+      expect(stopped).toBe(false);
+      expect(actionsSent).toEqual(['send_prompt', 'interrupt']);
+      expect(harness.getOptimisticPrompts()).toHaveLength(0);
+      expect(harness.getControlPhase()).toBe('controlled');
+    } finally {
+      harness.cleanup();
+    }
   });
 });

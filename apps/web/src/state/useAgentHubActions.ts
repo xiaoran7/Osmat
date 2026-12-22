@@ -38,6 +38,10 @@ function retainUnreconciled(prompts: OptimisticRemotePrompt[]) {
   return prompts.filter((prompt, index) => index >= prompts.length - 15 || prompt.status !== 'sent' || !prompt.turnId);
 }
 
+export function isPreReceiptOptimisticPrompt(prompt: Pick<OptimisticRemotePrompt, 'status' | 'turnId'>): boolean {
+  return prompt.status === 'sending' || (prompt.status === 'sent' && !prompt.turnId);
+}
+
 export interface ActiveRemoteTarget {
   runnerId: string;
   hubSessionId: string;
@@ -112,8 +116,21 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
   const [cmdBusy, setCmdBusy] = useState<boolean>(false);
+  const [interruptBusy, setInterruptBusy] = useState<boolean>(false);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const cmdBusyCountRef = useRef<number>(0);
+  const interruptBusyRef = useRef<boolean>(false);
+  const interruptEpochRef = useRef<Map<string, number>>(new Map());
+  const interruptedCmdIdsRef = useRef<Set<string>>(new Set());
+
+  const rememberInterruptedCmd = useCallback((clientCmdId: string) => {
+    const set = interruptedCmdIdsRef.current;
+    if (set.size >= 64) { const oldest = set.values().next().value; if (oldest) set.delete(oldest); }
+    set.add(clientCmdId);
+  }, []);
+  const isPromptInterrupted = useCallback((sessionKey: string, clientCmdId: string, sendEpoch: number) => (
+    interruptedCmdIdsRef.current.has(clientCmdId) || (interruptEpochRef.current.get(sessionKey) ?? 0) > sendEpoch
+  ), []);
 
   const beginCmdBusy = useCallback(() => {
     cmdBusyCountRef.current += 1;
@@ -198,6 +215,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           open();
         }
         const openedEpoch = navigationEpochRef.current;
+        const launchSessionKey = `${runner.id}::${newHubId}`;
+        const launchInterruptEpoch = interruptEpochRef.current.get(launchSessionKey) ?? 0;
         const created = await dispatchRemoteCommand(runner.id, newHubId, hostGeneration, command, launchCmdId);
         succeeded = created.ok || created.errorCode === 'command_outcome_unknown';
         if (!openedEarly && !succeeded) {
@@ -210,10 +229,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           open();
         }
         if (firstPrompt) {
+          if (isPromptInterrupted(launchSessionKey, firstId, launchInterruptEpoch)) return newHubId;
           const separate = !supportsAtomicInitialPrompt && created.ok;
           const promptCommand = separate ? { action: 'send_prompt', acquire_control: true, ...firstPrompt } : command;
           const result = separate
             ? await dispatchRemoteCommand(runner.id, newHubId, hostGeneration, promptCommand, firstId) : created;
+          if (isPromptInterrupted(launchSessionKey, firstId, launchInterruptEpoch)) return newHubId;
           setOptimisticPrompts(prev => prev.map(item => {
             if (item.clientCmdId !== firstId || item.status !== 'sending') return item;
             if (result.ok) return { ...item, status: 'sent', turnId: result.data?.receipt?.result?.turn?.id };
@@ -238,7 +259,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         setLaunchingKey(null);
       }
     },
-    [idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
+    [idempotencyRef, isPromptInterrupted, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
   );
 
   const resumeCandidate = useCallback(
@@ -427,10 +448,26 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         return false;
       }
       const action = String(command.action ?? '');
+      const isInterrupt = action === 'interrupt';
       const guardKey = `cmd:${activeSession.runnerId}:${activeSession.hubSessionId}:${action}`;
+      if (isInterrupt && interruptBusyRef.current) return false;
       if (action !== 'send_prompt' && !idempotencyRef.current.tryAcquire(guardKey)) return false;
 
-      if (action === 'interrupt') {
+      if (isInterrupt) {
+        interruptBusyRef.current = true;
+        setInterruptBusy(true);
+        const sessionKey = `${activeSession.runnerId}::${activeSession.hubSessionId}`;
+        interruptEpochRef.current.set(sessionKey, (interruptEpochRef.current.get(sessionKey) ?? 0) + 1);
+        setOptimisticPrompts((prev) => {
+          let changed = false;
+          const next = prev.filter((item) => {
+            if (item.runnerId !== activeSession.runnerId || item.hubSessionId !== activeSession.hubSessionId || !isPreReceiptOptimisticPrompt(item)) return true;
+            if (item.clientCmdId) rememberInterruptedCmd(item.clientCmdId);
+            changed = true;
+            return false;
+          });
+          return changed ? next : prev;
+        });
         setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_INTERRUPT' }));
       }
 
@@ -441,10 +478,10 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (res.ok) {
           succeeded = true;
           triggerTactileFeedback('confirm');
-          if (action === 'interrupt') {
+          if (isInterrupt) {
             setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'interrupt' }));
           }
-          if (action !== 'interrupt') onToastRef.current(`已发送：${label}`);
+          if (!isInterrupt) onToastRef.current(`已发送：${label}`);
           timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
           return true;
         }
@@ -454,10 +491,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         return false;
       } finally {
         if (action !== 'send_prompt') idempotencyRef.current.release(guardKey, succeeded);
+        if (isInterrupt) { interruptBusyRef.current = false; setInterruptBusy(false); }
         endCmdBusy();
       }
     },
-    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshSnapshot, setControlPhase, timersRef],
+    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshSnapshot, rememberInterruptedCmd, setControlPhase, setOptimisticPrompts, timersRef],
   );
 
   const sendOptimisticPrompt = useCallback(
@@ -479,6 +517,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const clientCmdId = makeClientCmdId();
       const runnerId = target.runnerId;
       const hubSessionId = target.hubSessionId;
+      const sessionKey = `${runnerId}::${hubSessionId}`;
+      const sendInterruptEpoch = interruptEpochRef.current.get(sessionKey) ?? 0;
       const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
       const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
       rememberSentImages(runnerId, hubSessionId, clientCmdId, opts.attachments);
@@ -521,6 +561,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           ...(hasAttachments ? { attachments: opts.attachments } : {}),
         };
         const res = await dispatchRemoteCommand(runnerId, hubSessionId, hostGen, command, clientCmdId);
+        if (isPromptInterrupted(sessionKey, clientCmdId, sendInterruptEpoch)) return false;
         if (res.ok) {
           triggerTactileFeedback('confirm');
           const turnId = res.data?.receipt?.result?.turn?.id;
@@ -555,7 +596,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         endCmdBusy();
       }
     },
-    [canonicalItems, runners, activeSession, beginCmdBusy, endCmdBusy, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+    [canonicalItems, runners, activeSession, beginCmdBusy, endCmdBusy, isPromptInterrupted, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const dismissOptimisticPrompt = useCallback(
@@ -724,6 +765,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   return {
     launchingKey,
     cmdBusy,
+    interruptBusy,
     resolvingIds,
     launchWorkspaceSession,
     resumeCandidate,

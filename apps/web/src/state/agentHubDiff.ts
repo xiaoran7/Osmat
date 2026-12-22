@@ -61,7 +61,7 @@ export interface AgentHubGlobalStore {
   hasPendingOptimisticPrompt: boolean;
   queue: ReturnType<typeof useRemotePromptQueue>;
   launchingKey: string | null;
-  cmdBusy: boolean;
+  cmdBusy: boolean; interruptBusy?: boolean;
   resolvingIds: ReadonlySet<string>;
   allPendingApprovals: GlobalRemoteApproval[];
   allPendingQuestions: GlobalRemoteQuestion[];
