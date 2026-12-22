@@ -218,7 +218,14 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   );
   const attachedImages = store.attachedImages ?? [];
   const canSendIdle = Boolean(composerText.trim() || store.quotes.length || attachedImages.length);
-  const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning;
+  const voice = useComposerVoice(
+    stageVisible && !launchingRemote
+      ? JSON.stringify([draftScopeKey, activeRemoteLaunch?.runnerId, activeRemoteLaunch?.workspacePath ?? currentWsPath,
+        activeRemoteLaunch ? activeRemoteAgentId : store.selectedAgentId])
+      : null,
+    textareaRef, locale, store.setComposerText, store.pushToast,
+  );
+  const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning && !voice.active;
   useEffect(() => {
     if (!stageVisible || collapsed) setOpenMenu(null);
   }, [stageVisible, collapsed]);
@@ -300,13 +307,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       ? store.pendingApproval
       : null;
 
-  const voice = useComposerVoice(
-    stageVisible && !collapsed && !launchingRemote
-      ? JSON.stringify([draftScopeKey, activeRemoteLaunch?.runnerId, activeRemoteLaunch?.workspacePath ?? currentWsPath,
-        activeRemoteLaunch ? activeRemoteAgentId : store.selectedAgentId])
-      : null,
-    textareaRef, locale, store.setComposerText, store.pushToast,
-  );
   const {
     acMatch, acIndex, setAcIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
   } = useComposerAutocompleteController({

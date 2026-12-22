@@ -91,6 +91,63 @@ describe('composer dictation', () => {
     expect(() => startDictation('en-US', notify)).toThrow('unsupported');
   });
 
+  it('keeps browser dictation active when results is empty', () => {
+    const { session, recognizer, notify } = browserVoice();
+    recognizer.onstart();
+    recognizer.onresult({ results: [] });
+    recognizer.result('继续说', false);
+    session.stop();
+    recognizer.result('继续说完', true);
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '继续说' },
+      { phase: 'final', text: '继续说完' },
+    ]);
+  });
+
+  it.each(['onend', 'no-speech', 'timeout', 'empty-timeout'] as const)(
+    'handles browser stop fallback once on %s and ignores late onstart',
+    outcome => {
+      vi.useFakeTimers();
+      const { session, recognizer, notify } = browserVoice();
+      recognizer.onstart();
+      if (outcome !== 'empty-timeout') recognizer.result('草稿预览', false);
+      session.stop();
+      recognizer.onstart();
+      if (outcome === 'onend') recognizer.onend();
+      if (outcome === 'no-speech') recognizer.onerror({ error: 'no-speech' });
+      vi.advanceTimersByTime(6000);
+      recognizer.onend();
+      recognizer.result('迟到文本', true);
+      expect(notify).toHaveBeenCalledTimes(outcome === 'empty-timeout' ? 2 : 3);
+      expect(notify.mock.lastCall?.[0]).toEqual(
+        outcome === 'empty-timeout'
+          ? { phase: 'error', text: 'no-speech' }
+          : { phase: 'final', text: '草稿预览' },
+      );
+      if (outcome === 'timeout' || outcome === 'empty-timeout') {
+        expect(recognizer.abort).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it('clears the browser stop timeout and suppresses late callbacks on cancel', () => {
+    vi.useFakeTimers();
+    const { session, recognizer, notify } = browserVoice();
+    recognizer.onstart();
+    recognizer.result('取消前草稿', false);
+    session.stop();
+    session.cancel();
+    vi.advanceTimersByTime(7000);
+    recognizer.onend();
+    recognizer.result('迟到文本', true);
+    expect(recognizer.abort).toHaveBeenCalledOnce();
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '取消前草稿' },
+    ]);
+  });
+
   it('prefers Android recognition and ignores events belonging to other requests', () => {
     const android = { startDictation: vi.fn(), finishDictation: vi.fn() };
     const host = Object.assign(new EventTarget(), { OsmatAndroidBridge: android, SpeechRecognition: TestRecognizer });

@@ -8,7 +8,27 @@ import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { OsmatErrorBoundary } from '../src/components/OsmatErrorBoundary';
+import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
 import { MessageActionRow } from '../src/components/TimelineMessageActions';
+import type { OsmatProductStore } from '../src/types/product';
+
+let mockedVoiceActive: boolean | null = null;
+const observedVoiceScopes: Array<string | null> = [];
+
+vi.mock('../src/components/ComposerToolbar', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/ComposerToolbar')>();
+  return {
+    ...actual,
+    useComposerVoice: (...args: Parameters<typeof actual.useComposerVoice>) => {
+      observedVoiceScopes.push(args[0]);
+      if (mockedVoiceActive === null) return actual.useComposerVoice(...args);
+      return {
+        active: mockedVoiceActive,
+        controls: createElement('div', { className: mockedVoiceActive ? 'composer-dictation' : 'composer-mic' }),
+      };
+    },
+  };
+});
 import { ToolGroupCard, type MergedToolItem } from '../src/components/TimelineToolGroupCard';
 import { I18nProvider } from '../src/i18n/messages';
 import { dedupeAdjacentReplayUserItems, type ConversationActivityEntry } from '../src/lib/agenthubRemoteFold';
@@ -372,6 +392,79 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
     } finally {
       (globalThis as { window?: unknown }).window = prevWindow;
       resetAndroidLoopbackTokenCacheForTest();
+    }
+  });
+
+  it('9. keeps mobile local composer expanded and preserves dictation scope while voice input is active', () => {
+    const mockStore = {
+      activeSession: { sessionId: 'sess_local_1', workspacePath: '', workspaceLabel: '' },
+      streamingRun: null,
+      sessions: [],
+      models: [{ id: 'anthropic/claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'anthropic' }],
+      agents: [{ id: 'osmat', label: 'Osmat', kind: 'builtin', available: true, launchable: true }],
+      workspaces: [],
+      selectedModelId: 'anthropic/claude-opus-4-6',
+      selectedAgentId: 'osmat',
+      selectedWorkspacePath: '',
+      strengthProfile: 'auto',
+      harnessMode: 'auto',
+      effortLevel: 'medium',
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'android', workspaceRoot: '' },
+      isRunning: false,
+      runningSessionId: '',
+      quotes: [],
+      attachedImages: [],
+      queuedPrompt: '',
+      queuedPrompts: [],
+      pendingApproval: null,
+      skills: [],
+      settings: { defaultModelId: 'anthropic/claude-opus-4-6' },
+      setComposerText: () => {},
+      clearQuotes: () => {},
+      pushToast: () => {},
+      sendPrompt: async () => {},
+    } as unknown as OsmatProductStore;
+
+    try {
+      observedVoiceScopes.length = 0;
+      mockedVoiceActive = true;
+      const activeHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh', setLocale: () => {} },
+          createElement(OsmatRemoteComposer, {
+            store: mockStore,
+            isMobile: true,
+            stageVisible: true,
+            folded: true,
+          }),
+        ),
+      );
+      expect(observedVoiceScopes.at(-1)).toBeTruthy();
+      expect(activeHtml).not.toContain('composer-folded-row');
+      expect(activeHtml).toContain('composer-dictation');
+      expect(activeHtml).toContain('<textarea');
+
+      mockedVoiceActive = false;
+      const idleFoldedHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh', setLocale: () => {} },
+          createElement(OsmatRemoteComposer, {
+            store: mockStore,
+            isMobile: true,
+            stageVisible: true,
+            folded: true,
+          }),
+        ),
+      );
+      expect(observedVoiceScopes.at(-1)).toBeTruthy();
+      expect(idleFoldedHtml).toContain('composer-folded-row');
+      expect(idleFoldedHtml).not.toContain('<textarea');
+    } finally {
+      mockedVoiceActive = null;
+      observedVoiceScopes.length = 0;
     }
   });
 });

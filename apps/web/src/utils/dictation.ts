@@ -55,31 +55,59 @@ function browserDictation(host: VoiceHost, language: string, notify: Notify): Di
   const Recognition = host.SpeechRecognition ?? host.webkitSpeechRecognition;
   if (!Recognition) throw new Error('unsupported');
   const recognition = new Recognition();
+  let preview = '';
   let finished = false;
+  let stopping: ReturnType<typeof setTimeout> | undefined;
+  const finish = () => {
+    finished = true;
+    clearTimeout(stopping);
+  };
   recognition.lang = language;
   recognition.interimResults = true;
-  recognition.onstart = () => { if (!finished) notify({ phase: 'listening' }); };
+  recognition.onstart = () => { if (!finished && !stopping) notify({ phase: 'listening' }); };
   recognition.onspeechend = () => { if (!finished) notify({ phase: 'processing' }); };
   recognition.onresult = ({ results }) => {
     if (finished) return;
     const parts = Array.from(results);
-    const text = parts.map(result => result[0]?.transcript).join('');
-    finished = parts.every(result => result.isFinal);
-    notify({ phase: finished ? 'final' : 'partial', text });
+    if (parts.length === 0) return;
+    const text = parts.map(result => result[0]?.transcript ?? '').join('');
+    if (text.trim()) preview = text;
+    if (parts.length > 0 && parts.every(result => result.isFinal)) {
+      finish();
+      notify({ phase: 'final', text: stopping && preview && !text.trim() ? preview : text });
+      return;
+    }
+    notify({ phase: 'partial', text });
   };
   recognition.onerror = ({ error }) => {
-    if (!finished) notify({ phase: 'error', text: error });
-    finished = true;
+    if (finished) return;
+    finish();
+    if (stopping && preview && error === 'no-speech') {
+      notify({ phase: 'final', text: preview });
+      return;
+    }
+    notify({ phase: 'error', text: error });
   };
   recognition.onend = () => {
-    if (!finished) notify({ phase: 'error', text: 'no-speech' });
-    finished = true;
+    if (finished) return;
+    finish();
+    notify(stopping && preview ? { phase: 'final', text: preview } : { phase: 'error', text: 'no-speech' });
   };
   recognition.start();
   return {
-    stop: () => recognition.stop(),
+    stop: () => {
+      if (finished || stopping) return;
+      stopping = setTimeout(() => {
+        if (finished) return;
+        finish();
+        recognition.abort();
+        notify(preview ? { phase: 'final', text: preview } : { phase: 'error', text: 'no-speech' });
+      }, 6000);
+      recognition.stop();
+    },
     cancel: () => {
-      finished = true;
+      if (finished) return;
+      finish();
       recognition.abort();
     },
   };
