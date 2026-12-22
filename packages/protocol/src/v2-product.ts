@@ -1,4 +1,4 @@
-import type { CompactionPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
+import type { CompactionPayload, ContextEditPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
 import type { WireTokenUsage, WireUserMessage } from './m1.js';
 import type { ExecutionPlane, ReasoningEffort } from './model.js';
 
@@ -527,6 +527,8 @@ export type RunStreamSseEvent =
       tokensBefore: number;
       tokensAfter: number;
       summary: string;
+      compaction?: CompactionPayload;
+      edits?: ContextEditPayload[];
     }
   | {
       type: 'approval_needed';
@@ -561,6 +563,7 @@ export type RunStreamSseEvent =
       turnsExecuted: number;
       resolvedModel: string;
       usage: WireTokenUsage;
+      lastTurnUsage?: WireTokenUsage;
     }
   | {
       type: 'run_error';

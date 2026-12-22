@@ -405,7 +405,8 @@ export async function handlePostToolApprovalPause(params: {
   sessionId: string;
   turnsExecuted: number;
   resolvedModel: string;
-  totalUsage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+  totalUsage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; cacheInputTokens?: number };
+  lastTurnUsage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; cacheInputTokens?: number };
   options: LiveAgentLoopOptions;
   signal?: AbortSignal;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
@@ -428,7 +429,10 @@ export async function handlePostToolApprovalPause(params: {
     });
     if (signal?.aborted) return 'aborted';
     if (!decisionRes.approved) {
-      options.onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted: params.turnsExecuted, resolvedModel: params.resolvedModel, usage: params.totalUsage });
+      options.onLoopEvent?.({
+        type: 'run_done', sessionId, turnsExecuted: params.turnsExecuted, resolvedModel: params.resolvedModel,
+        usage: params.totalUsage, ...(params.turnsExecuted > 0 && params.lastTurnUsage ? { lastTurnUsage: params.lastTurnUsage } : {}),
+      });
       return 'paused';
     }
     params.deferredPostToolNotes.push(`[APPROVAL_GRANTED] Owner confirmed "${pauseForApproval.code}". Continue safely.`);
@@ -438,6 +442,9 @@ export async function handlePostToolApprovalPause(params: {
     type: 'approval_needed', sessionId, turn, toolCallId: call.id, toolName: call.name,
     code: pauseForApproval.code, reason: pauseForApproval.reason,
   });
-  options.onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted: params.turnsExecuted, resolvedModel: params.resolvedModel, usage: params.totalUsage });
+  options.onLoopEvent?.({
+    type: 'run_done', sessionId, turnsExecuted: params.turnsExecuted, resolvedModel: params.resolvedModel,
+    usage: params.totalUsage, ...(params.turnsExecuted > 0 && params.lastTurnUsage ? { lastTurnUsage: params.lastTurnUsage } : {}),
+  });
   return 'paused';
 }

@@ -15,7 +15,9 @@ import type {
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
-import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import {
+  buildLiveCompactionEntries, getComposerText, recordSessionRunUsage, setComposerTextValue, setStreamingDeltaSnapshot,
+} from './ephemeralStores';
 import {
   getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
   resolveAttachmentScopeKey, settleSessionQueue,
@@ -266,14 +268,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setCheckpoints((prev) => [ev.checkpoint, ...prev.filter((c) => c.checkpointId !== ev.checkpoint.checkpointId)]);
       } else if (ev.type === 'compaction_done') {
         flushStreamDelta();
-        pushEntry({
-          id: `${effectiveRunId}_compact_${Date.now()}`,
-          parentId: liveEntries.at(-1)?.id ?? null,
-          timestamp: new Date().toISOString(),
-          kind: 'compaction',
-          harnessMode: resolvedMode,
-          content: ev.summary,
-        });
+        for (const entry of buildLiveCompactionEntries({
+          runId: effectiveRunId, parentId: liveEntries.at(-1)?.id ?? null, harnessMode: resolvedMode,
+          trigger: ev.trigger, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
+          summary: ev.summary, compaction: ev.compaction, edits: ev.edits,
+        })) pushEntry(entry);
         pushToast('已保存上下文检查点');
       } else if (ev.type === 'approval_needed') {
         flushStreamDelta();
@@ -303,7 +302,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         flushStreamDelta();
         resolvedModel = ev.resolvedModel || resolvedModel;
         if (!accText && ev.finalText) accText = ev.finalText;
-        if (ev.turnsExecuted > 0) lastUsageBySession.set(ctx.sid, ev.usage);
+        recordSessionRunUsage(ctx.sid, ev);
       } else if (ev.type === 'run_error') {
         flushStreamDelta();
         if (ev.aborted) {

@@ -38,7 +38,7 @@ import { safeSetStorage } from '../utils/experienceContinuity';
 import {
   composerKey, localComposerDefaults, readLocalMode, rememberLocalMode, rememberLocalModel,
 } from './composerPreferences';
-import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import { clearSessionRunUsage, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   RIGHT_SIDEBAR_OPEN_KEY, RIGHT_SIDEBAR_WIDTH_KEY, SIDEBAR_COLLAPSED_KEY, SIDEBAR_WIDTH_KEY,
   clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession, readInitialRightSidebarOpen,
@@ -673,7 +673,7 @@ export function useProductStore(): OsmatProductStore {
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
     deletedSessionIdsRef.current.add(id);
-    lastUsageBySession.delete(id);
+    clearSessionRunUsage(id);
     const nextQ = clearSessionQueueInRecord(queuedBySessionRef.current, id);
     queuedBySessionRef.current = nextQ;
     setQueuedBySession(nextQ);

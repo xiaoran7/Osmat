@@ -167,6 +167,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     { role: 'user', content: wirePromptContent, ...(validUserImages ? { images: validUserImages } : {}) },
   ];
   const totalUsage: WireTokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  let lastTurnUsage: WireTokenUsage | undefined;
 
   let turnsExecuted = 0;
   let firstTtftMs: number | undefined;
@@ -298,7 +299,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       content: summary, compaction });
     messages.splice(0, messages.length, ...projected);
     compactionsTriggered++;
-    onLoopEvent?.({ type: 'compaction_done', sessionId, trigger, tokensBefore, tokensAfter, summary });
+    onLoopEvent?.({ type: 'compaction_done', sessionId, trigger, tokensBefore, tokensAfter, summary, compaction, edits });
     frozenMemory = memoryStore.getState();
     frozenSkills = skillsRegistry.list();
     promptCache.invalidate(sessionId);
@@ -413,6 +414,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     turnsExecuted += 1;
     accumulateUsage(totalUsage, turnRes.usage);
+    lastTurnUsage = { ...turnRes.usage };
     if (firstTtftMs === undefined) firstTtftMs = turnRes.ttftMs;
     if (turnRes.resolvedModel) resolvedModel = turnRes.resolvedModel;
     if (turnRes.resolvedProvider) resolvedProvider = turnRes.resolvedProvider;
@@ -478,7 +480,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         assistantEntry.dagSnapshot = cloneDagNodes(liveDagNodes);
         onLoopEvent?.({ type: 'dag_update', sessionId, nodes: cloneDagNodes(liveDagNodes) });
       }
-      onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted, resolvedModel, usage: totalUsage });
+      onLoopEvent?.({
+        type: 'run_done',
+        sessionId,
+        turnsExecuted,
+        resolvedModel,
+        usage: totalUsage,
+        ...(turnsExecuted > 0 && lastTurnUsage ? { lastTurnUsage } : {}),
+      });
       return buildResult(true, true);
     }
 
@@ -684,7 +693,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         if (outcome.pauseForApproval) {
           const pauseStatus = await handlePostToolApprovalPause({
             pauseForApproval: outcome.pauseForApproval, call, turn, sessionId, turnsExecuted,
-            resolvedModel, totalUsage, options, signal, appendEntry, deferredPostToolNotes,
+            resolvedModel, totalUsage, lastTurnUsage, options, signal, appendEntry, deferredPostToolNotes,
           });
           if (pauseStatus === 'aborted') break;
           if (pauseStatus === 'paused') {

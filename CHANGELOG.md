@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复上下文占用环在工具输出折叠与压缩后的估算偏移：`ComposerContextRing` 按 `targetEntryId` 生效 `context_edit`（`fold`/`omit`）、修正记忆超过系统提示 40% 时的压缩基线重复扣减并遵循 `firstKeptEntryId`；`compaction_done` 与 `run_done` SSE 补充 `compaction`/`edits`/`lastTurnUsage`，使实时压缩与冷刷新口径一致，并在浮层中区分当前上下文估算、末轮请求输入（含缓存命中/写入）与本轮累计用量，同时保持 `/compact`（`turnsExecuted === 0`）不覆盖已有用量记录。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

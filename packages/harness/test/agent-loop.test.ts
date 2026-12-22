@@ -576,4 +576,93 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(elapsedMs).toBeLessThan(165);
     expect(emitted).toEqual(['c1', 'c2', 'c3']);
   });
+
+  it('emits compaction metadata + edits on compaction_done, separates lastTurnUsage on run_done, and omits lastTurnUsage on /compact', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Read large file and checkpoint', 'desktop'), diy, 'pi-sovereign');
+    const largeBody = 'const line = "payload";\n'.repeat(220);
+    const { workspace } = createMemoryWorkspace({ 'big.ts': largeBody });
+    const events: Array<import('@osmat/protocol').RunStreamSseEvent> = [];
+
+    const { streamTurn } = createScriptedStream([
+      () => ({
+        toolCalls: [makeCall('tc_read', 'read_file', { path: 'big.ts' })],
+        usage: { inputTokens: 1200, outputTokens: 100, cacheInputTokens: 2000, cacheReadTokens: 800, cacheWriteTokens: 0 },
+      }),
+      () => ({
+        toolCalls: [makeCall('tc_cp', 'context_checkpoint', { action: 'fold_outputs', summary: 'Folded big.ts read', keepRecentTurns: 1 })],
+        usage: { inputTokens: 1400, outputTokens: 120, cacheInputTokens: 4800, cacheReadTokens: 3200, cacheWriteTokens: 200 },
+      }),
+      () => ({
+        text: 'Done with folded context.',
+        usage: { inputTokens: 900, outputTokens: 80, cacheInputTokens: 3100, cacheReadTokens: 2100, cacheWriteTokens: 100 },
+      }),
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-ctx-usage-01',
+      prompt: 'Inspect big.ts and fold it',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      streamTurn,
+      workspace,
+      onLoopEvent: (ev) => events.push(ev),
+    });
+
+    expect(res.ok).toBe(true);
+    const compactEv = events.find((e) => e.type === 'compaction_done');
+    expect(compactEv && compactEv.type === 'compaction_done').toBe(true);
+    if (compactEv?.type === 'compaction_done') {
+      expect(compactEv.compaction).toBeDefined();
+      expect(compactEv.compaction?.tokensAfter).toBe(compactEv.tokensAfter);
+      expect(compactEv.compaction?.tokensBefore).toBe(compactEv.tokensBefore);
+      expect(Array.isArray(compactEv.edits)).toBe(true);
+      expect(compactEv.edits?.some((edit) => edit.action === 'fold')).toBe(true);
+    }
+
+    const doneEv = events.find((e) => e.type === 'run_done');
+    expect(doneEv && doneEv.type === 'run_done').toBe(true);
+    if (doneEv?.type === 'run_done') {
+      expect(doneEv.turnsExecuted).toBe(3);
+      expect(doneEv.usage).toEqual({
+        inputTokens: 3500,
+        outputTokens: 300,
+        cacheInputTokens: 9900,
+        cacheReadTokens: 6100,
+        cacheWriteTokens: 300,
+      });
+      expect(doneEv.lastTurnUsage).toEqual({
+        inputTokens: 900,
+        outputTokens: 80,
+        cacheInputTokens: 3100,
+        cacheReadTokens: 2100,
+        cacheWriteTokens: 100,
+      });
+    }
+
+    // Manual /compact has turnsExecuted === 0 and must omit lastTurnUsage
+    const compactEvents: Array<import('@osmat/protocol').RunStreamSseEvent> = [];
+    const manualRes = await runAdaptiveAgentLoop({
+      sessionId: 'sess-ctx-usage-01',
+      prompt: '/compact keep summary',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      priorEntries: res.entries,
+      activeLeafId: res.entries.at(-1)?.id ?? null,
+      streamTurn: async () => { throw new Error('Manual compact must not call model'); },
+      workspace,
+      onLoopEvent: (ev) => compactEvents.push(ev),
+    });
+    expect(manualRes.ok).toBe(true);
+    const manualCompactEv = compactEvents.find((e) => e.type === 'compaction_done');
+    expect(manualCompactEv?.type === 'compaction_done' && manualCompactEv.compaction?.trigger).toBe('manual');
+    const manualDoneEv = compactEvents.find((e) => e.type === 'run_done');
+    expect(manualDoneEv?.type === 'run_done').toBe(true);
+    if (manualDoneEv?.type === 'run_done') {
+      expect(manualDoneEv.turnsExecuted).toBe(0);
+      expect(manualDoneEv.lastTurnUsage).toBeUndefined();
+    }
+  });
 });
