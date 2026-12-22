@@ -6,6 +6,7 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { openOsmatHomeFolder } from '../state/productConfigActions';
+import { remoteComposerSyncNotice, useRemoteComposerSyncCapability } from '../state/remoteSessionPreferences';
 import type { OsmatUiPreferences, RunningSendMode } from '../state/uiPreferences';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
@@ -50,6 +51,8 @@ export function SettingsChatPanel({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const composerSync = useRemoteComposerSyncCapability();
+  const composerSyncNotice = composerSync.unsupported ? remoteComposerSyncNotice(isEn) : null;
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [subView, setSubView] = useState<ChatSubView>('main');
   const [openingDir, setOpeningDir] = useState<boolean>(false);
@@ -338,6 +341,14 @@ export function SettingsChatPanel({
           checked={prefs.chat.syncDrafts === true}
           onChange={on => updateUiPrefs(p => ({ ...p, chat: { ...p.chat, syncDrafts: on } }))}
         />
+        {composerSyncNotice ? (
+          <>
+            <SettingsDivider />
+            <SettingsFieldRow title={composerSyncNotice.title} detail={composerSyncNotice.detail}>
+              <span className="ht-row-val">{composerSyncNotice.badge}</span>
+            </SettingsFieldRow>
+          </>
+        ) : null}
         <SettingsDivider />
         <SettingsFieldRow title={t.rowRunningSend} detail={t.rowRunningSendDetail}>
           <SegmentedControl<RunningSendMode>

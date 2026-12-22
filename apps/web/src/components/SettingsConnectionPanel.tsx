@@ -9,6 +9,7 @@ import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'rea
 import type { ModelDescriptor } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
+import { remoteComposerSyncNotice, useRemoteComposerSyncCapability } from '../state/remoteSessionPreferences';
 import {
   createDeduplicatedToastPusher,
   isMaskedApiKeyPlaceholder,
@@ -31,6 +32,7 @@ import { ModelVendorIcon } from './ModelVendorIcon';
 import { LocalIntegrationsSettingsCard } from './LocalIntegrationPromptDialog';
 import {
   SettingsDivider,
+  SettingsFieldRow,
   SettingsInfoRow,
   SettingsNavRow,
   SettingsSection,
@@ -702,6 +704,8 @@ export function SettingsConnectionPanel({
   const upstreamHost = formatHostSummary(store.settings.upstreamBaseUrl);
   const agentHubHost = formatHostSummary(store.settings.agentHubBaseUrl);
   const gatewayHost = formatHostSummary(store.gatewayBaseUrl);
+  const composerSync = useRemoteComposerSyncCapability();
+  const composerSyncNotice = composerSync.unsupported ? remoteComposerSyncNotice(isEn) : null;
 
   return (
     <div className="settings-pane-stack">
@@ -725,6 +729,14 @@ export function SettingsConnectionPanel({
         </div>
         <SettingsDivider />
         <SettingsInfoRow title={isEn ? 'Host Platform' : '宿主平台'} value={store.hostCapabilities.platform} />
+        {composerSyncNotice ? (
+          <>
+            <SettingsDivider />
+            <SettingsFieldRow title={composerSyncNotice.title} detail={composerSyncNotice.detail}>
+              <span className="ht-row-val">{composerSyncNotice.badge}</span>
+            </SettingsFieldRow>
+          </>
+        ) : null}
       </SettingsSection>
 
       <LocalIntegrationsSettingsCard

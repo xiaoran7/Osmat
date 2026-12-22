@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  getPendingPreferenceCount, rememberRemoteSession, resetRemotePreferenceStateForTest,
+  sessionChoice, setRemotePreferenceScope, syncSessionChoice,
+} from '../src/state/remoteSessionPreferences';
 import { buildAgentHubSidebarModel, enrichSessionsWithRunners, sanitizeSessionTitle, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { clearPromptImages, rememberSentImages } from '../src/state/remotePromptImages';
@@ -613,5 +617,74 @@ describe('Remote session recovery', () => {
       payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } },
     }));
     expect(foldRemoteEvents(events, 'hub').items.at(-1)).toMatchObject({ text: '完成', durationMs: 12500 });
+  });
+
+  it('converges deterministically across phone offline edits, restart, stale rev 2 ack, and account/workstation switch', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      },
+      sessionStorage: { getItem: () => null, setItem: () => {} },
+      location: new URL('http://localhost/'),
+    });
+    resetRemotePreferenceStateForTest();
+    try {
+      const acctA = { gatewayEndpoint: 'https://gw-prod.example', accountId: 'user-a' };
+      const acctB = { gatewayEndpoint: 'https://gw-prod.example', accountId: 'user-b' };
+      const ws1 = { runnerId: 'pc-1', hubSessionId: 'hub-1' };
+      const ws2 = { runnerId: 'pc-2', hubSessionId: 'hub-1' };
+
+      // 1. Phone edits offline on Account A / pc-1
+      setRemotePreferenceScope(acctA);
+      rememberRemoteSession(ws1.runnerId, ws1.hubSessionId, { model: 'gpt-5.4', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' });
+      expect(getPendingPreferenceCount()).toBe(1);
+
+      // 2. Restart (clear in-memory state, keep localStorage) and switch to Account B: 0 leaks
+      resetRemotePreferenceStateForTest();
+      setRemotePreferenceScope(acctB);
+      expect(getPendingPreferenceCount()).toBe(0);
+      expect(sessionChoice({ ...ws1, composer: { revision: 1, model: 'o3', effort: 'low', permissionMode: 'bypassPermissions' } }))
+        .toMatchObject({ model: 'o3', effort: 'low', permissionMode: 'bypassPermissions' });
+
+      // 3. Switch back to Account A: desktop concurrently reached rev 5, stale rev 2 ack arrives first, then rev 6 commits
+      setRemotePreferenceScope(acctA);
+      expect(getPendingPreferenceCount()).toBe(1);
+      const desktopRev5 = { revision: 5, model: 'gpt-5.4', effort: 'medium', permissionMode: 'auto' as const };
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ composer: { revision: 2, model: 'stale-model', effort: 'high', permissionMode: 'bypassPermissions' } }))
+        .mockResolvedValueOnce(Response.json({ composer: { revision: 6, model: 'gpt-5.4', effort: 'xhigh', permissionMode: 'auto' } }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      // Receive desktop rev 5 snapshot before stale ack
+      const mergedBeforeSync = sessionChoice({ ...ws1, composer: desktopRev5 });
+      expect(mergedBeforeSync).toMatchObject({ model: 'gpt-5.4', effort: 'high', permissionMode: 'auto', revision: 5 });
+
+      // Sync sends pending effort='high'; while in flight, user changes effort='xhigh'
+      let resolveStale!: (res: Response) => void;
+      fetchMock.mockReset()
+        .mockImplementationOnce(() => new Promise<Response>((r) => { resolveStale = r; }))
+        .mockResolvedValueOnce(Response.json({ composer: { revision: 6, model: 'gpt-5.4', effort: 'xhigh', permissionMode: 'auto' } }));
+      const syncPromise = syncSessionChoice({ ...ws1, composer: desktopRev5 });
+      rememberRemoteSession(ws1.runnerId, ws1.hubSessionId, { model: 'gpt-5.4', custom: false, effort: 'xhigh', permissionMode: 'auto' }, { effort: 'xhigh' });
+      resolveStale(Response.json({ composer: { revision: 2, model: 'stale-model', effort: 'high', permissionMode: 'bypassPermissions' } }));
+      await syncPromise;
+
+      // Converged deterministically with 0 lost edits and 0 duplicate resends on subsequent sync
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(getPendingPreferenceCount()).toBe(0);
+      expect(sessionChoice({ ...ws1, composer: desktopRev5 })).toMatchObject({
+        model: 'gpt-5.4', effort: 'xhigh', permissionMode: 'auto', revision: 6,
+      });
+      await syncSessionChoice({ ...ws1, composer: desktopRev5 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      // Workstation switch on same account stays isolated
+      expect(sessionChoice({ ...ws2, composer: null }).effort).toBeUndefined();
+    } finally {
+      resetRemotePreferenceStateForTest();
+      vi.unstubAllGlobals();
+    }
   });
 });

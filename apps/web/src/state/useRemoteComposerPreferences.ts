@@ -11,9 +11,12 @@ import { composerPermission, type ComposerPermission, type RemoteComposerChoice 
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import { composerKey } from './composerPreferences';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
-import { rememberRemoteSession, sessionChoice, syncSessionChoice } from './remoteSessionPreferences';
+import {
+  observeComposerSyncCapability, rememberRemoteSession, sessionChoice, syncSessionChoice,
+  useRemoteComposerSyncCapability, type ComposerSyncStatus,
+} from './remoteSessionPreferences';
 
-export { rememberRemoteSession };
+export { rememberRemoteSession, type ComposerSyncStatus };
 
 const targetKey = composerKey('target');
 
@@ -130,10 +133,12 @@ export function useRemoteComposerPreferences(
   scope: RemoteScope, options: readonly RemoteAgentModelChoice[], visible = true, onSyncFailure?: () => void,
 ) {
   const { runnerId, agent, workspacePath, hubSessionId, composer } = scope;
+  const { scopeKey, status: gatewaySyncStatus } = useRemoteComposerSyncCapability();
   const [choice, setChoice] = useState(() => readRemoteChoice(scope));
   useLayoutEffect(() => {
+    if (hubSessionId) observeComposerSyncCapability(composer);
     if (visible) setChoice(readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer }));
-  }, [runnerId, agent, workspacePath, hubSessionId, visible, composer]);
+  }, [runnerId, agent, workspacePath, hubSessionId, visible, composer, scopeKey]);
 
   const { selectedModel, supportedEfforts, effectiveEffort } = resolveRemoteChoice(choice, options, scope.model);
   const modelOptions = useMemo(() =>
@@ -141,12 +146,25 @@ export function useRemoteComposerPreferences(
       ? [...options, { id: selectedModel, displayName: selectedModel }] : options,
   [options, selectedModel]);
 
-  const update = (patch: Partial<RemoteChoice>) => {
-    const next = { ...choice, ...patch };
-    setChoice(next);
+  const composerSyncStatus: ComposerSyncStatus = !hubSessionId
+    ? 'unknown'
+    : composer === undefined
+      ? 'unsupported'
+      : gatewaySyncStatus === 'unsupported'
+        ? 'unsupported'
+        : 'supported';
+  const composerSyncUnsupported = Boolean(hubSessionId && composerSyncStatus === 'unsupported');
+
+  const update = useCallback((patchOrFn: Partial<RemoteChoice> | ((current: RemoteChoice) => Partial<RemoteChoice>)) => {
+    const current = readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer });
+    const patch = typeof patchOrFn === 'function' ? patchOrFn(current) : patchOrFn;
+    const next: RemoteChoice = { ...current, ...patch };
+    setChoice((prev) => ({ ...prev, ...next }));
     if (hubSessionId) {
-      rememberRemoteSession(runnerId, hubSessionId, next, patch);
-      void syncSessionChoice({ runnerId, hubSessionId, composer }, onSyncFailure);
+      rememberRemoteSession(runnerId, hubSessionId, next, patch, { composer, observeCapability: true });
+      if (composer !== undefined) {
+        void syncSessionChoice({ runnerId, hubSessionId, composer }, onSyncFailure);
+      }
     } else if (patch.permissionMode) {
       if (workspacePath && workspacePath !== '.') {
         safeSetStorage('local', composerKey('permission', runnerId, agent, workspacePath), patch.permissionMode);
@@ -154,14 +172,18 @@ export function useRemoteComposerPreferences(
     } else {
       writeLocalJson(composerKey('remote', runnerId, agent), { model: next.model, custom: next.custom, effort: next.effort });
     }
-  };
+  }, [runnerId, agent, workspacePath, hubSessionId, composer, onSyncFailure]);
 
   return {
     selectedModel, modelOptions, supportedEfforts, effectiveEffort, permissionMode: choice.permissionMode,
+    composerSyncStatus, composerSyncUnsupported,
     setSelectedModel: (model: string) => {
-      const selected = findRemoteModel(options, model || scope.model);
-      const effort = supportedReasoningEffort(effectiveEffort, selected?.reasoningEfforts);
-      update({ model, custom: Boolean(model && !selected), ...(effort !== choice.effort ? { effort } : {}) });
+      update((current) => {
+        const selected = findRemoteModel(options, model || scope.model);
+        const currentResolved = resolveRemoteChoice(current, options, scope.model);
+        const effort = supportedReasoningEffort(currentResolved.effectiveEffort, selected?.reasoningEfforts);
+        return { model, custom: Boolean(model && !selected), ...(effort !== current.effort ? { effort } : {}) };
+      });
     },
     setPermissionMode: (permissionMode: ComposerPermission) => update({ permissionMode }),
     setEffort: (effort: string) => update({ effort }),

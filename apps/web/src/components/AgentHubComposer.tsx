@@ -28,6 +28,7 @@ import type { RemoteDraft } from '../state/useRemotePromptQueue';
 import type { RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { RemoteContextButton } from './RemoteContextButton';
 import { useRemoteComposerPreferences } from '../state/useRemoteComposerPreferences';
+import { remoteComposerSyncNotice } from '../state/remoteSessionPreferences';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isRasterImageAttachment } from '@xiaoran7/agenthub-remote-core/fold';
 import { isCodexGoalCommand, type NativeSlashCommand } from '../lib/agentSlashCommands';
@@ -215,12 +216,17 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   });
   const {
     selectedModel, setSelectedModel, permissionMode, setPermissionMode, effectiveEffort, setEffort, supportedEfforts,
-    modelOptions: effectiveModelOptions,
+    modelOptions: effectiveModelOptions, composerSyncUnsupported,
   } = useRemoteComposerPreferences(
     session, modelOptions.length > 0
       ? modelOptions : resolveRemoteAgentModelOptions(null, session.agent, { isEn, currentModelId: session.model }),
     stageVisible, () => onToast?.(isEn ? 'Saved here. Sync will retry later.' : '已保存在本机，稍后重试同步'),
   );
+  const [syncNoticeDismissed, setSyncNoticeDismissed] = useState(false);
+  useEffect(() => {
+    setSyncNoticeDismissed(false);
+  }, [session.runnerId, session.hubSessionId, composerSyncUnsupported]);
+  const syncNotice = composerSyncUnsupported && !syncNoticeDismissed ? remoteComposerSyncNotice(isEn) : null;
   const isGoalDraft = Boolean(codexGoal && isCodexGoalCommand(promptDraft));
   const allowSteer = canSteer && !promptDraft.trimStart().startsWith('/');
   const queueDefault = runningSendIntent(runningSend) === 'queue';
@@ -423,6 +429,22 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   return (
     <div className="remote-composer-shell ah-composer-shell">
+      {syncNotice ? (
+        <div className="ah-composer-sync-notice" role="status" aria-live="polite">
+          <span className="ah-composer-sync-notice-text">
+            <strong>{syncNotice.badge}</strong>
+            <span>{syncNotice.detail}</span>
+          </span>
+          <button
+            type="button"
+            className="ah-composer-sync-notice-close"
+            aria-label={isEn ? 'Dismiss sync notice' : '关闭同步提示'}
+            onClick={() => setSyncNoticeDismissed(true)}
+          >
+            <IconClose size={14} />
+          </button>
+        </div>
+      ) : null}
       {queuedPrompt || queuedAttachmentCount > 0 ? (
         <div className="ah-queued-banner">
           <span className="ah-queued-text">

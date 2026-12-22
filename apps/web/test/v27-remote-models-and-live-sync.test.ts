@@ -9,7 +9,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { parseSharedComposer } from '../src/lib/agenthubRemoteClient';
-import { syncSessionChoice } from '../src/state/remoteSessionPreferences';
+import {
+  getPendingPreferenceCount, getRemoteComposerSyncStatus, remoteComposerSyncNotice,
+  resetRemotePreferenceStateForTest, setRemotePreferenceScope, syncPendingChoices, syncSessionChoice,
+} from '../src/state/remoteSessionPreferences';
 import { COMPOSER_PERMISSIONS } from '../src/lib/composerPermissions';
 import { ComposerEffortOptions } from '../src/components/ComposerEffortOptions';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
@@ -97,13 +100,17 @@ describe('New conversation preferences', () => {
   } as unknown as OsmatProductStore;
 
   beforeEach(() => {
+    resetRemotePreferenceStateForTest();
     const storage = () => {
       const data = new Map<string, string>();
       return { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value) };
     };
     vi.stubGlobal('window', { localStorage: storage(), sessionStorage: storage(), location: new URL('http://localhost/') });
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetRemotePreferenceStateForTest();
+    vi.unstubAllGlobals();
+  });
 
   it('keeps local agent, workspace, model and effort separate from history and project permissions', () => {
     window.localStorage.setItem(composerKey('workspace'), '/two');
@@ -212,6 +219,88 @@ describe('New conversation preferences', () => {
     expect(resolveRemoteChoice({ ...choice, custom: true }, options)).toMatchObject({ selectedModel: 'gone', effectiveEffort: '' });
     expect(resolveRemoteChoice({ ...choice, model: '', effort: 'gone' }, options).effectiveEffort).toBe('');
     expect(resolveRemoteChoice({ ...choice, model: '' }, options).effectiveEffort).toBe('high');
+  });
+
+  it('partitions session preferences and pending patches by gateway and account with single-owner legacy migration', () => {
+    const legacyKey = composerKey('session', 'pc', 'hub');
+    window.localStorage.setItem(legacyKey, JSON.stringify({ model: 'legacy-model', effort: 'high', revision: 2 }));
+    window.localStorage.setItem(composerKey('pending'), JSON.stringify({ [legacyKey]: { effort: 'high' } }));
+
+    const scopeA = { gatewayEndpoint: 'https://gw-a.example/', accountId: 'acct-a' };
+    const scopeB = { gatewayEndpoint: 'https://gw-a.example', accountId: 'acct-b' };
+    setRemotePreferenceScope(scopeA);
+    const session = { runnerId: 'pc', hubSessionId: 'hub', agent: 'codex', workspacePath: '/repo', composer: { revision: 2, model: 'legacy-model', effort: 'low', permissionMode: 'auto' as const } };
+    expect(readRemoteChoice(session)).toMatchObject({ model: 'legacy-model', effort: 'high' });
+    expect(getPendingPreferenceCount()).toBe(1);
+
+    // Switch to Account B: zero leakage from Account A or legacy unscoped keys
+    setRemotePreferenceScope(scopeB);
+    expect(getPendingPreferenceCount()).toBe(0);
+    expect(readRemoteChoice({ ...session, composer: { revision: 1, model: 'o3', effort: 'medium', permissionMode: 'bypassPermissions' } }))
+      .toMatchObject({ model: 'o3', effort: 'medium', permissionMode: 'bypassPermissions' });
+
+    // Switch back to Account A: Account A pending edit is still intact
+    setRemotePreferenceScope(scopeA);
+    expect(getPendingPreferenceCount()).toBe(1);
+    expect(readRemoteChoice(session).effort).toBe('high');
+  });
+
+  it('guards against stale rev 2 acks overwriting rev 5 cache and preserves ABA toggles via per-field sequence tokens', async () => {
+    setRemotePreferenceScope({ gatewayEndpoint: 'https://gw.example', accountId: 'acct-1' });
+    const rev5 = { revision: 5, model: 'gpt-5.4', effort: 'xhigh', permissionMode: 'auto' as const };
+    const session = { runnerId: 'pc', hubSessionId: 'hub', agent: 'codex', workspacePath: '/repo', composer: rev5 };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ composer: rev5 }))
+      .mockResolvedValueOnce(Response.json({ composer: { revision: 2, model: 'stale', effort: 'low', permissionMode: 'bypassPermissions' } })));
+    rememberRemoteSession('pc', 'hub', { model: 'gpt-5.4', custom: false, effort: 'xhigh', permissionMode: 'auto' }, { effort: 'xhigh' });
+    await syncSessionChoice(session);
+    // Stale rev 2 snapshot must never overwrite cached rev 5
+    expect(readRemoteChoice({ ...session, composer: { revision: 2, model: 'stale', effort: 'low', permissionMode: 'bypassPermissions' } }))
+      .toMatchObject({ model: 'gpt-5.4', effort: 'xhigh', permissionMode: 'auto' });
+    // Delayed rev 2 ack must never overwrite rev 5 cache fields or revision
+    rememberRemoteSession('pc', 'hub', { model: 'gpt-5.4', custom: false, effort: 'low', permissionMode: 'auto' }, { effort: 'low' });
+    await syncSessionChoice(session);
+    expect(readRemoteChoice({ ...session, composer: null })).toMatchObject({ model: 'gpt-5.4', effort: 'low', permissionMode: 'auto' });
+    expect(readRemoteChoice({ ...session, composer: { revision: 4, model: 'older', effort: 'medium', permissionMode: 'bypassPermissions' } }))
+      .toMatchObject({ model: 'gpt-5.4', effort: 'low', permissionMode: 'auto' });
+
+    // Rapid ABA toggle while an earlier request is in flight must not be cleared by value equality
+    let resolveFirst!: (res: Response) => void;
+    const abaFetch = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((r) => { resolveFirst = r; }))
+      .mockResolvedValueOnce(Response.json({ composer: { revision: 7, model: 'gpt-5.4', effort: 'high', permissionMode: 'auto' } }));
+    vi.stubGlobal('fetch', abaFetch);
+    rememberRemoteSession('pc', 'hub', { model: 'gpt-5.4', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' });
+    const pendingSync = syncSessionChoice(session);
+    rememberRemoteSession('pc', 'hub', { model: 'gpt-5.4', custom: false, effort: 'low', permissionMode: 'auto' }, { effort: 'low' });
+    rememberRemoteSession('pc', 'hub', { model: 'gpt-5.4', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' });
+    resolveFirst(Response.json({ composer: { revision: 6, model: 'gpt-5.4', effort: 'high', permissionMode: 'auto' } }));
+    await pendingSync;
+    expect(abaFetch).toHaveBeenCalledTimes(2);
+    expect(getPendingPreferenceCount()).toBe(0);
+  });
+
+  it('detects older gateways omitting session.composer or returning 404/405/501 without queuing unbounded retries', async () => {
+    setRemotePreferenceScope({ gatewayEndpoint: 'https://old-gw.example', accountId: 'acct-old' });
+    const oldSession = { runnerId: 'pc', hubSessionId: 'hub', agent: 'codex', workspacePath: '/repo', composer: undefined };
+    syncPendingChoices([oldSession as unknown as RemoteSessionInfo]);
+    expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+    for (let i = 0; i < 15; i += 1) {
+      rememberRemoteSession('pc', `hub-${i}`, { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' }, { composer: undefined, observeCapability: true });
+    }
+    expect(getPendingPreferenceCount()).toBe(0);
+    expect(readRemoteChoice({ ...oldSession, hubSessionId: 'hub-0' })).toMatchObject({ model: 'o3', effort: 'high', permissionMode: 'auto' });
+
+    // Also verify HTTP 404/405/501 detection clears pending entry and marks scope unsupported
+    for (const status of [404, 405, 501]) {
+      setRemotePreferenceScope({ gatewayEndpoint: `https://gw-${status}.example`, accountId: 'acct' });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ error: 'unsupported_endpoint' }, { status })));
+      const s = { runnerId: 'pc', hubSessionId: `hub-${status}`, composer: { revision: 1, model: 'o3', effort: 'low', permissionMode: 'auto' as const } };
+      rememberRemoteSession(s.runnerId, s.hubSessionId, { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' });
+      await syncSessionChoice(s);
+      expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+      expect(getPendingPreferenceCount()).toBe(0);
+    }
   });
 });
 
@@ -548,6 +637,36 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
 
     expect(html).toContain('aria-label="选择模型 · 思考强度"');
     expect(html).toContain('o3');
+    expect(html).toContain(remoteComposerSyncNotice(false).badge);
+    expect(html).toContain(remoteComposerSyncNotice(false).detail);
+
+    const supportedHtml = renderToStaticMarkup(
+      createElement(AgentHubComposer, {
+        session: { ...session, composer: { revision: 2, model: 'o3', effort: 'high', permissionMode: 'auto' } },
+        runnerLabel: 'demo-pc',
+        modelOptions: [
+          { id: '', displayName: '默认模型', isDefault: true },
+          { id: 'gpt-5.4', displayName: 'GPT-5.4' },
+          { id: 'o3', displayName: 'o3' },
+        ],
+        isMobile: false,
+        isEn: false,
+        isControlled: true,
+        isRemoteRunning: false,
+        cmdBusy: false,
+        browserOnline: true,
+        promptDraft: 'run tests',
+        queuedPrompt: '',
+        onPromptDraftChange: () => {},
+        onSubmitPrompt: async () => {},
+        onToggleControl: () => {},
+        onInterrupt: () => {},
+        onFlushQueuedNow: () => {},
+        onEditQueued: () => {},
+        onCancelQueued: () => {},
+      }),
+    );
+    expect(supportedHtml).not.toContain('ah-composer-sync-notice');
   });
 
   it('resolves wire ws-* workspace IDs, formats invalid_field cleanly, and excludes duplicate Osmat on local desktop runner', () => {

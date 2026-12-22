@@ -129,9 +129,9 @@ export async function requestRemoteV3Json<T>(
   const res = await fetchRemoteJson<T>(fullPath, init);
   if (!res.ok || res.data === null) {
     if (res.status === 401 || res.status === 403) {
-      throw new Error('authentication_required');
+      throw Object.assign(new Error('authentication_required'), { status: res.status });
     }
-    throw new Error(res.errorCode || `HTTP_${res.status}`);
+    throw Object.assign(new Error(res.errorCode || `HTTP_${res.status}`), { status: res.status });
   }
   return res.data;
 }
