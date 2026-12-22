@@ -517,6 +517,9 @@ class MainActivity : FragmentActivity() {
             override fun onPageFinished(wv: WebView, url: String?) {
                 super.onPageFinished(wv, url)
                 currentMainFrameUrl = url
+                if (WebViewRecoveryHelper.isHealthyLoopbackUrl(url, loadedLoopbackPort)) {
+                    consecutiveRecoveries = 0
+                }
                 if (shouldClearHistoryOnNextFinish && url?.startsWith("http://") == true) {
                     shouldClearHistoryOnNextFinish = false
                     runCatching { wv.clearHistory() }
@@ -577,8 +580,8 @@ class MainActivity : FragmentActivity() {
         if (isFinishing || isDestroyed) return
         val now = System.currentTimeMillis()
         if (!WebViewRecoveryHelper.shouldAttemptAutoRecovery(now, lastRecoveryAtMs, consecutiveRecoveries)) return
+        consecutiveRecoveries = WebViewRecoveryHelper.nextConsecutiveRecoveries(now, lastRecoveryAtMs, consecutiveRecoveries)
         lastRecoveryAtMs = now
-        consecutiveRecoveries += 1
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             if (recreate) {

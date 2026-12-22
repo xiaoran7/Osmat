@@ -17,25 +17,51 @@ internal object WebViewRecoveryHelper {
 
     private const val RECOVERY_COOLDOWN_MS = 2_500L
     private const val MAX_CONSECUTIVE_RECOVERIES = 4
+    internal const val RECOVERY_WINDOW_RESET_MS = 120_000L
     private const val RESUME_PROBE_TIMEOUT_MS = 1_800L
+
+    fun isHealthyLoopbackUrl(
+        url: String?,
+        loadedLoopbackPort: Int,
+        loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
+    ): Boolean {
+        if (loadedLoopbackPort <= 0) return false
+        val expectedPrefix = "http://$loopbackHost:$loadedLoopbackPort/"
+        return url != null && url.startsWith(expectedPrefix)
+    }
 
     fun shouldHotSyncTokenInsteadOfReload(
         boundPort: Int,
         loadedLoopbackPort: Int,
         currentUrl: String?,
         loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
-    ): Boolean {
-        if (boundPort <= 0 || loadedLoopbackPort != boundPort) return false
-        val expectedPrefix = "http://$loopbackHost:$boundPort/"
-        return currentUrl != null && currentUrl.startsWith(expectedPrefix)
+    ): Boolean = boundPort > 0 && loadedLoopbackPort == boundPort &&
+        isHealthyLoopbackUrl(currentUrl, loadedLoopbackPort, loopbackHost)
+
+    fun effectiveConsecutiveRecoveries(
+        nowMs: Long,
+        lastRecoveryAtMs: Long,
+        consecutiveRecoveries: Int,
+    ): Int {
+        if (consecutiveRecoveries <= 0) return 0
+        if (lastRecoveryAtMs > 0L && (nowMs - lastRecoveryAtMs) >= RECOVERY_WINDOW_RESET_MS) return 0
+        return consecutiveRecoveries
     }
+
+    fun nextConsecutiveRecoveries(
+        nowMs: Long,
+        lastRecoveryAtMs: Long,
+        consecutiveRecoveries: Int,
+    ): Int = effectiveConsecutiveRecoveries(nowMs, lastRecoveryAtMs, consecutiveRecoveries) + 1
 
     fun shouldAttemptAutoRecovery(
         nowMs: Long,
         lastRecoveryAtMs: Long,
         consecutiveRecoveries: Int,
     ): Boolean {
-        if (consecutiveRecoveries >= MAX_CONSECUTIVE_RECOVERIES) return false
+        if (effectiveConsecutiveRecoveries(nowMs, lastRecoveryAtMs, consecutiveRecoveries) >= MAX_CONSECUTIVE_RECOVERIES) {
+            return false
+        }
         return lastRecoveryAtMs <= 0L || (nowMs - lastRecoveryAtMs) >= RECOVERY_COOLDOWN_MS
     }
 

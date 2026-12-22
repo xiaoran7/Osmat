@@ -370,6 +370,42 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
+    fun `auto recovery resets consecutive budget after quiet window elapses`() {
+        val lastAt = 10_000L
+        val beforeWindow = lastAt + WebViewRecoveryHelper.RECOVERY_WINDOW_RESET_MS - 1L
+        val atWindow = lastAt + WebViewRecoveryHelper.RECOVERY_WINDOW_RESET_MS
+
+        assertEquals(4, WebViewRecoveryHelper.effectiveConsecutiveRecoveries(beforeWindow, lastAt, 4))
+        assertFalse(WebViewRecoveryHelper.shouldAttemptAutoRecovery(beforeWindow, lastAt, 4))
+        assertEquals(0, WebViewRecoveryHelper.effectiveConsecutiveRecoveries(atWindow, lastAt, 4))
+        assertTrue(WebViewRecoveryHelper.shouldAttemptAutoRecovery(atWindow, lastAt, 4))
+        assertEquals(1, WebViewRecoveryHelper.nextConsecutiveRecoveries(atWindow, lastAt, 4))
+        assertEquals(3, WebViewRecoveryHelper.nextConsecutiveRecoveries(lastAt + 5_000L, lastAt, 2))
+        assertFalse(WebViewRecoveryHelper.shouldAttemptAutoRecovery(nowMs = 500_000L, lastRecoveryAtMs = 0L, consecutiveRecoveries = 4))
+    }
+
+    @Test
+    fun `healthy loopback url check excludes fallback surfaces and mismatched ports`() {
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/index.html?osmat_token=abc", 4391))
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:43910/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4392/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1/", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1/", 0))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("file:///android_asset/web/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("file:///android_asset/web/index.html", 0))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("about:blank", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl(null, 4391))
+        assertFalse(
+            WebViewRecoveryHelper.shouldHotSyncTokenInsteadOfReload(
+                boundPort = 4391,
+                loadedLoopbackPort = 0,
+                currentUrl = "http://127.0.0.1/",
+            ),
+        )
+    }
+
+    @Test
     fun `token sync and resume probe scripts safely escape inputs and dispatch resume event`() {
         val syncJs = WebViewRecoveryHelper.buildSyncLoopbackTokenJs("tok_\"quoted\"_123")
         assertTrue(syncJs.contains("window.__osmatSyncLoopbackToken"))
