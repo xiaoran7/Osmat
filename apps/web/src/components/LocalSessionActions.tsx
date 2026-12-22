@@ -4,6 +4,7 @@ import { useI18n } from '../i18n/messages';
 import type { OsmatProductStore } from '../types/product';
 import { IconMoreHorizontal } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
+import { useMenuKeyboard } from '../utils/useAccessibilityWidgets';
 
 type SessionProps = { store: OsmatProductStore; session: PersistentChatSession };
 
@@ -33,8 +34,11 @@ export function SessionRenameInput({ store, session, onClose }: SessionProps & {
 export function LocalSessionActions({ session, store, onRename }: SessionProps & { onRename: () => void }) {
   const { t } = useI18n();
   const menu = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const id = session.sessionId;
+  useMenuKeyboard({ open, menuRef: popoverRef, triggerRef, onClose: () => setOpen(false) });
   useEffect(() => {
     if (!open) return;
     const close = () => setOpen(false);
@@ -43,7 +47,7 @@ export function LocalSessionActions({ session, store, onRename }: SessionProps &
     };
     const unregister = registerOverlayBackHandler(close);
     document.addEventListener('pointerdown', outside);
-    const popup = menu.current?.querySelector<HTMLElement>('.session-menu-popover');
+    const popup = popoverRef.current;
     const tree = menu.current?.closest('nav');
     if (popup && tree && popup.getBoundingClientRect().bottom > tree.getBoundingClientRect().bottom) {
       popup.style.top = 'auto';
@@ -53,12 +57,12 @@ export function LocalSessionActions({ session, store, onRename }: SessionProps &
   }, [open]);
   return (
     <div ref={menu} className="ah-tree-trailing">
-      <button type="button" className="ah-tree-copy-btn" aria-label={session.title} aria-expanded={open}
+      <button ref={triggerRef} type="button" className="ah-tree-copy-btn" aria-label={session.title} aria-expanded={open}
         aria-haspopup="menu" onClick={() => setOpen(previous => !previous)}>
         <IconMoreHorizontal size={15} />
       </button>
       {open ? (
-        <div className="session-menu-popover" role="menu" onClick={() => setOpen(false)}>
+        <div ref={popoverRef} className="session-menu-popover" role="menu" onClick={() => setOpen(false)}>
           <button type="button" role="menuitem" className="session-menu-item" onClick={onRename}>{t.rename}</button>
           <button type="button" role="menuitem" className="session-menu-item" onClick={() => void store.togglePinSession(id)}>
             {session.pinned ? t.unpinChat : t.pinChat}

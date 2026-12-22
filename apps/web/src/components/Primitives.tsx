@@ -21,6 +21,7 @@ import {
 import { createPortal } from 'react-dom';
 import { triggerTactileFeedback, useHoverIntent } from '../utils/interactionPhysics';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
+import { resolveRovingIndex, useDialogFocusGuard } from '../utils/useAccessibilityWidgets';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
@@ -116,6 +117,12 @@ export function SegmentedControl<T extends string>({
   scrollable,
   mode = 'radio',
   idPrefix,
+  getPanelId,
+  trackClassName,
+  buttonClassName,
+  iconClassName,
+  labelClassName,
+  badgeClassName,
 }: {
   ariaLabel: string;
   options: ReadonlyArray<SegmentOption<T>>;
@@ -125,6 +132,12 @@ export function SegmentedControl<T extends string>({
   scrollable?: boolean;
   mode?: 'radio' | 'tab';
   idPrefix?: string;
+  getPanelId?: (value: T) => string;
+  trackClassName?: string;
+  buttonClassName?: string;
+  iconClassName?: string;
+  labelClassName?: string;
+  badgeClassName?: string;
 }) {
   const generatedId = useId().replace(/:/g, '');
   const baseId = idPrefix ?? generatedId;
@@ -132,11 +145,7 @@ export function SegmentedControl<T extends string>({
   const itemId = (val: T) => `${baseId}-${isTabMode ? 'tab' : 'seg'}-${val}`;
 
   const handleKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
-    let nextIdx = -1;
-    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % options.length;
-    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + options.length) % options.length;
-    else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = options.length - 1;
+    const nextIdx = resolveRovingIndex(idx, e.key, options.length, 'horizontal');
     if (nextIdx < 0) return;
     const next = options[nextIdx];
     if (next) {
@@ -148,11 +157,18 @@ export function SegmentedControl<T extends string>({
   };
 
   const isScrollable = scrollable ?? options.length >= 4;
+  const resolvedTrackClass =
+    trackClassName ?? `ht-seg-track${compact ? ' is-compact' : ''}${isScrollable ? ' is-scrollable' : ''}`;
+  const resolvedBtnBase = buttonClassName ?? 'ht-seg-btn';
+  const resolvedIconClass = iconClassName ?? (buttonClassName ? undefined : 'ht-seg-icon');
+  const resolvedLabelClass = labelClassName ?? (buttonClassName ? undefined : 'ht-seg-label');
+  const resolvedBadgeClass = badgeClassName ?? 'ht-seg-badge tabular';
+
   return (
     <div
       role={isTabMode ? 'tablist' : 'radiogroup'}
       aria-label={ariaLabel}
-      className={`ht-seg-track${compact ? ' is-compact' : ''}${isScrollable ? ' is-scrollable' : ''}`}
+      className={resolvedTrackClass}
     >
       {options.map((opt, idx) => {
         const selected = opt.value === value;
@@ -164,17 +180,18 @@ export function SegmentedControl<T extends string>({
             role={isTabMode ? 'tab' : 'radio'}
             aria-checked={isTabMode ? undefined : selected}
             aria-selected={isTabMode ? selected : undefined}
+            aria-controls={isTabMode ? getPanelId?.(opt.value) : undefined}
             tabIndex={selected ? 0 : -1}
-            className={`ht-seg-btn${selected ? ' active' : ''}`}
+            className={`${resolvedBtnBase}${selected ? ' active' : ''}`}
             onClick={() => {
               if (!selected) triggerControlHaptic('tick');
               onChange(opt.value);
             }}
             onKeyDown={(e) => handleKeyDown(idx, e)}
           >
-            {opt.icon ? <span className="ht-seg-icon">{opt.icon}</span> : null}
-            <span className="ht-seg-label">{opt.label}</span>
-            {opt.badge ? <span className="ht-seg-badge tabular">{opt.badge}</span> : null}
+            {opt.icon ? (resolvedIconClass ? <span className={resolvedIconClass}>{opt.icon}</span> : opt.icon) : null}
+            <span className={resolvedLabelClass}>{opt.label}</span>
+            {opt.badge ? <span className={resolvedBadgeClass}>{opt.badge}</span> : null}
           </button>
         );
       })}
@@ -260,6 +277,12 @@ export function BottomSheet({
     if (!open) return;
     return registerOverlayBackHandler(() => onCloseRef.current());
   }, [open]);
+
+  useDialogFocusGuard({
+    open,
+    containerRef: panelRef,
+    onEscape: () => onCloseRef.current(),
+  });
 
   if (!open || typeof document === 'undefined') return null;
 
@@ -614,6 +637,7 @@ export function ZeroShiftTabs<T extends string>({
         ariaLabel={ariaLabel}
         mode="tab"
         idPrefix={baseId}
+        getPanelId={(id) => `${baseId}-panel-${id}`}
         options={tabs.map((t) => ({ value: t.id, label: t.label, ...(t.badge ? { badge: t.badge } : {}) }))}
         value={activeTab}
         onChange={onSelect}
@@ -623,6 +647,7 @@ export function ZeroShiftTabs<T extends string>({
         return (
           <div
             key={tab.id}
+            id={`${baseId}-panel-${tab.id}`}
             role="tabpanel"
             aria-labelledby={`${baseId}-tab-${tab.id}`}
             hidden={!selected}

@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
   buildAgentHubSidebarModel,
@@ -14,6 +14,7 @@ import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { preloadAgentHubMain } from '../utils/viewPreloader';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
+import { SegmentedControl } from './Primitives';
 import {
   IconArchive,
   IconCheck,
@@ -49,6 +50,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 }: SidebarAgentHubPanelProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const archiveTabsBaseId = useId().replace(/:/g, '');
+  const archivePanelId = `${archiveTabsBaseId}-panel`;
   const [selectedRunnerId, setSelectedRunnerId] = useState('all');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('all');
   const searchQuery = store.sessionSearchQuery ?? '';
@@ -317,42 +320,26 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
         {/* Archive Filter & Batch Archive Bar */}
         <div className="ah-sb-archive-bar">
-          <div className="ah-sb-archive-tabs" role="tablist" aria-label={isEn ? 'Session archive view' : '会话归档视图'}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!showArchived && !showPinned}
-              className={`ah-sb-archive-tab${!showArchived && !showPinned ? ' active' : ''}`}
-              onClick={() => {
-                store.setSessionFilter('all');
-                setBatchSelectedKeys(new Set());
-                resetPagination();
-              }}
-            >
-              <span>{t.filterAll}</span>
-              <span className="tabular">{activeItemsList.length}</span>
-            </button>
-            {pinnedItems.length || showPinned ? (
-              <button type="button" role="tab" aria-selected={showPinned}
-                className={`ah-sb-archive-tab${showPinned ? ' active' : ''}`}
-                onClick={() => { store.setSessionFilter('pinned'); resetPagination(); setBatchSelectedKeys(new Set()); }}>
-                <span>{t.filterPinned}</span>
-              </button>
-            ) : null}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={showArchived}
-              className={`ah-sb-archive-tab${showArchived ? ' active' : ''}`}
-              onClick={() => {
-                store.setSessionFilter('archived');
-                setBatchSelectedKeys(new Set());
-                resetPagination();
-              }}
-            >
-              <span>{t.filterArchived}</span>
-            </button>
-          </div>
+          <SegmentedControl<'all' | 'pinned' | 'archived'>
+            ariaLabel={isEn ? 'Session archive view' : '会话归档视图'}
+            mode="tab"
+            idPrefix={archiveTabsBaseId}
+            getPanelId={() => archivePanelId}
+            trackClassName="ah-sb-archive-tabs"
+            buttonClassName="ah-sb-archive-tab"
+            badgeClassName="tabular"
+            options={[
+              { value: 'all', label: t.filterAll, badge: String(activeItemsList.length) },
+              ...(pinnedItems.length || showPinned ? [{ value: 'pinned' as const, label: t.filterPinned }] : []),
+              { value: 'archived', label: t.filterArchived },
+            ]}
+            value={showArchived ? 'archived' : showPinned ? 'pinned' : 'all'}
+            onChange={(next) => {
+              store.setSessionFilter(next);
+              setBatchSelectedKeys(new Set());
+              resetPagination();
+            }}
+          />
 
           <button
             type="button"
@@ -432,6 +419,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
       {/* 3. Scrollable Session Tree */}
       <nav className="remote-session-tree ah-sb-tree" aria-label={isEn ? 'Conversations' : '对话列表'}>
+        <div
+          id={archivePanelId}
+          role="tabpanel"
+          aria-labelledby={`${archiveTabsBaseId}-tab-${showArchived ? 'archived' : showPinned ? 'pinned' : 'all'}`}
+        >
         {store.sessionsUnavailable ? (
           <button type="button" className="btn btn-compact btn-subtle" onClick={() => void store.refreshBootstrap()}>
             {t.retrySessions}
@@ -588,6 +580,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             ) : null}
           </div>
         ) : null}
+        </div>
       </nav>
     </div>
   );

@@ -24,6 +24,7 @@ import {
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
 import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
+import { useDialogFocusGuard } from '../utils/useAccessibilityWidgets';
 import { registerOverlayBackHandler } from './Primitives';
 import { RemoteDesktopCanvasSurface, type RemoteDesktopSurfaceHandle } from './RemoteDesktopCanvasSurface';
 import {
@@ -204,6 +205,26 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       onClose();
     });
   }, [onClose, panel, windowsDrawerOpen]);
+
+  useDialogFocusGuard({
+    open: true,
+    containerRef: overlayRef,
+    shouldBypassKeyEvent: (event) =>
+      canvasRef.current !== null &&
+      (event.target === canvasRef.current || document.activeElement === canvasRef.current),
+    onEscape: () => {
+      if (windowsDrawerOpen) {
+        setWindowsDrawerOpen(false);
+        return;
+      }
+      if (panel) {
+        setPanel(null);
+        return;
+      }
+      surfaceControlRef.current?.releaseAllInputs();
+      onClose();
+    },
+  });
 
   // Zero-config auto-connect + adaptive capture loop over authenticated Runner WS tunnel.
   useEffect(() => {
@@ -437,6 +458,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       className="rd-overlay"
       role="dialog"
       aria-modal="true"
+      tabIndex={-1}
       aria-label={isEn ? `${target.deviceName} Remote Control` : `${target.deviceName} 远程操控`}
     >
       <RemoteDesktopTopbar

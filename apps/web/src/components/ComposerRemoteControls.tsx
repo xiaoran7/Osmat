@@ -16,6 +16,7 @@ import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, 
 import { ComposerPermissionButton } from './ComposerToolbar';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { COMPOSER_PERMISSIONS, type ComposerPermission } from '../lib/composerPermissions';
+import { getMenuItems, useMenuKeyboard } from '../utils/useAccessibilityWidgets';
 
 function RemoteModelList({
   options,
@@ -33,6 +34,15 @@ function RemoteModelList({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const menuListRef = useRef<HTMLDivElement | null>(null);
+
+  useMenuKeyboard({
+    open: true,
+    menuRef: menuListRef,
+    initialFocusRef: searchInputRef,
+    onClose,
+  });
 
   const trimmed = query.trim();
   const filtered = useMemo(() => {
@@ -54,11 +64,20 @@ function RemoteModelList({
       <div className="composer-ws-search" style={{ margin: '0 2px 6px' }}>
         <IconSearch size={13} className="composer-ws-search-icon" />
         <input
+          ref={searchInputRef}
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
+            if (e.key === 'ArrowDown') {
+              const firstItem = menuListRef.current ? getMenuItems(menuListRef.current)[0] : undefined;
+              if (firstItem) {
+                e.preventDefault();
+                firstItem.focus({ preventScroll: true });
+              }
+              return;
+            }
             if (e.key === 'Enter' && trimmed) {
               e.preventDefault();
               const pick = filtered[0]?.id ?? trimmed;
@@ -75,7 +94,7 @@ function RemoteModelList({
           </button>
         ) : null}
       </div>
-      <div className="composer-ws-list" role="menu" aria-label={agentLabel}>
+      <div ref={menuListRef} className="composer-ws-list" role="menu" aria-label={agentLabel}>
         {filtered.map((opt) => {
           const active = selectedModelId === opt.id;
           return (
@@ -108,6 +127,8 @@ function RemoteModelList({
         {canOfferCustom ? (
           <button
             type="button"
+            role="menuitemradio"
+            aria-checked={false}
             className="composer-ws-item"
             onClick={() => {
               onSelectModel(trimmed);
@@ -195,18 +216,29 @@ export function ComposerRemoteLaunchPermissionControl({
   onCloseMenu: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const isPermOpen = openMenu === 'remote-permission';
   const boxStyle = useComposerPopoverStyle({
-    open: openMenu === 'remote-permission', anchorRef: wrapRef, composerCardRef,
+    open: isPermOpen, anchorRef: wrapRef, composerCardRef,
     isMobile, desiredDesktopWidth: 252, align: 'end',
+  });
+
+  useMenuKeyboard({
+    open: isPermOpen,
+    menuRef,
+    triggerRef,
+    onClose: onCloseMenu,
   });
 
   return (
     <div ref={wrapRef} className="composer-tier-wrap" data-composer-popover="remote-perm-trigger">
-      <ComposerPermissionButton mode={permissionMode} isEn={isEn} open={openMenu === 'remote-permission'}
+      <ComposerPermissionButton buttonRef={triggerRef} mode={permissionMode} isEn={isEn} open={isPermOpen}
         onClick={() => onToggleMenu('remote-permission')} />
-      {openMenu === 'remote-permission' && typeof document !== 'undefined'
+      {isPermOpen && typeof document !== 'undefined'
         ? createPortal(
             <div
+              ref={menuRef}
               data-composer-popover="remote-permission"
               className="remote-attach-popover composer-ws-popover is-portaled"
               role="menu"
@@ -250,6 +282,7 @@ export function ComposerRemoteLaunchPermissionControl({
 export function AgentHubComposerPopover({
   openPopover,
   popoverRef,
+  triggerRef,
   popoverStyle,
   isEn,
   permissionMode,
@@ -262,6 +295,7 @@ export function AgentHubComposerPopover({
 }: {
   openPopover: 'attach' | 'perm' | null;
   popoverRef: RefObject<HTMLDivElement | null>;
+  triggerRef?: RefObject<HTMLElement | null>;
   popoverStyle: CSSProperties | null;
   isEn: boolean;
   permissionMode: ComposerPermission;
@@ -272,6 +306,13 @@ export function AgentHubComposerPopover({
   onSelectPermission: (next: ComposerPermission) => void;
   onClose: () => void;
 }) {
+  useMenuKeyboard({
+    open: openPopover !== null,
+    menuRef: popoverRef,
+    triggerRef,
+    onClose,
+  });
+
   if (!openPopover || typeof document === 'undefined') return null;
   const fallbackPos: CSSProperties = { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' };
 

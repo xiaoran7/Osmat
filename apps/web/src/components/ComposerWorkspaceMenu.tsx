@@ -6,11 +6,11 @@
  * Author: Tanner
  */
 import {
-  useCallback, useEffect, useMemo, useRef, useState,
+  useCallback, useEffect, useId, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { registerOverlayBackHandler } from './Primitives';
+import { registerOverlayBackHandler, SegmentedControl } from './Primitives';
 import type { WorkspaceBrowseResult, WorkspaceDirectoryEntry } from '@osmat/protocol';
 import {
   ensureDesktopLocalHub, getActiveCssZoom, isMobilePlatformContext, isTauriDesktopHost,
@@ -80,6 +80,8 @@ export function ComposerWorkspaceMenu({
 }: ComposerWorkspaceMenuProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const scopeTabsBaseId = useId().replace(/:/g, '');
+  const scopePanelId = `${scopeTabsBaseId}-panel`;
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [dirMode, setDirMode] = useState<'menu' | 'workspaces' | 'browse' | 'runners' | 'dovet' | 'git'>(initialMode);
@@ -437,40 +439,41 @@ export function ComposerWorkspaceMenu({
       ) : dirMode === 'workspaces' ? (
         <div className="composer-ws-picker">
           {allowRemoteCreate && onSelectRemoteLaunchTarget && !isPlatformGateway ? (
-            <div className="composer-scope-switch" role="tablist" aria-label={isEn ? 'Session target' : '会话运行位置'}>
-              <button
-                type="button"
-                role="tab"
-                className={`composer-scope-btn${targetScope === 'local' ? ' active' : ''}`}
-                aria-selected={targetScope === 'local'}
-                onClick={() => {
-                  if (isAndroidStandalone && remoteLaunchTarget) {
-                    onSelectRemoteLaunchTarget(null);
-                    onClose();
-                    return;
-                  }
-                  setTargetScope('local');
-                }}
-              >
-                <IconFolder size={14} />
-                <span>{isEn ? 'Local Osmat' : '本机 Osmat'}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                className={`composer-scope-btn${targetScope === 'agenthub' ? ' active' : ''}`}
-                aria-selected={targetScope === 'agenthub'}
-                onClick={() => setTargetScope('agenthub')}
-              >
-                <IconMonitor size={14} />
-                <span>{isEn ? 'Workstations' : '电脑工作站'}</span>
-                {(agentHub?.onlineRunners.length ?? 0) > 0 ? (
-                  <span className="composer-scope-count tabular">{agentHub!.onlineRunners.length}</span>
-                ) : null}
-              </button>
-            </div>
+            <SegmentedControl<'local' | 'agenthub'>
+              ariaLabel={isEn ? 'Session target' : '会话运行位置'}
+              mode="tab"
+              idPrefix={scopeTabsBaseId}
+              getPanelId={() => scopePanelId}
+              trackClassName="composer-scope-switch"
+              buttonClassName="composer-scope-btn"
+              badgeClassName="composer-scope-count tabular"
+              options={[
+                { value: 'local', label: isEn ? 'Local Osmat' : '本机 Osmat', icon: <IconFolder size={14} /> },
+                {
+                  value: 'agenthub',
+                  label: isEn ? 'Workstations' : '电脑工作站',
+                  icon: <IconMonitor size={14} />,
+                  ...((agentHub?.onlineRunners.length ?? 0) > 0 ? { badge: String(agentHub!.onlineRunners.length) } : {}),
+                },
+              ]}
+              value={targetScope}
+              onChange={(next) => {
+                if (next === 'local' && isAndroidStandalone && remoteLaunchTarget) {
+                  onSelectRemoteLaunchTarget(null);
+                  onClose();
+                  return;
+                }
+                setTargetScope(next);
+              }}
+            />
           ) : null}
 
+          <div
+            id={allowRemoteCreate && onSelectRemoteLaunchTarget && !isPlatformGateway ? scopePanelId : undefined}
+            role={allowRemoteCreate && onSelectRemoteLaunchTarget && !isPlatformGateway ? 'tabpanel' : undefined}
+            aria-labelledby={allowRemoteCreate && onSelectRemoteLaunchTarget && !isPlatformGateway ? `${scopeTabsBaseId}-tab-${targetScope}` : undefined}
+            className="composer-ws-picker"
+          >
           {allowRemoteCreate && targetScope === 'agenthub' && onSelectRemoteLaunchTarget ? (
             <ComposerRemoteTargetPicker
               store={store}
@@ -661,6 +664,7 @@ export function ComposerWorkspaceMenu({
               </div>
             </>
           )}
+          </div>
         </div>
       ) : (
         <div className="composer-ws-browser">

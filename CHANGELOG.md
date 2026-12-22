@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 无障碍键盘与焦点管理加固：新增共享 `useDialogFocusGuard` 与 `useMenuKeyboard`（`apps/web/src/utils/useAccessibilityWidgets.ts`），为 `BottomSheet`（全部 5 个弹窗）和 `RemoteDesktopStage`（保留画布按键透传）补齐打开聚焦、Tab 循环陷阱、引用计数背景 `inert` + `aria-hidden` 与关闭焦点恢复；扩展 `SegmentedControl` 支持 `getPanelId` 并迁移 `ZeroShiftTabs`、`SidebarAgentHubPanel`、`ComposerWorkspaceMenu`、`ContextFilesAndReview` 补齐方向键漫游焦点与 `role="tabpanel"` 关联；为 `LocalSessionActions` 与 `ComposerRemoteControls` 全部 `role="menu"` 弹出菜单补齐初始聚焦、上下/Home/End 导航、搜索框下键切入及 `Escape` 关闭并恢复触发焦点。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

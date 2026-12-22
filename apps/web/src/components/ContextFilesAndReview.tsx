@@ -6,10 +6,10 @@
  * - Live local Git working-tree diff (`/v1/workspaces/diff`) for both Osmat & local AgentHub sessions
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { registerOverlayBackHandler } from './Primitives';
+import { registerOverlayBackHandler, SegmentedControl } from './Primitives';
 import { fetchSessionFiles, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import {
   isOpaqueWorkspaceId,
@@ -194,35 +194,37 @@ export function ContextReviewPanel({
     };
   }, [activeRemote, osmatCheckpoints, osmatFallbackToolDiffs, remoteSessionDiffs]);
 
+  const reviewTabsBaseId = useId().replace(/:/g, '');
+  const reviewPanelId = `${reviewTabsBaseId}-panel`;
+
   return (
     <div className="ctx-panel-stack">
       <div className="ctx-review-toolbar">
-        <div className="ctx-review-tabs" role="tablist" aria-label={isEn ? 'Diff source' : '变更来源'}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === 'session'}
-            className={`ctx-review-tab${sourceTab === 'session' ? ' active' : ''}`}
-            onClick={() => setSourceTab('session')}
-          >
-            <span>{isEn ? 'Session' : '会话变更'}</span>
-            {sessionCount > 0 ? <span className="ctx-review-tab-count tabular">{sessionCount}</span> : null}
-          </button>
-          {canInspectGit ? (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sourceTab === 'git'}
-              className={`ctx-review-tab${sourceTab === 'git' ? ' active' : ''}`}
-              onClick={() => setSourceTab('git')}
-            >
-              <span>{isEn ? 'Git Tree' : 'Git 工作区'}</span>
-              {gitDiff?.isGitRepo && gitFiles.length > 0 ? (
-                <span className="ctx-review-tab-count tabular">{gitFiles.length}</span>
-              ) : null}
-            </button>
-          ) : null}
-        </div>
+        <SegmentedControl<'session' | 'git'>
+          ariaLabel={isEn ? 'Diff source' : '变更来源'}
+          mode="tab"
+          idPrefix={reviewTabsBaseId}
+          getPanelId={() => reviewPanelId}
+          trackClassName="ctx-review-tabs"
+          buttonClassName="ctx-review-tab"
+          badgeClassName="ctx-review-tab-count tabular"
+          options={[
+            {
+              value: 'session',
+              label: isEn ? 'Session' : '会话变更',
+              ...(sessionCount > 0 ? { badge: String(sessionCount) } : {}),
+            },
+            ...(canInspectGit
+              ? [{
+                  value: 'git' as const,
+                  label: isEn ? 'Git Tree' : 'Git 工作区',
+                  ...(gitDiff?.isGitRepo && gitFiles.length > 0 ? { badge: String(gitFiles.length) } : {}),
+                }]
+              : []),
+          ]}
+          value={sourceTab}
+          onChange={setSourceTab}
+        />
         {sourceTab === 'git' && canInspectGit ? (
           <button
             type="button"
@@ -236,6 +238,12 @@ export function ContextReviewPanel({
         ) : null}
       </div>
 
+      <div
+        id={reviewPanelId}
+        role="tabpanel"
+        aria-labelledby={`${reviewTabsBaseId}-tab-${sourceTab}`}
+        className="ctx-panel-stack"
+      >
       {sourceTab === 'git' ? (
         gitLoading && !gitDiff ? (
           <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>
@@ -474,6 +482,7 @@ export function ContextReviewPanel({
           })}
         </>
       )}
+      </div>
     </div>
   );
 }
