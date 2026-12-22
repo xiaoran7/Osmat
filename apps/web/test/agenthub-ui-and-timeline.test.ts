@@ -3,6 +3,8 @@
  * Local/Remote Timeline Grouping, Live Progress & Attachment Validation.
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -589,5 +591,43 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('contains vertical and horizontal overscroll on all six inner chat scroll containers', () => {
+    const stylesDir = resolve(__dirname, '../src/styles');
+    const markdownCss = readFileSync(resolve(stylesDir, 'markdown.css'), 'utf8');
+    const hubCss = readFileSync(resolve(stylesDir, 'agenthub-hub.css'), 'utf8');
+    const composerCss = readFileSync(resolve(stylesDir, 'remote-timeline-composer.css'), 'utf8');
+
+    const extractBlock = (css: string, selector: string): string => {
+      const idx = css.indexOf(`${selector} {`);
+      expect(idx, `missing selector block: ${selector}`).toBeGreaterThanOrEqual(0);
+      const end = css.indexOf('}', idx);
+      return css.slice(idx, end + 1);
+    };
+
+    const codePreBlock = extractBlock(markdownCss, '.md-code-card pre');
+    expect(codePreBlock).toContain('overscroll-behavior: contain;');
+    expect(codePreBlock).not.toContain('overscroll-behavior-x: contain;');
+    expect(codePreBlock).toContain('touch-action: pan-x pan-y;');
+
+    const tableBlock = extractBlock(markdownCss, '.remote-md-table-wrapper');
+    expect(tableBlock).toContain('overscroll-behavior: contain;');
+    expect(tableBlock).not.toContain('overscroll-behavior-x: contain;');
+    expect(tableBlock).toContain('touch-action: pan-x pan-y;');
+    expect(markdownCss).toContain('max-block-size: min(460px, 75vh);');
+    expect(markdownCss).toContain('.remote-md-table thead {\n  position: sticky;');
+
+    const tabpanelBlock = extractBlock(hubCss, '.ah-activity-panels > [role="tabpanel"]');
+    expect(tabpanelBlock).toContain('overscroll-behavior: contain;');
+    expect(tabpanelBlock).toContain('scrollbar-gutter: stable;');
+
+    const toolPreBlock = extractBlock(hubCss, '.ah-code-pre,\n.ah-output-pre');
+    expect(toolPreBlock).toContain('overscroll-behavior: contain;');
+    expect(toolPreBlock).toContain('scrollbar-gutter: stable;');
+
+    const approvalBlock = extractBlock(composerCss, '.approval-details');
+    expect(approvalBlock).toContain('overscroll-behavior: contain;');
+    expect(approvalBlock).toContain('scrollbar-gutter: stable;');
   });
 });

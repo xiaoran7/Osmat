@@ -232,7 +232,7 @@ dialog.osmat-dialog:has(.session-link-detail) {
   overflow: auto;
   white-space: pre;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
+  overscroll-behavior: contain;
   touch-action: pan-x pan-y;
   font-family: var(--font-mono);
   font-size: 0.875rem;
@@ -271,7 +271,7 @@ dialog.osmat-dialog:has(.session-link-detail) {
   margin: 10px 0 14px;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
+  overscroll-behavior: contain;
   touch-action: pan-x pan-y;
   border-radius: 10px;
   border: 1px solid var(--remote-line);
