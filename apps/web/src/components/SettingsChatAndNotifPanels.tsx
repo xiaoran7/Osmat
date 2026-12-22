@@ -9,6 +9,7 @@ import { openOsmatHomeFolder } from '../state/productConfigActions';
 import type { OsmatUiPreferences, RunningSendMode } from '../state/uiPreferences';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
+import { FormField } from './AccessibleControls';
 import {
   IconArrowLeft,
   IconCopy,
@@ -182,14 +183,19 @@ export function SettingsChatPanel({
                 ? 'Appended as owner instructions on every local desktop and Android on-device Agent session.'
                 : '每次发起本机桌面或手机端侧 Osmat Agent 对话时自动注入的全局偏好与指令。'}
             </span>
-            <textarea
-              className="settings-input"
-              rows={3}
-              value={instructionDraft}
-              onChange={(e) => setInstructionDraft(e.target.value)}
-              placeholder={isEn ? 'e.g. Answer concisely in Chinese, verify edits with tests...' : '例如：默认用中文简洁回答，修改代码后自动运行测试验证…'}
-              style={{ width: '100%', resize: 'vertical', fontFamily: 'inherit' }}
-            />
+            <FormField label={isEn ? 'Global System Instruction' : '全局系统指令'} hiddenLabel>
+              {(id) => (
+                <textarea
+                  id={id}
+                  className="settings-input"
+                  rows={3}
+                  value={instructionDraft}
+                  onChange={(e) => setInstructionDraft(e.target.value)}
+                  placeholder={isEn ? 'e.g. Answer concisely in Chinese, verify edits with tests...' : '例如：默认用中文简洁回答，修改代码后自动运行测试验证…'}
+                  style={{ width: '100%', resize: 'vertical', fontFamily: 'inherit' }}
+                />
+              )}
+            </FormField>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button
                 type="button"

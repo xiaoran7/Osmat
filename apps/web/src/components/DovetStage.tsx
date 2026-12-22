@@ -24,6 +24,7 @@ import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { buildDovetFileProxyUrl } from '../lib/dovetPluginClient';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
+import { FormField, HiddenFileInput } from './AccessibleControls';
 import { copyTextUniversal } from './MarkdownView';
 import { DovetConfirmDialog, DovetCreateChannelDialog, DovetLightboxDialog } from './DovetStageModals';
 import {
@@ -506,11 +507,9 @@ export const DovetStage = memo(function DovetStage({
 
         {/* Bottom Composer */}
         <form className="dovet-composer" onSubmit={(e) => void handleSubmitText(e)}>
-          <input
+          <HiddenFileInput
             ref={fileInputRef}
-            type="file"
             multiple
-            className="visually-hidden"
             onChange={(e) => {
               if (e.target.files?.length) void handleFilesSelected(e.target.files);
               e.target.value = '';
@@ -526,22 +525,34 @@ export const DovetStage = memo(function DovetStage({
           >
             <IconFolder size={16} />
           </button>
-          <textarea
-            rows={1}
-            value={draft}
-            onChange={(e) => {
-              const value = e.target.value;
-              setDrafts(current => new Map(current).set(activeRoom, value));
-            }}
-            onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
-            onKeyDown={handleComposerKeyDown}
-            onPaste={handlePaste}
-            placeholder={
+          <FormField
+            label={
               isEn
-                ? `Send text or Ctrl+V screenshot to ${activeChannel?.title || 'Dovet'}…`
-                : `发送到「${activeChannel?.title || '设备互传'}」，支持 Ctrl+V 贴图或直接拖入文件…`
+                ? `Message to ${activeChannel?.title || 'Dovet'}`
+                : `发送到「${activeChannel?.title || '设备互传'}」的消息`
             }
-          />
+            hiddenLabel
+          >
+            {(id) => (
+              <textarea
+                id={id}
+                rows={1}
+                value={draft}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setDrafts(current => new Map(current).set(activeRoom, value));
+                }}
+                onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handlePaste}
+                placeholder={
+                  isEn
+                    ? `Send text or Ctrl+V screenshot to ${activeChannel?.title || 'Dovet'}…`
+                    : `发送到「${activeChannel?.title || '设备互传'}」，支持 Ctrl+V 贴图或直接拖入文件…`
+                }
+              />
+            )}
+          </FormField>
           <button
             type="submit"
             className="dovet-send-btn"

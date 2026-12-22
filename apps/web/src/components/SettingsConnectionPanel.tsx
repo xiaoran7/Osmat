@@ -18,6 +18,7 @@ import {
 import type { OsmatProductStore } from '../types/product';
 import { formatLocalizedConnectionLabel } from '../utils/copyLabels';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
+import { FormField } from './AccessibleControls';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
 import {
   IconAlertFence,
@@ -593,31 +594,41 @@ export function SettingsConnectionPanel({
 
             <div className="settings-sub-divider" />
 
-            <div className="settings-form-field">
-              <label>{isEn ? 'Or Sign In with AgentHub Account' : '或使用 AgentHub 账号密码登录'}</label>
+            <fieldset className="settings-form-field settings-fieldset">
+              <legend className="settings-fieldset-legend">{isEn ? 'Or Sign In with AgentHub Account' : '或使用 AgentHub 账号密码登录'}</legend>
               <div className="settings-two-col">
                 <div className="field-shell">
-                  <input
-                    type="email"
-                    className="field-input"
-                    placeholder={isEn ? 'Account email' : '登录邮箱'}
-                    autoComplete="username"
-                    value={agentHubEmailDraft}
-                    onChange={(e) => setAgentHubEmailDraft(e.target.value)}
-                  />
+                  <FormField label={isEn ? 'Account email' : '登录邮箱'} hiddenLabel>
+                    {(id) => (
+                      <input
+                        id={id}
+                        type="email"
+                        className="field-input"
+                        placeholder={isEn ? 'Account email' : '登录邮箱'}
+                        autoComplete="username"
+                        value={agentHubEmailDraft}
+                        onChange={(e) => setAgentHubEmailDraft(e.target.value)}
+                      />
+                    )}
+                  </FormField>
                 </div>
                 <div className="field-shell">
-                  <input
-                    type="password"
-                    className="field-input"
-                    placeholder={isEn ? 'Account password' : '登录密码'}
-                    autoComplete="current-password"
-                    value={agentHubPasswordDraft}
-                    onChange={(e) => setAgentHubPasswordDraft(e.target.value)}
-                  />
+                  <FormField label={isEn ? 'Account password' : '登录密码'} hiddenLabel>
+                    {(id) => (
+                      <input
+                        id={id}
+                        type="password"
+                        className="field-input"
+                        placeholder={isEn ? 'Account password' : '登录密码'}
+                        autoComplete="current-password"
+                        value={agentHubPasswordDraft}
+                        onChange={(e) => setAgentHubPasswordDraft(e.target.value)}
+                      />
+                    )}
+                  </FormField>
                 </div>
               </div>
-            </div>
+            </fieldset>
 
             <div className="settings-inline-actions">
               <button type="button" className="btn btn-subtle" disabled={busy} onClick={() => void handleAgentHubLogin()}>

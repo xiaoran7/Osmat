@@ -25,6 +25,7 @@ import type { OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../types/product';
+import { IconButton } from './AccessibleControls';
 import { ContextHostTelemetryCard } from './ContextHostTelemetryCard';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import {
@@ -395,9 +396,14 @@ export function PlatformSystemAuditPanel({
               ]}
             />
           </div>
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => void loadAudit(scope)}>
+          <IconButton
+            label={isEn ? 'Refresh audit log' : '刷新审计记录'}
+            title={isEn ? 'Refresh audit log' : '刷新审计记录'}
+            className="btn btn-compact btn-subtle"
+            onClick={() => void loadAudit(scope)}
+          >
             <IconRefresh size={14} />
-          </button>
+          </IconButton>
         </div>
 
         {loading && events.length === 0 ? (

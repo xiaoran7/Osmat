@@ -17,6 +17,7 @@ import {
   type PlatformWebSession,
 } from '../lib/platformGateway';
 import type { OsmatProductStore } from '../types/product';
+import { HiddenFileInput } from './AccessibleControls';
 import { IconLogOut } from './Icons';
 import { SettingsDivider, SettingsInfoRow, SettingsSection } from './Primitives';
 
@@ -191,11 +192,9 @@ export function PlatformAccountPanel({
             <span className="platform-profile-email">{account.user.email}</span>
           </div>
           <div className="platform-inline-actions">
-            <input
+            <HiddenFileInput
               ref={avatarInputRef}
-              type="file"
               accept="image/png,image/jpeg,image/webp,image/gif"
-              className="visually-hidden"
               onChange={(e) => void handleAvatarFile(e)}
             />
             <button

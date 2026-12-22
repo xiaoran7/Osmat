@@ -23,6 +23,7 @@ import {
 } from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore, MagpieUsageWindow } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
+import { IconButton } from './AccessibleControls';
 import {
   IconAlertFence,
   IconArrowLeft,
@@ -691,9 +692,9 @@ export function MagpieStage({
                       aria-label={isEn ? 'Search Magpie models' : '筛选网关模型'}
                     />
                     {modelSearch ? (
-                      <button type="button" className="remote-search-clear" onClick={() => setModelSearch('')}>
+                      <IconButton label={isEn ? 'Clear search' : '清空搜索'} className="remote-search-clear" onClick={() => setModelSearch('')}>
                         <IconClose size={11} />
-                      </button>
+                      </IconButton>
                     ) : null}
                   </div>
                 </div>

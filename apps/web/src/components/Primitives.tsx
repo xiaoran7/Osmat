@@ -385,16 +385,22 @@ export function SettingsSwitchRow({
 export function SettingsFieldRow({
   title,
   detail,
+  htmlFor,
   children,
 }: {
   title: string;
   detail?: string;
+  htmlFor?: string;
   children: ReactNode;
 }) {
   return (
     <div className="ht-field-row">
       <div className="ht-field-head">
-        <span className="ht-row-title">{title}</span>
+        {htmlFor ? (
+          <label className="ht-row-title" htmlFor={htmlFor}>{title}</label>
+        ) : (
+          <span className="ht-row-title">{title}</span>
+        )}
         {detail && <DetailHelpToggletip title={title} detail={detail} />}
       </div>
       {children}

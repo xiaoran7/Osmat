@@ -15,6 +15,7 @@ import type {
 } from '@osmat/protocol';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
+import { FormField } from './AccessibleControls';
 import {
   IconCheck,
   IconClose,
@@ -345,22 +346,32 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
           <div className="ctx-section-head">
             <span className="ctx-section-title">新建隔离任务槽（Worktree）</span>
           </div>
-          <input
-            type="text"
-            className="ctx-collab-input"
-            placeholder="任务名称，如：重构登录态刷新"
-            value={taskTitle}
-            onChange={(e) => setTaskTitle(e.target.value)}
-            maxLength={120}
-          />
-          <input
-            type="text"
-            className="ctx-collab-input"
-            placeholder="改动意图（可选，防其他 Agent 误回滚）"
-            value={intentSummary}
-            onChange={(e) => setIntentSummary(e.target.value)}
-            maxLength={240}
-          />
+          <FormField label="任务名称" hiddenLabel>
+            {(id) => (
+              <input
+                id={id}
+                type="text"
+                className="ctx-collab-input"
+                placeholder="任务名称，如：重构登录态刷新"
+                value={taskTitle}
+                onChange={(e) => setTaskTitle(e.target.value)}
+                maxLength={120}
+              />
+            )}
+          </FormField>
+          <FormField label="改动意图（可选）" hiddenLabel>
+            {(id) => (
+              <input
+                id={id}
+                type="text"
+                className="ctx-collab-input"
+                placeholder="改动意图（可选，防其他 Agent 误回滚）"
+                value={intentSummary}
+                onChange={(e) => setIntentSummary(e.target.value)}
+                maxLength={240}
+              />
+            )}
+          </FormField>
           <div className="ctx-collab-form-foot">
             <label className="ctx-collab-check">
               <input
@@ -481,19 +492,24 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
           <span className="ctx-muted-meta tabular">{decisions.length}</span>
         </div>
         <div className="ctx-collab-decision-row">
-          <input
-            type="text"
-            className="ctx-collab-input"
-            placeholder="登记不许其他 Agent 改回的约定…"
-            value={decisionDraft}
-            onChange={(e) => setDecisionDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && decisionDraft.trim()) {
-                e.preventDefault();
-                void handleAddDecision();
-              }
-            }}
-          />
+          <FormField label="防回滚决策内容" hiddenLabel>
+            {(id) => (
+              <input
+                id={id}
+                type="text"
+                className="ctx-collab-input"
+                placeholder="登记不许其他 Agent 改回的约定…"
+                value={decisionDraft}
+                onChange={(e) => setDecisionDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && decisionDraft.trim()) {
+                    e.preventDefault();
+                    void handleAddDecision();
+                  }
+                }}
+              />
+            )}
+          </FormField>
           <button
             type="button"
             className="remote-card-mini-copy"

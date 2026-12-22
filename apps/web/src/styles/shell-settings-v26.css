@@ -598,10 +598,21 @@
   flex-direction: column;
   gap: 6px;
 }
-.settings-form-field label {
+.settings-form-field label,
+.settings-fieldset-legend {
   font-size: 0.8125rem;
   font-weight: 500;
   color: var(--remote-secondary);
+}
+.settings-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.settings-fieldset-legend {
+  padding: 0;
+  margin-bottom: 6px;
 }
 .settings-field-row-head {
   display: flex;

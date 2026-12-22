@@ -12,6 +12,7 @@ import {
   type RemoteFsDirsResponse,
 } from '../lib/agenthubRemoteClient';
 import { extractWorkspaceBasename, normalizeReadableWorkspacePath } from '../lib/agenthubWorkspaceFormat';
+import { FormField, IconButton } from './AccessibleControls';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconFolder, IconPlus, IconRefresh } from './Icons';
 import { BottomSheet } from './Primitives';
 
@@ -150,9 +151,15 @@ export function AgentHubRemoteFolderModal({
           <span className="mono muted-text" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
             {listing?.display_path || listing?.current_path || '加载中…'}
           </span>
-          <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadDir(listing?.current_path)}>
+          <IconButton
+            label="刷新目录"
+            title="刷新目录"
+            className="btn btn-compact btn-subtle"
+            disabled={loading}
+            onClick={() => void loadDir(listing?.current_path)}
+          >
             <IconRefresh size={13} />
-          </button>
+          </IconButton>
         </div>
 
         {errorMsg ? (
@@ -185,14 +192,19 @@ export function AgentHubRemoteFolderModal({
         )}
 
         <form onSubmit={(e) => void handleMkdir(e)} style={{ display: 'flex', gap: 6 }}>
-          <input
-            type="text"
-            className="field-input"
-            style={{ flex: 1, minWidth: 0 }}
-            placeholder="在当前位置新建文件夹…"
-            value={newDirName}
-            onChange={(e) => setNewDirName(e.target.value)}
-          />
+          <FormField label="新文件夹名称" hiddenLabel>
+            {(id) => (
+              <input
+                id={id}
+                type="text"
+                className="field-input"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="在当前位置新建文件夹…"
+                value={newDirName}
+                onChange={(e) => setNewDirName(e.target.value)}
+              />
+            )}
+          </FormField>
           <button type="submit" className="btn btn-compact btn-subtle" disabled={busy || !newDirName.trim() || !listing?.current_path}>
             <IconPlus size={13} />
             <span>新建</span>

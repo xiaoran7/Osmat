@@ -25,6 +25,7 @@ import {
   type MotionSpeedKind,
   type OsmatUiPreferences,
 } from '../state/uiPreferences';
+import { FormField, HiddenFileInput } from './AccessibleControls';
 import { IconClose, IconPlus } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
 
@@ -492,11 +493,9 @@ export function SettingsBackgroundSheet({
           ) : (
             <div className="bg-source-centered">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%' }}>
-                <input
+                <HiddenFileInput
                   ref={fileInputRef}
-                  type="file"
                   accept="image/*,video/mp4,video/webm"
-                  className="visually-hidden"
                   onChange={(e) => void handleFileChange(e)}
                 />
                 <div style={{ display: 'flex', gap: 8 }}>
@@ -518,13 +517,18 @@ export function SettingsBackgroundSheet({
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <div className="field-shell" style={{ flex: 1, minHeight: 40 }}>
-                    <input
-                      type="url"
-                      className="field-input mono"
-                      placeholder={t.mediaUrlPlaceholder}
-                      value={urlDraft}
-                      onChange={(e) => setUrlDraft(e.target.value)}
-                    />
+                    <FormField label={t.mediaUrlPlaceholder} hiddenLabel>
+                      {(id) => (
+                        <input
+                          id={id}
+                          type="url"
+                          className="field-input mono"
+                          placeholder={t.mediaUrlPlaceholder}
+                          value={urlDraft}
+                          onChange={(e) => setUrlDraft(e.target.value)}
+                        />
+                      )}
+                    </FormField>
                   </div>
                   <button type="button" className="btn btn-compact btn-subtle" onClick={handleApplyUrl}>
                     {t.applyUrlBtn}

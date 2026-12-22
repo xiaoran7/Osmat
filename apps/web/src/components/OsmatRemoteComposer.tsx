@@ -28,6 +28,7 @@ import {
   prepareRemoteFirstMessage,
   resetComposerDraftScopeForTest, syncComposerDraftScope,
 } from './ComposerAuxiliaryBars';
+import { HiddenFileInput } from './AccessibleControls';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
@@ -628,8 +629,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragHover(false); }}
           onDrop={handleDrop}
         >
-          <input ref={fileInputRef} type="file" multiple className="visually-hidden" onChange={handleFileInputChange} />
-          <input ref={photoInputRef} type="file" accept="image/*" multiple hidden onChange={handleFileInputChange} />
+          <HiddenFileInput ref={fileInputRef} multiple onChange={handleFileInputChange} />
+          <HiddenFileInput ref={photoInputRef} accept="image/*" multiple onChange={handleFileInputChange} />
           <label htmlFor="osmat-remote-prompt" className="visually-hidden">{t.composerPlaceholder}</label>
 
           <ComposerSlashAndFileMenu
