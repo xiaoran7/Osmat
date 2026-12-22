@@ -11,6 +11,7 @@ import { Image as ImageIcon } from 'lucide-react';
 import { splitThinkingContent, type ConversationItem } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
+import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { IconCheck, IconCopy } from './Icons';
 import { MessageMoreMenu } from './TimelineMessageActions';
@@ -40,7 +41,8 @@ export interface AgentHubMessageCardProps {
   recoveryAction?: { label: string; run: () => void };
   onRetryOptimistic?: (optimisticId: string) => void;
   onDismissOptimistic?: (optimisticId: string) => void;
-  onRetryPrompt?: () => void;
+  retryPayload?: AgentHubComposerSubmitPayload;
+  onRetryPrompt?: (payload?: AgentHubComposerSubmitPayload) => void;
   retryDisabled?: boolean;
 }
 
@@ -66,6 +68,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   recoveryAction,
   onRetryOptimistic,
   onDismissOptimistic,
+  retryPayload,
   onRetryPrompt,
   retryDisabled = false,
 }: AgentHubMessageCardProps) {
@@ -168,7 +171,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
       ) : null}
       {onRetryPrompt ? (
         <MessageMoreMenu isEn={isEn} align="start" buttonClass="ah-msg-copy-btn"
-          modelLabel={brand.label} retry={onRetryPrompt} retryDisabled={retryDisabled} />
+          modelLabel={brand.label} retry={() => onRetryPrompt(retryPayload)} retryDisabled={retryDisabled} />
       ) : null}
     </div>
   );

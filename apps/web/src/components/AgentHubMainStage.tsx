@@ -94,7 +94,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const [submission, setSubmission] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const turnBlocksCacheRef = useRef<Map<string, { items: readonly MergedRemoteTranscriptItem[]; optsKey: string; blocks: TurnRenderBlock[] }>>(new Map());
+  const turnBlocksCacheRef = useRef<Map<string, {
+    items: readonly MergedRemoteTranscriptItem[];
+    optsKey: string;
+    blocks: TurnRenderBlock[];
+    retryPayload?: AgentHubComposerSubmitPayload;
+  }>>(new Map());
 
   const {
     activeItems,
@@ -119,15 +124,27 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       const grouped = groupVisibleIntoTurns(items, 0, (item) => item.kind === 'user');
       const optsKey = `${mergeAdjacentTools ? 1 : 0}${showReasoning ? 1 : 0}${showToolActivity ? 1 : 0}`;
       const prevCache = turnBlocksCacheRef.current;
-      const nextCache = new Map<string, { items: readonly MergedRemoteTranscriptItem[]; optsKey: string; blocks: TurnRenderBlock[] }>();
+      const nextCache = new Map<string, {
+        items: readonly MergedRemoteTranscriptItem[];
+        optsKey: string;
+        blocks: TurnRenderBlock[];
+        retryPayload?: AgentHubComposerSubmitPayload;
+      }>();
       const built = grouped.turns.map(turn => {
         const hit = prevCache.get(turn.key);
-        const blocks = hit && hit.optsKey === optsKey && hit.items.length === turn.items.length &&
-          hit.items.every((it, i) => it === turn.items[i])
-          ? hit.blocks
+        const sameItems = Boolean(
+          hit &&
+          hit.items.length === turn.items.length &&
+          hit.items.every((it, i) => it === turn.items[i]),
+        );
+        const blocks = sameItems && hit!.optsKey === optsKey
+          ? hit!.blocks
           : buildTurnRenderBlocks(turn.items, { mergeAdjacentTools, showReasoning, showToolActivity });
-        nextCache.set(turn.key, { items: turn.items, optsKey, blocks });
-        return { ...turn, blocks };
+        const cachedRetry = sameItems
+          ? hit!.retryPayload
+          : retryPayload(turn.items.find(item => item.kind === 'user'));
+        nextCache.set(turn.key, { items: turn.items, optsKey, blocks, retryPayload: cachedRetry });
+        return { ...turn, blocks, retryPayload: cachedRetry };
       }).filter(turn => turn.blocks.length > 0);
       turnBlocksCacheRef.current = nextCache;
       return built;
@@ -152,7 +169,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const lastItemLen = activeItems.at(-1)?.text.length ?? 0;
   const contentVersion =
     activeItems.length * 100000 +
-    lastItemLen +
     activePendingApprovals.length * 10 +
     activePendingQuestions.length * 10 +
     (isRemoteRunning ? 1 : 0);
@@ -166,6 +182,22 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     submission,
     historyStart: hiddenEarlierCount,
   });
+
+  const streamingRafRef = useRef<number | null>(null);
+  const notifyStreamingFrame = viewportStage.notifyStreamingFrame;
+  useEffect(() => () => {
+    if (streamingRafRef.current !== null) {
+      window.cancelAnimationFrame(streamingRafRef.current);
+      streamingRafRef.current = null;
+    }
+  }, [sessionScopeKey]);
+  useEffect(() => {
+    if (lastItemLen === 0 || streamingRafRef.current !== null) return;
+    streamingRafRef.current = window.requestAnimationFrame(() => {
+      streamingRafRef.current = null;
+      notifyStreamingFrame();
+    });
+  }, [lastItemLen, notifyStreamingFrame]);
 
   const expandHistory = (start: number) => {
     viewportStage.keepHistoryPosition(start);
@@ -192,37 +224,76 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     session.agent === 'codex' && session.currentTurnId);
   const canSendGoalNow = codexGoal && session.controlConnected && canSendToRunner;
 
+  const latestActionRef = useRef({ agentHub, currentTurnId: session.currentTurnId });
+  latestActionRef.current = { agentHub, currentTurnId: session.currentTurnId };
+
   const dispatchPayload = useCallback(
     async (payload: AgentHubComposerSubmitPayload, steer = false) => {
       setSubmission(count => count + 1);
-      return agentHub.sendOptimisticPrompt(payload.prompt, {
+      const { agentHub: hub, currentTurnId } = latestActionRef.current;
+      return hub.sendOptimisticPrompt(payload.prompt, {
         acquireControl: !steer,
-        expectedTurnId: steer ? session.currentTurnId ?? undefined : undefined,
+        expectedTurnId: steer ? currentTurnId ?? undefined : undefined,
         model: payload.model,
         permissionMode: payload.permissionMode,
         effort: payload.effort,
         attachments: payload.attachments,
       });
     },
-    [agentHub, session.currentTurnId],
+    [],
   );
+
+  const handleRetryPrompt = useCallback((payload?: AgentHubComposerSubmitPayload) => {
+    if (payload) void dispatchPayload(payload);
+  }, [dispatchPayload]);
 
   const handleRetryOptimistic = useCallback((optId: string) => {
     setSubmission(count => count + 1);
-    void agentHub.retryOptimisticPrompt(optId);
-  }, [agentHub]);
+    void latestActionRef.current.agentHub.retryOptimisticPrompt(optId);
+  }, []);
   const handleDismissOptimistic = useCallback((optId: string) => {
-    agentHub.dismissOptimisticPrompt(optId);
-  }, [agentHub]);
+    latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
+  }, []);
 
   const runnerLabel = resolvedRunner?.deviceName || session.runnerId;
   const sameDevice = resolvedRunner?.localDirect && typeof window !== 'undefined' &&
     localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href);
-  const viewDesktop = onOpenDesktop && (() => onOpenDesktop({
-    deviceKey: session.runnerId, runnerId: session.runnerId, deviceName: runnerLabel,
-    online: session.online, runningTaskCount: agentHub.sessions.filter(item =>
-      item.runnerId === session.runnerId && isRemoteSessionRunning(item)).length,
-  }));
+  const recoveryRef = useRef({
+    stop: control.stop,
+    start: control.start,
+    onOpenDesktop,
+    runnerId: session.runnerId,
+    runnerLabel,
+    online: session.online,
+    sessions: agentHub.sessions,
+  });
+  recoveryRef.current = {
+    stop: control.stop,
+    start: control.start,
+    onOpenDesktop,
+    runnerId: session.runnerId,
+    runnerLabel,
+    online: session.online,
+    sessions: agentHub.sessions,
+  };
+  const handleStopControl = useCallback(() => {
+    recoveryRef.current.stop();
+  }, []);
+  const handleTakeoverControl = useCallback(() => {
+    void recoveryRef.current.start('acquire');
+  }, []);
+  const handleOpenDesktop = useCallback(() => {
+    const { onOpenDesktop: open, runnerId, runnerLabel: deviceName, online, sessions } = recoveryRef.current;
+    open?.({
+      deviceKey: runnerId,
+      runnerId,
+      deviceName,
+      online,
+      runningTaskCount: sessions.filter(item =>
+        item.runnerId === runnerId && isRemoteSessionRunning(item)).length,
+    });
+  }, []);
+  const viewDesktop = onOpenDesktop ? handleOpenDesktop : undefined;
   const idle = !waiting && !session.currentTurnId && !isRemoteRunning;
   const canRelease = isControlled && session.online && resolvedRunner?.sessionRelease !== false && idle &&
     !hasQueued && !agentHub.hasPendingOptimisticPrompt &&
@@ -233,22 +304,33 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     !hasQueued && !agentHub.hasPendingOptimisticPrompt && !agentHub.cmdBusy && stageVisible !== false &&
     !!idleCodexBinding(session, resolvedRunner, agentHub.sessions, agentHub.pendingCountForSession);
   const retryBlocked = !canSendToRunner || isRemoteRunning || releasing || waiting || agentHub.hasPendingOptimisticPrompt;
-  const writerStatus = () => {
-    if (control.writerStatus) return control.writerStatus;
-    if (control.notice) return isEn ? 'Message unsent.' : '这条消息尚未发送。';
-    if (releasing) return isEn ? 'Releasing control…' : '正在释放控制权…';
-    if (!isControlled) return;
-    if (retryBlocked) return isEn ? 'Message unsent. Wait for the session to be idle.' : '消息尚未发送，等待会话空闲。';
-    return isEn ? 'Control acquired. Retry to send this message.' : '已接管，点重试发送这条消息。';
-  };
-  const writerRecovery = () => {
-    if (control.pending) return { label: control.stopLabel, run: control.stop };
+  const writerStatusText = control.writerStatus
+    || (control.notice ? (isEn ? 'Message unsent.' : '这条消息尚未发送。')
+      : releasing ? (isEn ? 'Releasing control…' : '正在释放控制权…')
+        : !isControlled ? undefined
+          : retryBlocked ? (isEn ? 'Message unsent. Wait for the session to be idle.' : '消息尚未发送，等待会话空闲。')
+            : (isEn ? 'Control acquired. Retry to send this message.' : '已接管，点重试发送这条消息。'));
+  const writerRecoveryAction = useMemo(() => {
+    if (control.pending) return { label: control.stopLabel, run: handleStopControl };
     if (retryBlocked || isControlled) return undefined;
-    if (canTakeoverIdleCodex) return { label: control.takeoverLabel, run: () => void control.start('acquire') };
+    if (canTakeoverIdleCodex) return { label: control.takeoverLabel, run: handleTakeoverControl };
     if (!resolvedRunner?.localDirect && viewDesktop) {
       return { label: isEn ? 'Open desktop' : '去远控释放', run: viewDesktop };
     }
-  };
+    return undefined;
+  }, [
+    canTakeoverIdleCodex,
+    control.pending,
+    control.stopLabel,
+    control.takeoverLabel,
+    handleStopControl,
+    handleTakeoverControl,
+    isControlled,
+    isEn,
+    resolvedRunner?.localDirect,
+    retryBlocked,
+    viewDesktop,
+  ]);
   const sessionModelOptions = useMemo(
     () =>
       resolveRemoteAgentModelOptions(resolvedRunner, session.agent, {
@@ -385,7 +467,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const active = isLastTurn && (isRemoteRunning || waiting || waitingForReply);
                   const turnPrompt = turn.items.find(item => item.kind === 'user');
                   const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
-                  const retry = !active && !continued ? retryPayload(turnPrompt) : undefined;
+                  const retry = !active && !continued ? turn.retryPayload : undefined;
                   const streaming = isLastTurn && isRemoteRunning && !retryingText &&
                     !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
                     !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
@@ -448,11 +530,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             optimisticError={meta?.optimisticError}
                             indeterminate={meta?.optimisticErrorCode === 'indeterminate'}
                             durationMs={meta?.durationMs}
-                            recoveryStatus={meta?.optimisticErrorCode === 'native_writer_busy' ? writerStatus() : undefined}
-                            recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecovery() : undefined}
+                            recoveryStatus={meta?.optimisticErrorCode === 'native_writer_busy' ? writerStatusText : undefined}
+                            recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecoveryAction : undefined}
                             onRetryOptimistic={handleRetryOptimistic}
                             onDismissOptimistic={handleDismissOptimistic}
-                            onRetryPrompt={retry ? () => void dispatchPayload(retry) : undefined}
+                            retryPayload={retry}
+                            onRetryPrompt={retry ? handleRetryPrompt : undefined}
                             retryDisabled={meta?.optimisticStatus ? retryBlocked : !canDeliverNow}
                           />
                         );

@@ -5,7 +5,7 @@
  */
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { MAX_REMOTE_ATTACHMENT_BYTES, validateRemoteAttachmentSize } from '../src/components/AgentHubComposer';
 import { AgentHubMainStage, buildTurnRenderBlocks } from '../src/components/AgentHubMainStage';
@@ -589,5 +589,42 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('renders retry menu with stable retryPayload + onRetryPrompt and native_writer_busy recoveryAction', () => {
+    const retryPayload = { prompt: '重新分析这段日志' };
+    const onRetryPrompt = vi.fn();
+    const assistantHtml = renderToStaticMarkup(
+      createElement(AgentHubMessageCard, {
+        item: { id: 'a-retry', kind: 'assistant', text: '分析完成。' },
+        agent: 'codex',
+        runnerLabel: 'demo-pc',
+        showFooterActions: true,
+        isStreaming: false,
+        isEn: false,
+        retryPayload,
+        onRetryPrompt,
+      }),
+    );
+    expect(assistantHtml).toContain('msg-more-wrap');
+    expect(assistantHtml).toContain('更多消息操作');
+
+    const busyRun = vi.fn();
+    const busyUserHtml = renderToStaticMarkup(
+      createElement(AgentHubMessageCard, {
+        item: { id: 'u-busy', kind: 'user', text: '继续执行测试' },
+        agent: 'codex',
+        runnerLabel: 'demo-pc',
+        optimisticStatus: 'failed',
+        optimisticId: 'opt-1',
+        recoveryStatus: '请先释放桌面端控制权。',
+        recoveryAction: { label: '去远控释放', run: busyRun },
+        onRetryOptimistic: vi.fn(),
+        onDismissOptimistic: vi.fn(),
+        retryDisabled: true,
+      }),
+    );
+    expect(busyUserHtml).toContain('请先释放桌面端控制权。');
+    expect(busyUserHtml).toContain('去远控释放');
   });
 });
