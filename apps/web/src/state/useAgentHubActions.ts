@@ -427,7 +427,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         return false;
       }
       const action = String(command.action ?? '');
-      const guardKey = `cmd:${activeSession.runnerId}:${activeSession.hubSessionId}:${action}`;
+      const epoch = navigationEpochRef.current;
+      const { runnerId, hubSessionId } = activeSession;
+      const guardKey = `cmd:${runnerId}:${hubSessionId}:${action}`;
       if (action !== 'send_prompt' && !idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       if (action === 'interrupt') {
@@ -437,11 +439,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       beginCmdBusy();
       let succeeded = false;
       try {
-        const res = await dispatchRemoteCommand(activeSession.runnerId, activeSession.hubSessionId, hostGen, command);
+        const res = await dispatchRemoteCommand(runnerId, hubSessionId, hostGen, command);
         if (res.ok) {
           succeeded = true;
           triggerTactileFeedback('confirm');
-          if (action === 'interrupt') {
+          if (action === 'interrupt' && epoch === navigationEpochRef.current) {
             setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'interrupt' }));
           }
           if (action !== 'interrupt') onToastRef.current(`已发送：${label}`);
@@ -449,7 +451,10 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           return true;
         }
         triggerTactileFeedback('reject');
-        setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: activeSession.controlConnected }));
+        if (epoch === navigationEpochRef.current) {
+          const current = sessionsRef.current.find((s) => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
+          setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+        }
         onToastRef.current(res.errorMessage ?? `${label}失败`);
         return false;
       } finally {
@@ -457,7 +462,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         endCmdBusy();
       }
     },
-    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshSnapshot, setControlPhase, timersRef],
+    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, navigationEpochRef, onToastRef, refreshSnapshot, sessionsRef, setControlPhase, timersRef],
   );
 
   const sendOptimisticPrompt = useCallback(
@@ -477,6 +482,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
       const optId = `opt_${makeClientCmdId().replace(/-/g, '').slice(0, 10)}`;
       const clientCmdId = makeClientCmdId();
+      const epoch = navigationEpochRef.current;
       const runnerId = target.runnerId;
       const hubSessionId = target.hubSessionId;
       const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
@@ -527,7 +533,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           setOptimisticPrompts(prev => prev.map(item => item.id === optId && item.status === 'sending'
             ? { ...item, status: 'sent', turnId } : item));
           if (acquireControl && res.status !== 202) {
-            if (selected) setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+            if (selected && epoch === navigationEpochRef.current) {
+              setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+            }
             setSessions((prev) =>
               prev.map((s) =>
                 s.runnerId === runnerId && s.hubSessionId === hubSessionId ? {
@@ -548,14 +556,17 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
               ? { hostGeneration: hostGen, command } : undefined } : it)),
         );
         if (res.errorCode === 'command_outcome_unknown') void refreshActiveHistory(true, { background: true });
-        if (selected) setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: target.controlConnected }));
+        if (selected && epoch === navigationEpochRef.current) {
+          const current = sessionsRef.current.find((s) => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
+          setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+        }
         onToastRef.current(errMsg);
         return false;
       } finally {
         endCmdBusy();
       }
     },
-    [canonicalItems, runners, activeSession, beginCmdBusy, endCmdBusy, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+    [canonicalItems, runners, activeSession, beginCmdBusy, endCmdBusy, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const dismissOptimisticPrompt = useCallback(
