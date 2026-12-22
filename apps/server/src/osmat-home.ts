@@ -229,20 +229,30 @@ export function migrateLegacyRunnerConfig(
  * Persists strictly non-secret gateway endpoint alignment into `~/.Osmat/runner/gateway-sync.json`
  * after Osmat signs in so `osmat-runner` stays aware of the active cloud relay without double login.
  */
-export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string): void {
+export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string, authFingerprint?: string): void {
   const cleanUrl = gatewayUrl.trim().replace(/\/+$/, '');
   if (!cleanUrl) return;
+  const cleanFp = authFingerprint?.trim() ?? '';
   try {
     const runnerDir = join(resolve(osmatHomeDir), 'runner');
     mkdirSync(runnerDir, { recursive: true });
     writeAtomicUtf8Sync(
       join(runnerDir, 'gateway-sync.json'),
-      `${JSON.stringify({ gatewayUrl: cleanUrl, source: 'osmat-login', syncedAt: new Date().toISOString() }, null, 2)}\n`,
+      `${JSON.stringify({ gatewayUrl: cleanUrl, ...(cleanFp ? { authFingerprint: cleanFp } : {}), source: 'osmat-login', syncedAt: new Date().toISOString() }, null, 2)}\n`,
       false,
     );
   } catch {
     /* non-fatal best-effort metadata sync */
   }
+}
+
+export function readRunnerGatewayHint(osmatHomeDir: string): { gatewayUrl?: string; authFingerprint?: string } | null {
+  const raw = readJsonFileSafe<Record<string, unknown>>(join(resolve(osmatHomeDir), 'runner', 'gateway-sync.json'));
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    gatewayUrl: typeof raw.gatewayUrl === 'string' ? raw.gatewayUrl.trim() : undefined,
+    authFingerprint: typeof raw.authFingerprint === 'string' ? raw.authFingerprint.trim() : undefined,
+  };
 }
 
 export function openOsmatHomeInExplorer(rootDir: string): Promise<{ ok: boolean; error?: string }> {

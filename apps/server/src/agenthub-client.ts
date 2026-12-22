@@ -10,6 +10,7 @@
  *   `/sessions` & `/hello` reads, structured cause diagnostics, and `/v3/remote/stream` SSE proxying
  * Author: Tanner
  */
+import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { computeRetryDelayMs, delayWithAbort, describeFetchError, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
 import { OSMAT_REUSED_SOCKET_ERROR_SYMBOL, requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
@@ -194,7 +195,7 @@ export class AgentHubGatewayClient {
   ): Record<string, string> {
     const headers: Record<string, string> = { Accept: 'application/json', ...extra };
     if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
-    if (cfg.cookie && (!cfg.cookie.startsWith('__Host-') || cfg.isHttps)) headers.Cookie = cfg.cookie;
+    else if (cfg.cookie && (!cfg.cookie.startsWith('__Host-') || cfg.isHttps)) headers.Cookie = cfg.cookie;
     if (cfg.isHttps && cfg.cfClientId && cfg.cfClientSecret) {
       headers['CF-Access-Client-Id'] = cfg.cfClientId;
       headers['CF-Access-Client-Secret'] = cfg.cfClientSecret;
@@ -269,14 +270,22 @@ export class AgentHubGatewayClient {
     return this.sendUpstream({ ...request, url: base + path });
   }
 
-  public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean } {
+  public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean; authFingerprint: string } {
     const s = this.productStore.getSettings();
     const raw = s.agentHubBaseUrl.trim();
     const validated = raw ? validateAgentHubBaseUrl(raw) : null;
+    const baseUrl = validated?.ok ? validated.baseUrl : raw;
+    const token = s.agentHubToken.replace(/[\r\n]+/g, '').trim();
+    const cookie = s.agentHubCookie.replace(/[\r\n]+/g, '').trim();
+    const primaryCred = token ? `token:${token}` : cookie ? `cookie:${cookie}` : '';
+    const authFingerprint = primaryCred
+      ? createHash('sha256').update(`${baseUrl.replace(/\/+$/, '').toLowerCase()}\0${primaryCred}`).digest('hex').slice(0, 24)
+      : '';
     return {
       configured: raw.length > 0,
-      baseUrl: validated?.ok ? validated.baseUrl : raw,
-      hasAuth: s.agentHubToken.trim().length > 0 || s.agentHubCookie.trim().length > 0,
+      baseUrl,
+      hasAuth: token.length > 0 || cookie.length > 0,
+      authFingerprint,
     };
   }
 
@@ -333,8 +342,8 @@ export class AgentHubGatewayClient {
 
       this.productStore.updateSettings({
         agentHubBaseUrl: validated.baseUrl,
-        ...(cookie ? { agentHubCookie: cookie } : {}),
-        ...(bodyToken ? { agentHubToken: bodyToken } : {}),
+        agentHubCookie: cookie ?? '',
+        agentHubToken: cookie ? '' : bodyToken,
         ...(cfId ? { agentHubCfClientId: cfId } : {}),
         ...(cfSecret ? { agentHubCfClientSecret: cfSecret } : {}),
       });

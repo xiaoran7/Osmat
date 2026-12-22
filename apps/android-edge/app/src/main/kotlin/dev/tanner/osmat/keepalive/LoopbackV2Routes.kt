@@ -9,6 +9,7 @@ import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
 import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import dev.tanner.osmat.security.BiometricGuard
 import dev.tanner.osmat.security.NotificationOwnerHandoff
 import dev.tanner.osmat.security.SecureConfigStore
@@ -41,6 +42,11 @@ internal class LoopbackV2Routes(
     private val nativeAgentHubStream: NativeAgentHubKeepAliveStream? = null,
     private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
 ) {
+
+    private fun cleanupAgentHubAccountState() {
+        OsmatWorkOverlayManager.resetRemoteAccountState()
+        AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
+    }
 
     fun tryHandle(
         sock: Socket,
@@ -433,6 +439,7 @@ internal class LoopbackV2Routes(
                         cfClientSecret = body["agentHubCfClientSecret"].strOrNull(),
                         clearAuth = body["clearAgentHubAuth"].boolOrNull() == true,
                     )
+                    cleanupAgentHubAccountState()
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                     crossDeviceBridge?.wakeRelay()
                 }
@@ -466,6 +473,7 @@ internal class LoopbackV2Routes(
                     cfClientSecret = body["cfClientSecret"].strOrNull(),
                 )
                 if (res.ok) {
+                    cleanupAgentHubAccountState()
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                     crossDeviceBridge?.wakeRelay()
                 }
@@ -483,6 +491,7 @@ internal class LoopbackV2Routes(
 
             method == "POST" && path == "/v1/agenthub/logout" -> {
                 agentHubClient.logout()
+                cleanupAgentHubAccountState()
                 nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 crossDeviceBridge?.wakeRelay()
                 respond(200, """{"ok":true,"authenticated":false}""")

@@ -71,6 +71,7 @@ export interface UseAgentHubActionsParams {
   runners: RemoteRunnerInfo[];
   sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
   navigationEpochRef: MutableRefObject<number>;
+  connectionEpochRef?: MutableRefObject<number>;
   activeSession: RemoteSessionInfo | null;
   activeRunner: RemoteRunnerInfo | null;
   canonicalItems: readonly RemoteTranscriptItem[];
@@ -93,6 +94,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     runners,
     sessionsRef,
     navigationEpochRef,
+    connectionEpochRef,
     activeSession,
     activeRunner,
     canonicalItems,
@@ -114,6 +116,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [cmdBusy, setCmdBusy] = useState<boolean>(false);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const cmdBusyCountRef = useRef<number>(0);
+  const fallbackConnectionEpochRef = useRef<number>(0);
+  const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
 
   const beginCmdBusy = useCallback(() => {
     cmdBusyCountRef.current += 1;
@@ -123,6 +127,13 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const endCmdBusy = useCallback(() => {
     cmdBusyCountRef.current = Math.max(0, cmdBusyCountRef.current - 1);
     if (cmdBusyCountRef.current === 0) setCmdBusy(false);
+  }, []);
+
+  const resetActionState = useCallback(() => {
+    cmdBusyCountRef.current = 0;
+    setCmdBusy(false);
+    setResolvingIds((prev) => (prev.size === 0 ? prev : new Set()));
+    setLaunchingKey(null);
   }, []);
 
   const launchWorkspaceSession = useCallback(
@@ -623,6 +634,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
       setResolvingIds((prev) => new Set(prev).add(approval.approvalId));
       beginCmdBusy();
+      const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
       try {
         const res = await dispatchRemoteCommand(rid, approval.hubSessionId, hostGen, {
@@ -630,6 +642,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           approval_id: approval.approvalId,
           approved,
         });
+        if (epoch !== activeConnectionEpochRef.current) return false;
         timersRef.current.schedule(`approval:${rid}`, () => {
           void refreshSnapshot({ silent: true, forceHello: true });
           void refreshActiveHistory(false, { background: true });
@@ -653,12 +666,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         triggerTactileFeedback('reject');
         return false;
       } finally {
-        idempotencyRef.current.release(guardKey, succeeded);
-        setResolvingIds((prev) => { const next = new Set(prev); next.delete(approval.approvalId); return next; });
-        endCmdBusy();
+        if (epoch === activeConnectionEpochRef.current) {
+          idempotencyRef.current.release(guardKey, succeeded);
+          setResolvingIds((prev) => { const next = new Set(prev); next.delete(approval.approvalId); return next; });
+          endCmdBusy();
+        }
       }
     },
-    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
+    [activeConnectionEpochRef, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
   );
 
   const answerQuestion = useCallback(
@@ -675,6 +690,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
       setResolvingIds((prev) => new Set(prev).add(question.questionId));
       beginCmdBusy();
+      const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
       try {
         const res = await dispatchRemoteCommand(rid, question.hubSessionId, hostGen, {
@@ -682,6 +698,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           question_id: question.questionId,
           answer,
         });
+        if (epoch !== activeConnectionEpochRef.current) return false;
         if (res.ok) {
           succeeded = true;
           triggerTactileFeedback('confirm');
@@ -699,12 +716,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         onToastRef.current(res.errorMessage ?? '提交回复失败');
         return false;
       } finally {
-        idempotencyRef.current.release(guardKey, succeeded);
-        setResolvingIds((prev) => { const next = new Set(prev); next.delete(question.questionId); return next; });
-        endCmdBusy();
+        if (epoch === activeConnectionEpochRef.current) {
+          idempotencyRef.current.release(guardKey, succeeded);
+          setResolvingIds((prev) => { const next = new Set(prev); next.delete(question.questionId); return next; });
+          endCmdBusy();
+        }
       }
     },
-    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalQuestions, timersRef],
+    [activeConnectionEpochRef, activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalQuestions, timersRef],
   );
 
   const delegateOsmatToRunner = useCallback(
@@ -725,6 +744,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     launchingKey,
     cmdBusy,
     resolvingIds,
+    resetActionState,
     launchWorkspaceSession,
     resumeCandidate,
     changeSessionControl,

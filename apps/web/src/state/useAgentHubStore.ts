@@ -124,6 +124,8 @@ export function useAgentHubStore(params: {
   const historyRequest = useRef<AbortController | null>(null);
   const pendingRefresh = useRef<{ background: true; preferLocal?: boolean } | null>(null);
   const navigationEpochRef = useRef<number>(0);
+  const connectionEpochRef = useRef<number>(0);
+  const resetActionsRef = useRef<() => void>(() => {});
   const autoPreviewedKeysRef = useRef<Set<string>>(new Set());
   const backoffAttemptRef = useRef<number>(0);
   const pendingHistoryRetryRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
@@ -162,34 +164,24 @@ export function useAgentHubStore(params: {
 
   const resetConnection = useCallback(() => {
     disconnectArchiveSync();
+    connectionEpochRef.current += 1;
     navigationEpochRef.current += 1;
     helloEpochRef.current += 1;
     helloLastFetchAtRef.current.clear();
     autoPreviewedKeysRef.current.clear();
+    idempotencyRef.current.clear();
+    resetActionsRef.current();
     timersRef.current.clearAll();
     historyRequest.current?.abort();
     pendingRefresh.current = null;
     clearCachedRemoteSessionEvents();
     clearAgentHubInsightsCache();
-    backoffAttemptRef.current = 0;
-    globalCursorRef.current = 0;
-    snapshotCursorRef.current = 0;
-    activeTargetRef.current = null;
-    lastSyncedAtRef.current = null;
-    runnersRef.current = [];
-    sessionsRef.current = [];
-    activeEventsRef.current = [];
-    setActiveTarget(null);
-    setLastSyncedAt(null);
-    setError('');
-    setRunners([]);
-    setSessions([]);
-    setActiveEvents([]);
-    setActiveCommands([]);
-    setGlobalApprovals({});
-    setGlobalQuestions({});
-    setOptimisticPrompts([]);
-    setFromCache(false);
+    backoffAttemptRef.current = 0; globalCursorRef.current = 0; snapshotCursorRef.current = 0;
+    activeTargetRef.current = null; lastSyncedAtRef.current = null;
+    runnersRef.current = []; sessionsRef.current = []; activeEventsRef.current = [];
+    setActiveTarget(null); setLastSyncedAt(null); setError('');
+    setRunners([]); setSessions([]); setActiveEvents([]); setActiveCommands([]);
+    setGlobalApprovals({}); setGlobalQuestions({}); setOptimisticPrompts([]); setFromCache(false);
     writeCache({ cachedAt: Date.now(), configured: false, cursor: 0, runners: [], sessions: [] });
   }, [writeCache]);
 
@@ -730,10 +722,11 @@ export function useAgentHubStore(params: {
   const pushToast = useCallback((message: string) => { onToastRef.current(message); }, []);
 
   const actions = useAgentHubActions({
-    runners, sessionsRef, navigationEpochRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
+    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
     setSessions, setActiveTarget, setControlPhase, setGlobalApprovals, setGlobalQuestions,
     refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef,
   });
+  resetActionsRef.current = actions.resetActionState;
 
   const onlineRunners = useMemo(() => titledRunners.filter((r) => r.online), [titledRunners]);
   const sessionTitleMap = useMemo(() => {

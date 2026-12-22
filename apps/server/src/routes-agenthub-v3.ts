@@ -216,10 +216,10 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     if (!forceRebind) {
-      const confirmed = runnerSidecar.hasConfirmedBindingFor(summary.baseUrl);
+      const confirmed = runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint);
       if (confirmed.bound && confirmed.deviceId) {
         const st = await runnerSidecar.getStatus(false);
-        runnerSidecar.syncGatewayHint(summary.baseUrl);
+        runnerSidecar.syncGatewayHint(summary.baseUrl, summary.authFingerprint);
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
         sendJson(res, 200, {
           ok: true,
@@ -254,9 +254,10 @@ export async function handleEmbeddedAgentHubRoute(
     const targetGateway = codeRes.baseUrl || summary.baseUrl;
     const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, {
       forceRebind,
+      authFingerprint: summary.authFingerprint,
     });
     if (bindRes.ok) {
-      runnerSidecar.syncGatewayHint(targetGateway);
+      runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
       if (bindRes.deviceId) {
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
       }
@@ -409,14 +410,15 @@ export async function handleEmbeddedAgentHubRoute(
       cfClientSecret: typeof body.cfClientSecret === 'string' ? body.cfClientSecret : undefined,
     });
     if (outcome.status >= 200 && outcome.status < 300) {
-      const boundBaseUrl = ctx.productStore.getSettings().agentHubBaseUrl;
+      const summary = agentHubClient.getStatusSummary();
+      const boundBaseUrl = summary.baseUrl;
       if (boundBaseUrl) {
         // Best-effort single-sign-on auto-bind of local osmat-runner when installed on desktop
         try {
-          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl);
+          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl, summary.authFingerprint);
           if (confirmed.bound) {
             outcome.body.runnerBinding = { attempted: false, bound: true, alreadyBound: true, deviceId: confirmed.deviceId };
-            runnerSidecar.syncGatewayHint(boundBaseUrl);
+            runnerSidecar.syncGatewayHint(boundBaseUrl, summary.authFingerprint);
             if (confirmed.deviceId) {
               await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
             }
@@ -426,7 +428,9 @@ export async function handleEmbeddedAgentHubRoute(
               const codeRes = await agentHubClient.createDeviceBindingCode(300);
               if (codeRes.ok && codeRes.bindingCode) {
                 const targetGateway = codeRes.baseUrl || boundBaseUrl;
-                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode);
+                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, {
+                  authFingerprint: summary.authFingerprint,
+                });
                 outcome.body.runnerBinding = {
                   attempted: true,
                   bound: bindRes.ok,
@@ -435,7 +439,7 @@ export async function handleEmbeddedAgentHubRoute(
                   ...(bindRes.error ? { reason: bindRes.error } : {}),
                 };
                 if (bindRes.ok) {
-                  runnerSidecar.syncGatewayHint(targetGateway);
+                  runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
                   if (bindRes.deviceId) {
                     await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
                   }

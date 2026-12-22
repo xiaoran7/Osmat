@@ -374,6 +374,11 @@ export function applyOriginSafeSettingsPatch(
     }
   }
 
+  const nextToken = typeof sanitizedPatch.agentHubToken === 'string' ? stripCredentialCrLf(sanitizedPatch.agentHubToken) : '';
+  const nextCookie = typeof sanitizedPatch.agentHubCookie === 'string' ? stripCredentialCrLf(sanitizedPatch.agentHubCookie) : '';
+  if (nextToken && !nextCookie) sanitizedPatch.agentHubCookie = '';
+  else if (nextCookie && !nextToken) sanitizedPatch.agentHubToken = '';
+
   return normalizeProductSettings(current, sanitizedPatch);
 }
 

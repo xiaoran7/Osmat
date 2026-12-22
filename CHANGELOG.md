@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 强化 AgentHub 账号切换隔离：服务端与 Android 写入 Token/Cookie 时强制互斥并单凭据透传，同网关切换账号按认证指纹触发 `osmat-runner` 重新绑定；Web `resetConnection()` 递增连接代次并清空 `resolvingIds`、`cmdBusyCountRef` 与幂等锁，屏蔽过期代次审批/提问回执；Android 配置更新、登录与登出统一清理 `RemoteWorkMonitor`、待处理审批/提问通知与 FCM 去重缓存。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

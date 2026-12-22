@@ -284,6 +284,10 @@ export function createIdempotencyGuard(cooldownMs = 1200) {
     isBusy(key: string): boolean {
       return inFlight.has(key);
     },
+    clear(): void {
+      inFlight.clear();
+      recentCompleted.clear();
+    },
   };
 }
 

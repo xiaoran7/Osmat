@@ -271,9 +271,12 @@ class SecureConfigStore private constructor(
         baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
         if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
             removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
-        } else {
-            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, originChanged && effToken.isNullOrBlank())
-            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, originChanged && effCookie.isNullOrBlank())
+        } else if (!effToken.isNullOrBlank()) {
+            putSecret(KEY_AGENTHUB_TOKEN, effToken.trim())
+            removeSecret(KEY_AGENTHUB_COOKIE)
+        } else if (!effCookie.isNullOrBlank()) {
+            putSecret(KEY_AGENTHUB_COOKIE, effCookie.trim())
+            removeSecret(KEY_AGENTHUB_TOKEN)
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
         updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))

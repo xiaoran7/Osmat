@@ -75,6 +75,14 @@ internal class RemoteWorkMonitor(
         sync()
     }
 
+    fun resetForAccountSwitch() {
+        watching.clear()
+        checkJob?.cancel()
+        checkJob = null
+        slowCheck = false
+        publish()
+    }
+
     fun setNetworkAvailable(available: Boolean) {
         networkAvailable = available
         if (!available) watching.replaceAll { _, work -> work.copy(state = "unknown", start = false) }

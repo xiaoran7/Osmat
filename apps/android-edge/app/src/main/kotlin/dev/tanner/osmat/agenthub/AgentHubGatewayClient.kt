@@ -458,8 +458,9 @@ class AgentHubGatewayClient(
         isHttps: Boolean,
         cfg: SecureConfigStore.AgentHubGatewayConfig,
     ) {
-        if (cfg.token.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer ${cfg.token}")
-        if (cfg.cookie.isNotBlank() && (!cfg.cookie.startsWith("__Host-") || isHttps)) {
+        if (cfg.token.isNotBlank()) {
+            conn.setRequestProperty("Authorization", "Bearer ${cfg.token}")
+        } else if (cfg.cookie.isNotBlank() && (!cfg.cookie.startsWith("__Host-") || isHttps)) {
             conn.setRequestProperty("Cookie", cfg.cookie)
         }
         if (isHttps && cfg.cfClientId.isNotBlank() && cfg.cfClientSecret.isNotBlank()) {

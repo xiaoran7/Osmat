@@ -164,6 +164,11 @@ object OsmatWorkOverlayManager {
         closeSessionWindow()
     }
 
+    internal fun resetRemoteAccountState() {
+        val run = { remote.resetForAccountSwitch() }
+        mainHandler?.post(run) ?: run()
+    }
+
     fun onAppForegroundChanged(context: Context, inForeground: Boolean) {
         appContext = context.applicationContext
         if (inForeground) closeSessionWindow() else openSessionWindow()

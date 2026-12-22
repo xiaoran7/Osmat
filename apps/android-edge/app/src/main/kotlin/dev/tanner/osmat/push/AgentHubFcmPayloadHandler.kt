@@ -1,8 +1,11 @@
 package dev.tanner.osmat.push
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
@@ -28,6 +31,7 @@ internal object AgentHubFcmPayloadHandler {
     private const val DEDUP_TTL_MS = 5 * 60_000L
     private const val NOTIF_ID_BASE = 20_000
     private const val NOTIF_ID_RANGE = 40_000
+    private const val EXTRA_AGENTHUB_INTERVENTION = "osmat_agenthub_intervention"
 
     sealed class ParsedAction {
         data class Post(
@@ -49,10 +53,61 @@ internal object AgentHubFcmPayloadHandler {
     }
 
     private val seenEventIds = LinkedHashMap<String, Long>(DEDUP_MAX_ENTRIES + 1, 0.75f, true)
+    private val activeInterventionNotifIds = LinkedHashSet<Int>()
+
+    @Synchronized
+    fun clearDedupCache() {
+        seenEventIds.clear()
+    }
 
     @Synchronized
     fun clearDedupCacheForTest() {
-        seenEventIds.clear()
+        clearDedupCache()
+        activeInterventionNotifIds.clear()
+    }
+
+    @Synchronized
+    internal fun trackActiveInterventionNotification(notifId: Int) {
+        activeInterventionNotifIds.add(notifId)
+    }
+
+    @Synchronized
+    internal fun untrackActiveInterventionNotification(notifId: Int) {
+        activeInterventionNotifIds.remove(notifId)
+    }
+
+    @Synchronized
+    internal fun cancelActiveInterventionNotifications(cancel: (Int) -> Unit): Int {
+        val ids = activeInterventionNotifIds.toList()
+        activeInterventionNotifIds.clear()
+        ids.forEach(cancel)
+        return ids.size
+    }
+
+    fun cancelActiveInterventionNotifications(context: Context?) {
+        val trackedIds = synchronized(this) {
+            activeInterventionNotifIds.toList().also { activeInterventionNotifIds.clear() }
+        }
+        val nm = context?.let {
+            runCatching { it.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager }.getOrNull()
+        } ?: return
+        for (id in trackedIds) {
+            runCatching { nm.cancel(id) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                nm.activeNotifications?.forEach { sbn ->
+                    if (sbn.notification?.extras?.getBoolean(EXTRA_AGENTHUB_INTERVENTION, false) == true) {
+                        nm.cancel(sbn.tag, sbn.id)
+                    }
+                }
+            }
+        }
+    }
+
+    fun resetForAccountSwitch(context: Context?) {
+        clearDedupCache()
+        cancelActiveInterventionNotifications(context)
     }
 
     @Synchronized
@@ -202,6 +257,7 @@ internal object AgentHubFcmPayloadHandler {
         return when (action) {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
+                untrackActiveInterventionNotification(action.notifId)
                 runCatching {
                     val nm = OsmatNotificationHelper.ensureAlertChannel(context)
                     nm?.cancel(action.notifId)
@@ -238,6 +294,7 @@ internal object AgentHubFcmPayloadHandler {
                         tapIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                     )
+                    val isIntervention = type == "approval" || type == "question"
                     val notification = OsmatNotificationHelper.applyOsmaBrand(
                         context,
                         NotificationCompat.Builder(context, OsmatNotificationHelper.ALERT_CHANNEL_ID),
@@ -256,7 +313,13 @@ internal object AgentHubFcmPayloadHandler {
                         .setOngoing(false)
                         .setAutoCancel(true)
                         .setContentIntent(pending)
+                        .apply {
+                            if (isIntervention) {
+                                addExtras(Bundle().apply { putBoolean(EXTRA_AGENTHUB_INTERVENTION, true) })
+                            }
+                        }
                         .build()
+                    if (isIntervention) trackActiveInterventionNotification(action.notifId)
                     nm.notify(action.notifId, notification)
                     OsmatNotificationHelper.playFallbackSoundIfChannelMuted(context, nm)
                     true

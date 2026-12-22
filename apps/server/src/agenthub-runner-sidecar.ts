@@ -16,6 +16,7 @@ import {
   isFileStrictlyNewer,
   liveCodexEndpoint,
   migrateLegacyRunnerConfig,
+  readRunnerGatewayHint,
   resolveDefaultOsmatHomeDir,
   syncRunnerGatewayHint,
   type LegacyRunnerMigrationResult,
@@ -296,25 +297,24 @@ export class AgentHubRunnerSidecarManager {
     return migrateLegacyRunnerConfig(osmatHomeDir, this.agentHubHomeDir);
   }
 
-  public syncGatewayHint(gatewayUrl: string): void {
+  public syncGatewayHint(gatewayUrl: string, authFingerprint?: string): void {
     const clean = gatewayUrl.trim();
     if (!clean) return;
-    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean);
+    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean, authFingerprint);
     this.cachedStatus = null;
   }
 
-  /** Checks strictly persisted binding.json + identity.json (by mtime; never gateway-sync.json hints). */
-  public hasConfirmedBindingFor(gatewayUrl: string) {
+  /** Checks strictly persisted binding.json + identity.json (by mtime; optional authFingerprint via gateway-sync.json). */
+  public hasConfirmedBindingFor(gatewayUrl: string, expectedAuthFingerprint?: string) {
     const target = gatewayUrl.trim().replace(/\/+$/, '').toLowerCase();
     if (!target) return { bound: false, deviceId: null, boundGateway: null, routes: [] };
     const identity = this.readFreshestRunnerJson('identity.json');
     const binding = this.readFreshestRunnerJson('binding.json');
     const deviceId = typeof identity?.device_id === 'string' && identity.device_id.trim() ? identity.device_id.trim() : null;
     const boundGateway = this.extractBoundGatewayFromBinding(binding);
-    const matched = Boolean(
-      deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
-      (!binding?.device_id || binding.device_id === deviceId),
-    );
+    const expectedFp = expectedAuthFingerprint?.trim() ?? '';
+    const fpMatched = !expectedFp || (readRunnerGatewayHint(dirname(this.osmatRunnerDir))?.authFingerprint ?? '') === expectedFp;
+    const matched = Boolean(fpMatched && deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target && (!binding?.device_id || binding.device_id === deviceId));
     const routes = matched && binding?.registered === true && binding.device_id === deviceId ? [
       ...(Array.isArray(binding?.preferred_gateways) ? binding.preferred_gateways : []),
       ...(Array.isArray(binding?.fallback_gateways) ? binding.fallback_gateways : []),
@@ -636,7 +636,7 @@ export class AgentHubRunnerSidecarManager {
   public async autoBindToGateway(
     gatewayUrl: string,
     bindingCode: string,
-    options: { forceRebind?: boolean } = {},
+    options: { forceRebind?: boolean; authFingerprint?: string } = {},
   ): Promise<RunnerBindOutcome> {
     if (this.bindInFlight) return this.bindInFlight;
     const run = this.doAutoBindToGateway(gatewayUrl, bindingCode, options).finally(() => {
@@ -649,7 +649,7 @@ export class AgentHubRunnerSidecarManager {
   private async doAutoBindToGateway(
     gatewayUrl: string,
     bindingCode: string,
-    options: { forceRebind?: boolean } = {},
+    options: { forceRebind?: boolean; authFingerprint?: string } = {},
   ): Promise<RunnerBindOutcome> {
     const cleanGateway = gatewayUrl.trim().replace(/\/+$/, '');
     const cleanCode = bindingCode.trim();
@@ -663,7 +663,7 @@ export class AgentHubRunnerSidecarManager {
     }
 
     let current = await this.getStatus(true);
-    const confirmed = this.hasConfirmedBindingFor(cleanGateway);
+    const confirmed = this.hasConfirmedBindingFor(cleanGateway, options.authFingerprint);
     if (!options.forceRebind && confirmed.bound && confirmed.deviceId) {
       return {
         ok: true,
