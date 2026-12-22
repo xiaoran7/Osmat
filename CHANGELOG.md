@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 硬件遥测接口（`fetchLocalDesktopSystemStatus`、`fetchRemoteRunnerSystemStatus`）接入可选 `AbortSignal` 与 10 秒超时保护；右侧遥测卡改为仅依赖原始目标标识字段并在切换/卸载/刷新时中止在途请求，消除会话状态推送触发的重复拉取；`DeviceDetailSheet` 同步实时工作站在线状态与运行任务数，离线时跳过远端 `/system` 探测并提供手动重试，未绑定 `osmat-runner` 时给出明确提示，工作站由离线恢复在线时自动补采一次。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

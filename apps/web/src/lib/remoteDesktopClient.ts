@@ -12,7 +12,47 @@ export interface FetchDeviceTelemetryResult {
   ok: boolean;
   snapshot: DeviceSystemSnapshot | null;
   unsupported?: boolean;
+  aborted?: boolean;
+  timedOut?: boolean;
   error?: string;
+}
+
+const TELEMETRY_TIMEOUT_MS = 10_000;
+
+function composeTelemetrySignal(signal?: AbortSignal): {
+  deadline: AbortSignal;
+  reqSignal: AbortSignal;
+} {
+  const deadline = AbortSignal.timeout(TELEMETRY_TIMEOUT_MS);
+  const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  return { deadline, reqSignal };
+}
+
+function classifyTelemetryCatch(
+  err: unknown,
+  fallbackError: string,
+  signal?: AbortSignal,
+  deadline?: AbortSignal,
+): FetchDeviceTelemetryResult {
+  if (signal?.aborted) {
+    return { ok: false, snapshot: null, aborted: true };
+  }
+  if (deadline?.aborted || (err instanceof Error && err.name === 'TimeoutError')) {
+    return {
+      ok: false,
+      snapshot: null,
+      timedOut: true,
+      error: '读取设备状态超时（10s），请检查工作站连接后重试',
+    };
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return { ok: false, snapshot: null, aborted: true };
+  }
+  return {
+    ok: false,
+    snapshot: null,
+    error: err instanceof Error ? err.message : fallbackError,
+  };
 }
 
 export interface RunnerDesktopScreenInfo {
@@ -275,10 +315,14 @@ export async function writeRunnerDesktopClipboard(
   return { ok: true, status: res.status, data: { written: Boolean(res.data?.written ?? true) } };
 }
 
-export async function fetchLocalDesktopSystemStatus(force = false): Promise<FetchDeviceTelemetryResult> {
+export async function fetchLocalDesktopSystemStatus(
+  force = false,
+  signal?: AbortSignal,
+): Promise<FetchDeviceTelemetryResult> {
+  const { deadline, reqSignal } = composeTelemetrySignal(signal);
   try {
     const url = resolveHubApiUrl(`/v1/desktop/system-status${force ? '?force=1' : ''}`);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: reqSignal }));
     const data = (await res.json().catch(() => null)) as DeviceSystemSnapshot | { ok?: boolean; error?: string; message?: string } | null;
     if (res.ok && data && 'cpu' in data && data.ok) {
       return { ok: true, snapshot: data };
@@ -290,22 +334,20 @@ export async function fetchLocalDesktopSystemStatus(force = false): Promise<Fetc
       error: (data && 'message' in data && data.message) || `无法读取本机状态 (HTTP ${res.status})`,
     };
   } catch (err) {
-    return {
-      ok: false,
-      snapshot: null,
-      error: err instanceof Error ? err.message : '无法连接本机状态服务',
-    };
+    return classifyTelemetryCatch(err, '无法连接本机状态服务', signal, deadline);
   }
 }
 
 export async function fetchRemoteRunnerSystemStatus(
   runnerId: string,
   force = false,
+  signal?: AbortSignal,
 ): Promise<FetchDeviceTelemetryResult> {
+  const { deadline, reqSignal } = composeTelemetrySignal(signal);
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/system${force ? '?force=1' : ''}`;
     const url = resolveHubApiUrl(path);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: reqSignal }));
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.ok && raw) {
       const candidate = (raw.system ?? raw) as DeviceSystemSnapshot;
@@ -329,11 +371,7 @@ export async function fetchRemoteRunnerSystemStatus(
         : (typeof raw?.message === 'string' ? raw.message : errCode || `查询失败 (HTTP ${res.status})`),
     };
   } catch (err) {
-    return {
-      ok: false,
-      snapshot: null,
-      error: err instanceof Error ? err.message : '网络异常，无法读取设备状态',
-    };
+    return classifyTelemetryCatch(err, '网络异常，无法读取设备状态', signal, deadline);
   }
 }
 

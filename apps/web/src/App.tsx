@@ -788,7 +788,7 @@ export function App() {
       ) : null}
       <RemoteDesktopOverlayHost
         remoteDesktop={remoteDesktop}
-        isMobile={isMobile}
+        agentHub={agentHub} isMobile={isMobile}
         onToast={store.pushToast}
         onViewTasks={openAgentHubSidebar}
       />

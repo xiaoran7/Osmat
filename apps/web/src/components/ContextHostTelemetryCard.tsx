@@ -198,7 +198,15 @@ export function ContextHostTelemetryCard({
     }
   }, [activeRunnerId]);
 
+  const targetDeviceKey = effectiveTarget?.deviceKey ?? '';
+  const targetRunnerId = effectiveTarget?.runnerId ?? '';
+  const targetIsLocalHost = Boolean(effectiveTarget?.isLocalHost);
+  const targetOnline = Boolean(effectiveTarget?.online);
+  const targetDeviceName = effectiveTarget?.deviceName ?? '';
+
   const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const prevTargetKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
@@ -207,6 +215,8 @@ export function ContextHostTelemetryCard({
   useEffect(() => {
     return () => {
       seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
@@ -242,19 +252,52 @@ export function ContextHostTelemetryCard({
 
   const loadSnapshot = useCallback(
     async (force: boolean) => {
-      if (!effectiveTarget) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (!targetDeviceKey) {
+        seqRef.current += 1;
+        prevTargetKeyRef.current = '';
+        setLoading(false);
         setSnapshot(null);
         setErrorMsg('');
         return;
       }
+      if (prevTargetKeyRef.current !== targetDeviceKey) {
+        prevTargetKeyRef.current = targetDeviceKey;
+        setSnapshot(null);
+      }
+      if (!targetIsLocalHost && !targetRunnerId) {
+        seqRef.current += 1;
+        setLoading(false);
+        setSnapshot(null);
+        setErrorMsg(
+          isEn
+            ? 'Runner not bound on this workstation. Sign in and start Osmat on that computer first.'
+            : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。',
+        );
+        return;
+      }
+      if (!targetIsLocalHost && !targetOnline) {
+        seqRef.current += 1;
+        setLoading(false);
+        setSnapshot(null);
+        setErrorMsg(
+          isEn
+            ? 'Workstation is offline. Confirm Osmat is running on the computer, then retry.'
+            : '工作站当前离线，已暂停远端硬件探测，请确认电脑端 Osmat 已运行后重试。',
+        );
+        return;
+      }
       const seq = ++seqRef.current;
-      const isStale = () => seqRef.current !== seq;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStale = () => seqRef.current !== seq || controller.signal.aborted;
       setLoading(true);
       setErrorMsg('');
       try {
-        if (effectiveTarget.isLocalHost) {
-          const res = await fetchLocalDesktopSystemStatus(force);
-          if (isStale()) return;
+        if (targetIsLocalHost) {
+          const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
+          if (res.aborted || isStale()) return;
           if (res.ok && res.snapshot) {
             setSnapshot(res.snapshot);
             if (res.snapshot.hostname?.trim()) {
@@ -262,27 +305,40 @@ export function ContextHostTelemetryCard({
             }
           } else {
             setSnapshot(null);
-            setErrorMsg(res.error || (isEn ? 'Local host service offline' : '本机控制面暂未连接'));
+            setErrorMsg(
+              res.timedOut
+                ? (isEn ? 'Host telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
+                : (res.error || (isEn ? 'Local host service offline' : '本机控制面暂未连接')),
+            );
           }
           return;
         }
-        if (effectiveTarget.runnerId) {
-          const res = await fetchRemoteRunnerSystemStatus(effectiveTarget.runnerId, force);
-          if (isStale()) return;
+        if (targetRunnerId) {
+          const res = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
+          if (res.aborted || isStale()) return;
           if (res.ok && res.snapshot) {
             setSnapshot(res.snapshot);
             return;
           }
+          if (res.timedOut) {
+            setSnapshot(null);
+            setErrorMsg(
+              isEn
+                ? 'Workstation telemetry timed out after 10s. Check connection and retry.'
+                : '读取工作站硬件状态超时（10s），请检查连接后重试。',
+            );
+            return;
+          }
           if (canQueryLocalHost) {
-            const localProbe = await fetchLocalDesktopSystemStatus(force);
-            if (isStale()) return;
+            const localProbe = await fetchLocalDesktopSystemStatus(force, controller.signal);
+            if (localProbe.aborted || isStale()) return;
             if (localProbe.ok && localProbe.snapshot?.hostname?.trim()) {
               setLocalHostname(localProbe.snapshot.hostname.trim());
             }
             if (
               localProbe.ok &&
               localProbe.snapshot &&
-              localProbe.snapshot.hostname.toLowerCase() === effectiveTarget.deviceName.trim().toLowerCase()
+              localProbe.snapshot.hostname.toLowerCase() === targetDeviceName.trim().toLowerCase()
             ) {
               setSnapshot(localProbe.snapshot);
               return;
@@ -292,14 +348,20 @@ export function ContextHostTelemetryCard({
           setErrorMsg(res.error || (isEn ? 'Telemetry unavailable on this runner' : '该工作站暂未上报实时硬件状态'));
         }
       } finally {
+        if (abortRef.current === controller) abortRef.current = null;
         if (!isStale()) setLoading(false);
       }
     },
-    [canQueryLocalHost, effectiveTarget, isEn],
+    [canQueryLocalHost, isEn, targetDeviceKey, targetDeviceName, targetIsLocalHost, targetOnline, targetRunnerId],
   );
 
   useEffect(() => {
     void loadSnapshot(false);
+    return () => {
+      seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [loadSnapshot]);
 
   const handleLaunchRemoteDesktop = () => {
@@ -488,9 +550,31 @@ export function ContextHostTelemetryCard({
               <div className="osmat-skeleton-card" style={{ height: 28 }} />
             </div>
           ) : (
-            <p className="ctx-section-caption">
-              {errorMsg || (isEn ? 'Click refresh to read live hardware metrics.' : '点击刷新即可读取电脑实时 CPU / 内存 / 磁盘信息。')}
-            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+              <p className="ctx-section-caption" style={{ margin: 0 }}>
+                {errorMsg ||
+                  (!targetIsLocalHost && !targetRunnerId
+                    ? (isEn
+                        ? 'Runner not bound on this workstation. Sign in and start Osmat on that computer first.'
+                        : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。')
+                    : !targetIsLocalHost && !targetOnline
+                      ? (isEn
+                          ? 'Workstation is offline. Confirm Osmat is running on the computer, then retry.'
+                          : '工作站当前离线，已暂停远端硬件探测，请确认电脑端 Osmat 已运行后重试。')
+                      : (isEn ? 'Click refresh to read live hardware metrics.' : '点击刷新即可读取电脑实时 CPU / 内存 / 磁盘信息。'))}
+              </p>
+              {errorMsg || (!targetIsLocalHost && (!targetOnline || !targetRunnerId)) ? (
+                <button
+                  type="button"
+                  className="btn btn-compact btn-subtle"
+                  disabled={loading}
+                  onClick={() => void loadSnapshot(true)}
+                >
+                  <IconRefresh size={12} />
+                  <span>{isEn ? 'Retry' : '重试'}</span>
+                </button>
+              ) : null}
+            </div>
           )}
 
           <div className="ctx-host-actions">

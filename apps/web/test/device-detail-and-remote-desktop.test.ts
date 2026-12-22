@@ -2,11 +2,15 @@
  * Unit Regression Suite for Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet (`device-detail-and-remote-desktop.test.ts`).
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   captureRunnerDesktopFrame,
+  fetchLocalDesktopSystemStatus,
+  fetchRemoteRunnerSystemStatus,
   fetchRunnerDesktopScreenInfo,
   focusRunnerDesktopWindow,
   formatStorageBytes,
@@ -23,6 +27,7 @@ import {
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
 import { buildHostTelemetryTargets } from '../src/components/ContextHostTelemetryCard';
 import { DeviceDetailSheet } from '../src/components/DeviceDetailSheet';
+import { resolveLiveDeviceDetailTarget } from '../src/components/RemoteDesktopOverlayHost';
 import { RemoteDesktopStatusCard, RemoteDesktopTopbar } from '../src/components/RemoteDesktopStageChrome';
 
 describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () => {
@@ -243,5 +248,158 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('forwards composed AbortSignal with 10s timeout on telemetry fetches and distinguishes caller abort vs timeout (S6)', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      const seenSignals: Array<AbortSignal | undefined> = [];
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const sig = init?.signal ?? undefined;
+        seenSignals.push(sig);
+        return await new Promise<Response>((_resolve, reject) => {
+          sig?.addEventListener('abort', () => {
+            reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }) as typeof fetch;
+
+      // 1. Caller abort on close/switch cancels local & remote fetches cleanly with aborted=true.
+      const localCtrl = new AbortController();
+      const localPending = fetchLocalDesktopSystemStatus(false, localCtrl.signal);
+      localCtrl.abort();
+      const localRes = await localPending;
+      expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
+      expect(seenSignals[0]?.aborted).toBe(true);
+      expect(localRes).toEqual({ ok: false, snapshot: null, aborted: true });
+
+      const remoteCtrl = new AbortController();
+      const remotePending = fetchRemoteRunnerSystemStatus('dev-1', true, remoteCtrl.signal);
+      remoteCtrl.abort();
+      const remoteRes = await remotePending;
+      expect(seenSignals[1]).toBeInstanceOf(AbortSignal);
+      expect(seenSignals[1]?.aborted).toBe(true);
+      expect(remoteRes).toEqual({ ok: false, snapshot: null, aborted: true });
+
+      // 2. Hung probe applies 10_000ms AbortSignal.timeout and returns timedOut=true with diagnostic error.
+      const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        expect(ms).toBe(10_000);
+        return origTimeout(30);
+      });
+      try {
+        const hungRes = await fetchRemoteRunnerSystemStatus('dev-hung', false);
+        expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+        expect(seenSignals[2]).toBeInstanceOf(AbortSignal);
+        expect(seenSignals[2]?.aborted).toBe(true);
+        expect(hungRes.ok).toBe(false);
+        expect(hungRes.timedOut).toBe(true);
+        expect(hungRes.aborted).toBeUndefined();
+        expect(hungRes.error).toContain('超时');
+      } finally {
+        timeoutSpy.mockRestore();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('syncs live runner online state and runningTaskCount for DeviceDetailSheet without mutating unchanged targets', () => {
+    const baseTarget = {
+      deviceKey: 'dev-remote',
+      deviceName: 'Studio-PC',
+      runnerId: 'dev-remote',
+      online: true,
+      runningTaskCount: 1,
+    };
+
+    const unchanged = resolveLiveDeviceDetailTarget(baseTarget, {
+      runners: [{ id: 'dev-remote', deviceName: 'Studio-PC', online: true } as never],
+      sessions: [{ runnerId: 'dev-remote', online: true, executionState: 'running' } as never],
+    });
+    expect(unchanged).toBe(baseTarget);
+
+    // Offline transition updates online=false and runningTaskCount=0.
+    const wentOffline = resolveLiveDeviceDetailTarget(baseTarget, {
+      runners: [{ id: 'dev-remote', deviceName: 'Studio-PC', online: false } as never],
+      sessions: [{ runnerId: 'dev-remote', online: false, executionState: 'idle' } as never],
+    });
+    expect(wentOffline).toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+
+    // Recovery back online updates online=true and latest runningTaskCount=2.
+    const backOnline = resolveLiveDeviceDetailTarget(wentOffline, {
+      runners: [{ id: 'dev-remote', deviceName: 'Studio-PC', online: true } as never],
+      sessions: [
+        { runnerId: 'dev-remote', online: true, executionState: 'running' } as never,
+        { runnerId: 'dev-remote', online: true, executionState: 'running' } as never,
+      ],
+    });
+    expect(backOnline).toMatchObject({ deviceKey: 'dev-remote', online: true, runningTaskCount: 2 });
+  });
+
+  it('renders clear offline and unbound-runner diagnostics with manual Retry instead of misleading upgrade prompt', () => {
+    const stubStore: RemoteDesktopStore = {
+      detailTarget: null,
+      activeDesktopTarget: null,
+      openDeviceDetail: () => {},
+      closeDeviceDetail: () => {},
+      openRemoteDesktop: () => {},
+      closeRemoteDesktop: () => {},
+    };
+
+    const offlineHtml = renderToStaticMarkup(
+      createElement(DeviceDetailSheet, {
+        target: {
+          deviceKey: 'dev-off',
+          deviceName: 'Offline-PC',
+          runnerId: 'dev-off',
+          online: false,
+          runningTaskCount: 0,
+        },
+        remoteDesktop: stubStore,
+        isEn: false,
+        onClose: () => {},
+        onViewTasks: () => {},
+        onToast: () => {},
+      }),
+    );
+    expect(offlineHtml).toContain('工作站当前离线');
+    expect(offlineHtml).toContain('重试');
+    expect(offlineHtml).not.toContain('升级本机 osmat-runner');
+
+    const unboundHtml = renderToStaticMarkup(
+      createElement(DeviceDetailSheet, {
+        target: {
+          deviceKey: 'dev-unbound',
+          deviceName: 'Unbound-PC',
+          online: true,
+          runningTaskCount: 0,
+        },
+        remoteDesktop: stubStore,
+        isEn: false,
+        onClose: () => {},
+        onViewTasks: () => {},
+        onToast: () => {},
+      }),
+    );
+    expect(unboundHtml).toContain('尚未绑定 osmat-runner');
+    expect(unboundHtml).toContain('重试');
+    expect(unboundHtml).not.toContain('升级本机 osmat-runner');
+  });
+
+  it('keys ContextHostTelemetryCard & DeviceDetailSheet telemetry effects on primitive target identity with AbortController (S7)', () => {
+    const cardSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/ContextHostTelemetryCard.tsx'), 'utf8');
+    const sheetSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/DeviceDetailSheet.tsx'), 'utf8');
+
+    expect(cardSrc).not.toContain('[canQueryLocalHost, effectiveTarget, isEn]');
+    expect(cardSrc).toContain('[canQueryLocalHost, isEn, targetDeviceKey, targetDeviceName, targetIsLocalHost, targetOnline, targetRunnerId]');
+    expect(cardSrc).toContain('new AbortController()');
+    expect(cardSrc).toContain('if (!targetIsLocalHost && !targetOnline)');
+
+    expect(sheetSrc).not.toContain('[isEn, target]');
+    expect(sheetSrc).toContain('[hasTarget, isEn, targetDeviceKey, targetDeviceName, targetIsLocalHost, targetOnline, targetRunnerId]');
+    expect(sheetSrc).toContain('new AbortController()');
+    expect(sheetSrc).toContain('if (!targetIsLocalHost && !targetRunnerId)');
+    expect(sheetSrc).toContain('if (!targetIsLocalHost && !targetOnline)');
   });
 });
