@@ -140,19 +140,21 @@ class WorkOverlayAndRecoveryTest {
         var current: RemoteWork? = null
         val monitor = RemoteWorkMonitor({ current = it }, { finished.add(it) })
         monitor.setBackground(true)
-        val first = RemoteWork("pc", "one", "turn1", 100, state = "running", start = true)
-        val second = first.copy(hubSessionId = "two", turnId = "turn2", startedAtMs = 200)
+        val first = RemoteWork("pc", "one", "turn1", 10_000, state = "running", start = true)
+        val second = first.copy(hubSessionId = "two", turnId = "turn2", startedAtMs = 20_000)
         monitor.update(first)
         monitor.update(second)
-        monitor.finishFromPush(second.key, first.turnId, 250)
-        monitor.finishFromPush(second.key, "", 150)
+        monitor.finishFromPush(second.key, first.turnId, 20_500)
+        // Stale push well before second.startedAtMs - COMPLETION_CLOCK_SKEW_MS must be ignored
+        monitor.finishFromPush(second.key, "", 10_000)
         assertEquals(second, current)
         monitor.update(first.copy(state = "completed", start = false))
         assertEquals(second, current)
         monitor.update(first.copy(state = "idle", start = false))
         monitor.update(first.copy(step = "late", start = false))
         assertEquals(listOf(first.key), finished.map { it.key })
-        monitor.finishFromPush(second.key, second.turnId, 260)
+        // Push with slightly lagging server clock (within 5s skew tolerance) must still finish the turn
+        monitor.finishFromPush(second.key, second.turnId, 18_000)
         monitor.update(second.copy(state = "idle", start = false))
         assertNull(current)
         assertEquals(1, finished.size)
@@ -484,5 +486,107 @@ class WorkOverlayAndRecoveryTest {
                 edgeMarginPx = 20,
             ),
         )
+    }
+
+    @Test
+    fun `adaptive polling keeps 5s when screen is interactive without FCM and backs off for screen-off or FCM`() {
+        // Screen on, FCM inactive -> responsive 5s polling regardless of keepalive
+        assertEquals(
+            5_000L,
+            RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = 5_000L,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = false,
+                persistentKeepAlive = false,
+            ),
+        )
+        assertEquals(
+            5_000L,
+            RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = 30_000L,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = false,
+                persistentKeepAlive = false,
+            ),
+        )
+
+        // Screen off with FCM active -> 15s -> 30s -> 60s -> 120s cap
+        var interval = RemoteWorkMonitor.STATUS_CHECK_MS
+        val screenOffSteps = mutableListOf<Long>()
+        repeat(5) {
+            interval = RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = interval,
+                hasActiveWork = true,
+                screenInteractive = false,
+                fcmActive = true,
+                persistentKeepAlive = false,
+            )
+            screenOffSteps.add(interval)
+        }
+        assertEquals(listOf(15_000L, 30_000L, 60_000L, 120_000L, 120_000L), screenOffSteps)
+
+        // Screen on with FCM active and persistentKeepAlive disabled -> 15s -> 30s -> 60s cap
+        var fcmInterval = RemoteWorkMonitor.STATUS_CHECK_MS
+        val fcmSteps = mutableListOf<Long>()
+        repeat(4) {
+            fcmInterval = RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = fcmInterval,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = true,
+                persistentKeepAlive = false,
+            )
+            fcmSteps.add(fcmInterval)
+        }
+        assertEquals(listOf(15_000L, 30_000L, 60_000L, 60_000L), fcmSteps)
+
+        // Screen on with FCM active and explicit persistentKeepAlive enabled -> keeps 5s
+        assertEquals(
+            5_000L,
+            RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = 5_000L,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = true,
+                persistentKeepAlive = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `monitor resets backoff on foreground return and screen interactive changes`() {
+        var interactive = false
+        var fcmActive = true
+        val monitor = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            isScreenInteractive = { interactive },
+            isFcmActive = { fcmActive },
+            isPersistentKeepAlive = { false },
+        )
+        monitor.setBackground(true)
+        monitor.update(RemoteWork("pc", "one", "turn1", 10_000, state = "running", start = true))
+
+        assertEquals(15_000L, monitor.advancePollInterval())
+        assertEquals(30_000L, monitor.advancePollInterval())
+        assertEquals(60_000L, monitor.advancePollInterval())
+        assertEquals(120_000L, monitor.advancePollInterval())
+        assertEquals(120_000L, monitor.currentPollIntervalMs())
+
+        // Returning to foreground resets backoff immediately
+        monitor.setBackground(false)
+        assertEquals(RemoteWorkMonitor.STATUS_CHECK_MS, monitor.currentPollIntervalMs())
+
+        // Back in background with screen off backs off again, then waking screen resets backoff
+        monitor.setBackground(true)
+        assertEquals(15_000L, monitor.advancePollInterval())
+        assertEquals(30_000L, monitor.advancePollInterval())
+        interactive = true
+        fcmActive = false
+        monitor.onScreenInteractiveChanged(true)
+        assertEquals(RemoteWorkMonitor.STATUS_CHECK_MS, monitor.currentPollIntervalMs())
+        assertEquals(5_000L, monitor.advancePollInterval())
     }
 }

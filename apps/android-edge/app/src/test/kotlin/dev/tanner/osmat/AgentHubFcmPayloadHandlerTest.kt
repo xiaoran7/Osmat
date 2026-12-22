@@ -27,10 +27,40 @@ class AgentHubFcmPayloadHandlerTest {
     @Test
     fun `delayed push without a turn cannot duplicate a snapshot or mute a later reply`() {
         val key = "ah:runner::one"
-        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "one", nowMs = 500))
-        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 450, nowMs = 600))
-        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 550, nowMs = 600))
-        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "two", sentAtMs = 490, nowMs = 600))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "one", nowMs = 10_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 9_950L, nowMs = 10_100L))
+        // +2s server clock lead is still deduplicated within the bounded skew window
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 12_000L, nowMs = 10_200L))
+        // A distinct known turn_id is not muted even shortly after "one"
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "two", sentAtMs = 10_250L, nowMs = 10_300L))
+        // A genuinely later blank-turn reply outside the bounded skew window is not muted
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 16_000L, nowMs = 16_100L))
+        // A later turn outside the blank-turn dedup window is also not muted
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "three", sentAtMs = 22_000L, nowMs = 22_100L))
+    }
+
+    @Test
+    fun `symmetric dedup drops poll after blank-turn FCM and allows later turns outside window`() {
+        val key = "ah:runner::sym"
+        // Blank-turn_id FCM arrives first (even with +2s server clock lead)
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 22_000L, nowMs = 20_000L))
+        // Subsequent poll for the same turn with a populated turn_id is dropped
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "turn-1", sentAtMs = null, nowMs = 21_500L))
+        // Repeated poll for turn-1 remains dropped
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "turn-1", sentAtMs = null, nowMs = 28_000L))
+        // Repeated blank-turn FCM within skew window remains dropped
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 24_000L, nowMs = 23_000L))
+        // Genuinely later turn outside dedup window is allowed
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "turn-2", sentAtMs = null, nowMs = 30_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 36_000L, nowMs = 36_100L))
+    }
+
+    @Test
+    fun `symmetric dedup drops blank-turn poll after blank-turn FCM`() {
+        val key = "ah:runner::preview"
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 50_000L, nowMs = 50_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = null, nowMs = 52_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = null, nowMs = 56_000L))
     }
 
     @Test

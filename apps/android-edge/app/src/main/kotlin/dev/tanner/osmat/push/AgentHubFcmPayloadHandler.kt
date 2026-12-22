@@ -26,6 +26,7 @@ internal object AgentHubFcmPayloadHandler {
 
     private const val DEDUP_MAX_ENTRIES = 128
     private const val DEDUP_TTL_MS = 5 * 60_000L
+    internal const val COMPLETION_CLOCK_SKEW_MS = 5_000L
     private const val NOTIF_ID_BASE = 20_000
     private const val NOTIF_ID_RANGE = 40_000
 
@@ -55,39 +56,69 @@ internal object AgentHubFcmPayloadHandler {
         seenEventIds.clear()
     }
 
-    @Synchronized
-    fun shouldDropDuplicate(eventId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val clean = eventId?.trim().orEmpty()
-        if (clean.isEmpty()) return false
+    private fun pruneExpiredLocked(nowMs: Long) {
         val iter = seenEventIds.entries.iterator()
         while (iter.hasNext()) {
             val entry = iter.next()
             if (nowMs - entry.value > DEDUP_TTL_MS) iter.remove()
         }
-        val prev = seenEventIds[clean]
-        if (prev != null && nowMs - prev <= DEDUP_TTL_MS) {
-            return true
-        }
-        seenEventIds[clean] = nowMs
+    }
+
+    private fun recordSeenLocked(key: String, nowMs: Long) {
+        seenEventIds.remove(key)
+        seenEventIds[key] = nowMs
         while (seenEventIds.size > DEDUP_MAX_ENTRIES) {
             val firstKey = seenEventIds.entries.firstOrNull()?.key ?: break
             seenEventIds.remove(firstKey)
         }
+    }
+
+    @Synchronized
+    fun shouldDropDuplicate(eventId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val clean = eventId?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        pruneExpiredLocked(nowMs)
+        val prev = seenEventIds[clean]
+        if (prev != null && nowMs - prev <= DEDUP_TTL_MS) {
+            return true
+        }
+        recordSeenLocked(clean, nowMs)
         return false
     }
 
     @Synchronized
     fun duplicateCompletion(key: String, turnId: String, sentAtMs: Long? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
+        pruneExpiredLocked(nowMs)
         val observedKey = "observed:$key"
-        if (sentAtMs != null && turnId.isBlank()) {
-            val observed = seenEventIds[observedKey] ?: return false
-            return sentAtMs > 0 && sentAtMs <= observed && nowMs - sentAtMs <= DEDUP_TTL_MS
+        val blankKey = "blank:$key"
+        if (turnId.isBlank()) {
+            val observed = seenEventIds[observedKey]
+            val duplicate = if (observed != null && nowMs - observed <= DEDUP_TTL_MS) {
+                if (sentAtMs != null && sentAtMs > 0L) {
+                    sentAtMs <= observed + COMPLETION_CLOCK_SKEW_MS && nowMs - sentAtMs <= DEDUP_TTL_MS
+                } else {
+                    nowMs >= observed && nowMs - observed <= COMPLETION_CLOCK_SKEW_MS
+                }
+            } else {
+                false
+            }
+            if (duplicate) return true
+            recordSeenLocked(observedKey, nowMs)
+            recordSeenLocked(blankKey, nowMs)
+            return false
         }
-        if (turnId.isNotBlank() && shouldDropDuplicate("turn:$key:$turnId", nowMs)) return true
-        if (sentAtMs == null) {
-            seenEventIds.remove(observedKey)
-            shouldDropDuplicate(observedKey, nowMs)
+        val turnKey = "turn:$key:$turnId"
+        val seenTurn = seenEventIds[turnKey]
+        if (seenTurn != null && nowMs - seenTurn <= DEDUP_TTL_MS) return true
+        val blankObserved = seenEventIds[blankKey]
+        if (blankObserved != null && nowMs >= blankObserved && nowMs - blankObserved <= COMPLETION_CLOCK_SKEW_MS) {
+            recordSeenLocked(turnKey, nowMs)
+            seenEventIds.remove(blankKey)
+            return true
         }
+        seenEventIds.remove(blankKey)
+        recordSeenLocked(turnKey, nowMs)
+        recordSeenLocked(observedKey, nowMs)
         return false
     }
 

@@ -2,6 +2,7 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.MobileNodeRelayWorker
+import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,6 +59,9 @@ internal class RemoteWorkMonitor(
     private val onChange: (RemoteWork?) -> Unit,
     private val onFinish: (RemoteWork) -> Unit,
     private val dismissed: Set<String> = emptySet(),
+    private val isScreenInteractive: () -> Boolean = { true },
+    private val isFcmActive: () -> Boolean = { false },
+    private val isPersistentKeepAlive: () -> Boolean = { OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE },
 ) {
     private val watching = linkedMapOf<String, RemoteWork>()
     private var checkJob: Job? = null
@@ -65,8 +69,45 @@ internal class RemoteWorkMonitor(
     private var background = false
     private var networkAvailable = true
     private var slowCheck = false
+    private var pollIntervalMs = STATUS_CHECK_MS
+    private var lastScreenInteractive = true
 
     fun isWatching(id: String) = watching.values.any { it.overlayId == id }
+
+    internal fun currentPollIntervalMs(): Long = pollIntervalMs
+
+    internal fun resetBackoff() {
+        pollIntervalMs = STATUS_CHECK_MS
+    }
+
+    internal fun advancePollInterval(): Long {
+        val interactive = isScreenInteractive()
+        if (interactive != lastScreenInteractive) {
+            pollIntervalMs = STATUS_CHECK_MS
+            lastScreenInteractive = interactive
+        }
+        val next = nextPollIntervalMs(
+            currentIntervalMs = pollIntervalMs,
+            hasActiveWork = watching.values.any { it.active },
+            screenInteractive = interactive,
+            fcmActive = isFcmActive(),
+            persistentKeepAlive = isPersistentKeepAlive(),
+        )
+        pollIntervalMs = next
+        return next
+    }
+
+    fun onScreenInteractiveChanged(interactive: Boolean) {
+        val changed = interactive != lastScreenInteractive
+        lastScreenInteractive = interactive
+        if (!changed) return
+        resetBackoff()
+        if (interactive && checkJob?.isActive == true) {
+            checkJob?.cancel()
+            checkJob = null
+            sync()
+        }
+    }
 
     fun bind(gateway: AgentHubGatewayClient?) {
         client = gateway
@@ -83,6 +124,10 @@ internal class RemoteWorkMonitor(
 
     fun setBackground(value: Boolean) {
         background = value
+        if (!value) {
+            resetBackoff()
+            lastScreenInteractive = isScreenInteractive()
+        }
         sync()
     }
 
@@ -120,7 +165,8 @@ internal class RemoteWorkMonitor(
 
     fun finishFromPush(key: String, turnId: String, sentAtMs: Long) {
         val work = watching[key] ?: return
-        if (!work.matchesTurn(turnId) || (sentAtMs > 0 && sentAtMs < work.startedAtMs)) return
+        val minValidSentAtMs = (work.startedAtMs - AgentHubFcmPayloadHandler.COMPLETION_CLOCK_SKEW_MS).coerceAtLeast(0L)
+        if (!work.matchesTurn(turnId) || (sentAtMs > 0 && sentAtMs < minValidSentAtMs)) return
         watching.remove(key)
         sync()
     }
@@ -145,13 +191,15 @@ internal class RemoteWorkMonitor(
             checkJob?.cancel()
             checkJob = null
             slowCheck = false
+            resetBackoff()
             publish()
             return
         }
         publish()
         if (checkJob?.isActive == true) return
         checkJob = CoroutineScope(Dispatchers.Main).launch {
-            var interval = STATUS_CHECK_MS
+            resetBackoff()
+            lastScreenInteractive = isScreenInteractive()
             while (isActive && watching.isNotEmpty()) {
                 val requested = watching.toMap()
                 val watchdog = launch {
@@ -183,15 +231,37 @@ internal class RemoteWorkMonitor(
                 }
                 if (watching.isEmpty()) break
                 if (slow) publish()
-                interval = if (watching.values.any { it.active }) STATUS_CHECK_MS else (interval * 2).coerceAtMost(MAX_RETRY_MS)
-                delay(interval)
+                delay(advancePollInterval())
             }
         }
     }
 
     companion object {
-        private const val STATUS_CHECK_MS = 5_000L
-        private const val MAX_RETRY_MS = 60_000L
+        internal const val STATUS_CHECK_MS = 5_000L
+        internal const val BACKOFF_INITIAL_MS = 15_000L
+        internal const val MAX_RETRY_MS = 60_000L
+        internal const val SCREEN_OFF_MAX_MS = 120_000L
+
+        internal fun nextPollIntervalMs(
+            currentIntervalMs: Long,
+            hasActiveWork: Boolean,
+            screenInteractive: Boolean,
+            fcmActive: Boolean,
+            persistentKeepAlive: Boolean,
+        ): Long {
+            val maxCap = if (!screenInteractive) SCREEN_OFF_MAX_MS else MAX_RETRY_MS
+            if (!hasActiveWork) {
+                val base = currentIntervalMs.coerceAtLeast(STATUS_CHECK_MS)
+                return (base * 2).coerceAtMost(maxCap)
+            }
+            val shouldBackoff = !screenInteractive || (fcmActive && !persistentKeepAlive)
+            if (!shouldBackoff) return STATUS_CHECK_MS
+            return if (currentIntervalMs < BACKOFF_INITIAL_MS) {
+                BACKOFF_INITIAL_MS
+            } else {
+                (currentIntervalMs * 2).coerceAtMost(maxCap)
+            }
+        }
 
         private fun JsonObject.text(name: String) = (get(name) as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
         private fun JsonObject.flag(name: String) = (get(name) as? JsonPrimitive)?.booleanOrNull
