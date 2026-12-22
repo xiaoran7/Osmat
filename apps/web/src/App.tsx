@@ -12,6 +12,7 @@ import { OsmatWelcome } from './components/OsmatWelcome';
 import { LocalIntegrationPromptDialog } from './components/LocalIntegrationPromptDialog';
 import { ProductToastViewport } from './components/ProductToastViewport';
 import { RemoteDesktopOverlayHost } from './components/RemoteDesktopOverlayHost';
+import { SettingsLoadingShell } from './components/SettingsLoadingShell';
 import {
   applyOsmatTheme,
   consumeTopOverlayBack,
@@ -76,27 +77,6 @@ const CheckpointsModal = lazy(() =>
 const OsmatSettingsPage = lazy(() =>
   preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })),
 );
-
-function SettingsLoadingShell({ open }: { open: boolean }) {
-  if (!open) return null;
-  return (
-    <div className="settings-page" role="status" aria-busy="true" aria-label="Loading settings">
-      <header className="ht-settings-header">
-        <div className="ht-settings-header-inner">
-          <div className="osmat-skeleton-card" style={{ width: 120, height: 28, borderRadius: 10 }} />
-          <div className="osmat-skeleton-card" style={{ width: 180, height: 34, borderRadius: 999 }} />
-        </div>
-      </header>
-      <div className="ht-settings-scroll">
-        <div className="ht-settings-column">
-          <div className="osmat-skeleton-card" style={{ height: 78 }} />
-          <div className="osmat-skeleton-card" style={{ height: 220 }} />
-          <div className="osmat-skeleton-card" style={{ height: 180 }} />
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export function App() {
   const [initialStage] = useState(readPersistedStageState);
@@ -761,7 +741,7 @@ export function App() {
       </div>
 
       {settingsWarmed || store.settingsOpen ? (
-        <Suspense fallback={<SettingsLoadingShell open={store.settingsOpen} />}>
+        <Suspense fallback={<SettingsLoadingShell open={store.settingsOpen} isMobile={isMobile} />}>
           <OsmatSettingsPage
             open={store.settingsOpen}
             store={store}

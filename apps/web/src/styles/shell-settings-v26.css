@@ -501,6 +501,7 @@
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 20px calc(28px + var(--safe-right)) calc(44px + var(--safe-bottom)) 28px;
 }
 .settings-md-detail-inner {

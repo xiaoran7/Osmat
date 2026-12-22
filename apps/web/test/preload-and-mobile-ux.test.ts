@@ -9,12 +9,14 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
 import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
+import { DetailHelpToggletip } from '../src/components/DetailHelpTip';
 import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
 import { MagpieStage } from '../src/components/MagpieStage';
 import { ModelVendorIcon, resolveModelVendorIcon } from '../src/components/ModelVendorIcon';
 import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
 import { SegmentedControl } from '../src/components/Primitives';
 import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
+import { SettingsLoadingShell } from '../src/components/SettingsLoadingShell';
 import { SettingsNotificationsPanel } from '../src/components/SettingsNotificationsPanel';
 import { I18nProvider } from '../src/i18n/messages';
 import {
@@ -516,5 +518,38 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     const monoHtml = renderToStaticMarkup(createElement(ModelVendorIcon, { modelId: 'openai/gpt-5.4', size: 15 }));
     expect(monoHtml).toContain('is-mono');
     expect(monoHtml).toContain('./icons/models/openai.svg');
+  });
+
+  it('renders DetailHelpToggletip with toggle popover action and aligns SettingsLoadingShell two-column geometry', () => {
+    const tipHtml = renderToStaticMarkup(
+      createElement(DetailHelpToggletip, {
+        title: '自动压缩时机',
+        detail: '上下文达到阈值后自动压缩旧对话',
+        isEn: false,
+      }),
+    );
+    expect(tipHtml.toLowerCase()).toContain('popovertargetaction="toggle"');
+    expect(tipHtml).toContain('aria-expanded="false"');
+    expect(tipHtml).toContain('role="tooltip"');
+    expect(tipHtml).toContain('查看“自动压缩时机”完整说明');
+
+    expect(renderToStaticMarkup(createElement(SettingsLoadingShell, { open: false, isMobile: false }))).toBe('');
+
+    const desktopShellHtml = renderToStaticMarkup(
+      createElement(SettingsLoadingShell, { open: true, isMobile: false }),
+    );
+    expect(desktopShellHtml).toContain('class="settings-md-body"');
+    expect(desktopShellHtml).toContain('class="settings-md-nav"');
+    expect(desktopShellHtml).toContain('class="settings-md-detail"');
+    expect(desktopShellHtml).toContain('class="settings-md-detail-inner"');
+    expect(desktopShellHtml).not.toContain('ht-settings-column');
+
+    const mobileShellHtml = renderToStaticMarkup(
+      createElement(SettingsLoadingShell, { open: true, isMobile: true }),
+    );
+    expect(mobileShellHtml).toContain('class="settings-md-body"');
+    expect(mobileShellHtml).not.toContain('class="settings-md-nav"');
+    expect(mobileShellHtml).toContain('class="settings-md-detail"');
+    expect(mobileShellHtml).toContain('class="settings-md-detail-inner"');
   });
 });

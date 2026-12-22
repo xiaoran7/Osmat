@@ -273,7 +273,7 @@ describe('Osmat v2.7.7 UX Feedback & Latest-First Sync Regressions', () => {
 
     expect(navHtml).not.toContain('class="ht-row-detail"');
     expect(navHtml).toContain('ht-detail-help-trigger');
-    expect(navHtml).toMatch(/popovertargetaction="show"/i);
+    expect(navHtml).toMatch(/popovertargetaction="toggle"/i);
     expect(navHtml).toContain('popover="hint"');
     expect(navHtml).toContain('role="tooltip"');
     expect(navHtml).toContain('aria-expanded="false"');
