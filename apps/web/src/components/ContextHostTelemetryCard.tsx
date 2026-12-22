@@ -80,6 +80,12 @@ function shortCpuLabel(model: string, cores: number, isEn: boolean): string {
   return clean.length > 26 ? `${clean.slice(0, 26).trim()}… · ${coreText}` : `${clean} · ${coreText}`;
 }
 
+function shortRunnerDisambiguator(runnerId?: string): string | undefined {
+  const clean = (runnerId ?? '').trim();
+  if (!clean) return undefined;
+  return clean.length > 6 ? clean.slice(-6) : clean;
+}
+
 export function buildHostTelemetryTargets(params: {
   canQueryLocalHost: boolean;
   isEn: boolean;
@@ -90,12 +96,10 @@ export function buildHostTelemetryTargets(params: {
 }): ActiveDeviceDetailTarget[] {
   const { canQueryLocalHost, isEn, localHostname, localRunnerId, runners, sessions } = params;
   const list: ActiveDeviceDetailTarget[] = [];
-  const normLocal = (localHostname ?? '').trim().toLowerCase();
   const cleanLocalRunnerId = (localRunnerId ?? '').trim();
   const matchedLocalRunner = canQueryLocalHost
     ? runners.find((r) => r.localDirect === true) ??
       (cleanLocalRunnerId ? runners.find((r) => r.id === cleanLocalRunnerId) : null) ??
-      (normLocal ? runners.find((r) => (r.deviceName || '').trim().toLowerCase() === normLocal) : null) ??
       null
     : null;
 
@@ -104,7 +108,7 @@ export function buildHostTelemetryTargets(params: {
       ? sessions.filter(
           (session) => session.runnerId === matchedLocalRunner.id && isRemoteSessionRunning(session),
         ).length
-      : sessions.filter(isRemoteSessionRunning).length;
+      : 0;
     if (matchedLocalRunner) {
       list.push({
         deviceKey: matchedLocalRunner.id,
@@ -137,6 +141,21 @@ export function buildHostTelemetryTargets(params: {
       online: r.online,
       runningTaskCount: runningCount,
     });
+  }
+
+  const nameCounts = new Map<string, number>();
+  for (const item of list) {
+    const norm = item.deviceName.trim().toLowerCase();
+    if (!norm) continue;
+    nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
+  }
+  for (const item of list) {
+    const norm = item.deviceName.trim().toLowerCase();
+    if ((nameCounts.get(norm) ?? 0) > 1) {
+      item.disambiguator = item.isLocalHost
+        ? (isEn ? 'Local' : '本机')
+        : shortRunnerDisambiguator(item.runnerId ?? item.deviceKey);
+    }
   }
   return list;
 }
@@ -199,6 +218,8 @@ export function ContextHostTelemetryCard({
   }, [activeRunnerId]);
 
   const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const lastTargetKeyRef = useRef<string>('');
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
@@ -207,6 +228,8 @@ export function ContextHostTelemetryCard({
   useEffect(() => {
     return () => {
       seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
@@ -242,18 +265,28 @@ export function ContextHostTelemetryCard({
 
   const loadSnapshot = useCallback(
     async (force: boolean) => {
+      abortRef.current?.abort();
+      abortRef.current = null;
       if (!effectiveTarget) {
+        lastTargetKeyRef.current = '';
         setSnapshot(null);
         setErrorMsg('');
+        setLoading(false);
         return;
       }
       const seq = ++seqRef.current;
-      const isStale = () => seqRef.current !== seq;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStale = () => seqRef.current !== seq || controller.signal.aborted;
+      if (lastTargetKeyRef.current !== effectiveTarget.deviceKey) {
+        lastTargetKeyRef.current = effectiveTarget.deviceKey;
+        setSnapshot(null);
+      }
       setLoading(true);
       setErrorMsg('');
       try {
         if (effectiveTarget.isLocalHost) {
-          const res = await fetchLocalDesktopSystemStatus(force);
+          const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (isStale()) return;
           if (res.ok && res.snapshot) {
             setSnapshot(res.snapshot);
@@ -267,39 +300,39 @@ export function ContextHostTelemetryCard({
           return;
         }
         if (effectiveTarget.runnerId) {
-          const res = await fetchRemoteRunnerSystemStatus(effectiveTarget.runnerId, force);
+          const res = await fetchRemoteRunnerSystemStatus(effectiveTarget.runnerId, force, controller.signal);
           if (isStale()) return;
           if (res.ok && res.snapshot) {
             setSnapshot(res.snapshot);
             return;
           }
-          if (canQueryLocalHost) {
-            const localProbe = await fetchLocalDesktopSystemStatus(force);
-            if (isStale()) return;
-            if (localProbe.ok && localProbe.snapshot?.hostname?.trim()) {
-              setLocalHostname(localProbe.snapshot.hostname.trim());
-            }
-            if (
-              localProbe.ok &&
-              localProbe.snapshot &&
-              localProbe.snapshot.hostname.toLowerCase() === effectiveTarget.deviceName.trim().toLowerCase()
-            ) {
-              setSnapshot(localProbe.snapshot);
-              return;
-            }
-          }
           setSnapshot(null);
-          setErrorMsg(res.error || (isEn ? 'Telemetry unavailable on this runner' : '该工作站暂未上报实时硬件状态'));
+          setErrorMsg(
+            res.error ||
+              (!effectiveTarget.online
+                ? (isEn
+                    ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
+                    : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试')
+                : (isEn ? 'Telemetry unavailable on this runner' : '该工作站暂未上报实时硬件状态')),
+          );
         }
       } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
         if (!isStale()) setLoading(false);
       }
     },
-    [canQueryLocalHost, effectiveTarget, isEn],
+    [effectiveTarget, isEn],
   );
 
   useEffect(() => {
     void loadSnapshot(false);
+    return () => {
+      seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [loadSnapshot]);
 
   const handleLaunchRemoteDesktop = () => {
@@ -373,15 +406,21 @@ export function ContextHostTelemetryCard({
         <div className="ctx-host-switcher" role="group" aria-label={isEn ? 'Select computer' : '选择电脑'}>
           {targets.map((item) => {
             const active = effectiveTarget?.deviceKey === item.deviceKey;
+            const fullTitle = item.disambiguator ? `${item.deviceName} (${item.disambiguator})` : item.deviceName;
             return (
               <button
                 key={item.deviceKey}
                 type="button"
                 className={`ctx-host-chip${active ? ' active' : ''}`}
+                aria-pressed={active}
+                title={fullTitle}
                 onClick={() => setSelectedKey(item.deviceKey)}
               >
                 <span className={`remote-status-dot ${item.online ? 'online' : ''}`} />
                 <span className="ctx-host-chip-label">{item.deviceName}</span>
+                {item.disambiguator ? (
+                  <span className={`ctx-host-chip-suffix${item.isLocalHost ? '' : ' mono'}`}>{item.disambiguator}</span>
+                ) : null}
               </button>
             );
           })}
@@ -412,9 +451,16 @@ export function ContextHostTelemetryCard({
           <div className="ctx-host-head">
             <div className="ctx-host-identity">
               <span className={`remote-status-dot ${effectiveTarget.online ? 'online' : ''}`} />
-              <strong className="ctx-host-name" title={displayName}>{displayName}</strong>
+              <strong
+                className="ctx-host-name"
+                title={effectiveTarget.disambiguator ? `${displayName} (${effectiveTarget.disambiguator})` : displayName}
+              >
+                {displayName}
+              </strong>
               {effectiveTarget.isLocalHost ? (
                 <span className="ctx-host-tag">{isEn ? 'Local' : '本机'}</span>
+              ) : effectiveTarget.disambiguator ? (
+                <span className="ctx-host-tag mono">{effectiveTarget.disambiguator}</span>
               ) : null}
             </div>
             <div className="ctx-host-badges">
@@ -488,9 +534,25 @@ export function ContextHostTelemetryCard({
               <div className="osmat-skeleton-card" style={{ height: 28 }} />
             </div>
           ) : (
-            <p className="ctx-section-caption">
-              {errorMsg || (isEn ? 'Click refresh to read live hardware metrics.' : '点击刷新即可读取电脑实时 CPU / 内存 / 磁盘信息。')}
-            </p>
+            <div className="ctx-host-error" role={errorMsg || !effectiveTarget.online ? 'alert' : undefined}>
+              <p className="ctx-section-caption ctx-host-error-msg">
+                {errorMsg ||
+                  (!effectiveTarget.online
+                    ? (isEn
+                        ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
+                        : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试。')
+                    : (isEn ? 'Click retry to read live hardware metrics.' : '点击重试即可读取电脑实时 CPU / 内存 / 磁盘信息。'))}
+              </p>
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle ctx-host-retry-btn"
+                disabled={loading}
+                onClick={() => void loadSnapshot(true)}
+              >
+                <IconRefresh size={12} />
+                <span>{isEn ? 'Retry' : '重试'}</span>
+              </button>
+            </div>
           )}
 
           <div className="ctx-host-actions">

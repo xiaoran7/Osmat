@@ -12,6 +12,7 @@ export interface FetchDeviceTelemetryResult {
   ok: boolean;
   snapshot: DeviceSystemSnapshot | null;
   unsupported?: boolean;
+  aborted?: boolean;
   error?: string;
 }
 
@@ -275,10 +276,15 @@ export async function writeRunnerDesktopClipboard(
   return { ok: true, status: res.status, data: { written: Boolean(res.data?.written ?? true) } };
 }
 
-export async function fetchLocalDesktopSystemStatus(force = false): Promise<FetchDeviceTelemetryResult> {
+export async function fetchLocalDesktopSystemStatus(
+  force = false,
+  signal?: AbortSignal,
+): Promise<FetchDeviceTelemetryResult> {
   try {
     const url = resolveHubApiUrl(`/v1/desktop/system-status${force ? '?force=1' : ''}`);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const deadline = AbortSignal.timeout(15_000);
+    const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: reqSignal }));
     const data = (await res.json().catch(() => null)) as DeviceSystemSnapshot | { ok?: boolean; error?: string; message?: string } | null;
     if (res.ok && data && 'cpu' in data && data.ok) {
       return { ok: true, snapshot: data };
@@ -290,6 +296,9 @@ export async function fetchLocalDesktopSystemStatus(force = false): Promise<Fetc
       error: (data && 'message' in data && data.message) || `无法读取本机状态 (HTTP ${res.status})`,
     };
   } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return { ok: false, snapshot: null, aborted: true, error: 'aborted' };
+    }
     return {
       ok: false,
       snapshot: null,
@@ -301,11 +310,14 @@ export async function fetchLocalDesktopSystemStatus(force = false): Promise<Fetc
 export async function fetchRemoteRunnerSystemStatus(
   runnerId: string,
   force = false,
+  signal?: AbortSignal,
 ): Promise<FetchDeviceTelemetryResult> {
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/system${force ? '?force=1' : ''}`;
     const url = resolveHubApiUrl(path);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const deadline = AbortSignal.timeout(15_000);
+    const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: reqSignal }));
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.ok && raw) {
       const candidate = (raw.system ?? raw) as DeviceSystemSnapshot;
@@ -329,6 +341,9 @@ export async function fetchRemoteRunnerSystemStatus(
         : (typeof raw?.message === 'string' ? raw.message : errCode || `查询失败 (HTTP ${res.status})`),
     };
   } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return { ok: false, snapshot: null, aborted: true, error: 'aborted' };
+    }
     return {
       ok: false,
       snapshot: null,

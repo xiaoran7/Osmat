@@ -75,6 +75,7 @@ export function DeviceDetailSheet({
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
@@ -82,19 +83,28 @@ export function DeviceDetailSheet({
   useEffect(() => {
     return () => {
       loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
   const loadTelemetry = useCallback(
     async (force: boolean) => {
-      if (!target) return;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (!target) {
+        setLoading(false);
+        return;
+      }
       const reqSeq = ++loadSeqRef.current;
-      const isStale = () => loadSeqRef.current !== reqSeq;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStale = () => loadSeqRef.current !== reqSeq || controller.signal.aborted;
       setLoading(true);
       setErrorMsg('');
       try {
         if (target.isLocalHost) {
-          const localRes = await fetchLocalDesktopSystemStatus(force);
+          const localRes = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (isStale()) return;
           if (localRes.ok && localRes.snapshot) {
             setSnapshot(localRes.snapshot);
@@ -105,31 +115,26 @@ export function DeviceDetailSheet({
           return;
         }
         if (target.runnerId) {
-          const remoteRes = await fetchRemoteRunnerSystemStatus(target.runnerId, force);
+          const remoteRes = await fetchRemoteRunnerSystemStatus(target.runnerId, force, controller.signal);
           if (isStale()) return;
           if (remoteRes.ok && remoteRes.snapshot) {
             setSnapshot(remoteRes.snapshot);
             return;
           }
-          const isAndroidWebView =
-            typeof window !== 'undefined' &&
-            Boolean((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge);
-          if (!isAndroidWebView) {
-            const localProbe = await fetchLocalDesktopSystemStatus(force);
-            if (isStale()) return;
-            if (
-              localProbe.ok &&
-              localProbe.snapshot &&
-              localProbe.snapshot.hostname.toLowerCase() === target.deviceName.trim().toLowerCase()
-            ) {
-              setSnapshot(localProbe.snapshot);
-              return;
-            }
-          }
           setSnapshot(null);
-          setErrorMsg(remoteRes.error || (isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态'));
+          setErrorMsg(
+            remoteRes.error ||
+              (!target.online
+                ? (isEn
+                    ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
+                    : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试')
+                : (isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态')),
+          );
         }
       } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
         if (!isStale()) setLoading(false);
       }
     },
@@ -150,8 +155,16 @@ export function DeviceDetailSheet({
         }
       }
       void loadTelemetry(false);
+      return () => {
+        loadSeqRef.current += 1;
+        abortRef.current?.abort();
+        abortRef.current = null;
+      };
     } else {
       loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setLoading(false);
       if (dialog.open) dialog.close();
     }
   }, [target, loadTelemetry]);
@@ -246,7 +259,14 @@ export function DeviceDetailSheet({
                 <span className={`dev-detail-avatar-dot${target.online ? ' is-online' : ''}`} />
               </div>
               <div className="dev-detail-title-col">
-                <h2 id={titleId} className="dev-detail-title">{target.deviceName}</h2>
+                <div className="dev-detail-title-row">
+                  <h2 id={titleId} className="dev-detail-title">{target.deviceName}</h2>
+                  {target.isLocalHost ? (
+                    <span className="dev-detail-tag">{isEn ? 'Local' : '本机'}</span>
+                  ) : target.disambiguator ? (
+                    <span className="dev-detail-tag mono">{target.disambiguator}</span>
+                  ) : null}
+                </div>
                 <div className="dev-detail-sub">{osSubtitle}</div>
                 <div className="dev-detail-meta-row">
                   <span>{activityLabel}</span>
@@ -391,14 +411,42 @@ export function DeviceDetailSheet({
                 </div>
               </>
             ) : (
-              <div className="dev-metric-card" style={{ gap: 8 }}>
+              <div
+                className="dev-metric-card"
+                style={{ gap: 8 }}
+                role={errorMsg || !target.online ? 'alert' : undefined}
+              >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 500 }}>
                   <IconAlertFence size={15} />
-                  <span>{isEn ? 'Hardware telemetry not reported yet' : '暂未获取到实时硬件指标'}</span>
+                  <span>
+                    {!target.online
+                      ? (isEn ? 'Workstation is offline' : '工作站当前离线')
+                      : errorMsg
+                        ? (isEn ? 'Failed to read hardware telemetry' : '读取硬件状态失败')
+                        : (isEn ? 'Hardware telemetry unavailable' : '暂未获取到实时硬件指标')}
+                  </span>
                 </div>
                 <span className="muted-text" style={{ fontSize: 12.5, lineHeight: 1.55, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                  {errorMsg || (isEn ? 'Workstation is online; upgrade osmat-runner to display live CPU / RAM / Disk.' : '工作站在线，升级本机 osmat-runner 后即可实时展示 CPU / 内存 / 磁盘。')}
+                  {errorMsg ||
+                    (!target.online
+                      ? (isEn
+                          ? 'Confirm Osmat is running on the remote PC, then retry.'
+                          : '请确认远端电脑已运行 Osmat 后手动重试。')
+                      : (isEn
+                          ? 'Telemetry has not been reported yet. Retry after confirming osmat-runner is up to date.'
+                          : '工作站暂未上报实时硬件指标，请确认 osmat-runner 已就绪后重试。'))}
                 </span>
+                <div style={{ display: 'flex', justifyContent: 'flex-start', paddingTop: 2 }}>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-subtle"
+                    disabled={loading}
+                    onClick={() => void loadTelemetry(true)}
+                  >
+                    <IconRefresh size={13} className={loading ? 'is-spinning' : undefined} />
+                    <span>{isEn ? 'Retry' : '重试'}</span>
+                  </button>
+                </div>
               </div>
             )}
           </section>

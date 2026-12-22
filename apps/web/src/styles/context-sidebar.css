@@ -402,6 +402,16 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
   background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600;
 }
 .ctx-host-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
+.ctx-host-chip-suffix {
+  flex-shrink: 0; font-size: 10.5px; font-weight: 500;
+  padding: 0 5px; border-radius: 999px;
+  background: color-mix(in oklab, var(--remote-ink) 8%, transparent);
+  color: var(--remote-secondary);
+}
+.ctx-host-chip.active .ctx-host-chip-suffix {
+  background: color-mix(in oklab, var(--cds-clay) 18%, transparent);
+  color: var(--cds-clay-ink);
+}
 
 .ctx-host-card {
   padding: 11px 12px; border-radius: 14px; border: 1px solid var(--remote-line);
@@ -467,6 +477,13 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
 .ctx-host-bar-fill.tone-danger { background: var(--remote-red); }
 
 .ctx-host-skeleton { display: flex; flex-direction: column; gap: 7px; }
+.ctx-host-error {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--remote-line); background: var(--well-bg, var(--cds-surface-0));
+}
+.ctx-host-error-msg { margin: 0; flex: 1 1 auto; min-width: 0; color: var(--remote-secondary); }
+.ctx-host-retry-btn { flex-shrink: 0; }
 .ctx-host-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding-top: 2px; }
 .ctx-host-actions .btn { white-space: nowrap; }
 .ctx-host-rd-btn { flex: 1 1 auto; justify-content: center; }

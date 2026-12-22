@@ -119,6 +119,13 @@
   min-width: 0;
 }
 
+.dev-detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .dev-detail-title {
   margin: 0;
   font-size: 20px;
@@ -128,6 +135,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dev-detail-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
 }
 
 .dev-detail-sub {
