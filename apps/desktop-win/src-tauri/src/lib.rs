@@ -40,17 +40,33 @@ use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
-    install_window_shell_hooks_raw, is_dark_theme_enabled, set_caption_hit_rects,
-    set_theme_preference_only, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    init_theme_preference, initial_window_bg_rgba, install_window_shell_hooks_raw,
+    is_dark_theme_enabled, set_and_persist_theme_preference, set_caption_hit_rects,
+    set_window_dark_theme_raw, set_zoom_factor, CssRect,
 };
+
+const FALLBACK_UNCLOAK_TIMEOUT_MS: u64 = 1200;
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY_ENABLED: AtomicBool = AtomicBool::new(true);
 static UNCLOAKED_READY: AtomicBool = AtomicBool::new(false);
+static PENDING_ACTIVATE_FOCUS: AtomicBool = AtomicBool::new(false);
 static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
 static FIRST_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECOVERY_RETRIES_USED: AtomicU32 = AtomicU32::new(0);
+
+fn reset_pending_activate_focus(activate_focus: bool) {
+    PENDING_ACTIVATE_FOCUS.store(activate_focus, Ordering::SeqCst);
+}
+
+fn merge_pending_activate_focus(activate_focus: bool) {
+    PENDING_ACTIVATE_FOCUS.fetch_or(activate_focus, Ordering::SeqCst);
+}
+
+fn take_pending_activate_focus() -> bool {
+    PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
+}
 
 fn window_create_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -147,18 +163,21 @@ fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
 
 pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Result<bool, String> {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = init_theme_preference();
     if app.get_webview_window("main").is_some() {
+        if !UNCLOAKED_READY.load(Ordering::SeqCst) {
+            merge_pending_activate_focus(activate_focus);
+            return Ok(true);
+        }
         let _ = uncloak_and_reveal_main(app, activate_focus);
         return Ok(true);
     }
 
     let gen = WINDOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
-    let initial_bg = if is_dark_theme_enabled() {
-        Color(15, 17, 16, 255)
-    } else {
-        Color(247, 250, 248, 255)
-    };
+    reset_pending_activate_focus(activate_focus);
+    let (bg_r, bg_g, bg_b, bg_a) = initial_window_bg_rgba(is_dark_theme_enabled());
+    let initial_bg = Color(bg_r, bg_g, bg_b, bg_a);
     let build_once = || {
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("Osmat")
@@ -221,15 +240,17 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     };
 
     if UNCLOAKED_READY.load(Ordering::SeqCst) {
-        let _ = uncloak_and_reveal_main(app, activate_focus);
+        let should_focus = take_pending_activate_focus() || activate_focus;
+        let _ = uncloak_and_reveal_main(app, should_focus);
     }
 
     let fallback_handle = app.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(240));
+        thread::sleep(Duration::from_millis(FALLBACK_UNCLOAK_TIMEOUT_MS));
         let _g = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
         if WINDOW_GEN.load(Ordering::SeqCst) == gen && !UNCLOAKED_READY.load(Ordering::SeqCst) {
-            let _ = uncloak_and_reveal_main(&fallback_handle, activate_focus);
+            let should_focus = take_pending_activate_focus();
+            let _ = uncloak_and_reveal_main(&fallback_handle, should_focus);
         }
     });
 
@@ -240,6 +261,7 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
     WINDOW_GEN.fetch_add(1, Ordering::SeqCst);
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
+    reset_pending_activate_focus(false);
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         win.destroy().is_ok()
@@ -254,7 +276,8 @@ async fn osmat_first_frame_ready(app: AppHandle, seq: Option<u64>) -> Result<u64
         let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
         let next = seq.unwrap_or_else(|| FIRST_FRAME_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         FIRST_FRAME_SEQ.store(next, Ordering::SeqCst);
-        let _ = uncloak_and_reveal_main(&app, false);
+        let activate_focus = take_pending_activate_focus();
+        let _ = uncloak_and_reveal_main(&app, activate_focus);
         next
     })
     .await
@@ -281,7 +304,7 @@ fn osmat_update_caption_rects(bar_height: f64, interactive_rects: Vec<CssRect>) 
 
 #[tauri::command]
 fn osmat_set_window_theme(app: AppHandle, dark: bool) -> bool {
-    set_theme_preference_only(dark);
+    let _ = set_and_persist_theme_preference(dark);
     if app.get_webview_window("main").is_some() {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -535,6 +558,7 @@ fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
 
 pub fn run_desktop_host() {
     let _ = init_per_monitor_dpi_v2();
+    let _ = init_theme_preference();
     let opts = parse_launch_options();
     let is_self_test = opts.self_test_out.is_some() || opts.self_test_stdout;
 
@@ -712,5 +736,36 @@ mod tests {
         assert!(non_bmp.is_file(), "Non-bmp file must not be deleted");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_activate_focus_consumes_once_and_merges_with_logical_or() {
+        reset_pending_activate_focus(true);
+        assert!(take_pending_activate_focus());
+        assert!(!take_pending_activate_focus());
+
+        // Background open followed by foreground wake while still cloaked preserves focus.
+        reset_pending_activate_focus(false);
+        merge_pending_activate_focus(true);
+        merge_pending_activate_focus(false);
+        assert!(take_pending_activate_focus());
+        assert!(!take_pending_activate_focus());
+
+        // Self-test unfocused open stays unfocused.
+        reset_pending_activate_focus(false);
+        assert!(!take_pending_activate_focus());
+
+        assert_eq!(FALLBACK_UNCLOAK_TIMEOUT_MS, 1200);
+        assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500);
+    }
+
+    #[test]
+    fn initial_bg_color_matches_win32_shell_theme_palette() {
+        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
+        let light = Color(lr, lg, lb, la);
+        assert_eq!((light.0, light.1, light.2, light.3), (247, 249, 252, 255));
+        let (dr, dg, db, da) = initial_window_bg_rgba(true);
+        let dark = Color(dr, dg, db, da);
+        assert_eq!((dark.0, dark.1, dark.2, dark.3), (14, 18, 27, 255));
     }
 }

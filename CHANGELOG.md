@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 Windows 桌面宿主统一 WebView2 初始底色与 Win32 擦除画刷色值（`#f7f9fc` / `#0e121b`），将深浅色偏好原子持久化至本地数据目录 `window-theme.json` 并在首次建窗前回退读取系统 `AppsUseLightTheme` 注册表项；将首帧兜底解遮罩延时从 240 ms 延至 1200 ms，并通过一次性 `PENDING_ACTIVATE_FOCUS` 标志保留冷启动与托盘恢复时的窗口焦点激活。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
