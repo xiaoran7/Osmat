@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 Android 端 Magpie `:3425` 插件拆分纯 Kotlin 归一化辅助类 `MagpiePayloadNormalizer.kt` 并与 Node 服务端对齐：代理路由（除 `/config` 与 `/probe`）及 `dashboard()` 强制校验插件启用开关（关闭时返回 `403 MAGPIE_PLUGIN_DISABLED` 且零上游请求），`/mcp/tools` 与 `/mcp/call` 强制校验 `enabledMcpServers` 白名单（未启用返回 `403 MAGPIE_MCP_SERVER_NOT_ENABLED`）；`SecureConfigStore` 为 Magpie 配置读写加锁，按有效源站判定变更并在写入新 `baseUrl` 前先清理 `apiKey`、`cfClientSecret` 与 `cfClientId`；`/limit`、`/usage` 与 `/dashboard` 归一化为驼峰字段及 `24h`/`7d` 按模型/供应商/账号汇总，`callMcpTool` 将 `result.isError == true` 转为 `502` 错误，响应体超过 `512 KiB` 返回 `502 MAGPIE_PAYLOAD_TOO_LARGE`；`fanoutPool` 扩至 10 线程并行拉取，并新增 8 秒 TTL 单飞合并缓存（`refresh=1` 旁路，`/config` 写入与 `/quotas/refresh` 自动失效）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
