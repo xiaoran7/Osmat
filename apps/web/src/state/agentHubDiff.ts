@@ -87,7 +87,7 @@ export interface AgentHubGlobalStore {
   sendOptimisticPrompt: (text: string, acquireOrOpts?: boolean | SendRemotePromptOptions) => Promise<boolean>;
   retryOptimisticPrompt: (optimisticId: string) => Promise<boolean>;
   dismissOptimisticPrompt: (optimisticId: string) => void;
-  resolveApproval: (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string) => Promise<'confirmed' | 'pending' | false>;
+  resolveApproval: (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string) => Promise<'confirmed' | 'pending' | 'already_resolved' | false>;
   answerQuestion: (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => Promise<boolean>;
   delegateOsmatToRunner: (
     runner: RemoteRunnerInfo,

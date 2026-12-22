@@ -6,7 +6,7 @@ const APPROVAL_SETTLE_MS = 450;
 
 export function approvalKey(approval: GlobalRemoteApproval | PendingRuntimeApproval) {
   return 'runnerId' in approval
-    ? JSON.stringify([approval.runnerId, approval.hostGeneration, approval.hubSessionId, approval.turnId, approval.approvalId])
+    ? JSON.stringify([approval.runnerId, approval.hubSessionId, approval.approvalId])
     : JSON.stringify([approval.runId, approval.id]);
 }
 

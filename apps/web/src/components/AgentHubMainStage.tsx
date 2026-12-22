@@ -497,7 +497,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       <div className="remote-composer-dock ah-composer-dock">
         <div className="ah-interventions">
           {activePendingApprovals.map(approval => (
-            <AgentHubApprovalCard key={`${approval.hostGeneration}:${approval.turnId}:${approval.approvalId}`}
+            <AgentHubApprovalCard key={`${session.runnerId}:${approval.hubSessionId}:${approval.approvalId}`}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} />
           ))}
 

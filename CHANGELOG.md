@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复远端审批卡片四项本地状态问题：`AgentHubApprovalCard` 增加同步提交锁避免快速连点覆盖提交态报错；重试进入 `pending` 后优先覆盖历史 `failed` 态并启动 3 秒对账轮询与 15 秒超时；`resolveApproval` 遇到 `approval_not_pending` 返回 `already_resolved`、改用轻触反馈并弹出中性提示清理陈旧卡片；审批可见性与卡片键收敛为 `(runnerId, hubSessionId, approvalId)`，消除 `turnId`/`hostGeneration` 迟到导致的 450 ms 隐藏闪烁与重挂，同时保留过期轮次/代次即时隐藏检查。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

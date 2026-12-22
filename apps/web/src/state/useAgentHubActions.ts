@@ -610,7 +610,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   );
 
   const resolveApproval = useCallback(
-    async (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string): Promise<'confirmed' | 'pending' | false> => {
+    async (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string): Promise<'confirmed' | 'pending' | 'already_resolved' | false> => {
       const rid = runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
       const hostGen = runner?.hostGeneration || approval.hostGeneration;
@@ -636,18 +636,26 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         }, 500);
         if (res.ok || res.errorCode === 'approval_not_pending' || res.errorCode === 'command_outcome_unknown') {
           succeeded = true;
-          if (res.errorCode !== 'approval_not_pending' && res.data?.receipt?.status !== 'accepted') {
-            triggerTactileFeedback('tick');
-            return 'pending';
-          }
-          triggerTactileFeedback(approved ? 'confirm' : 'light');
-          setGlobalApprovals((prev) => {
+          const removeApproval = () => setGlobalApprovals((prev) => {
             const current = prev[approval.approvalId];
-            if (current?.runnerId !== rid || current.hubSessionId !== approval.hubSessionId || current.turnId !== approval.turnId) return prev;
+            if (current?.runnerId !== rid || current.hubSessionId !== approval.hubSessionId ||
+              (current.turnId && approval.turnId && current.turnId !== approval.turnId)) return prev;
             const copy = { ...prev };
             delete copy[approval.approvalId];
             return copy;
           });
+          if (res.errorCode === 'approval_not_pending') {
+            triggerTactileFeedback('light');
+            removeApproval();
+            onToastRef.current('该审批已在其他端处理或已失效');
+            return 'already_resolved';
+          }
+          if (res.data?.receipt?.status !== 'accepted') {
+            triggerTactileFeedback('tick');
+            return 'pending';
+          }
+          triggerTactileFeedback(approved ? 'confirm' : 'light');
+          removeApproval();
           return 'confirmed';
         }
         triggerTactileFeedback('reject');
@@ -658,7 +666,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         endCmdBusy();
       }
     },
-    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
+    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalApprovals, timersRef],
   );
 
   const answerQuestion = useCallback(
