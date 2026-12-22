@@ -182,24 +182,15 @@ class ShizukuStepExecutor(
             val modeLabel = if (displayId > 0) MODE_VIRTUAL_DISPLAY else MODE_MAIN_SCREEN
             val (screenW, screenH) = backend.displaySize(displayId)
 
-            val initialScreen = cachedScreen
-                ?.takeIf { it.displayId == displayId && it.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) != true }
-                ?: captureParsedTree(displayId, modeLabel, screenW, screenH).also { cachedScreen = it }
-            val preFence = evaluateFence(initialScreen)
-            if (preFence.blocked) {
-                cachedScreen = null
-                return@withLock fenceBlockedJson(preFence)
-            }
-            if (displayId == 0 && initialScreen.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) == true) {
-                cachedScreen = null
-                return@withLock errorJson(
-                    "UNVERIFIED_MAIN_DISPLAY_SURFACE",
-                    "Main display UI tree dump failed (${initialScreen.uiTreeNote}); refusing blind actuation.",
-                    recoverable = true,
-                )
+            val observedScreen = cachedScreen?.takeIf { it.displayId == displayId }
+            var currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, screenW, screenH, "before batch")) {
+                is LiveScreenVerification.Blocked -> return@withLock verified.error
+                is LiveScreenVerification.Verified -> verified.screen
             }
 
             var uiMutatedInBatch = false
+            var needsLiveVerification = false
+            var pendingSettle = false
             val stepLogs = ArrayList<JsonObject>(actions.size)
 
             for ((idx, rawAction) in actions.withIndex()) {
@@ -212,24 +203,21 @@ class ShizukuStepExecutor(
                 val actionLine = rawAction.trim()
                 if (actionLine.isEmpty()) continue
 
-                if (uiMutatedInBatch && !actionLine.lowercase(Locale.ROOT).startsWith("wait ")) {
-                    if (settleDelayMs > 0) delay(settleDelayMs)
-                    val midScreen = captureParsedTree(displayId, modeLabel, screenW, screenH)
-                    cachedScreen = midScreen
-                    val midFence = evaluateFence(midScreen)
-                    if (midFence.blocked) {
-                        cachedScreen = null
-                        return@withLock fenceBlockedJson(midFence)
+                val isWaitAction = actionLine.lowercase(Locale.ROOT).startsWith("wait ")
+                if (needsLiveVerification && !isWaitAction) {
+                    if (pendingSettle && settleDelayMs > 0) delay(settleDelayMs)
+                    currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, screenW, screenH, "mid-batch")) {
+                        is LiveScreenVerification.Blocked -> return@withLock verified.error
+                        is LiveScreenVerification.Verified -> verified.screen
                     }
-                    if (displayId == 0 && midScreen.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) == true) {
-                        cachedScreen = null
-                        return@withLock errorJson(
-                            "UNVERIFIED_MAIN_DISPLAY_SURFACE",
-                            "Main display UI tree dump failed mid-batch (${midScreen.uiTreeNote}); refusing blind actuation.",
-                            recoverable = true,
-                        )
-                    }
+                    needsLiveVerification = false
+                    pendingSettle = false
                 }
+
+                val foregroundChangedFromObserved = observedScreen != null && (
+                    !currentScreen.packageName.equals(observedScreen.packageName, ignoreCase = true) ||
+                        !currentScreen.activity.equals(observedScreen.activity, ignoreCase = true)
+                    )
 
                 val stepErr = runSingleAction(
                     actionLine = actionLine,
@@ -238,11 +226,20 @@ class ShizukuStepExecutor(
                     modeLabel = modeLabel,
                     screenW = screenW,
                     screenH = screenH,
+                    currentScreen = currentScreen,
                     uiMutatedInBatch = uiMutatedInBatch,
+                    foregroundChangedFromObserved = foregroundChangedFromObserved,
                     stepLogs = stepLogs,
+                    onScreenRefreshed = { currentScreen = it },
+                    onWaited = {
+                        needsLiveVerification = true
+                        pendingSettle = false
+                    },
                     onMutated = {
                         cachedScreen = null
                         uiMutatedInBatch = true
+                        needsLiveVerification = true
+                        pendingSettle = true
                         controller.touchArmedActivity()
                     },
                 )
@@ -267,8 +264,12 @@ class ShizukuStepExecutor(
         modeLabel: String,
         screenW: Int,
         screenH: Int,
+        currentScreen: ShizukuUiTreeParser.ParsedUiScreen,
         uiMutatedInBatch: Boolean,
+        foregroundChangedFromObserved: Boolean,
         stepLogs: MutableList<JsonObject>,
+        onScreenRefreshed: (ShizukuUiTreeParser.ParsedUiScreen) -> Unit,
+        onWaited: () -> Unit,
         onMutated: () -> Unit,
     ): JsonObject? {
         val lower = actionLine.lowercase(Locale.ROOT)
@@ -277,6 +278,7 @@ class ShizukuStepExecutor(
                 val ms = actionLine.substring(5).trim().toLongOrNull()?.coerceIn(0L, 10_000L)
                     ?: return errorJson("INVALID_ACTION", "Invalid wait duration: $actionLine", recoverable = true)
                 delay(ms)
+                onWaited()
                 stepLogs.add(stepLogJson(stepIndex, actionLine, ok = true))
                 null
             }
@@ -285,19 +287,20 @@ class ShizukuStepExecutor(
                 val arg = actionLine.substring(4).trim()
                 when {
                     arg.startsWith("#") -> {
-                        if (uiMutatedInBatch) {
+                        if (uiMutatedInBatch || foregroundChangedFromObserved) {
                             return errorJson(
                                 "STALE_ELEMENT",
-                                "UI mutated earlier in this batch; call observeScreen before tapping $arg.",
+                                if (uiMutatedInBatch) {
+                                    "UI mutated earlier in this batch; call observeScreen before tapping $arg."
+                                } else {
+                                    "Foreground changed since last observeScreen; call observeScreen before tapping $arg."
+                                },
                                 recoverable = true,
                             )
                         }
                         val elId = arg.removePrefix("#").toIntOrNull()
                             ?: return errorJson("INVALID_ACTION", "Malformed element id: $arg", recoverable = true)
-                        val screen = cachedScreen ?: captureParsedTree(displayId, modeLabel, screenW, screenH).also { cachedScreen = it }
-                        val fence = evaluateFence(screen)
-                        if (fence.blocked) return fenceBlockedJson(fence)
-                        val el = screen.findById(elId)
+                        val el = currentScreen.findById(elId)
                             ?: return errorJson("NOT_FOUND", "Element #$elId not found on display #$displayId.", recoverable = true)
                         dispatchInput(displayId, listOf("tap", el.centerX.toString(), el.centerY.toString()), stepIndex, actionLine, stepLogs, onMutated, el.centerX, el.centerY)
                     }
@@ -305,12 +308,14 @@ class ShizukuStepExecutor(
                     (arg.startsWith("\"") && arg.endsWith("\"") && arg.length >= 2) ||
                         (arg.startsWith("'") && arg.endsWith("'") && arg.length >= 2) -> {
                         val label = arg.substring(1, arg.length - 1)
-                        val screen = cachedScreen ?: captureParsedTree(displayId, modeLabel, screenW, screenH).also { cachedScreen = it }
-                        val fence = evaluateFence(screen)
-                        if (fence.blocked) return fenceBlockedJson(fence)
-                        val el = screen.findByText(label)
-                            ?: captureParsedTree(displayId, modeLabel, screenW, screenH).also { cachedScreen = it }.findByText(label)
-                            ?: return errorJson("NOT_FOUND", "Element matching \"$label\" not found.", recoverable = true)
+                        val el = currentScreen.findByText(label) ?: run {
+                            val refreshed = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, screenW, screenH, "during text lookup")) {
+                                is LiveScreenVerification.Blocked -> return verified.error
+                                is LiveScreenVerification.Verified -> verified.screen
+                            }
+                            onScreenRefreshed(refreshed)
+                            refreshed.findByText(label)
+                        } ?: return errorJson("NOT_FOUND", "Element matching \"$label\" not found.", recoverable = true)
                         dispatchInput(displayId, listOf("tap", el.centerX.toString(), el.centerY.toString()), stepIndex, actionLine, stepLogs, onMutated, el.centerX, el.centerY)
                     }
 
@@ -601,6 +606,38 @@ class ShizukuStepExecutor(
             return errorJson("SHIZUKU_PERMISSION_NEEDED", "Shizuku permission has not been granted.", recoverable = true)
         }
         return null
+    }
+
+    private sealed interface LiveScreenVerification {
+        data class Verified(val screen: ShizukuUiTreeParser.ParsedUiScreen) : LiveScreenVerification
+        data class Blocked(val error: JsonObject) : LiveScreenVerification
+    }
+
+    private suspend fun captureAndVerifyLiveScreen(
+        displayId: Int,
+        modeLabel: String,
+        screenW: Int,
+        screenH: Int,
+        stage: String,
+    ): LiveScreenVerification {
+        val screen = captureParsedTree(displayId, modeLabel, screenW, screenH)
+        val fence = evaluateFence(screen)
+        if (fence.blocked) {
+            cachedScreen = null
+            return LiveScreenVerification.Blocked(fenceBlockedJson(fence))
+        }
+        if (displayId == 0 && screen.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) == true) {
+            cachedScreen = null
+            return LiveScreenVerification.Blocked(
+                errorJson(
+                    "UNVERIFIED_MAIN_DISPLAY_SURFACE",
+                    "Main display UI tree dump failed $stage (${screen.uiTreeNote}); refusing blind actuation.",
+                    recoverable = true,
+                ),
+            )
+        }
+        cachedScreen = screen
+        return LiveScreenVerification.Verified(screen)
     }
 
     private fun evaluateFence(screen: ShizukuUiTreeParser.ParsedUiScreen): CashierHardFence.FenceVerdict {
