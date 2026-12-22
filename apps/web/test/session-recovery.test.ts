@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { followContentStream } from '@xiaoran7/agenthub-remote-core/transport';
 import { buildAgentHubSidebarModel, enrichSessionsWithRunners, sanitizeSessionTitle, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { clearPromptImages, rememberSentImages } from '../src/state/remotePromptImages';
@@ -8,7 +9,8 @@ import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/l
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
-import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
+import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles, reviveRemoteStreams } from '../src/lib/agenthubRemoteClient';
+import { createAgentHubWakeController } from '../src/state/agentHubWake';
 import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { readFileAsRemoteAttachment } from '../src/components/AgentHubComposer';
 import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
@@ -613,5 +615,158 @@ describe('Remote session recovery', () => {
       payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } },
     }));
     expect(foldRemoteEvents(events, 'hub').items.at(-1)).toMatchObject({ text: '完成', durationMs: 12500 });
+  });
+});
+
+describe('AgentHub foreground and online wake recovery', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function createHalfOpenStreamHarness() {
+    const enc = new TextEncoder();
+    const receivedIds: number[] = [];
+    let fetchCount = 0;
+    let abortedFetchCount = 0;
+    let activeFetches = 0;
+    let connectedListeners = 0;
+
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const attempt = ++fetchCount;
+      activeFetches += 1;
+      let closed = false;
+      const finish = (aborted: boolean) => {
+        if (closed) return;
+        closed = true;
+        activeFetches -= 1;
+        if (aborted) abortedFetchCount += 1;
+      };
+      init?.signal?.addEventListener('abort', () => finish(true), { once: true });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => {
+            try { controller.error(new DOMException('Aborted', 'AbortError')); } catch { /* closed */ }
+          }, { once: true });
+          controller.enqueue(enc.encode(`id: ${attempt}\nevent: remote\ndata: ${JSON.stringify({ cursor: attempt, runner_id: 'pc', payload: { text: `delta-${attempt}` } })}\n\n`));
+        },
+        cancel() { finish(false); },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    const close = followContentStream({
+      gatewayBase: `https://wake-test-${Math.random().toString(36).slice(2)}.invalid`,
+      streamPath: '/v3/remote/stream',
+      event: '*',
+      fetchImpl,
+      onConnected: (ok) => { connectedListeners = ok ? 1 : 0; },
+      onChange: (frames) => { for (const f of frames ?? []) if (f.id) receivedIds.push(Number(f.id)); },
+    });
+    return { receivedIds, stats: () => ({ fetchCount, abortedFetchCount, activeFetches, connectedListeners }), close };
+  }
+
+  it('revives a half-open SSE stream immediately after a 12s background suspend instead of waiting 28s', async () => {
+    vi.useFakeTimers();
+    const harness = createHalfOpenStreamHarness();
+    let hidden = false;
+    const wakes: Array<{ forceRevive: boolean; staleThresholdMs: number }> = [];
+    const wake = createAgentHubWakeController({
+      isHidden: () => hidden,
+      onWake: (ctx) => {
+        wakes.push({ forceRevive: ctx.forceRevive, staleThresholdMs: ctx.staleThresholdMs });
+        reviveRemoteStreams(ctx.staleThresholdMs);
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      expect(harness.receivedIds).toEqual([1]);
+      hidden = true;
+      wake.handleVisibilityChange();
+      expect(wake.getHiddenAtMs()).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(12_000);
+      hidden = false;
+      wake.handleVisibilityChange();
+      expect(wake.getHiddenAtMs()).toBeNull();
+      expect(wakes).toEqual([{ forceRevive: true, staleThresholdMs: 0 }]);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(harness.receivedIds).toEqual([1, 2]);
+      expect(harness.stats()).toEqual({ fetchCount: 2, abortedFetchCount: 1, activeFetches: 1, connectedListeners: 1 });
+    } finally {
+      wake.dispose();
+      harness.close();
+    }
+  });
+
+  it('coalesces rapid double switches into leading + 1 trailing wake with zero lingering subscriptions', async () => {
+    vi.useFakeTimers();
+    const harness = createHalfOpenStreamHarness();
+    let hidden = false;
+    let revivedStreamCount = 0;
+    const wake = createAgentHubWakeController({
+      isHidden: () => hidden,
+      onWake: ({ staleThresholdMs }) => { if (reviveRemoteStreams(staleThresholdMs)) revivedStreamCount += 1; },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      hidden = true;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(5_000);
+      hidden = false;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(200);
+      hidden = true;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(200);
+      hidden = false;
+      wake.handleVisibilityChange();
+      expect(wake.hasPendingTrailingWake()).toBe(true);
+      expect(revivedStreamCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(650);
+      expect(wake.hasPendingTrailingWake()).toBe(false);
+      expect(revivedStreamCount).toBe(2);
+      expect(harness.receivedIds).toEqual([1, 2, 3]);
+      expect(harness.stats()).toEqual({ fetchCount: 3, abortedFetchCount: revivedStreamCount, activeFetches: 1, connectedListeners: 1 });
+    } finally {
+      wake.dispose();
+      harness.close();
+    }
+  });
+
+  it('coalesces online + visibilitychange bursts and cancels pending trailing wakes on background or dispose', async () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    const events: Array<{ reason: string; staleThresholdMs: number }> = [];
+    const wake = createAgentHubWakeController({
+      isHidden: () => hidden,
+      onWake: ({ reason, staleThresholdMs }) => events.push({ reason, staleThresholdMs }),
+    });
+    wake.handleOnline();
+    await vi.advanceTimersByTimeAsync(300);
+    wake.handleVisibilityChange();
+    expect(events).toEqual([{ reason: 'online', staleThresholdMs: 0 }]);
+    expect(wake.hasPendingTrailingWake()).toBe(true);
+    await vi.advanceTimersByTimeAsync(700);
+    expect(events).toEqual([{ reason: 'online', staleThresholdMs: 0 }, { reason: 'visibility', staleThresholdMs: 20_000 }]);
+
+    await vi.advanceTimersByTimeAsync(200);
+    wake.handleOnline();
+    expect(wake.hasPendingTrailingWake()).toBe(true);
+    hidden = true;
+    wake.handleVisibilityChange();
+    expect(wake.hasPendingTrailingWake()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(events).toHaveLength(2);
+
+    hidden = false;
+    wake.handleVisibilityChange();
+    expect(events[2]).toEqual({ reason: 'visibility', staleThresholdMs: 0 });
+    await vi.advanceTimersByTimeAsync(200);
+    wake.handleOnline();
+    expect(wake.hasPendingTrailingWake()).toBe(true);
+    wake.dispose();
+    expect(wake.hasPendingTrailingWake()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(events).toHaveLength(3);
   });
 });

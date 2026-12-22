@@ -11,6 +11,7 @@ import { mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from
 import { readSessionSnapshots } from '../src/state/agentHubSnapshot';
 import { changedEndpoint } from '../src/state/useAgentHubEndpoint';
 import { clearCachedRemoteSessionEvents, createRemotePreloader, peekRemoteSession } from '../src/state/agentHubPreload';
+import { createAgentHubWakeController } from '../src/state/agentHubWake';
 
 const workspace = 'ws-test-aaaaaaaaaaaaaaaa';
 const runner: RemoteRunnerInfo = {
@@ -439,5 +440,75 @@ describe('Recent remote sessions', () => {
     loader.clear();
     await vi.runAllTimersAsync();
     expect(peekRemoteSession(active)).toBeUndefined();
+  });
+
+  it('resyncs preloader, snapshot and active history on foreground return and trailing wake without dropping deltas', async () => {
+    vi.useFakeTimers();
+    const active = session('shown', 8, true);
+    const live = session('live', 7, true);
+    const sessions = [active, live];
+    const loader = createRemotePreloader(historySource(sessions));
+    let cursor = 10;
+    const fetchMock = vi.fn(async (path: string) => {
+      const url = new URL(path, 'https://test.invalid');
+      const hub = url.searchParams.get('hub');
+      if (!hub) return Response.json(detail(sessions.find(item => path.endsWith('/' + item.hubSessionId))!, cursor));
+      return Response.json({ events: [snapshot(hub, cursor)] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    loader.update(sessions, active);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(peekRemoteSession(live)?.cursorMeta.cursor).toBe(10);
+
+    let hidden = false;
+    let backoffAttempt = 3;
+    const revivedThresholds: number[] = [];
+    const snapshotCalls: Array<{ silent: boolean; forceHello: boolean }> = [];
+    const activeHistoryCursors: number[] = [];
+
+    const wake = createAgentHubWakeController({
+      isHidden: () => hidden,
+      onWake: ({ staleThresholdMs }) => {
+        backoffAttempt = 0;
+        revivedThresholds.push(staleThresholdMs);
+        loader.resync();
+        snapshotCalls.push({ silent: true, forceHello: true });
+        void readRemoteHistory(active, null, new AbortController().signal, historySource(sessions)).then((res) => {
+          if (res) activeHistoryCursors.push(res.cursorMeta.cursor);
+        });
+      },
+    });
+
+    try {
+      // Short 10s background suspend while cursor advances
+      hidden = true;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(10_000);
+      cursor = 14;
+      hidden = false;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(backoffAttempt).toBe(0);
+      expect(revivedThresholds).toEqual([0]);
+      expect(snapshotCalls).toEqual([{ silent: true, forceHello: true }]);
+      expect(activeHistoryCursors).toEqual([14]);
+      expect(peekRemoteSession(live)?.cursorMeta.cursor).toBe(14);
+
+      // Second wake within 1,000 ms schedules trailing catch-up
+      cursor = 18;
+      wake.handleOnline();
+      expect(wake.hasPendingTrailingWake()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(revivedThresholds).toEqual([0, 0]);
+      expect(snapshotCalls).toHaveLength(2);
+      expect(activeHistoryCursors).toEqual([14, 18]);
+      expect(peekRemoteSession(live)?.cursorMeta.cursor).toBe(18);
+    } finally {
+      wake.dispose();
+      loader.clear();
+    }
   });
 });

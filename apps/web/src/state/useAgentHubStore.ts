@@ -45,6 +45,7 @@ import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import {
   useAgentHubActions, type ActiveRemoteTarget, type LaunchWorkspaceOptions, type SendRemotePromptOptions,
 } from './useAgentHubActions';
+import { createAgentHubWakeController } from './agentHubWake';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -130,7 +131,6 @@ export function useAgentHubStore(params: {
   const helloEpochRef = useRef<number>(0);
   const helloLastFetchAtRef = useRef<Map<string, number>>(new Map());
   const idempotencyRef = useRef(createIdempotencyGuard(1200));
-  const lastWakeAtRef = useRef(0);
   const timersRef = useRef(createTimerBag());
   useEffect(() => () => timersRef.current.clearAll(), []);
   const activeTargetRef = useRef<ActiveRemoteTarget | null>(activeTarget);
@@ -588,25 +588,24 @@ export function useAgentHubStore(params: {
       () => snapshotCursorRef.current,
     );
 
-    const onVisibilityOrOnline = () => {
-      if (inBackground()) return;
-      const now = Date.now(); if (now - lastWakeAtRef.current < 1_000) return; lastWakeAtRef.current = now;
-      backoffAttemptRef.current = 0;
-      reviveRemoteStreams(20_000);
-      preloader.resync();
-      void refreshSnapshot({ silent: true, forceHello: true });
-      if (activeTargetRef.current) {
-        void refreshActiveHistory(false, { background: true });
-      }
-    };
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityOrOnline);
-    if (typeof window !== 'undefined') window.addEventListener('online', onVisibilityOrOnline);
+    const detachWake = createAgentHubWakeController({
+      isHidden: inBackground,
+      onWake: ({ staleThresholdMs }) => {
+        if (disposed) return;
+        backoffAttemptRef.current = 0;
+        reviveRemoteStreams(staleThresholdMs);
+        preloader.resync();
+        void refreshSnapshot({ silent: true, forceHello: true });
+        if (activeTargetRef.current) {
+          void refreshActiveHistory(false, { background: true });
+        }
+      },
+    }).attach();
 
     return () => {
       disposed = true;
       frameBatcher.cancel();
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityOrOnline);
-      if (typeof window !== 'undefined') window.removeEventListener('online', onVisibilityOrOnline);
+      detachWake();
       unsub();
     };
   }, [applyBindings, configured, endpointKey, hydrateRunnerHello, network.online, preloader, refreshActiveHistory, refreshSnapshot]);
