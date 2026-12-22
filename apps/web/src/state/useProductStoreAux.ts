@@ -314,11 +314,12 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) =>
       fetchProductWorkspaceFiles(
         opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
         subPath,
         opts?.recursive,
+        opts?.onTruncated,
       ),
     [selectedWorkspacePath],
   );

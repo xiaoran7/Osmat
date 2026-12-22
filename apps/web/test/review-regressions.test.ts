@@ -34,9 +34,13 @@ import {
   formatUsd,
 } from '../src/lib/agenthubRemoteClient';
 import {
+  fetchProductWorkspaceFiles,
+  fetchWorkspaceGitDiff,
   resetAndroidLoopbackTokenCacheForTest,
+  setActiveConnectionForTest,
   withAndroidLoopbackAuth,
 } from '../src/state/productApiClient';
+import { parseAllUnifiedDiffs } from '../src/lib/universalDiffParser';
 import {
   LS_PRODUCT_KEYS,
   isAndroidLoopbackRequestUrl,
@@ -684,5 +688,61 @@ describe('@osmat/web code-review regressions', () => {
     const fullHtml = renderToStaticMarkup(createElement(MarkdownView, { content: multilineMathDoc }));
     expect(fullHtml).toContain('md-math-block');
     expect(fullHtml).toContain('After math paragraph stays intact.');
+  });
+
+  it('hardens Git diff fetching against stale aborts and HTTP/network errors, parses binary diffs, and propagates workspace file truncation', async () => {
+    // 1. Tracked binary synthetic patch parses cleanly into a renderable diff
+    const parsedBin = parseAllUnifiedDiffs('--- a/assets/logo.png\n+++ b/assets/logo.png\n@@ -0,0 +0,0 @@\n(binary file)', 'assets/logo.png');
+    expect(parsedBin).toHaveLength(1);
+    expect(parsedBin[0]?.lines.some((l) => l.text.includes('(binary file)'))).toBe(true);
+
+    // 2. fetchWorkspaceGitDiff distinguishes HTTP/network errors from isGitRepo=false and respects AbortController
+    const ctrlA = new AbortController();
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.signal?.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return { ok: false, status: 500, json: async () => ({ error: 'git_exec_failed' }) };
+    }));
+    const httpErr = await fetchWorkspaceGitDiff('/tmp/ws-a', ctrlA.signal, true);
+    expect(httpErr).toEqual({ ok: false, error: 'git_exec_failed' });
+
+    ctrlA.abort();
+    const abortedRes = await fetchWorkspaceGitDiff('/tmp/ws-a', ctrlA.signal, true);
+    expect(abortedRes).toMatchObject({ ok: false, aborted: true });
+
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ECONNREFUSED'); }));
+    const netErr = await fetchWorkspaceGitDiff('/tmp/ws-b', new AbortController().signal, true);
+    expect(netErr).toEqual({ ok: false, error: 'ECONNREFUSED' });
+
+    // 3. fetchProductWorkspaceFiles propagates truncated flag while keeping array return value
+    setActiveConnectionForTest({ mode: 'server-hub', hubOrigin: 'http://127.0.0.1:4390', androidOrigin: null });
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({
+        ok: true,
+        truncated: true,
+        files: [{ path: 'a.txt', name: 'a.txt', isDir: false, sizeBytes: 12, updatedAt: '2026-12-22T00:00:00Z' }],
+      }),
+    })));
+    let observedTruncated = false;
+    const tree = await fetchProductWorkspaceFiles('/tmp/large-ws', undefined, false, (t) => { observedTruncated = t; });
+    expect(tree).toHaveLength(1);
+    expect(observedTruncated).toBe(true);
+
+    // 4. ContextReviewPanel enforces abort/sequence guard, explicit error retry UI, session/workspace reset, and rename/truncation cues
+    const reviewSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/ContextFilesAndReview.tsx'), 'utf8');
+    expect(reviewSrc).toContain('gitAbortRef');
+    expect(reviewSrc).toContain('gitReqSeqRef');
+    expect(reviewSrc).toContain("setSourceTab('session')");
+    expect(reviewSrc).toContain('setExpandedId(null)');
+    expect(reviewSrc).toContain('role="alert"');
+    expect(reviewSrc).toContain('file.oldPath');
+    expect(reviewSrc).toContain('gitDiff.truncatedFiles');
+    expect(reviewSrc).toContain('file.truncated');
   });
 });

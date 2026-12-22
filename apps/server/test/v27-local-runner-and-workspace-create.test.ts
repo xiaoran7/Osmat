@@ -752,4 +752,34 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(evBody.events[0]?.payload.event.hub_session_id).toBe('hub_bound_1');
     expect(evBody.events[0]?.payload.event).toMatchObject({ kind: 'turn/completed', raw: { params: { turn: { durationMs: 3553 } } } });
   });
+
+  it('reports truncated=true for 1200-file workspace directories on /v1/workspaces/files', async () => {
+    const root = makeTempDir('osmat-ws-trunc-');
+    const dataDir = join(root, 'data');
+    const largeWs = join(root, 'large-ws');
+    const smallSub = join(largeWs, 'small-sub');
+    mkdirSync(smallSub, { recursive: true });
+    for (let i = 0; i < 1200; i += 1) {
+      writeFileSync(join(largeWs, `item-${String(i).padStart(4, '0')}.txt`), 'x', 'utf8');
+    }
+    writeFileSync(join(smallSub, 'only.txt'), 'ok', 'utf8');
+
+    const srv = createOsmatServer({ dataDir, workspaceDir: largeWs, port: 0, skipAdbProbe: true });
+    servers.push(srv);
+    const { url } = await srv.start(0);
+
+    const largeRes = await (await fetch(`${url}/v1/workspaces/files?workspacePath=${encodeURIComponent(largeWs)}`)).json() as {
+      ok: boolean; files: unknown[]; truncated: boolean;
+    };
+    expect(largeRes.ok).toBe(true);
+    expect(largeRes.files).toHaveLength(120);
+    expect(largeRes.truncated).toBe(true);
+
+    const smallRes = await (await fetch(`${url}/v1/workspaces/files?workspacePath=${encodeURIComponent(largeWs)}&subPath=small-sub`)).json() as {
+      ok: boolean; files: unknown[]; truncated: boolean;
+    };
+    expect(smallRes.ok).toBe(true);
+    expect(smallRes.files).toHaveLength(1);
+    expect(smallRes.truncated).toBe(false);
+  });
 });

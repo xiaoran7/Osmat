@@ -176,7 +176,7 @@ export interface OsmatProductStore {
   selectWorkspacePath: (path: string) => Promise<void>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
-  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) => Promise<WorkspaceTreeFileItem[]>;
+  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) => Promise<WorkspaceTreeFileItem[]>;
   readWorkspaceFile: (relPath: string) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
 

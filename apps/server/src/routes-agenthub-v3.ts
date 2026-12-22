@@ -553,7 +553,7 @@ export async function handleEmbeddedAgentHubRoute(
       sendJson(res, 403, { ok: false, error: listed.error ?? 'workspace_not_registered', files: [] });
       return true;
     }
-    sendJson(res, 200, { ok: true, workspacePath: listed.workspacePath, files: listed.files });
+    sendJson(res, 200, { ok: true, workspacePath: listed.workspacePath, files: listed.files, truncated: Boolean(listed.truncated) });
     return true;
   }
 

@@ -63,6 +63,9 @@ let activeConn: { mode: ConnectionRuntimeMode; hubOrigin: string; androidOrigin:
 };
 
 export const getActiveConnectionInfo = () => ({ ...activeConn });
+export function setActiveConnectionForTest(next: { mode: ConnectionRuntimeMode; hubOrigin: string; androidOrigin: string | null }): void {
+  activeConn = { ...next };
+}
 
 export function getStoredGatewayBaseUrl(): string {
   if (typeof window === 'undefined') return '';
@@ -388,15 +391,85 @@ export async function fetchProductWorkspaceFiles(
   workspacePath?: string,
   subPath?: string,
   recursive = false,
+  onTruncated?: (truncated: boolean) => void,
 ): Promise<WorkspaceTreeFileItem[]> {
-  if (workspacePath === '') return [];
-  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return [];
+  if (workspacePath === '') {
+    onTruncated?.(false);
+    return [];
+  }
+  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') {
+    onTruncated?.(false);
+    return [];
+  }
   const params = new URLSearchParams();
   if (workspacePath && activeConn.mode === 'server-hub') params.set('workspacePath', workspacePath);
   if (subPath) params.set('subPath', subPath);
   if (recursive) params.set('recursive', '1');
   const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/files?${params.toString()}`), {}, 3_000);
-  return res.ok && Array.isArray(res.data?.files) ? (res.data.files as WorkspaceTreeFileItem[]) : [];
+  if (res.ok && Array.isArray(res.data?.files)) {
+    onTruncated?.(Boolean(res.data.truncated));
+    return res.data.files as WorkspaceTreeFileItem[];
+  }
+  onTruncated?.(false);
+  return [];
+}
+
+export interface WorkspaceGitFileDiff {
+  filePath: string;
+  oldPath?: string;
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+  added: number;
+  removed: number;
+  patch: string;
+  truncated?: boolean;
+}
+
+export interface WorkspaceGitDiffPayload {
+  ok?: boolean;
+  error?: string;
+  message?: string;
+  workspacePath?: string;
+  isGitRepo?: boolean;
+  branch?: string;
+  totalAdded?: number;
+  totalRemoved?: number;
+  files?: WorkspaceGitFileDiff[];
+  truncatedFiles?: number;
+}
+
+export async function fetchWorkspaceGitDiff(
+  workspacePath: string,
+  signal: AbortSignal,
+  isEn: boolean,
+): Promise<{ ok: true; data: WorkspaceGitDiffPayload } | { ok: false; error: string; aborted?: boolean }> {
+  try {
+    const url = resolveHubApiUrl(`/v1/workspaces/diff?workspacePath=${encodeURIComponent(workspacePath)}`);
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal }));
+    if (signal.aborted) return { ok: false, error: '', aborted: true };
+    const data = (await res.json().catch(() => null)) as WorkspaceGitDiffPayload | null;
+    if (signal.aborted) return { ok: false, error: '', aborted: true };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data?.message || data?.error || (isEn ? `Failed to load Git diff (HTTP ${res.status})` : `读取 Git 变更失败（HTTP ${res.status}）`),
+      };
+    }
+    if (!data || !data.ok) {
+      return {
+        ok: false,
+        error: data?.message || data?.error || (isEn ? 'Invalid Git diff response' : 'Git 变更返回格式异常'),
+      };
+    }
+    return { ok: true, data };
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return { ok: false, error: '', aborted: true };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error && err.message ? err.message : (isEn ? 'Failed to load Git diff' : '无法读取工作区 Git 变更'),
+    };
+  }
 }
 
 export async function readProductWorkspaceFile(workspacePath: string | undefined, relFile: string): Promise<{ ok: boolean; path: string; content: string; truncated: boolean }> {

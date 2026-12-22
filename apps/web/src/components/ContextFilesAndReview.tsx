@@ -22,7 +22,10 @@ import {
   parseAllUnifiedDiffs,
   type ParsedDiffStats,
 } from '../lib/universalDiffParser';
-import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
+import {
+  fetchWorkspaceGitDiff,
+  type WorkspaceGitDiffPayload,
+} from '../state/productApiClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
@@ -35,26 +38,6 @@ import {
   IconSend,
 } from './Icons';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
-
-interface WorkspaceGitFileDiff {
-  filePath: string;
-  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
-  added: number;
-  removed: number;
-  patch: string;
-  truncated?: boolean;
-}
-
-interface WorkspaceGitDiffPayload {
-  ok?: boolean;
-  workspacePath?: string;
-  isGitRepo?: boolean;
-  branch?: string;
-  totalAdded?: number;
-  totalRemoved?: number;
-  files?: WorkspaceGitFileDiff[];
-  truncatedFiles?: number;
-}
 
 function statusBadgeLabel(status: string, isEn: boolean): string {
   switch (status) {
@@ -84,6 +67,9 @@ export function ContextReviewPanel({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [gitLoading, setGitLoading] = useState<boolean>(false);
   const [gitDiff, setGitDiff] = useState<WorkspaceGitDiffPayload | null>(null);
+  const [gitError, setGitError] = useState<string | null>(null);
+  const gitAbortRef = useRef<AbortController | null>(null);
+  const gitReqSeqRef = useRef<number>(0);
 
   const activeRemote = agentHub?.activeSession ?? null;
   const activeRunner =
@@ -106,33 +92,68 @@ export function ContextReviewPanel({
     ).trim();
   }, [activeRemote, activeRunner, store.activeSession?.workspacePath, store.hostCapabilities.workspaceRoot, store.selectedWorkspacePath]);
 
+  const activeSessionKey = activeRemote
+    ? `rem:${activeRemote.runnerId}:${activeRemote.hubSessionId}`
+    : `loc:${store.activeSession?.sessionId ?? ''}`;
+  const canInspectGit = Boolean(targetWorkspacePath && store.connectionMode !== 'android-standalone');
+
   const loadGitDiff = useCallback(async () => {
+    gitAbortRef.current?.abort();
+    const seq = ++gitReqSeqRef.current;
     if (!targetWorkspacePath || store.connectionMode === 'android-standalone') {
+      gitAbortRef.current = null;
       setGitDiff(null);
+      setGitError(null);
+      setGitLoading(false);
       return;
     }
+    const controller = new AbortController();
+    gitAbortRef.current = controller;
     setGitLoading(true);
+    setGitError(null);
     try {
-      const url = resolveHubApiUrl(`/v1/workspaces/diff?workspacePath=${encodeURIComponent(targetWorkspacePath)}`);
-      const res = await fetch(url, withAndroidLoopbackAuth(url));
-      if (!res.ok) {
+      const outcome = await fetchWorkspaceGitDiff(targetWorkspacePath, controller.signal, isEn);
+      if (controller.signal.aborted || seq !== gitReqSeqRef.current || (!outcome.ok && outcome.aborted)) return;
+      if (!outcome.ok) {
         setGitDiff(null);
+        setGitError(outcome.error);
         return;
       }
-      const data = (await res.json().catch(() => null)) as WorkspaceGitDiffPayload | null;
-      setGitDiff(data && data.ok ? data : null);
-    } catch {
-      setGitDiff(null);
+      setGitDiff(outcome.data);
+      setGitError(null);
     } finally {
-      setGitLoading(false);
+      if (!controller.signal.aborted && seq === gitReqSeqRef.current) {
+        setGitLoading(false);
+      }
     }
-  }, [store.connectionMode, targetWorkspacePath]);
+  }, [isEn, store.connectionMode, targetWorkspacePath]);
 
   useEffect(() => {
-    if (sourceTab === 'git') {
+    gitAbortRef.current?.abort();
+    gitAbortRef.current = null;
+    gitReqSeqRef.current += 1;
+    setExpandedId(null);
+    setGitDiff(null);
+    setGitError(null);
+    setGitLoading(false);
+  }, [activeSessionKey, targetWorkspacePath]);
+
+  useEffect(() => {
+    if (!canInspectGit) {
+      setSourceTab('session');
+    }
+  }, [canInspectGit]);
+
+  useEffect(() => {
+    if (sourceTab === 'git' && canInspectGit) {
       void loadGitDiff();
     }
-  }, [loadGitDiff, sourceTab]);
+    return () => {
+      gitAbortRef.current?.abort();
+      gitAbortRef.current = null;
+      gitReqSeqRef.current += 1;
+    };
+  }, [activeSessionKey, canInspectGit, loadGitDiff, sourceTab]);
 
   // 1. AgentHub remote session diffs (ALL agents: Claude / Codex / Antigravity / Gemini / OpenCode / Cursor / Qwen / ACP / Osmat)
   const remoteSessionDiffs = useMemo<ParsedDiffStats[]>(() => {
@@ -175,7 +196,6 @@ export function ContextReviewPanel({
     ? remoteSessionDiffs.length
     : osmatCheckpoints.length + osmatFallbackToolDiffs.length;
   const gitFiles = gitDiff?.files ?? [];
-  const canInspectGit = Boolean(targetWorkspacePath && store.connectionMode !== 'android-standalone');
 
   const sessionTotals = useMemo(() => {
     if (activeRemote) {
@@ -237,11 +257,26 @@ export function ContextReviewPanel({
       </div>
 
       {sourceTab === 'git' ? (
-        gitLoading && !gitDiff ? (
+        gitError ? (
+          <div className="ctx-empty-box" role="alert">
+            <strong>{isEn ? 'Failed to load Git diff' : '无法读取 Git 变更'}</strong>
+            <p>{gitError}</p>
+            <div className="ctx-review-error-actions">
+              <button
+                type="button"
+                className="remote-card-mini-copy"
+                disabled={gitLoading}
+                onClick={() => void loadGitDiff()}
+              >
+                <span>{isEn ? 'Retry' : '重试'}</span>
+              </button>
+            </div>
+          </div>
+        ) : !gitDiff ? (
           <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>
             {isEn ? 'Reading workspace Git diff…' : '正在读取工作区 Git 变更…'}
           </div>
-        ) : !gitDiff?.isGitRepo ? (
+        ) : !gitDiff.isGitRepo ? (
           <div className="ctx-empty-box">
             <strong>{isEn ? 'Not a Git workspace' : '当前目录未启用 Git 仓库'}</strong>
             <p>{isEn ? 'Switch to a Git repository workspace to inspect working-tree diffs.' : '切换到 Git 项目目录后，可在此实时查看工作区与暂存区的全部代码差异。'}</p>
@@ -267,6 +302,13 @@ export function ContextReviewPanel({
                 {(gitDiff.totalRemoved ?? 0) > 0 ? <span className="ah-diff-del">-{gitDiff.totalRemoved}</span> : null}
               </span>
             </div>
+            {(gitDiff.truncatedFiles ?? 0) > 0 ? (
+              <div className="ctx-review-truncation-notice">
+                {isEn
+                  ? `${gitDiff.truncatedFiles} more files not shown (60-file display limit)`
+                  : `另有 ${gitDiff.truncatedFiles} 个文件未显示（最多展示 60 个）`}
+              </div>
+            ) : null}
             {gitFiles.map((file) => {
               const id = `git:${file.filePath}`;
               const open = expandedId === id;
@@ -277,12 +319,27 @@ export function ContextReviewPanel({
                     <button
                       type="button"
                       className="ctx-file-trigger"
+                      aria-expanded={open}
                       onClick={() => setExpandedId(open ? null : id)}
                     >
                       <span className={`ctx-diff-status-badge is-${file.status}`}>
                         {statusBadgeLabel(file.status, isEn)}
                       </span>
-                      <span className="ctx-file-name mono" title={file.filePath}>{file.filePath}</span>
+                      <span className="ctx-review-file-meta">
+                        <span className="ctx-review-file-main">
+                          <span className="ctx-file-name mono" title={file.filePath}>{file.filePath}</span>
+                          {file.truncated ? (
+                            <span className="ctx-review-truncated-tag">
+                              {isEn ? 'Truncated' : '已截断'}
+                            </span>
+                          ) : null}
+                        </span>
+                        {file.oldPath ? (
+                          <span className="ctx-review-old-path mono" title={file.oldPath}>
+                            {isEn ? `from ${file.oldPath}` : `原路径 ${file.oldPath}`}
+                          </span>
+                        ) : null}
+                      </span>
                     </button>
                     <span className="remote-diff-badge tabular">
                       {file.added > 0 ? <span className="diff-add">+{file.added}</span> : null}
@@ -512,7 +569,11 @@ export function ContextWorkspaceFilesPanel({
     setTruncated(false);
     const load = async () => {
       if (!isRemote) {
-        const items = await listWorkspaceTree(subPath || undefined);
+        const items = await listWorkspaceTree(subPath || undefined, {
+          onTruncated: (isTruncated) => {
+            if (!signal.aborted) setTruncated(isTruncated);
+          },
+        });
         if (!signal.aborted) setFiles(items);
         return;
       }

@@ -596,13 +596,13 @@ export class RegisteredWorkspaceBrowser {
     workspacePath?: string,
     subPath?: string,
     recursive = false,
-  ): { ok: boolean; error?: string; workspacePath?: string; files: WorkspaceTreeFileItem[] } {
+  ): { ok: boolean; error?: string; workspacePath?: string; files: WorkspaceTreeFileItem[]; truncated?: boolean } {
     const root = this.resolveRegisteredWorkspacePath(workspacePath);
     if (!root) {
       return { ok: false, error: 'workspace_not_registered', files: [] };
     }
     const realRoot = this.getCachedRealPath(root);
-    if (!realRoot) return { ok: true, workspacePath: root, files: [] };
+    if (!realRoot) return { ok: true, workspacePath: root, files: [], truncated: false };
 
     const rel = (subPath ?? '').replace(/^[/\\]+/, '');
     if (rel && hasForbiddenPathSegment(rel)) {
@@ -611,7 +611,7 @@ export class RegisteredWorkspaceBrowser {
     const target = rel ? resolve(root, rel) : root;
     const realTarget = rel ? safeRealpath(target) : realRoot;
     if (!realTarget || !isPathInsideRoot(realRoot, realTarget) || !statSync(realTarget).isDirectory()) {
-      return { ok: true, workspacePath: root, files: [] };
+      return { ok: true, workspacePath: root, files: [], truncated: false };
     }
     if (rel && (hasForbiddenPathSegment(relative(realRoot, realTarget)) || this.isInsideProtectedDataDir(realTarget))) {
       return { ok: false, error: 'forbidden_path', files: [] };
@@ -620,12 +620,13 @@ export class RegisteredWorkspaceBrowser {
     const items: WorkspaceTreeFileItem[] = [];
     const maxItems = recursive ? 400 : 120;
     const maxDepth = recursive ? 5 : 0;
+    let truncated = false;
     const visitedDirs = new Set<string>([realTarget]);
     const queue: Array<{ dir: string; prefix: string; depth: number }> = [
       { dir: realTarget, prefix: realTarget === realRoot ? '' : `${relative(realRoot, realTarget).replace(/\\/g, '/')}/`, depth: 0 },
     ];
 
-    while (queue.length > 0 && items.length < maxItems) {
+    while (queue.length > 0 && !truncated) {
       const curr = queue.shift()!;
       try {
         const dirents = readdirSync(curr.dir, { withFileTypes: true });
@@ -638,7 +639,7 @@ export class RegisteredWorkspaceBrowser {
         }
         candidates.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-        for (let i = 0; i < candidates.length && items.length < maxItems; i += 1) {
+        for (let i = 0; i < candidates.length; i += 1) {
           const cand = candidates[i]!;
           const full = join(curr.dir, cand.name);
           if (this.isInsideProtectedDataDir(full)) continue;
@@ -655,6 +656,10 @@ export class RegisteredWorkspaceBrowser {
           } else {
             itemRel = curr.prefix + cand.name;
           }
+          if (items.length >= maxItems) {
+            truncated = true;
+            break;
+          }
           const isDir = st.isDirectory();
           items.push({
             path: itemRel,
@@ -670,7 +675,7 @@ export class RegisteredWorkspaceBrowser {
         }
       } catch { /* ignore */ }
     }
-    return { ok: true, workspacePath: root, files: items };
+    return { ok: true, workspacePath: root, files: items, truncated };
   }
 
   public readWorkspaceFilePreview(
