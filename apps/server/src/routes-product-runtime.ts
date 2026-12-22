@@ -731,7 +731,8 @@ export async function handleProductRuntimeRoute(
             body: snippet,
             type: 'reply',
             sessionId: session.sessionId,
-            suppressWhenPcActive: true,
+            runId: runCtrl.runId,
+            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
           })
           .catch(() => {});
       }
@@ -770,7 +771,8 @@ export async function handleProductRuntimeRoute(
             body: errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
             type: 'alert',
             sessionId: session.sessionId,
-            suppressWhenPcActive: true,
+            runId: runCtrl.runId,
+            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
           })
           .catch(() => {});
       }

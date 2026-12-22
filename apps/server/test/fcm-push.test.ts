@@ -341,4 +341,331 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     expect(sendNetErr.error).toContain('ECONNREFUSED');
     expect(sendNetErr.message).not.toContain('fetch failed');
   });
+
+  it('delivers distinct rapid replies within 15s (S1), deduplicates identical retries, and honors smartPcActiveMute with non-Windows desktop UI activity (S3)', async () => {
+    const dataDir = makeTemp('osmat-fcm-s13-data-');
+    const wsDir = makeTemp('osmat-fcm-s13-ws-');
+    const secDir = makeTemp('osmat-fcm-s13-sec-');
+
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const saPath = join(secDir, 'fcm-service-account.json');
+    writeFileSync(
+      saPath,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: 'osmat-s13-proj',
+        private_key_id: 'key-id-s13',
+        private_key: privateKey,
+        client_email: 'firebase-adminsdk@osmat-s13-proj.iam.gserviceaccount.com',
+        token_uri: 'https://oauth2.googleapis.com/token',
+      }),
+      'utf8',
+    );
+
+    const sentPayloads: Array<{ message: { data: Record<string, string> } }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.s13-tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u === 'https://fcm.googleapis.com/v1/projects/osmat-s13-proj/messages:send') {
+        sentPayloads.push(JSON.parse(String(init?.body ?? '{}')) as { message: { data: Record<string, string> } });
+        return new Response(JSON.stringify({ name: `projects/osmat-s13-proj/messages/m-${sentPayloads.length}` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      fcmServiceAccountPath: saPath,
+      fetchImpl: mockFetch,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    await fetch(`${url}/v1/notifications/fcm/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'valid-android-fcm-device-token-s13-1234567890' }),
+    });
+
+    // S1: Two distinct follow-up replies in the same session within 15s both deliver
+    const r1 = (await (
+      await fetch(`${url}/v1/notifications/fcm/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Osmat · 项目讨论',
+          body: '第一轮回复已完成',
+          type: 'reply',
+          sessionId: 'sess_rapid',
+          runId: 'run_1',
+        }),
+      })
+    ).json()) as { ok: boolean; sent: number; skippedReason?: string };
+    const r2 = (await (
+      await fetch(`${url}/v1/notifications/fcm/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Osmat · 项目讨论',
+          body: '第二轮跟进回复已完成',
+          type: 'reply',
+          sessionId: 'sess_rapid',
+          runId: 'run_2',
+        }),
+      })
+    ).json()) as { ok: boolean; sent: number; skippedReason?: string };
+    expect(r1.ok).toBe(true);
+    expect(r1.sent).toBe(1);
+    expect(r2.ok).toBe(true);
+    expect(r2.sent).toBe(1);
+    expect(sentPayloads).toHaveLength(2);
+    expect(sentPayloads[0]!.message.data.sessionId).toBe('sess_rapid');
+    expect(sentPayloads[1]!.message.data.sessionId).toBe('sess_rapid');
+
+    // Identical retry within 15s is still deduplicated
+    const r2Dup = (await (
+      await fetch(`${url}/v1/notifications/fcm/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Osmat · 项目讨论',
+          body: '第二轮跟进回复已完成',
+          type: 'reply',
+          sessionId: 'sess_rapid',
+          runId: 'run_2',
+        }),
+      })
+    ).json()) as { ok: boolean; sent: number; skippedReason?: string };
+    expect(r2Dup.ok).toBe(true);
+    expect(r2Dup.sent).toBe(0);
+    expect(r2Dup.skippedReason).toBe('deduplicated');
+
+    // S3: Android presence report is rejected and never mutes pushes
+    const androidPresence = (await (
+      await fetch(`${url}/v1/desktop/presence`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: true, clientId: 'phone-1', platform: 'android', focused: true, visible: true }),
+      })
+    ).json()) as { ok: boolean; accepted: boolean };
+    expect(androidPresence.accepted).toBe(false);
+
+    // Focused non-Android desktop client activates suppression fallback on non-Windows hosts
+    const desktopActive = (await (
+      await fetch(`${url}/v1/desktop/presence`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: true, clientId: 'linux-desktop-1', platform: 'desktop-web', focused: true, visible: true }),
+      })
+    ).json()) as { ok: boolean; accepted: boolean; activityState: string };
+    expect(desktopActive.accepted).toBe(true);
+    expect(desktopActive.activityState).toBe('active');
+
+    const presenceOn = (await (await fetch(`${url}/v1/desktop/presence`)).json()) as {
+      activityState: string;
+      shouldSuppressMobilePush: boolean;
+    };
+    expect(presenceOn.activityState).toBe('active');
+    expect(presenceOn.shouldSuppressMobilePush).toBe(true);
+
+    const mutedSend = (await (
+      await fetch(`${url}/v1/notifications/fcm/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Osmat · 静默测试',
+          body: '桌面活跃时应静默',
+          type: 'reply',
+          sessionId: 'sess_mute',
+          runId: 'run_mute_1',
+          suppressWhenPcActive: true,
+        }),
+      })
+    ).json()) as { ok: boolean; sent: number; suppressedByPcActive?: boolean; skippedReason?: string };
+    expect(mutedSend.ok).toBe(true);
+    expect(mutedSend.sent).toBe(0);
+    expect(mutedSend.suppressedByPcActive).toBe(true);
+    expect(mutedSend.skippedReason).toBe('pc_active');
+
+    // Toggling smartPcActiveMute off persists to server settings and disables presence mute
+    const settingsOff = (await (
+      await fetch(`${url}/v1/product/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ smartPcActiveMute: false }),
+      })
+    ).json()) as { ok: boolean; settings: { smartPcActiveMute: boolean } };
+    expect(settingsOff.ok).toBe(true);
+    expect(settingsOff.settings.smartPcActiveMute).toBe(false);
+
+    const presenceMutedOff = (await (await fetch(`${url}/v1/desktop/presence`)).json()) as {
+      activityState: string;
+      shouldSuppressMobilePush: boolean;
+    };
+    expect(presenceMutedOff.activityState).toBe('active');
+    expect(presenceMutedOff.shouldSuppressMobilePush).toBe(false);
+
+    // Blurring desktop UI clears desktop-active suppression immediately
+    await fetch(`${url}/v1/desktop/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active: false, clientId: 'linux-desktop-1', platform: 'desktop-web', focused: false, visible: false }),
+    });
+    const afterBlurSend = (await (
+      await fetch(`${url}/v1/notifications/fcm/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Osmat · 静默测试',
+          body: '离开桌面后恢复推送',
+          type: 'reply',
+          sessionId: 'sess_mute',
+          runId: 'run_mute_2',
+          suppressWhenPcActive: true,
+        }),
+      })
+    ).json()) as { ok: boolean; sent: number; suppressedByPcActive?: boolean };
+    expect(afterBlurSend.ok).toBe(true);
+    expect(afterBlurSend.sent).toBe(1);
+    expect(afterBlurSend.suppressedByPcActive).toBeUndefined();
+  });
+
+  it('honors smartPcActiveMute on/off and passes distinct runIds across rapid /v1/runs/stream completions', async () => {
+    const dataDir = makeTemp('osmat-fcm-run-data-');
+    const wsDir = makeTemp('osmat-fcm-run-ws-');
+    const secDir = makeTemp('osmat-fcm-run-sec-');
+
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const saPath = join(secDir, 'fcm-service-account.json');
+    writeFileSync(
+      saPath,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: 'osmat-run-proj',
+        private_key_id: 'key-id-run',
+        private_key: privateKey,
+        client_email: 'firebase-adminsdk@osmat-run-proj.iam.gserviceaccount.com',
+        token_uri: 'https://oauth2.googleapis.com/token',
+      }),
+      'utf8',
+    );
+
+    const sentPayloads: Array<{ message: { data: Record<string, string> } }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.run-tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u === 'https://fcm.googleapis.com/v1/projects/osmat-run-proj/messages:send') {
+        sentPayloads.push(JSON.parse(String(init?.body ?? '{}')) as { message: { data: Record<string, string> } });
+        return new Response(JSON.stringify({ name: `projects/osmat-run-proj/messages/m-${sentPayloads.length}` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    let runSeq = 0;
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      fcmServiceAccountPath: saPath,
+      fetchImpl: mockFetch,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      streamTurnOverride: async (_req, onDelta) => {
+        runSeq += 1;
+        const text = `第 ${runSeq} 次服务端回复结果`;
+        onDelta?.({ type: 'text', delta: text });
+        return {
+          ok: true,
+          text,
+          toolCalls: [],
+          stopReason: 'end_turn',
+          protocol: 'openai-chat',
+          usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 15 },
+        };
+      },
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    await fetch(`${url}/v1/notifications/fcm/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'valid-android-fcm-device-token-run-1234567890' }),
+    });
+    const created = (await (
+      await fetch(`${url}/v1/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '本地会话' }),
+      })
+    ).json()) as { session: { sessionId: string } };
+    const sessionId = created.session.sessionId;
+
+    const triggerRun = async (prompt: string): Promise<void> => {
+      const res = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, prompt, modelId: 'openai/gpt-4o', disableApprovals: true }),
+      });
+      await res.text();
+      await new Promise((r) => setTimeout(r, 40));
+    };
+
+    // 1. Desktop active + smartPcActiveMute=true (default) -> suppresses server reply push
+    await fetch(`${url}/v1/desktop/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active: true, clientId: 'desktop-1', platform: 'desktop-web', focused: true, visible: true }),
+    });
+    await triggerRun('第一轮提问');
+    expect(sentPayloads).toHaveLength(0);
+
+    // 2. Disable smartPcActiveMute -> two rapid runs in same session within 15s both deliver with sessionId
+    await fetch(`${url}/v1/product/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ smartPcActiveMute: false }),
+    });
+    await triggerRun('第二轮提问');
+    await triggerRun('第三轮提问');
+    expect(sentPayloads).toHaveLength(2);
+    expect(sentPayloads[0]!.message.data).toMatchObject({
+      type: 'reply',
+      sessionId,
+      channelId: OSMAT_FCM_CHANNEL_ID,
+      body: '第 2 次服务端回复结果',
+    });
+    expect(sentPayloads[1]!.message.data).toMatchObject({
+      type: 'reply',
+      sessionId,
+      channelId: OSMAT_FCM_CHANNEL_ID,
+      body: '第 3 次服务端回复结果',
+    });
+  });
 });

@@ -15,7 +15,17 @@ import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import type { OsmatNotificationPrefs } from './uiPreferences';
 import { dispatchOsmatNotification } from './uiPreferences';
 import type { AgentHubGlobalStore } from './useAgentHubStore';
-import type { OsmatProductStore } from '../types/product';
+import { useDesktopActivityReporter } from './useDesktopActivityReporter';
+import type { ConnectionRuntimeMode, OsmatProductStore } from '../types/product';
+
+export function resolveLocalNotificationPrefs(
+  connectionMode: ConnectionRuntimeMode,
+  notifications: OsmatNotificationPrefs,
+): OsmatNotificationPrefs {
+  return connectionMode === 'server-hub'
+    ? { ...notifications, fcmEnabled: false }
+    : notifications;
+}
 
 export function remoteWorkState(session: RemoteSessionInfo): string {
   if (!session.online) return 'workstation_offline';
@@ -158,6 +168,8 @@ export function useAppNotifications(params: {
 }): void {
   const { store, agentHub, locale, notifications, showToolActivity, onOpenRemoteSession } = params;
   const nativeTaskAlerts = store.connectionMode === 'android-standalone' && !!androidWorkBridge()?.setTaskAlerts;
+  const localNotifPrefs = resolveLocalNotificationPrefs(store.connectionMode, notifications);
+  useDesktopActivityReporter(store.connectionMode);
   const trackedWork = useRef(new Map<string, TrackedWork>());
   useEffect(() => {
     androidWorkBridge()?.setTaskAlerts?.(notifications.enabled !== false, notifications.notifyReplies, notifications.notifyApprovals);
@@ -182,14 +194,15 @@ export function useAppNotifications(params: {
       void dispatchOsmatNotification(
         locale === 'en' ? `Approval Needed: ${cur.toolName}` : `等待确认：${cur.toolName}`,
         cur.detail || cur.title,
-        notifications,
+        localNotifPrefs,
         false,
         undefined,
         nativeTaskAlerts,
+        { type: 'approval', sessionId: cur.sessionId, approvalId: cur.approvalId || cur.id },
       );
     }
     prevApprovalIdRef.current = cur?.id ?? null;
-  }, [store.pendingApproval, locale, notifications, nativeTaskAlerts]);
+  }, [store.pendingApproval, locale, notifications, localNotifPrefs, nativeTaskAlerts]);
 
   // Global AgentHub Remote Approval OS Notifications
   const seenRemoteApprovalsRef = useRef<Set<string>>(new Set());
@@ -213,6 +226,7 @@ export function useAppNotifications(params: {
         false,
         () => onOpenRemoteSession(app.runnerId, app.hubSessionId),
         nativeTaskAlerts && notifications.agentHubFcmEnabled,
+        { type: 'approval', sessionId: `ah:${app.runnerId}::${app.hubSessionId}`, approvalId: app.approvalId },
       );
     }
   }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
@@ -230,10 +244,11 @@ export function useAppNotifications(params: {
           void dispatchOsmatNotification(
             `Osmat · ${title}`,
             locale === 'en' ? 'Your task reply has finished.' : '智能体已完成本轮任务回复。',
-            notifications,
+            localNotifPrefs,
             false,
             undefined,
             nativeTaskAlerts,
+            { type: 'reply', sessionId: prevRun.sessionId },
           );
         }
       }
@@ -243,5 +258,5 @@ export function useAppNotifications(params: {
     if (curRun) {
       prevRunRef.current = { runId: curRun.runId, sessionId: curRun.sessionId };
     }
-  }, [store.streamingRun, store.lastRunAborted, store.sessions, nativeTaskAlerts, locale, notifications]);
+  }, [store.streamingRun, store.lastRunAborted, store.sessions, nativeTaskAlerts, locale, notifications, localNotifPrefs]);
 }

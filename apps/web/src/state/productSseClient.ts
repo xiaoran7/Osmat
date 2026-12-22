@@ -64,6 +64,7 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   defaultExecutionPlane: 'hybrid-auto', upstreamBaseUrl: '', upstreamApiKey: '',
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
+  smartPcActiveMute: true,
 };
 
 export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; finalText?: string };
@@ -198,6 +199,9 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     hasAgentHubAuth,
     agentHubTokenMasked,
     sidebarPages: pages.length > 0 ? pages : [...DEFAULT_PRODUCT_SETTINGS.sidebarPages],
+    smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean'
+      ? src.smartPcActiveMute
+      : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
   };
 }
 

@@ -14,6 +14,7 @@ import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayC
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
+import { handleDesktopPresenceRoute, type DesktopActivityTracker } from './desktop-activity-tracker.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
@@ -30,6 +31,7 @@ export interface AgentHubRouteContext {
   runnerSidecar: AgentHubRunnerSidecarManager;
   localRunnerDirect?: LocalOsmatRunnerDirectClient;
   systemTelemetry?: DesktopSystemTelemetryService;
+  desktopActivity?: DesktopActivityTracker;
   crossDeviceBridge?: CrossDeviceBridge;
   productStore: ProductStore;
   store?: OsmatHubStore;
@@ -90,29 +92,7 @@ export async function handleEmbeddedAgentHubRoute(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/v1/desktop/presence') {
-    if (!ctx.systemTelemetry) {
-      sendJson(res, 200, {
-        ok: true,
-        hostname: '',
-        activityState: 'unknown',
-        idleSeconds: null,
-        shouldSuppressMobilePush: false,
-        sampledAt: new Date().toISOString(),
-      });
-      return true;
-    }
-    const snap = await ctx.systemTelemetry.getSnapshot(false);
-    sendJson(res, 200, {
-      ok: snap.ok,
-      hostname: snap.hostname,
-      activityState: snap.activityState,
-      idleSeconds: snap.idleSeconds,
-      shouldSuppressMobilePush: snap.activityState === 'active',
-      sampledAt: snap.sampledAt,
-    });
-    return true;
-  }
+  if (await handleDesktopPresenceRoute(req, res, pathname, method, ctx)) return true;
 
   if (method === 'GET' && pathname === '/v1/antigravity/swarms') {
     const swarms = await listAntigravitySwarms();

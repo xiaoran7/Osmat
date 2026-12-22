@@ -48,6 +48,7 @@ export interface ProductSettingsState {
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
   sidebarPages: MainPageId[];
+  smartPcActiveMute?: boolean;
 }
 
 export type ProductSettingsPatch = Partial<ProductSettingsState> & {

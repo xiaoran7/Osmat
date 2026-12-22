@@ -46,6 +46,7 @@ export interface OsmatConfigFileSchema {
   defaultExecutionPlane: ExecutionPlane;
   upstreamBaseUrl: string;
   agentHubBaseUrl: string;
+  smartPcActiveMute?: boolean;
   memoryPrivacy: 'file-only';
   paths: {
     memoryDir: string;
@@ -100,6 +101,7 @@ export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<Produ
   }
   if (typeof raw.upstreamBaseUrl === 'string') out.upstreamBaseUrl = raw.upstreamBaseUrl.trim();
   if (typeof raw.agentHubBaseUrl === 'string') out.agentHubBaseUrl = raw.agentHubBaseUrl.trim();
+  if (typeof raw.smartPcActiveMute === 'boolean') out.smartPcActiveMute = raw.smartPcActiveMute;
   return out;
 }
 
@@ -112,6 +114,7 @@ export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSe
     defaultExecutionPlane: settings.defaultExecutionPlane,
     upstreamBaseUrl: settings.upstreamBaseUrl,
     agentHubBaseUrl: settings.agentHubBaseUrl,
+    smartPcActiveMute: settings.smartPcActiveMute,
     memoryPrivacy: 'file-only',
     paths: {
       memoryDir: 'memory',

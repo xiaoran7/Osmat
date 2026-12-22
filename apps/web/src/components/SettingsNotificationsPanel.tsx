@@ -710,12 +710,15 @@ export function SettingsNotificationsPanel({
                   : '你在电脑前活跃操作时自动跳过手机端重复推送；离开电脑空闲后自动恢复推送至手机'
               }
               checked={prefs.notifications.smartPcActiveMute !== false}
-              onChange={(on) =>
+              onChange={(on) => {
                 updateUiPrefs((p) => ({
                   ...p,
                   notifications: { ...p.notifications, smartPcActiveMute: on },
-                }))
-              }
+                }));
+                if (store.connectionMode === 'server-hub') {
+                  void store.updateSettings({ smartPcActiveMute: on });
+                }
+              }}
             />
             <SettingsDivider />
           </>

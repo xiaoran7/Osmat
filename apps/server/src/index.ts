@@ -24,6 +24,7 @@ import { AgentHubGatewayClient } from './agenthub-client.js';
 import { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { CrossDeviceBridge } from './cross-device-bridge.js';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
+import { DesktopActivityTracker, createDesktopPcActivityProvider } from './desktop-activity-tracker.js';
 import { DesktopNativeBridge, type DesktopNativeBridgeOptions, type DriverExecInvocation } from './desktop-bridge.js';
 import { DesktopSystemTelemetryService, probeOpenUuConfigMetadata } from './desktop-system-telemetry.js';
 import { StaticAssetCache } from './http-perf.js';
@@ -259,14 +260,12 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     desktopBridge,
     serverVersion: SERVER_VERSION,
   });
+  const desktopActivity = new DesktopActivityTracker();
   const fcmPush = new FcmPushService({
     dataDir: options.dataDir,
     serviceAccountPath: options.fcmServiceAccountPath,
     fetchImpl: options.fetchImpl,
-    pcActivityProvider: async () => {
-      const snap = await systemTelemetry.getSnapshot(false);
-      return snap.activityState;
-    },
+    pcActivityProvider: createDesktopPcActivityProvider(systemTelemetry, desktopActivity),
   });
   const runnerSidecar = new AgentHubRunnerSidecarManager({
     runnerBinPath: options.agentHubRunnerBin,
@@ -499,7 +498,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
       if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
       if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl })) return;
-      if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
+      if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
       if (await handleOsmatProductRoute(req, res, reqUrl, store, productOptions)) return;
       if (await handleOsmatM4Route(req, res, reqUrl, store, { workspaceRoot: workspace.rootDir })) return;
       if (await handleOsmatM3Route(req, res, reqUrl, store, m3Options)) return;

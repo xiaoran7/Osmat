@@ -614,6 +614,7 @@ export async function sendFcmPushNotification(params: {
   body?: string;
   type?: 'reply' | 'approval' | 'test' | 'alert';
   sessionId?: string;
+  runId?: string;
   approvalId?: string;
   deviceId?: string;
   test?: boolean;

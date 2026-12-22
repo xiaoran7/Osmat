@@ -31,6 +31,7 @@ export interface ProductSettings {
   agentHubCfClientId: string;
   agentHubCfClientSecret: string;
   sidebarPages: string[];
+  smartPcActiveMute: boolean;
 }
 
 export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret'> {
@@ -289,6 +290,7 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     agentHubCfClientId: typeof patch.agentHubCfClientId === 'string' ? stripCredentialCrLf(patch.agentHubCfClientId) : base.agentHubCfClientId,
     agentHubCfClientSecret: typeof patch.agentHubCfClientSecret === 'string' ? stripCredentialCrLf(patch.agentHubCfClientSecret) : base.agentHubCfClientSecret,
     sidebarPages: pages,
+    smartPcActiveMute: typeof patch.smartPcActiveMute === 'boolean' ? patch.smartPcActiveMute : base.smartPcActiveMute,
   };
 }
 
@@ -319,6 +321,7 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
       agentHubCfClientId: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_ID || ''),
       agentHubCfClientSecret: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_SECRET || ''),
       sidebarPages: [...DEFAULT_SIDEBAR_PAGES],
+      smartPcActiveMute: true,
     },
   };
 }

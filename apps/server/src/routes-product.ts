@@ -294,6 +294,7 @@ export async function handleOsmatProductRoute(
       body: msgBody,
       type,
       sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+      runId: typeof body.runId === 'string' ? body.runId : undefined,
       approvalId: typeof body.approvalId === 'string' ? body.approvalId : undefined,
       deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
       suppressWhenPcActive: !isTest && body.suppressWhenPcActive === true,
@@ -434,6 +435,7 @@ export async function handleOsmatProductRoute(
       ...(typeof body.agentHubCfClientId === 'string' ? { agentHubCfClientId: body.agentHubCfClientId } : {}),
       ...(clearHubCfSecret ? { agentHubCfClientSecret: '' } : nextHubCfSecret ? { agentHubCfClientSecret: nextHubCfSecret } : {}),
       ...(Array.isArray(body.sidebarPages) ? { sidebarPages: body.sidebarPages.map((p) => String(p)) } : {}),
+      ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
     };
     productStore.updateSettings(patch);
     invalidateMagpieDiscoveryCache();

@@ -212,8 +212,9 @@ export function createDetachedRunEventSink(params: {
               body: `${req.code}: ${req.reason}`.slice(0, 200),
               type: 'approval',
               sessionId,
+              runId,
               approvalId,
-              suppressWhenPcActive: true,
+              suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
             })
             .catch(() => {});
         }
