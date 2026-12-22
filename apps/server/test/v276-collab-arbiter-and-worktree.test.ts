@@ -9,7 +9,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { WireStreamFn } from '@osmat/protocol';
+import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
+import { createServerHostToolHandlers } from '../src/production-executors.js';
 import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { CollabRuntime } from '../src/routes-collab.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
@@ -344,5 +348,247 @@ describe('HTTP /v1/collab/* and /v1/arbiter/* Routes', () => {
     });
     expect(mergeRes.status).toBe(200);
     expect(existsSync(join(repo, 'src', 'http-slot.ts'))).toBe(true);
+  });
+});
+
+describe('Shared RepoArbiter Shell Guard for bg_process & execTermux', () => {
+  it('blocks bg_process start/write_stdin and mutating execTermux under readonly and scoped_shared leases while allowing safe commands', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-shell-guard-');
+    const baseWorkspace = new NodeWorkspaceOperations(repo, { dataDir });
+    const runtime = new CollabRuntime({ dataDir, workspace: baseWorkspace });
+    activeClosables.push(runtime);
+    const mgr = new BackgroundProcessManager();
+
+    try {
+      // 1. Readonly lease
+      const roPrep = runtime.prepareRunWorkspace({
+        runId: 'run-ro',
+        sessionId: 'sess-ro',
+        workspaceRoot: repo,
+        baseWorkspace,
+        agentLabel: 'reviewer',
+        taskTitle: 'Readonly review',
+        collabMode: 'readonly',
+      });
+      expect(roPrep.ok).toBe(true);
+      expect(roPrep.checkShellCommand).toBeTypeOf('function');
+
+      const roBg = buildBgProcessToolsRuntime({
+        workspaceRoot: repo,
+        manager: mgr,
+        checkShellCommand: roPrep.checkShellCommand,
+        collabMode: roPrep.mode,
+      });
+      const roStart = await roBg.execute({
+        name: 'bg_process',
+        input: { action: 'start', command: 'git status --short' },
+      });
+      expect(roStart?.ok).toBe(false);
+      expect(roStart?.isError).toBe(true);
+      expect(roStart?.content).toContain('readonly');
+      expect(mgr.listTasks(repo)).toHaveLength(0);
+
+      const roStdin = await roBg.execute({
+        name: 'bg_process',
+        input: { action: 'write_stdin', taskId: 'bg_any', input: 'echo hi' },
+      });
+      expect(roStdin?.ok).toBe(false);
+      expect(roStdin?.isError).toBe(true);
+      expect(roStdin?.content).toContain('readonly');
+
+      const roHandlers = createServerHostToolHandlers({
+        workspace: baseWorkspace,
+        sessionId: 'sess-ro',
+        skipAdbProbe: true,
+        checkShellCommand: roPrep.checkShellCommand,
+      });
+      const roMutGit = await roHandlers.execTermux!({ engine: 'builtin-shell', command: 'git commit -m "blocked"' });
+      expect(roMutGit.ok).toBe(false);
+      expect(roMutGit.exitCode).toBe(126);
+      expect(roMutGit.stderr).toContain('DESTRUCTIVE_GIT_BLOCKED');
+      expect(roMutGit.stderr).toContain('readonly');
+
+      const roReadGit = await roHandlers.execTermux!({ engine: 'builtin-shell', command: 'git status --short' });
+      expect(roReadGit.ok).toBe(true);
+      expect(roReadGit.exitCode).toBe(0);
+      roPrep.release();
+
+      // 2. Scoped shared lease
+      const sharedPrep = runtime.prepareRunWorkspace({
+        runId: 'run-shared',
+        sessionId: 'sess-shared',
+        workspaceRoot: repo,
+        baseWorkspace,
+        agentLabel: 'worker-1',
+        taskTitle: 'Scoped edit',
+        collabMode: 'scoped_shared',
+        writeScope: { allowGlobs: ['src/**'] },
+      });
+      expect(sharedPrep.ok).toBe(true);
+
+      const sharedBg = buildBgProcessToolsRuntime({
+        workspaceRoot: repo,
+        manager: mgr,
+        checkShellCommand: sharedPrep.checkShellCommand,
+        collabMode: sharedPrep.mode,
+      });
+      const blockedBgStart = await sharedBg.execute({
+        name: 'bg_process',
+        input: { action: 'start', command: 'git reset --hard HEAD' },
+      });
+      expect(blockedBgStart?.ok).toBe(false);
+      expect(blockedBgStart?.content).toContain('DESTRUCTIVE_GIT_BLOCKED');
+      expect(mgr.listTasks(repo)).toHaveLength(0);
+
+      const allowedBgStart = await sharedBg.execute({
+        name: 'bg_process',
+        input: { action: 'start', command: 'git status --short' },
+      });
+      expect(allowedBgStart?.ok).toBe(true);
+
+      const stdinTarget = await sharedBg.execute({
+        name: 'bg_process',
+        input: { action: 'start', command: `${process.execPath} -e "process.stdin.resume()"` },
+      });
+      expect(stdinTarget?.ok).toBe(true);
+      const startedTaskId = (JSON.parse(stdinTarget!.content) as { task: { taskId: string } }).task.taskId;
+
+      const blockedStdin = await sharedBg.execute({
+        name: 'bg_process',
+        input: { action: 'write_stdin', taskId: startedTaskId, input: 'git reset --hard HEAD' },
+      });
+      expect(blockedStdin?.ok).toBe(false);
+      expect(blockedStdin?.content).toContain('DESTRUCTIVE_GIT_BLOCKED');
+
+      const allowedStdin = await sharedBg.execute({
+        name: 'bg_process',
+        input: { action: 'write_stdin', taskId: startedTaskId, input: 'git status --short' },
+      });
+      expect(allowedStdin?.ok).toBe(true);
+
+      const sessionCwds = new Map<string, string>();
+      const sharedHandlers = createServerHostToolHandlers({
+        workspace: baseWorkspace,
+        sessionId: 'sess-shared',
+        sessionCwds,
+        skipAdbProbe: true,
+        checkShellCommand: sharedPrep.checkShellCommand,
+      });
+      const blockedTerm = await sharedHandlers.execTermux!({ engine: 'builtin-shell', command: 'git reset --hard HEAD' });
+      expect(blockedTerm.ok).toBe(false);
+      expect(blockedTerm.exitCode).toBe(126);
+      expect(blockedTerm.stderr).toContain('DESTRUCTIVE_GIT_BLOCKED');
+
+      const cdRes = await sharedHandlers.execTermux!({ engine: 'builtin-shell', command: 'cd src' });
+      expect(cdRes.ok).toBe(true);
+      expect(sessionCwds.get('sess-shared')).toContain('src');
+      const statusRes = await sharedHandlers.execTermux!({ engine: 'builtin-shell', command: 'git status --short' });
+      expect(statusRes.ok).toBe(true);
+      expect(statusRes.cwd).toContain('src');
+      sharedPrep.release();
+    } finally {
+      await mgr.stopAll();
+    }
+  });
+
+  it('wires RepoArbiter shell guard into bg_process and exec_termux during /v1/runs/stream while leaving /v1/terminal/exec unguarded', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-stream-guard-');
+    const capturedToolResults: Array<{ toolUseId: string; content: string; isError?: boolean }> = [];
+    let turn = 0;
+
+    const streamTurnOverride: WireStreamFn = async (req) => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          ok: true,
+          protocolUsed: 'anthropic-messages',
+          stopReason: 'tool_use',
+          thinking: '',
+          text: '',
+          toolCalls: [
+            { id: 'tc_bg_bad', name: 'bg_process', input: { action: 'start', command: 'git reset --hard HEAD' } },
+            { id: 'tc_term_bad', name: 'termux_exec', input: { engine: 'builtin-shell', command: 'git reset --hard HEAD' } },
+            { id: 'tc_term_ok', name: 'termux_exec', input: { engine: 'builtin-shell', command: 'git status --short' } },
+          ],
+          resolvedModel: req.model.id,
+          resolvedProvider: 'anthropic',
+          ttftMs: 5,
+          usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      }
+      for (const msg of req.messages) {
+        if (msg.role === 'tool_result') {
+          capturedToolResults.push({
+            toolUseId: msg.toolCallId,
+            content: msg.content,
+            isError: msg.isError,
+          });
+        }
+      }
+      req.onEvent?.({ type: 'text_delta', delta: 'done' });
+      return {
+        ok: true,
+        protocolUsed: 'anthropic-messages',
+        stopReason: 'end_turn',
+        thinking: '',
+        text: 'done',
+        toolCalls: [],
+        resolvedModel: req.model.id,
+        resolvedProvider: 'anthropic',
+        ttftMs: 5,
+        usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      };
+    };
+
+    const server = createOsmatServer({
+      port: 0,
+      workspaceDir: repo,
+      dataDir,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      streamTurnOverride,
+    });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const streamRes = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Check repo',
+        modelId: 'anthropic/claude-opus-4-6',
+        executionPlane: 'phone-direct-api',
+        collabMode: 'scoped_shared',
+        writeScope: { allowGlobs: ['src/**'] },
+        disableApprovals: true,
+        tieredTools: false,
+      }),
+    });
+    expect(streamRes.status).toBe(200);
+    await streamRes.text();
+
+    const bgBad = capturedToolResults.find((r) => r.toolUseId === 'tc_bg_bad');
+    const termBad = capturedToolResults.find((r) => r.toolUseId === 'tc_term_bad');
+    const termOk = capturedToolResults.find((r) => r.toolUseId === 'tc_term_ok');
+    expect(bgBad?.isError).toBe(true);
+    expect(bgBad?.content).toContain('DESTRUCTIVE_GIT_BLOCKED');
+    expect(termBad?.isError).toBe(true);
+    expect(termBad?.content).toContain('DESTRUCTIVE_GIT_BLOCKED');
+    expect(termBad?.content).toContain('"exitCode":126');
+    expect(termOk?.isError).toBe(false);
+    expect(termOk?.content).toContain('"exitCode":0');
+
+    // Direct /v1/terminal/exec without a CollabRuntime lease remains unaffected
+    const directRes = await fetch(`${url}/v1/terminal/exec`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: 'builtin-shell', command: 'git status --short', workspacePath: repo }),
+    });
+    expect(directRes.status).toBe(200);
+    const directBody = (await directRes.json()) as { ok: boolean; exitCode: number };
+    expect(directBody.ok).toBe(true);
+    expect(directBody.exitCode).toBe(0);
   });
 });

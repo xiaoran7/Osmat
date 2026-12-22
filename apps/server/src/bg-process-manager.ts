@@ -9,7 +9,19 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
-import type { WireToolSchema } from '@osmat/protocol';
+import type { CollabDispatchMode, WireToolSchema } from '@osmat/protocol';
+
+export type BgShellCommandGuard = (command: string) => {
+  allowed: boolean;
+  code?: string;
+  reason?: string;
+  recoveryInstruction?: string;
+};
+
+function formatShellGuardError(gate: { code?: string; reason?: string; recoveryInstruction?: string }): string {
+  const detail = gate.recoveryInstruction || gate.reason || 'Command blocked by RepoArbiter.';
+  return gate.code && !detail.includes(gate.code) ? `BLOCKED (${gate.code}): ${detail}` : detail;
+}
 
 const MAX_CONCURRENT_TASKS = 6;
 const MAX_RETAINED_TASKS = 24;
@@ -142,11 +154,18 @@ export class BackgroundProcessManager {
     command: string;
     cwd?: string;
     label?: string;
+    checkShellCommand?: BgShellCommandGuard;
   }): { ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string } {
     const command = params.command.trim();
     if (!command) return { ok: false, error: 'Non-empty command is required.' };
     if (CATASTROPHIC_BG_CMD_RE.test(command)) {
       return { ok: false, error: 'Refused catastrophic command in background task runner.' };
+    }
+    if (params.checkShellCommand) {
+      const gate = params.checkShellCommand(command);
+      if (!gate.allowed) {
+        return { ok: false, error: formatShellGuardError(gate) };
+      }
     }
     const activeCount = Array.from(this.tasks.values()).filter((t) => t.status === 'running').length;
     if (activeCount >= MAX_CONCURRENT_TASKS) {
@@ -271,6 +290,8 @@ export async function stopAllBackgroundProcesses(): Promise<void> {
 export function buildBgProcessToolsRuntime(options: {
   workspaceRoot: string;
   manager?: BackgroundProcessManager;
+  checkShellCommand?: BgShellCommandGuard;
+  collabMode?: CollabDispatchMode;
 }): {
   tools: WireToolSchema[];
   execute: (call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
@@ -301,11 +322,19 @@ export function buildBgProcessToolsRuntime(options: {
     if (call.name !== 'bg_process') return null;
     const action = typeof call.input.action === 'string' ? call.input.action.trim() : '';
     if (action === 'start') {
+      if (options.collabMode === 'readonly') {
+        const res = {
+          ok: false,
+          error: 'BLOCKED (READONLY_LEASE): Background processes cannot be started in readonly mode.',
+        };
+        return { ok: false, isError: true, content: JSON.stringify(res) };
+      }
       const res = manager.startTask({
         workspaceRoot: options.workspaceRoot,
         command: String(call.input.command ?? ''),
         cwd: typeof call.input.cwd === 'string' ? call.input.cwd : undefined,
         label: typeof call.input.label === 'string' ? call.input.label : undefined,
+        checkShellCommand: options.checkShellCommand,
       });
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
@@ -319,9 +348,23 @@ export function buildBgProcessToolsRuntime(options: {
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'write_stdin') {
+      if (options.collabMode === 'readonly') {
+        const res = {
+          ok: false,
+          error: 'BLOCKED (READONLY_LEASE): Sending stdin to background processes is blocked in readonly mode.',
+        };
+        return { ok: false, isError: true, content: JSON.stringify(res) };
+      }
+      const stdinText = String(call.input.input ?? '');
+      if (options.checkShellCommand) {
+        const gate = options.checkShellCommand(stdinText);
+        if (!gate.allowed) {
+          return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: formatShellGuardError(gate) }) };
+        }
+      }
       const res = manager.writeStdin(
         String(call.input.taskId ?? ''),
-        String(call.input.input ?? ''),
+        stdinText,
         call.input.newline !== false,
       );
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };

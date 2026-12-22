@@ -10,6 +10,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type {
+  ArbiterWriteCheckResult,
   CollabDispatchMode,
   RepoCollabOverview,
   WorkspaceOperations,
@@ -59,6 +60,7 @@ export interface PrepareRunWorkspaceResult {
   repoKey: string;
   mode: CollabDispatchMode;
   slotId?: string;
+  checkShellCommand?: (command: string) => ArbiterWriteCheckResult;
   release: () => void;
 }
 
@@ -234,6 +236,12 @@ export class CollabRuntime {
       repoKey: identity.repoKey,
       mode,
       slotId: matchedSlot?.slotId,
+      checkShellCommand: (command: string) =>
+        this.arbiter.checkShellCommand({
+          runId: input.runId,
+          repoKey: identity.repoKey,
+          command,
+        }),
       release: () => {
         this.arbiter.releaseLease(input.runId);
       },

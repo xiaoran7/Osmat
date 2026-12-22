@@ -230,6 +230,13 @@ function resolveInitialSessionCwd(
   return clampCwdToWorkspace(workspaceRoot, target);
 }
 
+export type ShellCommandGuard = (command: string) => {
+  allowed: boolean;
+  code?: string;
+  reason?: string;
+  recoveryInstruction?: string;
+};
+
 export interface InteractiveTerminalContext {
   workspace: NodeWorkspaceOperations;
   sessionCwds: Map<string, string>;
@@ -237,6 +244,7 @@ export interface InteractiveTerminalContext {
   adbBinPath?: string;
   adbRunner?: AdbCommandRunner;
   signal?: AbortSignal;
+  checkShellCommand?: ShellCommandGuard;
 }
 
 export async function executeInteractiveTerminal(
@@ -262,6 +270,24 @@ export async function executeInteractiveTerminal(
       durationMs: 0,
       timedOut: false,
     };
+  }
+
+  if (ctx.checkShellCommand) {
+    const gate = ctx.checkShellCommand(command);
+    if (!gate.allowed) {
+      const detail = gate.recoveryInstruction || gate.reason || 'Command blocked by RepoArbiter.';
+      const stderr = gate.code && !detail.includes(gate.code) ? `BLOCKED (${gate.code}): ${detail}` : detail;
+      return {
+        ok: false,
+        engine,
+        cwd: activeCwd,
+        exitCode: 126,
+        stdout: '',
+        stderr,
+        durationMs: 0,
+        timedOut: false,
+      };
+    }
   }
 
   const startedAt = performance.now();
@@ -399,6 +425,7 @@ export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHa
   adbRunner?: AdbCommandRunner;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  checkShellCommand?: ShellCommandGuard;
 }
 
 export function createDesktopHandlers(desktopBridge?: DesktopNativeBridge): ExtendedHostToolHandlers {
@@ -637,6 +664,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
           adbBinPath: options.adbBinPath,
           adbRunner: options.adbRunner,
           signal: options.signal,
+          checkShellCommand: options.checkShellCommand,
         },
       );
     },

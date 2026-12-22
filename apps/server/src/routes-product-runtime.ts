@@ -545,7 +545,7 @@ export async function handleProductRuntimeRoute(
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
         skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
-        signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl,
+        signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl, checkShellCommand: collabPrep?.checkShellCommand,
         onCheckpointCreated: (cp) => { productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }); },
         onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
         onMemoryMutated: () => { productStore.persistMemoryFiles(); },
@@ -642,6 +642,8 @@ export async function handleProductRuntimeRoute(
       });
       const bgProcessRuntime = buildBgProcessToolsRuntime({
         workspaceRoot: effectiveWorkspace.rootDir,
+        checkShellCommand: collabPrep?.checkShellCommand,
+        collabMode: collabPrep?.mode,
       });
       const composedExtras = composeExtraToolRuntimes([
         magpieExtraTools && magpieExtraToolExecutor
