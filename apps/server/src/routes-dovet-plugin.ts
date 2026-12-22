@@ -16,10 +16,16 @@ import {
   describeFetchError,
   normalizeDovetChannel,
   normalizeDovetMessage,
+  normalizeDovetRoom,
   normalizeDovetServerUrl,
   redactUrlSecretsInMessage,
 } from '@osmat/plugins';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
+import {
+  DovetSendDeduplicator,
+  normalizeClientMessageId,
+  reconcileDovetMessageByClientId,
+} from './dovet-send-dedup.js';
 import {
   deliverWorkspaceFileViaDovet,
   pullDovetFileToWorkspace,
@@ -38,6 +44,7 @@ const SAFE_INLINE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.av
 
 export interface DovetPluginRouteContext {
   dovetPluginStore: DovetPluginStore;
+  dovetSendDedup?: DovetSendDeduplicator;
   workspace: NodeWorkspaceOperations;
   workspaceBrowser?: RegisteredWorkspaceBrowser;
   dataDir?: string | null;
@@ -412,19 +419,43 @@ export async function handleDovetPluginRoute(
       const body = await readJsonBody(req);
       const eff = ctx.dovetPluginStore.resolveEffectiveConnection();
       const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 64) : '';
+      const rawMeta = body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)
+        ? (body.meta as DovetMessageMeta)
+        : undefined;
+      const clientMessageId = normalizeClientMessageId(
+        body.clientMessageId ?? rawMeta?.clientMessageId ?? decodeHeaderValue(req.headers['x-dovet-idempotency-key']),
+      );
+      const room = normalizeDovetRoom(typeof body.room === 'string' ? body.room : eff.defaultRoom, eff.defaultRoom);
+      const sender = typeof body.sender === 'string' ? body.sender : eff.senderId;
+      const senderName = typeof body.senderName === 'string' ? body.senderName : eff.senderName;
       const meta: DovetMessageMeta = {
         kind: 'delivery',
         source: 'osmat',
         ...(summary ? { summary } : {}),
-        ...(body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta) ? (body.meta as DovetMessageMeta) : {}),
+        ...rawMeta,
+        ...(clientMessageId ? { clientMessageId } : {}),
       };
-      const delivered = await client.sendText({
+      const sendTask = () => client.sendText({
         text: typeof body.text === 'string' ? body.text : '',
-        room: typeof body.room === 'string' ? body.room : eff.defaultRoom,
-        sender: typeof body.sender === 'string' ? body.sender : eff.senderId,
-        senderName: typeof body.senderName === 'string' ? body.senderName : eff.senderName,
+        room,
+        sender,
+        senderName,
         meta,
       });
+      const delivered = clientMessageId && ctx.dovetSendDedup
+        ? await ctx.dovetSendDedup.run(
+          { serverUrl: client.serverUrl, room, operation: 'text', clientMessageId },
+          sendTask,
+          () => reconcileDovetMessageByClientId({
+            client,
+            room,
+            expectedType: 'text',
+            clientMessageId,
+            fallbackSender: sender,
+            fallbackSenderName: senderName,
+          }),
+        )
+        : await sendTask();
       sendJson(res, 200, delivered);
       return true;
     }
@@ -434,20 +465,57 @@ export async function handleDovetPluginRoute(
       const fileName = decodeHeaderValue(req.headers['x-dovet-filename']) || searchParams.get('filename') || 'upload.bin';
       const roomHeader = req.headers['x-dovet-room'];
       const roomRaw = roomHeader !== undefined ? decodeHeaderValue(roomHeader) : (searchParams.get('room') ?? eff.defaultRoom);
+      const room = normalizeDovetRoom(roomRaw, eff.defaultRoom);
       const summary = decodeHeaderValue(req.headers['x-dovet-summary']).slice(0, 64);
       const sender = decodeHeaderValue(req.headers['x-dovet-sender']) || eff.senderId;
       const senderName = decodeHeaderValue(req.headers['x-dovet-sender-name']) || eff.senderName;
       const allowSidecar = decodeHeaderValue(req.headers['x-dovet-allow-sidecar']) === 'true';
+      const clientMessageId = normalizeClientMessageId(
+        decodeHeaderValue(req.headers['x-dovet-idempotency-key']) || searchParams.get('clientMessageId'),
+      );
       const bytes = await readRawBinaryBody(req, MAX_PROXY_UPLOAD_BYTES);
-      const delivered = await client.uploadFileBytes({
+      const abort = new AbortController();
+      const onDisconnect = (): void => {
+        if (!res.writableEnded) abort.abort(new Error('client_disconnected'));
+      };
+      res.on('close', onDisconnect);
+      req.on('aborted', onDisconnect);
+      const uploadTask = () => client.uploadFileBytes({
         fileName,
         bytes,
-        room: roomRaw,
+        room,
         sender,
         senderName,
         allowSidecar,
-        meta: { kind: 'delivery', source: 'osmat-web', ...(summary ? { summary } : {}) },
+        signal: abort.signal,
+        meta: {
+          kind: 'delivery',
+          source: 'osmat-web',
+          ...(summary ? { summary } : {}),
+          ...(clientMessageId ? { clientMessageId } : {}),
+        },
       });
+      let delivered;
+      try {
+        delivered = clientMessageId && ctx.dovetSendDedup
+          ? await ctx.dovetSendDedup.run(
+            { serverUrl: client.serverUrl, room, operation: 'upload', clientMessageId },
+            uploadTask,
+            () => reconcileDovetMessageByClientId({
+              client,
+              room,
+              expectedType: 'file',
+              clientMessageId,
+              fallbackSender: sender,
+              fallbackSenderName: senderName,
+            }),
+          )
+          : await uploadTask();
+      } finally {
+        res.off('close', onDisconnect);
+        req.off('aborted', onDisconnect);
+      }
+      if (abort.signal.aborted || res.writableEnded) return true;
       sendJson(res, 200, delivered);
       return true;
     }
@@ -456,17 +524,38 @@ export async function handleDovetPluginRoute(
       const body = await readJsonBody(req);
       const wsRoot = resolveWorkspaceRoot(ctx, body.workspacePath);
       const eff = ctx.dovetPluginStore.resolveEffectiveConnection();
-      const delivered = await deliverWorkspaceFileViaDovet({
+      const room = normalizeDovetRoom(typeof body.room === 'string' ? body.room : eff.defaultRoom, eff.defaultRoom);
+      const sender = typeof body.sender === 'string' ? body.sender : eff.senderId;
+      const senderName = typeof body.senderName === 'string' ? body.senderName : eff.senderName;
+      const clientMessageId = normalizeClientMessageId(
+        body.clientMessageId ?? decodeHeaderValue(req.headers['x-dovet-idempotency-key']),
+      );
+      const deliverTask = () => deliverWorkspaceFileViaDovet({
         client,
         workspaceRoot: wsRoot,
         filePath: typeof body.path === 'string' ? body.path : '',
-        room: typeof body.room === 'string' ? body.room : eff.defaultRoom,
+        room,
         summary: typeof body.summary === 'string' ? body.summary : undefined,
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        clientMessageId,
         allowSidecar: body.allowSidecar === true,
-        sender: typeof body.sender === 'string' ? body.sender : eff.senderId,
-        senderName: typeof body.senderName === 'string' ? body.senderName : eff.senderName,
+        sender,
+        senderName,
       });
+      const delivered = clientMessageId && ctx.dovetSendDedup
+        ? await ctx.dovetSendDedup.run(
+          { serverUrl: client.serverUrl, room, operation: 'deliver-workspace-file', clientMessageId },
+          deliverTask,
+          () => reconcileDovetMessageByClientId({
+            client,
+            room,
+            expectedType: 'file',
+            clientMessageId,
+            fallbackSender: sender,
+            fallbackSenderName: senderName,
+          }),
+        )
+        : await deliverTask();
       sendJson(res, 200, delivered);
       return true;
     }

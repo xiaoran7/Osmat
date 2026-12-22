@@ -114,22 +114,16 @@ export function resolveJailedWorkspaceFile(workspaceRoot: string, inputPath: str
   return { absPath: realTarget, relPath: relReal.replaceAll('\\', '/') };
 }
 
-export async function deliverWorkspaceFileViaDovet(params: {
-  client: DovetRelayClient;
-  workspaceRoot: string;
-  filePath: string;
-  room?: string;
-  summary?: string;
-  sessionId?: string;
-  allowSidecar?: boolean;
-  sender?: string;
-  senderName?: string;
-}) {
-  const { absPath, relPath } = resolveJailedWorkspaceFile(params.workspaceRoot, params.filePath);
+export function validateWorkspaceFileForDovet(
+  workspaceRoot: string,
+  filePath: string,
+  allowSidecar = false,
+): { absPath: string; relPath: string; fileName: string; size: number } {
+  const { absPath, relPath } = resolveJailedWorkspaceFile(workspaceRoot, filePath);
   const fenceErr = checkDovetSecurityFence(absPath);
   if (fenceErr) throw new DovetRelayError('DOVET_SENSITIVE_FILE_BLOCKED', fenceErr, 403);
   const fileName = basename(absPath);
-  if (!params.allowSidecar) {
+  if (!allowSidecar) {
     const noiseErr = checkDovetSidecarNoise(fileName);
     if (noiseErr) throw new DovetRelayError('DOVET_SIDECAR_BLOCKED', noiseErr, 400);
   }
@@ -139,6 +133,23 @@ export async function deliverWorkspaceFileViaDovet(params: {
   if (st.size > DOVET_MAX_FILE_BYTES) {
     throw new DovetRelayError('DOVET_FILE_TOO_LARGE', `"${fileName}" 超过 256 MB 限制，请改用 LocalSend。`, 413);
   }
+  return { absPath, relPath, fileName, size: st.size };
+}
+
+export async function deliverWorkspaceFileViaDovet(params: {
+  client: DovetRelayClient;
+  workspaceRoot: string;
+  filePath: string;
+  room?: string;
+  summary?: string;
+  sessionId?: string;
+  clientMessageId?: string;
+  allowSidecar?: boolean;
+  sender?: string;
+  senderName?: string;
+  signal?: AbortSignal;
+}) {
+  const { absPath, fileName } = validateWorkspaceFileForDovet(params.workspaceRoot, params.filePath, params.allowSidecar);
   const bytes = new Uint8Array(await readFile(absPath));
   const meta: DovetMessageMeta = {
     kind: 'delivery',
@@ -146,6 +157,7 @@ export async function deliverWorkspaceFileViaDovet(params: {
     workspace: basename(params.workspaceRoot) || 'workspace',
     ...(params.summary?.trim() ? { summary: params.summary.trim().slice(0, 64) } : {}),
     ...(params.sessionId?.trim() ? { sessionId: params.sessionId.trim().slice(0, 64) } : {}),
+    ...(params.clientMessageId?.trim() ? { clientMessageId: params.clientMessageId.trim().slice(0, 128) } : {}),
   };
   return params.client.uploadFileBytes({
     fileName,
@@ -156,6 +168,7 @@ export async function deliverWorkspaceFileViaDovet(params: {
     meta,
     allowSidecar: params.allowSidecar,
     sourcePathForFence: absPath,
+    signal: params.signal,
   });
 }
 

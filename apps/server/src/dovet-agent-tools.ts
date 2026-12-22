@@ -6,9 +6,12 @@
  * - Composes cleanly alongside Magpie MCP tools via `composeExtraToolRuntimes`.
  * Author: Tanner
  */
+import { randomUUID } from 'node:crypto';
 import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, WireToolSchema } from '@osmat/protocol';
 import { DovetRelayClient, DovetRelayError, describeFetchError } from '@osmat/plugins';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
+import { normalizeClientMessageId } from './dovet-send-dedup.js';
+import { validateWorkspaceFileForDovet } from './dovet-workspace-bridge.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { deliverWorkspaceFileViaDovet, pullDovetFileToWorkspace } from './routes-dovet-plugin.js';
 
@@ -77,6 +80,7 @@ export function buildDovetAgentToolsRuntime(params: {
           role: { type: 'string', description: 'Optional multi-agent meeting role tag.' },
           round: { type: 'number', description: 'Optional multi-agent meeting round number.' },
           replyTo: { type: 'number', description: 'Optional Dovet message ID being replied to.' },
+          clientMessageId: { type: 'string', description: 'Optional idempotency key for safe retries.' },
         },
       },
     },
@@ -147,10 +151,17 @@ export function buildDovetAgentToolsRuntime(params: {
         const room = typeof call.input.room === 'string' ? call.input.room : eff.defaultRoom;
         const summary = typeof call.input.summary === 'string' ? call.input.summary.trim().slice(0, 64) : undefined;
         const allowSidecar = call.input.allowSidecar === true;
+        if (filePath) {
+          validateWorkspaceFileForDovet(params.workspaceRoot, filePath, allowSidecar);
+        }
+        const baseClientMsgId = normalizeClientMessageId(call.input.clientMessageId) ?? `agent-${randomUUID()}`;
+        const textClientMsgId = filePath ? `${baseClientMsgId}:text` : baseClientMsgId;
+        const fileClientMsgId = text ? `${baseClientMsgId}:file` : baseClientMsgId;
         const extraMeta: DovetMessageMeta = {
           kind: 'delivery',
           source: 'osmat-agent',
           sessionId: params.sessionId,
+          clientMessageId: textClientMsgId,
           ...(summary ? { summary } : {}),
           ...(typeof call.input.role === 'string' && call.input.role.trim() ? { role: call.input.role.trim().slice(0, 48) } : {}),
           ...(typeof call.input.round === 'number' && Number.isFinite(call.input.round) ? { round: call.input.round } : {}),
@@ -171,6 +182,7 @@ export function buildDovetAgentToolsRuntime(params: {
             room,
             summary,
             sessionId: params.sessionId,
+            clientMessageId: fileClientMsgId,
             allowSidecar,
           });
           out.room = fileRes.room;

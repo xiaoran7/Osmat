@@ -54,7 +54,7 @@ export interface DovetApiOutcome<T> {
 
 async function fetchDovetJson<T>(path: string, init: RequestInit = {}): Promise<DovetApiOutcome<T>> {
   const url = resolveHubApiUrl(path);
-  const timeoutMs = /\/(?:upload|deliver-workspace-file|pull-to-workspace)/.test(path) ? 60_000 : 20_000;
+  const timeoutMs = /\/(?:upload|deliver-workspace-file|pull-to-workspace)/.test(path) ? 180_000 : 20_000;
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
   try {
@@ -165,15 +165,21 @@ export async function sendDovetTextRemote(params: {
   room: string;
   summary?: string;
   sessionId?: string;
+  clientMessageId?: string;
 }): Promise<DovetApiOutcome<DovetDeliverResult>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (params.clientMessageId?.trim()) {
+    headers['X-Dovet-Idempotency-Key'] = params.clientMessageId.trim();
+  }
   return fetchDovetJson('/v1/plugins/dovet/text', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       text: params.text,
       room: params.room,
       ...(params.summary ? { summary: params.summary } : {}),
       ...(params.sessionId ? { meta: { sessionId: params.sessionId } } : {}),
+      ...(params.clientMessageId?.trim() ? { clientMessageId: params.clientMessageId.trim() } : {}),
     }),
   });
 }
@@ -184,6 +190,7 @@ export async function uploadDovetFileRemote(params: {
   room: string;
   summary?: string;
   allowSidecar?: boolean;
+  clientMessageId?: string;
 }): Promise<DovetApiOutcome<DovetDeliverResult>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/octet-stream',
@@ -192,6 +199,7 @@ export async function uploadDovetFileRemote(params: {
   };
   if (params.summary?.trim()) headers['X-Dovet-Summary'] = encodeURIComponent(params.summary.trim().slice(0, 64));
   if (params.allowSidecar) headers['X-Dovet-Allow-Sidecar'] = 'true';
+  if (params.clientMessageId?.trim()) headers['X-Dovet-Idempotency-Key'] = params.clientMessageId.trim();
   return fetchDovetJson('/v1/plugins/dovet/upload', {
     method: 'POST',
     headers,
@@ -205,10 +213,15 @@ export async function deliverWorkspaceFileRemote(params: {
   workspacePath?: string;
   summary?: string;
   allowSidecar?: boolean;
+  clientMessageId?: string;
 }): Promise<DovetApiOutcome<DovetDeliverResult>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (params.clientMessageId?.trim()) {
+    headers['X-Dovet-Idempotency-Key'] = params.clientMessageId.trim();
+  }
   return fetchDovetJson('/v1/plugins/dovet/deliver-workspace-file', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(params),
   });
 }

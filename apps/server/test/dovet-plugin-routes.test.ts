@@ -509,4 +509,208 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     expect(overrideProbe.status).toBe(200);
     expect(seenAuths.every((a) => a === null)).toBe(true);
   });
+
+  it('deduplicates concurrent double-clicks, reconciles dropped receipts via listMessages, aborts disconnected uploads, and validates agent files before text', async () => {
+    const dataDir = makeDir('osmat-dovet-dedup-data-');
+    const wsDir = makeDir('osmat-dovet-dedup-ws-');
+    writeFileSync(join(wsDir, 'valid.txt'), 'hello-workspace', 'utf8');
+    writeFileSync(join(wsDir, 'SHA256SUMS.txt'), 'noise', 'utf8');
+
+    const stored: Array<Record<string, unknown>> = [];
+    let nextId = 50;
+    let textPostCount = 0;
+    let uploadChunkPosts = 0;
+    let uploadFinishCount = 0;
+    let dropNextText = false;
+    let dropNextFinish = false;
+    let delayTextMs = 0;
+    let releaseFirstChunk: (() => void) | null = null;
+    const chunksByUuid = new Map<string, { name: string; size: number }>();
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const meta = headers['X-Dovet-Meta']
+        ? (JSON.parse(decodeURIComponent(headers['X-Dovet-Meta'])) as Record<string, unknown>)
+        : undefined;
+
+      if (url.includes('/messages') && method === 'GET') {
+        return new Response(JSON.stringify({ code: 200, result: { room: 'osmat', items: stored, hasMore: false, total: stored.length } }), { status: 200 });
+      }
+      if (url.includes('/text') && method === 'POST') {
+        textPostCount += 1;
+        if (delayTextMs > 0) await new Promise((r) => setTimeout(r, delayTextMs));
+        const id = nextId++;
+        stored.push({ id, type: 'text', room: 'osmat', sender: 'osmat', senderName: 'Osma', text: String(init?.body ?? ''), time: 1765000200, meta });
+        if (dropNextText) {
+          dropNextText = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(JSON.stringify({ code: 200, result: { id, room: 'osmat', url: `${url}/${id}` } }), { status: 200 });
+      }
+      if (url.endsWith('/upload/chunk') && method === 'POST') {
+        const upId = `dddddddddddddddddddddddddddddd${String(nextId).padStart(2, '0')}`;
+        chunksByUuid.set(upId, { name: String(init?.body ?? 'upload.bin'), size: 0 });
+        return new Response(JSON.stringify({ code: 200, result: { uuid: upId } }), { status: 200 });
+      }
+      const chunkMatch = url.match(/\/upload\/chunk\/([0-9a-f]{32})$/i);
+      if (chunkMatch && method === 'POST') {
+        uploadChunkPosts += 1;
+        const rec = chunksByUuid.get(chunkMatch[1]!);
+        if (rec && init?.body instanceof Uint8Array) rec.size += init.body.byteLength;
+        if (releaseFirstChunk) {
+          await new Promise<void>((resolveWait, rejectWait) => {
+            init?.signal?.addEventListener('abort', () => rejectWait(new Error('aborted')), { once: true });
+            releaseFirstChunk = () => resolveWait();
+          });
+        }
+        return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+      }
+      const finMatch = url.match(/\/upload\/finish\/([0-9a-f]{32})/i);
+      if (finMatch && method === 'POST') {
+        uploadFinishCount += 1;
+        const upId = finMatch[1]!;
+        const rec = chunksByUuid.get(upId);
+        const id = nextId++;
+        stored.push({ id, type: 'file', room: 'osmat', sender: 'osmat', senderName: 'Osma', name: rec?.name ?? 'upload.bin', size: rec?.size ?? 0, cache: upId, time: 1765000201, meta });
+        if (dropNextFinish) {
+          dropNextFinish = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(JSON.stringify({ code: 200, result: { id, room: 'osmat', name: rec?.name ?? 'upload.bin', cache: upId, size: rec?.size ?? 0 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true, fetchImpl: mockFetch });
+    servers.push(srv);
+    const { url, port } = await srv.start(0, '127.0.0.1');
+
+    await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://relay-a.example.org', defaultRoom: 'osmat' }),
+    });
+
+    // 1. Concurrent double-click text send coalesces into 1 upstream POST
+    delayTextMs = 30;
+    const [r1, r2] = await Promise.all([
+      fetch(`${url}/v1/plugins/dovet/text`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'key-double-1' },
+        body: JSON.stringify({ text: 'hello once', room: 'osmat', clientMessageId: 'key-double-1' }),
+      }),
+      fetch(`${url}/v1/plugins/dovet/text`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'key-double-1' },
+        body: JSON.stringify({ text: 'hello once', room: 'osmat', clientMessageId: 'key-double-1' }),
+      }),
+    ]);
+    delayTextMs = 0;
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const j1 = (await r1.json()) as { textMessageId?: number };
+    const j2 = (await r2.json()) as { textMessageId?: number };
+    expect(j1.textMessageId).toBe(j2.textMessageId);
+    expect(textPostCount).toBe(1);
+
+    // 2. Dropped upstream receipt on text reconciles via listMessages on retry
+    dropNextText = true;
+    const dropRes1 = await fetch(`${url}/v1/plugins/dovet/text`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'key-drop-text' },
+      body: JSON.stringify({ text: 'reconciled text', room: 'osmat', clientMessageId: 'key-drop-text' }),
+    });
+    expect(dropRes1.status).toBe(502);
+    expect(textPostCount).toBe(2);
+
+    const dropRes2 = await fetch(`${url}/v1/plugins/dovet/text`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'key-drop-text' },
+      body: JSON.stringify({ text: 'reconciled text', room: 'osmat', clientMessageId: 'key-drop-text' }),
+    });
+    expect(dropRes2.status).toBe(200);
+    expect(textPostCount).toBe(2);
+
+    // 3. Dropped upstream receipt on file upload reconciles via listMessages on retry
+    dropNextFinish = true;
+    const up1 = await fetch(`${url}/v1/plugins/dovet/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Dovet-Filename': 'doc.txt',
+        'X-Dovet-Room': 'osmat',
+        'X-Dovet-Idempotency-Key': 'key-drop-file',
+      },
+      body: new TextEncoder().encode('file-payload'),
+    });
+    expect(up1.status).toBe(502);
+    expect(uploadFinishCount).toBe(1);
+
+    const up2 = await fetch(`${url}/v1/plugins/dovet/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Dovet-Filename': 'doc.txt',
+        'X-Dovet-Room': 'osmat',
+        'X-Dovet-Idempotency-Key': 'key-drop-file',
+      },
+      body: new TextEncoder().encode('file-payload'),
+    });
+    expect(up2.status).toBe(200);
+    expect(uploadFinishCount).toBe(1);
+
+    // 4. Client disconnect during upload aborts upstream chunked write immediately
+    const finishCountBeforeAbort = uploadFinishCount;
+    const chunksBeforeAbort = uploadChunkPosts;
+    releaseFirstChunk = () => {};
+    await new Promise<void>((resolveReq) => {
+      const req = httpRequest({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/v1/plugins/dovet/upload',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Dovet-Filename': 'abort-me.bin',
+          'X-Dovet-Room': 'osmat',
+          'Content-Length': String(2 * 1024 * 1024 + 64),
+        },
+      });
+      req.on('error', () => resolveReq());
+      req.write(Buffer.alloc(2 * 1024 * 1024 + 64, 0x41));
+      req.end();
+      setTimeout(() => {
+        req.destroy();
+        setTimeout(() => resolveReq(), 60);
+      }, 40);
+    });
+    releaseFirstChunk = null;
+    expect(uploadChunkPosts).toBe(chunksBeforeAbort + 1);
+    expect(uploadFinishCount).toBe(finishCountBeforeAbort);
+
+    // 5. Agent tool dovet_deliver validates workspace file BEFORE sending companion text
+    const textCountBeforeAgent = textPostCount;
+    const agentRt = buildDovetAgentToolsRuntime({
+      dovetPluginStore: srv.dovetPluginStore,
+      workspaceRoot: wsDir,
+      sessionId: 'sess-validate',
+      fetchImpl: mockFetch,
+    });
+    const badFileRes = await agentRt!.execute({
+      name: 'dovet_deliver',
+      input: { text: 'should not be sent', path: 'SHA256SUMS.txt', clientMessageId: 'agent-bad-1' },
+    });
+    expect(badFileRes?.ok).toBe(false);
+    expect(textPostCount).toBe(textCountBeforeAgent);
+
+    const goodDeliver = await agentRt!.execute({
+      name: 'dovet_deliver',
+      input: { text: 'valid note', path: 'valid.txt', clientMessageId: 'agent-good-1' },
+    });
+    expect(goodDeliver?.ok).toBe(true);
+    expect(stored.some((m) => (m.meta as Record<string, unknown> | undefined)?.clientMessageId === 'agent-good-1:text')).toBe(true);
+    expect(stored.some((m) => (m.meta as Record<string, unknown> | undefined)?.clientMessageId === 'agent-good-1:file')).toBe(true);
+  });
 });

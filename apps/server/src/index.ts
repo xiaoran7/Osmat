@@ -28,6 +28,7 @@ import { DesktopNativeBridge, type DesktopNativeBridgeOptions, type DriverExecIn
 import { DesktopSystemTelemetryService, probeOpenUuConfigMetadata } from './desktop-system-telemetry.js';
 import { StaticAssetCache } from './http-perf.js';
 import { DovetPluginStore } from './dovet-plugin-store.js';
+import { DovetSendDeduplicator } from './dovet-send-dedup.js';
 import { FcmPushService, OSMAT_FCM_CHANNEL_ID, buildSignedGoogleJwtAssertion, type FcmPushServiceOptions } from './fcm-push.js';
 import { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { MagpiePluginStore } from './magpie-plugin-store.js';
@@ -151,7 +152,7 @@ function applyCommonHeaders(req: IncomingMessage, res: ServerResponse, boundPort
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1:4390');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar, X-Dovet-Idempotency-Key');
   res.setHeader('Access-Control-Expose-Headers', 'x-agenthub-replay-epoch, X-Osmat-Run-Id, X-Osmat-Session-Id, ETag');
 }
 
@@ -255,6 +256,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     dataDir: options.dataDir,
     localConfigPaths: options.dovetLocalConfigPaths,
   });
+  const dovetSendDedup = new DovetSendDeduplicator();
   const systemTelemetry = new DesktopSystemTelemetryService({
     desktopBridge,
     serverVersion: SERVER_VERSION,
@@ -498,7 +500,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
 
       if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
-      if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl })) return;
+      if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, dovetSendDedup, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl })) return;
       if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
       if (await handleOsmatProductRoute(req, res, reqUrl, store, productOptions)) return;
       if (await handleOsmatM4Route(req, res, reqUrl, store, { workspaceRoot: workspace.rootDir })) return;
