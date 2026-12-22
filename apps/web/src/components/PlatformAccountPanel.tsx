@@ -31,6 +31,45 @@ export function formatPlatformShortTime(iso: string, isEn: boolean): string {
   }).format(new Date(ts));
 }
 
+export function PlatformInlineErrorBanner({
+  message,
+  isEn,
+  retrying = false,
+  onRetry,
+}: {
+  message: string;
+  isEn: boolean;
+  retrying?: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="platform-list-row">
+      <div
+        className="osmat-auth-alert is-error"
+        role="alert"
+        style={{
+          flex: '1 1 auto',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span>{message}</span>
+        <button
+          type="button"
+          className="btn btn-compact btn-subtle"
+          disabled={retrying}
+          onClick={onRetry}
+        >
+          {retrying ? (isEn ? 'Retrying…' : '重试中…') : (isEn ? 'Retry' : '重试')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 async function resizeAvatarToDataUrl(file: File): Promise<string> {
   const allowed = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
   if (!allowed.has(file.type)) throw new Error('invalid_avatar');
@@ -66,6 +105,8 @@ export function PlatformAccountPanel({
   const baseId = useId().replace(/:/g, '');
   const { account, setAccount, refreshAccount, signOut } = usePlatformGateway();
   const [sessions, setSessions] = useState<PlatformWebSession[] | null>(null);
+  const [sessionsError, setSessionsError] = useState('');
+  const [sessionsLoading, setSessionsLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string>('');
   const [pwOpen, setPwOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
@@ -74,12 +115,16 @@ export function PlatformAccountPanel({
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
     try {
       setSessions(await fetchPlatformWebSessions());
-    } catch {
-      setSessions([]);
+      setSessionsError('');
+    } catch (err) {
+      setSessionsError(platformAccountErrorMessage(err, isEn));
+    } finally {
+      setSessionsLoading(false);
     }
-  }, []);
+  }, [isEn]);
 
   useEffect(() => {
     void loadSessions();
@@ -355,6 +400,17 @@ export function PlatformAccountPanel({
             </button>
           </div>
         </div>
+        {sessionsError ? (
+          <>
+            <SettingsDivider />
+            <PlatformInlineErrorBanner
+              message={sessionsError}
+              isEn={isEn}
+              retrying={sessionsLoading}
+              onRetry={() => void loadSessions()}
+            />
+          </>
+        ) : null}
         {sessions && sessions.length > 0
           ? sessions.map((sess) => (
               <div key={sess.session_id}>

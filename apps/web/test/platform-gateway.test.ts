@@ -3,16 +3,25 @@
  * Author: Tanner
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   PlatformAccountError,
   consumeUrlHashToken,
   platformAccountErrorMessage,
   publicAssetUrl,
 } from '../src/lib/platformGateway';
+import {
+  PlatformSystemAuditPanel,
+  auditRefreshAriaLabel,
+  evaluateBindingExpiry,
+} from '../src/components/PlatformDevicesAndAuditPanels';
+import { PlatformInlineErrorBanner } from '../src/components/PlatformAccountPanel';
 import { pickDefaultRemoteTarget } from '../src/state/useRemoteComposerPreferences';
 import { formatLocalizedConnectionLabel } from '../src/utils/copyLabels';
-import { MESSAGES } from '../src/i18n/messages';
+import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
+import type { OsmatProductStore } from '../src/types/product';
 
 describe('Osmat platform-gateway helpers', () => {
   afterEach(() => {
@@ -104,5 +113,73 @@ describe('Osmat platform-gateway helpers', () => {
         MESSAGES.en,
       ),
     ).toBe('Cloud gateway connected');
+  });
+
+  it('evaluates binding code expiry accurately and handles unparseable timestamps safely', () => {
+    const baseMs = Date.parse('2026-12-22T10:00:00.000Z');
+    const expiresAt = '2026-12-22T10:00:01.000Z';
+
+    expect(evaluateBindingExpiry(expiresAt, baseMs)).toEqual({ expired: false, remainingMs: 1000 });
+    expect(evaluateBindingExpiry(expiresAt, baseMs + 1000)).toEqual({ expired: true, remainingMs: 0 });
+    expect(evaluateBindingExpiry(expiresAt, baseMs + 1500)).toEqual({ expired: true, remainingMs: 0 });
+    expect(evaluateBindingExpiry('not-a-valid-date', baseMs)).toEqual({ expired: false, remainingMs: null });
+    expect(evaluateBindingExpiry('', baseMs)).toEqual({ expired: false, remainingMs: null });
+  });
+
+  it('renders localized inline error banner with role="alert" and retry button', () => {
+    const enHtml = renderToStaticMarkup(
+      createElement(PlatformInlineErrorBanner, {
+        message: 'Gateway is temporarily unreachable. Please try again.',
+        isEn: true,
+        retrying: false,
+        onRetry: () => {},
+      }),
+    );
+    expect(enHtml).toContain('role="alert"');
+    expect(enHtml).toContain('osmat-auth-alert is-error');
+    expect(enHtml).toContain('Gateway is temporarily unreachable.');
+    expect(enHtml).toContain('>Retry</button>');
+
+    const zhRetryingHtml = renderToStaticMarkup(
+      createElement(PlatformInlineErrorBanner, {
+        message: '后端网关暂时不可达，请稍后重试',
+        isEn: false,
+        retrying: true,
+        onRetry: () => {},
+      }),
+    );
+    expect(zhRetryingHtml).toContain('role="alert"');
+    expect(zhRetryingHtml).toContain('disabled=""');
+    expect(zhRetryingHtml).toContain('>重试中…</button>');
+  });
+
+  it('provides localized aria-label on the audit refresh button in en and zh', () => {
+    expect(auditRefreshAriaLabel(true)).toBe('Refresh audit log');
+    expect(auditRefreshAriaLabel(false)).toBe('刷新审计记录');
+
+    const stubStore = { pushToast: vi.fn() } as unknown as OsmatProductStore;
+    const enHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(PlatformSystemAuditPanel, {
+          store: stubStore,
+          resetAppearance: async () => {},
+        }),
+      ),
+    );
+    expect(enHtml).toContain('aria-label="Refresh audit log"');
+
+    const zhHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(PlatformSystemAuditPanel, {
+          store: stubStore,
+          resetAppearance: async () => {},
+        }),
+      ),
+    );
+    expect(zhHtml).toContain('aria-label="刷新审计记录"');
   });
 });
