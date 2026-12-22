@@ -92,6 +92,7 @@ export type CreateSessionInput = Partial<Pick<
   'sessionId' | 'title' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
   | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane'
   | 'pinned' | 'archived' | 'entries' | 'todos' | 'parentSessionId' | 'branchedFromEntryId'
+  | 'activeLeafId' | 'allowedTools'
 >>;
 
 export type UpdateSessionPatch = Partial<Pick<
@@ -152,6 +153,7 @@ export const cloneSession = (s: PersistentChatSession): PersistentChatSession =>
   ...s,
   entries: s.entries.map(cloneEntry),
   todos: s.todos.map((t) => ({ ...t })),
+  ...(s.allowedTools ? { allowedTools: [...s.allowedTools] } : {}),
 });
 
 export function derivePreview(entries: readonly SessionTreeEntry[]): string {
@@ -385,6 +387,18 @@ export function buildNewSessionRecord(
   const now = new Date().toISOString();
   const cleanWsPath = input.workspacePath?.trim() || undefined;
   const derivedLabel = input.workspaceLabel?.trim() || (cleanWsPath ? basename(resolve(cleanWsPath)) || cleanWsPath : defaults.workspaceLabel);
+  const entries = (input.entries ?? []).map(cloneEntry);
+  const normalizedAllowedTools = Array.isArray(input.allowedTools)
+    ? Array.from(new Set(input.allowedTools.map((t) => String(t).trim()).filter(Boolean)))
+    : [];
+  const resolvedActiveLeafId: string | null | undefined =
+    input.activeLeafId === null
+      ? null
+      : typeof input.activeLeafId === 'string' && input.activeLeafId.trim()
+        ? input.activeLeafId.trim()
+        : entries.length > 0
+          ? entries[entries.length - 1]!.id
+          : undefined;
   return {
     sessionId,
     title: input.title?.trim() || '新建对话',
@@ -400,10 +414,12 @@ export function buildNewSessionRecord(
     executionPlane: input.executionPlane && VALID_PLANES.has(input.executionPlane) ? input.executionPlane : defaults.settings.defaultExecutionPlane,
     createdAt: now,
     updatedAt: now,
-    entries: (input.entries ?? []).map(cloneEntry),
+    entries,
     todos: (input.todos ?? []).map((t) => ({ ...t })),
     ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
     ...(input.branchedFromEntryId ? { branchedFromEntryId: input.branchedFromEntryId } : {}),
+    ...(resolvedActiveLeafId !== undefined ? { activeLeafId: resolvedActiveLeafId } : {}),
+    ...(normalizedAllowedTools.length > 0 ? { allowedTools: normalizedAllowedTools } : {}),
   };
 }
 

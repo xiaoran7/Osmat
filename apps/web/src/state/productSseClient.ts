@@ -4,7 +4,7 @@
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import { readStoredUiPrefs } from './uiPreferences';
-import { isHarnessMode, parseContextPolicy } from '@osmat/protocol';
+import { isHarnessMode, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -657,11 +657,15 @@ export async function truncateProductSessionEntries(
     const idx = sessions.findIndex((s) => s.sessionId === sessionId);
     if (idx === -1) return null;
     const cur = sessions[idx]!;
+    const pruned = truncateSessionTreeEntries(cur.entries, opts);
+    if (!pruned) return null;
     const updated: PersistentChatSession = {
       ...cur,
-      entries: sliceEntriesByTruncateOpts(cur.entries, opts),
+      entries: pruned.entries,
       updatedAt: new Date().toISOString(),
     };
+    if (pruned.activeLeafId !== undefined) updated.activeLeafId = pruned.activeLeafId;
+    else delete updated.activeLeafId;
     sessions[idx] = updated;
     writeLocalJson(LS_PRODUCT_KEYS.sessions, sessions);
     return updated;

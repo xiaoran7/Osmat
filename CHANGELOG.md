@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复会话分支与树形截断数据一致性：`ProductStore.createSession`/`branchSession` 与浏览器本地分支保留去重后的 `allowedTools` 并设置 `activeLeafId` 且持久化到 SQLite `session_ext_map`；新增 `@osmat/protocol` 纯 O(N) `truncateSessionTreeEntries` 辅助函数，使服务端与 Web 端（含本地模式、Android 覆盖层及乐观截断）按分支子树精确裁剪目标节点/后代并保留所有兄弟分支，同时兼容无 `parentId` 扁平会话与 `keepCount` 前缀切片。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

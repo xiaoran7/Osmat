@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { supportedReasoningEffort } from '@osmat/protocol';
+import { supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
@@ -425,8 +425,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setSessions((prev) =>
           prev.map((s) => {
             if (s.sessionId !== sid) return s;
-            const cutIdx = s.entries.findIndex((e) => e.id === opts.truncateBeforeEntryId);
-            return cutIdx >= 0 ? { ...s, entries: s.entries.slice(0, cutIdx) } : s;
+            const pruned = truncateSessionTreeEntries(s.entries, { beforeEntryId: opts.truncateBeforeEntryId });
+            return pruned ? { ...s, entries: pruned.entries, activeLeafId: pruned.activeLeafId } : s;
           }),
         );
       }
@@ -441,8 +441,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (!opts?.truncateBeforeEntryId) return rawBranch;
         const bCut = rawBranch.findIndex((e) => e.id === opts.truncateBeforeEntryId);
         if (bCut >= 0) return rawBranch.slice(0, bCut);
-        const eCut = baseEntries.findIndex((e) => e.id === opts.truncateBeforeEntryId);
-        return eCut >= 0 ? baseEntries.slice(0, eCut) : rawBranch;
+        const pruned = truncateSessionTreeEntries(baseEntries, { beforeEntryId: opts.truncateBeforeEntryId });
+        return pruned ? getSessionActiveBranchEntries(pruned.entries, pruned.activeLeafId) : rawBranch;
       })();
       fallbackMode = toResolvedMode(harnessMode, strengthProfile);
       userEntry = {

@@ -486,6 +486,7 @@ export async function createProductSession(opts?: {
   sessionId?: string; title?: string; workspacePath?: string; agentId?: string;
   effort?: PersistentChatSession['effort'];
   strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
+  allowedTools?: string[]; activeLeafId?: string | null; parentSessionId?: string; branchedFromEntryId?: string;
 }): Promise<PersistentChatSession> {
   const cfg = normalizeProductSettings(null);
   const sessionId = opts?.sessionId?.trim() || `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -518,10 +519,17 @@ export async function createProductSession(opts?: {
   }
   const now = new Date().toISOString();
   const wsLabel = workspacePath ? workspacePath.split(/[/\\]/).pop() || workspacePath : '';
+  const allowedTools = Array.isArray(opts?.allowedTools)
+    ? Array.from(new Set(opts.allowedTools.map((t) => String(t).trim()).filter(Boolean)))
+    : [];
   const created: PersistentChatSession = {
     sessionId, title, pinned: false, archived: false, workspaceLabel: wsLabel,
     ...(workspacePath ? { workspacePath } : {}), agentId, strengthProfile,
     modelId, effort, harnessMode, executionPlane, createdAt: now, updatedAt: now, entries: [], todos: [],
+    ...(opts?.parentSessionId ? { parentSessionId: opts.parentSessionId } : {}),
+    ...(opts?.branchedFromEntryId ? { branchedFromEntryId: opts.branchedFromEntryId } : {}),
+    ...(opts?.activeLeafId !== undefined ? { activeLeafId: opts.activeLeafId } : {}),
+    ...(allowedTools.length > 0 ? { allowedTools } : {}),
   };
   writeLocalJson(LS_PRODUCT_KEYS.sessions, [created, ...readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId)]);
   return created;
@@ -579,8 +587,23 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
-  const created = await createProductSession({ title: `${src.title} (分支)`, modelId: src.modelId, effort: src.effort, harnessMode: src.harnessMode, executionPlane: src.executionPlane });
-  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? { ...created, entries: sliced, todos: src.todos };
+  const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+  const created = await createProductSession({
+    title: `${src.title} (分支)`,
+    modelId: src.modelId,
+    effort: src.effort,
+    harnessMode: src.harnessMode,
+    executionPlane: src.executionPlane,
+    parentSessionId: src.sessionId,
+    ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
+    ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
+  });
+  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
+    ...created,
+    entries: sliced,
+    todos: src.todos,
+    ...(resolvedEntryId ? { activeLeafId: resolvedEntryId } : {}),
+  };
 }
 
 export async function exportProductSessionMarkdown(sessionId: string, fallbackSession?: PersistentChatSession | null): Promise<{ markdown: string; filename: string } | null> {

@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
@@ -392,9 +393,13 @@ export class ProductStore {
 
   createSession(input: CreateSessionInput = {}): PersistentChatSession {
     const session = buildNewSessionRecord(input, { workspaceLabel: this.workspaceLabel, settings: this.settings });
-    this.sessionMeta.set(session.sessionId, sessionToSummaryRow(session));
+    const meta = sessionToSummaryRow(session);
+    this.sessionMeta.set(session.sessionId, meta);
     this.touchHotSession(session);
     this.buildEntryIndex(session.sessionId, session.entries);
+    if (meta.activeLeafId !== undefined || (meta.allowedTools && meta.allowedTools.length > 0)) {
+      this.syncSessionExt(session.sessionId, meta);
+    }
     this.bumpRevision(); this.sessionRevisions.set(session.sessionId, this.revision);
     if (this.sqlite) this.sqlite.scheduleCreateSession(session);
     else this.writer?.markSessionDirty(session.sessionId);
@@ -525,7 +530,8 @@ export class ProductStore {
       entries: sliced,
       todos: source.todos,
       parentSessionId: source.sessionId,
-      ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId } : {}),
+      ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
+      ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
     });
   }
 
@@ -539,22 +545,16 @@ export class ProductStore {
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
-    let nextLen = existing.entries.length;
-    if (typeof opts.keepCount === 'number' && Number.isFinite(opts.keepCount)) {
-      nextLen = Math.max(0, Math.min(existing.entries.length, Math.floor(opts.keepCount)));
-    } else if (opts.beforeEntryId?.trim()) {
-      const idx = existing.entries.findIndex((e) => e.id === opts.beforeEntryId!.trim());
-      if (idx === -1) return undefined;
-      nextLen = idx;
-    } else if (opts.afterEntryId?.trim()) {
-      const idx = existing.entries.findIndex((e) => e.id === opts.afterEntryId!.trim());
-      if (idx === -1) return undefined;
-      nextLen = idx + 1;
+    const pruned = truncateSessionTreeEntries(existing.entries, opts);
+    if (!pruned) return undefined;
+    existing.entries = pruned.entries;
+    if (pruned.activeLeafId !== undefined) {
+      existing.activeLeafId = pruned.activeLeafId;
+      meta.activeLeafId = pruned.activeLeafId;
+    } else {
+      delete existing.activeLeafId;
+      delete meta.activeLeafId;
     }
-    existing.entries = existing.entries.slice(0, nextLen);
-    const nextTip = existing.entries.at(-1)?.id;
-    existing.activeLeafId = nextTip;
-    meta.activeLeafId = nextTip;
     this.syncSessionExt(cleanId, meta);
     this.buildEntryIndex(cleanId, existing.entries);
     const now = new Date().toISOString();

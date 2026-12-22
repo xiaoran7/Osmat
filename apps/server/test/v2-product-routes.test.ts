@@ -581,4 +581,96 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     expect(rbRes.status).toBe(200);
     expect(readFileSync(join(customWs, 'app.ts'), 'utf8')).toBe('export const v = 1;\n');
   });
+
+  it('preserves allowedTools & activeLeafId on branch and prunes multi-branch trees without harming siblings across restarts', async () => {
+    const dataDir = await makeDir('osmat-v2-tree-data-');
+    const workspaceDir = await makeDir('osmat-v2-tree-ws-');
+
+    const srv1 = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    activeServers.push(srv1);
+    const { url: url1 } = await srv1.start(0, '127.0.0.1');
+
+    const now = '2026-12-22T00:00:00.000Z';
+    srv1.productStore.createSession({
+      sessionId: 'sess_tree',
+      title: 'Multi-branch Session',
+      allowedTools: [' read_file ', 'grep_search', 'read_file'],
+    });
+    srv1.productStore.appendSessionEntries('sess_tree', [
+      { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+      { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'branch A1' },
+      { id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'branch A2' },
+      { id: 'e4', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'branch B1' },
+      { id: 'e5', parentId: 'e4', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'branch B2' },
+    ]);
+
+    // 1) Branch from e4 -> copies ancestor chain [e1, e4], preserves allowedTools & sets activeLeafId='e4'
+    const branchRes = await fetch(`${url1}/v1/sessions/sess_tree/branch`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ entryId: 'e4', newTitle: 'Branch B1' }),
+    });
+    expect(branchRes.status).toBe(200);
+    const { session: branched } = (await branchRes.json()) as { session: PersistentChatSession };
+    expect(branched.entries.map((e) => e.id)).toEqual(['e1', 'e4']);
+    expect(branched.allowedTools).toEqual(['read_file', 'grep_search']);
+    expect(branched.activeLeafId).toBe('e4');
+
+    // 2) Truncate afterEntryId='e2' -> removes only strict descendant e3, keeps siblings e4 & e5 in order
+    const truncAfterRes = await fetch(`${url1}/v1/sessions/sess_tree/truncate`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ afterEntryId: 'e2' }),
+    });
+    expect(truncAfterRes.status).toBe(200);
+    const { session: afterE2 } = (await truncAfterRes.json()) as { session: PersistentChatSession };
+    expect(afterE2.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e4', 'e5']);
+    expect(afterE2.activeLeafId).toBe('e2');
+
+    // 3) Truncate beforeEntryId='e4' -> removes e4 & descendant e5, keeps e1 & e2, moves activeLeafId to parent e1
+    const truncBeforeRes = await fetch(`${url1}/v1/sessions/sess_tree/truncate`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ beforeEntryId: 'e4' }),
+    });
+    expect(truncBeforeRes.status).toBe(200);
+    const { session: beforeE4 } = (await truncBeforeRes.json()) as { session: PersistentChatSession };
+    expect(beforeE4.entries.map((e) => e.id)).toEqual(['e1', 'e2']);
+    expect(beforeE4.activeLeafId).toBe('e1');
+
+    // 4) Legacy flat session (no parentId links) & keepCount preserve prefix slicing
+    srv1.productStore.createSession({ sessionId: 'sess_flat', title: 'Legacy Flat' });
+    srv1.productStore.appendSessionEntries('sess_flat', [
+      { id: 'f1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'flat 1' },
+      { id: 'f2', parentId: null, timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'flat 2' },
+      { id: 'f3', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'flat 3' },
+    ]);
+    const flatTruncRes = await fetch(`${url1}/v1/sessions/sess_flat/truncate`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ beforeEntryId: 'f3' }),
+    });
+    expect(flatTruncRes.status).toBe(200);
+    const { session: flatTrunc } = (await flatTruncRes.json()) as { session: PersistentChatSession };
+    expect(flatTrunc.entries.map((e) => e.id)).toEqual(['f1', 'f2']);
+    expect(flatTrunc.activeLeafId).toBe('f2');
+
+    await srv1.shutdown();
+    activeServers.pop();
+
+    // 5) Reopen fresh server from same SQLite DB and verify persistence
+    const srv2 = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    activeServers.push(srv2);
+    const { url: url2 } = await srv2.start(0, '127.0.0.1');
+
+    const { session: reloadedBranch } = (await (await fetch(`${url2}/v1/sessions/${branched.sessionId}`)).json()) as { session: PersistentChatSession };
+    expect(reloadedBranch.entries.map((e) => e.id)).toEqual(['e1', 'e4']);
+    expect(reloadedBranch.allowedTools).toEqual(['read_file', 'grep_search']);
+    expect(reloadedBranch.activeLeafId).toBe('e4');
+
+    const { session: reloadedTree } = (await (await fetch(`${url2}/v1/sessions/sess_tree`)).json()) as { session: PersistentChatSession };
+    expect(reloadedTree.entries.map((e) => e.id)).toEqual(['e1', 'e2']);
+    expect(reloadedTree.activeLeafId).toBe('e1');
+    expect(reloadedTree.allowedTools).toEqual(['read_file', 'grep_search']);
+
+    const { session: reloadedFlat } = (await (await fetch(`${url2}/v1/sessions/sess_flat`)).json()) as { session: PersistentChatSession };
+    expect(reloadedFlat.entries.map((e) => e.id)).toEqual(['f1', 'f2']);
+    expect(reloadedFlat.activeLeafId).toBe('f2');
+  });
 });

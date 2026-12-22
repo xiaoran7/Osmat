@@ -458,4 +458,98 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
     });
     expect(overRes.checkpoints).toHaveLength(0);
   });
+
+  it('persists branch allowedTools & activeLeafId and performs tree-aware truncation across SQLite reopens', async () => {
+    const dataDir = makeTempDir('osmat-tree-persist-');
+    const wsDir = makeTempDir('osmat-tree-ws-');
+    const now = '2026-12-22T00:00:00.000Z';
+
+    let branchId = '';
+    const store1 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      store1.createSession({ sessionId: 'sess_tree', title: 'Tree Session' });
+      store1.allowToolInSession('sess_tree', 'read_file');
+      store1.allowToolInSession('sess_tree', 'grep_search');
+      store1.appendSessionEntries('sess_tree', [
+        { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+        { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'A1' },
+        { id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'A2' },
+        { id: 'e4', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'B1' },
+        { id: 'e5', parentId: 'e4', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'B2' },
+      ]);
+
+      const branched = store1.branchSession('sess_tree', 'e4', 'Branch B1');
+      expect(branched).toBeDefined();
+      branchId = branched!.sessionId;
+      expect(branched!.entries.map((e) => e.id)).toEqual(['e1', 'e4']);
+      expect(branched!.allowedTools).toEqual(['read_file', 'grep_search']);
+      expect(branched!.activeLeafId).toBe('e4');
+
+      // Tree-aware afterEntryId='e2' removes only e3 and keeps sibling branch e4 -> e5 in original order
+      const afterE2 = store1.truncateSessionEntries('sess_tree', { afterEntryId: 'e2' });
+      expect(afterE2?.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e4', 'e5']);
+      expect(afterE2?.activeLeafId).toBe('e2');
+
+      // Tree-aware beforeEntryId='e2' removes e2, keeps sibling branch e4 -> e5, sets activeLeafId to parent e1
+      const beforeE2 = store1.truncateSessionEntries('sess_tree', { beforeEntryId: 'e2' });
+      expect(beforeE2?.entries.map((e) => e.id)).toEqual(['e1', 'e4', 'e5']);
+      expect(beforeE2?.activeLeafId).toBe('e1');
+
+      // Root beforeEntryId='e1' clears all connected descendants and sets activeLeafId to null
+      store1.createSession({
+        sessionId: 'sess_root_cut',
+        title: 'Root Cut',
+        entries: [
+          { id: 'r1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+          { id: 'r2', parentId: 'r1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'child' },
+        ],
+      });
+      const rootCut = store1.truncateSessionEntries('sess_root_cut', { beforeEntryId: 'r1' });
+      expect(rootCut?.entries).toEqual([]);
+      expect(rootCut?.activeLeafId).toBeNull();
+
+      // Numeric keepCount preserves flat prefix slicing & clears activeLeafId when empty
+      store1.createSession({
+        sessionId: 'sess_keep',
+        title: 'Keep Count',
+        entries: [
+          { id: 'k1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: '1' },
+          { id: 'k2', parentId: 'k1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: '2' },
+        ],
+      });
+      const keepOne = store1.truncateSessionEntries('sess_keep', { keepCount: 1 });
+      expect(keepOne?.entries.map((e) => e.id)).toEqual(['k1']);
+      expect(keepOne?.activeLeafId).toBe('k1');
+      const keepZero = store1.truncateSessionEntries('sess_keep', { keepCount: 0 });
+      expect(keepZero?.entries).toEqual([]);
+      expect(keepZero?.activeLeafId).toBeUndefined();
+
+      await store1.flush();
+    } finally {
+      store1.close();
+    }
+
+    const store2 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      const reopenedBranch = store2.getSession(branchId);
+      expect(reopenedBranch?.entries.map((e) => e.id)).toEqual(['e1', 'e4']);
+      expect(reopenedBranch?.allowedTools).toEqual(['read_file', 'grep_search']);
+      expect(reopenedBranch?.activeLeafId).toBe('e4');
+
+      const reopenedTree = store2.getSession('sess_tree');
+      expect(reopenedTree?.entries.map((e) => e.id)).toEqual(['e1', 'e4', 'e5']);
+      expect(reopenedTree?.activeLeafId).toBe('e1');
+      expect(reopenedTree?.allowedTools).toEqual(['read_file', 'grep_search']);
+
+      const reopenedRootCut = store2.getSession('sess_root_cut');
+      expect(reopenedRootCut?.entries).toEqual([]);
+      expect(reopenedRootCut?.activeLeafId).toBeNull();
+
+      const reopenedKeep = store2.getSession('sess_keep');
+      expect(reopenedKeep?.entries).toEqual([]);
+      expect(reopenedKeep?.activeLeafId).toBeUndefined();
+    } finally {
+      store2.close();
+    }
+  });
 });

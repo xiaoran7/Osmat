@@ -17,6 +17,7 @@ import {
 } from '../src/state/productAndroidBridge';
 import {
   DEFAULT_PRODUCT_SETTINGS,
+  branchProductSession,
   createProductSession,
   fetchProductBootstrap,
   readCachedProductBootstrap,
@@ -532,5 +533,56 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     expect(liveBranchDuringStream).toContain('tc_2_res');
     const finalBranch = getSessionActiveBranchEntries(sessionsState[0]!.entries, sessionsState[0]!.activeLeafId);
     expect(finalBranch.some((e) => e.kind === 'assistant' && e.content === 'Edited reply')).toBe(true);
+  });
+
+  it('preserves allowedTools & activeLeafId on browser-local branch and keeps sibling branches on tree truncation', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: 'localhost', protocol: 'http:', port: '5173', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+    };
+    globalThis.fetch = vi.fn(async () => makeJsonResponse({ ok: false }, 503)) as unknown as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    const now = '2026-12-22T00:00:00Z';
+    const treeSession: PersistentChatSession = {
+      sessionId: 'sess_local_tree',
+      title: 'Local Tree',
+      agentId: 'osmat',
+      modelId: 'm1',
+      harnessMode: 'pi-sovereign',
+      executionPlane: 'phone-direct-api',
+      createdAt: now,
+      updatedAt: now,
+      pinned: false,
+      archived: false,
+      workspaceLabel: '',
+      todos: [],
+      allowedTools: ['read_file', 'grep_search'],
+      activeLeafId: 'e5',
+      entries: [
+        { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+        { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'A1' },
+        { id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'A2' },
+        { id: 'e4', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'B1' },
+        { id: 'e5', parentId: 'e4', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'B2' },
+      ],
+    };
+    storage.setItem(LS_PRODUCT_KEYS.sessions, JSON.stringify([treeSession]));
+
+    const branched = await branchProductSession('sess_local_tree', 'e4', treeSession);
+    expect(branched?.entries.map((e) => e.id)).toEqual(['e1', 'e4']);
+    expect(branched?.allowedTools).toEqual(['read_file', 'grep_search']);
+    expect(branched?.activeLeafId).toBe('e4');
+
+    const afterE2 = await truncateProductSessionEntries('', 'browser-local', 'sess_local_tree', { afterEntryId: 'e2' });
+    expect(afterE2?.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e4', 'e5']);
+    expect(afterE2?.activeLeafId).toBe('e2');
+
+    const beforeE4 = await truncateProductSessionEntries('', 'browser-local', 'sess_local_tree', { beforeEntryId: 'e4' });
+    expect(beforeE4?.entries.map((e) => e.id)).toEqual(['e1', 'e2']);
+    expect(beforeE4?.activeLeafId).toBe('e1');
   });
 });
