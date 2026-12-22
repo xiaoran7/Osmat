@@ -10,6 +10,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
+import { killProcessTreeSafe } from './process-tree.js';
 
 const MAX_CONCURRENT_TASKS = 6;
 const MAX_RETAINED_TASKS = 24;
@@ -88,26 +89,6 @@ function resolveConfinedCwd(workspaceRoot: string, requestedCwd?: string): { cwd
     }
   }
   return { cwd: realCand };
-}
-
-async function killProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((done) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      const guard = setTimeout(() => {
-        try { killer.kill(); } catch { /* ignore */ }
-        done();
-      }, 3_000);
-      guard.unref();
-      const finish = () => { clearTimeout(guard); done(); };
-      killer.once('close', finish);
-      killer.once('error', finish);
-    });
-    return;
-  }
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
 }
 
 function toSnapshot(t: ManagedBackgroundTask): BackgroundTaskSnapshot {
@@ -234,8 +215,7 @@ export class BackgroundProcessManager {
     if (task.status === 'running') {
       task.status = 'stopped';
       task.endedAt = new Date().toISOString();
-      try { task.child.stdin?.end(); } catch { /* ignore */ }
-      await killProcessTree(task.child.pid);
+      await killProcessTreeSafe(task.child.pid ?? null, task.child);
     }
     return { ok: true, task: toSnapshot(task) };
   }

@@ -34,6 +34,7 @@ import {
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { extractCodeOutlineFromText, searchWorkspaceSymbols } from './code-intel-and-edit.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
+import { killProcessTreeSafe } from './process-tree.js';
 import { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl } from './ssrf-fetch.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
@@ -177,26 +178,6 @@ function pruneCapturesDir(capturesDir: string, maxKeep = 16): void {
       try { rmSync(items[i]!.full, { force: true }); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
-}
-
-async function killProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((done) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      const guard = setTimeout(() => {
-        try { killer.kill(); } catch { /* ignore */ }
-        done();
-      }, 3_000);
-      guard.unref();
-      const finish = () => { clearTimeout(guard); done(); };
-      killer.once('close', finish);
-      killer.once('error', finish);
-    });
-    return;
-  }
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
 }
 
 function clampCwdToWorkspace(workspaceRoot: string, candidateDir: string): string {
@@ -366,7 +347,7 @@ export async function executeInteractiveTerminal(
       if (settled || killed) return;
       if (isTimeout) timedOut = true;
       killed = true;
-      void killProcessTree(child.pid).finally(() => {
+      void killProcessTreeSafe(child.pid ?? null, child).finally(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
         finalize(isTimeout ? 124 : 130, isTimeout ? `Command timed out after ${timeoutMs}ms` : 'Command aborted');

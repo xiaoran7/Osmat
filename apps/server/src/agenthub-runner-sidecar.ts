@@ -521,7 +521,7 @@ export class AgentHubRunnerSidecarManager {
     const sharedCodex = await liveCodexEndpoint(this.agentHubHomeDir);
     if (sharedCodex) spawnArgs.push('--codex-remote', sharedCodex);
     const child = spawn(current.binaryPath, spawnArgs, {
-      cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: false,
+      cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32',
     });
     this.managedChild = child;
 

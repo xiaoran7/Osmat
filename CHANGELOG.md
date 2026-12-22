@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 POSIX 平台进程树终止竞态与子进程组隔离：`killProcessTreeSafe` 在发送 `SIGKILL` 前注册子进程 `exit` 监听并在有界 `2500 ms`（`.unref()`）超时内轮询 `process.kill(pid, 0)` 直至 `ESRCH`；`AgentHubRunnerSidecarManager` 在非 Windows 平台启用 `detached: true` 隔离 Runner 进程组以确保 `-pid` 回收孙进程（Windows 保持 `detached: false` 与 `taskkill.exe /T /F`）；`bg-process-manager.ts`、`workspace-ops.ts` 与 `production-executors.ts` 统一复用 `killProcessTreeSafe`。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

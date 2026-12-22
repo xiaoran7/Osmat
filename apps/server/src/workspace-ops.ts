@@ -13,6 +13,7 @@ import type {
 } from '@osmat/protocol';
 import { buildUnifiedDiffPatch, computeLineHash2, formatHashlinesText, verifyAndApplyHashlineEdit } from '@osmat/harness';
 import { applySmartEdit, checkPostEditSyntaxAndLines, computeContentReadToken } from './code-intel-and-edit.js';
+import { killProcessTreeSafe } from './process-tree.js';
 
 const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_READ_LINES = 2_000;
@@ -177,23 +178,6 @@ function tailSliceString(raw: string, maxLines: number, maxBytes: number): { tex
   const byteLen = Buffer.byteLength(text, 'utf8');
   if (byteLen > maxBytes) { text = Buffer.from(text, 'utf8').subarray(byteLen - maxBytes).toString('utf8'); truncated = true; }
   return { text, truncated };
-}
-
-async function killChildProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((done) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      const guard = setTimeout(() => { try { killer.kill(); } catch { /* ignore */ } done(); }, 3_000);
-      guard.unref();
-      const finish = () => { clearTimeout(guard); done(); };
-      killer.once('close', finish);
-      killer.once('error', finish);
-    });
-    return;
-  }
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ }
 }
 
 export class NodeWorkspaceOperations implements WorkspaceOperations {
@@ -764,7 +748,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         if (settled || treeKilled) return;
         if (isTimeout) timedOut = true;
         treeKilled = true;
-        void killChildProcessTree(child.pid).finally(() => {
+        void killProcessTreeSafe(child.pid ?? null, child).finally(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
           finish(isTimeout ? 124 : 130, isTimeout ? `Shell command timed out after ${timeoutMs}ms` : 'Aborted');
