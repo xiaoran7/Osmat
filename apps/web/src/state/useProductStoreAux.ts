@@ -4,7 +4,7 @@
  * - Skills, Declarative Memory, Built-in Terminal & Android Privilege/Media sub-hook
  * Author: Tanner
  */
-import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
 import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
@@ -264,38 +264,63 @@ export function useProductStoreAux(params: {
     if (ov) { setAgents(ov.agents); setWorkspaces(ov.workspaces); }
   }, []);
 
-  const selectWorkspacePath = useCallback(async (path: string) => {
+  const selectWorkspaceSeqRef = useRef(0);
+
+  const selectWorkspacePath = useCallback(async (path: string): Promise<{ ok: boolean; error?: string }> => {
+    const seq = ++selectWorkspaceSeqRef.current;
+    const targetSessionId = activeSessionIdRef.current;
     const clean = path.trim();
     if (!clean) {
       if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
       setSelectedWorkspacePathState('');
       safeSetStorage('local', composerKey('workspace'), '');
-      const sid = activeSessionIdRef.current;
-      if (sid) {
-        setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
-        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' });
+      if (targetSessionId) {
+        setSessions((prev) => prev.map((s) => (s.sessionId === targetSessionId ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
+        const updated = await updateProductSession(targetSessionId, { workspacePath: '', workspaceLabel: '' }).catch(() => null);
+        if (seq !== selectWorkspaceSeqRef.current) return { ok: false, error: '已取消过期的目录切换请求' };
+        if (!updated) {
+          pushToast('已切换为不使用工作区，但保存会话工作区失败');
+          return { ok: true };
+        }
       }
       pushToast('已切换为不使用工作区');
-      return;
+      return { ok: true };
     }
     const res = await selectProductWorkspace(clean);
-    if (!res.ok || !res.workspace) { pushToast(res.error ?? '目录不可用'); return; }
+    if (seq !== selectWorkspaceSeqRef.current) {
+      return { ok: false, error: '已取消过期的目录切换请求' };
+    }
+    if (!res.ok || !res.workspace) {
+      const errMsg = res.error ?? '目录不可用';
+      pushToast(errMsg);
+      return { ok: false, error: errMsg };
+    }
     if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
     setSelectedWorkspacePathState(res.workspace.path);
     safeSetStorage('local', composerKey('workspace'), res.workspace.path);
     setTerminalCwd(res.workspace.path);
     if (res.workspaces) setWorkspaces(res.workspaces);
-    const sid = activeSessionIdRef.current;
-    if (sid) {
-      setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
-      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label });
+    let sessionSyncFailed = false;
+    if (targetSessionId) {
+      setSessions((prev) => prev.map((s) => (s.sessionId === targetSessionId ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
+      const updated = await updateProductSession(targetSessionId, {
+        workspacePath: res.workspace.path,
+        workspaceLabel: res.workspace.label,
+      }).catch(() => null);
+      if (seq !== selectWorkspaceSeqRef.current) {
+        return { ok: false, error: '已取消过期的目录切换请求' };
+      }
+      if (!updated) sessionSyncFailed = true;
     }
     const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
     pushToast(
-      res.created
-        ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
-        : `已切换工作区：${res.workspace.label}${gitSuffix}`,
+      sessionSyncFailed
+        ? `已切换工作区：${res.workspace.label}${gitSuffix}，但同步会话工作区失败`
+        : res.created
+          ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
+          : `已切换工作区：${res.workspace.label}${gitSuffix}`,
     );
+    return { ok: true };
   }, [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
@@ -303,8 +328,12 @@ export function useProductStoreAux(params: {
     if (!target) return null;
     const updated = await fetchProductWorkspaceGit(target, true);
     if (updated) {
+      const isWinPath = /^[a-zA-Z]:[/\\]/.test(updated.path);
       setWorkspaces((prev) => {
-        const idx = prev.findIndex((w) => w.id === updated.id || w.path.toLowerCase() === updated.path.toLowerCase());
+        const idx = prev.findIndex((w) => (
+          w.id === updated.id ||
+          (isWinPath ? w.path.toLowerCase() === updated.path.toLowerCase() : w.path === updated.path)
+        ));
         if (idx === -1) return [updated, ...prev];
         return prev.map((w, i) => (i === idx ? updated : w));
       });

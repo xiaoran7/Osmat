@@ -638,6 +638,8 @@ export interface WorkspaceBrowseEntry {
 
 export interface WorkspaceBrowseResult {
   ok: boolean;
+  error?: string;
+  message?: string;
   currentPath: string;
   parentPath: string | null;
   roots: string[];

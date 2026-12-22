@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复新建/选择工作区与远端工作站目录授权模块的 13 项边界与并发缺陷：
+  - 本机工作区服务端：拒绝相对路径避免在 `process.cwd()` 下静默建目录；POSIX 大小写敏感文件系统不再对工作区 ID 强制小写哈希；选择工作区时增量更新缓存并返回快照，避免触发全量工作区 Git 探测超时；补全文件系统根目录、敏感系统目录、凭据目录（`~/.aws`、`~/.gnupg`、`~/.kube` 等）与全平台 ASCII 控制字符拦截；修复 `browseDirectory` 缺失 `~` 展开、受保护目录放行与未捕获 `statSync` 500 报错；使用 `lstatSync` 识别失效符号链接（含祖先路径）并返回明确错误而非原始 `EEXIST`。
+  - 本机工作区前端：提高 `selectProductWorkspace` 超时至 `15 s` 并按平台区分大小写匹配路径；`ComposerWorkspaceMenu` 确认自定义路径时展示提交中状态并等待异步结果，仅成功后清除远端目标并关闭弹窗，失败保留输入与错误提示；为目录浏览响应增加序号守卫与用户输入脏标记，避免异步回包覆盖正在编辑的路径；`selectWorkspacePath` 在 `await` 前捕获目标会话 ID、增加请求序号防竞态并提示会话更新失败。
+  - 远端工作站目录弹窗：打通本机直连 Runner 的 `/v3/remote/runners/:id/fs/{dirs,mkdir,select}` 路由并在 `ComposerRemoteTargetPicker` 校验 `remoteFsSupported`；`fetchRemoteJson` 与 `AgentHubRemoteFolderModal` 统一捕获网络、超时与解析异常并在 `finally` 复位加载态；切换工作站、重开或读取失败时清空旧目录列表并在加载/报错期间禁用创建与授权按钮；为 `loadDir` 增加序号与 `AbortController` 取消守卫，为 `handleMkdir` 与目录授权增加并发重入守卫。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

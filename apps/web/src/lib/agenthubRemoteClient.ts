@@ -94,7 +94,14 @@ async function fetchRemoteJson<T>(
 ): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string }> {
   const url = resolveHubApiUrl(path);
   const reqInit: RequestInit = { credentials: init.credentials ?? 'same-origin', ...(init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) }) };
-  const res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
+  let res: Response;
+  try {
+    res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
+  } catch (err) {
+    if (init.signal?.aborted) return { ok: false, status: 0, data: null, errorCode: 'ABORTED', errorMessage: '请求已取消' };
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return { ok: false, status: 0, data: null, errorCode: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', errorMessage: isTimeout ? '请求超时，请检查网络连接后重试' : '网络连接失败，请稍后重试' };
+  }
   if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
   if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
     return { ok: false, status: res.status, data: null, errorCode: `HTTP_${res.status}`, errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})` };
@@ -629,9 +636,9 @@ export async function sendAgentHubFcmTestPush() {
   );
 }
 
-export async function browseRemoteFsDirs(runnerId: string, path?: string) {
+export async function browseRemoteFsDirs(runnerId: string, path?: string, signal?: AbortSignal) {
   const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-  return fetchRemoteJson<RemoteFsDirsResponse>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/fs/dirs${qs}`);
+  return fetchRemoteJson<RemoteFsDirsResponse>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/fs/dirs${qs}`, signal ? { signal } : {});
 }
 
 export async function fetchSessionFiles(

@@ -173,7 +173,7 @@ export interface OsmatProductStore {
   setSelectedAgentId: (agentId: string) => void;
   workspaces: WorkspaceDirectoryEntry[];
   selectedWorkspacePath: string;
-  selectWorkspacePath: (path: string) => Promise<void>;
+  selectWorkspacePath: (path: string) => Promise<{ ok: boolean; error?: string }>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
   listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) => Promise<WorkspaceTreeFileItem[]>;

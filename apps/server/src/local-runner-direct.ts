@@ -754,31 +754,35 @@ export class LocalOsmatRunnerDirectClient {
     };
   }
 
-  public async fetchLocalSessionDetailFallback(
-    runnerId: string,
-    hubSessionId: string,
-  ): Promise<LocalDirectHttpResult> {
-    if (!(await this.matchesLocalRunnerId(runnerId))) {
-      return { handled: false, status: 404, body: {} };
-    }
+  public async fetchLocalSessionDetailFallback(runnerId: string, hubSessionId: string): Promise<LocalDirectHttpResult> {
+    if (!(await this.matchesLocalRunnerId(runnerId))) return { handled: false, status: 404, body: {} };
     const light = await this.fetchLocalSnapshotLight();
     if (!light) return { handled: false, status: 503, body: {} };
     const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
     if (!binding) return { handled: false, status: 404, body: {} };
     return {
-      handled: true,
-      status: 200,
+      handled: true, status: 200,
       body: {
-        ok: true,
-        local_direct: true,
-        runner_id: light.runnerId,
-        hub_session_id: hubSessionId,
-        provider: inferProviderFromBinding(binding),
-        online: true,
-        cursor: light.cursor,
-        binding,
-        commands: [],
+        ok: true, local_direct: true, runner_id: light.runnerId, hub_session_id: hubSessionId,
+        provider: inferProviderFromBinding(binding), online: true, cursor: light.cursor, binding, commands: [],
       },
     };
+  }
+
+  public async authorizeWorkspaceDirect(runnerId: string, workspacePath: string): Promise<LocalDirectHttpResult> {
+    const status = await this.getVerifiedLocalRunnerStatus();
+    if (!status) return { handled: false, status: 503, body: {} };
+    if (runnerId.trim() !== (status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID)) return { handled: false, status: 404, body: {} };
+    const res = await this.requestLocalApi(status.port, 'POST', '/api/authorize-workspace', { workspace: workspacePath }, 10_000);
+    const envelope = asObj(res.json);
+    if (!res.ok || envelope?.type === 'error') {
+      const code = typeof asObj(envelope?.result)?.code === 'string' ? String(asObj(envelope?.result)?.code) : 'authorize_workspace_failed';
+      return { handled: true, status: res.status >= 400 && res.status < 500 ? res.status : 502, body: { ok: false, local_direct: true, error: code } };
+    }
+    this.snapGeneration += 1;
+    this.cachedLiveSnap = null;
+    const rawWs = unwrapDaemonResult(res.json);
+    const authorized = typeof rawWs?.workspace === 'string' && rawWs.workspace.trim() ? rawWs.workspace.trim() : workspacePath;
+    return { handled: true, status: 200, body: { ok: true, local_direct: true, workspace: authorized } };
   }
 }

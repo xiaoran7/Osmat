@@ -95,9 +95,13 @@ export function ComposerWorkspaceMenu({
   const [keyboardNavActive, setKeyboardNavActive] = useState<boolean>(false);
   const [reconnecting, setReconnecting] = useState<boolean>(false);
   const [refreshingGit, setRefreshingGit] = useState<boolean>(false);
+  const [submittingCustomPath, setSubmittingCustomPath] = useState<boolean>(false);
+  const [customPathError, setCustomPathError] = useState<string>('');
   const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
   const [isMobileSheet, setIsMobileSheet] = useState<boolean>(isMobile);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const browseSeqRef = useRef(0);
+  const customPathDirtyRef = useRef(false);
 
   useEffect(() => {
     setDirMode(initialMode);
@@ -106,10 +110,15 @@ export function ComposerWorkspaceMenu({
   useEffect(() => {
     if (dirMode === 'browse') {
       let active = true;
+      const seq = ++browseSeqRef.current;
       void store.browseWorkspaceDir(browsePath).then((res) => {
-        if (!active) return;
+        if (!active || seq !== browseSeqRef.current) return;
         setBrowseState(res);
-        if (res.currentPath) setCustomPathInput(res.currentPath);
+        if (res.ok && res.currentPath && !customPathDirtyRef.current) {
+          setCustomPathInput(res.currentPath);
+        } else if (!res.ok && res.message) {
+          setCustomPathError(res.message);
+        }
       });
       return () => { active = false; };
     } else if (dirMode === 'workspaces' && !isMobile) {
@@ -179,8 +188,30 @@ export function ComposerWorkspaceMenu({
   useComposerReflow(true, anchorRef, composerCardRef, measure);
 
   const loadBrowseDir = (targetPath?: string) => {
+    customPathDirtyRef.current = false;
+    setCustomPathError('');
     setDirMode('browse');
     setBrowsePath(targetPath);
+  };
+
+  const handleConfirmCustomPath = async () => {
+    const target = customPathInput.trim();
+    if (!target || submittingCustomPath) return;
+    setSubmittingCustomPath(true);
+    setCustomPathError('');
+    try {
+      const res = await store.selectWorkspacePath(target);
+      if (res && res.ok === false) {
+        setCustomPathError(res.error || (isEn ? 'Failed to open or create folder.' : '目录无法打开或创建'));
+        return;
+      }
+      onSelectRemoteLaunchTarget?.(null);
+      onClose();
+    } catch (err) {
+      setCustomPathError(err instanceof Error ? err.message : (isEn ? 'Failed to open or create folder.' : '目录无法打开或创建'));
+    } finally {
+      setSubmittingCustomPath(false);
+    }
   };
 
   const handleReconnectLocalHub = async () => {
@@ -688,13 +719,16 @@ export function ComposerWorkspaceMenu({
             <input
               type="text"
               value={customPathInput}
-              onChange={(e) => setCustomPathInput(e.target.value)}
+              disabled={submittingCustomPath}
+              onChange={(e) => {
+                customPathDirtyRef.current = true;
+                setCustomPathError('');
+                setCustomPathInput(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && customPathInput.trim()) {
                   e.preventDefault();
-                  onSelectRemoteLaunchTarget?.(null);
-                  void store.selectWorkspacePath(customPathInput.trim());
-                  onClose();
+                  void handleConfirmCustomPath();
                 }
               }}
               placeholder={isEn ? 'Folder path (auto-created if missing)…' : '输入或选择文件夹路径（不存在将自动创建）…'}
@@ -704,17 +738,17 @@ export function ComposerWorkspaceMenu({
               type="button"
               className="btn btn-compact btn-primary"
               style={{ minHeight: 34, padding: '0 12px' }}
-              onClick={() => {
-                if (customPathInput.trim()) {
-                  onSelectRemoteLaunchTarget?.(null);
-                  void store.selectWorkspacePath(customPathInput.trim());
-                  onClose();
-                }
-              }}
+              disabled={submittingCustomPath || !customPathInput.trim()}
+              onClick={() => void handleConfirmCustomPath()}
             >
-              {t.confirmBtn}
+              {submittingCustomPath ? (isEn ? 'Saving…' : '处理中…') : t.confirmBtn}
             </button>
           </div>
+          {customPathError ? (
+            <div role="alert" className="muted-text" style={{ color: 'var(--cds-danger, #d14343)', fontSize: 12, padding: '0 2px' }}>
+              {customPathError}
+            </div>
+          ) : null}
           <div className="composer-ws-dirs">
             {(browseState?.entries ?? []).map((dir) => (
               <button

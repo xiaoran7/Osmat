@@ -4,7 +4,6 @@
  * - Enforces `realpathSync` containment (blocks symlink escape) and bounded chunk reads (blocks large-file OOM)
  * Author: Tanner
  */
-import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   closeSync,
@@ -14,70 +13,36 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { basename, dirname, join, parse, relative, resolve } from 'node:path';
 import type {
   WorkspaceBrowseEntry,
   WorkspaceBrowseResult,
   WorkspaceDirectoryEntry,
   WorkspaceTreeFileItem,
 } from '@osmat/protocol';
+import {
+  canonicalizeSegment,
+  expandHomeDir,
+  FORBIDDEN_PATH_SEGMENTS,
+  hasForbiddenPathSegment,
+  hasInvalidPathChars,
+  IGNORED_TREE_DIRS,
+  isAbsoluteWorkspacePath,
+  isFilesystemRootPath,
+  isPathInsideRoot,
+  isProtectedSystemPath,
+  isSensitivePreviewFile,
+  makeWorkspaceId,
+  safeLstat,
+  safeRealpath,
+} from './workspace-path-guard.js';
 
 const MAX_PREVIEW_BYTES = 64 * 1024;
 const MAX_PREVIEW_CHARS = 24_000;
-const FORBIDDEN_PATH_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
-const IGNORED_TREE_DIRS = new Set(['node_modules', '.git', '.ssh', 'target', 'dist', 'build', '.gradle', '.osmat', '.osmat-data']);
-const SENSITIVE_PREVIEW_BASENAMES: readonly RegExp[] = [
-  /^(?:\.env(?:\..+)?|.+\.env)$/i,
-  /^\.dev\.vars(?:\..+)?$/i,
-  /^id_(?:rsa|dsa|ecdsa|ed25519|ed25519_sk)$/i,
-  /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk)$/i,
-  /^(?:\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|keystore\.properties)$/i,
-  /^(?:google-services\.json|GoogleService-Info\.plist|fcm-service-account.*\.json|.*firebase-adminsdk.*\.json|service-account.*\.json)$/i,
-];
-
-function canonicalizeSegment(seg: string): string {
-  return seg.trim().replace(/[. ]+$/, '').toLowerCase();
-}
-
-function hasNtfsAdsColon(rawPath: string): boolean {
-  if (!rawPath || !rawPath.includes(':')) return false;
-  const trimmed = rawPath.trim();
-  const parts = trimmed.split(/[/\\]+/).filter(Boolean);
-  for (let i = 0; i < parts.length; i += 1) {
-    const p = parts[i]!;
-    if (i === 0 && /^[a-zA-Z]:$/.test(p) && /^[a-zA-Z]:(?:[/\\]|$)/.test(trimmed)) continue;
-    if (p.includes(':')) return true;
-  }
-  return false;
-}
-
-function hasForbiddenPathSegment(rawPath: string): boolean {
-  if (!rawPath) return false;
-  if (hasNtfsAdsColon(rawPath)) return true;
-  const parts = rawPath.split(/[/\\]+/);
-  for (let i = 0; i < parts.length; i += 1) {
-    const seg = canonicalizeSegment(parts[i]!);
-    if (FORBIDDEN_PATH_SEGMENTS.has(seg)) return true;
-  }
-  return false;
-}
-
-function isSensitivePreviewFile(filePath: string): boolean {
-  const leaf = basename(filePath).trim().replace(/[. ]+$/, '');
-  return Boolean(leaf) && SENSITIVE_PREVIEW_BASENAMES.some((re) => re.test(leaf));
-}
-
-function makeWorkspaceId(absPath: string): string {
-  const clean = resolve(absPath);
-  const slug = (basename(clean) || 'root').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 24).toLowerCase();
-  const hash = createHash('sha256').update(clean.toLowerCase()).digest('hex').slice(0, 12);
-  return `ws-${slug}-${hash}`;
-}
 
 const GIT_META_TTL_MS = 6_000;
 
@@ -267,47 +232,12 @@ function applyGitMeta(ws: WorkspaceDirectoryEntry, meta: WorkspaceGitMeta): void
   ws.gitLastCommitSubject = meta.gitLastCommitSubject;
 }
 
-function safeRealpath(target: string): string | null {
-  try {
-    return realpathSync(target);
-  } catch {
-    return null;
-  }
-}
-
-function isPathInsideRoot(realRoot: string, realTarget: string): boolean {
-  const normRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
-  const normTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
-  const rel = relative(normRoot, normTarget);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-}
-
 export interface WorkspaceSelectOutcome {
   ok: boolean;
   created: boolean;
   workspace?: WorkspaceDirectoryEntry;
   error?: string;
   message?: string;
-}
-
-function expandHomeDir(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  if (trimmed === '~') return homedir();
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return join(homedir(), trimmed.slice(2));
-  }
-  return trimmed;
-}
-
-function hasInvalidPathChars(absPath: string): boolean {
-  if (absPath.includes('\0')) return true;
-  if (process.platform === 'win32') {
-    if (/^\\\\/.test(absPath) || /^\/\//.test(absPath)) return true;
-    const root = parse(absPath).root;
-    const rest = root ? absPath.slice(root.length) : absPath;
-    if (/[<>"|?*\x00-\x1f]/.test(rest)) return true;
-  }
-  return false;
 }
 
 export class RegisteredWorkspaceBrowser {
@@ -388,6 +318,43 @@ export class RegisteredWorkspaceBrowser {
     return real;
   }
 
+  public isProtectedWorkspacePath(candidatePath: string, allowFilesystemRoot = false): boolean {
+    const abs = resolve(candidatePath);
+    if (!allowFilesystemRoot && isFilesystemRootPath(abs)) return true;
+    if (hasForbiddenPathSegment(abs) || isProtectedSystemPath(abs) || this.isInsideProtectedDataDir(abs, true)) {
+      return true;
+    }
+    const realCand = safeRealpath(abs);
+    if (realCand) {
+      if (!allowFilesystemRoot && isFilesystemRootPath(realCand)) return true;
+      if (hasForbiddenPathSegment(realCand) || isProtectedSystemPath(realCand) || this.isInsideProtectedDataDir(realCand, true)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public getWorkspacesSnapshot(): WorkspaceDirectoryEntry[] {
+    const list = Array.from(this.workspaces.values()).map((ws) => {
+      const cached = gitMetaCache.get(ws.path);
+      const clone: WorkspaceDirectoryEntry = { ...ws };
+      if (cached) applyGitMeta(clone, cached.meta);
+      return clone;
+    });
+    return list;
+  }
+
+  private upsertCachedWorkspaceList(entry: WorkspaceDirectoryEntry): void {
+    if (!this.cachedWorkspaceList) return;
+    const snapshot = { ...entry };
+    const idx = this.cachedWorkspaceList.list.findIndex((w) => w.id === snapshot.id);
+    if (idx === -1) {
+      this.cachedWorkspaceList.list.push(snapshot);
+    } else {
+      this.cachedWorkspaceList.list[idx] = snapshot;
+    }
+  }
+
   public async listWorkspaces(forceRefresh = false): Promise<WorkspaceDirectoryEntry[]> {
     const now = Date.now();
     if (!forceRefresh && this.cachedWorkspaceList && now - this.cachedWorkspaceList.at < 5_000) {
@@ -412,14 +379,14 @@ export class RegisteredWorkspaceBrowser {
     if (!resolved || !existsSync(resolved)) return null;
     const entry = this.registerWorkspaceSync(resolved);
     applyGitMeta(entry, await readWorkspaceGitMetadata(resolved, forceRefresh));
-    this.cachedWorkspaceList = null;
+    this.upsertCachedWorkspaceList(entry);
     return { ...entry };
   }
 
   private findNearestExistingAncestor(absPath: string): string | null {
     let cursor = absPath;
     for (let depth = 0; depth < 64; depth += 1) {
-      if (existsSync(cursor)) return cursor;
+      if (safeLstat(cursor) !== null) return cursor;
       const parent = dirname(cursor);
       if (!parent || parent === cursor) return null;
       cursor = parent;
@@ -436,13 +403,20 @@ export class RegisteredWorkspaceBrowser {
     if (hasInvalidPathChars(expanded)) {
       return { ok: false, created: false, error: 'invalid_workspace_path', message: '目录路径包含非法字符或不支持的网络路径。' };
     }
+    if (!isAbsoluteWorkspacePath(expanded)) {
+      return { ok: false, created: false, error: 'relative_workspace_path', message: '请输入绝对路径（例如 /path/to/project 或 ~/project）。' };
+    }
     const abs = resolve(expanded);
-    if (hasForbiddenPathSegment(abs) || this.isInsideProtectedDataDir(abs, true)) {
+    if (isFilesystemRootPath(abs) || hasForbiddenPathSegment(abs) || isProtectedSystemPath(abs) || this.isInsideProtectedDataDir(abs, true)) {
       return { ok: false, created: false, error: 'forbidden_workspace_path', message: '该目录属于受保护路径，禁止作为工作区。' };
     }
 
     let created = false;
-    if (existsSync(abs)) {
+    const targetLstat = safeLstat(abs);
+    if (targetLstat) {
+      if (targetLstat.isSymbolicLink() && !existsSync(abs)) {
+        return { ok: false, created: false, error: 'broken_symlink', message: '目标路径是失效的符号链接，无法打开或创建目录。' };
+      }
       try {
         if (!statSync(abs).isDirectory()) {
           return { ok: false, created: false, error: 'workspace_path_is_file', message: '所选路径是文件而非文件夹。' };
@@ -459,6 +433,10 @@ export class RegisteredWorkspaceBrowser {
       if (!ancestor) {
         return { ok: false, created: false, error: 'invalid_workspace_path', message: '无法定位可用的上级目录来创建该路径。' };
       }
+      const ancestorLstat = safeLstat(ancestor);
+      if (ancestorLstat?.isSymbolicLink() && !existsSync(ancestor)) {
+        return { ok: false, created: false, error: 'broken_symlink', message: '上级路径包含失效的符号链接，无法自动创建目录。' };
+      }
       try {
         if (!statSync(ancestor).isDirectory()) {
           return { ok: false, created: false, error: 'workspace_ancestor_is_file', message: '上级路径不是文件夹，无法自动创建目录。' };
@@ -467,7 +445,7 @@ export class RegisteredWorkspaceBrowser {
         return { ok: false, created: false, error: 'invalid_workspace_path', message: '上级目录不可读取，无法自动创建目录。' };
       }
       const realAncestor = safeRealpath(ancestor);
-      if (!realAncestor || hasForbiddenPathSegment(realAncestor) || this.isInsideProtectedDataDir(realAncestor, true)) {
+      if (!realAncestor || hasForbiddenPathSegment(realAncestor) || isProtectedSystemPath(realAncestor) || this.isInsideProtectedDataDir(realAncestor, true)) {
         return { ok: false, created: false, error: 'forbidden_workspace_path', message: '目标路径位于受保护目录下，禁止自动创建。' };
       }
       try {
@@ -480,12 +458,12 @@ export class RegisteredWorkspaceBrowser {
     }
 
     const realAbs = safeRealpath(abs);
-    if (!realAbs || hasForbiddenPathSegment(realAbs) || this.isInsideProtectedDataDir(realAbs, true)) {
+    if (!realAbs || isFilesystemRootPath(realAbs) || hasForbiddenPathSegment(realAbs) || isProtectedSystemPath(realAbs) || this.isInsideProtectedDataDir(realAbs, true)) {
       return { ok: false, created: false, error: 'forbidden_workspace_path', message: '该目录解析后落入受保护路径，禁止选择。' };
     }
     const entry = this.registerWorkspaceSync(abs);
     applyGitMeta(entry, await readWorkspaceGitMetadata(abs, true));
-    this.cachedWorkspaceList = null;
+    this.upsertCachedWorkspaceList(entry);
     this.persistWorkspaces();
     return { ok: true, created, workspace: { ...entry } };
   }
@@ -565,8 +543,48 @@ export class RegisteredWorkspaceBrowser {
     }
     if (existsSync(home) && !roots.includes(home)) roots.unshift(home);
 
-    const target = rawPath?.trim() ? resolve(rawPath.trim()) : dirname(this.defaultWorkspaceRoot);
-    const safeCurrent = existsSync(target) && statSync(target).isDirectory() ? target : this.defaultWorkspaceRoot;
+    const fail = (error: string, message: string): WorkspaceBrowseResult => ({
+      ok: false, error, message, currentPath: '', parentPath: null, roots, entries: [],
+    });
+
+    let safeCurrent = this.defaultWorkspaceRoot;
+    const trimmed = rawPath?.trim() ?? '';
+    if (trimmed) {
+      const expanded = expandHomeDir(trimmed);
+      if (hasInvalidPathChars(expanded)) {
+        return fail('invalid_workspace_path', '目录路径包含非法字符或不支持的网络路径。');
+      }
+      if (!isAbsoluteWorkspacePath(expanded)) {
+        return fail('relative_workspace_path', '浏览路径必须为绝对路径（支持 ~ 开头）。');
+      }
+      const target = resolve(expanded);
+      if (this.isProtectedWorkspacePath(target, true)) {
+        return fail('forbidden_workspace_path', '该目录属于受保护路径，禁止浏览。');
+      }
+      const lst = safeLstat(target);
+      if (!lst) {
+        return fail('path_not_found', '目录不存在或无法访问。');
+      }
+      if (lst.isSymbolicLink() && !existsSync(target)) {
+        return fail('broken_symlink', '目标路径是失效的符号链接，无法浏览。');
+      }
+      try {
+        if (!statSync(target).isDirectory()) {
+          return fail('workspace_path_is_file', '所选路径是文件而非文件夹。');
+        }
+      } catch {
+        return fail('permission_denied', '目录不可读取，请检查访问权限。');
+      }
+      safeCurrent = target;
+    } else {
+      const fallbackParent = dirname(this.defaultWorkspaceRoot);
+      try {
+        if (!this.isProtectedWorkspacePath(fallbackParent, true) && statSync(fallbackParent).isDirectory()) {
+          safeCurrent = fallbackParent;
+        }
+      } catch { /* fall back to defaultWorkspaceRoot */ }
+    }
+
     const parsed = parse(safeCurrent);
     const parentPath = safeCurrent !== parsed.root ? dirname(safeCurrent) : null;
 
@@ -575,9 +593,9 @@ export class RegisteredWorkspaceBrowser {
       const dirents = readdirSync(safeCurrent, { withFileTypes: true });
       for (const d of dirents) {
         if (!d.isDirectory() || d.name.startsWith('$') || d.name === 'System Volume Information') continue;
-        if (d.name === 'node_modules' || FORBIDDEN_PATH_SEGMENTS.has(d.name.toLowerCase()) || d.name === 'target') continue;
+        if (d.name === 'node_modules' || FORBIDDEN_PATH_SEGMENTS.has(canonicalizeSegment(d.name)) || d.name === 'target') continue;
         const full = join(safeCurrent, d.name);
-        if (this.isInsideProtectedDataDir(full)) continue;
+        if (this.isProtectedWorkspacePath(full, false)) continue;
         let hasChildren = false;
         const isGitRepo = existsSync(join(full, '.git'));
         try {
@@ -587,7 +605,11 @@ export class RegisteredWorkspaceBrowser {
         if (entries.length >= 80) break;
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
-    } catch { /* ignore */ }
+    } catch {
+      if (trimmed) {
+        return fail('permission_denied', '目录不可读取，请检查访问权限。');
+      }
+    }
 
     return { ok: true, currentPath: safeCurrent, parentPath, roots, entries };
   }

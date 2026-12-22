@@ -16,6 +16,7 @@ import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './an
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
@@ -527,14 +528,16 @@ export async function handleEmbeddedAgentHubRoute(
       ok: true,
       created: outcome.created,
       workspace: outcome.workspace,
-      workspaces: await workspaceBrowser.listWorkspaces(),
+      workspaces: workspaceBrowser.getWorkspacesSnapshot(),
     });
     return true;
   }
 
   if (method === 'GET' && pathname === '/v1/workspaces/browse') {
     const pathParam = reqUrl.searchParams.get('path') ?? undefined;
-    sendJson(res, 200, workspaceBrowser.browseDirectory(pathParam));
+    const browsed = workspaceBrowser.browseDirectory(pathParam);
+    const status = browsed.ok ? 200 : browsed.error === 'forbidden_workspace_path' ? 403 : 400;
+    sendJson(res, status, browsed);
     return true;
   }
 
@@ -766,6 +769,10 @@ export async function handleEmbeddedAgentHubRoute(
       } finally {
         res.off('close', onClose);
       }
+    }
+
+    if (await tryHandleLocalRunnerFsRoute(req, res, method, safePath, reqUrl, localDirect, workspaceBrowser)) {
+      return true;
     }
 
     if (method === 'GET' || method === 'DELETE') {

@@ -363,7 +363,7 @@ export async function selectProductWorkspace(path: string): Promise<{ ok: boolea
   if (activeConn.mode !== 'server-hub') {
     return { ok: false, error: '连接本机服务后可切换工作目录' };
   }
-  const res = await fetchJson(resolveHubApiUrl('/v1/workspaces/select'), jsonPost('POST', { path }));
+  const res = await fetchJson(resolveHubApiUrl('/v1/workspaces/select'), jsonPost('POST', { path }), 15_000);
   if (res.ok && res.data?.workspace) {
     return {
       ok: true,
@@ -378,8 +378,19 @@ export async function selectProductWorkspace(path: string): Promise<{ ok: boolea
 export async function browseProductDirectory(path?: string): Promise<WorkspaceBrowseResult> {
   if (activeConn.mode === 'server-hub') {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-    const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/browse${qs}`), {}, 3_000);
+    const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/browse${qs}`), {}, 8_000);
     if (res.ok && res.data?.ok) return res.data as unknown as WorkspaceBrowseResult;
+    if (res.data) {
+      return {
+        ok: false,
+        error: typeof res.data.error === 'string' ? res.data.error : undefined,
+        message: typeof res.data.message === 'string' ? res.data.message : undefined,
+        currentPath: path || '',
+        parentPath: null,
+        roots: Array.isArray(res.data.roots) ? (res.data.roots as string[]) : [],
+        entries: [],
+      };
+    }
   }
   return { ok: false, currentPath: path || '', parentPath: null, roots: [], entries: [] };
 }

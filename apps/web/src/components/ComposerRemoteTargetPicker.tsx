@@ -357,9 +357,10 @@ export function ComposerRemoteTargetPicker({
         <button
           type="button"
           className="composer-ws-footer-btn"
-          disabled={!activeRunner.online || !effectiveAgentChoice}
+          disabled={!activeRunner.online || !effectiveAgentChoice || !activeRunner.remoteFsSupported}
+          title={!activeRunner.remoteFsSupported ? (isEn ? 'Remote folder browsing is not supported on this workstation.' : '该工作站不支持远端目录浏览') : undefined}
           onClick={() => {
-            if (!activeRunner.online) return;
+            if (!activeRunner.online || !activeRunner.remoteFsSupported) return;
             onClose();
             onBrowseRemoteFolder(activeRunner, effectiveAgent);
           }}
