@@ -1,6 +1,9 @@
 package dev.tanner.osmat.privilege
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +28,8 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.stream.Stream
 
 /**
  * Zero-dependency built-in POSIX terminal engine for Osmat Android Edge v2.0.0.
@@ -136,8 +141,8 @@ class EmbeddedPosixShell(
         }
 
         val startDir = currentCwd(sessionKey)
-        val pwdExpr = if (File.separatorChar == '\\') "\$(pwd -W 2>/dev/null || printf '%s' \"\$PWD\")" else "\"\$PWD\""
-        val wrappedCommand = "$trimmedCmd\n__osmat_ec=\$?\nprintf '\\n$PWD_SENTINEL_PREFIX%s\\n' $pwdExpr\nexit \$__osmat_ec"
+        val pwdExpr = if (File.separatorChar == '\\') "\"\$(pwd -W 2>/dev/null || printf '%s' \"\$PWD\")\"" else "\"\$PWD\""
+        val wrappedCommand = "$trimmedCmd\n__osmat_ec=\$?\nif [ -n \"\$$ENV_PWD_FILE\" ] && printf '%s\\n' $pwdExpr > \"\$$ENV_PWD_FILE\" 2>/dev/null; then :; else printf '\\n$PWD_SENTINEL_PREFIX%s\\n' $pwdExpr; fi\nexit \$__osmat_ec"
 
         val bootstrap = termuxBootstrap
         val embeddedStatus = if (bootstrap != null && (normalizedEngine == ENGINE_EMBEDDED_TERMUX || normalizedEngine == ENGINE_POSIX)) {
@@ -169,9 +174,17 @@ class EmbeddedPosixShell(
         while (!processPermits.tryAcquire(50L, TimeUnit.MILLISECONDS)) {
             currentCoroutineContext().ensureActive()
         }
+        val pwdFile = runCatching {
+            tmpDir.mkdirs()
+            File.createTempFile(PWD_FILE_PREFIX, ".tmp", tmpDir)
+        }.getOrNull()
+        if (pwdFile != null) {
+            pb.environment()[ENV_PWD_FILE] = pwdFile.absolutePath
+        }
         val proc = try {
             pb.start()
         } catch (e: Throwable) {
+            runCatching { pwdFile?.delete() }
             processPermits.release()
             if (e is Exception) {
                 return@withContext failedOutcome(-1, "Failed to spawn shell ($effectiveShell): ${e.message ?: e::class.java.simpleName}", startDir.absolutePath, effectiveEngine, "SHELL_SPAWN_FAILED", System.currentTimeMillis() - startedAt)
@@ -183,9 +196,18 @@ class EmbeddedPosixShell(
         val errBuffer = ConcurrentByteBuffer(MAX_OUTPUT_BYTES)
         var outFuture: Future<*>? = null
         var errFuture: Future<*>? = null
+        val killLock = Any()
+        val treeTerminated = AtomicBoolean(false)
+        val terminateOnce = {
+            synchronized(killLock) {
+                if (treeTerminated.compareAndSet(false, true)) {
+                    terminateProcessTree(proc)
+                }
+            }
+        }
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                runCatching { terminateOnce() }
             }
         }
         try {
@@ -194,13 +216,13 @@ class EmbeddedPosixShell(
             runCatching { proc.outputStream.close() }
             outFuture = drainBoundedAsync(proc.inputStream, outBuffer, "stdout", onOutputDelta)
             errFuture = drainBoundedAsync(proc.errorStream, errBuffer, "stderr", onOutputDelta)
-            val finished = waitForProcessCancellable(proc, boundedTimeout)
+            val finished = waitForProcessCancellable(proc, boundedTimeout, terminateOnce)
             if (!currentCoroutineContext().isActive) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                runCatching { terminateOnce() }
                 throw CancellationException("Shell command cancelled")
             }
             if (!finished) {
-                proc.destroyForcibly()
+                terminateOnce()
             }
             runCatching { outFuture.get(200, TimeUnit.MILLISECONDS) }
             runCatching { errFuture.get(200, TimeUnit.MILLISECONDS) }
@@ -212,7 +234,8 @@ class EmbeddedPosixShell(
             val rawStdout = outBuffer.snapshot().toString(Charsets.UTF_8)
             val rawStderr = errBuffer.snapshot().toString(Charsets.UTF_8)
 
-            val (cleanStdout, updatedCwd) = extractAndStripPwdSentinel(rawStdout, startDir)
+            val (cleanStdout, sentinelCwd) = extractAndStripPwdSentinel(rawStdout, startDir)
+            val updatedCwd = pwdFile?.let { readCwdFromFile(it, startDir) } ?: sentinelCwd
             if (updatedCwd.isDirectory) {
                 sessionCwds[sessionKey] = updatedCwd
             }
@@ -240,24 +263,22 @@ class EmbeddedPosixShell(
             runCatching { proc.errorStream.close() }
             outFuture?.cancel(true)
             errFuture?.cancel(true)
-            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            runCatching { if (proc.isAlive) terminateOnce() }
+            runCatching { pwdFile?.delete() }
             processPermits.release()
         }
     }
 
-    private suspend fun waitForProcessCancellable(proc: Process, timeoutMs: Long): Boolean {
+    private suspend fun waitForProcessCancellable(proc: Process, timeoutMs: Long, onTerminate: () -> Unit): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
             if (!currentCoroutineContext().isActive) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                runCatching { onTerminate() }
                 return false
             }
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0L) return !proc.isAlive
-            val slice = minOf(remaining, 150L)
-            if (proc.waitFor(slice, TimeUnit.MILLISECONDS)) {
-                return true
-            }
+            if (proc.waitFor(minOf(remaining, 25L), TimeUnit.MILLISECONDS)) return true
         }
     }
 
@@ -320,6 +341,10 @@ class EmbeddedPosixShell(
         private const val MIN_TIMEOUT_MS = 500L
         const val MAX_OUTPUT_BYTES = 128 * 1024
         internal const val PWD_SENTINEL_PREFIX = "__OSMAT_PWD__:"
+        private const val ENV_PWD_FILE = "OSMAT_PWD_FILE"
+        private const val PWD_FILE_PREFIX = "osmat-pwd-"
+        private const val SIGTERM_NUM = 15
+        private const val SIGKILL_NUM = 9
 
         val SHIZUKU_SHELL_BINARIES: Set<String> = setOf(
             "dumpsys",
@@ -448,6 +473,119 @@ class EmbeddedPosixShell(
                 }
             }
             return true
+        }
+
+        internal fun readCwdFromFile(file: File, fallbackDir: File): File? {
+            if (!file.isFile) return null
+            val line = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()?.substringBefore('\n')?.trimEnd('\r').orEmpty()
+            return if (line.isEmpty()) null else resolvePlatformPath(line, fallbackDir)
+        }
+
+        internal fun terminateProcessTree(proc: Process) {
+            val rootPid = extractProcessPid(proc)
+            val selfPid = currentProcessPid()
+            val handleDescs = collectProcessHandleDescendants(proc)
+            val procDescs = if (rootPid != null && rootPid > 1L) collectProcDescendants(setOf(rootPid), selfPid) else emptyList()
+
+            for (pid in procDescs.asReversed()) sendSignal(pid, SIGTERM_NUM, selfPid)
+            for (h in handleDescs.asReversed()) destroyProcessHandle(h, forcible = false)
+            if (rootPid != null && rootPid > 1L) sendSignal(rootPid, SIGTERM_NUM, selfPid)
+            runCatching { proc.destroy() }
+
+            val graceDeadline = System.nanoTime() + 35_000_000L
+            while (System.nanoTime() < graceDeadline && (proc.isAlive || procDescs.any { isPidAlive(it) })) {
+                runCatching { Thread.sleep(5L) }
+            }
+
+            val finalDescs = if (rootPid != null && rootPid > 1L) {
+                (procDescs + collectProcDescendants(LinkedHashSet<Long>(procDescs.size + 1).apply { add(rootPid); addAll(procDescs) }, selfPid)).distinct()
+            } else procDescs
+            for (pid in finalDescs.asReversed()) if (isPidAlive(pid)) sendSignal(pid, SIGKILL_NUM, selfPid)
+            for (h in (handleDescs + collectProcessHandleDescendants(proc)).asReversed()) destroyProcessHandle(h, forcible = true)
+            if (rootPid != null && rootPid > 1L && (proc.isAlive || isPidAlive(rootPid))) sendSignal(rootPid, SIGKILL_NUM, selfPid)
+            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            runCatching { proc.waitFor(20L, TimeUnit.MILLISECONDS) }
+        }
+
+        private fun processHandleClass(): Class<*>? = runCatching { Class.forName("java.lang.ProcessHandle") }.getOrNull()
+
+        private fun processHandleOf(pid: Long): Any? = runCatching {
+            val opt = processHandleClass()?.getMethod("of", Long::class.javaPrimitiveType)?.invoke(null, pid) as? java.util.Optional<*>
+            opt?.orElse(null)
+        }.getOrNull()
+
+        private fun extractProcessPid(proc: Process): Long? {
+            runCatching { (Process::class.java.getMethod("pid").invoke(proc) as? Long)?.takeIf { it > 0L } }.getOrNull()?.let { return it }
+            var cls: Class<*>? = proc.javaClass
+            while (cls != null && cls != Any::class.java) {
+                runCatching { (cls.getDeclaredField("pid").apply { isAccessible = true }.get(proc) as? Number)?.toLong()?.takeIf { it > 0L } }
+                    .getOrNull()?.let { return it }
+                cls = cls.superclass
+            }
+            return null
+        }
+
+        private fun currentProcessPid(): Long =
+            runCatching { Os.getpid().toLong() }.getOrNull()?.takeIf { it > 0L }
+                ?: runCatching { processHandleClass()?.let { c -> c.getMethod("pid").invoke(c.getMethod("current").invoke(null)) as? Long } }.getOrNull()
+                ?: -1L
+
+        private fun collectProcDescendants(rootPids: Set<Long>, selfPid: Long): List<Long> {
+            val procDir = File("/proc").takeIf { it.isDirectory } ?: return emptyList()
+            val childrenByParent = HashMap<Long, MutableList<Long>>()
+            for (entry in procDir.listFiles().orEmpty()) {
+                val pid = entry.name.toLongOrNull() ?: continue
+                val ppid = runCatching { File(entry, "stat").readText() }.getOrNull()?.let(::parsePpidFromProcStat) ?: continue
+                if (ppid > 0L) childrenByParent.getOrPut(ppid) { ArrayList(2) }.add(pid)
+            }
+            val result = ArrayList<Long>()
+            val visited = HashSet<Long>(rootPids)
+            val queue = ArrayDeque<Long>(rootPids)
+            while (queue.isNotEmpty()) {
+                for (child in childrenByParent[queue.removeFirst()].orEmpty()) {
+                    if (child > 1L && child != selfPid && visited.add(child)) { result.add(child); queue.addLast(child) }
+                }
+            }
+            return result
+        }
+
+        private fun parsePpidFromProcStat(stat: String): Long? {
+            val closeParen = stat.lastIndexOf(')')
+            if (closeParen < 0 || closeParen + 3 >= stat.length) return null
+            return stat.substring(closeParen + 1).trimStart().split(' ', limit = 3).getOrNull(1)?.toLongOrNull()
+        }
+
+        private fun isPidAlive(pid: Long): Boolean {
+            if (pid <= 1L) return false
+            if (File("/proc").isDirectory) {
+                val stat = runCatching { File("/proc/$pid/stat").readText() }.getOrNull() ?: return false
+                val closeParen = stat.lastIndexOf(')')
+                return closeParen >= 0 && closeParen + 2 < stat.length && stat[closeParen + 2].let { it != 'Z' && it != 'X' }
+            }
+            return runCatching { processHandleOf(pid)?.let { processHandleClass()?.getMethod("isAlive")?.invoke(it) as? Boolean } == true }.getOrDefault(false)
+        }
+
+        private fun sendSignal(pid: Long, signal: Int, selfPid: Long) {
+            if (pid <= 1L || pid == selfPid) return
+            try {
+                Os.kill(pid.toInt(), if (signal == SIGKILL_NUM) OsConstants.SIGKILL else OsConstants.SIGTERM); return
+            } catch (_: ErrnoException) { return } catch (_: Throwable) {}
+            if (processHandleClass() != null) {
+                processHandleOf(pid)?.let { destroyProcessHandle(it, forcible = signal == SIGKILL_NUM) }
+                return
+            }
+            runCatching { ProcessBuilder("kill", "-$signal", pid.toString()).start().waitFor(200L, TimeUnit.MILLISECONDS) }
+        }
+
+        private fun collectProcessHandleDescendants(proc: Process): List<Any> = runCatching {
+            val cls = processHandleClass() ?: return emptyList()
+            val handle = Process::class.java.getMethod("toHandle").invoke(proc) ?: return emptyList()
+            @Suppress("UNCHECKED_CAST")
+            (cls.getMethod("descendants").invoke(handle) as? Stream<Any>)?.use { it.collect(java.util.stream.Collectors.toList()) } ?: emptyList()
+        }.getOrDefault(emptyList())
+
+        private fun destroyProcessHandle(handle: Any, forcible: Boolean) {
+            runCatching { processHandleClass()?.getMethod(if (forcible) "destroyForcibly" else "destroy")?.invoke(handle) }
         }
 
         internal fun extractAndStripPwdSentinel(rawStdout: String, fallbackDir: File): Pair<String, File> {

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 Android `EmbeddedPosixShell` 改为通过 `OSMAT_PWD_FILE` 临时侧信道文件记录命令结束后的工作目录（写入失败时回退原 stdout 哨兵，并在 `finally` 清理临时文件），修复 stdout 超过 128 KB 时会话 `cwd` 丢失回退的问题；同时在超时与协程取消路径统一递归终止派生进程树（支持 Android API 26+ `/proc/<pid>/stat` + `Os.kill` 与 JVM `ProcessHandle`），消除子/孙进程孤儿残留并显著降低超时与取消退出延迟。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

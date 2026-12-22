@@ -4,6 +4,11 @@ import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -341,6 +346,166 @@ class EmbeddedTermuxAndPosixShellTest {
             assertTrue(mutArmed.ok)
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_preservesCwdAcrossLargeStdoutAndCjkSpacesWhileCappingStdoutAndCleaningTmpFiles() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-posix-large-cwd-").toFile()
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+            val targetDir = File(tempRoot, "中文 目录/sub'dir test").apply { mkdirs() }
+            val escapedTarget = targetDir.absolutePath.replace("'", "'\"'\"'")
+
+            // Emit > 140 KB of stdout after cd into CJK + space + single-quote directory
+            val cmd = "cd '$escapedTarget' && awk 'BEGIN{for(i=0;i<2400;i++) printf \"%063d\\n\", i}'"
+            val res = shell.execute(cmd, sessionId = "large-cwd")
+            assertTrue("Expected command success, stderr=${res.stderr}", res.ok)
+            assertTrue(
+                "Expected stdout <= 128 KB, got ${res.stdout.toByteArray(StandardCharsets.UTF_8).size}",
+                res.stdout.toByteArray(StandardCharsets.UTF_8).size <= EmbeddedPosixShell.MAX_OUTPUT_BYTES,
+            )
+            assertFalse("Stdout must not leak PWD sentinel", res.stdout.contains("__OSMAT_PWD__:"))
+            assertEquals(targetDir.canonicalPath, File(res.cwd).canonicalPath)
+
+            // Follow-up pwd must still be in targetDir
+            val followUp = shell.execute("pwd", sessionId = "large-cwd")
+            assertTrue("Expected follow-up pwd success, stderr=${followUp.stderr}", followUp.ok)
+            assertEquals(targetDir.canonicalPath, File(followUp.stdout.trim()).canonicalPath)
+            assertEquals(targetDir.canonicalPath, File(followUp.cwd).canonicalPath)
+
+            // Temp pwd files under .tmp must be cleaned up
+            val leftoverPwdFiles = File(tempRoot, ".tmp")
+                .listFiles { f -> f.name.startsWith("osmat-pwd-") }
+                .orEmpty()
+            assertEquals("Expected zero leftover osmat-pwd-* temp files", 0, leftoverPwdFiles.size)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_timeoutTerminatesDescendantProcessTreeWithoutTouchingUnrelatedProcesses() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-posix-timeout-tree-").toFile()
+        val unrelated = ProcessBuilder("sleep", "15").start()
+        val childPidFile = File(tempRoot, "child.pid")
+        val grandchildPidFile = File(tempRoot, "grandchild.pid")
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+            val cmd = """
+                sh -c '
+                    echo "$$" > "${childPidFile.absolutePath}"
+                    sh -c "echo \"\$\$\" > \"${grandchildPidFile.absolutePath}\"; sleep 15" &
+                    wait
+                ' &
+                wait
+            """.trimIndent()
+            val res = shell.execute(cmd, sessionId = "timeout-tree", timeoutMs = 600L)
+            assertFalse("Expected timeout failure", res.ok)
+            assertTrue("Expected timedOut=true", res.timedOut)
+            assertEquals("COMMAND_TIMEOUT", res.errorCode)
+
+            val childPid = childPidFile.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+            val grandchildPid = grandchildPidFile.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+            assertNotNull("Expected child PID recorded", childPid)
+            assertNotNull("Expected grandchild PID recorded", grandchildPid)
+
+            // Wait briefly for OS reaping, then verify zero residual descendants
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (System.nanoTime() < deadline &&
+                (isProcessAlive(childPid!!) || isProcessAlive(grandchildPid!!))
+            ) {
+                delay(20)
+            }
+            assertFalse("Child PID $childPid should be terminated on timeout", isProcessAlive(childPid!!))
+            assertFalse("Grandchild PID $grandchildPid should be terminated on timeout", isProcessAlive(grandchildPid!!))
+            assertTrue("Unrelated process must remain alive", unrelated.isAlive)
+
+            val leftoverPwdFiles = File(tempRoot, ".tmp")
+                .listFiles { f -> f.name.startsWith("osmat-pwd-") }
+                .orEmpty()
+            assertEquals("Expected zero leftover osmat-pwd-* temp files", 0, leftoverPwdFiles.size)
+        } finally {
+            unrelated.destroyForcibly()
+            cleanupRecordedPid(childPidFile)
+            cleanupRecordedPid(grandchildPidFile)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_cancellationTerminatesDescendantProcessTreePromptly() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-posix-cancel-tree-").toFile()
+        val childPidFile = File(tempRoot, "child.pid")
+        val grandchildPidFile = File(tempRoot, "grandchild.pid")
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+            val cmd = """
+                sh -c '
+                    echo "$$" > "${childPidFile.absolutePath}"
+                    sh -c "echo \"\$\$\" > \"${grandchildPidFile.absolutePath}\"; sleep 15" &
+                    wait
+                ' &
+                wait
+            """.trimIndent()
+            val deferred = async(Dispatchers.IO) {
+                shell.execute(cmd, sessionId = "cancel-tree", timeoutMs = 15_000L)
+            }
+            // Wait until both child and grandchild PIDs are written
+            val waitStart = System.nanoTime()
+            while (System.nanoTime() - waitStart < 3_000_000_000L &&
+                (!childPidFile.isFile || childPidFile.length() == 0L ||
+                    !grandchildPidFile.isFile || grandchildPidFile.length() == 0L)
+            ) {
+                delay(20)
+            }
+            val childPid = childPidFile.readText().trim().toLong()
+            val grandchildPid = grandchildPidFile.readText().trim().toLong()
+            assertTrue("Expected child alive before cancel", isProcessAlive(childPid))
+            assertTrue("Expected grandchild alive before cancel", isProcessAlive(grandchildPid))
+
+            val cancelStartMs = System.currentTimeMillis()
+            deferred.cancel()
+            var cancelled = false
+            try {
+                deferred.await()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            val cancelElapsedMs = System.currentTimeMillis() - cancelStartMs
+            assertTrue("Expected CancellationException", cancelled)
+            assertTrue("Expected prompt cancellation (< 2000ms), got ${cancelElapsedMs}ms", cancelElapsedMs < 2000L)
+
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (System.nanoTime() < deadline &&
+                (isProcessAlive(childPid) || isProcessAlive(grandchildPid))
+            ) {
+                delay(20)
+            }
+            assertFalse("Child PID $childPid should be terminated on cancel", isProcessAlive(childPid))
+            assertFalse("Grandchild PID $grandchildPid should be terminated on cancel", isProcessAlive(grandchildPid))
+
+            val leftoverPwdFiles = File(tempRoot, ".tmp")
+                .listFiles { f -> f.name.startsWith("osmat-pwd-") }
+                .orEmpty()
+            assertEquals("Expected zero leftover osmat-pwd-* temp files", 0, leftoverPwdFiles.size)
+        } finally {
+            cleanupRecordedPid(childPidFile)
+            cleanupRecordedPid(grandchildPidFile)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private fun isProcessAlive(pid: Long): Boolean {
+        val handle = ProcessHandle.of(pid)
+        return handle.isPresent && handle.get().isAlive
+    }
+
+    private fun cleanupRecordedPid(file: File) {
+        val pid = file.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull() ?: return
+        ProcessHandle.of(pid).ifPresent { h ->
+            h.descendants().forEach { runCatching { it.destroyForcibly() } }
+            runCatching { h.destroyForcibly() }
         }
     }
 }
