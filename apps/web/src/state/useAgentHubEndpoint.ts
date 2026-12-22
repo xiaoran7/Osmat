@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
+import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
 import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
 
@@ -10,18 +11,41 @@ export function changedEndpoint(previous: Endpoint, next: Endpoint) {
     (previous.account !== undefined && next.account !== undefined && previous.account !== next.account);
 }
 
+export function computeAgentHubAccountIdentity(
+  settings: {
+    agentHubBaseUrl?: string;
+    hasAgentHubAuth?: boolean;
+    agentHubTokenMasked?: string;
+  },
+  tenant?: { enabled: boolean; userId?: string; workspaceOwnerId?: string },
+): string | undefined {
+  if (settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined) {
+    return undefined;
+  }
+  const parts: unknown[] = [
+    settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''),
+    !!settings.hasAgentHubAuth,
+    settings.agentHubTokenMasked ?? '',
+  ];
+  if (tenant?.enabled) {
+    parts.push(tenant.userId ?? '', tenant.workspaceOwnerId ?? '');
+  }
+  return computeDeterministicPrefixHash(JSON.stringify(parts));
+}
+
 export function useAgentHubEndpoint(settings: {
   gatewayBaseUrl?: string;
   agentHubBaseUrl?: string;
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
 }) {
+  const gateway = usePlatformGateway();
   const hub = computeDeterministicPrefixHash((settings.gatewayBaseUrl ?? getStoredGatewayBaseUrl()).trim());
-  const account = settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined
-    ? undefined
-    : computeDeterministicPrefixHash(JSON.stringify([
-        settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''), !!settings.hasAgentHubAuth, settings.agentHubTokenMasked ?? '',
-      ]));
+  const account = computeAgentHubAccountIdentity(settings, {
+    enabled: gateway.enabled,
+    userId: gateway.account?.user.user_id,
+    workspaceOwnerId: gateway.account?.workspace?.workspace_owner_id,
+  });
   const [initial] = useState(() => {
     const cache = readCachedAgentHubSnapshot();
     const changed = cache?.endpoint && changedEndpoint(cache.endpoint, { hub, account });

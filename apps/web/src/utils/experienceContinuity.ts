@@ -255,6 +255,20 @@ export function clearScrollPositions(prefix: string): void {
   }
 }
 
+export function resetScrollPositionMemory(): void {
+  if (scrollPersistTimer !== null) {
+    globalThis.clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = null;
+  }
+  memoryScrollMap.clear();
+  scrollMapHydrated = false;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage?.removeItem(SCROLL_STORAGE_KEY);
+    } catch { /* ignore */ }
+  }
+}
+
 /* ==========================================================================
    4. Idempotency Guard (Deduplicates Double-Click / Concurrent Remote Actions)
    ========================================================================== */

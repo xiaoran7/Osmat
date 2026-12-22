@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useI18n } from '../i18n/messages';
+import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import {
   changePlatformPassword,
   fetchPlatformWebSessions,
@@ -169,6 +170,7 @@ export function PlatformAccountPanel({
     setBusyKey(`ws:${ownerId}`);
     try {
       await switchPlatformWorkspace(ownerId);
+      clearPlatformTenantCaches();
       await refreshAccount();
       onWorkspaceSwitched?.();
       store.pushToast(isEn ? 'Workspace switched' : '已切换工作区');

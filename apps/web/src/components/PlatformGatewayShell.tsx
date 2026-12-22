@@ -23,6 +23,7 @@ import {
   setupPlatformAdmin,
   type PlatformAccountView,
 } from '../lib/platformGateway';
+import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
@@ -607,6 +608,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     await logoutPlatformAccount().catch(() => {});
+    clearPlatformTenantCaches();
     setAuthNoticeKey('');
     setAccount(null);
   }, []);
@@ -617,6 +619,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     void fetchPlatformAccount()
       .then((acc) => {
         if (!acc) {
+          clearPlatformTenantCaches();
           setAuthNoticeKey('expired');
           setAccount(null);
         }

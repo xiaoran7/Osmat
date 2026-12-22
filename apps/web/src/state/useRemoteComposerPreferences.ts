@@ -62,6 +62,24 @@ export function pickDefaultRemoteTarget(runners: readonly RemoteRunnerInfo[], de
   return null;
 }
 
+export function resolveRemoteLaunchTarget(
+  target: RemoteLaunchTarget | null | undefined,
+  runners: readonly RemoteRunnerInfo[],
+  desktop: boolean,
+  requireRemote: boolean,
+): RemoteLaunchTarget | null | undefined {
+  if (target && !runners.some((item) => item.id === target.runnerId)) {
+    return restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
+  }
+  if (target === undefined) {
+    return restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
+  }
+  if (requireRemote && target === null) {
+    return restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
+  }
+  return target;
+}
+
 export function useRemoteLaunchTarget(
   initial: RemoteLaunchTarget | null, runners: readonly RemoteRunnerInfo[] | undefined,
   canRestore: boolean, desktop: boolean, requireRemote = false,
@@ -69,15 +87,14 @@ export function useRemoteLaunchTarget(
   const [target, setTarget] = useState<RemoteLaunchTarget | null | undefined>(() => initial ?? readWelcomeTarget());
   useLayoutEffect(() => {
     if (!canRestore || !runners?.length) return;
-    if (target === undefined) {
-      const restored = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
-      if (restored) setTarget(restored);
+    const staleRunner = Boolean(target && !runners.some((item) => item.id === target.runnerId));
+    const next = resolveRemoteLaunchTarget(target, runners, desktop, requireRemote);
+    if (staleRunner) {
+      setTarget(next ?? null);
+      writeLocalJson(targetKey, next ?? null);
       return;
     }
-    if (requireRemote && target === null) {
-      const fallback = restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
-      if (fallback) setTarget(fallback);
-    }
+    if (next && next !== target) setTarget(next);
   }, [canRestore, desktop, requireRemote, runners, target]);
 
   const selectTarget = useCallback((next: RemoteLaunchTarget | null) => {
