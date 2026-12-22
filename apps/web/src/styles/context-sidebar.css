@@ -63,11 +63,16 @@
 }
 .composer-ws-search {
   display: flex; align-items: center; gap: 8px; padding: 6px 9px; margin-bottom: 2px;
-  border-bottom: 1px solid var(--remote-line);
+  border-bottom: 1px solid var(--remote-line); border-radius: 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.composer-ws-search:focus-within {
+  border-bottom-color: var(--cds-focus-ring-color);
+  box-shadow: var(--cds-focus-ring-inset-shadow);
 }
 .composer-ws-search-icon { color: var(--remote-muted); flex-shrink: 0; }
 .composer-ws-search input {
-  flex: 1 1 auto; min-width: 0; border: 0; outline: none; background: transparent;
+  flex: 1 1 auto; min-width: 0; border: 0; outline: var(--cds-focus-ring-width) solid transparent; background: transparent;
   color: var(--remote-ink); font: inherit; font-size: 13px;
 }
 .composer-ws-search input::placeholder { color: var(--remote-muted); }

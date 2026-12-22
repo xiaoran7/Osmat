@@ -108,7 +108,7 @@
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .ah-facet-search:focus-within { border-color: var(--cds-clay); box-shadow: 0 0 0 3px var(--cds-clay-soft); }
-.ah-facet-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 0.84rem; color: var(--remote-ink); }
+.ah-facet-search input { flex: 1; min-width: 0; border: 0; outline: var(--cds-focus-ring-width) solid transparent; background: transparent; font-size: 0.84rem; color: var(--remote-ink); }
 
 .ah-session-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 286px), 1fr)); gap: 12px; }
 .ah-session-card {

@@ -253,7 +253,11 @@ dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height
 @media (prefers-reduced-motion: no-preference) {
   .timeline-find-bar { animation: cds-menu-drop var(--dur-base) var(--ease-out) both; }
 }
-.timeline-find-bar input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13.5px; color: var(--remote-ink); }
+.timeline-find-bar:focus-within {
+  border-color: var(--cds-focus-ring-color);
+  box-shadow: var(--cds-shadow-md), var(--cds-focus-ring-inset-shadow);
+}
+.timeline-find-bar input { flex: 1; min-width: 0; border: 0; outline: var(--cds-focus-ring-width) solid transparent; background: transparent; font-size: 13.5px; color: var(--remote-ink); }
 mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padding: 0 2px; border-radius: 3px; }
 .tool-group-wrap { display: flex; flex-direction: column; gap: 8px; }
 .tool-group-pill {
@@ -300,8 +304,9 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padd
 }
 
 /* Command Palette & Non-Blocking Toast Stack */
-.cmdk-search-row { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--remote-line); }
-.cmdk-search-row input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 15px; color: var(--remote-ink); }
+.cmdk-search-row { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--remote-line); border-radius: inherit; border-bottom-left-radius: 0; border-bottom-right-radius: 0; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+.cmdk-search-row:focus-within { border-bottom-color: var(--cds-focus-ring-color); box-shadow: var(--cds-focus-ring-inset-shadow); }
+.cmdk-search-row input { flex: 1; min-width: 0; border: 0; outline: var(--cds-focus-ring-width) solid transparent; background: transparent; font-size: 15px; color: var(--remote-ink); }
 .cmdk-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
 .cmdk-group-label { padding: 6px 10px 3px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: var(--remote-muted); }
 .cmdk-item {

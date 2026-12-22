@@ -545,7 +545,20 @@
   object-fit: contain;
   transform-origin: center center;
   background: #000000;
-  outline: none;
+}
+
+.rd-canvas:focus-visible {
+  outline: var(--cds-focus-ring-width) solid var(--cds-focus-ring-color);
+  outline-offset: -6px;
+}
+
+.rd-surface:has(.rd-canvas:focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  box-shadow: inset 0 0 0 2px #0b111c, inset 0 0 0 4px #ffffff;
 }
 
 .rd-connect-card {

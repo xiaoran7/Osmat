@@ -10,6 +10,9 @@
   padding: 14px max(0px, calc(var(--chat-inset) - var(--chat-gutter, 0px))) 0;
   scroll-padding-bottom: calc(96px + var(--safe-bottom)); display: flex; flex-direction: column;
 }
+.remote-scroll-area:has(.timeline-find-bar) {
+  scroll-padding-top: 64px;
+}
 
 /* Welcome View (`ui-design` Rules 4, 5, 7) */
 .remote-welcome { width: 100%; max-width: 640px; margin: auto; padding: 36px 16px; animation: osmat-fade-in 0.12s ease-out both; }

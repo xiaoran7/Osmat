@@ -244,7 +244,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   transition: border-color 0.15s ease, box-shadow 0.15s ease, flex-basis 0.18s ease;
 }
 .ht-settings-search:focus-within { flex-basis: 260px; border-color: var(--cds-clay); box-shadow: 0 0 0 3px var(--cds-clay-soft); }
-.ht-settings-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 0.84375rem; color: var(--remote-ink); }
+.ht-settings-search input { flex: 1; min-width: 0; border: 0; outline: var(--cds-focus-ring-width) solid transparent; background: transparent; font-size: 0.84375rem; color: var(--remote-ink); }
 .ht-settings-search input::placeholder { color: var(--remote-muted); }
 
 .ht-settings-scroll {

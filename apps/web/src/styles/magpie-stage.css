@@ -562,7 +562,7 @@
   color: var(--remote-ink);
   font: inherit;
   font-size: 13px;
-  outline: none;
+  outline: var(--cds-focus-ring-width) solid transparent;
 }
 .mp-models-grid {
   display: grid;

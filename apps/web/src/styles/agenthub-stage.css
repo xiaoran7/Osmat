@@ -617,6 +617,11 @@
   padding: 8px 10px 8px 14px;
   border-radius: 14px;
   min-height: 52px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.ah-prompt-form:focus-within {
+  border-color: var(--cds-focus-ring-color);
+  box-shadow: var(--cds-focus-ring-shadow);
 }
 .ah-prompt-textarea {
   flex: 1 1 auto;
@@ -633,7 +638,7 @@
   line-height: 1.5;
   field-sizing: content;
   resize: none;
-  outline: none;
+  outline: var(--cds-focus-ring-width) solid transparent;
 }
 .ah-prompt-textarea::placeholder {
   color: var(--remote-muted);

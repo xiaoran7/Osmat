@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 统一全局 `:focus-visible` 与复合输入框 `:focus-within` 焦点环令牌（`cds-tokens.css`）：将默认 `:focus-visible` 覆盖扩展至 `input`/`textarea`/`select`，为 `.ah-prompt-form`、`.composer-ws-search`、`.timeline-find-bar` 与 `.cmdk-search-row` 补齐高对比焦点环并将内层输入框 `outline: none` 改为 `2px solid transparent` 以保留 Windows 高对比模式焦点框；为 `.rd-canvas:focus-visible` 增设不被裁切的双色内嵌焦点框（WCAG C40/C45），并为打开对话搜索栏时的 `.remote-scroll-area` 补齐 `scroll-padding-top`（WCAG C43）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

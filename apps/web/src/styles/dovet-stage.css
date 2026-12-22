@@ -282,7 +282,7 @@
 .dovet-search-box input {
   width: 170px;
   border: 0;
-  outline: none;
+  outline: var(--cds-focus-ring-width) solid transparent;
   background: transparent;
   color: var(--remote-ink);
   font-size: 13px;
@@ -569,7 +569,7 @@
   max-height: 140px;
   padding: 9px 4px;
   border: 0;
-  outline: none;
+  outline: var(--cds-focus-ring-width) solid transparent;
   resize: none;
   background: transparent;
   color: var(--remote-ink);

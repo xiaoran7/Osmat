@@ -90,7 +90,7 @@ body.is-resizing-sidebar .remote-sidebar-resizer { background: var(--cds-clay); 
   display: flex; align-items: center; gap: 6px; width: 100%; min-height: 34px; padding: 0 10px;
   border-radius: 10px; border: 1px solid var(--cds-clay); background: var(--remote-surface); box-shadow: 0 0 0 2px var(--cds-clay-soft);
 }
-.remote-sidebar-search-input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13px; color: var(--remote-ink); }
+.remote-sidebar-search-input { flex: 1; min-width: 0; border: 0; outline: var(--cds-focus-ring-width) solid transparent; background: transparent; font-size: 13px; color: var(--remote-ink); }
 .remote-sidebar-search-input::placeholder { color: var(--remote-muted); }
 .remote-search-clear {
   display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
