@@ -256,7 +256,7 @@ export function mergeSlimRunnersWithoutFlash(
   const prevById = new Map(prevRunners.map((r) => [r.id, r]));
   return incomingRunners.map((r) => {
     const prev = prevById.get(r.id);
-    if (!prev || r.hasFullDiscovery) return r;
+    if (!prev) return r;
     const sameGen = Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
     return {
       ...r,
@@ -275,8 +275,8 @@ export function mergeSlimRunnersWithoutFlash(
       sessionRelease: r.sessionRelease ?? prev.sessionRelease,
       attachRunning: r.attachRunning ?? prev.attachRunning,
       candidates: mergeDiscovery(prev, r),
-      discoveryPending: r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
-      hasFullDiscovery: Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
+      discoveryPending: r.hasFullDiscovery ? false : r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
+      hasFullDiscovery: r.hasFullDiscovery || Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
     };
   });
 }

@@ -10,11 +10,19 @@ import { computeStatusLabelTransitionDelayMs } from '../src/components/LiveTurnP
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import {
   buildConnectingSessionPlaceholder,
+  mergeSlimRunnersWithoutFlash,
   shouldRejectRegressiveBackgroundSnapshot,
   stabilizeEvents,
+  stabilizeRunners,
   stabilizeSessions,
   stabilizeTranscriptItems,
 } from '../src/state/agentHubDiff';
+import {
+  createRunnerHelloTracker,
+  HELLO_READY_THROTTLE_MS,
+  HELLO_TTL_MS,
+} from '../src/state/agentHubHelloTracker';
+import { retainMissingSessions } from '../src/lib/agenthubRemoteClient';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { remoteWorkState, syncAndroidWork } from '../src/state/useAppNotifications';
 import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
@@ -497,5 +505,195 @@ describe('UI layout & CSS invariants for Images 1-4', () => {
     expect(earlyReturnIdx).toBeGreaterThan(0);
     const afterEarlyReturn = sidebarSrc.slice(earlyReturnIdx);
     expect(afterEarlyReturn).not.toMatch(/\buse(?:Memo|State|Effect|Callback|Ref)\s*\(/);
+  });
+});
+
+describe('Discovery metadata preservation, offline badge clearing, and hello TTL tracking', () => {
+  it('preserves hydrated runner metadata on full-discovery payloads while authoritatively clearing genuine empty candidates', () => {
+    const prev: RemoteRunnerInfo = {
+      id: 'ws-1',
+      deviceName: 'Studio-PC',
+      online: true,
+      localDirect: true,
+      hostGeneration: 'gen-1',
+      workspaces: ['/ws/app'],
+      workspaceLabels: { '/ws/app': 'App' },
+      availableAgents: [{ id: 'codex', available: true }],
+      models: { agents: { codex: [{ id: 'gpt-5.4', displayName: 'GPT-5.4' }] } },
+      connectInitialPrompt: true,
+      universalPreview: true,
+      codexSessionControl: true,
+      codexGoal: 'ship-release',
+      sessionRelease: true,
+      attachRunning: true,
+      remoteFsSupported: true,
+      hasFullDiscovery: true,
+      discoveryPending: true,
+      candidates: [
+        { provider: 'codex', providerSessionId: 'stale-cand', workspacePath: '/ws/app', title: 'Stale' },
+      ],
+    };
+
+    const incomingFullEmpty: RemoteRunnerInfo = {
+      id: 'ws-1',
+      online: true,
+      hostGeneration: 'gen-1',
+      workspaces: [],
+      workspaceLabels: {},
+      remoteFsSupported: true,
+      candidates: [],
+      hasFullDiscovery: true,
+      discoveryPending: true,
+    };
+
+    const merged = mergeSlimRunnersWithoutFlash([prev], [incomingFullEmpty])[0]!;
+    expect(merged.candidates).toEqual([]);
+    expect(merged.hasFullDiscovery).toBe(true);
+    expect(merged.discoveryPending).toBe(false);
+    expect(merged.localDirect).toBe(true);
+    expect(merged.deviceName).toBe('Studio-PC');
+    expect(merged.workspaces).toEqual(['/ws/app']);
+    expect(merged.workspaceLabels).toEqual({ '/ws/app': 'App' });
+    expect(merged.availableAgents).toEqual(prev.availableAgents);
+    expect(merged.models).toEqual(prev.models);
+    expect(merged.universalPreview).toBe(true);
+    expect(merged.codexGoal).toBe('ship-release');
+
+    const incomingNewGen = mergeSlimRunnersWithoutFlash(
+      [prev],
+      [{ ...incomingFullEmpty, hostGeneration: 'gen-2' }],
+    )[0]!;
+    expect(incomingNewGen.codexGoal).toBeUndefined();
+    expect(incomingNewGen.models).toEqual(prev.models);
+
+    const unchanged = mergeSlimRunnersWithoutFlash(
+      [prev],
+      [{ ...incomingFullEmpty, candidates: prev.candidates }],
+    );
+    expect(stabilizeRunners([prev], unchanged)).toEqual([{ ...prev, discoveryPending: false }]);
+  });
+
+  it('clears volatile live flags on offline retained runners and sessions while preserving terminal states and non-offline retention', () => {
+    const prevRunner: RemoteRunnerInfo = {
+      id: 'ws-off',
+      online: true,
+      hostGeneration: 'gen-1',
+      workspaces: ['/ws/app'],
+      workspaceLabels: {},
+      remoteFsSupported: true,
+      hasFullDiscovery: true,
+      candidates: [
+        {
+          provider: 'codex',
+          providerSessionId: 'cand-live',
+          workspacePath: '/ws/app',
+          title: 'Live Candidate',
+          executionState: 'running',
+          desktopActive: true,
+        },
+      ],
+    };
+    const runningSession: RemoteSessionInfo = {
+      runnerId: 'ws-off',
+      hubSessionId: 'hub-run',
+      providerSessionId: 'native-run',
+      title: 'Running',
+      agent: 'codex',
+      workspacePath: '/ws/app',
+      executionState: 'running',
+      currentTurnId: 'turn-1',
+      desktopActive: true,
+      controlConnected: true,
+      hostGeneration: 'gen-1',
+      online: true,
+    };
+    const completedSession: RemoteSessionInfo = {
+      ...runningSession,
+      hubSessionId: 'hub-done',
+      providerSessionId: 'native-done',
+      title: 'Completed',
+      executionState: 'completed',
+      currentTurnId: null,
+      desktopActive: true,
+      controlConnected: false,
+    };
+
+    const offline = retainMissingSessions(
+      { cursor: 0, runners: [], sessions: [] },
+      { cursor: 9, runners: [prevRunner], sessions: [runningSession, completedSession] },
+      'unavailable',
+    );
+    expect(offline.runners[0]).toMatchObject({ online: false, hasFullDiscovery: false });
+    expect(offline.runners[0]?.candidates[0]?.executionState).toBeUndefined();
+    expect(offline.runners[0]?.candidates[0]?.desktopActive).toBeUndefined();
+    expect(offline.sessions[0]).toMatchObject({
+      hubSessionId: 'hub-run',
+      online: false,
+      controlConnected: false,
+      desktopActive: false,
+      executionState: 'idle',
+      currentTurnId: null,
+    });
+    expect(offline.sessions[1]).toMatchObject({
+      hubSessionId: 'hub-done',
+      online: false,
+      controlConnected: false,
+      desktopActive: false,
+      executionState: 'completed',
+    });
+
+    const pending = retainMissingSessions(
+      { cursor: 0, runners: [], sessions: [] },
+      { cursor: 9, runners: [prevRunner], sessions: [runningSession] },
+      'pending',
+    );
+    expect(pending.runners[0]).toBe(prevRunner);
+    expect(pending.sessions[0]).toBe(runningSession);
+  });
+
+  it('tracks hello TTL only on success, allows immediate retry after failure, and enforces latest-wins ordering', () => {
+    const tracker = createRunnerHelloTracker();
+    const t0 = 100_000;
+    expect(tracker.isStale('r1', t0)).toBe(true);
+
+    // Failed wake attempt must not poison HELLO_TTL_MS or throttle immediate retry
+    const first = tracker.beginAttempt('r1', t0, false);
+    expect(first.allowed).toBe(true);
+    if (!first.allowed) return;
+    expect(tracker.finishAttempt('r1', first.token, false, t0 + 400)).toBe(true);
+    expect(tracker.isStale('r1', t0 + 500)).toBe(true);
+
+    const retry = tracker.beginAttempt('r1', t0 + 500, false);
+    expect(retry.allowed).toBe(true);
+    if (!retry.allowed) return;
+    expect(tracker.finishAttempt('r1', retry.token, true, t0 + 700)).toBe(true);
+    expect(tracker.isStale('r1', t0 + 700 + HELLO_TTL_MS - 1)).toBe(false);
+    expect(tracker.isStale('r1', t0 + 700 + HELLO_TTL_MS)).toBe(true);
+
+    // Burst protection remains active after a recent attempt when not forced
+    const throttled = tracker.beginAttempt('r1', t0 + 800, false);
+    expect(throttled.allowed).toBe(false);
+    if (!throttled.allowed) {
+      expect(throttled.retryAfterMs).toBeGreaterThanOrEqual(200);
+      expect(throttled.retryAfterMs).toBeLessThanOrEqual(HELLO_READY_THROTTLE_MS + 50);
+    }
+
+    // Concurrent latest-wins ordering: older failure cannot clear newer in-flight token,
+    // and older slow success cannot overwrite newer success
+    const slow = tracker.beginAttempt('r2', t0, true);
+    const fast = tracker.beginAttempt('r2', t0 + 10, true);
+    expect(slow.allowed && fast.allowed).toBe(true);
+    if (!slow.allowed || !fast.allowed) return;
+    expect(tracker.finishAttempt('r2', slow.token, false, t0 + 20)).toBe(false);
+    expect(tracker.finishAttempt('r2', fast.token, true, t0 + 30)).toBe(true);
+    expect(tracker.isStale('r2', t0 + 30 + HELLO_TTL_MS - 1)).toBe(false);
+
+    const slow2 = tracker.beginAttempt('r3', t0, true);
+    const fast2 = tracker.beginAttempt('r3', t0 + 10, true);
+    expect(slow2.allowed && fast2.allowed).toBe(true);
+    if (!slow2.allowed || !fast2.allowed) return;
+    expect(tracker.finishAttempt('r3', fast2.token, true, t0 + 30)).toBe(true);
+    expect(tracker.finishAttempt('r3', slow2.token, true, t0 + 10_000)).toBe(false);
+    expect(tracker.isStale('r3', t0 + 30 + HELLO_TTL_MS)).toBe(true);
   });
 });

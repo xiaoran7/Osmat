@@ -45,6 +45,7 @@ import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import {
   useAgentHubActions, type ActiveRemoteTarget, type LaunchWorkspaceOptions, type SendRemotePromptOptions,
 } from './useAgentHubActions';
+import { createRunnerHelloTracker } from './agentHubHelloTracker';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -57,8 +58,6 @@ interface TaggedRemoteFrame {
   frame: RemoteEventEnvelope;
 }
 
-const HELLO_READY_THROTTLE_MS = 1_500;
-const HELLO_TTL_MS = 20_000;
 const VISIBLE_SYNC_INTERVAL_MS = 20_000;
 
 function inBackground(): boolean {
@@ -128,7 +127,7 @@ export function useAgentHubStore(params: {
   const backoffAttemptRef = useRef<number>(0);
   const pendingHistoryRetryRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
   const helloEpochRef = useRef<number>(0);
-  const helloLastFetchAtRef = useRef<Map<string, number>>(new Map());
+  const helloTrackerRef = useRef(createRunnerHelloTracker());
   const idempotencyRef = useRef(createIdempotencyGuard(1200));
   const lastWakeAtRef = useRef(0);
   const timersRef = useRef(createTimerBag());
@@ -164,7 +163,7 @@ export function useAgentHubStore(params: {
     disconnectArchiveSync();
     navigationEpochRef.current += 1;
     helloEpochRef.current += 1;
-    helloLastFetchAtRef.current.clear();
+    helloTrackerRef.current.clear();
     autoPreviewedKeysRef.current.clear();
     timersRef.current.clearAll();
     historyRequest.current?.abort();
@@ -198,24 +197,20 @@ export function useAgentHubStore(params: {
     const now = Date.now();
     for (const id of runnerIds) {
       if (!id) continue;
-      if (!force) {
-        const lastAt = helloLastFetchAtRef.current.get(id) ?? 0;
-        const elapsed = now - lastAt;
-        if (elapsed < HELLO_READY_THROTTLE_MS) {
-          const remainingMs = Math.max(200, HELLO_READY_THROTTLE_MS - elapsed + 50);
-          timersRef.current.schedule(`hello-trailing:${id}`, () => {
-            void hydrateRunnerHello([id], true);
-          }, remainingMs);
-          continue;
-        }
+      const attempt = helloTrackerRef.current.beginAttempt(id, now, force);
+      if (!attempt.allowed) {
+        timersRef.current.schedule(`hello-trailing:${id}`, () => {
+          void hydrateRunnerHello([id], true);
+        }, attempt.retryAfterMs);
+        continue;
       }
-      helloLastFetchAtRef.current.set(id, now);
       void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
         if (epoch !== helloEpochRef.current) return;
         const current = runnersRef.current.find(runner => runner.id === id);
+        const runner = current?.online && res?.ok && res.runner.id === id ? res.runner : null;
+        const isLatest = helloTrackerRef.current.finishAttempt(id, attempt.token, Boolean(runner), Date.now());
         if (!current?.online) return;
-        const runner = res?.ok && res.runner.id === id ? res.runner : null;
-        if (helloLastFetchAtRef.current.get(id) !== now && !(runner && localOnly && current.discoveryPending)) return;
+        if (!isLatest && !(runner && localOnly && current.discoveryPending)) return;
         if (!runner && !current.discoveryPending) return;
         const updatedById = new Map([[id, runner ?? current]]);
         const nextRunners = mergeHelloRunners(runnersRef.current, updatedById);
@@ -323,8 +318,7 @@ export function useAgentHubStore(params: {
           .filter((r) => {
             if (!r.online || (pending && !r.localDirect)) return false;
             if (forceHello || !r.hasFullDiscovery || !r.models) return true;
-            const lastAt = helloLastFetchAtRef.current.get(r.id) ?? 0;
-            return now - lastAt >= HELLO_TTL_MS;
+            return helloTrackerRef.current.isStale(r.id, now);
           })
           .map((r) => r.id);
         if (needHelloIds.length > 0) {

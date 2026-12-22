@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复远端工作站全量发现覆盖已水合元数据、离线保留残留运行中状态与 `/hello` 失败污染 20 秒 TTL 的问题：`mergeSlimRunnersWithoutFlash` 在 `hasFullDiscovery` 为真时保留省略的 `localDirect`/`models`/`availableAgents`/`workspaces`/`workspaceLabels`/`codexGoal` 等字段并权威替换 `candidates`、`retainMissingSessions` 在网关离线分支清空候选与会话的实时运行标记（保留终态标签），拆分 `agentHubHelloTracker.ts` 仅在 `/hello` 成功后写入 `HELLO_TTL_MS` 时间戳并保持并发最新优先。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

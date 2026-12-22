@@ -50,7 +50,7 @@ import {
   type RemoteUsageSummaryResponse,
   type UsagePeriod,
 } from './agenthubRemoteFold';
-import { sanitizeSessionTitle } from './agenthubSessionTree';
+import { isLiveRunningExecutionState, sanitizeSessionTitle } from './agenthubSessionTree';
 import { createGuardedStreamFetch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import type { SharedComposer } from './composerPermissions';
@@ -213,7 +213,10 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
   const runners = [...current.runners];
   for (const runner of previous.runners) {
     if (!present.has(runner.id)) {
-      runners.push(offline ? { ...runner, online: false, hasFullDiscovery: false } : runner);
+      runners.push(offline ? {
+        ...runner, online: false, hasFullDiscovery: false,
+        candidates: (runner.candidates ?? []).map(c => ({ ...c, executionState: undefined, desktopActive: undefined })),
+      } : runner);
     }
   }
   const hubKey = (item: RemoteSessionInfo) => `${item.runnerId}::${item.hubSessionId}`;
@@ -224,7 +227,10 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
   for (const old of previous.sessions) {
     const fresh = byHub.get(hubKey(old)) ?? (old.providerSessionId && byNative.get(nativeKey(old)));
     if (!fresh) {
-      sessions.push(offline ? { ...old, online: false, controlConnected: false } : old);
+      sessions.push(offline ? {
+        ...old, online: false, controlConnected: false, desktopActive: false,
+        ...(isLiveRunningExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
+      } : old);
       continue;
     }
     if (!fresh.hasExplicitTitle && old.hasExplicitTitle) {
