@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -269,6 +269,132 @@ describe('WorktreeSlotManager (Real Git Worktree, Junction Safety, Radar & Seque
     expect(await mgr.scanMainDirtyFiles(repo)).toEqual([]);
 
     await mgr.removeSlot(s3.slotId);
+  });
+
+  it('handles UTF-8 filenames and git mv renames via NUL-delimited porcelain and diff queries', async () => {
+    const repo = initRealGitRepo();
+    const worktreesRoot = makeTempDir('osmat-wt-utf8-');
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    activeClosables.push(mgr);
+
+    // Main dirty scan must return unescaped UTF-8 paths
+    const mainUtf8 = join(repo, 'src', '临时草稿.ts');
+    writeFileSync(mainUtf8, 'export const DRAFT = true;\n', 'utf8');
+    expect(await mgr.scanMainDirtyFiles(repo)).toContain('src/临时草稿.ts');
+    rmSync(mainUtf8, { force: true });
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'UTF8 Rename Test', intentSummary: 'Add UTF-8 file and rename tracked file' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', '中文配置.ts'), 'export const LOCALE = "zh-CN";\n', 'utf8');
+    execFileSync('git', ['mv', 'src/auth.ts', 'src/auth-renamed.ts'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+
+    const inspected = await mgr.inspectSlotChanges(slot);
+    expect(inspected.changedFiles).toContain('src/中文配置.ts');
+    expect(inspected.changedFiles).toContain('src/auth.ts');
+    expect(inspected.changedFiles).toContain('src/auth-renamed.ts');
+
+    const merged = await mgr.mergeSlot(slot.slotId);
+    expect(merged.ok).toBe(true);
+    expect(merged.cleanedUp).toBe(true);
+    expect(existsSync(join(repo, 'src', '中文配置.ts'))).toBe(true);
+    expect(existsSync(join(repo, 'src', 'auth-renamed.ts'))).toBe(true);
+    expect(existsSync(join(repo, 'src', 'auth.ts'))).toBe(false);
+  });
+
+  it('restores linked node_modules on cleanupAfterMerge=false and MERGE_FAILED without linking when disabled', async () => {
+    const repo = initRealGitRepo();
+    const worktreesRoot = makeTempDir('osmat-wt-restore-');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    execFileSync('git', ['add', '.gitignore'], { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'chore: ignore node_modules'], { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    mkdirSync(join(repo, 'node_modules', 'demo-pkg'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'demo-pkg', 'sentinel.txt'), 'KEEP_LINKED', 'utf8');
+
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    activeClosables.push(mgr);
+
+    // 1. cleanupAfterMerge: false with linkedNodeModules: true must restore node_modules after merge
+    const sKeep = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Keep Worktree', intentSummary: 'Keep slot after merge' })).slot!;
+    expect(sKeep.linkedNodeModules).toBe(true);
+    writeFileSync(join(sKeep.worktreePath, 'src', 'keep.ts'), 'export const KEEP = 1;\n', 'utf8');
+
+    const keepRes = await mgr.mergeSlot(sKeep.slotId, { cleanupAfterMerge: false });
+    expect(keepRes.ok).toBe(true);
+    expect(keepRes.cleanedUp).toBe(false);
+    expect(mgr.getSlot(sKeep.slotId)?.status).toBe('merged');
+    expect(existsSync(join(sKeep.worktreePath, 'node_modules', 'demo-pkg', 'sentinel.txt'))).toBe(true);
+
+    // 2. linkNodeModules: false must NOT create a node_modules link in finally
+    const sUnlinked = (await mgr.createSlot({
+      repoPath: repo,
+      taskTitle: 'No Link Worktree',
+      intentSummary: 'Verify unlinked slot stays unlinked',
+      linkNodeModules: false,
+    })).slot!;
+    expect(sUnlinked.linkedNodeModules).toBe(false);
+    writeFileSync(join(sUnlinked.worktreePath, 'src', 'unlinked.ts'), 'export const UNLINKED = 1;\n', 'utf8');
+
+    const unlinkedRes = await mgr.mergeSlot(sUnlinked.slotId, { cleanupAfterMerge: false });
+    expect(unlinkedRes.ok).toBe(true);
+    expect(existsSync(join(sUnlinked.worktreePath, 'node_modules'))).toBe(false);
+
+    // 3. MERGE_FAILED (triggered via real Git pre-merge-commit hook) must restore node_modules link
+    const sFail = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Merge Fail Restore', intentSummary: 'Test MERGE_FAILED link restore' })).slot!;
+    expect(sFail.linkedNodeModules).toBe(true);
+    writeFileSync(join(sFail.worktreePath, 'src', 'blocked-merge.ts'), 'export const BLOCKED = 1;\n', 'utf8');
+
+    const hookPath = join(repo, '.git', 'hooks', 'pre-merge-commit');
+    writeFileSync(hookPath, '#!/bin/sh\necho "blocked by test pre-merge-commit hook" >&2\nexit 1\n', 'utf8');
+    try { chmodSync(hookPath, 0o755); } catch { /* Windows */ }
+    execFileSync('git', ['config', 'core.hooksPath', join(repo, '.git', 'hooks')], { cwd: repo, windowsHide: true, stdio: 'pipe' });
+
+    const failRes = await mgr.mergeSlot(sFail.slotId);
+    expect(failRes.ok).toBe(false);
+    expect(failRes.code).toBe('MERGE_FAILED');
+    expect(mgr.getSlot(sFail.slotId)?.status).toBe('conflict');
+    expect(existsSync(join(sFail.worktreePath, 'node_modules', 'demo-pkg', 'sentinel.txt'))).toBe(true);
+    expect(await mgr.scanMainDirtyFiles(repo)).toEqual([]);
+
+    rmSync(hookPath, { force: true });
+    await mgr.removeSlot(sKeep.slotId);
+    await mgr.removeSlot(sUnlinked.slotId);
+    await mgr.removeSlot(sFail.slotId);
+  });
+
+  it('finalizes slot status to merged and releases lease when aheadCount is 0 and cleanupAfterMerge is false', async () => {
+    const repo = initRealGitRepo();
+    const worktreesRoot = makeTempDir('osmat-wt-noop-');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    execFileSync('git', ['add', '.gitignore'], { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'chore: ignore node_modules'], { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    mkdirSync(join(repo, 'node_modules', 'demo-pkg'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'demo-pkg', 'sentinel.txt'), 'NOOP_LINK', 'utf8');
+
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    activeClosables.push(mgr);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+
+    const slot = (await mgr.createSlot({
+      repoPath: repo,
+      taskTitle: 'No-Op Merge Slot',
+      intentSummary: 'Verify aheadCount === 0 finalization',
+      ownerRunId: 'run-noop-slot',
+    })).slot!;
+    expect(arbiter.listActiveLeases(repoKey).some((l) => l.runId === 'run-noop-slot')).toBe(true);
+
+    const noopRes = await mgr.mergeSlot(slot.slotId, { cleanupAfterMerge: false });
+    expect(noopRes.ok).toBe(true);
+    expect(noopRes.cleanedUp).toBe(false);
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+    expect(arbiter.listActiveLeases(repoKey).some((l) => l.runId === 'run-noop-slot')).toBe(false);
+    expect(existsSync(join(slot.worktreePath, 'node_modules', 'demo-pkg', 'sentinel.txt'))).toBe(true);
+
+    await mgr.removeSlot(slot.slotId);
   });
 });
 
