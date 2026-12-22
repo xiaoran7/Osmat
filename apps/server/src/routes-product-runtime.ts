@@ -7,9 +7,8 @@
  * Author: Tanner
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { isReasoningEffort, parseContextPolicy } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
@@ -36,6 +35,8 @@ import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
 import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-agent-tools.js';
 import { buildLocalMcpToolsRuntime } from './mcp-client.js';
+import { readWorkspaceAgentsMd, resolveScopedMcpConfigPaths } from './context-bootstrap.js';
+import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { maskSecretKey } from './product-store.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
@@ -45,7 +46,6 @@ import { NodeWorkspaceOperations } from './workspace-ops.js';
 const HOST_CAPS_TTL_MS = 3_000;
 const hostCapsCache = new Map<string, { at: number; value: ProductHostCapabilities }>();
 const hostCapsInFlight = new Map<string, Promise<ProductHostCapabilities>>();
-const agentsMdCache = new Map<string, { file: string; mtimeMs: number; content: string }>();
 const customWorkspacePool = new Map<string, NodeWorkspaceOperations>();
 
 export function getOrCreateWorkspaceOps(
@@ -155,27 +155,6 @@ export async function probeHostCapabilities(
     return { ...(await p) };
   }
   return { ...(await runProbe()) };
-}
-
-function readWorkspaceAgentsMd(workspaceRoot: string): string | undefined {
-  for (const name of ['AGENTS.md', 'AGENT.md', 'CLAUDE.md']) {
-    const candidate = join(workspaceRoot, name);
-    if (existsSync(candidate)) {
-      try {
-        const st = statSync(candidate);
-        const cached = agentsMdCache.get(workspaceRoot);
-        if (cached && cached.file === candidate && cached.mtimeMs === st.mtimeMs) return cached.content;
-        const content = readFileSync(candidate, 'utf8');
-        if (agentsMdCache.size >= 32) {
-          const oldest = agentsMdCache.keys().next().value;
-          if (oldest !== undefined) agentsMdCache.delete(oldest);
-        }
-        agentsMdCache.set(workspaceRoot, { file: candidate, mtimeMs: st.mtimeMs, content });
-        return content;
-      } catch { /* ignore */ }
-    }
-  }
-  return undefined;
 }
 
 async function resolveModelDescriptor(params: {
@@ -637,6 +616,7 @@ export async function handleProductRuntimeRoute(
       });
       const crossDeviceRuntime = buildCrossDeviceAgentToolsRuntime(options.crossDeviceBridge);
       const localMcpRuntime = buildLocalMcpToolsRuntime({
+        configPaths: resolveScopedMcpConfigPaths(productStore.dataDir || resolveDefaultOsmatHomeDir(), effectiveWorkspace.rootDir),
         fetchImpl: options.fetchImpl,
         signal: runCtrl.abortController.signal,
       });

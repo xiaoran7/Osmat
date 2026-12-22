@@ -511,24 +511,26 @@ export async function handleEmbeddedAgentHubRoute(
     return true;
   }
 
+  if (method === 'POST' && pathname === '/v1/workspaces/register') {
+    const body = await readJsonBody(req);
+    const outcome = workspaceBrowser.registerScopedWorkspace(typeof body.path === 'string' ? body.path : '');
+    if (!outcome.ok || !outcome.workspace) {
+      const status = outcome.error === 'forbidden_workspace_path' ? 403 : outcome.error === 'workspace_not_found' ? 404 : 400;
+      sendJson(res, status, { ok: false, error: outcome.error ?? 'invalid_workspace_path', message: outcome.message ?? 'Workspace could not be registered.' });
+    } else {
+      sendJson(res, 200, { ok: true, scoped: true, workspace: outcome.workspace });
+    }
+    return true;
+  }
+
   if (method === 'POST' && pathname === '/v1/workspaces/select') {
     const body = await readJsonBody(req);
-    const rawPath = typeof body.path === 'string' ? body.path : '';
-    const outcome = await workspaceBrowser.selectWorkspaceDetailed(rawPath);
+    const outcome = await workspaceBrowser.selectWorkspaceDetailed(typeof body.path === 'string' ? body.path : '');
     if (!outcome.ok || !outcome.workspace) {
-      sendJson(res, 400, {
-        ok: false,
-        error: outcome.error ?? 'invalid_workspace_path',
-        message: outcome.message ?? 'Selected directory could not be opened or created.',
-      });
+      sendJson(res, 400, { ok: false, error: outcome.error ?? 'invalid_workspace_path', message: outcome.message ?? 'Selected directory could not be opened or created.' });
       return true;
     }
-    sendJson(res, 200, {
-      ok: true,
-      created: outcome.created,
-      workspace: outcome.workspace,
-      workspaces: await workspaceBrowser.listWorkspaces(),
-    });
+    sendJson(res, 200, { ok: true, created: outcome.created, workspace: outcome.workspace, workspaces: await workspaceBrowser.listWorkspaces() });
     return true;
   }
 

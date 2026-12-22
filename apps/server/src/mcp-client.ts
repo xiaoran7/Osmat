@@ -100,6 +100,17 @@ export function loadLocalMcpServers(configPathOverride?: string): LocalMcpServer
   }
 }
 
+export function loadScopedLocalMcpServers(configPaths: readonly string[]): LocalMcpServerConfig[] {
+  const merged = new Map<string, LocalMcpServerConfig>();
+  for (const configPath of configPaths) {
+    if (!configPath?.trim()) continue;
+    for (const server of loadLocalMcpServers(configPath.trim())) {
+      merged.set(server.name, server);
+    }
+  }
+  return Array.from(merged.values());
+}
+
 function extractMcpTextContent(result: unknown): string {
   if (!isPlainRecord(result)) return JSON.stringify(result ?? null);
   const content = result.content;
@@ -337,6 +348,7 @@ export async function invokeLocalMcpServer(
 
 export function buildLocalMcpToolsRuntime(options?: {
   configPath?: string;
+  configPaths?: readonly string[];
   servers?: LocalMcpServerConfig[];
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
@@ -344,7 +356,11 @@ export function buildLocalMcpToolsRuntime(options?: {
   tools: WireToolSchema[];
   execute: (call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 } | null {
-  const servers = options?.servers ?? loadLocalMcpServers(options?.configPath);
+  const servers =
+    options?.servers ??
+    (options?.configPaths && options.configPaths.length > 0
+      ? loadScopedLocalMcpServers(options.configPaths)
+      : loadLocalMcpServers(options?.configPath));
   if (servers.length === 0) return null;
   const byName = new Map(servers.map((s) => [s.name, s]));
   const names = servers.map((s) => s.name);

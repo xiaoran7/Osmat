@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 ACP 桥接会话改用非全局变更的 `POST /v1/workspaces/register` 按会话隔离工作区（移除两处 `/v1/workspaces/select` 调用，缺失或受保护目录显式报错），本地 Hub 发现优先读取 `OSMAT_DATA_DIR` 与 `OSMAT_HOME`；ACP 历史与流式 `tool_end` 默认对私有记忆正文执行确定性脱敏（仅输出名称、简短摘要与按需查看入口）；独立 `acp-server` 接入共享轻量上下文引导（`context-bootstrap.ts`），按 `(OSMAT_HOME, cwd)` 加载持久化 `MEMORY.md`/`USER.md`、`skills/`、项目 `AGENTS.md` 与分层 MCP 配置。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -316,6 +316,7 @@ export class RegisteredWorkspaceBrowser {
   private readonly protectedDataDirReal: string | null;
   private readonly workspacesFile: string | null;
   private readonly workspaces = new Map<string, WorkspaceDirectoryEntry>();
+  private readonly scopedWorkspaces = new Map<string, WorkspaceDirectoryEntry>();
   private readonly realPathCache = new Map<string, string>();
   private cachedWorkspaceList: { at: number; list: WorkspaceDirectoryEntry[] } | null = null;
 
@@ -410,10 +411,63 @@ export class RegisteredWorkspaceBrowser {
   public async getWorkspaceGitInfo(pathOrId?: string, forceRefresh = false): Promise<WorkspaceDirectoryEntry | null> {
     const resolved = this.resolveRegisteredWorkspacePath(pathOrId);
     if (!resolved || !existsSync(resolved)) return null;
-    const entry = this.registerWorkspaceSync(resolved);
+    const id = makeWorkspaceId(resolved);
+    const isGlobal = this.workspaces.has(id);
+    const entry = isGlobal ? this.registerWorkspaceSync(resolved) : this.registerScopedEntrySync(resolved);
     applyGitMeta(entry, await readWorkspaceGitMetadata(resolved, forceRefresh));
-    this.cachedWorkspaceList = null;
+    if (isGlobal) this.cachedWorkspaceList = null;
     return { ...entry };
+  }
+
+  private registerScopedEntrySync(absPath: string): WorkspaceDirectoryEntry {
+    const id = makeWorkspaceId(absPath);
+    const entry: WorkspaceDirectoryEntry = {
+      id,
+      path: absPath,
+      label: basename(absPath) || absPath,
+      exists: existsSync(absPath),
+    };
+    if (!this.scopedWorkspaces.has(id) && this.scopedWorkspaces.size >= 128) {
+      const oldest = this.scopedWorkspaces.keys().next().value;
+      if (oldest !== undefined) this.scopedWorkspaces.delete(oldest);
+    }
+    this.scopedWorkspaces.set(id, entry);
+    return entry;
+  }
+
+  /**
+   * Validates and registers an existing non-protected directory strictly for session-scoped
+   * requests without mutating the global persisted workspace list (`product-workspaces.json`).
+   */
+  public registerScopedWorkspace(rawPath: string): WorkspaceSelectOutcome {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      return { ok: false, created: false, error: 'invalid_workspace_path', message: '工作区路径不能为空。' };
+    }
+    const expanded = expandHomeDir(trimmed);
+    if (hasInvalidPathChars(expanded)) {
+      return { ok: false, created: false, error: 'invalid_workspace_path', message: '目录路径包含非法字符或不支持的网络路径。' };
+    }
+    const abs = resolve(expanded);
+    if (hasForbiddenPathSegment(abs) || this.isInsideProtectedDataDir(abs, true)) {
+      return { ok: false, created: false, error: 'forbidden_workspace_path', message: '该目录属于受保护路径，禁止作为工作区。' };
+    }
+    if (!existsSync(abs)) {
+      return { ok: false, created: false, error: 'workspace_not_found', message: `工作区目录不存在：${abs}` };
+    }
+    try {
+      if (!statSync(abs).isDirectory()) {
+        return { ok: false, created: false, error: 'workspace_path_is_file', message: '所选路径是文件而非文件夹。' };
+      }
+    } catch {
+      return { ok: false, created: false, error: 'invalid_workspace_path', message: '目录不可读取，请检查访问权限。' };
+    }
+    const realAbs = safeRealpath(abs);
+    if (!realAbs || hasForbiddenPathSegment(realAbs) || this.isInsideProtectedDataDir(realAbs, true)) {
+      return { ok: false, created: false, error: 'forbidden_workspace_path', message: '该目录解析后落入受保护路径，禁止作为工作区。' };
+    }
+    const entry = this.registerScopedEntrySync(abs);
+    return { ok: true, created: false, workspace: { ...entry } };
   }
 
   private findNearestExistingAncestor(absPath: string): string | null {
@@ -502,19 +556,21 @@ export class RegisteredWorkspaceBrowser {
   public resolveRegisteredWorkspacePath(pathOrId?: string): string | null {
     if (!pathOrId?.trim()) return this.defaultWorkspaceRoot;
     const clean = pathOrId.trim();
-    const byId = this.workspaces.get(clean);
+    const byId = this.workspaces.get(clean) ?? this.scopedWorkspaces.get(clean);
     if (byId && existsSync(byId.path)) return byId.path;
 
     const abs = resolve(clean);
     const candidateReal = this.getCachedRealPath(abs);
     const normAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
-    for (const ws of this.workspaces.values()) {
-      const wsNorm = process.platform === 'win32' ? ws.path.toLowerCase() : ws.path;
-      if (wsNorm === normAbs && existsSync(ws.path)) return ws.path;
-      if (candidateReal) {
-        const wsReal = this.getCachedRealPath(ws.path);
-        if (wsReal && isPathInsideRoot(wsReal, candidateReal) && isPathInsideRoot(candidateReal, wsReal)) {
-          return ws.path;
+    for (const pool of [this.workspaces.values(), this.scopedWorkspaces.values()]) {
+      for (const ws of pool) {
+        const wsNorm = process.platform === 'win32' ? ws.path.toLowerCase() : ws.path;
+        if (wsNorm === normAbs && existsSync(ws.path)) return ws.path;
+        if (candidateReal) {
+          const wsReal = this.getCachedRealPath(ws.path);
+          if (wsReal && isPathInsideRoot(wsReal, candidateReal) && isPathInsideRoot(candidateReal, wsReal)) {
+            return ws.path;
+          }
         }
       }
     }
@@ -531,10 +587,12 @@ export class RegisteredWorkspaceBrowser {
     const candidateReal = this.getCachedRealPath(resolve(candidateDir.trim()));
     if (!candidateReal) return null;
     let bestMatch: string | null = null;
-    for (const ws of this.workspaces.values()) {
-      const wsReal = this.getCachedRealPath(ws.path);
-      if (wsReal && isPathInsideRoot(wsReal, candidateReal)) {
-        if (!bestMatch || ws.path.length > bestMatch.length) bestMatch = ws.path;
+    for (const pool of [this.workspaces.values(), this.scopedWorkspaces.values()]) {
+      for (const ws of pool) {
+        const wsReal = this.getCachedRealPath(ws.path);
+        if (wsReal && isPathInsideRoot(wsReal, candidateReal)) {
+          if (!bestMatch || ws.path.length > bestMatch.length) bestMatch = ws.path;
+        }
       }
     }
     return bestMatch;

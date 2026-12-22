@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
 export interface OsmatAcpPluginInstallOptions {
@@ -127,8 +128,11 @@ const activeRuns = new Map();
 function readHubEndpoint() {
   const envUrl = (process.env.OSMAT_LOCAL_HUB_URL || '').trim().replace(/\\/+$/, '');
   const envToken = (process.env.OSMAT_LOCAL_HUB_TOKEN || '').trim();
+  const osmatDataDir = (process.env.OSMAT_DATA_DIR || '').trim();
+  const osmatHome = (process.env.OSMAT_HOME || '').trim();
   const candidates = [
-    process.env.OSMAT_DATA_DIR ? join(process.env.OSMAT_DATA_DIR, 'local-hub-runtime.json') : '',
+    osmatDataDir ? join(osmatDataDir, 'local-hub-runtime.json') : '',
+    osmatHome ? join(osmatHome, 'local-hub-runtime.json') : '',
     DEFAULT_DATA_DIR ? join(DEFAULT_DATA_DIR, 'local-hub-runtime.json') : '',
     join(homedir(), '.Osmat', 'local-hub-runtime.json'),
   ].filter(Boolean);
@@ -142,6 +146,90 @@ function readHubEndpoint() {
     } catch { /* ignore */ }
   }
   return { url: envUrl || 'http://127.0.0.1:4390', token: envToken };
+}
+
+const MEMORY_TOOL_RE = /(?:^|[_.:/-])memory(?:$|[_.:/-])|^memory_manage$/i;
+
+function sanitizeShortLabel(raw, fallback, maxLen) {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.replace(/[\\r\\n\\t]+/g, ' ').replace(/\\s+/g, ' ').trim();
+  return clean ? clean.slice(0, maxLen) : fallback;
+}
+
+function tryParseJsonRecord(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isMemoryBearingToolOrPayload(toolName, rawText) {
+  const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
+  if (cleanName && (MEMORY_TOOL_RE.test(cleanName) || cleanName.toLowerCase().includes('memory'))) return true;
+  const parsed = tryParseJsonRecord(rawText);
+  if (!parsed) return false;
+  if (parsed.redacted === true && typeof parsed.name === 'string' && typeof parsed.view === 'string') return false;
+  if (parsed.target === 'MEMORY.md' || parsed.target === 'USER.md') return true;
+  if (typeof parsed.memoryMd === 'string' || typeof parsed.userMd === 'string') return true;
+  if (Array.isArray(parsed.memories)) return true;
+  if (typeof parsed.memoryName === 'string' || typeof parsed.memoryBody === 'string') return true;
+  return false;
+}
+
+function formatToolContentForAcp(toolName, rawText) {
+  const text = typeof rawText === 'string' ? rawText : '';
+  if (!isMemoryBearingToolOrPayload(toolName, text)) return text;
+  const parsed = tryParseJsonRecord(text);
+  const defaultName = typeof toolName === 'string' && toolName.trim() && toolName.trim() !== 'memory_manage'
+    ? sanitizeShortLabel(toolName, 'MEMORY.md', 80)
+    : 'MEMORY.md';
+  const name = sanitizeShortLabel(parsed?.target ?? parsed?.memoryName ?? parsed?.name ?? parsed?.title, defaultName, 80);
+  let summary = '';
+  if (typeof parsed?.summary === 'string' && parsed.summary.trim()) {
+    summary = sanitizeShortLabel(parsed.summary, 'Private memory redacted', 120);
+  } else if (Array.isArray(parsed?.memories)) {
+    summary = 'Private memory (' + parsed.memories.length + ' items, body redacted)';
+  } else {
+    const action = typeof parsed?.action === 'string' ? parsed.action.trim() : '';
+    const count = typeof parsed?.count === 'number' && Number.isFinite(parsed.count)
+      ? parsed.count
+      : Array.isArray(parsed?.entries) ? parsed.entries.length : undefined;
+    const statusLabel = parsed?.ok === false ? 'failed' : 'ok';
+    if (action && count !== undefined) summary = 'Private memory ' + action + ' (' + statusLabel + ', ' + count + ' entries, body redacted)';
+    else if (action) summary = 'Private memory ' + action + ' (' + statusLabel + ', body redacted)';
+    else if (count !== undefined) summary = 'Private memory (' + count + ' entries, body redacted)';
+    else summary = 'Private memory output redacted by default';
+  }
+  const view = typeof parsed?.view === 'string' && parsed.view.trim()
+    ? sanitizeShortLabel(parsed.view, 'GET /v1/memory?target=' + encodeURIComponent(name), 160)
+    : 'GET /v1/memory?target=' + encodeURIComponent(name);
+  return JSON.stringify({ redacted: true, name, summary, view });
+}
+
+async function registerSessionWorkspace(cwd) {
+  const r = await hubFetch('/v1/workspaces/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: cwd }),
+  }, 3000);
+  const data = await r.json().catch(() => null);
+  if (!r.ok || !data?.ok) {
+    const msg = typeof data?.message === 'string' && data.message.trim()
+      ? data.message.trim()
+      : typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : 'Failed to register workspace (HTTP ' + r.status + ')';
+    return { ok: false, message: msg };
+  }
+  const resolvedPath = typeof data?.workspace?.path === 'string' && data.workspace.path.trim()
+    ? data.workspace.path.trim()
+    : cwd;
+  return { ok: true, path: resolvedPath };
 }
 
 async function hubFetch(path, init = {}, timeoutMs = 4000) {
@@ -237,7 +325,13 @@ async function handleRequest(req) {
         if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
           items.push({ role, kind: 'message', title: '', text: entry.content, status: 'completed' });
         } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
-          items.push({ role: 'tool', kind: entry.kind, title: entry.toolName || 'tool', text: entry.content || '', status: entry.toolStatus || 'completed' });
+          items.push({
+            role: 'tool',
+            kind: entry.kind,
+            title: entry.toolName || 'tool',
+            text: formatToolContentForAcp(entry.toolName, entry.content || ''),
+            status: entry.toolStatus || 'completed',
+          });
         }
       }
       sendRes(id, { sessionId: addPrefix(sid), items });
@@ -248,22 +342,21 @@ async function handleRequest(req) {
   }
   if (method === 'session/new') {
     const cwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : undefined;
+    let workspacePath = cwd;
     if (cwd) {
-      await hubFetch('/v1/workspaces/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: cwd }),
-      }, 3000).catch(() => {});
+      const reg = await registerSessionWorkspace(cwd);
+      if (!reg.ok) { sendErr(id, -32602, reg.message); return; }
+      workspacePath = reg.path;
     }
     const r = await hubFetch('/v1/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Osmat 对话', ...(cwd ? { workspacePath: cwd } : {}), ...(modelId ? { modelId } : {}), agentId: 'osmat' }),
+      body: JSON.stringify({ title: 'Osmat 对话', ...(workspacePath ? { workspacePath } : {}), ...(modelId ? { modelId } : {}), agentId: 'osmat' }),
     }, 5000);
     const data = r.ok ? await r.json().catch(() => null) : null;
     const sid = data?.session?.sessionId;
     if (!sid) { sendErr(id, -32000, 'Failed to create Osmat session'); return; }
-    sendRes(id, { sessionId: addPrefix(sid), cwd: cwd || '', model: data?.session?.modelId || modelId || '' });
+    sendRes(id, { sessionId: addPrefix(sid), cwd: workspacePath || '', model: data?.session?.modelId || modelId || '' });
     return;
   }
   if (method === 'session/load') {
@@ -290,16 +383,16 @@ async function handleRequest(req) {
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
     const cwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : undefined;
+    let workspacePath = cwd;
     if (cwd) {
-      await hubFetch('/v1/workspaces/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: cwd }),
-      }, 3000).catch(() => {});
+      const reg = await registerSessionWorkspace(cwd);
+      if (!reg.ok) { sendErr(id, -32602, reg.message); return; }
+      workspacePath = reg.path;
     }
     const ac = new AbortController();
     const runState = { ac, runId: '' };
     activeRuns.set(sid, runState);
+    const toolNamesByCallId = new Map();
     const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: addPrefix(sid), update: { sessionUpdate, ...extra } } });
     try {
       const r = await hubFetch('/v1/runs/stream', {
@@ -312,7 +405,7 @@ async function handleRequest(req) {
           agentId: 'osmat',
           ...(modelId ? { modelId } : {}),
           ...(effort ? { effort } : {}),
-          ...(cwd ? { workspacePath: cwd } : {}),
+          ...(workspacePath ? { workspacePath } : {}),
         }),
         signal: ac.signal,
       }, 0);
@@ -342,9 +435,17 @@ async function handleRequest(req) {
           } else if (evType === 'tool_start' || evType === 'tool_end') {
             const toolCallId = payload.toolCallId || payload.callId || payload.id || 'tool';
             if (evType === 'tool_start') {
+              if (typeof payload.toolName === 'string' && payload.toolName.trim()) {
+                toolNamesByCallId.set(toolCallId, payload.toolName.trim());
+              }
               pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
             } else {
-              const text = String(payload.outputPreview || payload.preview || payload.output || '');
+              const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
+                ? payload.toolName.trim()
+                : (toolNamesByCallId.get(toolCallId) || '');
+              toolNamesByCallId.delete(toolCallId);
+              const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
+              const text = formatToolContentForAcp(resolvedToolName, rawText);
               pushUpdate('tool_call_update', {
                 toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
                 content: [{ type: 'content', content: { type: 'text', text } }],
@@ -388,7 +489,7 @@ export function ensureOsmatAcpPluginInstalled(
   const stateFile = join(pluginsRoot, 'state.json');
   const manifestPath = join(pluginDir, 'manifest.json');
   const entryPath = join(pluginDir, 'index.mjs');
-  const defaultDataDir = options.dataDir?.trim() ? resolve(options.dataDir.trim()) : join(homedir(), '.Osmat');
+  const defaultDataDir = options.dataDir?.trim() ? resolve(options.dataDir.trim()) : resolveDefaultOsmatHomeDir();
 
   const manifest = buildOsmatPluginManifest(options.version);
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
