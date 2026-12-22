@@ -245,23 +245,66 @@ export function sliceEntriesUpToBranch(entries: SessionTreeEntry[], entryId?: st
   return entries.slice(0, targetIdx + 1).map(cloneEntry);
 }
 
-export function mergeSeedSkills(persisted: SkillDocument[] | null): SkillDocument[] {
+function parseIsoTimestampMs(raw: string | undefined): number {
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function mergeSeedSkills(
+  persisted: SkillDocument[] | null,
+  diskSkills?: SkillDocument[] | null,
+  options?: { hasDiskSkillsDir?: boolean },
+): SkillDocument[] {
   const builtins = getBuiltinSkills();
-  if (!persisted || !Array.isArray(persisted) || persisted.length === 0) return builtins;
-  const byId = new Map(builtins.map((b) => [b.id, b]));
-  for (const item of persisted) {
-    if (!item || typeof item.id !== 'string') continue;
-    const existingBuiltin = byId.get(item.id);
-    if (existingBuiltin?.builtin) {
-      byId.set(item.id, {
-        ...existingBuiltin,
-        enabled: typeof item.enabled === 'boolean' ? item.enabled : existingBuiltin.enabled,
-        autoLoad: typeof item.autoLoad === 'boolean' ? item.autoLoad : existingBuiltin.autoLoad,
-      });
-    } else if (!item.builtin) {
-      byId.set(item.id, item);
+  const byId = new Map<string, SkillDocument>(builtins.map((b) => [b.id, { ...b, source: 'builtin' }]));
+  const persistedCustom = new Map<string, SkillDocument>();
+
+  if (Array.isArray(persisted)) {
+    for (const item of persisted) {
+      if (!item || typeof item.id !== 'string') continue;
+      const existingBuiltin = byId.get(item.id);
+      if (existingBuiltin?.builtin) {
+        byId.set(item.id, {
+          ...existingBuiltin,
+          source: 'builtin',
+          enabled: typeof item.enabled === 'boolean' ? item.enabled : existingBuiltin.enabled,
+          autoLoad: typeof item.autoLoad === 'boolean' ? item.autoLoad : existingBuiltin.autoLoad,
+        });
+      } else if (!item.builtin && item.source !== 'project') {
+        persistedCustom.set(item.id, { ...item, builtin: false, source: 'global' });
+      }
     }
   }
+
+  if (diskSkills !== undefined && diskSkills !== null) {
+    const diskById = new Map<string, SkillDocument>();
+    for (const ds of diskSkills) {
+      if (!ds || typeof ds.id !== 'string' || ds.builtin) continue;
+      if (byId.get(ds.id)?.builtin) continue;
+      diskById.set(ds.id, { ...ds, builtin: false, source: 'global' });
+    }
+    for (const [id, disk] of diskById) {
+      const saved = persistedCustom.get(id);
+      if (!saved) {
+        byId.set(id, disk);
+      } else {
+        const diskMs = parseIsoTimestampMs(disk.updatedAt);
+        const savedMs = parseIsoTimestampMs(saved.updatedAt);
+        byId.set(id, diskMs > savedMs ? disk : saved);
+      }
+    }
+    if (!options?.hasDiskSkillsDir) {
+      for (const [id, saved] of persistedCustom) {
+        if (!byId.has(id)) byId.set(id, saved);
+      }
+    }
+  } else {
+    for (const [id, saved] of persistedCustom) {
+      byId.set(id, saved);
+    }
+  }
+
   return Array.from(byId.values());
 }
 

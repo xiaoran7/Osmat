@@ -1,10 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessDecision, ModelDescriptor, WireTurnRequest, WireTurnResult } from '@osmat/protocol';
 import {
+  analyzeTaskPrompt,
+  compileThreeTierSystemPrompt,
   resolvePermissionPolicy,
+  routeTaskAndModel,
   runAdaptiveAgentLoop,
   runCompressionCommitFence,
 } from '@osmat/harness';
@@ -13,7 +16,9 @@ import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
 import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { buildLocalMcpToolsRuntime, loadLocalMcpServers } from '../src/mcp-client.js';
+import { ProductStore } from '../src/product-store.js';
 import { createServerHostToolHandlers } from '../src/production-executors.js';
+import { resolveWorkspaceSkills } from '../src/skill-sync.js';
 import { executeSafeWebSearch } from '../src/ssrf-fetch.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
@@ -324,5 +329,103 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     expect(seenArgs[0]).toContain('--delta-y');
     expect(seenArgs[1]).toContain('drag-point');
     expect(seenArgs[1]).toContain('--to-x');
+  });
+
+  it('reconciles global disk edits/deletes, updates nested SKILL.md in place, preserves disable/delete across restart, and isolates 2 homes & 2 projects', async () => {
+    const homeA = makeTempDir('osmat-home-a-');
+    const homeB = makeTempDir('osmat-home-b-');
+    const projA = makeTempDir('osmat-proj-a-');
+    const projB = makeTempDir('osmat-proj-b-');
+
+    const nestedDir = join(homeA, 'skills', 'nested-ops');
+    mkdirSync(nestedDir, { recursive: true });
+    const nestedFile = join(nestedDir, 'SKILL.md');
+    writeFileSync(
+      nestedFile,
+      '---\nid: nested-ops\nname: Nested Ops\ncategory: devops\nsummary: Nested disk skill\nautoLoad: true\nenabled: true\n---\nNESTED_OPS_V1\n',
+      'utf8',
+    );
+    mkdirSync(join(projA, '.Osmat', 'skills', 'proj-a-only'), { recursive: true });
+    writeFileSync(
+      join(projA, '.Osmat', 'skills', 'proj-a-only', 'SKILL.md'),
+      '---\nid: proj-a-only\nname: Project A Rule\nautoLoad: true\n---\nPROJECT_A_SECRET_RULE\n',
+      'utf8',
+    );
+    mkdirSync(join(projB, '.Osmat', 'skills'), { recursive: true });
+    writeFileSync(
+      join(projB, '.Osmat', 'skills', 'proj-b-only.md'),
+      '---\nid: proj-b-only\nname: Project B Rule\nautoLoad: true\n---\nPROJECT_B_SECRET_RULE\n',
+      'utf8',
+    );
+
+    const storeA1 = new ProductStore({ dataDir: homeA, workspaceRoot: projA });
+    const storeB = new ProductStore({ dataDir: homeB, workspaceRoot: projB });
+    try {
+      expect(storeA1.getSkill('nested-ops')?.content).toContain('NESTED_OPS_V1');
+      expect(storeB.getSkill('nested-ops')).toBeUndefined();
+
+      // 1. Disk edit propagates immediately without restarting
+      writeFileSync(
+        nestedFile,
+        '---\nid: nested-ops\nname: Nested Ops\ncategory: devops\nsummary: Nested disk skill\nautoLoad: true\nenabled: true\n---\nNESTED_OPS_V2_EDITED\n',
+        'utf8',
+      );
+      expect(storeA1.getSkill('nested-ops')?.content).toContain('NESTED_OPS_V2_EDITED');
+
+      // 2. Toggle updates nested SKILL.md in place without creating a duplicate flat file
+      expect(storeA1.toggleSkill('nested-ops', false).ok).toBe(true);
+      expect(existsSync(join(homeA, 'skills', 'nested-ops.md'))).toBe(false);
+      expect(readFileSync(nestedFile, 'utf8')).toContain('enabled: false');
+
+      // 3. Project A vs Project B layered resolution & zero cross-project leaks
+      const resA = resolveWorkspaceSkills(storeA1, projA);
+      const resB = resolveWorkspaceSkills(storeA1, projB);
+      expect(resA.skills.find((s) => s.id === 'proj-a-only')?.source).toBe('project');
+      expect(resA.skills.some((s) => s.id === 'proj-b-only')).toBe(false);
+      expect(resB.skills.find((s) => s.id === 'proj-b-only')?.source).toBe('project');
+      expect(resB.skills.some((s) => s.id === 'proj-a-only')).toBe(false);
+      expect(resA.skills.find((s) => s.id === 'mobile-smart-shopping')?.source).toBe('builtin');
+      expect(resA.skills.find((s) => s.id === 'nested-ops')?.source).toBe('global');
+
+      // Project skills never persist into global SQLite or ~/.Osmat/skills/
+      expect(storeA1.listSkills().some((s) => s.id === 'proj-a-only')).toBe(false);
+      expect(existsSync(join(homeA, 'skills', 'proj-a-only.md'))).toBe(false);
+      expect(resA.registry.delete('proj-a-only').ok).toBe(false);
+
+      // Prompt preview matches layered scope and excludes disabled global skill
+      const promptModel = { ...TEST_MODEL, displayName: 'GPT-5.4', tierReasons: ['frontier'], supportedEfforts: ['low', 'medium', 'high'] as const, preferredWireApi: 'openai-responses' as const };
+      const decision = routeTaskAndModel(promptModel, analyzeTaskPrompt('check project', 'desktop'), DEFAULT_DIY_PROFILE, 'pi-sovereign');
+      const previewA = compileThreeTierSystemPrompt({
+        model: promptModel, decision, diy: DEFAULT_DIY_PROFILE,
+        capabilities: { platform: 'linux', workspaceRoot: projA },
+        skills: resA.skills, conversationDate: '2026-12-22',
+      });
+      expect(previewA.combinedText).toContain('PROJECT_A_SECRET_RULE');
+      expect(previewA.combinedText).not.toContain('PROJECT_B_SECRET_RULE');
+      expect(previewA.combinedText).not.toContain('NESTED_OPS_V2_EDITED');
+
+      await storeA1.flush();
+    } finally {
+      storeA1.close();
+      storeB.close();
+    }
+
+    // 4. Restart preserves disabled flag, then deleting the last disk skill removes it cleanly
+    const storeA2 = new ProductStore({ dataDir: homeA, workspaceRoot: projA });
+    try {
+      expect(storeA2.getSkill('nested-ops')?.enabled).toBe(false);
+      rmSync(nestedFile, { force: true });
+      expect(storeA2.listSkills().some((s) => s.id === 'nested-ops')).toBe(false);
+      await storeA2.flush();
+    } finally {
+      storeA2.close();
+    }
+
+    const storeA3 = new ProductStore({ dataDir: homeA, workspaceRoot: projA });
+    try {
+      expect(storeA3.listSkills().some((s) => s.id === 'nested-ops')).toBe(false);
+    } finally {
+      storeA3.close();
+    }
   });
 });

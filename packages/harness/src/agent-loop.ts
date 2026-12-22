@@ -119,6 +119,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const currentToolNames = (): string[] => activeTools.map((t) => t.name);
   let frozenMemory = memoryStore.getState();
   let frozenSkills = skillsRegistry.list();
+  let skillsDirty = false;
+  const baseOnSkillMutated = hostHandlers.onSkillMutated;
+  hostHandlers.onSkillMutated = (nextSkills) => {
+    frozenSkills = nextSkills.map((s) => ({
+      ...s,
+      requiresTools: [...s.requiresTools],
+      scanFindings: [...s.scanFindings],
+    }));
+    skillsDirty = true;
+    promptCache.invalidate(sessionId);
+    baseOnSkillMutated?.(nextSkills);
+  };
   const resolveSystemPrompt = () => getOrCompileSessionPrompt(promptCache, sessionId, {
     model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
@@ -377,9 +389,17 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (signal?.aborted) return finishAborted(turn);
 
     onLoopEvent?.({ type: 'turn_start', sessionId, turn });
-    if (wireTools.length !== activeTools.length) {
-      wireTools = activeTools.slice();
-      activePrompt = resolveSystemPrompt().prompt;
+    const toolsChanged = wireTools.length !== activeTools.length;
+    const cacheInvalidated = !promptCache.has(sessionId);
+    if (toolsChanged || skillsDirty || cacheInvalidated) {
+      if (toolsChanged) wireTools = activeTools.slice();
+      frozenSkills = skillsRegistry.list();
+      skillsDirty = false;
+      const refreshed = resolveSystemPrompt();
+      activePrompt = refreshed.prompt;
+      if (!refreshed.fromCache) {
+        onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: false });
+      }
     }
     if (thresholdPct > 0 && activeModel.contextWindow > 0) {
       const size = meter().estimatedTokens;

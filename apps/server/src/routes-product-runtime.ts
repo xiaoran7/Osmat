@@ -38,6 +38,7 @@ import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-a
 import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { maskSecretKey } from './product-store.js';
+import { resolveWorkspaceSkills } from './skill-sync.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -251,7 +252,7 @@ export async function handleProductRuntimeRoute(
 
     const compileParams = {
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
-      skills: productStore.listSkills(),
+      skills: resolveWorkspaceSkills(productStore, resolvedWsRoot).skills,
       memory: productStore.getMemoryState(),
       startInstruction, activeToolNames,
     };
@@ -539,8 +540,8 @@ export async function handleProductRuntimeRoute(
       }
       // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
       const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);
-      // Sync `~/.Osmat/skills/` before compiling prompt so newly dropped SKILL.md files take effect immediately
-      productStore.listSkills();
+      // Resolve layered builtin + global + project skills for this workspace without persisting project skills globally
+      const scopedSkills = resolveWorkspaceSkills(productStore, effectiveWsRoot);
 
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
@@ -700,7 +701,7 @@ export async function handleProductRuntimeRoute(
           }),
         endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
         priorEntries: session.entries, initialTodos: session.todos,
-        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: productStore.skillsRegistry,
+        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: scopedSkills.registry,
         startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {

@@ -88,6 +88,8 @@ export interface SkillScanReport {
   findings: string[];
 }
 
+export type SkillSource = 'builtin' | 'global' | 'project';
+
 export interface SkillDocument {
   id: string;
   name: string;
@@ -96,6 +98,7 @@ export interface SkillDocument {
   enabled: boolean;
   autoLoad: boolean;
   builtin: boolean;
+  source?: SkillSource;
   requiresTools: string[];
   content: string;
   scanStatus: SkillScanStatus;

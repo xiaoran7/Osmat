@@ -23,6 +23,7 @@ import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import { resolveWorkspaceSkills } from './skill-sync.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
@@ -682,7 +683,11 @@ export async function handleOsmatProductRoute(
   }
 
   if (method === 'GET' && pathname === '/v1/skills') {
-    sendJson(res, 200, { ok: true, skills: productStore.listSkills() });
+    const reqUrl = new URL(req.url || pathname, 'http://localhost');
+    const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
+    const resolvedWs = wsParam ? resolveStrictRegisteredWorkspace(wsParam, options) : null;
+    const skills = resolvedWs ? resolveWorkspaceSkills(productStore, resolvedWs).skills : productStore.listSkills();
+    sendJson(res, 200, { ok: true, skills });
     return true;
   }
 

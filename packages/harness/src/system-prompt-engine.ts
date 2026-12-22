@@ -410,15 +410,31 @@ export function compileThreeTierSystemPrompt(
   };
 }
 
-// Memory, skills and transient device/git state stay frozen until a checkpoint or explicit refresh.
+function computeActiveSkillsFingerprint(skills?: readonly SkillDocument[]): string {
+  if (!skills || skills.length === 0) return '';
+  const active = skills
+    .filter((skill) => skill.enabled && skill.scanStatus !== 'blocked')
+    .map((skill) => [
+      skill.id,
+      skill.autoLoad ? 1 : 0,
+      skill.updatedAt,
+      computeDeterministicPrefixHash(`${skill.name}\n${skill.summary}\n${skill.content.trim()}`),
+    ])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  return computeDeterministicPrefixHash(JSON.stringify(active));
+}
+
+// Memory and transient device/git state stay frozen until a checkpoint or explicit refresh;
+// active skills are fingerprinted so disabling, deleting, or editing a skill immediately invalidates cached prompts.
 export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
   const { model, decision, capabilities } = params;
+  const activeSkillsFingerprint = computeActiveSkillsFingerprint(params.skills);
   const configurationHash = computeDeterministicPrefixHash(JSON.stringify([
     model.id, model.provider, decision.resolvedMode, decision.executionPlane, params.strengthProfile ?? 'auto',
     decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
     capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
-    params.activeToolNames ?? decision.activeTools, params.conversationDate,
+    params.activeToolNames ?? decision.activeTools, params.conversationDate, activeSkillsFingerprint,
   ]));
   const cached = cache.get(sessionId);
   if (cached?.configurationHash === configurationHash) return { prompt: cached, fromCache: true };

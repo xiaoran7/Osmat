@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 新增服务端分层技能解析与磁盘同步模块（`apps/server/src/skill-sync.ts`）：完整对齐 `~/.Osmat/skills/` 增删改（含清空最后一个磁盘技能），嵌套 `<name>/SKILL.md` 原地更新不再生成重复扁平文件，修复重启合并优先级以保留禁用与删除状态；按工作区叠加 `builtin` / `global` / `project`（`<workspaceRoot>/.Osmat/skills/`）不可变只读视图，禁止项目技能写入全局 SQLite 或 `~/.Osmat/skills/`。在 `SessionPromptCache` 的 `configurationHash` 中加入启用且未拦截技能的确定性指纹，技能变更与缓存失效时实时刷新 `agent-loop` 的 `frozenSkills`，并在 `skill_view` 中强制校验 `enabled` 与 `scanStatus !== 'blocked'`。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

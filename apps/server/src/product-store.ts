@@ -20,10 +20,7 @@ import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
   readOsmatConfigOverrides,
-  removeCustomSkillFromOsmatHome,
-  syncCustomSkillsWithOsmatHome,
   syncOsmatConfigFile,
-  writeCustomSkillToOsmatHome,
   type OsmatHomeLayout,
 } from './osmat-home.js';
 import { ProductRunRegistry } from './product-run-registry.js';
@@ -44,6 +41,7 @@ import {
   ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
   readJsonFileSafe, writeAtomicUtf8Sync,
 } from './product-store-io.js';
+import { DiskSkillSynchronizer } from './skill-sync.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export { maskSecretKey };
@@ -78,7 +76,7 @@ export class ProductStore {
   private readonly memoryCheckpointBlobs = new Map<string, { beforeContent: string; afterContent: string }>();
   private settings: ProductSettings;
   private readonly runRegistry = new ProductRunRegistry();
-  private lastDiskSkillsSyncAt = 0;
+  private readonly skillSync: DiskSkillSynchronizer;
   private readonly writer: ProductStoreAsyncWriter | null = null;
   private revision = 1;
 
@@ -145,6 +143,7 @@ export class ProductStore {
       });
     }
 
+    const skillsDirExisted = this.dataDir ? existsSync(join(this.dataDir, 'skills')) : false;
     const homeLayout = this.dataDir ? ensureOsmatHomeLayout(this.dataDir) : null;
     this.osmatHome = homeLayout;
     const configOverrides = !loadedSettings && homeLayout ? readOsmatConfigOverrides(homeLayout) : null;
@@ -167,27 +166,24 @@ export class ProductStore {
       (userPath && existsSync(userPath) ? readFileSync(userPath, 'utf8') : '') ||
       (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
     this.memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
-    const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir) : [];
-    this.skillsRegistry = new SkillsRegistry(mergeSeedSkills([...(loadedSkills ?? []), ...diskSkills]));
-    this.lastDiskSkillsSyncAt = Date.now();
+    const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir, 'global') : null;
+    this.skillsRegistry = new SkillsRegistry(mergeSeedSkills(loadedSkills, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));
+    this.skillSync = new DiskSkillSynchronizer(homeLayout?.skillsDir ?? null);
   }
 
-  private syncDiskSkillsIfStale(): void {
-    if (!this.osmatHome) return;
-    const now = Date.now();
-    if (now - this.lastDiskSkillsSyncAt < 2_000) return;
-    this.lastDiskSkillsSyncAt = now;
-    const diskSkills = loadDiskSkillsFromOsmatHome(this.osmatHome.skillsDir);
-    if (diskSkills.length === 0) return;
-    const existingIds = new Set(this.skillsRegistry.list().map((s) => s.id));
-    for (const ds of diskSkills) {
-      if (!existingIds.has(ds.id)) {
-        this.skillsRegistry.create({
-          id: ds.id, name: ds.name, category: ds.category, summary: ds.summary,
-          content: ds.content, autoLoad: ds.autoLoad, enabled: ds.enabled, requiresTools: ds.requiresTools,
-        });
-      }
-    }
+  private commitSkillList(list: SkillDocument[]): void {
+    this.promptCache.clear();
+    this.bumpRevision();
+    if (this.sqlite) this.sqlite.setKvJson('skills', list);
+    else this.writer?.markSkillsDirty();
+  }
+
+  private syncDiskSkillsIfStale(force = false): void {
+    this.skillSync.reconcileIfStale(
+      this.skillsRegistry,
+      () => this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project')),
+      force,
+    );
   }
 
   getRevision(): number { return this.revision; }
@@ -293,11 +289,7 @@ export class ProductStore {
   }
 
   persistSkills(): void {
-    const list = this.skillsRegistry.list();
-    if (this.osmatHome) syncCustomSkillsWithOsmatHome(this.osmatHome.skillsDir, list);
-    this.bumpRevision();
-    if (this.sqlite) this.sqlite.setKvJson('skills', list);
-    else this.writer?.markSkillsDirty();
+    this.skillSync.persist(this.skillsRegistry, (list) => this.commitSkillList(list));
   }
 
   /** Fast O(S log S) zero-entry projection for sidebar & bootstrap (zero entry deep-clones or disk reads). */
@@ -679,45 +671,19 @@ export class ProductStore {
     return res;
   }
 
-  listSkills(): SkillDocument[] {
-    this.syncDiskSkillsIfStale();
-    return this.skillsRegistry.list();
-  }
-  getSkill(id: string): SkillDocument | undefined {
-    this.syncDiskSkillsIfStale();
-    return this.skillsRegistry.view(id);
-  }
+  listSkills(): SkillDocument[] { this.syncDiskSkillsIfStale(); return this.skillsRegistry.list(); }
+  getSkill(id: string): SkillDocument | undefined { this.syncDiskSkillsIfStale(); return this.skillsRegistry.view(id); }
   createSkill(input: { id?: string; name: string; category?: SkillCategory; summary: string; content: string; autoLoad?: boolean; enabled?: boolean; requiresTools?: string[] }) {
-    const res = this.skillsRegistry.create(input);
-    if (res.ok) {
-      if (this.osmatHome && res.skill) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project')), (list) => this.commitSkillList(list), { kind: 'create', input });
   }
   patchSkill(id: string, patch: Partial<Pick<SkillDocument, 'name' | 'summary' | 'content' | 'category' | 'autoLoad' | 'enabled' | 'requiresTools'>>) {
-    const res = this.skillsRegistry.patch(id, patch);
-    if (res.ok) {
-      if (this.osmatHome && res.skill && !res.skill.builtin) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project')), (list) => this.commitSkillList(list), { kind: 'patch', id, patch });
   }
   toggleSkill(id: string, enabled: boolean) {
-    const res = this.skillsRegistry.toggle(id, enabled);
-    if (res.ok) {
-      if (this.osmatHome && res.skill && !res.skill.builtin) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project')), (list) => this.commitSkillList(list), { kind: 'toggle', id, enabled });
   }
   deleteSkill(id: string) {
-    const res = this.skillsRegistry.delete(id);
-    if (res.ok) {
-      if (this.osmatHome) removeCustomSkillFromOsmatHome(this.osmatHome.skillsDir, id);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project')), (list) => this.commitSkillList(list), { kind: 'delete', id });
   }
 
   getSettings(): ProductSettings { return { ...this.settings, sidebarPages: [...this.settings.sidebarPages] }; }

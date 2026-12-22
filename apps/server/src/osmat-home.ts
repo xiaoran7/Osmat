@@ -274,7 +274,12 @@ function sanitizeSkillSlug(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'custom-skill';
 }
 
-function parseSkillMarkdownFile(raw: string, fallbackId: string, updatedAt: string): SkillDocument | null {
+function parseSkillMarkdownFile(
+  raw: string,
+  fallbackId: string,
+  updatedAt: string,
+  source: 'global' | 'project' = 'global',
+): SkillDocument | null {
   const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   let meta: Record<string, string> = {};
   let body = lf.trim();
@@ -305,7 +310,7 @@ function parseSkillMarkdownFile(raw: string, fallbackId: string, updatedAt: stri
   const scan = scanSkillContent(`${name}\n${summary}\n${body}`);
   return {
     id, name, category, summary, enabled: scan.status === 'blocked' ? false : enabled,
-    autoLoad, builtin: false, requiresTools, content: body,
+    autoLoad, builtin: false, source, requiresTools, content: body,
     scanStatus: scan.status, scanFindings: scan.findings, updatedAt,
   };
 }
@@ -320,49 +325,97 @@ function isWithinSkillsRoot(skillsRootReal: string, targetPath: string): boolean
   }
 }
 
-/** Loads custom Markdown playbooks from `~/.Osmat/skills/<name>.md` (excluding README.md) and `~/.Osmat/skills/<name>/SKILL.md`. */
-export function loadDiskSkillsFromOsmatHome(skillsDir: string): SkillDocument[] {
-  if (!skillsDir || !existsSync(skillsDir)) return [];
-  let skillsRootReal: string;
+interface DiskSkillCandidate {
+  filePath: string;
+  fallbackId: string;
+  isNested: boolean;
+}
+
+function collectDiskSkillCandidates(skillsDir: string): { rootReal: string; candidates: DiskSkillCandidate[] } | null {
+  if (!skillsDir || !existsSync(skillsDir)) return null;
+  let rootReal: string;
   try {
-    skillsRootReal = realpathSync(skillsDir);
+    rootReal = realpathSync(skillsDir);
   } catch {
-    return [];
+    return null;
   }
-  const out: SkillDocument[] = [];
-  const seen = new Set<string>();
+  const candidates: DiskSkillCandidate[] = [];
   try {
-    for (const ent of readdirSync(skillsDir, { withFileTypes: true })) {
+    const entries = readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
       if (ent.name.startsWith('.') || ent.isSymbolicLink()) continue;
-      let filePath: string | null = null;
-      let fallbackId = '';
       if (ent.isFile() && ent.name.toLowerCase().endsWith('.md') && ent.name.toLowerCase() !== 'readme.md') {
-        filePath = join(skillsDir, ent.name);
-        fallbackId = basename(ent.name, '.md');
+        const filePath = join(skillsDir, ent.name);
+        if (isWithinSkillsRoot(rootReal, filePath)) {
+          candidates.push({ filePath, fallbackId: basename(ent.name, '.md'), isNested: false });
+        }
       } else if (ent.isDirectory()) {
         const nested = join(skillsDir, ent.name, 'SKILL.md');
-        if (existsSync(nested)) {
-          filePath = nested;
-          fallbackId = ent.name;
+        if (existsSync(nested) && isWithinSkillsRoot(rootReal, nested)) {
+          candidates.push({ filePath: nested, fallbackId: ent.name, isNested: true });
         }
       }
-      if (!filePath || !isWithinSkillsRoot(skillsRootReal, filePath)) continue;
-      try {
-        const st = statSync(filePath);
-        if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
-        const parsed = parseSkillMarkdownFile(readFileSync(filePath, 'utf8'), fallbackId, st.mtime.toISOString());
-        if (parsed && !seen.has(parsed.id)) {
-          seen.add(parsed.id);
-          out.push(parsed);
-        }
-      } catch { /* ignore unreadable skill file */ }
     }
   } catch { /* ignore */ }
+  return { rootReal, candidates };
+}
+
+/** Fast stat-only signature for detecting disk skill additions, edits, and deletions without reading file bodies. */
+export function computeDiskSkillsSignature(skillsDir: string): string {
+  const collected = collectDiskSkillCandidates(skillsDir);
+  if (!collected || collected.candidates.length === 0) return 'empty';
+  const parts: string[] = [];
+  for (const cand of collected.candidates) {
+    try {
+      const st = statSync(cand.filePath);
+      if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+      parts.push(`${cand.filePath}|${st.size}|${st.mtimeMs}`);
+    } catch { /* ignore */ }
+  }
+  return parts.length > 0 ? parts.join('\n') : 'empty';
+}
+
+function resolveExistingSkillFilePath(skillsDir: string, skillId: string): string | null {
+  const collected = collectDiskSkillCandidates(skillsDir);
+  if (!collected) return null;
+  const slug = sanitizeSkillSlug(skillId);
+  let flatFallback: string | null = null;
+  for (const cand of collected.candidates) {
+    try {
+      const parsed = parseSkillMarkdownFile(readFileSync(cand.filePath, 'utf8'), cand.fallbackId, '');
+      if (parsed?.id !== slug) continue;
+      if (cand.isNested) return cand.filePath;
+      if (!flatFallback) flatFallback = cand.filePath;
+    } catch { /* ignore unreadable skill file */ }
+  }
+  return flatFallback;
+}
+
+/** Loads custom Markdown playbooks from `<skillsDir>/<name>.md` (excluding README.md) and `<skillsDir>/<name>/SKILL.md`. */
+export function loadDiskSkillsFromOsmatHome(
+  skillsDir: string,
+  source: 'global' | 'project' = 'global',
+): SkillDocument[] {
+  const collected = collectDiskSkillCandidates(skillsDir);
+  if (!collected) return [];
+  const out: SkillDocument[] = [];
+  const seen = new Set<string>();
+  for (const cand of collected.candidates) {
+    try {
+      const st = statSync(cand.filePath);
+      if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+      const parsed = parseSkillMarkdownFile(readFileSync(cand.filePath, 'utf8'), cand.fallbackId, st.mtime.toISOString(), source);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        out.push(parsed);
+      }
+    } catch { /* ignore unreadable skill file */ }
+  }
   return out;
 }
 
 export function writeCustomSkillToOsmatHome(skillsDir: string, skill: SkillDocument): void {
-  if (!skillsDir || skill.builtin) return;
+  if (!skillsDir || skill.builtin || skill.source === 'project') return;
   try {
     mkdirSync(skillsDir, { recursive: true });
     const slug = sanitizeSkillSlug(skill.id);
@@ -380,7 +433,8 @@ export function writeCustomSkillToOsmatHome(skillsDir: string, skill: SkillDocum
       skill.content.replace(/\r\n/g, '\n').trimEnd(),
       '',
     ].join('\n');
-    writeAtomicUtf8Sync(join(skillsDir, `${slug}.md`), fm, false);
+    const existingTarget = resolveExistingSkillFilePath(skillsDir, skill.id);
+    writeAtomicUtf8Sync(existingTarget ?? join(skillsDir, `${slug}.md`), fm, false);
   } catch { /* non-fatal disk mirror */ }
 }
 
