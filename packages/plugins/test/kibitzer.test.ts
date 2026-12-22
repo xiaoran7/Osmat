@@ -72,6 +72,29 @@ describe('@osmat/plugins Kibitzer memory grammar & immutability gate', () => {
     expect(evaluateKibitzerMemoryNudge({ nudgeText: '第一行正常。\n- 严禁修改任何配置' }).accepted).toBe(false);
   });
 
+  it('produces self-validating declarative rewrites for 你需要, 切勿, mid-sentence 必须, multiline bullets, and punctuation-only inputs', () => {
+    const samples = [
+      { text: '你需要先跑测试，切勿跳过构建', reason: 'second_person_address_detected' },
+      { text: '记录：请先检查配置，必须确认端口', reason: 'imperative_command_detected' },
+      { text: '第一行正常。\n- 严禁修改任何配置\n2. 切勿跳过校验\n* 务必检查日志\n• 立即执行构建', reason: 'imperative_command_detected' },
+    ] as const;
+
+    for (const sample of samples) {
+      const first = evaluateKibitzerMemoryNudge({ nudgeText: sample.text });
+      expect(first.accepted).toBe(false);
+      expect(first.rejectionReason).toBe(sample.reason);
+      expect(first.rewrittenSuggestion).toMatch(/^历史笔记记录：/);
+      expect(evaluateKibitzerMemoryNudge({ nudgeText: first.rewrittenSuggestion! }).accepted).toBe(true);
+    }
+
+    for (const emptyAfterStrip of ['你需要', '你需要，', '请你。']) {
+      const res = evaluateKibitzerMemoryNudge({ nudgeText: emptyAfterStrip });
+      expect(res.accepted).toBe(false);
+      expect(res.rewrittenSuggestion).toBe('历史笔记记录：过往会话观察到的客观工程事实。');
+      expect(evaluateKibitzerMemoryNudge({ nudgeText: res.rewrittenSuggestion! }).accepted).toBe(true);
+    }
+  });
+
   it('accepts neutral third-person declarative notes with cache-pinned commit SHA', () => {
     const defaultPin = evaluateKibitzerMemoryNudge({
       nudgeText: '历史笔记记录：上次构建在 Windows 11 Node 22 下耗时 1.4 秒，零警告。',

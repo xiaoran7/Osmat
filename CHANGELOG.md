@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 `tool_search`（`executeProgressiveToolSearch`）升级为纯 TypeScript 分词、词干/同义词归一（如 `webpage -> web`、`inspect -> view`、`find -> search`）与名称/描述加权排序检索，默认按确定性平手顺序截断 Top-5 追加激活（保留 `*`/`all` 通配与 `activeTools` 仅追加前缀稳定）；同步对齐 `memory-kibitzer` 的 `rewriteToDeclarativeNote`，补齐 `你需要`、`切勿` 及句中/多行列表中文祈使词重写与纯标点默认回退，消除重写结果自检失败。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

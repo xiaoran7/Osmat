@@ -268,6 +268,233 @@ export function initializeLoopToolSurface(params: {
   return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor };
 }
 
+export const DEFAULT_TOOL_SEARCH_LIMIT = 5;
+
+const TOOL_SEARCH_STOPWORDS = new Set([
+  'a', 'an', 'the', 'to', 'for', 'of', 'in', 'on', 'by', 'with', 'and', 'or', 'is', 'be', 'from', 'into', 'at',
+]);
+
+const TOOL_SEARCH_ALIASES = new Map<string, string>([
+  ['webpage', 'web'], ['website', 'web'], ['page', 'web'], ['http', 'web'], ['https', 'web'],
+  ['internet', 'web'], ['online', 'web'], ['browser', 'web'], ['browse', 'web'],
+  ['link', 'url'], ['download', 'fetch'], ['get', 'fetch'], ['scrape', 'fetch'], ['curl', 'fetch'],
+  ['documentation', 'doc'], ['docs', 'doc'],
+  ['find', 'search'], ['lookup', 'search'], ['query', 'search'], ['locate', 'search'], ['scan', 'search'],
+  ['rg', 'grep'], ['ripgrep', 'grep'], ['regex', 'grep'],
+  ['inspect', 'view'], ['show', 'view'], ['open', 'view'], ['load', 'view'], ['read', 'view'],
+  ['observe', 'view'], ['see', 'view'], ['check', 'view'],
+  ['remove', 'delete'], ['rm', 'delete'], ['unlink', 'delete'], ['erase', 'delete'],
+  ['dir', 'list'], ['directory', 'list'], ['folder', 'list'], ['ls', 'list'],
+  ['pattern', 'glob'], ['wildcard', 'glob'],
+  ['ast', 'outline'], ['structure', 'outline'],
+  ['definition', 'symbol'], ['declaration', 'symbol'], ['function', 'symbol'], ['class', 'symbol'],
+  ['win', 'desktop'], ['win32', 'desktop'], ['gui', 'desktop'], ['hwnd', 'window'], ['uia', 'desktop'],
+  ['click', 'act'], ['tap', 'act'], ['type', 'act'], ['hotkey', 'act'], ['keyboard', 'act'], ['mouse', 'act'],
+  ['screenshot', 'capture'],
+  ['mobile', 'phone'], ['device', 'phone'], ['start', 'launch'],
+  ['music', 'media'], ['audio', 'media'], ['playback', 'media'], ['volume', 'media'],
+  ['pause', 'media'], ['play', 'media'], ['song', 'media'],
+  ['checklist', 'todo'], ['plan', 'todo'],
+  ['playbook', 'skill'], ['workflow', 'skill'],
+  ['spawn', 'delegate'], ['child', 'delegate'], ['worker', 'delegate'], ['agent', 'subagent'],
+  ['bash', 'shell'], ['terminal', 'shell'], ['cmd', 'command'], ['exec', 'execute'], ['run', 'execute'],
+  ['script', 'codemode'], ['sandbox', 'codemode'], ['js', 'codemode'], ['javascript', 'codemode'],
+  ['note', 'memory'], ['remember', 'memory'], ['fact', 'memory'],
+]);
+
+function stemSearchToken(token: string): string {
+  const len = token.length;
+  if (len <= 3) return token;
+  const last = token.charCodeAt(len - 1);
+  if (last === 115) { // 's'
+    if (len > 4 && token.endsWith('ies')) return `${token.slice(0, -3)}y`;
+    if (len > 4 && token.endsWith('sses')) return token.slice(0, -2);
+    if (len > 5 && (token.endsWith('ches') || token.endsWith('shes') || token.endsWith('xes'))) {
+      return token.slice(0, -2);
+    }
+    const prev = token.charCodeAt(len - 2);
+    if (prev !== 115 && prev !== 117 && prev !== 105) return token.slice(0, -1); // not ss, us, is
+    return token;
+  }
+  if (last === 103 && len > 5 && token.endsWith('ing')) return token.slice(0, -3); // 'g'
+  if (last === 100 && len > 4 && token.endsWith('ed')) return token.slice(0, -2); // 'd'
+  return token;
+}
+
+function normalizeSearchToken(rawToken: string): string {
+  const direct = TOOL_SEARCH_ALIASES.get(rawToken);
+  if (direct !== undefined) return direct;
+  const stemmed = stemSearchToken(rawToken);
+  if (stemmed === rawToken) return rawToken;
+  return TOOL_SEARCH_ALIASES.get(stemmed) ?? stemmed;
+}
+
+function isSearchTokenChar(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || (code >= 0x4e00 && code <= 0x9fff);
+}
+
+function splitSearchTokens(text: string): string[] {
+  const out: string[] = [];
+  const len = text.length;
+  let start = -1;
+  let hasUpper = false;
+  for (let i = 0; i <= len; i += 1) {
+    const code = i < len ? text.charCodeAt(i) : 0;
+    if (i < len && isSearchTokenChar(code)) {
+      const upper = code >= 65 && code <= 90;
+      if (start === -1) {
+        start = i;
+        hasUpper = upper;
+      } else if (upper && !hasUpper) {
+        out.push(text.slice(start, i));
+        start = i;
+        hasUpper = true;
+      } else if (upper) {
+        const prev = text.charCodeAt(i - 1);
+        if ((prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57)) {
+          out.push(text.slice(start, i).toLowerCase());
+          start = i;
+        }
+      }
+    } else if (start !== -1) {
+      const slice = text.slice(start, i);
+      out.push(hasUpper ? slice.toLowerCase() : slice);
+      start = -1;
+      hasUpper = false;
+    }
+  }
+  return out;
+}
+
+interface IndexedToolTokens {
+  nameLower: string;
+  descLower: string;
+  nameRaw: ReadonlySet<string>;
+  nameNorm: ReadonlySet<string>;
+  descRaw: ReadonlySet<string>;
+  descNorm: ReadonlySet<string>;
+}
+
+const TOOL_TOKEN_INDEX_CACHE = new WeakMap<WireToolSchema, IndexedToolTokens>();
+
+function indexToolSchema(schema: WireToolSchema): IndexedToolTokens {
+  const cached = TOOL_TOKEN_INDEX_CACHE.get(schema);
+  if (cached) return cached;
+
+  const nameRawTokens = splitSearchTokens(schema.name);
+  const descRawTokens = splitSearchTokens(schema.description);
+  const nameRaw = new Set(nameRawTokens);
+  const nameNorm = new Set<string>();
+  for (let i = 0; i < nameRawTokens.length; i += 1) {
+    nameNorm.add(normalizeSearchToken(nameRawTokens[i]!));
+  }
+  const descRaw = new Set(descRawTokens);
+  const descNorm = new Set<string>();
+  for (let i = 0; i < descRawTokens.length; i += 1) {
+    descNorm.add(normalizeSearchToken(descRawTokens[i]!));
+  }
+
+  const indexed: IndexedToolTokens = {
+    nameLower: schema.name.toLowerCase(),
+    descLower: schema.description.toLowerCase(),
+    nameRaw,
+    nameNorm,
+    descRaw,
+    descNorm,
+  };
+  TOOL_TOKEN_INDEX_CACHE.set(schema, indexed);
+  return indexed;
+}
+
+function scoreDeferredToolSchema(
+  schema: WireToolSchema,
+  rawQuery: string,
+  queryPairs: ReadonlyArray<{ raw: string; norm: string }>,
+): number {
+  const idx = indexToolSchema(schema);
+  let score = 0;
+  let hasSubstringHit = false;
+
+  if (idx.nameLower === rawQuery) {
+    score += 1000;
+    hasSubstringHit = true;
+  } else if (idx.nameLower.startsWith(rawQuery)) {
+    score += 120;
+    hasSubstringHit = true;
+  }
+  if (rawQuery.length >= 2 && idx.nameLower.includes(rawQuery)) {
+    score += 80;
+    hasSubstringHit = true;
+  }
+  if (rawQuery.length >= 3 && idx.descLower.includes(rawQuery)) {
+    score += 20;
+    hasSubstringHit = true;
+  }
+
+  const qLen = queryPairs.length;
+  if (qLen === 0) return hasSubstringHit ? score : 0;
+
+  let matchedTokens = 0;
+  for (let j = 0; j < qLen; j += 1) {
+    const { raw, norm } = queryPairs[j]!;
+    let tokenMatched = false;
+
+    if (idx.nameRaw.has(raw)) {
+      score += 40;
+      tokenMatched = true;
+    } else if (idx.nameNorm.has(norm)) {
+      score += 30;
+      tokenMatched = true;
+    } else if (raw.length >= 2) {
+      let prefixHit = false;
+      for (const nt of idx.nameRaw) {
+        if (nt.startsWith(raw)) {
+          score += 18;
+          tokenMatched = true;
+          prefixHit = true;
+          break;
+        }
+      }
+      if (!prefixHit && norm.length >= 2) {
+        for (const nt of idx.nameNorm) {
+          if (nt.startsWith(norm)) {
+            score += 15;
+            tokenMatched = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (idx.descRaw.has(raw)) {
+      score += 14;
+      tokenMatched = true;
+    } else if (idx.descNorm.has(norm)) {
+      score += 10;
+      tokenMatched = true;
+    } else if (raw.length >= 3) {
+      for (const dt of idx.descRaw) {
+        if (dt.startsWith(raw)) {
+          score += 5;
+          tokenMatched = true;
+          break;
+        }
+      }
+    }
+
+    if (tokenMatched) matchedTokens += 1;
+  }
+
+  if (matchedTokens === 0 && !hasSubstringHit) return 0;
+
+  if (qLen > 1 && matchedTokens > 0) {
+    score += Math.round((matchedTokens / qLen) * 30);
+    if (matchedTokens === qLen) score += 25;
+  }
+
+  return score;
+}
+
 export function executeProgressiveToolSearch(params: {
   call: WireToolCall;
   deferredToolPool: readonly WireToolSchema[];
@@ -275,15 +502,46 @@ export function executeProgressiveToolSearch(params: {
   toolSchemaMap: Map<string, WireToolSchema>;
   nextSections: Record<string, string>;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+  limit?: number;
 }): string {
   const { call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry } = params;
   const q = String(call.input.query ?? '').trim().toLowerCase();
   const prevNames = activeTools.map((t) => t.name);
-  const matched = deferredToolPool.filter(
-    (s) =>
-      !toolSchemaMap.has(s.name) &&
-      (!q || q === '*' || q === 'all' || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)),
-  );
+  const topK =
+    typeof params.limit === 'number' && Number.isFinite(params.limit) && params.limit > 0
+      ? Math.trunc(params.limit)
+      : DEFAULT_TOOL_SEARCH_LIMIT;
+
+  let matched: WireToolSchema[];
+  if (!q || q === '*' || q === 'all') {
+    matched = deferredToolPool.filter((s) => !toolSchemaMap.has(s.name));
+  } else {
+    const rawTokens = splitSearchTokens(q);
+    const filteredTokens = rawTokens.filter((tok) => !TOOL_SEARCH_STOPWORDS.has(tok));
+    const effectiveTokens = filteredTokens.length > 0 ? filteredTokens : rawTokens;
+    const seenNorm = new Set<string>();
+    const queryPairs: Array<{ raw: string; norm: string }> = [];
+    for (let i = 0; i < effectiveTokens.length; i += 1) {
+      const raw = effectiveTokens[i]!;
+      const norm = normalizeSearchToken(raw);
+      const dedupeKey = `${raw}|${norm}`;
+      if (!seenNorm.has(dedupeKey)) {
+        seenNorm.add(dedupeKey);
+        queryPairs.push({ raw, norm });
+      }
+    }
+
+    const scored: Array<{ schema: WireToolSchema; score: number; index: number }> = [];
+    for (let i = 0; i < deferredToolPool.length; i += 1) {
+      const schema = deferredToolPool[i]!;
+      if (toolSchemaMap.has(schema.name)) continue;
+      const score = scoreDeferredToolSchema(schema, q, queryPairs);
+      if (score > 0) scored.push({ schema, score, index: i });
+    }
+    scored.sort((a, b) => b.score - a.score || a.index - b.index);
+    matched = scored.slice(0, topK).map((entry) => entry.schema);
+  }
+
   for (const schema of matched) {
     activeTools.push(schema);
     toolSchemaMap.set(schema.name, schema);

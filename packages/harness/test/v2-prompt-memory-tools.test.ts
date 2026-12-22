@@ -578,4 +578,79 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     expect(isoBlocked?.toolStatus).toBe('blocked');
     expect(isoBlocked?.isError).toBe(true);
   });
+
+  it('ranks tokenized multi-word tool_search queries, caps activation to top-k, avoids duplicating active tools, and preserves append-only tool order', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('按需检索扩展工具', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createV2Workspace();
+
+    const { streamTurn, requests } = createScriptedStream([
+      () => ({
+        toolCalls: [
+          makeCall('ts1', 'tool_search', { query: 'fetch webpage' }),
+          makeCall('ts2', 'tool_search', { query: 'inspect skill' }),
+          makeCall('ts3', 'tool_search', { query: 'find symbol' }),
+          makeCall('ts4', 'tool_search', { query: 'edit memory' }),
+        ],
+      }),
+      (req) => {
+        const results = req.messages.filter((m) => m.role === 'tool_result');
+        const r1 = JSON.parse(results[0]!.content) as { activated: Array<{ name: string }> };
+        const r2 = JSON.parse(results[1]!.content) as { activated: Array<{ name: string }> };
+        const r3 = JSON.parse(results[2]!.content) as { activated: Array<{ name: string }> };
+        const r4 = JSON.parse(results[3]!.content) as { activated: Array<{ name: string }> };
+
+        expect(r1.activated[0]?.name).toBe('web_fetch');
+        expect(r2.activated[0]?.name).toBe('skill_view');
+        expect(r3.activated[0]?.name).toBe('symbol_search');
+        expect(r1.activated.length).toBeLessThanOrEqual(5);
+        expect(r2.activated.length).toBeLessThanOrEqual(5);
+        expect(r3.activated.length).toBeLessThanOrEqual(5);
+        expect(r4.activated.some((t) => t.name === 'memory_manage')).toBe(false);
+        return {
+          toolCalls: [makeCall('ts5', 'tool_search', { query: 'a' })],
+        };
+      },
+      (req) => {
+        const lastResult = req.messages.filter((m) => m.role === 'tool_result').at(-1)!;
+        const r5 = JSON.parse(lastResult.content) as { activated: Array<{ name: string }>; remainingDeferred: string[] };
+        expect(r5.activated.length).toBeLessThanOrEqual(5);
+        expect(r5.remainingDeferred.length).toBeGreaterThan(0);
+        return {
+          toolCalls: [makeCall('ts6', 'tool_search', { query: '*' })],
+        };
+      },
+      (req) => {
+        const lastResult = req.messages.filter((m) => m.role === 'tool_result').at(-1)!;
+        const r6 = JSON.parse(lastResult.content) as { remainingDeferred: string[] };
+        expect(r6.remainingDeferred).toEqual([]);
+        return { text: 'Tool discovery checks completed.' };
+      },
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: '验证多词工具检索排序与前缀稳定',
+      sessionId: 'sess-ranked-tool-search',
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      tieredTools: true,
+      streamTurn,
+      workspace,
+    });
+
+    expect(res.ok).toBe(true);
+    const turn0Names = requests[0]!.tools.map((t) => t.name);
+    const turn1Names = requests[1]!.tools.map((t) => t.name);
+    const turn2Names = requests[2]!.tools.map((t) => t.name);
+    const turn3Names = requests[3]!.tools.map((t) => t.name);
+
+    // Append-only order: every earlier turn's tool list must remain an exact prefix of later turns.
+    expect(turn1Names.slice(0, turn0Names.length)).toEqual(turn0Names);
+    expect(turn2Names.slice(0, turn1Names.length)).toEqual(turn1Names);
+    expect(turn3Names.slice(0, turn2Names.length)).toEqual(turn2Names);
+    // Active tools must never contain duplicates (including core tool memory_manage).
+    expect(new Set(turn3Names).size).toBe(turn3Names.length);
+    expect(turn3Names.filter((n) => n === 'memory_manage')).toHaveLength(1);
+  });
 });
