@@ -471,7 +471,7 @@ export function applyGlobalStreamFrameToInterventions(
       const id = resObj.approval_id;
       setApprovals((prev) => { if (!prev[id]) return prev; const c = { ...prev }; delete c[id]; return c; });
     }
-    if (typeof resObj.question_id === 'string') {
+    if (typeof resObj.question_id === 'string' && receipt.status === 'accepted' && resObj.response_sent !== false) {
       const id = resObj.question_id;
       setQuestions((prev) => { if (!prev[id]) return prev; const c = { ...prev }; delete c[id]; return c; });
     }

@@ -665,12 +665,13 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => {
       const rid = runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
-      const hostGen = runner?.hostGeneration || activeRunner?.hostGeneration || question.hostGeneration || activeSession?.hostGeneration || '';
-      if (!rid || !hostGen) {
+      const hostGen = runner?.hostGeneration || question.hostGeneration;
+      if (!rid || !hostGen || (question.hostGeneration && hostGen !== question.hostGeneration)) {
+        void refreshSnapshot({ silent: true, forceHello: true });
         onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
         return false;
       }
-      const guardKey = `question:${question.questionId}`;
+      const guardKey = `question:${rid}:${question.hubSessionId}:${question.questionId}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       setResolvingIds((prev) => new Set(prev).add(question.questionId));
@@ -686,7 +687,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           succeeded = true;
           triggerTactileFeedback('confirm');
           setGlobalQuestions((prev) => {
-            if (!prev[question.questionId]) return prev;
+            const current = prev[question.questionId];
+            if (current?.runnerId !== rid || current.hubSessionId !== question.hubSessionId || current.turnId !== question.turnId) return prev;
             const copy = { ...prev };
             delete copy[question.questionId];
             return copy;
