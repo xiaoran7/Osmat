@@ -662,15 +662,15 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   );
 
   const answerQuestion = useCallback(
-    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => {
+    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string): Promise<'confirmed' | 'queued' | false> => {
       const rid = runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
       const hostGen = runner?.hostGeneration || activeRunner?.hostGeneration || question.hostGeneration || activeSession?.hostGeneration || '';
-      if (!rid || !hostGen) {
+      if (!rid || !hostGen || (question.hostGeneration && runner?.hostGeneration && runner.hostGeneration !== question.hostGeneration)) {
         onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
         return false;
       }
-      const guardKey = `question:${question.questionId}`;
+      const guardKey = `question:${rid}:${question.hubSessionId}:${question.questionId}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       setResolvingIds((prev) => new Set(prev).add(question.questionId));
@@ -682,18 +682,29 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           question_id: question.questionId,
           answer,
         });
-        if (res.ok) {
+        timersRef.current.schedule('snap-hist', () => {
+          void refreshSnapshot({ silent: true, forceHello: true });
+          void refreshActiveHistory(false, { background: true });
+        }, 500);
+        const confirmed =
+          res.errorCode === 'question_not_pending' ||
+          (res.ok && res.status !== 202 && res.data?.receipt?.status === 'accepted' && res.data?.receipt?.result?.response_sent !== false);
+        if (confirmed) {
           succeeded = true;
           triggerTactileFeedback('confirm');
           setGlobalQuestions((prev) => {
-            if (!prev[question.questionId]) return prev;
+            const current = prev[question.questionId];
+            if (!current || current.runnerId !== rid || current.hubSessionId !== question.hubSessionId || current.turnId !== question.turnId) return prev;
             const copy = { ...prev };
             delete copy[question.questionId];
             return copy;
           });
           onToastRef.current('已回复远端提问');
-          timersRef.current.schedule('snap-hist', () => { void refreshSnapshot({ silent: true }); void refreshActiveHistory(false, { background: true }); }, 500);
-          return true;
+          return 'confirmed';
+        }
+        if (res.ok) {
+          triggerTactileFeedback('tick');
+          return 'queued';
         }
         triggerTactileFeedback('reject');
         onToastRef.current(res.errorMessage ?? '提交回复失败');
@@ -704,7 +715,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         endCmdBusy();
       }
     },
-    [activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalQuestions, timersRef],
+    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, runners, setGlobalQuestions, timersRef],
   );
 
   const delegateOsmatToRunner = useCallback(

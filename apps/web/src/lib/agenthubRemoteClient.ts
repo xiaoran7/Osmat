@@ -435,7 +435,7 @@ export async function dispatchRemoteCommand(
     return { ...result, ok: false, errorCode: 'indeterminate', errorMessage: formatRemoteErrorCode('indeterminate') };
   }
   if (receipt?.status === 'rejected' || receipt?.status === 'failed' ||
-      (command.action === 'resolve_approval' && receipt?.result?.response_sent === false)) {
+      ((command.action === 'resolve_approval' || command.action === 'answer_question') && receipt?.result?.response_sent === false)) {
     const errorCode = receipt.code || 'command_rejected';
     return { ...result, ok: false, errorCode, errorMessage: formatRemoteErrorCode(errorCode) };
   }

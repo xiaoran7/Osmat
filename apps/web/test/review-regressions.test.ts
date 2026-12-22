@@ -27,12 +27,15 @@ import {
 } from '../src/components/Primitives';
 import { MESSAGES } from '../src/i18n/messages';
 import {
+  dispatchRemoteCommand,
   foldRemoteEvents,
   formatCacheHitRate,
   formatCompactTokens,
   formatThroughputFloor,
   formatUsd,
+  type RemoteSessionInfo,
 } from '../src/lib/agenthubRemoteClient';
+import { mergeGlobalPendingQuestions } from '../src/state/agentHubFsm';
 import {
   resetAndroidLoopbackTokenCacheForTest,
   withAndroidLoopbackAuth,
@@ -684,5 +687,73 @@ describe('@osmat/web code-review regressions', () => {
     const fullHtml = renderToStaticMarkup(createElement(MarkdownView, { content: multilineMathDoc }));
     expect(fullHtml).toContain('md-math-block');
     expect(fullHtml).toContain('After math paragraph stays intact.');
+  });
+
+  it('filters stale pending questions, reconciles answer_question receipts, and guards response_sent === false', async () => {
+    const target = { runnerId: 'r1', hubSessionId: 'hub-1' };
+    const q = {
+      questionId: 'q-1',
+      hubSessionId: 'hub-1',
+      runnerId: 'r1',
+      hostGeneration: 'gen-1',
+      turnId: 'turn-1',
+      prompt: 'Choose environment?',
+      options: [{ label: 'Staging' }, { label: 'Production' }],
+      multiSelect: false,
+    };
+    const liveSession = {
+      runnerId: 'r1',
+      hubSessionId: 'hub-1',
+      executionState: 'awaiting_input',
+      currentTurnId: 'turn-1',
+      hostGeneration: 'gen-1',
+    } as RemoteSessionInfo;
+
+    // /hello-hydrated global question surfaces even before SSE history replay populates activePendingQuestions
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [], new Map(), [], [liveSession])).toHaveLength(1);
+
+    // Drops stale questions for idle, terminal, turnId mismatch, or hostGeneration mismatch
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), [], [
+      { ...liveSession, executionState: 'idle' },
+    ])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), [], [
+      { ...liveSession, executionState: 'completed' },
+    ])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), [], [
+      { ...liveSession, currentTurnId: 'turn-2', executionState: 'running' },
+    ])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), [], [
+      { ...liveSession, hostGeneration: 'gen-2' },
+    ])).toHaveLength(0);
+
+    // Reconciles answer_question commands: confirmed clears, queued/unconfirmed/rejected retains
+    const makeCmd = (receipt: Record<string, unknown> | null, overrides?: { hub?: string; gen?: string }) => [{
+      command: {
+        hub_session_id: overrides?.hub ?? 'hub-1',
+        host_generation: overrides?.gen ?? 'gen-1',
+        client_cmd_id: 'cmd-1',
+        command: { action: 'answer_question' as const, question_id: 'q-1', answer: 'Staging' },
+      },
+      receipt,
+    }];
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), makeCmd({ status: 'accepted', result: { response_sent: true } }), [liveSession])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), makeCmd(null), [liveSession])).toHaveLength(1);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), makeCmd({ status: 'accepted', result: { response_sent: false } }), [liveSession])).toHaveLength(1);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), makeCmd({ status: 'rejected' }), [liveSession])).toHaveLength(1);
+    expect(mergeGlobalPendingQuestions({ 'q-1': q }, target, [q], new Map(), makeCmd({ status: 'accepted' }, { gen: 'gen-other' }), [liveSession])).toHaveLength(1);
+
+    // dispatchRemoteCommand treats response_sent === false on answer_question as failure
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({ receipt: { status: 'accepted', result: { response_sent: false } } });
+      expect(await dispatchRemoteCommand('r1', 'hub-1', 'gen-1', { action: 'answer_question', question_id: 'q-1', answer: 'Staging' }, 'cmd-1'))
+        .toMatchObject({ ok: false });
+
+      globalThis.fetch = async () => Response.json({ receipt: { status: 'accepted', result: { response_sent: true } } });
+      expect(await dispatchRemoteCommand('r1', 'hub-1', 'gen-1', { action: 'answer_question', question_id: 'q-1', answer: 'Staging' }, 'cmd-2'))
+        .toMatchObject({ ok: true });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { MAX_REMOTE_ATTACHMENT_BYTES, validateRemoteAttachmentSize } from '../src/components/AgentHubComposer';
 import { AgentHubMainStage, buildTurnRenderBlocks } from '../src/components/AgentHubMainStage';
+import { AgentHubQuestionCard, clearQuestionDrafts, questionDraftKey } from '../src/components/AgentHubQuestionCard';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { AgentHubToolCard, extractToolDiffStats, formatCleanToolHeader } from '../src/components/AgentHubToolCard';
 import { AgentHubTurnDiffRollup } from '../src/components/AgentHubTurnDiffRollup';
@@ -589,5 +590,90 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('renders /hello-hydrated questions in AgentHubMainStage with aria-busy, index-qualified option keys, and 5-tuple draft keys', () => {
+    clearQuestionDrafts();
+    const hydratedQuestion = {
+      questionId: 'q-hello-1',
+      hubSessionId: 's1',
+      hostGeneration: 'g1',
+      turnId: 'turn-1',
+      prompt: 'Choose deployment target',
+      header: 'Deployment',
+      options: [
+        { label: 'Default', description: 'Primary cluster' },
+        { label: 'Default', description: 'Secondary cluster' },
+      ],
+      multiSelect: false,
+    };
+
+    const keyA = questionDraftKey('r1', hydratedQuestion);
+    const keyB = questionDraftKey('r2', hydratedQuestion);
+    const keyC = questionDraftKey('r1', { ...hydratedQuestion, turnId: 'turn-2' });
+    const keyD = questionDraftKey('r1', { ...hydratedQuestion, hostGeneration: 'g2' });
+    expect(new Set([keyA, keyB, keyC, keyD]).size).toBe(4);
+
+    const stageWithHelloQuestion = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub: {
+            configured: true,
+            browserOnline: true,
+            gatewayPhase: 'live',
+            controlPhase: 'controlled',
+            cmdBusy: false,
+            loadingHistory: true,
+            hasPendingOptimisticPrompt: false,
+            activeRunner: { id: 'r1', deviceName: 'demo-pc', online: true },
+            activeItems: [],
+            activePlanSteps: [],
+            activePendingApprovals: [],
+            activePendingQuestions: [hydratedQuestion],
+            queue: { items: [], attachments: [], setAttachments: () => {} },
+            resolvingIds: new Set<string>(),
+            refreshActiveHistory: async () => {},
+            sendOptimisticPrompt: async () => true,
+            sendSessionCommand: async () => true,
+            resolveApproval: async () => 'confirmed',
+            answerQuestion: async () => 'confirmed',
+            retryOptimisticPrompt: async () => true,
+            dismissOptimisticPrompt: () => {},
+          } as unknown as AgentHubGlobalStore,
+          session: {
+            runnerId: 'r1',
+            hubSessionId: 's1',
+            title: 'Hydrated Session',
+            agent: 'codex',
+            workspacePath: 'D:/DemoSpace',
+            executionState: 'awaiting_input',
+            controlConnected: true,
+            hostGeneration: 'g1',
+            currentTurnId: 'turn-1',
+            online: true,
+          },
+          isMobile: false,
+          chatPrefs: { ...DEFAULT_UI_PREFS.chat },
+        }),
+      ),
+    );
+    expect(stageWithHelloQuestion).toContain('Choose deployment target');
+    expect(stageWithHelloQuestion).toContain('Primary cluster');
+    expect(stageWithHelloQuestion).toContain('Secondary cluster');
+    expect(stageWithHelloQuestion).toContain('aria-busy="false"');
+
+    const busyCardHtml = renderToStaticMarkup(
+      createElement(AgentHubQuestionCard, {
+        runnerId: 'r1',
+        question: hydratedQuestion,
+        busy: true,
+        isEn: true,
+        onAnswer: async () => 'confirmed',
+      }),
+    );
+    expect(busyCardHtml).toContain('aria-busy="true"');
+    expect(busyCardHtml).toContain('Sending…');
   });
 });

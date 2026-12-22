@@ -664,6 +664,21 @@ export function applyBindingUpdatesToSessions(
   return nextList ?? prev;
 }
 
+function isStaleIntervention(
+  session: RemoteSessionInfo | undefined,
+  turnId: string | undefined,
+  hostGeneration: string | undefined,
+): boolean {
+  return Boolean(
+    session && (
+      (session.currentTurnId && turnId && session.currentTurnId !== turnId) ||
+      (session.hostGeneration && hostGeneration && session.hostGeneration !== hostGeneration) ||
+      isTerminalExecutionState(session.executionState) ||
+      session.executionState === 'idle'
+    ),
+  );
+}
+
 export function mergeGlobalPendingApprovals(
   globalApprovals: Record<string, GlobalRemoteApproval>,
   activeTarget: { runnerId: string; hubSessionId: string } | null,
@@ -675,9 +690,7 @@ export function mergeGlobalPendingApprovals(
   const merged = new Map<string, GlobalRemoteApproval>();
   for (const app of Object.values(globalApprovals)) {
     const session = sessions.find(item => item.runnerId === app.runnerId && item.hubSessionId === app.hubSessionId);
-    if (session && ((session.currentTurnId && app.turnId && session.currentTurnId !== app.turnId) ||
-      (session.hostGeneration && app.hostGeneration && session.hostGeneration !== app.hostGeneration) ||
-      isTerminalExecutionState(session.executionState) || session.executionState === 'idle')) continue;
+    if (isStaleIntervention(session, app.turnId, app.hostGeneration)) continue;
     merged.set(app.approvalId, {
       ...app,
       sessionTitle: sessionTitleMap.get(`${app.runnerId}::${app.hubSessionId}`),
@@ -712,9 +725,13 @@ export function mergeGlobalPendingQuestions(
   activeTarget: { runnerId: string; hubSessionId: string } | null,
   activePendingQuestions: ReadonlyArray<RemotePendingQuestion>,
   sessionTitleMap: ReadonlyMap<string, string>,
+  commands: readonly RemoteCommandRecord[] = [],
+  sessions: readonly RemoteSessionInfo[] = [],
 ): GlobalRemoteQuestion[] {
   const merged = new Map<string, GlobalRemoteQuestion>();
   for (const q of Object.values(globalQuestions)) {
+    const session = sessions.find(item => item.runnerId === q.runnerId && item.hubSessionId === q.hubSessionId);
+    if (isStaleIntervention(session, q.turnId, q.hostGeneration)) continue;
     merged.set(q.questionId, {
       ...q,
       sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
@@ -722,11 +739,32 @@ export function mergeGlobalPendingQuestions(
   }
   if (activeTarget) {
     for (const q of activePendingQuestions) {
+      if (q.hubSessionId !== activeTarget.hubSessionId) continue;
+      const session = sessions.find(item => item.runnerId === activeTarget.runnerId && item.hubSessionId === q.hubSessionId);
+      if (isStaleIntervention(session, q.turnId, q.hostGeneration)) continue;
+      const live = merged.get(q.questionId);
+      if (live) {
+        if (live.runnerId === activeTarget.runnerId && live.hubSessionId === q.hubSessionId &&
+            live.turnId === q.turnId && live.hostGeneration === q.hostGeneration) {
+          merged.set(q.questionId, { ...q, ...live });
+        }
+        continue;
+      }
       merged.set(q.questionId, {
         ...q,
         runnerId: activeTarget.runnerId,
         sessionTitle: sessionTitleMap.get(`${activeTarget.runnerId}::${q.hubSessionId}`),
       });
+    }
+    for (const { command, receipt } of commands) {
+      const action = command.command;
+      if (action.action !== 'answer_question' || command.hub_session_id !== activeTarget.hubSessionId) continue;
+      const q = merged.get(action.question_id);
+      if (!q || q.runnerId !== activeTarget.runnerId || q.hubSessionId !== command.hub_session_id ||
+        (command.host_generation && q.hostGeneration && command.host_generation !== q.hostGeneration)) continue;
+      if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
+        merged.delete(q.questionId);
+      }
     }
   }
   return Array.from(merged.values());

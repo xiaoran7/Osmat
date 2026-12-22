@@ -503,7 +503,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
           {activePendingQuestions.map(question => (
             <AgentHubQuestionCard
-              key={question.questionId}
+              key={`${question.hostGeneration}:${question.turnId}:${question.questionId}`}
+              runnerId={session.runnerId}
               question={question}
               busy={cmdBusy || resolvingIds.has(question.questionId)}
               isEn={isEn}

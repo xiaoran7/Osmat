@@ -748,8 +748,9 @@ export function useAgentHubStore(params: {
     [activeFolded.pendingApprovals, activeTarget, globalApprovals, sessionTitleMap, historyOwner, activeCommands, hydratedSessions],
   ));
   const allPendingQuestions = useMemo(
-    () => mergeGlobalPendingQuestions(globalQuestions, activeTarget, activeFolded.pendingQuestions, sessionTitleMap),
-    [activeFolded.pendingQuestions, activeTarget, globalQuestions, sessionTitleMap],
+    () => mergeGlobalPendingQuestions(globalQuestions, activeTarget, activeFolded.pendingQuestions, sessionTitleMap,
+      historyOwner === activeTarget ? activeCommands : [], hydratedSessions),
+    [activeFolded.pendingQuestions, activeTarget, globalQuestions, sessionTitleMap, historyOwner, activeCommands, hydratedSessions],
   );
   const pendingCountForSession = useCallback(
     (runnerId: string, hubSessionId: string) =>
@@ -768,10 +769,10 @@ export function useAgentHubStore(params: {
     [activeItems],
   );
 
-  const activePendingApprovals = useMemo(
-    () => allPendingApprovals.filter(app => app.runnerId === activeTarget?.runnerId && app.hubSessionId === activeTarget.hubSessionId),
-    [activeTarget, allPendingApprovals],
-  );
+  const activePendingApprovals = useMemo(() => allPendingApprovals.filter(app =>
+    app.runnerId === activeTarget?.runnerId && app.hubSessionId === activeTarget.hubSessionId), [activeTarget, allPendingApprovals]);
+  const activePendingQuestions = useMemo(() => allPendingQuestions.filter(q =>
+    q.runnerId === activeTarget?.runnerId && q.hubSessionId === activeTarget.hubSessionId), [activeTarget, allPendingQuestions]);
   const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
     activeSession, optimisticPrompts, pushToast);
   return useMemo<AgentHubGlobalStore>(() => ({
@@ -779,9 +780,8 @@ export function useAgentHubStore(params: {
     configured, loading, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,
     lastSyncedAt, fromCache, runners: titledRunners, onlineRunners, sessions: hydratedSessions, activeTarget, activeSession, activeRunner,
     activeItems, activeContext, activePlanSteps: activeFolded.planSteps, activeRetry: activeFolded.retry,
-    activePendingApprovals,
-    activeNativeCommands: activeFolded.nativeCommands,
-    activePendingQuestions: activeFolded.pendingQuestions, loadingHistory, historyFailed: !switching && historyState === 'failed', hasPendingOptimisticPrompt,
+    activePendingApprovals, activePendingQuestions, activeNativeCommands: activeFolded.nativeCommands,
+    loadingHistory, historyFailed: !switching && historyState === 'failed', hasPendingOptimisticPrompt,
     launchingKey: actions.launchingKey, cmdBusy: actions.cmdBusy, resolvingIds: actions.resolvingIds,
     allPendingApprovals, allPendingQuestions, pendingCountForSession, refreshSnapshot, refreshActiveHistory,
     selectRemoteSession, warmRemoteSession, clearRemoteTarget, launchWorkspaceSession: actions.launchWorkspaceSession,
@@ -791,9 +791,9 @@ export function useAgentHubStore(params: {
     dismissOptimisticPrompt: actions.dismissOptimisticPrompt, resolveApproval: actions.resolveApproval,
     answerQuestion: actions.answerQuestion, delegateOsmatToRunner: actions.delegateOsmatToRunner, pushToast,
   }), [
-    queue, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activeRunner, activeSession, activeTarget,
-    allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, gatewayPhase,
-    hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState, network.online, onlineRunners, switching,
-    pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, selectRemoteSession, warmRemoteSession, streamState,
+    queue, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activePendingQuestions, activeRunner,
+    activeSession, activeTarget, allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase,
+    error, fromCache, gatewayPhase, hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState,
+    network.online, onlineRunners, switching, pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, selectRemoteSession, warmRemoteSession, streamState,
   ]);
 }
