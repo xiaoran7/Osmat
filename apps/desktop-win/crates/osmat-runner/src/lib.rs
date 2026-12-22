@@ -7,6 +7,7 @@ pub mod control_cli;
 pub mod discovery;
 pub mod process_probe;
 pub mod remote_control;
+pub mod startup_policy;
 
 pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
@@ -33,6 +34,11 @@ pub use process_probe::{
     RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
+pub use startup_policy::{
+    arm_watchdog_and_clear_stop_request, classify_runner_lifecycle_state,
+    decide_runner_startup_action, reset_stop_request_on_auto_start, should_arm_runner_watchdog,
+    should_watchdog_stay_idle, RunnerStartupDecision, RunnerStartupInput,
+};
 
 use serde::Serialize;
 
