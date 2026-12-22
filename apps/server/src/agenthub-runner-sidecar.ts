@@ -22,6 +22,7 @@ import {
 } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
+import { probeLocalRunnerStatus, type LocalStatusProbe } from './runner-status-probe.js';
 
 export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
 
@@ -88,14 +89,6 @@ interface PublicRunnerMeta {
   legacyMigrationAvailable: boolean;
 }
 
-interface LocalStatusProbe {
-  reachable: boolean;
-  remoteConnected: boolean | null;
-  remoteTransport: string | null;
-  remoteEndpoint: string | null;
-  hostGeneration: string | null;
-}
-
 function safeReadJson(filePath: string): Record<string, unknown> | null {
   try {
     if (!existsSync(filePath)) return null;
@@ -128,6 +121,7 @@ export class AgentHubRunnerSidecarManager {
   private readonly fetchImpl: typeof fetch;
   private managedChild: ChildProcess | null = null;
   private lastError: string | null = null;
+  private portOccupiedByOther = false;
   private cachedBinPath: { at: number; value: string | null } | null = null;
   private cachedStatus: { at: number; value: DesktopRunnerStatus } | null = null;
   private statusInFlight: Promise<DesktopRunnerStatus> | null = null;
@@ -322,57 +316,17 @@ export class AgentHubRunnerSidecarManager {
     return { bound: matched, deviceId, boundGateway, routes };
   }
 
+  private formatPortConflictMessage(): string {
+    return `端口 127.0.0.1:${this.port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。`;
+  }
+
   private async probeLocalStatusDetailed(timeoutMs = 4_000): Promise<LocalStatusProbe> {
-    const empty: LocalStatusProbe = {
-      reachable: false,
-      remoteConnected: null,
-      remoteTransport: null,
-      remoteEndpoint: null,
-      hostGeneration: null,
-    };
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
-    try {
-      const tokens = this.readCandidateRunnerTexts('local-web.token');
-      const attempts = tokens.length > 0 ? tokens : [null];
-      let res: Response | null = null;
-      for (let i = 0; i < attempts.length; i += 1) {
-        const tok = attempts[i];
-        const headers: Record<string, string> = { Accept: 'application/json' };
-        if (tok) headers.Authorization = `Bearer ${tok}`;
-        res = await this.fetchImpl(`http://127.0.0.1:${this.port}/api/status`, {
-          method: 'GET',
-          headers,
-          redirect: 'manual',
-          signal: ac.signal,
-        });
-        if (res.ok || (res.status !== 401 && res.status !== 403)) break;
-        if (i < attempts.length - 1) await res.body?.cancel().catch(() => undefined);
-      }
-      if (!res) return empty;
-      const reachable = res.ok || res.status === 401 || res.status === 403;
-      if (!reachable || !res.ok || typeof res.text !== 'function') {
-        await res.body?.cancel().catch(() => undefined);
-        return { ...empty, reachable };
-      }
-      try {
-        const raw = JSON.parse(await res.text()) as Record<string, unknown>;
-        const body = (raw?.result && typeof raw.result === 'object' ? raw.result : raw) as Record<string, unknown>;
-        return {
-          reachable: true,
-          remoteConnected: typeof body.remote_connected === 'boolean' ? body.remote_connected : null,
-          remoteTransport: typeof body.remote_transport === 'string' && body.remote_transport.trim() ? body.remote_transport.trim() : null,
-          remoteEndpoint: typeof body.remote_endpoint === 'string' && body.remote_endpoint.trim() ? body.remote_endpoint.trim() : null,
-          hostGeneration: typeof body.host_generation === 'string' && body.host_generation.trim() ? body.host_generation.trim() : null,
-        };
-      } catch {
-        return { ...empty, reachable: true };
-      }
-    } catch {
-      return empty;
-    } finally {
-      clearTimeout(timer);
-    }
+    return probeLocalRunnerStatus(
+      this.port,
+      this.readCandidateRunnerTexts('local-web.token'),
+      this.fetchImpl,
+      timeoutMs,
+    );
   }
 
   private async probeLocalStatus(timeoutMs = 1_500): Promise<boolean> {
@@ -397,6 +351,14 @@ export class AgentHubRunnerSidecarManager {
       const managedAlive = this.isManagedAlive();
       const liveProbe = await this.probeLocalStatusDetailed();
       const portReachable = liveProbe.reachable;
+      const portConflict = !managedAlive && liveProbe.portOccupiedByOther;
+      const conflictMsg = this.formatPortConflictMessage();
+      this.portOccupiedByOther = portConflict;
+      if (portConflict) {
+        this.lastError = conflictMsg;
+      } else if (this.lastError === conflictMsg) {
+        this.lastError = null;
+      }
 
       const state: DesktopRunnerState = managedAlive
         ? 'managed_running'
@@ -463,6 +425,17 @@ export class AgentHubRunnerSidecarManager {
         statusCode: 200,
         status: current,
         message: '检测到本机已有外部 Runner 在运行，已自动复用该实例',
+      };
+    }
+    if (this.portOccupiedByOther) {
+      const msg = this.formatPortConflictMessage();
+      this.lastError = msg;
+      return {
+        ok: false,
+        statusCode: 409,
+        status: { ...current, lastError: msg },
+        error: 'RUNNER_PORT_CONFLICT',
+        message: msg,
       };
     }
     if (!current.binaryPath) {

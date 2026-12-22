@@ -8,14 +8,13 @@ use osmat_runner::{
     ensure_runner_identity_initialized, inspect_runner_meta, is_ephemeral_workspace_path,
     legacy_agenthub_home_dir, load_runner_prefs_from, migrate_legacy_config_between,
     migrate_legacy_runtime_state_between, osmat_runner_home_dir, probe_local_runner_live,
-    save_runner_prefs_to, terminate_verified_legacy_runner, OsmatRunnerPrefs,
+    probe_runner_http_api_status, save_runner_prefs_to, terminate_verified_legacy_runner,
+    OsmatRunnerPrefs,
 };
 use osmat_win_driver::FloorJobCage;
 use serde::Serialize;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -172,31 +171,7 @@ pub fn migrate_legacy_agenthub_config() -> LegacyMigrationOutcome {
 }
 
 pub fn probe_runner_http_status(port: u16, timeout_ms: u64) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(timeout_ms);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    if n < 12 {
-        return false;
-    }
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let status_code = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
-    matches!(status_code, "200" | "401" | "403")
+    probe_runner_http_api_status(port, None, timeout_ms).reachable
 }
 
 fn is_managed_runner_alive() -> Option<u32> {
@@ -374,7 +349,13 @@ pub fn get_osmat_runner_status() -> OsmatRunnerStatus {
         auto_start_with_osmat: prefs.auto_start_with_osmat,
         launch_at_login: get_launch_at_login(),
         pid: managed_pid.or(live.running_pid),
-        last_error: get_last_error(),
+        last_error: if managed_pid.is_none() && live.port_occupied_by_other && live.running_pid.is_none() {
+            Some(format!(
+                "端口 127.0.0.1:{port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。"
+            ))
+        } else {
+            get_last_error()
+        },
     }
 }
 
@@ -455,6 +436,22 @@ fn start_osmat_runner_locked(workspace_path: Option<String>) -> RunnerActionOutc
             error: None,
         };
     }
+    let osmat_dir = osmat_runner_home_dir();
+    let legacy_dir = legacy_agenthub_home_dir();
+    let live = probe_local_runner_live(current.port, &osmat_dir, &legacy_dir);
+    if live.port_occupied_by_other && live.running_pid.is_none() {
+        let msg = format!(
+            "端口 127.0.0.1:{} 已被其他非 Runner 服务占用，无法启动 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。",
+            current.port
+        );
+        set_last_error(Some(msg.clone()));
+        return RunnerActionOutcome {
+            ok: false,
+            status: get_osmat_runner_status(),
+            message: msg,
+            error: Some("RUNNER_PORT_CONFLICT".to_string()),
+        };
+    }
     let Some(bin_str) = current.binary_path.clone() else {
         let msg = "未找到内置 osmat-runner 可执行文件".to_string();
         set_last_error(Some(msg.clone()));
@@ -468,8 +465,6 @@ fn start_osmat_runner_locked(workspace_path: Option<String>) -> RunnerActionOutc
 
     // Losslessly migrate legacy ~/.agenthub state into ~/.Osmat/runner/ before spawning so
     // osmat-runner preserves the exact device_id & binding without registering a duplicate device.
-    let osmat_dir = osmat_runner_home_dir();
-    let legacy_dir = legacy_agenthub_home_dir();
     let _ = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
     let bin_path = Path::new(&bin_str);
     if !osmat_dir.join("identity.json").is_file() {
@@ -747,6 +742,7 @@ fn should_arm_runner_watchdog(auto_start: bool, binary_found: bool, running: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
 
     #[test]
@@ -757,7 +753,13 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req = [0u8; 256];
                 let _ = stream.read(&mut req);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                let body = r#"{"type":"status","ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
             }
         });
         assert!(probe_runner_http_status(port, 400));

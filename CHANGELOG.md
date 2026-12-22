@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 严格校验本机 Runner `/api/status` 响应头（`application/json`）与状态/鉴权载荷（Node 侧拆出 `runner-status-probe.ts`，Rust 侧收敛至 `osmat-runner` `probe_runner_http_api_status` 并由 `runner_runtime.rs` 委托调用），防止端口 `4200` 上的非 Runner HTTP 服务被误判为 `external_running`；端口冲突时在状态中记录可操作提示并快速返回 `409 RUNNER_PORT_CONFLICT`，同时保留对真实外部 Runner 的 `409 EXTERNAL_RUNNER_PROTECTED` 保护。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -24,6 +24,7 @@ pub struct DetectedRunnerProcess {
 #[serde(rename_all = "camelCase")]
 pub struct RunnerHttpStatusProbe {
     pub reachable: bool,
+    pub port_occupied_by_other: bool,
     pub status_code: Option<u16>,
     pub remote_connected: Option<bool>,
     pub remote_enabled: Option<bool>,
@@ -38,6 +39,7 @@ pub struct RunnerHttpStatusProbe {
 pub struct LocalRunnerLiveProbe {
     pub port: u16,
     pub http_reachable: bool,
+    pub port_occupied_by_other: bool,
     pub remote_connected: Option<bool>,
     pub remote_enabled: Option<bool>,
     pub remote_endpoint: Option<String>,
@@ -102,6 +104,49 @@ fn decode_http_body(raw: &[u8]) -> Option<String> {
     Some(out.trim().to_string())
 }
 
+fn has_json_content_type(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let headers = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .map(|(h, _)| h)
+        .unwrap_or(&text);
+    headers.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower
+            .strip_prefix("content-type:")
+            .map(|val| val.contains("application/json"))
+            .unwrap_or(false)
+    })
+}
+
+fn is_runner_status_json(val: &serde_json::Value, result: &serde_json::Value) -> bool {
+    val.get("type").and_then(|v| v.as_str()) == Some("status")
+        || result.get("type").and_then(|v| v.as_str()) == Some("status")
+        || result.get("host_generation").and_then(|v| v.as_str()).is_some()
+        || result.get("remote_connected").and_then(|v| v.as_bool()).is_some()
+        || result.get("remote_enabled").and_then(|v| v.as_bool()).is_some()
+        || result.get("workspaces").and_then(|v| v.as_array()).is_some()
+        || result.get("ok").and_then(|v| v.as_bool()).is_some()
+        || val.get("ok").and_then(|v| v.as_bool()).is_some()
+}
+
+fn is_runner_auth_error_json(raw: &[u8]) -> bool {
+    if !has_json_content_type(raw) {
+        return false;
+    }
+    let Some(body) = decode_http_body(raw) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return false;
+    };
+    matches!(
+        val.get("error").and_then(|v| v.as_str()),
+        Some("unauthorized" | "csrf_required")
+    )
+}
+
 pub fn probe_runner_http_api_status(
     port: u16,
     local_web_token: Option<&str>,
@@ -138,53 +183,84 @@ pub fn probe_runner_http_api_status(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok());
-    let reachable = matches!(code, Some(200 | 401 | 403));
     let mut probe = RunnerHttpStatusProbe {
-        reachable,
+        reachable: false,
+        port_occupied_by_other: false,
         status_code: code,
         ..RunnerHttpStatusProbe::default()
     };
 
-    if code != Some(200) {
-        return probe;
+    match code {
+        Some(200) => {
+            if !has_json_content_type(&raw) {
+                probe.port_occupied_by_other = true;
+                return probe;
+            }
+            let Some(body) = decode_http_body(&raw) else {
+                probe.port_occupied_by_other = true;
+                return probe;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                probe.port_occupied_by_other = true;
+                return probe;
+            };
+            if !val.is_object() {
+                probe.port_occupied_by_other = true;
+                return probe;
+            }
+            let result = val
+                .get("result")
+                .filter(|v| v.is_object())
+                .unwrap_or(&val);
+            if !is_runner_status_json(&val, result) {
+                probe.port_occupied_by_other = true;
+                return probe;
+            }
+            probe.reachable = true;
+            probe.remote_connected = result.get("remote_connected").and_then(|v| v.as_bool());
+            probe.remote_enabled = result.get("remote_enabled").and_then(|v| v.as_bool());
+            probe.remote_endpoint = result
+                .get("remote_endpoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            probe.remote_transport = result
+                .get("remote_transport")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            probe.host_generation = result
+                .get("host_generation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(arr) = result.get("workspaces").and_then(|v| v.as_array()) {
+                probe.advertised_workspaces = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            probe
+        }
+        Some(401 | 403) => {
+            if is_runner_auth_error_json(&raw) || !list_running_runner_processes().is_empty() {
+                probe.reachable = true;
+            } else {
+                probe.port_occupied_by_other = true;
+            }
+            probe
+        }
+        _ => {
+            probe.port_occupied_by_other = true;
+            probe
+        }
     }
-    let Some(body) = decode_http_body(&raw) else {
-        return probe;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return probe;
-    };
-    let result = val.get("result").unwrap_or(&val);
-    probe.remote_connected = result.get("remote_connected").and_then(|v| v.as_bool());
-    probe.remote_enabled = result.get("remote_enabled").and_then(|v| v.as_bool());
-    probe.remote_endpoint = result
-        .get("remote_endpoint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    probe.remote_transport = result
-        .get("remote_transport")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    probe.host_generation = result
-        .get("host_generation")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    if let Some(arr) = result.get("workspaces").and_then(|v| v.as_array()) {
-        probe.advertised_workspaces = arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-    }
-    probe
 }
 
 #[cfg(windows)]
@@ -442,6 +518,7 @@ pub fn probe_local_runner_live(
     LocalRunnerLiveProbe {
         port,
         http_reachable: http.reachable,
+        port_occupied_by_other: http.port_occupied_by_other && running_pid.is_none(),
         remote_connected: http.remote_connected,
         remote_enabled: http.remote_enabled,
         remote_endpoint: http.remote_endpoint,

@@ -271,4 +271,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn rejects_non_runner_http_responses_and_marks_port_occupied_by_other() {
+        let serve_once = |raw_resp: &'static str| -> RunnerHttpStatusProbe {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(raw_resp.as_bytes());
+                }
+            });
+            let probe = probe_runner_http_api_status(port, None, 500);
+            let _ = srv.join();
+            probe
+        };
+
+        let html_200 = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\n\r\n<html>decoy</html>",
+        );
+        assert!(!html_200.reachable);
+        assert!(html_200.port_occupied_by_other);
+
+        let non_runner_json = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"service\":\"other-app\"}",
+        );
+        assert!(!non_runner_json.reachable);
+        assert!(non_runner_json.port_occupied_by_other);
+
+        let html_401 = serve_once(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: 21\r\n\r\n<h1>Unauthorized</h1>",
+        );
+        assert!(!html_401.reachable);
+        assert!(html_401.port_occupied_by_other);
+
+        let not_found_404 = serve_once(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nNot Found",
+        );
+        assert!(!not_found_404.reachable);
+        assert!(not_found_404.port_occupied_by_other);
+
+        let err_500 = serve_once(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nerror",
+        );
+        assert!(!err_500.reachable);
+        assert!(err_500.port_occupied_by_other);
+
+        let runner_401 = serve_once(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"unauthorized\"}",
+        );
+        assert!(runner_401.reachable);
+        assert!(!runner_401.port_occupied_by_other);
+
+        let runner_200 = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"type\":\"status\",\"ok\":true}",
+        );
+        assert!(runner_200.reachable);
+        assert!(!runner_200.port_occupied_by_other);
+    }
 }
