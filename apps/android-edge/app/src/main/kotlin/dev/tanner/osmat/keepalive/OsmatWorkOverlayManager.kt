@@ -243,6 +243,17 @@ object OsmatWorkOverlayManager {
         mainHandler?.post { remote.finishFromPush(key, turnId, sentAtMs) }
     }
 
+    fun onRemoteApprovalCancelled(approvalId: String, sessionKey: String? = null) {
+        val cleanId = approvalId.trim()
+        if (cleanId.isEmpty()) return
+        val handler = mainHandler
+        if (handler != null) {
+            handler.post { remote.cancelApprovalFromPush(cleanId, sessionKey) }
+        } else {
+            remote.cancelApprovalFromPush(cleanId, sessionKey)
+        }
+    }
+
     fun onNetworkChanged(available: Boolean) {
         mainHandler?.post { remote.setNetworkAvailable(available) }
     }

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 Android 审批通知与远端状态监控链路：将前台通知抑制由全局布尔值细化为按当前活跃会话键匹配，避免查看会话 A 时丢失会话 B 的审批横幅；为 FCM `cancel_approval` / `cancel_question` 增加有界 TTL 墓碑缓存并同步清理 `RemoteWorkMonitor` 待审批态；将本地提醒、FCM 推送与内联审批的通知 ID 及 `PendingIntent` `requestCode` 划分为互不重叠的独立区间，并为内联审批补齐携带会话键的 `contentIntent`；修正 `ApprovalActionReceiver` 在 `resumed == false` 时不再误发 `approval.resolved` 或静默取消通知，改发 `approval.failed`；为 `AndroidRunRegistry.awaitApproval` 增加原子完成/取消检查与孤儿通知清理；修复 `RemoteWorkMonitor` 与 `WorkApproval` 的 `previews` 缓存污染、空 `current_turn_id` 兜底匹配、悬浮窗审批后卡 `waiting` 及在途轮询吞掉新审批切换的问题。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

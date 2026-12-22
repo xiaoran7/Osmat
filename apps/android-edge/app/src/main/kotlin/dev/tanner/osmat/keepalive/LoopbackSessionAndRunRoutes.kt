@@ -28,7 +28,7 @@ internal class LoopbackSessionAndRunRoutes(
     private val runCounter: AtomicLong,
     private val onRunWakeAcquire: (() -> Unit)?,
     private val onRunWakeRelease: (() -> Unit)?,
-    private val onInlineApprovalNeeded: ((approvalId: String, summary: String) -> Unit)? = null,
+    private val onInlineApprovalNeeded: ((approvalId: String, summary: String, sessionId: String?) -> Unit)? = null,
 ) {
 
     fun tryHandle(
@@ -445,7 +445,9 @@ internal class LoopbackSessionAndRunRoutes(
                             code = code,
                             reason = reason,
                             risk = risk,
-                            onInlineNotify = onInlineApprovalNeeded,
+                            onInlineNotify = onInlineApprovalNeeded?.let { cb ->
+                                { approvalId, summary -> cb(approvalId, summary, sessionId) }
+                            },
                         )
                     }
                 } else {

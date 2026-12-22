@@ -118,6 +118,7 @@ internal object OsmatNotificationHelper {
     private const val KEY_OEM_FLOAT_CONFIRMED_V3 = "oem_float_confirmed_v3"
     const val OSMA_ACCENT_COLOR = 0xFFD99A3B.toInt()
     @Volatile var isForegroundVisible: Boolean = false
+    @Volatile var activeSessionKey: String = ""
     @Volatile private var lastPermRequestAtMs: Long = 0L
     @Volatile private var lastPermRequestUserInitiated: Boolean = false
     @Volatile private var lastPermPromptedBefore: Boolean = false
@@ -182,6 +183,14 @@ internal object OsmatNotificationHelper {
     }
 
     val taskInForeground: Boolean get() = isForegroundVisible || OsmatWorkOverlayManager.showingSession
+
+    fun isSessionInForeground(sessionKey: String?): Boolean {
+        if (!taskInForeground) return false
+        val target = sessionKey?.trim().orEmpty()
+        if (target.isEmpty()) return false
+        val visible = activeSessionKey.trim()
+        return visible.isNotEmpty() && visible == target
+    }
 
     fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
         isAlertsEnabled(context) &&
@@ -629,7 +638,20 @@ internal object OsmatNotificationHelper {
     }
 
     const val EXTRA_SESSION_ID = "osmat_session_id"
-    private val alertSequence = AtomicInteger((System.currentTimeMillis() % 100_000).toInt())
+    internal const val LOCAL_ALERT_NOTIF_ID_BASE = 100_000
+    internal const val LOCAL_ALERT_NOTIF_ID_RANGE = 100_000
+    internal const val LOCAL_ALERT_PI_BASE = 1_100_000
+    internal const val LOCAL_ALERT_PI_RANGE = 100_000
+    private val alertSequence = AtomicInteger((System.currentTimeMillis() % LOCAL_ALERT_NOTIF_ID_RANGE).toInt())
+
+    internal fun nextLocalAlertNotifId(): Int =
+        LOCAL_ALERT_NOTIF_ID_BASE + ((alertSequence.incrementAndGet() and 0x7FFF_FFFF) % LOCAL_ALERT_NOTIF_ID_RANGE)
+
+    internal fun localAlertRequestCode(sessionId: String?): Int {
+        val clean = sessionId?.trim().orEmpty()
+        if (clean.isEmpty()) return LOCAL_ALERT_PI_BASE
+        return LOCAL_ALERT_PI_BASE + 1 + ((clean.hashCode() and 0x7FFF_FFFF) % (LOCAL_ALERT_PI_RANGE - 1))
+    }
 
     fun postAlertNotification(
         context: Context,
@@ -638,13 +660,13 @@ internal object OsmatNotificationHelper {
         sessionId: String? = null,
     ): Boolean = runCatching {
         if (!isAlertsEnabled(context) || !isNotificationPermissionGranted(context)) return false
-        if (sessionId != null && taskInForeground) return playAlertSound(context)
+        if (isSessionInForeground(sessionId)) return playAlertSound(context)
         val nm = ensureAlertChannel(context) ?: return false
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (!sessionId.isNullOrBlank()) putExtra(EXTRA_SESSION_ID, sessionId.trim())
         }
-        val requestCode = if (!sessionId.isNullOrBlank()) (sessionId.hashCode() and 0x7FFF) else 0
+        val requestCode = localAlertRequestCode(sessionId)
         val pending = PendingIntent.getActivity(
             context,
             requestCode,
@@ -671,7 +693,7 @@ internal object OsmatNotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()
-        nm.notify(alertSequence.incrementAndGet() + 4000, notification)
+        nm.notify(nextLocalAlertNotifId(), notification)
         playFallbackSoundIfChannelMuted(context, nm)
         true
     }.getOrDefault(false)

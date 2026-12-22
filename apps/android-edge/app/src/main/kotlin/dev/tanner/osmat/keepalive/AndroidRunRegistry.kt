@@ -189,13 +189,30 @@ class AndroidRunRegistry(
                     put("risk", risk)
                 }.toString(),
             )
-            runCatching { onInlineNotify?.invoke(approvalId, "$toolName: $reason".take(180)) }
+            val shouldNotify = synchronized(lock) {
+                !entry.cancelled.get() && !entry.finished && entry.pendingApproval === pending && !deferred.isCompleted
+            }
+            var inlineNotified = false
+            if (shouldNotify && onInlineNotify != null) {
+                inlineNotified = true
+                runCatching { onInlineNotify.invoke(approvalId, "$toolName: $reason".take(180)) }
+                val stillPending = synchronized(lock) {
+                    !entry.cancelled.get() && !entry.finished && entry.pendingApproval === pending && !deferred.isCompleted
+                }
+                if (!stillPending) {
+                    dismissApprovalNotification(approvalId)
+                }
+            }
 
             val decision = try {
                 deferred.await()
             } catch (e: CancellationException) {
                 clearPendingApproval(entry, approvalId)
                 throw e
+            } finally {
+                if (inlineNotified) {
+                    dismissApprovalNotification(approvalId)
+                }
             }
 
             val resolvedEventJson = buildJsonObject {

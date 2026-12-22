@@ -280,6 +280,7 @@ class OsmatAndroidBridge(
     @JavascriptInterface
     fun setFloatingSessionKey(key: String) {
         activity.floatingSessionKey = key
+        OsmatNotificationHelper.activeSessionKey = key.trim()
         OsmatWorkOverlayManager.onSessionChanged(activity)
     }
 
