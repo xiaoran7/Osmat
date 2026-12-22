@@ -523,16 +523,13 @@ export function App() {
   const chatVisible = primaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
     !store.checkpointsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
+  const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
   useAndroidPushAndDeepLink({
-    floatingSessionKey: !chatVisible ? '' : agentHub.activeSession
-      ? 'ah:' + agentHub.activeSession.runnerId + '::' + agentHub.activeSession.hubSessionId
-      : localChatId ?? '',
-    connectionMode: store.connectionMode,
-    agentHubConfigured: agentHub.configured,
-    agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
-    agentHubSessions: agentHub.sessions,
-    onOpenRemoteSession: openRemoteSessionWithTransition,
-    onOpenAgentHubLobby: openAgentHubSidebar,
+    floatingSessionKey: chatVisible ? activeKey : '', activeSessionKey: activeKey,
+    connectionMode: store.connectionMode, agentHubAccountScope: store.settings,
+    agentHubConfigured: agentHub.configured, agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
+    agentHubSessions: agentHub.sessions, agentHubHydrated: agentHub.lastSyncedAt !== null && !agentHub.loading && !agentHub.fromCache,
+    onOpenRemoteSession: openRemoteSessionWithTransition, onOpenAgentHubLobby: openAgentHubSidebar,
     onOpenLocalSession: (sid) => { switchStageRef.current('local', { clearRemote: true }); storeRef.current.selectSession(sid); },
     onCloseSettings: () => storeRef.current.setSettingsOpen(false),
   });
