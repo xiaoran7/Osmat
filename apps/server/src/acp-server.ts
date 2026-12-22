@@ -618,18 +618,25 @@ export class OsmatAcpServer {
       const outputTokens = loopRes.totalUsage.outputTokens;
       const cacheReadTokens = loopRes.totalUsage.cacheReadTokens;
       const cacheWriteTokens = loopRes.totalUsage.cacheWriteTokens;
-      const usedTokens = inputTokens + outputTokens +
-        (loopRes.protocolUsed === 'anthropic-messages' ? cacheReadTokens + cacheWriteTokens : 0);
+      const totalInputTokens =
+        loopRes.totalUsage.totalInputTokens ??
+        loopRes.totalUsage.cacheInputTokens ??
+        (loopRes.protocolUsed === 'anthropic-messages'
+          ? inputTokens + cacheReadTokens + cacheWriteTokens
+          : inputTokens);
+      const usedTokens = totalInputTokens + outputTokens;
       pushUpdate('usage_update', {
         used: usedTokens,
         size: model.contextWindow,
         usage: {
           inputTokens,
+          totalInputTokens,
           outputTokens,
           cacheReadTokens,
           cacheWriteTokens,
           totalTokens: usedTokens,
           contextWindow: model.contextWindow,
+          ...(loopRes.totalUsage.reported !== undefined ? { reported: loopRes.totalUsage.reported } : {}),
         },
       });
 

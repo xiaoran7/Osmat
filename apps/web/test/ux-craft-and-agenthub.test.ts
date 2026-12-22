@@ -334,4 +334,53 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(controlsHtml).toContain('最小化窗口');
     expect(controlsHtml).toContain('关闭窗口');
   });
+
+  it('preserves reported and totalInputTokens in productSseClient run_done', async () => {
+    const { normalizeIncomingFrame } = await import('../src/state/productSseClient');
+    const events: Array<Record<string, unknown>> = [];
+    normalizeIncomingFrame(
+      'run_done',
+      {
+        runId: 'r1',
+        sessionId: 's1',
+        turnsExecuted: 1,
+        resolvedModel: 'claude-sonnet-4-6',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 50,
+          totalInputTokens: 6120,
+          cacheInputTokens: 6120,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 4920,
+          reported: true,
+        },
+      },
+      's1',
+      'claude-sonnet-4-6',
+      (ev) => events.push(ev as unknown as Record<string, unknown>),
+    );
+    expect(events[0]?.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalInputTokens: 6120,
+      cacheInputTokens: 6120,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 4920,
+      reported: true,
+    });
+
+    normalizeIncomingFrame(
+      'run_done',
+      {
+        runId: 'r2',
+        sessionId: 's1',
+        turnsExecuted: 1,
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false },
+      },
+      's1',
+      'gpt-5',
+      (ev) => events.push(ev as unknown as Record<string, unknown>),
+    );
+    expect((events[1]?.usage as { reported?: boolean }).reported).toBe(false);
+  });
 });

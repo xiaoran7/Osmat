@@ -576,4 +576,36 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(elapsedMs).toBeLessThan(165);
     expect(emitted).toEqual(['c1', 'c2', 'c3']);
   });
+
+  it('merges reported flag, totalInputTokens, and cold-cache writes across turns in agent-context', async () => {
+    const { accumulateUsage, contextMeter } = await import('../src/agent-context.js');
+    const total: import('@osmat/protocol').WireTokenUsage = {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    };
+    accumulateUsage(total, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false });
+    expect(total.reported).toBe(false);
+
+    accumulateUsage(total, {
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalInputTokens: 6120,
+      cacheInputTokens: 6120,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 4920,
+      reported: true,
+    });
+    expect(total).toEqual({
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalInputTokens: 6120,
+      cacheInputTokens: 6120,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 4920,
+      reported: true,
+    });
+    const meter = contextMeter(['sys'], [], [{ role: 'user', content: 'hi' }], 200_000, total, 'anthropic-messages');
+    expect(meter.cacheInputTokens).toBe(6120);
+    expect(meter.cacheWriteTokens).toBe(4920);
+    expect(meter.usageReported).toBe(true);
+  });
 });

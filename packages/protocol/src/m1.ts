@@ -120,10 +120,14 @@ export function parseContextPolicy(raw: unknown): ContextPolicy {
 export interface WireTokenUsage {
   inputTokens: number;
   outputTokens: number;
+  /** Total prompt tokens including cache hits and cache writes across all protocols. */
+  totalInputTokens?: number;
   /** Total prompt tokens for turns that reported cache usage, including cache hits and writes. */
   cacheInputTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** False when the provider omitted usage metadata or the turn failed before reporting usage. */
+  reported?: boolean;
 }
 
 export type WireStreamEvent =

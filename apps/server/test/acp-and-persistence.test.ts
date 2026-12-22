@@ -448,5 +448,24 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     const discLines = await cappedAcp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 999, method: 'agenthub/discover', params: {} }));
     const discSessions = (JSON.parse(discLines[0]!) as { result: { sessions: unknown[] } }).result.sessions;
     expect(discSessions).toHaveLength(256);
+
+    // ACP usage_update uses totalInputTokens and forwards reported flag
+    const unreportedAcp = new OsmatAcpServer(
+      { ...DEFAULT_DIY_PROFILE, liveApiEndpoint: 'http://127.0.0.1:3425', liveApiKey: 'sk-test' },
+      {
+        streamTurn: async (req) => ({
+          ok: true, protocolUsed: 'openai-responses', stopReason: 'end_turn', text: 'Ok', thinking: '',
+          toolCalls: [], resolvedModel: req.model.id, resolvedProvider: 'openai', ttftMs: 2,
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false },
+        }),
+      },
+    );
+    const unrepNew = await unreportedAcp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'session/new', params: {} }));
+    const unrepSid = (JSON.parse(unrepNew[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const unrepFrames = (
+      await unreportedAcp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'session/prompt', params: { sessionId: unrepSid, prompt: 'Hi' } }))
+    ).map((l) => JSON.parse(l) as Record<string, unknown>);
+    const unrepUsage = unrepFrames.find((f) => (f.params as { sessionUpdate?: string } | undefined)?.sessionUpdate === 'usage_update');
+    expect((unrepUsage?.params as { usage: { reported?: boolean } }).usage.reported).toBe(false);
   });
 });

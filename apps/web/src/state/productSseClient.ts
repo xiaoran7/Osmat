@@ -378,7 +378,15 @@ export function normalizeIncomingFrame(
     emit({
       type: 'run_done', runId, sessionId, turnsExecuted: Number(raw.turnsExecuted ?? raw.turns ?? 1),
       resolvedModel: String(raw.resolvedModel ?? raw.modelId ?? fallbackModel),
-      usage: { inputTokens: rawUsage.inputTokens ?? 0, outputTokens: rawUsage.outputTokens ?? 0, cacheInputTokens: rawUsage.cacheInputTokens, cacheReadTokens: rawUsage.cacheReadTokens ?? 0, cacheWriteTokens: rawUsage.cacheWriteTokens ?? 0 },
+      usage: {
+        inputTokens: rawUsage.inputTokens ?? 0,
+        outputTokens: rawUsage.outputTokens ?? 0,
+        ...(typeof rawUsage.totalInputTokens === 'number' ? { totalInputTokens: rawUsage.totalInputTokens } : {}),
+        cacheInputTokens: rawUsage.cacheInputTokens,
+        cacheReadTokens: rawUsage.cacheReadTokens ?? 0,
+        cacheWriteTokens: rawUsage.cacheWriteTokens ?? 0,
+        ...(typeof rawUsage.reported === 'boolean' ? { reported: rawUsage.reported } : {}),
+      },
       finalText: typeof raw.text === 'string' ? raw.text : undefined,
     });
   } else if (type === 'run_error') {

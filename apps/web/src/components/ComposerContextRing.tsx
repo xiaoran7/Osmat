@@ -358,6 +358,8 @@ function ContextBreakdown({ store, summary, isEn }: {
   const capacity = Math.max(summary.maxTokens, summary.usedTokens);
   const usage = store.activeSession && lastUsageBySession.get(store.activeSession.sessionId);
   const input = usage?.cacheInputTokens ?? 0;
+  const showCacheRow = Boolean(usage && usage.reported !== false && input > 0 && usage.cacheReadTokens <= input);
+  const showUnknownUsage = Boolean(usage && usage.reported === false);
   return (
     <>
       <div className="ctx-ring-bar" aria-hidden="true">
@@ -394,7 +396,7 @@ function ContextBreakdown({ store, summary, isEn }: {
           </span>
         </div>
       </div>
-      {usage && input > 0 && usage.cacheReadTokens <= input && (
+      {showCacheRow && usage && (
         <div className="ctx-ring-legend">
           <div className="ctx-ring-legend-row">
             <span>{isEn ? 'Last run · cache hits' : '上次运行 · 缓存命中'}</span>
@@ -409,6 +411,16 @@ function ContextBreakdown({ store, summary, isEn }: {
               <span className="tabular">{formatTokensCompactK(usage.cacheWriteTokens)}</span>
             </div>
           )}
+        </div>
+      )}
+      {showUnknownUsage && (
+        <div className="ctx-ring-legend">
+          <div className="ctx-ring-legend-row">
+            <span>{isEn ? 'Last run · provider usage' : '上次运行 · 服务商用量'}</span>
+            <span className="ctx-ring-legend-val">
+              <span>{isEn ? 'Unavailable' : '未提供'}</span>
+            </span>
+          </div>
         </div>
       )}
       {store.quotes.length > 0 && (

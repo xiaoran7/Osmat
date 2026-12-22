@@ -34,14 +34,36 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  if (turn.cacheInputTokens !== undefined) total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
+  if (turn.totalInputTokens !== undefined) {
+    total.totalInputTokens = (total.totalInputTokens ?? 0) + turn.totalInputTokens;
+  } else if (total.totalInputTokens !== undefined) {
+    total.totalInputTokens += turn.inputTokens;
+  }
+  if (turn.cacheInputTokens !== undefined) {
+    total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
+  }
+  if (turn.reported === true) {
+    total.reported = true;
+  } else if (turn.reported === false && total.reported === undefined) {
+    total.reported = false;
+  }
 }
 
 export function contextMeter(system: string[], tools: WireToolSchema[], messages: WireConversationMessage[],
   window: number, usage: WireTokenUsage, protocol: WireProtocol) {
   const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + Math.ceil(JSON.stringify(tools).length / 4);
-  return { estimatedTokens, window, ...(usage.cacheInputTokens
-    ? { cacheReadTokens: usage.cacheReadTokens, cacheInputTokens: usage.cacheInputTokens } : {}) };
+  return {
+    estimatedTokens,
+    window,
+    ...(usage.cacheInputTokens
+      ? {
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheInputTokens: usage.cacheInputTokens,
+          ...(usage.cacheWriteTokens > 0 ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+        }
+      : {}),
+    ...(usage.reported !== undefined ? { usageReported: usage.reported } : {}),
+  };
 }
 
 // Rebuild from original results so a later page replaces the previous cursor, even across repeated folds.

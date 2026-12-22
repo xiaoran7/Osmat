@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复多协议模型流式接入与用量统计：Wire 客户端支持 `retry-after-ms` 并将 `Retry-After` 退避上限提升至 `60_000` ms，退避期间中断返回明确 abort 错误，拒绝 HTTP 200 非 `text/event-stream` 响应，四协议 SSE 解析器增补零帧空流守卫；OpenAI Responses SSE 修复 `callId` 解析优先级与工具去重，补齐 `response.function_call_arguments.done`、`response.cancelled` 及终态 `pendingItems` 清理；Gemini 适配器保留并重放非思考文本/纯签名空块的 `thoughtSignature`，映射 `promptFeedback.blockReason` 与异常 `finishReason` 为错误，`outputTokens` 计入 `thoughtsTokenCount` 并跨帧刷新 `cacheInputTokens`；`WireTokenUsage` 增量扩展 `reported` 与 `totalInputTokens`（向后兼容），修复冷缓存写入与 DeepSeek `prompt_cache_miss_tokens` 统计并在 harness/ACP/Web `ComposerContextRing` 透传展示未知状态与缓存写入。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
