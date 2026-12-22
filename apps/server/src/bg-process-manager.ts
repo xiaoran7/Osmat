@@ -69,6 +69,18 @@ function readTaskLogTail(task: ManagedBackgroundTask, maxChars: number): string 
   return text.length > maxChars ? text.slice(text.length - maxChars) : text;
 }
 
+function normalizeWorkspaceRoot(workspaceRoot: string): string | null {
+  const trimmed = workspaceRoot.trim();
+  if (!trimmed) return null;
+  let canonical: string;
+  try {
+    canonical = existsSync(trimmed) ? realpathSync(trimmed) : resolve(trimmed);
+  } catch {
+    canonical = resolve(trimmed);
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
 function resolveConfinedCwd(workspaceRoot: string, requestedCwd?: string): { cwd?: string; error?: string } {
   const realRoot = realpathSync(workspaceRoot);
   if (!requestedCwd || !requestedCwd.trim()) return { cwd: realRoot };
@@ -175,7 +187,7 @@ export class BackgroundProcessManager {
       label: (params.label?.trim() || command).slice(0, 80),
       command,
       cwd: cwdCheck.cwd,
-      workspaceRoot: realpathSync(params.workspaceRoot),
+      workspaceRoot: normalizeWorkspaceRoot(params.workspaceRoot) ?? realpathSync(params.workspaceRoot),
       child,
       status: 'running',
       exitCode: null,
@@ -204,22 +216,39 @@ export class BackgroundProcessManager {
     return { ok: true, task: toSnapshot(managed) };
   }
 
+  private getOwnedTask(taskId: string, workspaceRoot?: string): ManagedBackgroundTask | null {
+    const task = this.tasks.get(taskId.trim());
+    if (!task) return null;
+    if (workspaceRoot === undefined) return task;
+    const callerRoot = normalizeWorkspaceRoot(workspaceRoot);
+    if (!callerRoot || task.workspaceRoot !== callerRoot) return null;
+    return task;
+  }
+
   listTasks(workspaceRoot?: string): BackgroundTaskSnapshot[] {
-    const filterRoot = workspaceRoot && existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : null;
+    if (workspaceRoot === undefined) {
+      return Array.from(this.tasks.values()).map(toSnapshot);
+    }
+    const filterRoot = normalizeWorkspaceRoot(workspaceRoot);
+    if (!filterRoot) return [];
     return Array.from(this.tasks.values())
-      .filter((t) => !filterRoot || t.workspaceRoot === filterRoot)
+      .filter((t) => t.workspaceRoot === filterRoot)
       .map(toSnapshot);
   }
 
-  getLogs(taskId: string, tailChars = 8_000): { ok: true; task: BackgroundTaskSnapshot; logs: string } | { ok: false; error: string } {
-    const task = this.tasks.get(taskId.trim());
+  getLogs(
+    taskId: string,
+    tailChars = 8_000,
+    workspaceRoot?: string,
+  ): { ok: true; task: BackgroundTaskSnapshot; logs: string } | { ok: false; error: string } {
+    const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
     const bounded = Math.max(200, Math.min(32_000, Math.floor(tailChars)));
     return { ok: true, task: toSnapshot(task), logs: readTaskLogTail(task, bounded) };
   }
 
-  writeStdin(taskId: string, text: string, appendNewline = true): { ok: boolean; error?: string } {
-    const task = this.tasks.get(taskId.trim());
+  writeStdin(taskId: string, text: string, appendNewline = true, workspaceRoot?: string): { ok: boolean; error?: string } {
+    const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
     if (task.status !== 'running' || !task.child.stdin || task.child.stdin.destroyed) {
       return { ok: false, error: `Task "${taskId}" is not running or stdin is closed.` };
@@ -228,8 +257,11 @@ export class BackgroundProcessManager {
     return { ok: true };
   }
 
-  async stopTask(taskId: string): Promise<{ ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string }> {
-    const task = this.tasks.get(taskId.trim());
+  async stopTask(
+    taskId: string,
+    workspaceRoot?: string,
+  ): Promise<{ ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string }> {
+    const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
     if (task.status === 'running') {
       task.status = 'stopped';
@@ -241,15 +273,12 @@ export class BackgroundProcessManager {
   }
 
   async stopTasksForWorkspace(workspaceRoot: string): Promise<void> {
-    if (!workspaceRoot || !existsSync(workspaceRoot)) return;
-    const targetReal = realpathSync(workspaceRoot);
-    const normTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
-    const matching = Array.from(this.tasks.values()).filter((t) => {
-      if (t.status !== 'running') return false;
-      const normRoot = process.platform === 'win32' ? t.workspaceRoot.toLowerCase() : t.workspaceRoot;
-      return normRoot === normTarget;
-    });
-    await Promise.all(matching.map((t) => this.stopTask(t.taskId)));
+    const normTarget = normalizeWorkspaceRoot(workspaceRoot);
+    if (!normTarget) return;
+    const matching = Array.from(this.tasks.values()).filter(
+      (t) => t.status === 'running' && t.workspaceRoot === normTarget,
+    );
+    await Promise.all(matching.map((t) => this.stopTask(t.taskId, workspaceRoot)));
   }
 
   async stopAll(): Promise<void> {
@@ -315,7 +344,7 @@ export function buildBgProcessToolsRuntime(options: {
     }
     if (action === 'logs') {
       const tailChars = typeof call.input.tailChars === 'number' ? call.input.tailChars : 8_000;
-      const res = manager.getLogs(String(call.input.taskId ?? ''), tailChars);
+      const res = manager.getLogs(String(call.input.taskId ?? ''), tailChars, options.workspaceRoot);
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'write_stdin') {
@@ -323,11 +352,12 @@ export function buildBgProcessToolsRuntime(options: {
         String(call.input.taskId ?? ''),
         String(call.input.input ?? ''),
         call.input.newline !== false,
+        options.workspaceRoot,
       );
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'stop') {
-      const res = await manager.stopTask(String(call.input.taskId ?? ''));
+      const res = await manager.stopTask(String(call.input.taskId ?? ''), options.workspaceRoot);
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unsupported bg_process action "${action}".` }) };

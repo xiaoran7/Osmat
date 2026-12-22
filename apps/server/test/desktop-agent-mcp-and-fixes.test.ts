@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -324,5 +324,96 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     expect(seenArgs[0]).toContain('--delta-y');
     expect(seenArgs[1]).toContain('drag-point');
     expect(seenArgs[1]).toContain('--to-x');
+  });
+
+  it('isolates background process list, logs, write_stdin, and stop across workspaces sharing one manager', async () => {
+    const wsA = makeTempDir('osmat-bg-a-');
+    const wsB = makeTempDir('osmat-bg-b-');
+    const linkParent = makeTempDir('osmat-bg-link-');
+    const wsALink = join(linkParent, 'ws-a-link');
+    symlinkSync(wsA, wsALink, 'junction');
+
+    const mgr = new BackgroundProcessManager();
+    const runtimeA = buildBgProcessToolsRuntime({ workspaceRoot: wsA, manager: mgr });
+    const runtimeB = buildBgProcessToolsRuntime({ workspaceRoot: wsB, manager: mgr });
+    const runtimeALink = buildBgProcessToolsRuntime({ workspaceRoot: wsALink, manager: mgr });
+
+    try {
+      const started = await runtimeA.execute({
+        name: 'bg_process',
+        input: {
+          action: 'start',
+          label: 'ws-a-worker',
+          command: `${process.execPath} -e "console.log('WS_A_READY'); process.stdin.on('data', d => console.log('WS_A_ECHO:' + d.toString().trim())); setTimeout(() => {}, 15000);"`,
+        },
+      });
+      expect(started?.ok).toBe(true);
+      const taskId = (JSON.parse(started!.content) as { task: { taskId: string } }).task.taskId;
+
+      const readLogsA = async () => {
+        const res = await runtimeA.execute({ name: 'bg_process', input: { action: 'logs', taskId } });
+        expect(res?.ok).toBe(true);
+        return (JSON.parse(res!.content) as { logs: string }).logs;
+      };
+      await expect.poll(readLogsA, { timeout: 3000 }).toContain('WS_A_READY');
+
+      // Same workspace and symlinked workspace see the task
+      const listA = JSON.parse((await runtimeA.execute({ name: 'bg_process', input: { action: 'list' } }))!.content) as {
+        count: number;
+        tasks: Array<{ taskId: string }>;
+      };
+      expect(listA.count).toBe(1);
+      expect(listA.tasks[0]?.taskId).toBe(taskId);
+
+      const linkLogs = await runtimeALink.execute({ name: 'bg_process', input: { action: 'logs', taskId } });
+      expect(linkLogs?.ok).toBe(true);
+      expect((JSON.parse(linkLogs!.content) as { logs: string }).logs).toContain('WS_A_READY');
+
+      // Another workspace cannot list, read logs, write stdin, or stop wsA's task
+      const listB = JSON.parse((await runtimeB.execute({ name: 'bg_process', input: { action: 'list' } }))!.content) as {
+        count: number;
+        tasks: Array<{ taskId: string }>;
+      };
+      expect(listB.count).toBe(0);
+      expect(listB.tasks).toEqual([]);
+
+      const logsB = await runtimeB.execute({ name: 'bg_process', input: { action: 'logs', taskId } });
+      expect(logsB?.ok).toBe(false);
+      expect(logsB?.isError).toBe(true);
+      expect((JSON.parse(logsB!.content) as { error: string }).error).toContain(`Unknown background taskId "${taskId}"`);
+
+      const stdinB = await runtimeB.execute({
+        name: 'bg_process',
+        input: { action: 'write_stdin', taskId, input: 'FOREIGN_PAYLOAD' },
+      });
+      expect(stdinB?.ok).toBe(false);
+      expect(stdinB?.isError).toBe(true);
+      expect((JSON.parse(stdinB!.content) as { error: string }).error).toContain(`Unknown background taskId "${taskId}"`);
+
+      const stopB = await runtimeB.execute({ name: 'bg_process', input: { action: 'stop', taskId } });
+      expect(stopB?.ok).toBe(false);
+      expect(stopB?.isError).toBe(true);
+      expect((JSON.parse(stopB!.content) as { error: string }).error).toContain(`Unknown background taskId "${taskId}"`);
+
+      // Non-existent or empty workspace root must fail closed instead of dropping the filter
+      expect(mgr.listTasks(join(wsB, 'does-not-exist'))).toEqual([]);
+      expect(mgr.listTasks('')).toEqual([]);
+      expect(mgr.getLogs(taskId, 8_000, join(wsB, 'does-not-exist')).ok).toBe(false);
+
+      // Owner workspace still controls its running task and never received the foreign stdin
+      const stdinA = await runtimeA.execute({
+        name: 'bg_process',
+        input: { action: 'write_stdin', taskId, input: 'OWNER_PAYLOAD' },
+      });
+      expect(stdinA?.ok).toBe(true);
+      await expect.poll(readLogsA, { timeout: 1500 }).toContain('WS_A_ECHO:OWNER_PAYLOAD');
+      expect(await readLogsA()).not.toContain('FOREIGN_PAYLOAD');
+
+      const stopA = await runtimeA.execute({ name: 'bg_process', input: { action: 'stop', taskId } });
+      expect(stopA?.ok).toBe(true);
+      expect((JSON.parse(stopA!.content) as { task: { status: string } }).task.status).toBe('stopped');
+    } finally {
+      await mgr.stopAll();
+    }
   });
 });
