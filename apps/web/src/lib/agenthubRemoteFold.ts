@@ -107,6 +107,7 @@ const OSMAT_EXTRA_REMOTE_ERROR_MAP: Readonly<Record<string, string>> = {
   native_session_already_bound: '该会话已打开，正在同步最新状态',
   invalid_model: '所选模型参数无效，请切换模型后重试',
   stale_host_generation: '工作站刚刚重启，正在自动刷新状态，请重试',
+  host_generation_mismatch: '工作站刚刚重启，正在自动刷新状态，请重试',
   local_runner_error: '本机 osmat-runner 执行异常，请重试',
   command_rejected: '工作站拒绝执行该指令，请检查会话与工作区状态',
   steer_not_supported: '此会话暂不支持立即补充，可以加入队列',
@@ -117,15 +118,13 @@ const OSMAT_EXTRA_REMOTE_ERROR_MAP: Readonly<Record<string, string>> = {
 export function formatRemoteErrorCode(code?: string, fallbackMessage?: string): string {
   if (code) {
     const clean = code.trim();
-    const mapped = remoteError(new Error(clean));
-    if (mapped && mapped !== UNKNOWN_REMOTE_ERR) return mapped;
     const extra = OSMAT_EXTRA_REMOTE_ERROR_MAP[clean] ?? OSMAT_EXTRA_REMOTE_ERROR_MAP[clean.toLowerCase()];
     if (extra) return extra;
+    const mapped = remoteError(new Error(clean));
+    if (mapped && mapped !== UNKNOWN_REMOTE_ERR) return mapped;
   }
-  if (fallbackMessage) {
-    const extraFallback = OSMAT_EXTRA_REMOTE_ERROR_MAP[fallbackMessage.trim().toLowerCase()];
-    if (extraFallback) return extraFallback;
-  }
+  const extraFallback = fallbackMessage && OSMAT_EXTRA_REMOTE_ERROR_MAP[fallbackMessage.trim().toLowerCase()];
+  if (extraFallback) return extraFallback;
   return fallbackMessage || code || UNKNOWN_REMOTE_ERR;
 }
 

@@ -3,7 +3,7 @@ import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
-import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { formatRemoteErrorCode, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 
 const id = '01234567-1234-4321-9123-123456789abc';
 const session: RemoteSessionInfo = {
@@ -197,5 +197,106 @@ describe('Codex handoff', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await check;
     expect(writes).toEqual(['release_control']);
+  });
+
+  it('maps host_generation_mismatch to the same localized restart message as stale_host_generation', () => {
+    expect(formatRemoteErrorCode('host_generation_mismatch')).toBe(formatRemoteErrorCode('stale_host_generation'));
+    expect(formatRemoteErrorCode('host_generation_mismatch')).toContain('重启');
+  });
+
+  it('matches providerSessionId case-insensitively across preview candidates and receipts', async () => {
+    const upperId = id.toUpperCase();
+    const upperSession: RemoteSessionInfo = { ...session, providerSessionId: upperId };
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/sessions')) {
+        return Response.json({
+          runners: [{ runner_id: 'pc', online: true, hello: {
+            host_generation: 'g', discovery: { candidates: [{
+              provider_session_id: id, provider: 'codex', desktop_active: false, execution_state: 'idle',
+            }] },
+          } }],
+          sessions: [{ runner_id: 'pc', provider: 'codex', online: true,
+            binding: { ...binding, provider_session_id: upperId, execution_state: 'unknown', control_connected: false } }],
+        });
+      }
+      const { client_cmd_id } = JSON.parse(String(options.body));
+      return Response.json({ receipt: { client_cmd_id, status: 'accepted', result: { binding: { ...binding, provider_session_id: id } } } });
+    });
+    await expect(takeOverIdleCodex(upperSession, new AbortController().signal, vi.fn())).resolves.toMatchObject({
+      hubSessionId: 'hub', controlConnected: true,
+    });
+  });
+
+  it('keeps waiting phase active during HTTP 202 retries after native_writer_busy', async () => {
+    vi.useFakeTimers();
+    const progress = vi.fn();
+    let attempts = 0;
+    let lastCommand: Record<string, unknown> | null = null;
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/sessions')) return snapshot();
+      if (options.method === 'POST') {
+        attempts += 1;
+        lastCommand = JSON.parse(String(options.body));
+        if (attempts === 1) return Response.json({ error: 'native_writer_busy' }, { status: 409 });
+        return Response.json({ status: 'queued', client_cmd_id: lastCommand?.client_cmd_id }, { status: 202 });
+      }
+      return Response.json({
+        commands: [{ command: lastCommand, receipt: { status: 'accepted', result: { binding } } }],
+      });
+    });
+    const pending = takeOverIdleCodex(session, new AbortController().signal, progress);
+    await vi.advanceTimersByTimeAsync(5_800);
+    await expect(pending).resolves.toMatchObject({ controlConnected: true });
+    expect(progress.mock.calls.flat()).toEqual(['acquiring', 'waiting']);
+  });
+
+  it('converts non-abort polling rejections to localized Chinese errors while rethrowing AbortError', async () => {
+    vi.useFakeTimers();
+    // 1. Snapshot fetch rejection in takeOverIdleCodex
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
+    await expect(takeOverIdleCodex(session, new AbortController().signal, vi.fn())).rejects.toThrow(/无法获取工作站状态/);
+
+    // 2. Hello fetch rejection in takeOverIdleCodex
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        runners: [{ runner_id: 'pc', online: true, hello: { host_generation: 'g' } }],
+        sessions: [{ runner_id: 'pc', provider: 'codex', online: true, binding: { ...binding, control_connected: false } }],
+      }))
+      .mockRejectedValueOnce(new TypeError('network down')));
+    await expect(takeOverIdleCodex(session, new AbortController().signal, vi.fn())).rejects.toThrow(/无法获取工作站状态/);
+
+    // 3. Queued 202 poll rejection in controlCommand
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
+      if (url.endsWith('/sessions')) return snapshot();
+      if (options.method === 'POST') {
+        const { client_cmd_id } = JSON.parse(String(options.body));
+        return Response.json({ status: 'queued', client_cmd_id }, { status: 202 });
+      }
+      throw new TypeError('socket closed');
+    }));
+    const queuedPoll = expect(takeOverIdleCodex(session, new AbortController().signal, vi.fn())).rejects.toThrow(/接管结果尚未确认/);
+    await vi.advanceTimersByTimeAsync(800);
+    await queuedPoll;
+
+    // 4. Settling poll rejection in releaseSessionControl
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, options: RequestInit) => {
+      if (options.method === 'POST') {
+        const { client_cmd_id } = JSON.parse(String(options.body));
+        return Response.json({
+          receipt: { client_cmd_id, status: 'accepted', result: { binding: { ...binding, control_connected: false, execution_state: 'releasing_control' } } },
+        });
+      }
+      throw new TypeError('connection reset');
+    }));
+    const releasePoll = expect(releaseSessionControl({ ...session, controlConnected: true }, new AbortController().signal, vi.fn()))
+      .rejects.toThrow(/尚未确认释放结果/);
+    await vi.advanceTimersByTimeAsync(1_500);
+    await releasePoll;
+
+    // 5. AbortError must be rethrown immediately
+    const abortCtrl = new AbortController();
+    const abortErr = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(abortErr));
+    await expect(takeOverIdleCodex(session, abortCtrl.signal, vi.fn())).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

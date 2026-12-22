@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 对齐本机直连控制权移交协议与轮询异常处理：`local-runner-direct.ts` 将 `host_generation_mismatch` 与 `stale_host_generation` 统一映射为 HTTP 409，对 `indeterminate` 回执返回 HTTP 200 并保留回执体与清理快照缓存，且在 `fetchLocalSessionDetailFallback` 轮询期间跳过 2 秒轻量快照缓存以实时观测 `releasing_control` 收敛；`agenthubRemoteFold.ts` 将 `host_generation_mismatch` 映射为与 `stale_host_generation` 一致的中文重启提示；`codexTakeover.ts` 改为不区分大小写匹配 `providerSessionId`，在 `native_writer_busy` 后的 HTTP 202 重试期间保持 `waiting` 阶段不被 `queued` 覆盖，并捕获非取消的轮询异常转为中文状态提示（同时立即透传 `AbortError`）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

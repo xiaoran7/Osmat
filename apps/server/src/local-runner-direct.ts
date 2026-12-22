@@ -269,10 +269,12 @@ export class LocalOsmatRunnerDirectClient {
     return null;
   }
 
-  private async fetchLocalSnapshotLight(): Promise<LocalRunnerLightSnapshot | null> {
-    const cached = this.getFreshCachedLight(Date.now());
-    if (cached) return cached;
-    if (this.inFlightLightSnap) return this.inFlightLightSnap;
+  private async fetchLocalSnapshotLight(bypassCache = false): Promise<LocalRunnerLightSnapshot | null> {
+    if (!bypassCache) {
+      const cached = this.getFreshCachedLight(Date.now());
+      if (cached) return cached;
+      if (this.inFlightLightSnap) return this.inFlightLightSnap;
+    }
     const gen = this.snapGeneration;
     const run = (async (): Promise<LocalRunnerLightSnapshot | null> => {
       const status = await this.getVerifiedLocalRunnerStatus();
@@ -296,7 +298,7 @@ export class LocalOsmatRunnerDirectClient {
       if (gen === this.snapGeneration) this.cachedLightSnap = { at: Date.now(), snap };
       return snap;
     })().finally(() => { if (this.inFlightLightSnap === run) this.inFlightLightSnap = null; });
-    this.inFlightLightSnap = run;
+    if (!bypassCache) this.inFlightLightSnap = run;
     return run;
   }
 
@@ -408,7 +410,7 @@ export class LocalOsmatRunnerDirectClient {
       const code = typeof errObj?.code === 'string' ? errObj.code : 'local_runner_error';
       return {
         handled: true,
-        status: code === 'stale_host_generation' ? 409 : 400,
+        status: code === 'stale_host_generation' || code === 'host_generation_mismatch' ? 409 : 400,
         body: { ok: false, local_direct: true, error: code, message: code },
       };
     }
@@ -422,7 +424,7 @@ export class LocalOsmatRunnerDirectClient {
         body: { ok: false, local_direct: true, error: 'command_outcome_unknown', message: '工作站回执未收到，正在核对会话' },
       };
     }
-    if (receipt.status === 'accepted') {
+    if (receipt.status === 'accepted' || receipt.status === 'indeterminate') {
       this.snapGeneration += 1;
       this.cachedLightSnap = null;
       this.cachedLiveSnap = null;
@@ -430,7 +432,7 @@ export class LocalOsmatRunnerDirectClient {
         handled: true,
         status: 200,
         body: {
-          ok: true,
+          ok: receipt.status === 'accepted',
           local_direct: true,
           runner_id: localId,
           hub_session_id: typeof receipt.hub_session_id === 'string' ? receipt.hub_session_id : cmdPayload.hub_session_id,
@@ -441,7 +443,7 @@ export class LocalOsmatRunnerDirectClient {
     const code = typeof receipt.code === 'string' ? receipt.code : 'command_rejected';
     return {
       handled: true,
-      status: code === 'stale_host_generation' ? 409 : 400,
+      status: code === 'stale_host_generation' || code === 'host_generation_mismatch' ? 409 : 400,
       body: {
         ok: false,
         local_direct: true,
@@ -761,7 +763,7 @@ export class LocalOsmatRunnerDirectClient {
     if (!(await this.matchesLocalRunnerId(runnerId))) {
       return { handled: false, status: 404, body: {} };
     }
-    const light = await this.fetchLocalSnapshotLight();
+    const light = await this.fetchLocalSnapshotLight(true);
     if (!light) return { handled: false, status: 503, body: {} };
     const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
     if (!binding) return { handled: false, status: 404, body: {} };
