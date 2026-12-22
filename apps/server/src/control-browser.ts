@@ -1,12 +1,27 @@
 import { execFileSync } from 'node:child_process';
+import { lookup as defaultDnsLookup } from 'node:dns/promises';
 import { statSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { BrowserContext, Page } from 'playwright-core';
+import type { BrowserContext, Page, Route } from 'playwright-core';
+import { type DnsLookupAllFn, validateSafePublicUrl, verifyResolvedDnsIsPublic } from './ssrf-fetch.js';
 
 // Only available inside page.evaluate. The Hub compiles against Node without lib.dom.
 declare const window: { scrollY: number; scrollBy(options: { top: number; behavior: 'instant' }): void };
+
+const VALID_ACTIONS = new Set([
+  'open', 'tabs', 'navigate', 'snapshot', 'scroll', 'screenshot', 'click', 'fill', 'press', 'close',
+]);
+const MAX_REDIRECT_HOPS = 10;
+
+export interface ControlBrowserOptions {
+  /** Explicit opt-in for local development/integration tests targeting loopback only. Never enabled by default. */
+  allowLoopback?: boolean;
+  /** Optional DNS lookup override for deterministic testing. */
+  dnsLookup?: DnsLookupAllFn;
+}
 
 export const browserTool = {
   name: 'browser',
@@ -90,12 +105,70 @@ function fillText(text: unknown, points: unknown): string {
   }).join('');
 }
 
-function pageUrl(value: unknown) {
-  const url = typeof value === 'string' ? URL.parse(value) : null;
+function isLoopbackIp(rawAddr: string): boolean {
+  const addr = rawAddr.toLowerCase().split('%')[0]!;
+  const ver = isIP(addr);
+  if (ver === 4) return addr.startsWith('127.');
+  if (ver !== 6) return false;
+  if (addr === '::1' || /^0+(?::0+)*:0*1$/.test(addr)) return true;
+  const v4Mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(addr);
+  if (v4Mapped) return isIP(v4Mapped[1]!) === 4 && v4Mapped[1]!.startsWith('127.');
+  const v4HexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(addr);
+  if (v4HexMapped) return ((Number.parseInt(v4HexMapped[1]!, 16) >> 8) & 0xff) === 127;
+  return false;
+}
+
+function isExpectedCloseError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /closed|destroyed|disconnected|epipe|econnreset/i.test(message);
+}
+
+async function validateBrowserUrl(
+  value: unknown,
+  options: { allowLoopback: boolean; dnsLookup?: DnsLookupAllFn },
+): Promise<string> {
+  const url = typeof value === 'string' ? URL.parse(value.trim()) : null;
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new Error('请提供不含登录凭据的 HTTP 或 HTTPS 地址。');
   }
+  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  const publicCheck = validateSafePublicUrl(url.href);
+  if (!publicCheck.ok) {
+    if (options.allowLoopback && (isLoopbackIp(host) || host === 'localhost')) {
+      if (host === 'localhost') {
+        let records: Array<{ address: string; family: number }>;
+        try {
+          records = options.dnsLookup
+            ? await options.dnsLookup(host)
+            : await defaultDnsLookup(host, { all: true, verbatim: true });
+        } catch (err) {
+          throw new Error(`SSRF_BLOCKED: DNS lookup failed for "${host}": ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (records.length === 0 || records.some(rec => !isLoopbackIp(rec.address))) {
+          throw new Error(`SSRF_BLOCKED: "${host}" resolved to a non-loopback address.`);
+        }
+      }
+      return url.href;
+    }
+    throw new Error(`SSRF_BLOCKED: ${publicCheck.error}`);
+  }
+  const dnsCheck = await verifyResolvedDnsIsPublic(publicCheck.parsed, options.dnsLookup);
+  if (!dnsCheck.ok) {
+    throw new Error(`SSRF_BLOCKED: ${dnsCheck.error}`);
+  }
   return url.href;
+}
+
+function routeMainPage(route: Route): Page | undefined {
+  try {
+    const req = route.request();
+    if (!req.isNavigationRequest()) return undefined;
+    const frame = req.frame();
+    const page = frame.page();
+    return frame === page.mainFrame() ? page : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function removeProfile(dir: string) {
@@ -122,12 +195,20 @@ async function newProfile() {
 
 // The MCP process owns one private context. Tab IDs survive other tabs closing and are never recycled.
 export class ControlBrowser {
+  private readonly allowLoopback: boolean;
+  private readonly dnsLookup?: DnsLookupAllFn;
   private context?: BrowserContext;
   private profile?: string;
   private tabs = new Map<number, Page>();
   private nextId = 1;
   private snapshots = new WeakMap<Page, { id: number; text: string }>();
+  private blockedErrors = new WeakMap<Page, string>();
   private nextSnapshotId = 1;
+
+  constructor(options: ControlBrowserOptions = {}) {
+    this.allowLoopback = options.allowLoopback === true;
+    this.dnsLookup = options.dnsLookup;
+  }
 
   private register(page: Page) {
     const id = this.nextId++;
@@ -136,6 +217,89 @@ export class ControlBrowser {
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame()) this.snapshots.delete(page);
     });
+  }
+
+  async installRouteGuard(context: BrowserContext): Promise<void> {
+    await context.route('**/*', route => this.handleRoute(route));
+  }
+
+  private async handleRoute(route: Route): Promise<void> {
+    const recordBlock = (message: string) => {
+      const page = routeMainPage(route);
+      if (page) this.blockedErrors.set(page, message);
+    };
+    const abortBlocked = async (message: string, code: 'blockedbyclient' | 'failed' = 'blockedbyclient') => {
+      recordBlock(message);
+      await route.abort(code).catch(() => undefined);
+    };
+    try {
+      const rawUrl = route.request().url();
+      if (rawUrl === 'about:blank' || rawUrl === 'about:srcdoc') {
+        await route.continue();
+        return;
+      }
+      const parsed = URL.parse(rawUrl);
+      if (!parsed) {
+        await abortBlocked(`SSRF_BLOCKED: Invalid browser request URL "${rawUrl}".`);
+        return;
+      }
+      if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+        await route.continue();
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        await abortBlocked(`SSRF_BLOCKED: Blocked browser request scheme "${parsed.protocol}".`);
+        return;
+      }
+
+      let currentUrl: string;
+      try {
+        currentUrl = await validateBrowserUrl(parsed.href, {
+          allowLoopback: this.allowLoopback,
+          dnsLookup: this.dnsLookup,
+        });
+      } catch (error) {
+        await abortBlocked(error instanceof Error ? error.message : String(error));
+        return;
+      }
+
+      let method = route.request().method();
+      let response = await route.fetch({ maxRedirects: 0 });
+      for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
+        const status = response.status();
+        const location = response.headers()['location'];
+        if (status < 300 || status >= 400 || !location) break;
+        const nextParsed = URL.parse(location, currentUrl);
+        await response.dispose().catch(() => undefined);
+        if (!nextParsed) {
+          await abortBlocked(`SSRF_BLOCKED: Invalid redirect target "${location}".`);
+          return;
+        }
+        try {
+          currentUrl = await validateBrowserUrl(nextParsed.href, {
+            allowLoopback: this.allowLoopback,
+            dnsLookup: this.dnsLookup,
+          });
+        } catch (error) {
+          await abortBlocked(error instanceof Error ? error.message : String(error));
+          return;
+        }
+        if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
+          method = 'GET';
+        }
+        response = await route.fetch({ url: currentUrl, method, maxRedirects: 0 });
+      }
+
+      if (response.status() >= 300 && response.status() < 400 && response.headers()['location']) {
+        await response.dispose().catch(() => undefined);
+        await abortBlocked('SSRF_BLOCKED: Too many redirects.', 'failed');
+        return;
+      }
+      await route.fulfill({ response });
+    } catch (error) {
+      if (isExpectedCloseError(error)) return;
+      await route.abort('failed').catch(() => undefined);
+    }
   }
 
   private async connect() {
@@ -160,6 +324,7 @@ export class ControlBrowser {
       });
       context.setDefaultTimeout(5_000);
       context.setDefaultNavigationTimeout(15_000);
+      await this.installRouteGuard(context);
       this.profile = dir;
       this.context = context;
       context.on('page', page => this.register(page));
@@ -173,7 +338,9 @@ export class ControlBrowser {
 
   async probe() {
     // A stalled cold start must not hold the tab session open when the status request times out.
-    const owner = this.context?.browser()?.isConnected() ? this : new ControlBrowser();
+    const owner = this.context?.browser()?.isConnected()
+      ? this
+      : new ControlBrowser({ allowLoopback: this.allowLoopback, dnsLookup: this.dnsLookup });
     try {
       const context = await owner.connect();
       const page = await context.newPage();
@@ -200,7 +367,10 @@ export class ControlBrowser {
     this.profile = undefined;
     this.tabs.clear();
     try {
+      await context?.unrouteAll?.({ behavior: 'ignoreErrors' }).catch(() => undefined);
       await context?.close();
+    } catch (error) {
+      if (!isExpectedCloseError(error)) throw error;
     } finally {
       if (profile) await removeProfile(profile);
     }
@@ -208,10 +378,33 @@ export class ControlBrowser {
 
   async run(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const { action, ref, text } = input;
+    if (typeof action !== 'string' || !VALID_ACTIONS.has(action)) {
+      throw new Error('未知的浏览器操作。');
+    }
     if (input.codePoints !== undefined && action !== 'fill') throw new Error('codePoints 仅适用于 fill。');
     const value = action === 'fill' ? fillText(text, input.codePoints) : undefined;
+    const url = action === 'open' || action === 'navigate'
+      ? await validateBrowserUrl(input.url, { allowLoopback: this.allowLoopback, dnsLookup: this.dnsLookup })
+      : undefined;
+
+    if (action === 'scroll' && ref === undefined) {
+      if (typeof input.deltaY !== 'number' || !Number.isSafeInteger(input.deltaY) || !input.deltaY) {
+        throw new Error('scroll 需要 ref 或非零整数 deltaY。');
+      }
+    } else if (action === 'click' || action === 'fill' || action === 'press' || action === 'scroll') {
+      if (typeof ref !== 'string' || !/^(f\d+)?e\d+$/.test(ref)) {
+        throw new Error('请提供最近一次快照中的 ref。');
+      }
+      if (action === 'press' && (typeof text !== 'string' || !text)) {
+        throw new Error('请提供按键名称 text。');
+      }
+    }
+    const offset = action === 'snapshot' && input.offset !== undefined ? input.offset : 0;
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error('Invalid snapshot offset.');
+    }
+
     let exactMatch: boolean | undefined;
-    const url = action === 'open' || action === 'navigate' ? pageUrl(input.url) : undefined;
     if (action === 'tabs' || action === 'open') await this.connect();
     if (!this.context?.browser()?.isConnected()) throw new Error('BROWSER_DISCONNECTED: 请用 open 重新连接。');
     if (action === 'tabs') {
@@ -238,15 +431,20 @@ export class ControlBrowser {
     }
     if (action !== 'snapshot' && action !== 'screenshot') this.snapshots.delete(page);
     if (url) {
-      await page.goto(url, { waitUntil: 'domcontentloaded' });
-    } else if (action === 'scroll' && ref === undefined) {
-      if (typeof input.deltaY !== 'number' || !Number.isSafeInteger(input.deltaY) || !input.deltaY) {
-        throw new Error('scroll 需要 ref 或非零整数 deltaY。');
+      this.blockedErrors.delete(page);
+      try {
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+      } catch (error) {
+        const blocked = this.blockedErrors.get(page);
+        if (blocked) throw new Error(blocked);
+        throw error;
+      } finally {
+        this.blockedErrors.delete(page);
       }
-      await page.evaluate(delta => window.scrollBy({ top: delta, behavior: 'instant' }), input.deltaY);
+    } else if (action === 'scroll' && ref === undefined) {
+      await page.evaluate(delta => window.scrollBy({ top: delta, behavior: 'instant' }), input.deltaY as number);
     } else if (action === 'click' || action === 'fill' || action === 'press' || action === 'scroll') {
-      if (typeof ref !== 'string' || !/^(f\d+)?e\d+$/.test(ref)) throw new Error('请提供最近一次快照中的 ref。');
-      const target = page.getByRef(ref);
+      const target = page.getByRef(ref as string);
       if (action === 'scroll') await target.scrollIntoViewIfNeeded();
       else if (action === 'click') await target.click();
       else if (value !== undefined) {
@@ -255,17 +453,14 @@ export class ControlBrowser {
           const actual = await target.evaluate(element => 'value' in element ? element.value : element.textContent);
           exactMatch = actual === value;
         }
-      } else if (typeof text === 'string' && text) await target.press(text);
-      else throw new Error('请提供按键名称 text。');
+      } else {
+        await target.press(text as string);
+      }
     } else if (action === 'screenshot') {
       const image = await page.screenshot({ type: 'png' });
       return { ok: true, tabId, screenshotPngBase64: image.toString('base64') };
-    } else if (action !== 'snapshot') {
-      throw new Error('未知的浏览器操作。');
     }
     if (page.isClosed()) return { ok: true, tabId, closed: true };
-    const offset = action === 'snapshot' && input.offset !== undefined ? input.offset : 0;
-    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid snapshot offset.');
     let record = this.snapshots.get(page);
     if (!offset) {
       record = { id: this.nextSnapshotId++, text: await page.ariaSnapshot({ mode: 'ai' }) };

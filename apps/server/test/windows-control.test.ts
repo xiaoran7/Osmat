@@ -113,7 +113,7 @@ it.runIf(process.platform === 'win32' && findControlBrowser())(
       }
       response.end('<input aria-label="姓名"><button onclick="this.textContent=this.previousSibling.value">确认</button>');
     });
-    const browser = new ControlBrowser();
+    const browser = new ControlBrowser({ allowLoopback: true });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     try {
