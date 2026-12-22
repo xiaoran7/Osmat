@@ -48,7 +48,7 @@ import { cloneDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
-export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
+export { estimateTranscriptTokens } from './agent-loop-helpers.js';
 
 /**
  * Osmat Multi-Turn Adaptive Agent Loop (`pi-sovereign` / `omo-guarded` / `omo-dag`).

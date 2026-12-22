@@ -33,6 +33,7 @@ internal object OnDeviceAgentHelpers {
     private const val MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
     const val MAX_SINGLE_IMAGE_B64_CHARS = 7 * 1024 * 1024
     private const val FOLD_TOOL_RESULT_CHAR_THRESHOLD = 240
+    private const val OVERFLOW_TAIL_TRUNCATE_CHAR_THRESHOLD = 420
     private const val CHECKPOINT_HEADER = "[Context Checkpoint Summary]\n"
     private val WHITESPACE_RE = Regex("\\s+")
     private val GENERIC_CALL_ID_RE = Regex("^(?:call|toolu|fc|gemini_call|c)[_-]?\\d+$", RegexOption.IGNORE_CASE)
@@ -272,6 +273,12 @@ internal object OnDeviceAgentHelpers {
     fun isContextOverflowError(statusCode: Int, errorMessage: String?): Boolean =
         statusCode == 413 || (!errorMessage.isNullOrBlank() && CONTEXT_OVERFLOW_RE.containsMatchIn(errorMessage))
 
+    private fun formatBoundedExcerpt(content: String, headChars: Int, tailChars: Int, label: String): String {
+        val marker = "\n...[truncated by $label: ${content.length} chars]...\n"
+        if (content.length <= headChars + tailChars + marker.length) return content
+        return "${content.take(headChars)}$marker${content.takeLast(tailChars)}"
+    }
+
     fun compactConversation(
         systemPrompt: String,
         messages: MutableList<PhoneDirectWireClient.AgentMessage>,
@@ -282,18 +289,26 @@ internal object OnDeviceAgentHelpers {
         onlyIfSmaller: Boolean = false,
         protocol: PhoneDirectWireClient.WireProtocol? = null,
         context: SecureConfigStore.StoredContext? = null,
+        overflowRecovery: Boolean = false,
     ): CompactionOutcome {
         val tokensBefore = estimateConversationTokens(systemPrompt, messages, protocol)
         val previous = (messages.firstOrNull() as? PhoneDirectWireClient.AgentMessage.User)?.checkpointSummary
         val history = if (previous == null) messages else messages.drop(1)
         val users = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.User }
         val assistants = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.Assistant }
+        val firstAssistant = assistants.firstOrNull()
         val latest = assistants.lastOrNull()
         val lastBatch = latest?.let { history[it] as PhoneDirectWireClient.AgentMessage.Assistant }
-        val requestedCut = if (aggressive) users.getOrNull(users.size - preserveRecentTurns) ?: 0 else 0
+        val userCut = if (users.size > 1) users.getOrNull(users.size - preserveRecentTurns)?.takeIf { it > 0 } else null
+        val assistantCut = if (users.size <= 1 || users.size < preserveRecentTurns) {
+            assistants.getOrNull(assistants.size - preserveRecentTurns)?.takeIf { firstAssistant != null && it > firstAssistant }
+        } else null
+        val requestedCut = if (aggressive) (userCut ?: assistantCut ?: 0) else 0
         // A steer can follow tool results that have not reached the model yet.
         val cut = if (latest != null && latest < requestedCut && !lastBatch?.toolCalls.isNullOrEmpty()) {
-            users.lastOrNull { it < latest } ?: 0
+            users.lastOrNull { it < latest }
+                ?: latest.takeIf { firstAssistant != null && it > firstAssistant }
+                ?: 0
         } else requestedCut
         val summary = if (replay) focus else buildString {
             previous?.takeLast(1200)?.let { appendLine(it) }
@@ -308,27 +323,68 @@ internal object OnDeviceAgentHelpers {
         }.trim()
         val protectedStart = assistants.getOrNull(assistants.size - preserveRecentTurns) ?: 0
         val projected = ArrayList<PhoneDirectWireClient.AgentMessage>()
-        if (summary.isNotBlank()) {
+        val needsLeadingUser = history.getOrNull(cut) is PhoneDirectWireClient.AgentMessage.Assistant
+        val effectiveSummary = summary.ifBlank { if (needsLeadingUser) "Earlier turns compacted." else "" }
+        if (effectiveSummary.isNotBlank()) {
             val content = buildString {
                 append(CHECKPOINT_HEADER)
                 context?.initialRequest?.takeIf { it.isNotBlank() }?.let { appendLine("Initial request: $it") }
                 context?.pcSessions?.forEach { appendLine("pc_control read_session: $it") }
-                append(summary)
+                append(effectiveSummary)
             }
-            projected.add(PhoneDirectWireClient.AgentMessage.User(content, checkpointSummary = summary))
+            projected.add(PhoneDirectWireClient.AgentMessage.User(content, checkpointSummary = effectiveSummary))
         }
+        val projectedOffset = projected.size
+        // Tier 1: fold older non-error tool outputs, and under overflow-recovery also fold oversized older error outputs.
         for (i in cut until history.size) {
             val msg = history[i]
             if (i < protectedStart && msg is PhoneDirectWireClient.AgentMessage.ToolResult &&
-                !msg.isError && (msg.content.length > FOLD_TOOL_RESULT_CHAR_THRESHOLD || msg.images.isNotEmpty())) {
-                projected.add(msg.copy(content = "[Folded ${msg.toolName}, ${msg.content.length} chars]", images = emptyList()))
-            } else projected.add(msg)
+                (msg.content.length > FOLD_TOOL_RESULT_CHAR_THRESHOLD || msg.images.isNotEmpty())) {
+                if (!msg.isError) {
+                    projected.add(msg.copy(content = "[Folded ${msg.toolName}, ${msg.content.length} chars]", images = emptyList()))
+                } else if (overflowRecovery) {
+                    val excerpt = if (msg.content.length > FOLD_TOOL_RESULT_CHAR_THRESHOLD) {
+                        formatBoundedExcerpt(msg.content, 80, 80, "overflow-recovery")
+                    } else {
+                        "${msg.content}\n[image omitted by overflow-recovery]"
+                    }
+                    projected.add(msg.copy(content = excerpt, images = emptyList()))
+                } else {
+                    projected.add(msg)
+                }
+            } else {
+                projected.add(msg)
+            }
         }
-        val tokensAfter = estimateConversationTokens(systemPrompt, projected, protocol)
-        if (onlyIfSmaller && tokensAfter >= tokensBefore) return CompactionOutcome(false, tokensBefore, tokensBefore, summary)
+        var tokensAfter = estimateConversationTokens(systemPrompt, projected, protocol)
+        // Tier 2: under overflow-recovery only, if tokens still did not shrink, bound oversized tool results in the protected tail.
+        if (overflowRecovery && tokensAfter >= tokensBefore) {
+            val tailStart = (projectedOffset + (protectedStart - cut).coerceAtLeast(0)).coerceAtMost(projected.size)
+            fun truncateTail(threshold: Int, head: Int, tail: Int) {
+                var changed = false
+                for (idx in tailStart until projected.size) {
+                    val msg = projected[idx]
+                    if (msg !is PhoneDirectWireClient.AgentMessage.ToolResult) continue
+                    if (msg.images.isEmpty() && msg.content.length <= threshold) continue
+                    val excerpt = if (msg.content.length > threshold) {
+                        formatBoundedExcerpt(msg.content, head, tail, "overflow-recovery")
+                    } else {
+                        "${msg.content}\n[image omitted by overflow-recovery]"
+                    }
+                    projected[idx] = msg.copy(content = excerpt, images = emptyList())
+                    changed = true
+                }
+                if (changed) tokensAfter = estimateConversationTokens(systemPrompt, projected, protocol)
+            }
+            truncateTail(OVERFLOW_TAIL_TRUNCATE_CHAR_THRESHOLD, 160, 160)
+            if (tokensAfter >= tokensBefore) {
+                truncateTail(140, 48, 48)
+            }
+        }
+        if (onlyIfSmaller && tokensAfter >= tokensBefore) return CompactionOutcome(false, tokensBefore, tokensBefore, effectiveSummary)
         messages.clear()
         messages.addAll(projected)
-        return CompactionOutcome(true, tokensBefore, tokensAfter, summary)
+        return CompactionOutcome(true, tokensBefore, tokensAfter, effectiveSummary)
     }
 
     fun evaluateToolApproval(

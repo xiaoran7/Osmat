@@ -6,7 +6,6 @@ import type { HarnessDecision, ModelDescriptor, WireTurnRequest, WireTurnResult 
 import {
   resolvePermissionPolicy,
   runAdaptiveAgentLoop,
-  runCompressionCommitFence,
 } from '@osmat/harness';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
@@ -290,22 +289,6 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     } finally {
       await mgr.stopAll();
     }
-
-    // Verify aggressive compaction truly prunes earlier turns in active messages[]
-    const msgs = Array.from({ length: 10 }, (_, i) => ({
-      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
-      content: `Turn ${i}: ${'x'.repeat(500)}`,
-    }));
-    const fence = runCompressionCommitFence({
-      systemBlocks: ['sys'],
-      messages: msgs,
-      summary: 'Keep final auth design',
-      preserveRecentMessages: 2,
-      aggressive: true,
-    });
-    expect(fence.committed).toBe(true);
-    expect(msgs.length).toBeLessThan(8);
-    expect(fence.tokensAfter).toBeLessThan(fence.tokensBefore);
 
     // Verify DesktopNativeBridge passes scroll-point & drag-point arguments to driver
     const seenArgs: string[][] = [];

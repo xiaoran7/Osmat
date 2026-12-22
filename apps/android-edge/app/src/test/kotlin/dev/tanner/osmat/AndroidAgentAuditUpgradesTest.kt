@@ -388,4 +388,145 @@ data: [DONE]
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun singleUserCompactionCutsAtAssistantBoundariesAndPreservesSignatures() {
+        val messages = mutableListOf<PhoneDirectWireClient.AgentMessage>(
+            PhoneDirectWireClient.AgentMessage.User("Investigate failing Android build"),
+            PhoneDirectWireClient.AgentMessage.Assistant(
+                content = "Step 1",
+                toolCalls = listOf(PhoneDirectWireClient.AgentToolCall("c1", "exec_shell", "{}", JsonObject(emptyMap()), thoughtSignature = "sig-1")),
+                thinkingBlocks = listOf(PhoneDirectWireClient.AgentThinkingBlock("t1", "anth-sig-1")),
+            ),
+            PhoneDirectWireClient.AgentMessage.ToolResult("c1", "E".repeat(1200), isError = true, toolName = "exec_shell"),
+            PhoneDirectWireClient.AgentMessage.Assistant(
+                content = "Step 2",
+                toolCalls = listOf(PhoneDirectWireClient.AgentToolCall("c2", "exec_shell", "{}", JsonObject(emptyMap()), thoughtSignature = "sig-2")),
+                thinkingBlocks = listOf(PhoneDirectWireClient.AgentThinkingBlock("t2", "anth-sig-2")),
+            ),
+            PhoneDirectWireClient.AgentMessage.ToolResult("c2", "F".repeat(1200), isError = true, toolName = "exec_shell"),
+            PhoneDirectWireClient.AgentMessage.Assistant(
+                content = "Step 3",
+                toolCalls = listOf(PhoneDirectWireClient.AgentToolCall("c3", "exec_shell", "{}", JsonObject(emptyMap()), thoughtSignature = "sig-3")),
+                thinkingBlocks = listOf(PhoneDirectWireClient.AgentThinkingBlock("t3", "anth-sig-3")),
+            ),
+            PhoneDirectWireClient.AgentMessage.ToolResult("c3", "ok-latest", isError = false, toolName = "exec_shell"),
+        )
+        val outcome = OnDeviceAgentHelpers.compactConversation(
+            systemPrompt = "sys",
+            messages = messages,
+            preserveRecentTurns = 1,
+            aggressive = true,
+            focus = "Earlier context",
+            onlyIfSmaller = true,
+            protocol = PhoneDirectWireClient.WireProtocol.GEMINI,
+            context = SecureConfigStore.StoredContext(initialRequest = "Investigate failing Android build"),
+        )
+        assertTrue(outcome.compacted)
+        assertTrue(outcome.tokensAfter < outcome.tokensBefore)
+        assertTrue(messages.first() is PhoneDirectWireClient.AgentMessage.User)
+        assertTrue((messages.first() as PhoneDirectWireClient.AgentMessage.User).content.contains("[Context Checkpoint Summary]"))
+        val keptAssistant = messages[1] as PhoneDirectWireClient.AgentMessage.Assistant
+        assertEquals("sig-3", keptAssistant.toolCalls.single().thoughtSignature)
+        assertEquals("anth-sig-3", keptAssistant.thinkingBlocks.single().signature)
+        val keptResult = messages[2] as PhoneDirectWireClient.AgentMessage.ToolResult
+        assertEquals("c3", keptResult.toolCallId)
+        assertEquals(3, messages.size)
+    }
+
+    @Test
+    fun singleUserOverflowRecoveryHandlesFailingOutputsAndOversizedRecentOutput() = runBlocking {
+        val (store, dir) = newStore()
+        try {
+            store.saveGatewayConfig(apiBaseUrl = "https://api.example.test/v1", apiKey = "sk-test", defaultModel = "gpt-5.4")
+            // Scenario B on Android: 1 oversized recent tool output hits context_length_exceeded and recovers via Tier 2
+            var step = 0
+            val seenMessages = mutableListOf<List<PhoneDirectWireClient.AgentMessage>>()
+            val ws = File(dir, "ws").apply { mkdirs() }
+            val hugeFile = File(ws, "huge.txt").apply { writeText("HEAD_ANDROID_${"A".repeat(8000)}_TAIL_ANDROID") }
+            val wireWithRead = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(request: AgentWireRequest, onThinkingDelta: (String) -> Unit, onTextDelta: (String) -> Unit): AgentWireOutcome {
+                    seenMessages.add(request.messages)
+                    return when (++step) {
+                        1 -> AgentWireOutcome(
+                            ok = true, statusCode = 200, protocol = request.protocol, text = "Read huge file",
+                            toolCalls = listOf(AgentToolCall("big-read", "read_file", """{"path":"${hugeFile.name}"}""", buildJsonObject { put("path", hugeFile.name) })),
+                        )
+                        2 -> AgentWireOutcome(
+                            ok = false, statusCode = 400, protocol = request.protocol,
+                            errorMessage = "context_length_exceeded: prompt is too long",
+                        )
+                        else -> AgentWireOutcome(
+                            ok = true, statusCode = 200, protocol = request.protocol,
+                            text = "Recovered on Android.", toolCalls = emptyList(),
+                        )
+                    }
+                }
+            }
+            val runner = OnDeviceAgentRunner(null, wireWithRead, store, EmbeddedPosixShell(ws), null, null)
+            val events = mutableListOf<String>()
+            val result = runner.runStreaming(
+                OnDeviceAgentRunner.AgentRunParams("r_ovf", "sess_ovf", "Inspect huge file", thresholdPct = 0),
+            ) { ev, _ -> events.add(ev) }
+            assertTrue(result.ok)
+            assertEquals(3, step)
+            assertTrue(events.contains("compaction_done"))
+            assertFalse(events.contains("run_error"))
+            val retried = seenMessages.last()
+            assertTrue(retried.first() is PhoneDirectWireClient.AgentMessage.User)
+            val truncatedTool = retried.filterIsInstance<PhoneDirectWireClient.AgentMessage.ToolResult>().single()
+            assertTrue(truncatedTool.content.contains("HEAD_ANDROID_"))
+            assertTrue(truncatedTool.content.contains("_TAIL_ANDROID"))
+            assertTrue(truncatedTool.content.contains("truncated by overflow-recovery"))
+            assertTrue(truncatedTool.content.length < 1000)
+
+            // Tier 1 older error folding keeps head and tail excerpts under overflowRecovery=true
+            val errMsgs = mutableListOf<PhoneDirectWireClient.AgentMessage>(
+                PhoneDirectWireClient.AgentMessage.User("Fix errors"),
+                PhoneDirectWireClient.AgentMessage.Assistant("Try 1", listOf(PhoneDirectWireClient.AgentToolCall("e1", "exec_shell", "{}", JsonObject(emptyMap())))),
+                PhoneDirectWireClient.AgentMessage.ToolResult("e1", "ERR_START_${"X".repeat(900)}_ERR_END", isError = true, toolName = "exec_shell"),
+                PhoneDirectWireClient.AgentMessage.Assistant("Try 2", listOf(PhoneDirectWireClient.AgentToolCall("e2", "exec_shell", "{}", JsonObject(emptyMap())))),
+                PhoneDirectWireClient.AgentMessage.ToolResult("e2", "short", isError = false, toolName = "exec_shell"),
+            )
+            val tier1 = OnDeviceAgentHelpers.compactConversation(
+                systemPrompt = "sys", messages = errMsgs, preserveRecentTurns = 1,
+                aggressive = false, focus = "Context limit", onlyIfSmaller = true, overflowRecovery = true,
+            )
+            assertTrue(tier1.compacted)
+            assertTrue(tier1.tokensAfter < tier1.tokensBefore)
+            val foldedErr = errMsgs.filterIsInstance<PhoneDirectWireClient.AgentMessage.ToolResult>().first { it.toolCallId == "e1" }
+            assertTrue(foldedErr.content.contains("ERR_START_"))
+            assertTrue(foldedErr.content.contains("_ERR_END"))
+            assertTrue(foldedErr.content.contains("truncated by overflow-recovery"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun singleUserStorageTrimPinsInitialUserPromptAndSkipsOrphanedTools() {
+        val initialUser = StoredSessionMessage("user", "Initial autonomous task", entryId = "u0")
+        val batches = (1..70).flatMap { idx ->
+            listOf(
+                StoredSessionMessage(
+                    role = "assistant", content = "step-$idx", entryId = "a$idx",
+                    toolCalls = listOf(
+                        SecureConfigStore.StoredToolCall("c${idx}_1", "read_file"),
+                        SecureConfigStore.StoredToolCall("c${idx}_2", "read_file"),
+                    ),
+                ),
+                StoredSessionMessage("tool", "res-${idx}-1", entryId = "t${idx}_1", toolCallId = "c${idx}_1", toolName = "read_file"),
+                StoredSessionMessage("tool", "res-${idx}-2", entryId = "t${idx}_2", toolCallId = "c${idx}_2", toolName = "read_file"),
+            )
+        }
+        val trimmed = SessionStoreSupport.trimMessagesAtTurnBoundary(listOf(initialUser) + batches, maxMessages = 160)
+        assertTrue(trimmed.size <= 160)
+        assertEquals("user", trimmed.first().role)
+        assertEquals("Initial autonomous task", trimmed.first().content)
+        assertEquals("assistant", trimmed[1].role)
+        val rehydrated = OnDeviceAgentHelpers.rehydrateConversation(trimmed).messages
+        assertTrue(rehydrated.first() is PhoneDirectWireClient.AgentMessage.User)
+        assertEquals("Initial autonomous task", (rehydrated.first() as PhoneDirectWireClient.AgentMessage.User).content)
+        assertTrue(rehydrated.filterIsInstance<PhoneDirectWireClient.AgentMessage.ToolResult>().none { it.isError })
+    }
 }

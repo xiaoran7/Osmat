@@ -177,7 +177,7 @@ class OnDeviceAgentRunner(
             val snapshot = sessionContext(configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist)
             val result = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, keep, !foldOnly,
                 focus = note, onlyIfSmaller = trigger == "threshold" || trigger == "overflow-recovery",
-                protocol = resolvedProtocol, context = snapshot)
+                protocol = resolvedProtocol, context = snapshot, overflowRecovery = trigger == "overflow-recovery")
             if (result.compacted) {
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                     role = "compaction", content = result.summary, entryId = "${params.runId}_cp${++checkpointNumber}",

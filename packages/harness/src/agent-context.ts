@@ -64,6 +64,15 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
   return notes;
 }
 
+const FOLD_CHAR_THRESHOLD = 240;
+const OVERFLOW_TAIL_CHAR_THRESHOLD = 420;
+
+function formatBoundedExcerpt(content: string, headChars: number, tailChars: number, label: string): string {
+  const marker = `\n...[truncated by ${label}: ${content.length} chars]...\n`;
+  if (content.length <= headChars + tailChars + marker.length) return content;
+  return `${content.slice(0, headChars)}${marker}${content.slice(-tailChars)}`;
+}
+
 // A checkpoint is a view of the active branch. Original tool outputs remain searchable.
 export function prepareCheckpoint(params: {
   request: CheckpointRequest;
@@ -113,22 +122,75 @@ export function prepareCheckpoint(params: {
     }
   }
   if (batches < request.keepRecentTurns) protectedStart = 0;
-  const edits: ContextEditPayload[] = [];
+  const isOverflowRecovery = request.trigger === 'overflow-recovery';
+  const editsById = new Map<string, ContextEditPayload>();
+  const applyFold = (index: number, foldedSummary: string) => {
+    const entry = kept[index]!;
+    editsById.set(entry.id, {
+      targetEntryId: entry.id, action: 'fold', foldedSummary,
+      savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)),
+    });
+    kept[index] = { ...entry, content: foldedSummary, images: undefined };
+  };
+
+  // Tier 1: fold older non-error tool outputs, and under overflow-recovery also fold oversized older error outputs.
   for (let index = 0; index < protectedStart; index++) {
     const entry = kept[index]!;
-    if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
-    if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
-    const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
-    edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
-      savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
-    kept[index] = { ...entry, content: foldedSummary, images: undefined };
+    if (entry.kind !== 'tool_result') continue;
+    const isErr = Boolean(entry.isError || entry.toolStatus === 'failed');
+    const content = entry.content ?? '';
+    const hasImages = Boolean(entry.images?.length);
+    if (!hasImages && content.length <= FOLD_CHAR_THRESHOLD) continue;
+    if (isErr) {
+      if (!isOverflowRecovery) continue;
+      const excerpt = content.length > FOLD_CHAR_THRESHOLD
+        ? formatBoundedExcerpt(content, 80, 80, 'overflow-recovery')
+        : `${content}\n[image omitted by overflow-recovery]`;
+      applyFold(index, excerpt);
+    } else {
+      applyFold(index, `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`);
+    }
   }
+
   const current = kept.findIndex(entry => entry.id === params.currentPromptId);
   if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
-  const projected = messagesFromProjection(kept);
-  projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+  const buildProjected = () => {
+    const list = messagesFromProjection(kept, false);
+    list.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    return list;
+  };
+  let projected = buildProjected();
   const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
-  const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
+  let tokensAfter = estimateTranscriptTokens(system, projected, protocol);
+
+  // Tier 2: under overflow-recovery only, if tokens still did not shrink, bound oversized tool results in the protected tail.
+  if (isOverflowRecovery && tokensAfter >= tokensBefore) {
+    const truncateTail = (threshold: number, head: number, tail: number) => {
+      let changed = false;
+      for (let index = protectedStart; index < kept.length; index++) {
+        const entry = kept[index]!;
+        if (entry.kind !== 'tool_result') continue;
+        const content = entry.content ?? '';
+        const hasImages = Boolean(entry.images?.length);
+        if (!hasImages && content.length <= threshold) continue;
+        const excerpt = content.length > threshold
+          ? formatBoundedExcerpt(content, head, tail, 'overflow-recovery')
+          : `${content}\n[image omitted by overflow-recovery]`;
+        applyFold(index, excerpt);
+        changed = true;
+      }
+      if (changed) {
+        projected = buildProjected();
+        tokensAfter = estimateTranscriptTokens(system, projected, protocol);
+      }
+    };
+    truncateTail(OVERFLOW_TAIL_CHAR_THRESHOLD, 160, 160);
+    if (tokensAfter >= tokensBefore) {
+      truncateTail(140, 48, 48);
+    }
+  }
+
+  const edits = Array.from(editsById.values());
   const compaction: CompactionPayload = {
     trigger: request.trigger, goal: request.goal, constraints: params.constraints,
     done: [details.join('\n')], inProgress: [], keyDecisions: [], nextSteps: request.nextSteps ?? [],

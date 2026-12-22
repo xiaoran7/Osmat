@@ -115,9 +115,7 @@ export type { BuildToolSchemaOptions } from './agent-tools.js';
 export {
   estimateTranscriptTokens,
   runAdaptiveAgentLoop,
-  runCompressionCommitFence,
 } from './agent-loop.js';
-export type { CompressionCommitOutcome } from './agent-loop.js';
 
 export {
   buildIsolatedSubagentHostHandlers,

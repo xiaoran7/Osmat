@@ -22,8 +22,6 @@ import { projectSessionBranch } from './pi-sovereign.js';
  * Author: Tanner
  */
 
-const FOLD_CHAR_THRESHOLD = 240;
-
 const CATASTROPHIC_SHELL_RE =
   /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+\/[sr]|bcdedit|cipher\s+\/w)\b|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:rf|fr)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
 
@@ -43,14 +41,6 @@ const STRICT_APPROVAL_TOOLS = new Set([
   'codemode',
   'desktop_act',
 ]);
-
-export interface CompressionCommitOutcome {
-  committed: boolean;
-  aborted: boolean;
-  tokensBefore: number;
-  tokensAfter: number;
-  stagedMessages: WireConversationMessage[];
-}
 
 export function estimateTranscriptTokens(
   systemBlocks: string[], messages: WireConversationMessage[], protocol?: WireProtocol,
@@ -90,96 +80,6 @@ export function isContextOverflowError(message?: string): boolean {
   return Boolean(message && CONTEXT_OVERFLOW_RE.test(message));
 }
 
-/**
- * Snapshot-safe context compression (`CompressionCommitFence`).
- * Folds verbose `tool_result` messages (optionally preserving the newest `preserveRecentMessages` messages
- * so unread current-turn tool outputs are NEVER destroyed before the LLM sees them).
- */
-export function runCompressionCommitFence(params: {
-  systemBlocks: string[];
-  messages: WireConversationMessage[];
-  summary: string;
-  signal?: AbortSignal;
-  precomputedTokensBefore?: number;
-  preserveRecentMessages?: number;
-  aggressive?: boolean;
-}): CompressionCommitOutcome {
-  const {
-    systemBlocks,
-    messages,
-    summary,
-    signal,
-    precomputedTokensBefore,
-    preserveRecentMessages = 0,
-    aggressive = false,
-  } = params;
-  const tokensBefore = precomputedTokensBefore ?? estimateTranscriptTokens(systemBlocks, messages);
-
-  if (signal?.aborted) {
-    return { committed: false, aborted: true, tokensBefore, tokensAfter: tokensBefore, stagedMessages: messages };
-  }
-
-  const shortSummary = summary.slice(0, 140);
-  const foldedText = `[Folded by context_checkpoint: ${shortSummary}]`;
-  const protectedStart = preserveRecentMessages > 0 ? Math.max(0, messages.length - preserveRecentMessages) : messages.length;
-  let stagedMessages: WireConversationMessage[] = new Array(messages.length);
-
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i]!;
-    if (i < protectedStart && msg.role === 'tool_result' && (msg.content.length > FOLD_CHAR_THRESHOLD || msg.images?.length)) {
-      stagedMessages[i] = {
-        role: 'tool_result',
-        toolCallId: msg.toolCallId,
-        toolName: msg.toolName,
-        content: foldedText,
-        isError: msg.isError,
-      };
-    } else if (aggressive && i > 0 && i < protectedStart && msg.role === 'assistant' && msg.content.length > 600 && !msg.toolCalls?.length) {
-      stagedMessages[i] = { ...msg, content: `${msg.content.slice(0, 320)}\n...[compacted]` };
-    } else {
-      stagedMessages[i] = msg;
-    }
-  }
-
-  // Under aggressive compaction (overflow recovery / manual compact), prune older middle turns
-  // at a clean user boundary so single-run active context actually shrinks without dangling tool_results.
-  if (aggressive && protectedStart >= 5) {
-    let cutAt = -1;
-    const targetCut = Math.max(2, Math.floor(protectedStart * 0.65));
-    for (let i = targetCut; i < protectedStart; i += 1) {
-      if (stagedMessages[i]?.role === 'user') {
-        cutAt = i;
-        break;
-      }
-    }
-    if (cutAt === -1) {
-      for (let i = protectedStart - 1; i >= 2; i -= 1) {
-        if (stagedMessages[i]?.role === 'user') {
-          cutAt = i;
-          break;
-        }
-      }
-    }
-    if (cutAt >= 2) {
-      const prunedCount = cutAt - 1;
-      const headMsg = stagedMessages[0]!;
-      const tail = stagedMessages.slice(cutAt);
-      const summaryBridge: WireConversationMessage = {
-        role: 'user',
-        content: `[Compacted ${prunedCount} earlier messages: ${summary.slice(0, 260)}]`,
-      };
-      stagedMessages =
-        headMsg.role === 'user' && headMsg.content.startsWith('[Compacted ')
-          ? [summaryBridge, ...tail]
-          : [headMsg, summaryBridge, ...tail];
-    }
-  }
-
-  const tokensAfter = estimateTranscriptTokens(systemBlocks, stagedMessages);
-  messages.splice(0, messages.length, ...stagedMessages);
-  return { committed: true, aborted: false, tokensBefore, tokensAfter, stagedMessages };
-}
-
 export function resolveEffectiveLeafId(
   entries?: SessionTreeEntry[],
   activeLeafId?: string | null,
@@ -206,7 +106,10 @@ export function seedPriorMessages(
   return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
 }
 
-export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireConversationMessage[] {
+export function messagesFromProjection(
+  activeEntries: SessionTreeEntry[],
+  ensureLeadingUser = true,
+): WireConversationMessage[] {
   const seeded: WireConversationMessage[] = [];
   let pendingCallIds = new Map<string, string>(); // callId -> toolName
 
@@ -311,7 +214,7 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireC
   }
 
   flushDanglingToolCalls();
-  if (seeded.length > 0 && seeded[0]?.role === 'assistant') {
+  if (ensureLeadingUser && seeded.length > 0 && seeded[0]?.role === 'assistant') {
     seeded.unshift({ role: 'user', content: '[Continued session context]' });
   }
   return seeded;
@@ -538,8 +441,9 @@ export function buildStructuredCompactionSummary(params: {
 }
 
 /**
- * Picks a safe `firstKeptEntryId` snapped to a clean `user` turn boundary, respecting
- * either Pi's `keepRecentTokens` token budget or a minimum number of recent user exchanges.
+ * Picks a safe `firstKeptEntryId` snapped to a clean `user` turn boundary, falling back to
+ * complete `assistant` turn boundaries when fewer than `keepExchanges` clean user entries exist
+ * (e.g. single-user autonomous tool loops), while respecting `keepRecentTokens` or `keepExchanges`.
  */
 export function findFirstKeptEntryId(
   entries: SessionTreeEntry[],
@@ -556,23 +460,60 @@ export function findFirstKeptEntryId(
         })()
       : entries;
   if (scopedEntries.length === 0) return null;
+
+  const entryTokens = (e: SessionTreeEntry): number =>
+    typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0
+      ? e.tokenEstimate
+      : Math.max(12, Math.ceil((e.content?.length ?? 0) / 4));
+
   let keptUsers = 0;
   let accumTokens = 0;
   let lastUserCandidate: string | null = null;
+  let userCutIndex = -1;
 
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
-    accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : Math.max(12, Math.ceil((e.content?.length ?? 0) / 4));
+    accumTokens += entryTokens(e);
     if (e.kind === 'user' && e.title !== 'Live Steer Instruction' && e.title !== 'Owner Approval Note') {
       keptUsers += 1;
       lastUserCandidate = e.id;
       if (keepRecentTokens && keepRecentTokens > 0) {
-        if (accumTokens >= keepRecentTokens) return e.id;
+        if (accumTokens >= keepRecentTokens) {
+          userCutIndex = i;
+          break;
+        }
       } else if (keptUsers >= keepExchanges) {
-        return e.id;
+        userCutIndex = i;
+        break;
       }
     }
   }
+
+  if (userCutIndex > 0) return scopedEntries[userCutIndex]!.id;
+  if (userCutIndex === 0 && keptUsers >= keepExchanges && keptUsers >= 2) {
+    return scopedEntries[0]!.id;
+  }
+
+  // Fallback for single-user or low-user runs: snap to a complete assistant turn boundary
+  // (never splitting an assistant entry from its paired tool_result entries).
+  const firstAssistantIdx = scopedEntries.findIndex((e) => e.kind === 'assistant' && e.toolStatus !== 'failed');
+  if (firstAssistantIdx >= 0) {
+    let keptAssistants = 0;
+    let assistTokens = 0;
+    for (let i = scopedEntries.length - 1; i > firstAssistantIdx; i -= 1) {
+      const e = scopedEntries[i]!;
+      assistTokens += entryTokens(e);
+      if (e.kind === 'assistant' && e.toolStatus !== 'failed') {
+        keptAssistants += 1;
+        if (keepRecentTokens && keepRecentTokens > 0) {
+          if (assistTokens >= keepRecentTokens) return e.id;
+        } else if (keptAssistants >= keepExchanges) {
+          return e.id;
+        }
+      }
+    }
+  }
+
   return lastUserCandidate ?? scopedEntries[0]?.id ?? null;
 }
 

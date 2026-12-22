@@ -27,7 +27,6 @@ import {
   globToRegExp,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
-  runCompressionCommitFence,
   scanSkillContent,
   verifyAndApplyHashlineEdit,
 } from '../src/index.js';
@@ -525,23 +524,6 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     expect(res.pausedForApproval?.code).toBe('CASHIER_HARD_FENCE_BLOCKED');
     expect(res.entries.some((e) => e.kind === 'approval_gate')).toBe(true);
     expect(loopEvents.some((e) => e.type === 'approval_needed')).toBe(true);
-
-    // Verify CompressionCommitFence never mutates live messages when signal is aborted
-    const abortCtrl = new AbortController();
-    abortCtrl.abort();
-    const liveMessages: WireConversationMessage[] = [
-      { role: 'user', content: 'Inspect logs' },
-      { role: 'tool_result', toolCallId: 'x1', toolName: 'exec_shell', content: 'L'.repeat(600), isError: false },
-    ];
-    const fenceOutcome = runCompressionCommitFence({
-      systemBlocks: ['system'],
-      messages: liveMessages,
-      summary: 'Should not commit',
-      signal: abortCtrl.signal,
-    });
-    expect(fenceOutcome.committed).toBe(false);
-    expect(fenceOutcome.aborted).toBe(true);
-    expect(liveMessages[1]?.content).toBe('L'.repeat(600));
   });
 
   it('compiles brace globs, computes exact unified diffs on trailing-LF files, and blocks loopback SSRF in isomorphic web_fetch', async () => {

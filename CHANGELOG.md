@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 桌面端 `@osmat/harness` 与 Android `OnDeviceAgentHelpers`/`OnDeviceAgentRunner` 压缩边界在单用户多轮自治循环下回退至完整 `assistant` 工具批次边界（保持工具调用与结果配对、Gemini `thoughtSignature` 与 Anthropic 签名思考块完整），新增 `overflow-recovery` 两级回退（Tier 1 保留头尾摘要折叠旧错误输出，Tier 2 截断受保护尾部超大工具结果），确保溢出恢复缩减 Token 并执行重试；修复 Android `SessionStoreSupport.trimMessagesAtTurnBoundary` 超过 160 条消息时丢失首条 `user` 提示词的问题，并移除未使用的 `runCompressionCommitFence`。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

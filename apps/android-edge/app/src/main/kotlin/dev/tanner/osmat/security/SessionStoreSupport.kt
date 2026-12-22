@@ -89,12 +89,25 @@ internal object SessionStoreSupport {
         val checkpoint = messages.indexOfLast { it.role == "compaction" }
         var start = messages.size - maxMessages
         // Reserve room for an older checkpoint before choosing a complete recent turn.
-        if (checkpoint in 0 until start) start++
+        if (checkpoint in 0 until start) {
+            start++
+            val user = (start until messages.size).firstOrNull { messages[it].role == "user" }
+            if (user != null && user < messages.lastIndex) start = user
+            else while (start < messages.size && isToolRole(messages[start].role)) start++
+            return listOf(messages[checkpoint]) + messages.drop(start)
+        }
         val user = (start until messages.size).firstOrNull { messages[it].role == "user" }
-        if (user != null && user < messages.lastIndex) start = user
-        else while (start < messages.size && isToolRole(messages[start].role)) start++
-        val tail = messages.drop(start)
-        return if (checkpoint in 0 until start) listOf(messages[checkpoint]) + tail else tail
+        if (user != null && user < messages.lastIndex) {
+            return messages.drop(user)
+        }
+        val initialUser = messages.indexOfFirst { it.role == "user" }
+        if (initialUser in 0 until start) {
+            start++
+            while (start < messages.size && isToolRole(messages[start].role)) start++
+            return listOf(messages[initialUser]) + messages.drop(start)
+        }
+        while (start < messages.size && isToolRole(messages[start].role)) start++
+        return messages.drop(start)
     }
 
     fun appendStructuredMessagesToList(
