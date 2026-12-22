@@ -349,6 +349,12 @@ export function formatAgentHubBannerError(rawError: string, isEn = false): Forma
       detail,
     };
   }
+  if (lower.includes('429') || lower.includes('rate_limit') || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return {
+      summary: isEn ? `${brand} Gateway rate-limited · retrying…` : `${brand} 网关请求过于频繁，正在退避重试`,
+      detail,
+    };
+  }
   if (
     lower.includes('unreachable') ||
     lower.includes('fetch failed') ||

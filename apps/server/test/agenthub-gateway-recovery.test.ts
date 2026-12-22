@@ -152,4 +152,136 @@ describe('AgentHub multi-route reads', () => {
     expect(send).toHaveBeenCalledTimes(4);
     expect(send.mock.calls.every(([url]) => url.startsWith(tailnet))).toBe(true);
   });
+
+  it('serves local sessions immediately when only Osmat runs locally without a configured cloud gateway', async () => {
+    const binding = { hub_session_id: 'local-only-chat', provider_session_id: 'native-local', workspace_path: 'ws' };
+    let cloudCalls = 0;
+    const base = await start(async input => {
+      const url = new URL(String(input));
+      if (url.pathname.startsWith('/v3/remote/')) {
+        cloudCalls += 1;
+        return new Response(null, { status: 500 });
+      }
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-local' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [binding] });
+      return Response.json({});
+    });
+    server!.productStore.updateSettings({ agentHubBaseUrl: '', agentHubToken: '', agentHubCookie: '' });
+    const res = await fetch(base + '/sessions');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({
+      ok: true,
+      local_direct: true,
+      cursor: 0,
+      sessions: [{ hub_session_id: 'local-only-chat' }],
+    });
+    expect(body.gateway_unavailable).toBeUndefined();
+    expect(cloudCalls).toBe(0);
+  });
+
+  it('emits structured gateway auth metadata on cloud 401/403 without rerouting or emitting cursor 0', async () => {
+    const binding = { hub_session_id: 'local-chat', provider_session_id: 'native-1', workspace_path: 'ws' };
+    const cloudRequests: string[] = [];
+    let cloudStatus = 401;
+    const base = await start(async input => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-auth' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [binding] });
+      if (url.pathname === '/v3/remote/sessions') {
+        cloudRequests.push(url.origin);
+        return Response.json(
+          { ok: false, error: cloudStatus === 401 ? 'unauthorized' : 'forbidden', message: 'Token expired' },
+          { status: cloudStatus },
+        );
+      }
+      return Response.json({});
+    });
+
+    const res401 = await fetch(base + '/sessions');
+    expect(res401.status).toBe(200);
+    const body401 = await res401.json();
+    expect(body401).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 401,
+      gateway_error: 'unauthorized',
+      gateway_message: 'Token expired',
+      gateway_auth_error: true,
+      sessions: [{ hub_session_id: 'local-chat' }],
+    });
+    expect(body401.cursor).toBeUndefined();
+
+    cloudStatus = 403;
+    const res403 = await fetch(base + '/sessions');
+    expect(res403.status).toBe(200);
+    const body403 = await res403.json();
+    expect(body403).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 403,
+      gateway_error: 'forbidden',
+      gateway_message: 'Token expired',
+      gateway_auth_error: true,
+      sessions: [{ hub_session_id: 'local-chat' }],
+    });
+    expect(body403.cursor).toBeUndefined();
+    // Auth failures must never reroute/bypass to the secondary gateway endpoint.
+    expect(cloudRequests).toEqual([tailnet, tailnet]);
+  });
+
+  it('emits structured rate-limit metadata on cloud 429 and restores remote cursor on recovery', async () => {
+    const binding = { hub_session_id: 'local-chat', provider_session_id: 'native-2', workspace_path: 'ws' };
+    let rateLimited = false;
+    const base = await start(async input => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-429' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [binding] });
+      if (url.pathname === '/v3/remote/sessions') {
+        if (rateLimited) {
+          return Response.json(
+            { ok: false, error: 'rate_limited', message: 'Slow down' },
+            { status: 429, headers: { 'Retry-After': '0' } },
+          );
+        }
+        return Response.json({
+          ok: true,
+          cursor: 88,
+          runners: [{ runner_id: 'desk', online: true }, { runner_id: 'remote-mac', online: true }],
+          sessions: [{ runner_id: 'remote-mac', hub_session_id: 'mac-chat', online: true }],
+        });
+      }
+      return Response.json({});
+    });
+
+    const healthy = await (await fetch(base + '/sessions')).json();
+    expect(healthy.cursor).toBe(88);
+    expect(healthy.gateway_unavailable).toBeUndefined();
+
+    rateLimited = true;
+    const limitedRes = await fetch(base + '/sessions');
+    expect(limitedRes.status).toBe(200);
+    const limited = await limitedRes.json();
+    expect(limited).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 429,
+      gateway_error: 'rate_limited',
+      gateway_message: 'Slow down',
+      gateway_auth_error: false,
+      sessions: [{ hub_session_id: 'local-chat' }],
+    });
+    expect(limited.cursor).toBeUndefined();
+
+    rateLimited = false;
+    const recovered = await (await fetch(base + '/sessions')).json();
+    expect(recovered.cursor).toBe(88);
+    expect(recovered.gateway_unavailable).toBeUndefined();
+    expect(recovered.sessions.map((s: { hub_session_id?: string }) => s.hub_session_id)).toEqual(
+      expect.arrayContaining(['local-chat', 'mac-chat']),
+    );
+  });
 });

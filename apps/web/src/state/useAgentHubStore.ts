@@ -35,6 +35,7 @@ import {
 import { mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
+import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge } from './notificationsBridge';
 import { useVisibleApprovals } from './useVisibleApprovals';
@@ -266,12 +267,12 @@ export function useAgentHubStore(params: {
         if (!snap.gateway && globalCursorRef.current > cursorAtStart && snap.cursor < globalCursorRef.current) return;
         setConfigured(true);
         setLoading(false);
-        const pending = snap.gateway === 'pending';
-        const offline = snap.gateway === 'unavailable';
-        if (!pending) {
-          backoffAttemptRef.current = offline ? backoffAttemptRef.current + 1 : 0;
-          setError(offline ? snap.error || 'AgentHub 网关离线' : '');
-        }
+        const feedback = resolveGatewaySnapshotFeedback({
+          gateway: snap.gateway, error: snap.error, currentBackoffAttempt: backoffAttemptRef.current,
+          currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current, incomingCursor: snap.cursor,
+        });
+        const { pending, offline } = feedback;
+        if (feedback.nextError !== null) { backoffAttemptRef.current = feedback.nextBackoffAttempt; setError(feedback.nextError); }
         if (snap.archives !== undefined) {
           void syncRemoteArchives(snap.archives, snap.runners,
             (scope, changes) => requestRemoteV3Json('/archives', { scope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
@@ -302,17 +303,12 @@ export function useAgentHubStore(params: {
           setLastSyncedAt(now);
           if (fromCacheRef.current) setFromCache(false);
         }
-        if (!snap.gateway) {
-          globalCursorRef.current = snap.cursor;
-          snapshotCursorRef.current = snap.cursor;
-        }
+        globalCursorRef.current = feedback.nextGlobalCursor;
+        snapshotCursorRef.current = feedback.nextSnapshotCursor;
         if (runnersChanged || sessionsChanged || fromCacheRef.current) {
           writeCache({
-            cachedAt: now,
-            configured: snap.configured,
-            cursor: snap.cursor,
-            runners: nextRunners,
-            sessions: nextSessions,
+            cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
+            runners: nextRunners, sessions: nextSessions,
           });
         }
         if (!snap.gateway && nextRunners.some((r) => r.online)) {

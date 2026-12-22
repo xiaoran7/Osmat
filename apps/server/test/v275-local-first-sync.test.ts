@@ -137,6 +137,39 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
     const c = await client.fetchLiveSnapshot();
     expect(c?.runnerId).toBe(runnerId);
     expect(discoverCalls).toBe(1);
+
+    // Structured cloud error metadata for 401, 403, 429, and 5xx without emitting authoritative cursor: 0
+    for (const [status, error, message, expectedAuth] of [
+      [401, 'unauthorized', 'Session expired', true],
+      [403, 'forbidden', 'Access denied', true],
+      [429, 'rate_limited', 'Too many requests', false],
+      [503, 'gateway_down', 'Upstream unavailable', false],
+    ] as const) {
+      const degraded = await client.enrichRemoteSessionsResponse(status, { ok: false, error, message });
+      expect(degraded.status).toBe(200);
+      expect(degraded.body).toMatchObject({
+        ok: true,
+        local_direct: true,
+        gateway_unavailable: true,
+        gateway_status: status,
+        gateway_error: error,
+        gateway_message: message,
+        gateway_auth_error: expectedAuth,
+        sessions: [{ hub_session_id: 'hub_claude_1', execution_state: 'idle' }],
+      });
+      expect(degraded.body.cursor).toBeUndefined();
+    }
+
+    // AGENTHUB_NOT_CONFIGURED and localOnly previews do not emit gateway_unavailable
+    const unconfigured = await client.enrichRemoteSessionsResponse(503, { ok: false, error: 'AGENTHUB_NOT_CONFIGURED' });
+    expect(unconfigured.status).toBe(200);
+    expect(unconfigured.body.gateway_unavailable).toBeUndefined();
+    expect(unconfigured.body.cursor).toBe(0);
+
+    const localPreview = await client.enrichRemoteSessionsResponse(404, { ok: false, error: 'local_snapshot_unavailable' }, true);
+    expect(localPreview.status).toBe(200);
+    expect(localPreview.body.gateway_unavailable).toBeUndefined();
+    expect(localPreview.body.gateway_status).toBeUndefined();
   });
 
   it('wires local-first lookup ahead of cloud relay in routes-agenthub-v3.ts for detail & events', () => {

@@ -53,6 +53,7 @@ import {
 import { sanitizeSessionTitle } from './agenthubSessionTree';
 import { createGuardedStreamFetch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
+import { parseSnapshotGateway, type GatewayState, type RemoteGatewayStatus } from '../state/agentHubGatewayFeedback';
 import type { SharedComposer } from './composerPermissions';
 
 export * from './agenthubRemoteFold';
@@ -68,7 +69,9 @@ export {
   formatUsd,
   parseDirectSseBatch,
   type DirectSseBatchResult,
+  type GatewayState,
   type RemoteEventsBatchResponse,
+  type RemoteGatewayStatus,
   type SnapshotBindingUpdate,
   type StreamFrame,
 };
@@ -203,7 +206,6 @@ function parseRemoteRunner(r: Record<string, unknown>, fallbackId = ''): RemoteR
 }
 
 type SessionList = Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>;
-type GatewayState = 'pending' | 'unavailable' | 'partial';
 
 // An incomplete list only describes the rows it contains. A local binding may also
 // replace a gateway alias for the same native session.
@@ -244,7 +246,7 @@ export async function fetchRemoteSessionsSnapshot(
   previous?: SessionList,
   localOnly: boolean | 'live' = false,
   signal?: AbortSignal,
-): Promise<RemoteSessionsSnapshot & { gateway?: GatewayState }> {
+): Promise<RemoteSessionsSnapshot & { gateway?: RemoteGatewayStatus }> {
   const path = '/v3/remote/sessions' + (localOnly ? `?osmat_local=${localOnly === 'live' ? 'live' : '1'}` : '');
   const deadline = AbortSignal.timeout(22_000);
   const res = await fetchRemoteJson<Record<string, unknown>>(path, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
@@ -258,6 +260,7 @@ export async function fetchRemoteSessionsSnapshot(
       runners: [],
       sessions: [],
       error: res.errorMessage ?? res.errorCode ?? '无法拉取远端会话',
+      gateway: { state: 'unavailable', status: res.status, error: res.errorCode, message: res.errorMessage, authError: res.status === 401 || res.status === 403 },
     };
   }
   const raw = res.data;
@@ -314,12 +317,11 @@ export async function fetchRemoteSessionsSnapshot(
     });
   }
 
-  const gateway = raw.gateway_pending === true ? 'pending' : raw.gateway_unavailable === true ? 'unavailable'
-    : raw.has_more === true || raw.truncated === true ? 'partial' : undefined;
-  const cursor = typeof raw.cursor === 'number' ? raw.cursor : 0;
+  const gateway = parseSnapshotGateway(raw);
+  const cursor = gateway?.state === 'unavailable' ? 0 : typeof raw.cursor === 'number' ? raw.cursor : 0;
   if (gateway) {
     const list = { cursor, runners, sessions };
-    return { configured: true, gateway, ...(previous ? retainMissingSessions(list, previous, gateway) : list) };
+    return { configured: true, gateway, ...(previous ? retainMissingSessions(list, previous, gateway.state) : list) };
   }
   return {
     configured: true,

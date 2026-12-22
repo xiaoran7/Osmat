@@ -528,6 +528,10 @@ export class LocalOsmatRunnerDirectClient {
         }))
       : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId);
 
+    const gatewayUnavailable = !localOnly && !cloudOk && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED';
+    const gatewayMessage = typeof cloudBody.message === 'string' && cloudBody.message.trim()
+      ? cloudBody.message.trim()
+      : undefined;
     const cloudCursor = cloudOk && typeof cloudBody.cursor === 'number' ? cloudBody.cursor : 0;
     return {
       status: 200,
@@ -535,8 +539,15 @@ export class LocalOsmatRunnerDirectClient {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
-        ...(cloudStatus >= 500 && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED' ? { gateway_unavailable: true } : {}),
-        cursor: cloudCursor,
+        ...(gatewayUnavailable
+          ? {
+              gateway_unavailable: true,
+              gateway_status: cloudStatus,
+              gateway_error: String(cloudBody.error ?? ''),
+              ...(gatewayMessage ? { gateway_message: gatewayMessage } : {}),
+              gateway_auth_error: cloudStatus === 401 || cloudStatus === 403,
+            }
+          : { cursor: cloudCursor }),
         runners: baseRunners,
         sessions,
       },
