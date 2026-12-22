@@ -164,6 +164,135 @@ export function finishTouchGesture(
   ];
 }
 
+export interface ContainRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface PendingTouchDispatch {
+  wheelDeltaX: number;
+  wheelDeltaY: number;
+  wheelClient: { clientX: number; clientY: number } | null;
+  moveNorm: { x: number; y: number } | null;
+}
+
+/**
+ * Computes the rendered content rectangle for an `object-fit: contain` canvas element.
+ * Falls back to the element box when intrinsic canvas dimensions are not yet populated.
+ */
+export function computeContainContentRect(
+  box: ContainRect,
+  contentWidth: number,
+  contentHeight: number,
+): ContainRect | null {
+  if (box.width <= 0 || box.height <= 0) return null;
+  if (contentWidth <= 0 || contentHeight <= 0) {
+    return { left: box.left, top: box.top, width: box.width, height: box.height };
+  }
+  const boxAspect = box.width / box.height;
+  const contentAspect = contentWidth / contentHeight;
+  if (contentAspect > boxAspect) {
+    const height = box.width / contentAspect;
+    return {
+      left: box.left,
+      top: box.top + (box.height - height) / 2,
+      width: box.width,
+      height,
+    };
+  }
+  const width = box.height * contentAspect;
+  return {
+    left: box.left + (box.width - width) / 2,
+    top: box.top,
+    width,
+    height: box.height,
+  };
+}
+
+export function mapClientToContainNorm(
+  clientX: number,
+  clientY: number,
+  box: ContainRect,
+  contentWidth: number,
+  contentHeight: number,
+): { x: number; y: number } | null {
+  const rect = computeContainContentRect(box, contentWidth, contentHeight);
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  return {
+    x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+    y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+  };
+}
+
+export function createPendingTouchDispatch(): PendingTouchDispatch {
+  return {
+    wheelDeltaX: 0,
+    wheelDeltaY: 0,
+    wheelClient: null,
+    moveNorm: null,
+  };
+}
+
+/**
+ * Folds throttled `scroll` deltas and `mouse_norm` moves into the pending buffer,
+ * returning any non-coalesced actions (such as `direct` drag down/move).
+ */
+export function coalesceTouchActions(
+  pending: PendingTouchDispatch,
+  actions: TouchGestureAction[],
+): TouchGestureAction[] {
+  const passthrough: TouchGestureAction[] = [];
+  for (const act of actions) {
+    if (act.kind === 'scroll') {
+      pending.wheelDeltaX += act.deltaX;
+      pending.wheelDeltaY += act.deltaY;
+      pending.wheelClient = { clientX: act.clientX, clientY: act.clientY };
+    } else if (act.kind === 'mouse_norm' && act.phase === 'move') {
+      pending.moveNorm = { x: act.x, y: act.y };
+    } else {
+      passthrough.push(act);
+    }
+  }
+  return passthrough;
+}
+
+/**
+ * Drains accumulated scroll deltas and any pending trailing trackpad move, resetting the buffer.
+ */
+export function drainPendingTouchActions(
+  pending: PendingTouchDispatch,
+  fallbackClient: { clientX: number; clientY: number },
+): TouchGestureAction[] {
+  const actions: TouchGestureAction[] = [];
+  if (pending.wheelDeltaX !== 0 || pending.wheelDeltaY !== 0) {
+    const pt = pending.wheelClient ?? fallbackClient;
+    actions.push({
+      kind: 'scroll',
+      clientX: pt.clientX,
+      clientY: pt.clientY,
+      deltaX: pending.wheelDeltaX,
+      deltaY: pending.wheelDeltaY,
+    });
+  }
+  pending.wheelDeltaX = 0;
+  pending.wheelDeltaY = 0;
+  pending.wheelClient = null;
+
+  if (pending.moveNorm) {
+    actions.push({
+      kind: 'mouse_norm',
+      x: pending.moveNorm.x,
+      y: pending.moveNorm.y,
+      phase: 'move',
+      button: 'left',
+    });
+    pending.moveNorm = null;
+  }
+  return actions;
+}
+
 export function formatRunnerRemoteBadge(
   rttMs: number,
   hudFps: number,

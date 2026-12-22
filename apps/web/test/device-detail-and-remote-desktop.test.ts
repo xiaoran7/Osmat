@@ -15,9 +15,14 @@ import {
 import {
   advanceTouchMove,
   clampTrackpadNorm,
+  coalesceTouchActions,
+  computeContainContentRect,
+  createPendingTouchDispatch,
   createTouchGestureState,
+  drainPendingTouchActions,
   finishTouchGesture,
   formatRunnerRemoteBadge,
+  mapClientToContainNorm,
   mapDomButtonToRunner,
 } from '../src/lib/remoteDesktopInput';
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
@@ -143,6 +148,115 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     const endActions = finishTouchGesture(st, 80, 90, 'direct', { x: 0.5, y: 0.5 }, true);
     expect(endActions).toHaveLength(1);
     expect(endActions[0]?.kind === 'mouse_client' ? endActions[0].phase : '').toBe('up');
+  });
+
+  it('computes object-fit: contain content rect and maps letterboxed/pillarboxed coordinates with zero offset', () => {
+    // Letterboxed top/bottom: 16:9 frame inside 400x400 box -> 400x225 centered at top + 87.5
+    const letterbox = computeContainContentRect({ left: 100, top: 50, width: 400, height: 400 }, 1920, 1080);
+    expect(letterbox).not.toBeNull();
+    expect(letterbox!.left).toBeCloseTo(100, 5);
+    expect(letterbox!.top).toBeCloseTo(137.5, 5);
+    expect(letterbox!.width).toBeCloseTo(400, 5);
+    expect(letterbox!.height).toBeCloseTo(225, 5);
+
+    const topQuarter = mapClientToContainNorm(200, 137.5 + 225 * 0.25, { left: 100, top: 50, width: 400, height: 400 }, 1920, 1080);
+    expect(topQuarter).not.toBeNull();
+    expect(topQuarter!.x).toBeCloseTo(0.25, 5);
+    expect(topQuarter!.y).toBeCloseTo(0.25, 5);
+
+    // Points inside top letterbox bar clamp to y = 0
+    const clampedTop = mapClientToContainNorm(300, 60, { left: 100, top: 50, width: 400, height: 400 }, 1920, 1080);
+    expect(clampedTop).toEqual({ x: 0.5, y: 0 });
+
+    // Pillarboxed left/right: 16:9 frame inside 800x300 box -> 533.333x300 centered at left + 133.333
+    const pillarbox = computeContainContentRect({ left: 0, top: 0, width: 800, height: 300 }, 1920, 1080);
+    expect(pillarbox).not.toBeNull();
+    expect(pillarbox!.left).toBeCloseTo((800 - 300 * (16 / 9)) / 2, 5);
+    expect(pillarbox!.top).toBe(0);
+    expect(pillarbox!.height).toBe(300);
+
+    const leftEdge = mapClientToContainNorm(pillarbox!.left, 150, { left: 0, top: 0, width: 800, height: 300 }, 1920, 1080);
+    expect(leftEdge!.x).toBeCloseTo(0, 5);
+    expect(leftEdge!.y).toBeCloseTo(0.5, 5);
+
+    // Uninitialized canvas dimensions fall back to element rect; zero box returns null
+    const fallback = computeContainContentRect({ left: 10, top: 20, width: 320, height: 180 }, 0, 0);
+    expect(fallback).toEqual({ left: 10, top: 20, width: 320, height: 180 });
+    expect(computeContainContentRect({ left: 0, top: 0, width: 0, height: 180 }, 1920, 1080)).toBeNull();
+  });
+
+  it('coalesces throttled touch scroll deltas without dropping intermediate travel', () => {
+    const st = createTouchGestureState(180, 400);
+    const pending = createPendingTouchDispatch();
+    const dispatched: number[] = [];
+
+    // 20 rapid steps of -10px each -> expected total deltaY = -500
+    let y = 400;
+    for (let i = 0; i < 20; i += 1) {
+      y -= 10;
+      const { actions } = advanceTouchMove(st, 180, y, 'scroll', { x: 0.5, y: 0.5 }, { width: 360, height: 240 });
+      expect(coalesceTouchActions(pending, actions)).toHaveLength(0);
+      // Simulate 55ms throttle gate flushing every 4th step
+      if (i % 4 === 0) {
+        for (const act of drainPendingTouchActions(pending, { clientX: st.startX, clientY: st.startY })) {
+          if (act.kind === 'scroll') dispatched.push(act.deltaY);
+        }
+      }
+    }
+    // Trailing flush on touchend
+    for (const act of drainPendingTouchActions(pending, { clientX: st.startX, clientY: st.startY })) {
+      if (act.kind === 'scroll') dispatched.push(act.deltaY);
+    }
+
+    const totalY = dispatched.reduce((sum, v) => sum + v, 0);
+    expect(totalY).toBe(-500);
+    // Buffer is cleared after drain
+    expect(drainPendingTouchActions(pending, { clientX: 180, clientY: 400 })).toHaveLength(0);
+  });
+
+  it('retains and flushes trailing trackpad move to eliminate cursor misalignment on touchend', () => {
+    const st = createTouchGestureState(100, 200);
+    const pending = createPendingTouchDispatch();
+    let trackpadNorm = { x: 0.5, y: 0.5 };
+    let lastDispatched = { ...trackpadNorm };
+
+    let x = 100;
+    let y = 200;
+    for (let i = 0; i < 10; i += 1) {
+      x += 12;
+      y -= 4;
+      const { actions, nextTrackpadNorm } = advanceTouchMove(
+        st,
+        x,
+        y,
+        'trackpad',
+        trackpadNorm,
+        { width: 360, height: 202.5 },
+      );
+      trackpadNorm = nextTrackpadNorm;
+      expect(coalesceTouchActions(pending, actions)).toHaveLength(0);
+      // Throttle drops intermediate sends except step 0 and 4
+      if (i === 0 || i === 4) {
+        const flushed = drainPendingTouchActions(pending, { clientX: st.startX, clientY: st.startY });
+        for (const act of flushed) {
+          if (act.kind === 'mouse_norm') lastDispatched = { x: act.x, y: act.y };
+        }
+      }
+    }
+
+    // Before trailing flush, remote cursor lags behind visual trackpad dot
+    expect(Math.abs(trackpadNorm.x - lastDispatched.x) * 1920).toBeGreaterThan(100);
+
+    // Trailing flush on touchend syncs remote cursor to exact visual dot before finishTouchGesture
+    const trailing = drainPendingTouchActions(pending, { clientX: st.startX, clientY: st.startY });
+    expect(trailing).toHaveLength(1);
+    expect(trailing[0]).toMatchObject({ kind: 'mouse_norm', phase: 'move', x: trackpadNorm.x, y: trackpadNorm.y });
+    if (trailing[0]?.kind === 'mouse_norm') {
+      lastDispatched = { x: trailing[0].x, y: trailing[0].y };
+    }
+    expect(Math.abs(trackpadNorm.x - lastDispatched.x) * 1920).toBe(0);
+    expect(Math.abs(trackpadNorm.y - lastDispatched.y) * 1080).toBe(0);
+    expect(finishTouchGesture(st, x, y, 'trackpad', trackpadNorm, false)).toHaveLength(0);
   });
 
   it('deduplicates local PC against same-hostname online runner while preserving distinct remote workstations', () => {
