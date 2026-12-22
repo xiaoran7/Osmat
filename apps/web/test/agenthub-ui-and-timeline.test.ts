@@ -3,9 +3,9 @@
  * Local/Remote Timeline Grouping, Live Progress & Attachment Validation.
  * Author: Tanner
  */
-import { createElement } from 'react';
+import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { MAX_REMOTE_ATTACHMENT_BYTES, validateRemoteAttachmentSize } from '../src/components/AgentHubComposer';
 import { AgentHubMainStage, buildTurnRenderBlocks } from '../src/components/AgentHubMainStage';
@@ -16,16 +16,18 @@ import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
-import { buildTimelineBlocks } from '../src/components/TimelineToolGroupCard';
+import { buildTimelineBlocks, formatEntryTime } from '../src/components/TimelineToolGroupCard';
 import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { I18nProvider } from '../src/i18n/messages';
 import {
+  foldRemoteEvents,
   groupConversationItems,
   type ConversationActivityEntry,
   type ConversationItem,
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
 } from '../src/lib/agenthubRemoteFold';
+import { mergeOptimisticTranscript } from '../src/state/agentHubFsm';
 import {
   buildAgentHubSidebarModel,
   deriveAgentHubSessionStatus,
@@ -589,5 +591,166 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('propagates real optional timestamps and honors chatPrefs.showTimestamps in AgentHubMainStage and AgentHubMessageCard', () => {
+    const isoTs = '2026-12-22T09:15:00.000Z';
+    const expectedLabel = formatEntryTime(isoTs);
+    expect(expectedLabel).not.toBe('');
+
+    const folded = foldRemoteEvents(
+      [{
+        cursor: 1,
+        runner_id: 'r1',
+        payload: {
+          type: 'event',
+          event: {
+            kind: 'history/snapshot',
+            binding: { hub_session_id: 's1' },
+            raw: {
+              params: {
+                items: [
+                  { id: 'u1', kind: 'message', role: 'user', text: 'Check logs', timestamp: isoTs },
+                  { id: 'a1', kind: 'message', role: 'assistant', text: 'Logs look clean.', timestamp: isoTs },
+                  { id: 'a2', kind: 'message', role: 'assistant', text: 'No timestamp here.' },
+                ],
+              },
+            },
+          },
+        },
+      }],
+      's1',
+    );
+    expect(folded.items.find((it) => it.id.endsWith('u1'))?.timestamp).toBe(isoTs);
+    expect(folded.items.find((it) => it.id.endsWith('a1'))?.timestamp).toBe(isoTs);
+    expect(folded.items.find((it) => it.id.endsWith('a2'))?.timestamp).toBeUndefined();
+
+    const optimisticTs = 1766395000000;
+    const merged = mergeOptimisticTranscript([], [{
+      id: 'opt-1', runnerId: 'r1', hubSessionId: 's1', text: 'Queued prompt', createdAt: optimisticTs, status: 'sending',
+    }], 'r1', 's1');
+    expect(merged[0]?.timestamp).toBe(optimisticTs);
+
+    const hub = {
+      configured: true, browserOnline: true, streamState: 'connected', controlPhase: 'controlled',
+      cmdBusy: false, loadingHistory: false, hasPendingOptimisticPrompt: false,
+      activeRunner: { id: 'r1', deviceName: 'demo-pc', online: true },
+      activeItems: [
+        { id: 'u1', kind: 'user', text: 'Hello', timestamp: isoTs },
+        { id: 'a1', kind: 'assistant', text: 'Timestamped reply.', timestamp: isoTs },
+        { id: 'u2', kind: 'user', text: 'No time' },
+        { id: 'a2', kind: 'assistant', text: 'Untimestamped reply.' },
+      ],
+      activePlanSteps: [], activePendingApprovals: [], activePendingQuestions: [],
+      queue: { items: [], attachments: [], setAttachments: () => {} },
+      resolvingIds: new Set<string>(), pendingCountForSession: () => 0,
+      runners: [{ id: 'r1', deviceName: 'demo-pc', online: true }], sessions: [],
+      refreshActiveHistory: async () => {}, sendOptimisticPrompt: async () => true, sendSessionCommand: async () => true,
+      resolveApproval: async () => true, answerQuestion: async () => true, retryOptimisticPrompt: async () => true, dismissOptimisticPrompt: () => {},
+    } as unknown as AgentHubGlobalStore;
+    const session: RemoteSessionInfo = {
+      runnerId: 'r1', hubSessionId: 's1', title: 'Timestamp Test', agent: 'codex',
+      workspacePath: 'D:/DemoSpace', executionState: 'idle', controlConnected: true, hostGeneration: 'g1', online: true,
+    };
+    const renderStage = (showTimestamps: boolean) => renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} },
+        createElement(AgentHubMainStage, { agentHub: hub, session, isMobile: false, chatPrefs: { ...DEFAULT_UI_PREFS.chat, showTimestamps } })),
+    );
+    const stageOn = renderStage(true);
+    expect(stageOn).toContain(`<span class="tabular">${expectedLabel}</span>`);
+    expect(stageOn.match(new RegExp(`<span class="tabular">${expectedLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</span>`, 'g'))).toHaveLength(1);
+    expect(renderStage(false)).not.toContain(`<span class="tabular">${expectedLabel}</span>`);
+
+    const cardWithTs = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'a1', kind: 'assistant', text: 'Done' }, agent: 'codex', runnerLabel: 'demo-pc', timestampLabel: expectedLabel,
+    }));
+    const cardWithoutTs = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'a1', kind: 'assistant', text: 'Done' }, agent: 'codex', runnerLabel: 'demo-pc',
+    }));
+    expect(cardWithTs).toContain(`<span class="tabular">${expectedLabel}</span>`);
+    expect(cardWithoutTs).not.toContain('<span class="tabular">');
+  });
+
+  it('uses copyTextUniversal fallback and cleans up the 1500ms reset timer on unmount in AgentHubMessageCard', async () => {
+    vi.useFakeTimers();
+    const cleanups: Array<() => void> = [];
+    const stateSetters: Array<ReturnType<typeof vi.fn>> = [];
+    const stateValues: unknown[] = [];
+    const refs: Array<{ current: unknown }> = [];
+    const bridgeCopy = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    vi.stubGlobal('window', {
+      OsmatAndroidBridge: { copyToClipboard: bridgeCopy },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    });
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockRejectedValue(new Error('insecure context')) } });
+    vi.stubGlobal('document', {
+      createElement: () => ({ style: {}, select() {}, value: '' }),
+      body: { appendChild() {}, removeChild() {} },
+      execCommand: () => false,
+    });
+    vi.resetModules();
+    vi.doMock('react', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('react')>();
+      let sIdx = 0;
+      let rIdx = 0;
+      return {
+        ...actual,
+        memo: <T,>(c: T) => c,
+        useState: (init: unknown) => {
+          const i = sIdx++;
+          if (!(i in stateValues)) stateValues[i] = typeof init === 'function' ? (init as () => unknown)() : init;
+          const setter = vi.fn((next: unknown) => {
+            stateValues[i] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(stateValues[i]) : next;
+          });
+          stateSetters[i] = setter;
+          return [stateValues[i], setter];
+        },
+        useRef: (init: unknown) => (refs[rIdx++] ??= { current: init }),
+        useMemo: <T,>(fn: () => T) => fn(),
+        useEffect: (fn: () => void | (() => void)) => { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
+      };
+    });
+    try {
+      const { AgentHubMessageCard: HookedCard } = await import('../src/components/AgentHubMessageCard');
+      const findCopyBtn = (node: unknown): ReactElement<{ onClick?: () => void; className?: string }> | null => {
+        if (!node || typeof node !== 'object') return null;
+        if (Array.isArray(node)) { for (const child of node) { const hit = findCopyBtn(child); if (hit) return hit; } return null; }
+        const el = node as ReactElement<{ className?: string; children?: unknown; onClick?: () => void }>;
+        return typeof el.props?.className === 'string' && el.props.className.includes('ah-msg-copy-btn') && el.props.onClick
+          ? el : findCopyBtn(el.props?.children);
+      };
+      const copyBtn = findCopyBtn((HookedCard as unknown as (p: Parameters<typeof AgentHubMessageCard>[0]) => ReactElement)({
+        item: { id: 'a1', kind: 'assistant', text: 'Copy me' }, agent: 'codex', runnerLabel: 'demo-pc', showFooterActions: true,
+      }));
+      expect(copyBtn).not.toBeNull();
+      // 1. When copyTextUniversal returns false, copied stays false and no timer is scheduled
+      copyBtn!.props.onClick!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stateValues[0]).toBe(false);
+      // 2. When Android WebView bridge fallback succeeds, copied becomes true
+      copyBtn!.props.onClick!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridgeCopy).toHaveBeenCalledWith('回复', 'Copy me');
+      expect(stateValues[0]).toBe(true);
+      // 3. Rapid click clears previous timeout before scheduling next
+      const clearsBeforeRapid = clearTimeoutSpy.mock.calls.length;
+      copyBtn!.props.onClick!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeRapid);
+      // 4. Unmount clears pending timer and prevents stale setCopied(false)
+      expect(cleanups.length).toBeGreaterThan(0);
+      const callsBeforeUnmount = stateSetters[0]!.mock.calls.length;
+      cleanups.forEach((fn) => fn());
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(stateSetters[0]!.mock.calls.length).toBe(callsBeforeUnmount);
+    } finally {
+      vi.doUnmock('react');
+      vi.resetModules();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+      clearTimeoutSpy.mockRestore();
+    }
   });
 });

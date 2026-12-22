@@ -6,7 +6,7 @@
  * - Renders authentic provider brand icon (`AgentHubBrandIcon`), Markdown body, images, and copy action.
  * Author: Tanner
  */
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import { splitThinkingContent, type ConversationItem } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
@@ -14,7 +14,7 @@ import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { IconCheck, IconCopy } from './Icons';
 import { MessageMoreMenu } from './TimelineMessageActions';
-import { MarkdownView } from './MarkdownView';
+import { copyTextUniversal, MarkdownView } from './MarkdownView';
 import { TurnDuration } from './LiveTurnProgress';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
@@ -26,6 +26,7 @@ export interface AgentHubMessageCardProps {
   answerTextOverride?: string;
   agent: string;
   runnerLabel: string;
+  timestampLabel?: string;
   isStreaming?: boolean;
   isEn?: boolean;
   showReasoning?: boolean;
@@ -52,6 +53,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   answerTextOverride,
   agent,
   runnerLabel: _runnerLabel,
+  timestampLabel,
   isStreaming = false,
   isEn = false,
   showReasoning = true,
@@ -70,6 +72,18 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   retryDisabled = false,
 }: AgentHubMessageCardProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const parsed = useMemo(() => {
     const raw = answerTextOverride !== undefined ? answerTextOverride : item.text;
@@ -146,11 +160,15 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   const handleCopy = async () => {
     const copyText = parsed.cleanText.trim() || parsed.thinking || '';
     if (!copyText) return;
-    try {
-      await navigator.clipboard.writeText(copyText);
+    if (await copyTextUniversal(copyText, isEn ? 'Reply' : '回复')) {
+      if (!mountedRef.current) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch { /* ignore */ }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
+    }
   };
 
   const actionButtons = (
@@ -168,6 +186,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
       ) : null}
       {onRetryPrompt ? (
         <MessageMoreMenu isEn={isEn} align="start" buttonClass="ah-msg-copy-btn"
+          timestampLabel={timestampLabel || undefined}
           modelLabel={brand.label} retry={onRetryPrompt} retryDisabled={retryDisabled} />
       ) : null}
     </div>
@@ -179,6 +198,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
         <div className="ah-assistant-head">
           <AgentHubBrandIcon agent={agent} size={14} />
           <strong>{brand.label}</strong>
+          {timestampLabel ? <span className="tabular">{timestampLabel}</span> : null}
         </div>
       ) : null}
 

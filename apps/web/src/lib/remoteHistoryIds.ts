@@ -36,3 +36,18 @@ export function withHistoryIds(frame: RemoteEvent): RemoteEvent {
   normalizedSnapshots.set(frame, next);
   return next;
 }
+
+export function readRemoteTimestamp(record: unknown): string | number | undefined {
+  if (!record || typeof record !== 'object') return undefined;
+  const rec = record as Record<string, unknown>;
+  for (const key of ['timestamp', 'created_at', 'createdAt', 'ts', 'timestamp_ms'] as const) {
+    const value = rec[key];
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed;
+    } else if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}

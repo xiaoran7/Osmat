@@ -35,6 +35,7 @@ import { LiveTurnProgress } from './LiveTurnProgress';
 import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
 import { JumpToLatest } from './TimelineMessageActions';
+import { formatEntryTime } from './TimelineToolGroupCard';
 
 function retryPayload(prompt?: MergedRemoteTranscriptItem): AgentHubComposerSubmitPayload | undefined {
   if (!prompt || prompt.missingImageCount || prompt.text.startsWith('[附件: ')) return;
@@ -88,6 +89,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const showReasoning = chatPrefs?.showReasoning === true;
   const showToolActivity = chatPrefs?.showToolActivity !== false;
   const mergeAdjacentTools = chatPrefs?.mergeAdjacentTools !== false;
+  const showTimestamps = Boolean(chatPrefs?.showTimestamps);
 
   const hasQueued = (agentHub.queue?.items.length ?? 0) > 0;
   const [windowLimit, setWindowLimit] = useState<number>(INITIAL_WINDOW_TURNS);
@@ -422,6 +424,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           );
                         }
                         const meta = block.optimisticMeta;
+                        const timestampLabel = showTimestamps ? formatEntryTime(meta?.timestamp) : '';
                         const progress = Boolean(continued) || meta?.phase === 'commentary' || blockIdx !== lastAssistantBlockIdx ||
                           (active && meta?.phase !== 'final_answer');
                         const isContinuationAssistant =
@@ -438,6 +441,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             answerTextOverride={block.answerText}
                             agent={session.agent}
                             runnerLabel={runnerLabel}
+                            timestampLabel={timestampLabel || undefined}
                             isStreaming={streaming && block === lastBlock}
                             isEn={isEn}
                             showReasoning={showReasoning}

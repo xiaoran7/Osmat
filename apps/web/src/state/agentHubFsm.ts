@@ -343,6 +343,7 @@ export function mergeOptimisticTranscript(
       kind: 'user',
       text: promptWithFiles(opt.text, opt.attachments),
       images,
+      timestamp: opt.createdAt,
       optimisticStatus: opt.status,
       optimisticId: opt.id,
       optimisticErrorCode: opt.errorCode,

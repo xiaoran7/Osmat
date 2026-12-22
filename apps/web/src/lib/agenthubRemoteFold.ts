@@ -5,7 +5,7 @@
  * to `@xiaoran7/agenthub-remote-core/fold` — zero hand-written protocol forks.
  * Author: Tanner
  */
-import { withHistoryIds } from './remoteHistoryIds';
+import { readRemoteTimestamp, withHistoryIds } from './remoteHistoryIds';
 import { readReasoningEfforts } from '@osmat/protocol';
 import { readNativeSlashCommands } from './agentSlashCommands';
 import { commandPrompt, commandsForTranscript, replayUserSlots, sameTranscriptImages } from './remoteFollowUps';
@@ -265,6 +265,7 @@ export interface RemoteTranscriptItem {
   turnId?: string;
   phase?: 'commentary' | 'final_answer';
   durationMs?: number;
+  timestamp?: string | number;
 }
 
 export interface RemotePluginItem {
@@ -650,7 +651,7 @@ export function dedupeAdjacentReplayUserItems(
     const slot = turnId ? replaySlot(item, turnId, position, matches) : position;
     const prior = out[slot];
     if (prior) {
-      out[slot] = { ...prior, turnId: prior.turnId || turnId,
+      out[slot] = { ...prior, turnId: prior.turnId || turnId, timestamp: prior.timestamp ?? item.timestamp,
         images: (prior.images?.length ?? 0) >= (item.images?.length ?? 0) ? prior.images : item.images };
       continue;
     }
@@ -678,8 +679,8 @@ export function foldRemoteEvents(
   const coreEvents: RemoteEvent[] = [];
   let rawNativeCommands: unknown;
   let planTurnId: string | undefined;
-  let history: Array<{ role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
-  const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase'>>();
+  let history: Array<Record<string, unknown> & { role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
+  const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase' | 'timestamp'>>();
   const lastAnswer = new Map<string, string>();
   const durations = new Map<string, number>();
   for (let i = 0; i < events.length; i += 1) {
@@ -700,19 +701,17 @@ export function foldRemoteEvents(
       } else if (native.kind === 'item/started' || native.kind === 'item/completed') {
         const item = params?.item as { type?: string; id?: string; phase?: string } | undefined;
         if (item?.id && (item.type === 'userMessage' || item.type === 'agentMessage')) {
-          const phase = item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : messageMeta.get(item.id)?.phase;
-          const messageTurn = turnId || messageMeta.get(item.id)?.turnId || native.binding?.current_turn_id || undefined;
-          messageMeta.set(item.id, { turnId: messageTurn, phase });
-          if (messageTurn && native.kind === 'item/completed' && item.type === 'agentMessage' && phase !== 'commentary') {
-            lastAnswer.set(messageTurn, item.id);
-          }
+          const prevMeta = messageMeta.get(item.id);
+          const phase = item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : prevMeta?.phase;
+          const messageTurn = turnId || prevMeta?.turnId || native.binding?.current_turn_id || undefined;
+          const timestamp = readRemoteTimestamp(item) ?? readRemoteTimestamp(params) ?? readRemoteTimestamp(native) ?? prevMeta?.timestamp;
+          messageMeta.set(item.id, { turnId: messageTurn, phase, timestamp });
+          if (messageTurn && native.kind === 'item/completed' && item.type === 'agentMessage' && phase !== 'commentary') lastAnswer.set(messageTurn, item.id);
         }
       } else if (native.kind === 'turn/completed') {
         const turn = params?.turn as { id?: string; durationMs?: number } | undefined;
         const answer = turn?.id && lastAnswer.get(turn.id);
-        if (answer && typeof turn?.durationMs === 'number' && turn.durationMs >= 0) {
-          durations.set(answer, turn.durationMs);
-        }
+        if (answer && typeof turn?.durationMs === 'number' && turn.durationMs >= 0) durations.set(answer, turn.durationMs);
       }
       if (native.kind === 'thread/availableCommands/updated') {
         rawNativeCommands = native.raw?.params?.commands;
@@ -727,15 +726,13 @@ export function foldRemoteEvents(
   const notices = new Map<string, 'completed' | 'failed'>();
   history.forEach((entry, index) => {
     const id = scope + (entry.id || `history-${index}`);
-    if (entry.kind === 'message' && (entry.turn_id || entry.phase || entry.id?.startsWith('user:'))) {
+    const timestamp = readRemoteTimestamp(entry);
+    if (entry.kind === 'message' && (entry.turn_id || entry.phase || timestamp !== undefined || entry.id?.startsWith('user:'))) {
       const phase = entry.phase === 'commentary' || entry.phase === 'final_answer' ? entry.phase : undefined;
-      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase });
+      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase, timestamp });
     }
-    if (entry.role === 'system' && entry.kind === 'status') {
-      notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
-    } else if (entry.role === 'assistant' && typeof entry.duration_ms === 'number' && entry.duration_ms >= 0) {
-      durations.set(id, entry.duration_ms);
-    }
+    if (entry.role === 'system' && entry.kind === 'status') notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
+    else if (entry.role === 'assistant' && typeof entry.duration_ms === 'number' && entry.duration_ms >= 0) durations.set(id, entry.duration_ms);
   });
   const transcriptCommands = commandsForTranscript(coreEvents, commands);
   const rawItems = settledConversationItems(conversationItems(coreEvents, transcriptCommands, scope, activeTurnId),
@@ -747,6 +744,7 @@ export function foldRemoteEvents(
       const meta = messageMeta.get(item.id);
       if (meta?.turnId) mapped.turnId = meta.turnId;
       if (meta?.phase) mapped.phase = meta.phase;
+      if (meta?.timestamp !== undefined) mapped.timestamp = meta.timestamp;
       const duration = durations.get(item.id);
       if (duration !== undefined) mapped.durationMs = Math.max(0, duration - (mapped.turnId && retries.get(mapped.turnId)?.pausedMs || 0));
       return mapped;
