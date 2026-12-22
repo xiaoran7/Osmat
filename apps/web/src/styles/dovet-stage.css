@@ -24,13 +24,6 @@
   background: color-mix(in oklab, var(--remote-surface) 92%, transparent);
 }
 
-:root[data-glass-active="true"] .dovet-rail {
-  background: var(--glass-well-bg);
-  border-right-color: var(--glass-border);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-}
-
 .dovet-rail-head {
   display: flex;
   align-items: center;
@@ -244,13 +237,6 @@
   background: color-mix(in oklab, var(--remote-surface) 90%, transparent);
 }
 
-:root[data-glass-active="true"] .dovet-column-head {
-  background: var(--glass-well-bg);
-  border-bottom-color: var(--glass-border);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
 .dovet-column-title-wrap {
   min-width: 0;
 }
@@ -336,17 +322,6 @@
   border: 1px solid var(--remote-line);
   background: color-mix(in oklab, var(--remote-surface) 94%, transparent);
   box-shadow: 0 4px 18px -4px rgba(15, 23, 42, 0.05);
-}
-
-:root[data-glass-active="true"] .dovet-msg-card {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: var(--glass-border);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-
-:root[data-glass-active="true"][data-theme="dark"] .dovet-msg-card {
-  background: rgba(22, 26, 24, 0.90);
 }
 
 .dovet-msg-card.is-self {

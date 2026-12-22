@@ -252,10 +252,17 @@
   border: 1px solid var(--mg-border);
   box-shadow: var(--mg-shadow);
   backdrop-filter: var(--mg-blur); -webkit-backdrop-filter: var(--mg-blur);
-  transition: transform 0.16s var(--ease-out), background-color 0.16s ease, box-shadow 0.18s ease;
+  transition: background-color 0.16s ease, box-shadow 0.18s ease;
 }
 :root[data-glass-active="true"] .welcome-gateway-banner svg:first-child { color: var(--cds-clay-ink); }
-:root[data-glass-active="true"] .welcome-gateway-banner:hover { background: var(--mg-pill-hover); transform: translateY(-1px); }
+:root[data-glass-active="true"] .welcome-gateway-banner:hover { background: var(--mg-pill-hover); }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  :root[data-glass-active="true"] :is(.welcome-gateway-banner, .welcome-urgent-inline),
+  :root[data-glass-active="true"][data-has-backdrop="true"] .welcome-gateway-banner {
+    transition: transform 0.16s var(--ease-out), background-color 0.16s ease, box-shadow 0.18s ease;
+  }
+  :root[data-glass-active="true"] .welcome-gateway-banner:hover { transform: translateY(-1px); }
+}
 
 /* 7. Full-App Crystal Glass Surfaces (Cards, Hubs, Dovet, Magpie, Settings, Sidebars) */
 :root[data-glass-active="true"] :is(
@@ -301,9 +308,18 @@
   .osmat-context-sidebar .ctx-host-card,
   .ht-sheet-panel .ht-section-card, .ht-sheet-panel .stat-tile, .ht-sheet-panel .mp-card,
   .ht-sheet-panel .mp-kpi-tile, .ht-sheet-panel .mp-probe-box,
-  .dev-detail-dialog .dev-metric-card, .dev-detail-dialog .dev-sys-list,
-  .dev-detail-dialog .dev-route-form, .local-int-dialog .local-int-card
+  .dev-detail-dialog .dev-detail-card, .dev-detail-dialog .dev-metric-card, .dev-detail-dialog .dev-sys-list,
+  .dev-detail-dialog .dev-route-form, .local-int-dialog .local-int-card,
+  .ht-sheet-panel .ht-account-card, .osmat-context-sidebar .memory-meter,
+  .osmat-context-sidebar .todo-progress-card, .remote-modal-card .card,
+  .ht-sheet-backdrop
 ) {
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+:root[data-glass-active="true"] :is(
+  dialog.v2-dialog, dialog.osmat-dialog, dialog.local-int-dialog,
+  .dev-detail-dialog, dialog.dovet-native-dialog, .host-telemetry-dialog
+)::backdrop {
   backdrop-filter: none; -webkit-backdrop-filter: none;
 }
 
@@ -410,7 +426,7 @@
 :root[data-glass-active="true"][data-backdrop-kind="default"][data-ultra-glass="true"]:not([data-theme="dark"]) :is(.remote-message.user, .ah-user-bubble) {
   background: color-mix(in oklab, var(--cds-clay) 22%, rgba(22, 26, 36, calc(var(--acrylic-alpha, 0.72) * 0.78)));
 }
-:root[data-glass-active="true"][data-has-backdrop="true"] :is(.remote-message.assistant, .ah-msg-row.is-assistant, .ah-system-notice.is-info) {
+:root[data-glass-active="true"][data-has-backdrop="true"] :is(.remote-message.assistant, .ah-msg-row.is-assistant, .ah-system-notice.is-info, .dovet-msg-card) {
   background: var(--mg-message);
   border-color: var(--mg-border);
 }

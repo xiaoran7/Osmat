@@ -33,12 +33,19 @@ export const OsmatWelcome = memo(function OsmatWelcome({
   const greetingTitle =
     hour < 6 ? t.greetNight : hour < 12 ? t.greetMorning : hour < 18 ? t.greetAfternoon : t.greetEvening;
 
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const needsConnectionSetup =
-    (store.connectionMode === 'browser-local' && !store.magpieConnected) ||
-    (store.connectionMode === 'android-standalone' &&
-      !store.settings.upstreamBaseUrl.trim() &&
-      !store.settings.upstreamApiKey.trim() &&
-      !store.settings.hasUpstreamApiKey);
+    !isPlatformGateway &&
+    ((store.connectionMode === 'browser-local' && !store.magpieConnected) ||
+      (store.connectionMode === 'android-standalone' &&
+        !store.settings.upstreamBaseUrl.trim() &&
+        !store.settings.upstreamApiKey.trim() &&
+        !store.settings.hasUpstreamApiKey));
+  const needsWorkstationSetup =
+    isPlatformGateway &&
+    Boolean(agentHub) &&
+    !agentHub!.loading &&
+    agentHub!.onlineRunners.length === 0;
 
   const firstUrgentApproval = agentHub?.allPendingApprovals[0] ?? null;
 
@@ -51,7 +58,7 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         <h2>{greetingTitle}</h2>
       </div>
 
-      {needsConnectionSetup ? (
+      {needsConnectionSetup || needsWorkstationSetup ? (
         <button
           type="button"
           className="welcome-gateway-banner"
@@ -60,7 +67,11 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <IconShieldKey size={16} />
-            <span>{t.setupGatewayBanner}</span>
+            <span>
+              {needsWorkstationSetup
+                ? (isEn ? 'No online workstation yet · Open Settings to pair a computer' : '暂无在线工作站 · 前往设置绑定电脑设备')
+                : t.setupGatewayBanner}
+            </span>
           </span>
           <IconChevronRight size={16} />
         </button>

@@ -643,11 +643,11 @@ export function SettingsNotificationsPanel({
               detail={
                 overlayPermGranted
                   ? (isEn
-                      ? 'Tap for details. Drag to either edge to tuck it away. Closing the overlay keeps tasks and alerts active.'
-                      : '轻点查看任务详情，拖到屏幕边缘只留把手。关闭悬浮窗不影响任务和通知。')
+                      ? 'Switch apps from a chat to keep it open in a small window. Drag to either edge to collapse.'
+                      : '从对话页切到后台，自动在小窗里继续对话。拖到任一侧收起，轻点把手恢复。')
                   : (isEn
-                      ? 'Allow display over other apps to see task progress when you switch apps.'
-                      : '允许“显示在其他应用上层”后，切换应用也能查看任务进度。')
+                      ? 'Allow display over other apps to continue a chat in a floating window.'
+                      : '允许“显示在其他应用上层”后，从对话页切到后台可继续使用小窗。')
               }
               checked={workOverlayEnabled && overlayPermGranted}
               onChange={handleToggleWorkOverlay}

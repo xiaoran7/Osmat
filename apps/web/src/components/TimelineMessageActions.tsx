@@ -201,68 +201,6 @@ export const MessageActionRow = memo(function MessageActionRow({
   );
 });
 
-const OVERLAY_HINT_DISMISSED_KEY = 'osmat.android.overlayHintDismissed.v1';
-
-function AndroidOverlayPermissionHint({ isEn }: { isEn: boolean }) {
-  const [visible, setVisible] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      if (window.localStorage.getItem(OVERLAY_HINT_DISMISSED_KEY) === '1') return false;
-    } catch { /* ignore */ }
-    const bridge = (window as unknown as {
-      OsmatAndroidBridge?: {
-        canDrawOverlays?: () => boolean;
-        isWorkOverlayEnabled?: () => boolean;
-        requestOverlayPermission?: () => boolean;
-      };
-    }).OsmatAndroidBridge;
-    if (!bridge?.canDrawOverlays || !bridge.requestOverlayPermission) return false;
-    const enabled = bridge.isWorkOverlayEnabled ? Boolean(bridge.isWorkOverlayEnabled()) : true;
-    return enabled && !bridge.canDrawOverlays();
-  });
-
-  useEffect(() => {
-    if (!visible || typeof window === 'undefined') return;
-    const recheck = () => {
-      const bridge = (window as unknown as { OsmatAndroidBridge?: { canDrawOverlays?: () => boolean } }).OsmatAndroidBridge;
-      if (bridge?.canDrawOverlays?.()) setVisible(false);
-    };
-    window.addEventListener('focus', recheck);
-    document.addEventListener('visibilitychange', recheck);
-    return () => {
-      window.removeEventListener('focus', recheck);
-      document.removeEventListener('visibilitychange', recheck);
-    };
-  }, [visible]);
-
-  if (!visible) return null;
-  return (
-    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-      <button
-        type="button"
-        className="ah-activity-progressive-btn is-primary"
-        onClick={() => {
-          const bridge = (window as unknown as { OsmatAndroidBridge?: { requestOverlayPermission?: () => boolean } }).OsmatAndroidBridge;
-          bridge?.requestOverlayPermission?.();
-        }}
-      >
-        {isEn ? 'Enable floating overlay to watch progress while switching apps' : '开启工作悬浮窗 · 切屏可实时看进度'}
-      </button>
-      <button
-        type="button"
-        className="ah-activity-progressive-btn"
-        aria-label={isEn ? 'Dismiss hint' : '暂不提示'}
-        onClick={() => {
-          setVisible(false);
-          try { window.localStorage.setItem(OVERLAY_HINT_DISMISSED_KEY, '1'); } catch { /* ignore */ }
-        }}
-      >
-        {isEn ? 'Not now' : '暂不'}
-      </button>
-    </div>
-  );
-}
-
 /** Isolated 60Hz leaf subscriber: streams thinking/assistant deltas with ZERO parent or historical-message re-renders. */
 export const LiveStreamingTurn = memo(function LiveStreamingTurn({
   sessionId, liveRun, showReasoning, showToolActivity, findQuery, onStreamingFrame,
@@ -299,7 +237,7 @@ export const LiveStreamingTurn = memo(function LiveStreamingTurn({
   const livePlanSteps = useMemo(() => mapLiveTodosToPlanSteps(liveRun.todos), [liveRun.todos]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} aria-live="polite">
+    <div data-message-id={liveRun.runId} style={{ display: 'flex', flexDirection: 'column', gap: 10 }} aria-live="polite">
       {showReasoning && thinkingText.trim() ? (
         <ThinkingBlock title={locale === 'en' ? 'Thinking' : '正在思考'} text={thinkingText} isLive />
       ) : null}
@@ -327,7 +265,6 @@ export const LiveStreamingTurn = memo(function LiveStreamingTurn({
         isTurnExecuting
         isStreamingAssistant={Boolean(assistantText.trim())}
       />
-      <AndroidOverlayPermissionHint isEn={locale === 'en'} />
     </div>
   );
 });

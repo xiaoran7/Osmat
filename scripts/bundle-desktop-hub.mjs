@@ -20,7 +20,8 @@ const require = createRequire(import.meta.url);
 const esbuild = require('esbuild');
 
 const serverPkg = JSON.parse(readFileSync(SERVER_PKG, 'utf8'));
-const serverVersion = String(serverPkg.version || '2.6.2').trim();
+const serverVersion = String(serverPkg.version ?? '').trim();
+if (!serverVersion) throw new Error(`Missing version in ${SERVER_PKG}`);
 
 mkdirSync(OUT_DIR, { recursive: true });
 
@@ -34,7 +35,7 @@ await esbuild.build({
   packages: 'bundle',
   external: ['node:*'],
   sourcemap: false,
-  minify: false,
+  minify: true,
   legalComments: 'none',
   define: {
     __OSMAT_BUNDLED_VERSION__: JSON.stringify(serverVersion),

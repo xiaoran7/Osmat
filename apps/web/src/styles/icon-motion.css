@@ -12,7 +12,7 @@
     scale: calc(1 + var(--icon-active, 0) * .07);
     transition: translate 180ms ease-out, rotate 220ms ease-out, scale 180ms ease-out;
   }
-  :is(button, summary, [role="switch"]):is(:active, :focus-visible),
+  :is(button, summary, [role="switch"]):not(:disabled):is(:active, :focus-visible),
   .ht-row-host:has(:focus-visible), .ht-row-host:active { --icon-active: 1; }
   @media (hover: hover) {
     :is(button, summary, [role="switch"], .ht-row-host):not(:disabled):hover { --icon-active: 1; }

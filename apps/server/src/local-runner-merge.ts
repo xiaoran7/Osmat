@@ -275,18 +275,12 @@ export function mergeDedupedRemoteSessions(
   const sessionIdxByKey = new Map<string, number>();
   const sessionIdxByProviderKey = new Map<string, number>();
   const merged: Array<Record<string, unknown>> = [];
-
-  const reindex = () => {
-    sessionIdxByKey.clear();
-    sessionIdxByProviderKey.clear();
-    merged.forEach((entry, idx) => {
-      const eb = asObj(entry.binding);
-      const erid = String(entry.runner_id ?? entry.runnerId ?? '');
-      const ehid = String(eb?.hub_session_id ?? entry.hub_session_id ?? entry.hubSessionId ?? '');
-      const epid = String(eb?.provider_session_id ?? entry.provider_session_id ?? '').trim().toLowerCase();
-      if (erid && ehid) sessionIdxByKey.set(`${erid}::${ehid}`, idx);
-      if (erid && epid) sessionIdxByProviderKey.set(`${erid}::${epid}`, idx);
-    });
+  // Store local-only prepends separately with negative indices `-(idx + 1)` for O(N) dedup (same order as repeated unshift).
+  const prepended: Array<Record<string, unknown>> = [];
+  const getAt = (idx: number) => (idx < 0 ? prepended[-idx - 1]! : merged[idx]!);
+  const setAt = (idx: number, val: Record<string, unknown>) => {
+    if (idx < 0) prepended[-idx - 1] = val;
+    else merged[idx] = val;
   };
 
   for (const s of baseSessions) {
@@ -326,14 +320,14 @@ export function mergeDedupedRemoteSessions(
       sessionIdxByKey.get(hubKey) ??
       (provKey ? sessionIdxByProviderKey.get(provKey) : undefined);
     if (existingIdx !== undefined) {
-      const prev = merged[existingIdx]!;
+      const prev = getAt(existingIdx);
       const prevBinding = asObj(prev.binding) ?? {};
       const safeWsPath = resolvePreferredWorkspacePath(
         prevBinding.workspace_path ?? prev.workspace_path,
         binding.workspace_path,
         pathToWsId,
       );
-      merged[existingIdx] = {
+      setAt(existingIdx, {
         ...prev,
         gateway_history: prev.gateway_history === true && (prevBinding.hub_session_id ?? prev.hub_session_id) === hid,
         hub_session_id: hid,
@@ -349,12 +343,12 @@ export function mergeDedupedRemoteSessions(
           ...(prevBinding.title ? { title: prevBinding.title } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },
-      };
+      });
       sessionIdxByKey.set(hubKey, existingIdx);
       if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
     } else {
       const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
-      merged.unshift({
+      const negIdx = -(prepended.push({
         runner_id: liveRunnerId,
         hub_session_id: hid,
         provider,
@@ -368,10 +362,11 @@ export function mergeDedupedRemoteSessions(
           ...binding,
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },
-      });
-      reindex();
+      }));
+      sessionIdxByKey.set(hubKey, negIdx);
+      if (provKey) sessionIdxByProviderKey.set(provKey, negIdx);
     }
   }
 
-  return merged;
+  return prepended.length ? [...prepended.reverse(), ...merged] : merged;
 }

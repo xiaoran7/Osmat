@@ -1,6 +1,6 @@
 /**
  * Osmat v2.4.8 — Magpie Cloud-Only Read-Only `:3425` Plugin Protocol Contracts (`magpie-cloud.ts`).
- * Aligned with live `gateway-demo` Magpie Gateway `v0.1.5568` (`:3425` only — zero `:3430` control mutations).
+ * Aligned with Magpie Gateway read-only `:3425` endpoints (zero `:3430` control mutations).
  * Pure isomorphic types (zero Node/DOM dependencies).
  * Author: Tanner
  */

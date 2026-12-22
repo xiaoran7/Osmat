@@ -12,7 +12,7 @@ import type { MagpiePluginConfigPatch } from '@osmat/protocol';
 import { MagpieCloudClient, MagpieCloudError, describeFetchError } from '@osmat/plugins';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
-import { hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
+import { HttpPayloadError, hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
 
 export interface MagpiePluginRouteContext {
   magpiePluginStore: MagpiePluginStore;
@@ -20,6 +20,10 @@ export interface MagpiePluginRouteContext {
 }
 
 function sendMagpieError(res: ServerResponse, err: unknown): void {
+  if (err instanceof HttpPayloadError) {
+    sendJson(res, err.statusCode, { ok: false, error: err.errorCode, code: err.errorCode, message: err.message });
+    return;
+  }
   if (err instanceof MagpieCloudError) {
     sendJson(res, err.status, {
       ok: false,

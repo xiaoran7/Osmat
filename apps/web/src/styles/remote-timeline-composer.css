@@ -12,7 +12,10 @@
 }
 
 /* Welcome View (`ui-design` Rules 4, 5, 7) */
-.remote-welcome { width: 100%; max-width: 640px; margin: auto; padding: 36px 16px; animation: message-fade-up 0.24s var(--ease-out) both; }
+.remote-welcome { width: 100%; max-width: 640px; margin: auto; padding: 36px 16px; animation: osmat-fade-in 0.12s ease-out both; }
+@media (prefers-reduced-motion: no-preference) {
+  .remote-welcome { animation: message-fade-up 0.24s var(--ease-out) both; }
+}
 .remote-eyebrow { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--cds-clay-ink); }
 .remote-welcome h2 { margin: 12px 0 0; font-size: clamp(26px, 3.2vw, 32px); font-weight: 600; line-height: 1.28; letter-spacing: -0.022em; color: var(--remote-ink); }
 .welcome-chip-title { display: inline-flex; align-items: center; gap: 9px; color: var(--cds-clay-ink); min-width: 0; white-space: nowrap; }
@@ -36,7 +39,6 @@
 /* Conversation Timeline */
 .remote-scroll-area > .remote-timeline, .remote-scroll-area > .ah-stage-inner:has(.ah-timeline-list) {
   flex: none;
-  margin-block-start: auto;
   padding-block-end: 18px;
 }
 .osmat-turn-group, .ah-turn-group { display: flex; flex-direction: column; gap: 14px; width: 100%; flex-shrink: 0; }
@@ -84,7 +86,13 @@
   min-height: 40px; padding: 0 15px; border-radius: 999px; border: 1px solid var(--remote-line-strong);
   background: var(--remote-surface); box-shadow: var(--cds-shadow-md); color: var(--remote-ink);
   font: inherit; font-size: 0.8125rem; font-weight: 500; white-space: nowrap; cursor: pointer;
+  animation: osmat-fade-in var(--dur-fast) ease-out both;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .remote-scroll-bottom-btn { animation: scroll-btn-rise var(--dur-base) var(--ease-out) both; }
+}
+@keyframes scroll-btn-rise { from { opacity: 0; translate: -50% 8px; } to { opacity: 1; translate: -50% 0; } }
 .remote-scroll-bottom-btn:hover { background: var(--remote-user-msg-bg); color: var(--cds-clay-ink); }
 
 /* Tool Disclosure Cards */
@@ -93,14 +101,10 @@ details.remote-tool > summary::-webkit-details-marker { display: none; }
 .remote-diff-badge { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 600; }
 .remote-diff-badge .diff-add { color: var(--remote-green); background: var(--ok-tint); padding: 1px 5px; border-radius: 4px; }
 .remote-diff-badge .diff-del { color: var(--remote-red); background: var(--danger-tint); padding: 1px 5px; border-radius: 4px; }
-.remote-tool-status { padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 500; background: var(--cds-surface-0); color: var(--remote-muted); white-space: nowrap; }
-.remote-tool-status.failed { background: var(--danger-tint); color: var(--danger-ink); }
-.remote-tool-subhead { font-size: 0.8125rem; font-weight: 500; color: var(--remote-secondary); }
 .remote-diff-viewer { display: flex; flex-direction: column; border-radius: 8px; border: 1px solid var(--remote-line); overflow: hidden; background: var(--remote-code-bg); }
 .remote-diff-chunk.add { background: var(--ok-tint); color: var(--remote-green); }
 .remote-diff-chunk.del { background: var(--danger-tint); color: var(--danger-ink); }
 details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
-.remote-tool-content { padding: 10px 13px 12px; border-top: 1px solid var(--remote-line); background: var(--cds-surface-1); display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
 .remote-diff-del, .remote-diff-add { margin: 0; padding: 7px 11px; border-radius: 8px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-x: auto; }
 .remote-diff-del { background: var(--danger-tint); border-left: 2.5px solid var(--remote-red); color: var(--danger-ink); }
 .remote-diff-add { background: var(--ok-tint); border-left: 2.5px solid var(--remote-green); color: var(--ok-ink); }
@@ -271,7 +275,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   position: absolute; left: 0; bottom: calc(100% + 10px); z-index: 95; width: min(268px, calc(100vw - 32px)); padding: 8px;
   border-radius: 16px; border: 1px solid var(--remote-line); background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover); display: flex; flex-direction: column; gap: 4px;
   box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain;
-  animation: message-fade-up 0.16s var(--ease-out) both;
+  animation: osmat-fade-in 0.1s ease-out both;
 }
 .remote-attach-popover.is-portaled {
   z-index: 190;
@@ -290,7 +294,11 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   position: absolute; left: 0; bottom: calc(100% + 10px); z-index: 95; width: min(312px, calc(100vw - 24px)); padding: 10px;
   border-radius: 16px; border: 1px solid var(--remote-line); background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover);
   display: flex; flex-direction: column; gap: 8px; box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain;
-  transform-origin: bottom left; animation: message-fade-up 0.16s var(--ease-out) both;
+  transform-origin: bottom left; animation: osmat-fade-in 0.1s ease-out both;
+}
+.composer-slash-menu { animation: osmat-fade-in 0.1s ease-out both; }
+@media (prefers-reduced-motion: no-preference) {
+  .remote-attach-popover, .composer-model-popover, .composer-slash-menu { animation: message-fade-up 0.16s var(--ease-out) both; }
 }
 .composer-model-popover.is-portaled {
   z-index: 190;
@@ -373,8 +381,13 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 .cds-select-menu {
   position: fixed; z-index: 1300; display: flex; flex-direction: column; gap: 2px; padding: 5px; border-radius: 12px;
   border: 1px solid var(--remote-line); box-sizing: border-box;
-  background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover); overflow-y: auto; overscroll-behavior: contain; animation: message-fade-up 0.14s var(--ease-out) both;
+  background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover); overflow-y: auto; overscroll-behavior: contain; animation: osmat-fade-in 0.1s ease-out both;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .cds-select-menu { animation: cds-menu-drop 0.14s var(--ease-out) both; }
+  .cds-select-menu[data-placement="top"] { animation: message-fade-up 0.14s var(--ease-out) both; }
+}
+@keyframes cds-menu-drop { from { opacity: 0; translate: 0 -6px; } to { opacity: 1; translate: 0 0; } }
 .cds-select-option {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 34px;
   padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--remote-ink); font-size: 13px; text-align: left; cursor: pointer;
@@ -687,3 +700,21 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   to { transform: scale(1.75); opacity: 0; }
 }
 @keyframes effort-glow { to { background-position: 100% 50%; } }
+
+/* Inline Composer Dovet Inbox Picker (eagerly imported by OsmatRemoteComposer) */
+.dovet-picker-rooms { display: flex; gap: 6px; margin-bottom: 8px; }
+.dovet-picker-tab {
+  flex: 1 1 0; height: 32px; border-radius: 10px; border: 1px solid var(--remote-line);
+  background: transparent; color: var(--remote-secondary); font-size: 12.5px; font-weight: 500; cursor: pointer;
+}
+.dovet-picker-tab.active {
+  background: color-mix(in oklab, var(--remote-accent) 14%, transparent);
+  border-color: color-mix(in oklab, var(--remote-accent) 40%, transparent);
+  color: var(--remote-ink); font-weight: 600;
+}
+.dovet-picker-empty { padding: 18px 8px; text-align: center; font-size: 13px; color: var(--remote-muted); }
+.dovet-picker-footer-btn {
+  margin-top: 8px; width: 100%; height: 36px; border-radius: 10px; border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-ink) 4%, transparent); color: var(--remote-ink);
+  font-size: 12.5px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer;
+}

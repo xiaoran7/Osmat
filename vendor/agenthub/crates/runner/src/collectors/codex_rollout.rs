@@ -122,13 +122,14 @@ pub(crate) fn extract_codex_rollout_thread_id(filename: &str) -> Option<String> 
         .strip_suffix(".jsonl.zst")
         .or_else(|| filename.strip_suffix(".jsonl"))?;
     let rest = stem.strip_prefix("rollout-")?;
-    // rollout-YYYY-MM-DDTHH-MM-SS-<thread_id>[_<segment>]
-    let after_ts =
-        if rest.len() > 20 && rest.is_char_boundary(20) && rest.as_bytes().get(19) == Some(&b'-') {
-            &rest[20..]
-        } else {
-            rest
-        };
+    // Both YYYY-MM-DD and YYYY-MM-DDTHH-MM-SS precede the thread ID.
+    // In the date-only form byte 19 may already be the UUID's first hyphen.
+    let bytes = rest.as_bytes();
+    let after_ts = match bytes.get(10) {
+        Some(b'T') if bytes.get(19) == Some(&b'-') => &rest[20..],
+        Some(b'-') if bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-') => &rest[11..],
+        _ => rest,
+    };
     let base = after_ts.split('_').next().unwrap_or(after_ts).trim();
     (!base.is_empty()).then(|| base.to_owned())
 }

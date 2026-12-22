@@ -188,6 +188,7 @@
   margin-top: 6px; padding-top: 5px; border-top: 1px solid color-mix(in oklab, var(--remote-ink) 10%, transparent);
   display: flex; flex-direction: column; align-items: flex-start; gap: 8px; font-size: 0.8125rem;
 }
+.ah-opt-recovery { color: var(--remote-ink); font-weight: 500; }
 .ah-opt-failed { color: var(--danger-ink); font-weight: 500; }
 .ah-opt-actions { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
 .ah-opt-actions .btn {
@@ -252,7 +253,7 @@
 }
 .ah-activity-unified-main {
   max-width: 100%;
-  min-height: 32px;
+  min-height: 36px;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -267,6 +268,8 @@
   cursor: pointer;
   transition: color 0.14s ease, background-color 0.14s ease;
 }
+.ah-activity-unified-main > svg { flex: none; }
+.ah-activity-unified-main[aria-expanded="true"] { color: var(--remote-ink); }
 .tool-failure-count { color: var(--danger-ink); white-space: nowrap; }
 :root[data-has-backdrop="true"] .tool-failure-count { color: #ffc2bc; }
 .ah-activity-unified-main:hover {
@@ -303,42 +306,41 @@
   transform: rotate(90deg);
 }
 .ah-activity-unified-body {
+  container-type: inline-size;
   align-self: stretch;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
-  padding: 5px 6px 6px;
+  padding: 5px;
   border: 1px solid var(--remote-line);
-  border-radius: 12px;
+  border-radius: 16px;
   background: var(--remote-surface);
 }
 .ah-activity-subtabs {
-  display: inline-flex;
-  align-items: center;
+  display: flex;
   gap: 4px;
   padding: 3px;
-  width: fit-content;
-  max-width: 100%;
-  border-radius: 9px;
-  background: var(--well-bg, var(--cds-surface-0));
-  border: 1px solid var(--remote-line);
+  border-radius: 12px;
+  background: var(--remote-code-bg);
 }
 .ah-activity-subtab {
-  display: inline-flex;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
   align-items: center;
-  gap: 5px;
-  min-height: 26px;
-  padding: 2px 9px;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 9px;
   background: transparent;
-  color: var(--remote-muted);
-  font-size: 12px;
+  color: var(--remote-secondary);
+  font-size: 0.8125rem;
   font-weight: 500;
   cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition: color 0.14s ease, background-color 0.14s ease;
 }
 .ah-activity-subtab:hover { color: var(--remote-ink); }
 .ah-activity-subtab.active {
@@ -346,6 +348,29 @@
   color: var(--remote-ink);
   font-weight: 600;
   box-shadow: var(--cds-shadow-sm);
+}
+@container (max-width: 340px) {
+  .ah-activity-subtab .ah-diff-stat-pair { display: none; }
+}
+.ah-activity-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  max-height: min(58dvh, 520px);
+}
+.ah-activity-panels > [role="tabpanel"] {
+  grid-area: 1 / 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+.ah-activity-panels > [aria-hidden="true"] { visibility: hidden; }
+.ah-activity-body > .cds-thinking { padding-inline: 10px; }
+.ah-activity-unified :is(button, summary, pre):focus-visible,
+.cds-thinking :is(button, a):focus-visible,
+.remote-bg-tasks-block :is(button, code):focus-visible {
+  outline: 2px solid var(--cds-clay-ink);
+  outline-offset: -2px;
 }
 .ah-diff-file-list,
 .ah-diff-multi-stack {
@@ -372,7 +397,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 2px;
+  padding: 4px 4px 0;
 }
 .ah-diff-viewer-meta {
   font-size: 11px;
@@ -421,12 +446,83 @@
   margin-top: -2px;
 }
 
-/* Flat compact tool-call rows inside unified activity card (zero double rails) */
-.ah-activity-tool-list {
+.ah-tool-card {
+  border-radius: 12px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  overflow: hidden;
+}
+.ah-tool-card.status-failed {
+  border-color: rgba(194, 59, 59, 0.35);
+}
+.ah-tool-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 13.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.ah-tool-head:disabled { cursor: default; opacity: 1; }
+.ah-tool-title { font-weight: 600; overflow-wrap: anywhere; }
+.ah-tool-cmd-preview {
+  min-width: 0;
+  font-size: 0.8125rem;
+  color: var(--remote-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ah-tool-body {
+  padding: 0 14px 12px;
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: 6px;
 }
+.ah-tool-section {
+  min-width: 0;
+  border-radius: 10px;
+  background: var(--remote-code-bg);
+  color: var(--remote-ink);
+}
+.ah-tool-section-label {
+  padding: 9px 12px 0;
+  color: var(--remote-muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  font-weight: 500;
+}
+.ah-code-pre,
+.ah-output-pre {
+  margin: 0;
+  padding: 6px 12px 10px;
+  border-radius: 9px;
+  font-size: 0.84375rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  max-height: min(36dvh, 260px);
+  tab-size: 2;
+}
+.ah-tool-body .ah-tool-desc-copy { padding: 4px 9px; }
+.ah-tool-body :is(.ah-mini-copy-btn, .remote-card-mini-copy) {
+  color: var(--remote-secondary);
+  font-size: 0.8125rem;
+  min-block-size: 36px;
+}
+@media (pointer: coarse) {
+  .ah-tool-body :is(.ah-mini-copy-btn, .remote-card-mini-copy) { min-block-size: 40px; }
+}
+
+/* One row per call. Keep status and disclosure controls outside the text column. */
+.ah-activity-tool-list { min-width: 0; }
 .ah-tool-card.is-compact {
   border: 0;
   border-radius: 0;
@@ -434,40 +530,47 @@
   box-shadow: none;
 }
 .ah-tool-card.is-compact + .ah-tool-card.is-compact {
-  border-top: 1px solid color-mix(in oklab, var(--remote-line) 55%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--remote-line) 65%, transparent);
 }
 .ah-tool-card.is-compact .ah-tool-head {
-  min-height: 40px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  gap: 7px;
+  min-height: 46px;
+  padding: 8px 10px;
+  border-radius: 10px;
 }
-.ah-tool-card.is-compact .ah-tool-head:hover {
+.ah-tool-card.is-compact :is(.ah-tool-head:hover, .ah-tool-head[aria-expanded="true"]),
+.ah-tool-card.is-compact[open] > .ah-tool-head {
   background: var(--remote-hover);
 }
-.ah-tool-card.is-compact.status-failed .ah-tool-head {
-  background: color-mix(in oklab, var(--danger-tint) 38%, transparent);
+.ah-tool-card.is-compact.status-failed .ah-tool-icon { color: var(--danger-ink); }
+.ah-tool-label {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
 }
-.ah-tool-card.is-compact .ah-tool-kind-chip {
-  flex-shrink: 0;
-  max-width: 45%;
-  text-overflow: ellipsis;
+.ah-tool-kind-chip {
+  max-width: 44%;
   overflow: hidden;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--well-bg, var(--cds-surface-0));
-  color: var(--remote-secondary);
-  font-size: 0.8125rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--remote-ink);
   font-weight: 500;
   line-height: 1.5;
-  white-space: nowrap;
 }
-.ah-tool-card.is-compact .ah-tool-cmd-preview {
-  flex: 1 1 auto;
-  min-width: 0;
-  color: var(--remote-ink);
-  font-size: 0.84375rem;
-  font-weight: 400;
+.ah-tool-status {
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--remote-secondary);
+}
+.ah-tool-status.pill-ok { color: var(--cds-clay-ink); background: transparent; }
+.ah-tool-status.pill-danger { color: var(--danger-ink); background: transparent; }
+@container (max-width: 480px) {
+  .ah-tool-label { flex-direction: column; align-items: stretch; gap: 2px; }
+  .ah-tool-kind-chip { max-width: none; }
+  .ah-tool-card.is-compact .ah-tool-head { gap: 7px; padding: 9px 7px; }
+  .ah-tool-label .ah-tool-cmd-preview { flex: none; }
 }
 .ah-tool-state-icon {
   display: inline-flex;
@@ -477,7 +580,6 @@
 }
 .ah-tool-state-icon.is-done {
   color: var(--remote-green);
-  opacity: 0.82;
 }
 .ah-tool-chev {
   display: inline-flex;
@@ -490,8 +592,9 @@
   transform: rotate(90deg);
 }
 .ah-tool-card.is-compact .ah-tool-body {
-  margin: 2px 6px 8px;
-  border-radius: 9px;
-  border: 1px solid var(--remote-line);
-  background: var(--cds-surface-1, var(--remote-surface));
+  margin: 4px 3px 8px;
+  padding: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ah-tool-chev, .ah-activity-chev, .cds-thinking-chevron, .remote-bg-tasks-chevron { transition: none; }
 }

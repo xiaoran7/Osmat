@@ -54,8 +54,11 @@ export interface DovetApiOutcome<T> {
 
 async function fetchDovetJson<T>(path: string, init: RequestInit = {}): Promise<DovetApiOutcome<T>> {
   const url = resolveHubApiUrl(path);
+  const timeoutMs = /\/(?:upload|deliver-workspace-file|pull-to-workspace)/.test(path) ? 60_000 : 20_000;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url, init));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { ...init, signal }));
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (!raw) {
       return { ok: false, status: res.status, data: null, code: `HTTP_${res.status}`, message: `HTTP ${res.status}` };

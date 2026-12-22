@@ -80,7 +80,7 @@ class OsmatKeepAliveService : Service() {
             server.startNativeKeepAliveStream()
         }
         loopbackServer = server
-        OsmatWorkOverlayManager.bind(applicationContext, server.agentHubClient, server.runRegistry)
+        OsmatWorkOverlayManager.bind(applicationContext, server.agentHubClient)
         activeInstance = this
         registerNetworkRecoveryCallback()
 
@@ -294,6 +294,10 @@ class OsmatKeepAliveService : Service() {
 
     fun postInlineApprovalNotification(approvalId: String, summary: String) {
         if (!OsmatNotificationHelper.shouldNotifyTask(this, approval = true)) return
+        if (OsmatNotificationHelper.taskInForeground) {
+            OsmatNotificationHelper.playAlertSound(this)
+            return
+        }
         val notifId = ApprovalActionReceiver.DEFAULT_APPROVAL_NOTIF_ID + (approvalId.hashCode() and 0x0FFF)
         val approvePi = buildDecisionPendingIntent(
             action = ApprovalActionReceiver.ACTION_APPROVE,

@@ -12,7 +12,6 @@ function releaseBase() {
   }
   return url.href.replace(/\/+$/, '') + '/';
 }
-
 const filenames = {
   windowsDesktop: 'windows-x64.zip',
   androidArm64: 'android-arm64-release.apk',

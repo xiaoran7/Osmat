@@ -71,7 +71,7 @@ fn is_watched_claude_root(projects_root: &Path) -> bool {
         .any(|(cfg, _)| projects_root == cfg.join("projects"))
 }
 
-fn is_watched_codex_root(codex_root: &Path) -> bool {
+pub(crate) fn is_watched_codex_root(codex_root: &Path) -> bool {
     crate::live_watcher::is_watching_codex()
         && crate::collectors::home_dir().is_some_and(|home| {
             crate::usage_ledger::codex_homes(&home)
@@ -130,82 +130,81 @@ pub(crate) struct CodexPathIndex {
 }
 
 impl CodexPathIndex {
-    pub(crate) fn insert_path(&mut self, path: PathBuf) {
-        let Some(name) = path.file_name().and_then(|v| v.to_str()).map(str::to_owned) else {
-            return;
-        };
+    fn index_file(by_id: &mut HashMap<String, Vec<PathBuf>>, name: &str, path: &Path) {
         let stem = name
             .strip_suffix(".jsonl.zst")
             .or_else(|| name.strip_suffix(".jsonl"))
-            .unwrap_or(&name);
-        let entry = self.by_id.entry(stem.to_owned()).or_default();
-        if !entry.contains(&path) {
-            entry.push(path.clone());
+            .unwrap_or(name);
+        by_id
+            .entry(stem.to_owned())
+            .or_default()
+            .push(path.to_owned());
+        // A resumed Codex rollout can end in _<segment UUID>. Only the thread
+        // before that suffix owns the messages, just as in session discovery.
+        if let Some(thread) =
+            crate::collectors::codex_rollout::extract_codex_rollout_thread_id(name)
+        {
+            by_id.entry(thread).or_default().push(path.to_owned());
         }
-        if stem.len() > 37 && stem.as_bytes()[stem.len() - 37] == b'-' {
-            let tail = &stem[stem.len() - 36..];
-            if tail.as_bytes()[8] == b'-'
-                && tail.as_bytes()[13] == b'-'
-                && tail.as_bytes()[18] == b'-'
-                && tail.as_bytes()[23] == b'-'
-            {
-                let tail_entry = self.by_id.entry(tail.to_owned()).or_default();
-                if !tail_entry.contains(&path) {
-                    tail_entry.push(path.clone());
-                }
-            }
-        }
+    }
+
+    pub(crate) fn insert_path(&mut self, path: PathBuf) {
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            return;
+        };
         if !self.list.iter().any(|(_, existing)| existing == &path) {
-            self.list.push((name, path));
+            Self::index_file(&mut self.by_id, name, &path);
+            self.list.push((name.to_owned(), path));
         }
     }
 
     fn from_list(list: Vec<(String, PathBuf)>) -> Self {
-        let mut by_id: HashMap<String, Vec<PathBuf>> = HashMap::with_capacity(list.len());
+        let mut by_id = HashMap::with_capacity(list.len());
         for (name, path) in &list {
-            let stem = name
-                .strip_suffix(".jsonl.zst")
-                .or_else(|| name.strip_suffix(".jsonl"))
-                .unwrap_or(name);
-            by_id.entry(stem.to_owned()).or_default().push(path.clone());
-            if stem.len() > 37 && stem.as_bytes()[stem.len() - 37] == b'-' {
-                let tail = &stem[stem.len() - 36..];
-                if tail.as_bytes()[8] == b'-'
-                    && tail.as_bytes()[13] == b'-'
-                    && tail.as_bytes()[18] == b'-'
-                    && tail.as_bytes()[23] == b'-'
-                {
-                    by_id.entry(tail.to_owned()).or_default().push(path.clone());
-                }
-            }
+            Self::index_file(&mut by_id, name, path);
         }
         Self { list, by_id }
     }
 }
 
-pub(crate) fn codex_path_index()
--> &'static RwLock<Option<(Instant, Option<u64>, PathBuf, CodexPathIndex)>> {
-    static INDEX: OnceLock<RwLock<Option<(Instant, Option<u64>, PathBuf, CodexPathIndex)>>> =
+pub(crate) fn codex_path_index() -> &'static RwLock<Option<(Instant, u64, PathBuf, CodexPathIndex)>>
+{
+    static INDEX: OnceLock<RwLock<Option<(Instant, u64, PathBuf, CodexPathIndex)>>> =
         OnceLock::new();
     INDEX.get_or_init(|| RwLock::new(None))
 }
 
+/// A resumed thread can add a file without touching any of its saved fingerprints.
+/// Share the path index across mirror polls instead of walking the tree per session.
+pub(crate) fn has_new_codex_segment(
+    home: &Path,
+    session_id: &str,
+    known: &[TranscriptFileFingerprint],
+) -> bool {
+    let root = home.join(".codex");
+    ensure_codex_path_index(&root);
+    codex_path_index().read().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|(_, _, cached, index)| {
+            *cached == root
+                && index.by_id.get(session_id).is_some_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|path| !known.iter().any(|(old, _, _)| old == path) && path.is_file())
+                })
+        })
+    })
+}
+
 pub(crate) fn ensure_codex_path_index(codex_root: &Path) -> bool {
-    let cur_watched_seq =
-        is_watched_codex_root(codex_root).then(crate::live_watcher::fs_change_seq_codex);
-    if let Ok(guard) = codex_path_index().read() {
-        if let Some((cached_at, cached_watched_seq, ref cached_root, ref index)) = *guard {
-            if cached_root == codex_root
-                && cached_at.elapsed() < Duration::from_secs(30)
-                && !index.list.is_empty()
-            {
-                match (cached_watched_seq, cur_watched_seq) {
-                    (Some(a), Some(b)) if a == b => return true,
-                    (None, None) => return false,
-                    _ => {}
-                }
-            }
-        }
+    let cur_watched_seq = crate::live_watcher::fs_change_seq_codex();
+    if let Ok(guard) = codex_path_index().read()
+        && let Some((cached_at, cached_seq, ref cached_root, ref index)) = *guard
+        && cached_root == codex_root
+        && cached_seq == cur_watched_seq
+        && cached_at.elapsed() < Duration::from_secs(30)
+        && !index.list.is_empty()
+    {
+        return false;
     }
 
     let mut list = Vec::new();

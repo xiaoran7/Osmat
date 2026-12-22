@@ -90,6 +90,7 @@ export function OsmatContextSidebar({
   const [visitedTabs, setVisitedTabs] = useState<ReadonlyArray<RightSidebarTabId>>([]);
   const [hostModalOpen, setHostModalOpen] = useState<boolean>(false);
   const [filesRefresh, setFilesRefresh] = useState(0);
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const rightWidth = clampRightSidebarWidth(store.rightSidebarWidth ?? RIGHT_SIDEBAR_DEFAULT_WIDTH);
 
@@ -187,7 +188,11 @@ export function OsmatContextSidebar({
 
   if (!store.rightSidebarOpen) return null;
 
-  const tab: RightSidebarTabId = showMobileOnly && store.rightSidebarTab === 'terminal' ? 'overview' : store.rightSidebarTab;
+  const tab: RightSidebarTabId =
+    (showMobileOnly && store.rightSidebarTab === 'terminal') ||
+    (isPlatformGateway && (store.rightSidebarTab === 'collab' || store.rightSidebarTab === 'prompts' || store.rightSidebarTab === 'devices' || store.rightSidebarTab === 'terminal'))
+      ? 'overview'
+      : store.rightSidebarTab;
   const isDrilled = tab !== 'overview';
   const tabTitles: Record<RightSidebarTabId, string> = {
     overview: t.auxTitle,
@@ -226,13 +231,13 @@ export function OsmatContextSidebar({
       return isEn ? `${onlineRunners.length} online` : `${onlineRunners.length} 台在线`;
     }
     if (onlineRunners[0]?.deviceName) return onlineRunners[0].deviceName;
-    if (!showMobileOnly && store.connectionMode !== 'android-standalone') {
+    if (!showMobileOnly && !isPlatformGateway && store.connectionMode !== 'android-standalone') {
       return isEn ? 'Local PC' : '本机';
     }
     return '';
   })();
   const hostEntryOnline = Boolean(
-    onlineRunners.length > 0 || (!showMobileOnly && store.connectionMode !== 'android-standalone'),
+    onlineRunners.length > 0 || (!showMobileOnly && !isPlatformGateway && store.connectionMode !== 'android-standalone'),
   );
 
   const dockedResizable = !isMobile && !isOverlay;
@@ -330,26 +335,30 @@ export function OsmatContextSidebar({
           {tab === 'overview' ? (
             <>
               <nav className="ctx-nav-menu" aria-label={t.auxTitle}>
-                <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('collab'))} onClick={() => store.setRightSidebarTab('collab')}>
-                  <span className="ctx-nav-left">
-                    <span className="ctx-nav-tile"><IconTopology size={15} /></span>
-                    <span>{t.tabCollab}</span>
-                  </span>
-                  <span className="ctx-nav-right">
-                    <IconChevronRight size={14} />
-                  </span>
-                </button>
+                {!isPlatformGateway ? (
+                  <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('collab'))} onClick={() => store.setRightSidebarTab('collab')}>
+                    <span className="ctx-nav-left">
+                      <span className="ctx-nav-tile"><IconTopology size={15} /></span>
+                      <span>{t.tabCollab}</span>
+                    </span>
+                    <span className="ctx-nav-right">
+                      <IconChevronRight size={14} />
+                    </span>
+                  </button>
+                ) : null}
 
-                <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('files'))} onClick={() => store.setRightSidebarTab('files')}>
-                  <span className="ctx-nav-left">
-                    <span className="ctx-nav-tile"><IconFileText size={15} /></span>
-                    <span>{t.tabFiles}</span>
-                  </span>
-                  <span className="ctx-nav-right">
-                    {currentWsName ? <span className="ctx-muted-meta" title={currentWsName}>{currentWsName}</span> : null}
-                    <IconChevronRight size={14} />
-                  </span>
-                </button>
+                {!isPlatformGateway || activeRemoteSession ? (
+                  <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('files'))} onClick={() => store.setRightSidebarTab('files')}>
+                    <span className="ctx-nav-left">
+                      <span className="ctx-nav-tile"><IconFileText size={15} /></span>
+                      <span>{t.tabFiles}</span>
+                    </span>
+                    <span className="ctx-nav-right">
+                      {currentWsName ? <span className="ctx-muted-meta" title={currentWsName}>{currentWsName}</span> : null}
+                      <IconChevronRight size={14} />
+                    </span>
+                  </button>
+                ) : null}
 
                 <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('review'))} onClick={() => store.setRightSidebarTab('review')}>
                   <span className="ctx-nav-left">
@@ -364,20 +373,22 @@ export function OsmatContextSidebar({
                   </span>
                 </button>
 
-                <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('prompts'))} onClick={() => store.setRightSidebarTab('prompts')}>
-                  <span className="ctx-nav-left">
-                    <span className="ctx-nav-tile"><IconSpark size={15} /></span>
-                    <span>{t.tabPrompts}</span>
-                  </span>
-                  <span className="ctx-nav-right">
-                    <IconChevronRight size={14} />
-                  </span>
-                </button>
+                {!isPlatformGateway ? (
+                  <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('prompts'))} onClick={() => store.setRightSidebarTab('prompts')}>
+                    <span className="ctx-nav-left">
+                      <span className="ctx-nav-tile"><IconSpark size={15} /></span>
+                      <span>{t.tabPrompts}</span>
+                    </span>
+                    <span className="ctx-nav-right">
+                      <IconChevronRight size={14} />
+                    </span>
+                  </button>
+                ) : null}
 
                 <button type="button" className="ctx-nav-row" onClick={() => setHostModalOpen(true)}>
                   <span className="ctx-nav-left">
                     <span className="ctx-nav-tile"><IconMonitor size={15} /></span>
-                    <span>{showMobileOnly ? (isEn ? 'PC & Remote' : '电脑与远控') : (isEn ? 'Host Status' : '本机电脑状态')}</span>
+                    <span>{isPlatformGateway || showMobileOnly ? (isEn ? 'Workstations & Remote' : '工作站与远控') : (isEn ? 'Host Status' : '本机电脑状态')}</span>
                   </span>
                   <span className="ctx-nav-right">
                     <span className={`remote-status-dot ${hostEntryOnline ? 'online' : ''}`} aria-hidden="true" />
@@ -386,7 +397,7 @@ export function OsmatContextSidebar({
                   </span>
                 </button>
 
-                {showMobileOnly ? (
+                {showMobileOnly && !isPlatformGateway ? (
                   <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('devices'))} onClick={() => store.setRightSidebarTab('devices')}>
                     <span className="ctx-nav-left">
                       <span className="ctx-nav-tile"><IconPhone size={15} /></span>

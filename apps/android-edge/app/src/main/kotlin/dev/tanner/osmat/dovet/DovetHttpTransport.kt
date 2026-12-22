@@ -91,6 +91,7 @@ internal object DovetHttpTransport {
         for (attempt in 0 until maxAttempts) {
             if (attempt > 0) runCatching { Thread.sleep(200L) }
             var conn: HttpURLConnection? = null
+            var shouldDisconnect = true
             try {
                 conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = method
@@ -125,6 +126,7 @@ internal object DovetHttpTransport {
                     lastResp = resp
                     continue
                 }
+                if (code in 200..299 && bytes.size < maxResponseBytes) shouldDisconnect = false
                 return resp
             } catch (e: DovetGuards.DovetUrlException) {
                 return BinaryHttpResp(false, 400, ByteArray(0), e.message)
@@ -135,7 +137,7 @@ internal object DovetHttpTransport {
                 lastErr = err
                 break
             } finally {
-                conn?.disconnect()
+                if (shouldDisconnect) conn?.disconnect()
             }
         }
         if (lastResp != null) return lastResp
@@ -151,6 +153,7 @@ internal object DovetHttpTransport {
         openSink: (contentType: String?, contentLength: Long) -> OutputStream,
     ): StreamDownloadResp {
         var conn: HttpURLConnection? = null
+        var shouldDisconnect = true
         return try {
             val uri = validateFullRequestUrl(urlStr)
             conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
@@ -193,6 +196,7 @@ internal object DovetHttpTransport {
                 }
             }
             sink.flush()
+            shouldDisconnect = false
             StreamDownloadResp(
                 ok = true,
                 status = 200,
@@ -205,7 +209,7 @@ internal object DovetHttpTransport {
         } catch (err: Exception) {
             StreamDownloadResp(false, 502, errorMessage = err.message ?: "Network error")
         } finally {
-            conn?.disconnect()
+            if (shouldDisconnect) conn?.disconnect()
         }
     }
 

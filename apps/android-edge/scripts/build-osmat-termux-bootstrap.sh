@@ -22,9 +22,6 @@ EXTRA_PKGS="${OSMAT_TERMUX_EXTRA_PKGS:-git,libcurl,openssh,ca-certificates}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/app/termux-bootstrap"
 DEFAULT_WORK_DIR="/tmp/osmat-termux-packages"
-if [ -d "/www" ] && [ -w "/www" ]; then
-  DEFAULT_WORK_DIR="/srv/osmat-termux-packages"
-fi
 WORK_DIR="${OSMAT_TERMUX_BUILD_DIR:-$DEFAULT_WORK_DIR}"
 
 if ! command -v docker >/dev/null 2>&1; then

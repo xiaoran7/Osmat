@@ -221,6 +221,9 @@ internal object AgentHubFcmPayloadHandler {
                 if (!allowed) return false
                 if (shouldDropDuplicate(action.eventId)) return false
                 if (completion && action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
+                if (type != "test" && OsmatNotificationHelper.taskInForeground) {
+                    return OsmatNotificationHelper.playAlertSound(context)
+                }
                 runCatching {
                     val nm = OsmatNotificationHelper.ensureAlertChannel(context) ?: return false
                     val tapIntent = Intent(context, MainActivity::class.java).apply {

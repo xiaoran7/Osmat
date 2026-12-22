@@ -20,8 +20,10 @@ import java.nio.charset.CharsetDecoder
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
@@ -164,10 +166,17 @@ class EmbeddedPosixShell(
             else { put("HOME", workspaceRoot.absolutePath); put("TMPDIR", tmpDir.absolutePath); put("TERM", "xterm-256color"); put("LANG", "en_US.UTF-8") }
         }
 
+        while (!processPermits.tryAcquire(50L, TimeUnit.MILLISECONDS)) {
+            currentCoroutineContext().ensureActive()
+        }
         val proc = try {
             pb.start()
-        } catch (e: Exception) {
-            return@withContext failedOutcome(-1, "Failed to spawn shell ($effectiveShell): ${e.message ?: e::class.java.simpleName}", startDir.absolutePath, effectiveEngine, "SHELL_SPAWN_FAILED", System.currentTimeMillis() - startedAt)
+        } catch (e: Throwable) {
+            processPermits.release()
+            if (e is Exception) {
+                return@withContext failedOutcome(-1, "Failed to spawn shell ($effectiveShell): ${e.message ?: e::class.java.simpleName}", startDir.absolutePath, effectiveEngine, "SHELL_SPAWN_FAILED", System.currentTimeMillis() - startedAt)
+            }
+            throw e
         }
 
         val outBuffer = ConcurrentByteBuffer(MAX_OUTPUT_BYTES)
@@ -179,8 +188,8 @@ class EmbeddedPosixShell(
                 runCatching { if (proc.isAlive) proc.destroyForcibly() }
             }
         }
-        onActiveProcess?.invoke(proc)
         try {
+            onActiveProcess?.invoke(proc)
             currentCoroutineContext().ensureActive()
             runCatching { proc.outputStream.close() }
             outFuture = drainBoundedAsync(proc.inputStream, outBuffer, "stdout", onOutputDelta)
@@ -232,6 +241,7 @@ class EmbeddedPosixShell(
             outFuture?.cancel(true)
             errFuture?.cancel(true)
             runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            processPermits.release()
         }
     }
 
@@ -340,9 +350,12 @@ class EmbeddedPosixShell(
             "whitelist",
             "unplug",
         )
-        private val ioDrainPool = Executors.newCachedThreadPool { r ->
+        private val processPermits = Semaphore(4, true)
+        private val ioDrainPool = ThreadPoolExecutor(
+            8, 8, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(),
+        ) { r ->
             Thread(r, "osmat-posix-io").apply { isDaemon = true }
-        }
+        }.apply { allowCoreThreadTimeOut(true) }
 
         /**
          * Rejects infinite/polling `while ... sleep` loops and excessive `sleep >= 30` calls.

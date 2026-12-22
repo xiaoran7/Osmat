@@ -35,7 +35,7 @@ export interface RemoteLaunchTarget {
   runnerName: string;
   /** Exact wire workspace ID (`ws-...`) or authorized path sent to runner `connect`. */
   workspacePath: string;
-  /** Human-readable normalized path (`D:/DemoSpace/Project/Example-App`). */
+  /** Human-readable normalized path (`D:/Workspace/Project/Example-App`). */
   displayPath?: string;
   /** Clean folder basename (`Example-App`). */
   label: string;
@@ -384,6 +384,7 @@ function unavailableReason(choice: RemoteAgentChoice, isEn: boolean) {
 export function ComposerRemoteAgentPopover({
   runners,
   localAgents,
+  hideLocalAgents = false,
   currentRunnerId,
   currentAgentId,
   desktop,
@@ -395,6 +396,7 @@ export function ComposerRemoteAgentPopover({
 }: {
   runners: readonly RemoteRunnerInfo[];
   localAgents: OsmatProductStore['agents'];
+  hideLocalAgents?: boolean;
   currentRunnerId?: string;
   currentAgentId: string;
   desktop: boolean;
@@ -430,9 +432,16 @@ export function ComposerRemoteAgentPopover({
       aria-label={isEn ? 'Choose agent' : '选择 Agent'}
     >
       <div className="composer-tier-list">
-        <div className="composer-tier-section-label">{isEn ? 'This device' : '本机'}</div>
-        {localAgents.map(agent => option(agent.id, agent.label,
-          agent.available ? undefined : (isEn ? 'Unavailable' : '暂不可用'), () => onSelectLocal(agent.id)))}
+        {!hideLocalAgents ? (
+          <>
+            <div className="composer-tier-section-label">{isEn ? 'This device' : '本机'}</div>
+            {localAgents.map(agent => option(agent.id, agent.label,
+              agent.available ? undefined : (isEn ? 'Unavailable' : '暂不可用'), () => onSelectLocal(agent.id)))}
+          </>
+        ) : null}
+        {devices.length === 0 && hideLocalAgents ? (
+          <div className="composer-ctx-empty">{isEn ? 'No workstations bound yet' : '尚未绑定在线工作站'}</div>
+        ) : null}
         {devices.map(runner => {
           const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });
           if (!choices.length && runner.localDirect) return null;

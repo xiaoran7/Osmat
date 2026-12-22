@@ -392,6 +392,7 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
   return (
     <div
       role="listbox"
+      className="composer-slash-menu"
       aria-label={match.mode === 'slash' ? (isEn ? 'Slash commands' : '斜杠命令') : (isEn ? 'Workspace files' : '工作区文件')}
       style={{
         display: 'flex',

@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { isAndroidLoopbackHostRuntime } from '../state/productAndroidBridge';
 import {
   DEFAULT_DESKTOP_WALLPAPER_URL,
   DEFAULT_MOBILE_WALLPAPER_URL,
@@ -87,9 +88,14 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
           <source media="(orientation: portrait)" srcSet={DEFAULT_MOBILE_WALLPAPER_URL} />
           <img
             className="osmat-backdrop-media osmat-backdrop-osma"
-            src={DEFAULT_DESKTOP_WALLPAPER_URL}
+            src={isAndroidLoopbackHostRuntime() ? DEFAULT_MOBILE_WALLPAPER_URL : DEFAULT_DESKTOP_WALLPAPER_URL}
             alt=""
             decoding="async"
+            onError={(e) => {
+              if (e.currentTarget.dataset.fallbackApplied || e.currentTarget.getAttribute('src') === DEFAULT_MOBILE_WALLPAPER_URL) return;
+              e.currentTarget.dataset.fallbackApplied = '1';
+              e.currentTarget.src = DEFAULT_MOBILE_WALLPAPER_URL;
+            }}
           />
         </picture>
       ) : background.mode === 'media' && mediaSrc ? (

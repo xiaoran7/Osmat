@@ -28,6 +28,6 @@
 | :--- | :--- | :--- |
 | **1. 缺 Android 原生源码** | 无法自主编译审计权限与硬件密钥库 | 独立构建 `apps/android-edge`（`dev.tanner.osmat`），集成 StrongBox/TEE、Shizuku 与内置 Termux |
 | **2. 回环免鉴权控制面** | 跨设备暴露即裸奔或无法远程连接 | Node 内置常量时间 `OSMAT_API_TOKEN` 与 `Origin`/`Host` 白名单；Android 回环强检 256-bit `X-Osmat-Token` |
-| **3. 伪幂等 `clientRunId`** | 弱网重发重复派生并发控屏任务 | 建立 `(principal, clientRunId) -> runId` 原子幂等索引，重试复用原实例 |
-| **4. 审批与实时流悬空** | 仅靠轮询，缺人类实时拦截通道 | 原生提供 `/v1/runs/stream`、`/v1/runs/:id/events` SSE 流与 `HardwareApprovalRequest` 挂起/唤醒闭环 |
+| **3. 伪幂等 `clientRunId`** | 弱网重发重复派生并发控屏任务 | 建立 `(clientId, clientRunId) -> runId` 幂等索引（缺省 `anon-client`，附 SHA-256 载荷冲突校验），重试复用原实例 |
+| **4. 审批与实时流悬空** | 仅靠轮询，缺人类实时拦截通道 | 原生提供 `GET /v1/events`、`POST /v1/runs/stream`、`GET /v1/runs/:runId/events` SSE 流与 `HardwareApprovalRequest` 挂起/唤醒闭环 |
 | **5. 录制像素硬编码** | 跨分辨率副屏重放点击全部偏靶 | `MobileScreenAnchor` 强制 `[0, 1]` 归一化 `(xNorm, yNorm)` 叠加语义匹配与单次有界修复 |

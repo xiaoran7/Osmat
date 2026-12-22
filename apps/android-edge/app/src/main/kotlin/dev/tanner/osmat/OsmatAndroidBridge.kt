@@ -243,6 +243,7 @@ class OsmatAndroidBridge(
     @JavascriptInterface fun openAlertChannelSettings(): Boolean { activity.runOnUiThread { OsmatNotificationHelper.openAlertChannelSettings(activity) }; return true }
     @JavascriptInterface fun setNativeAlertsEnabled(enabled: Boolean): Boolean = OsmatNotificationHelper.setAlertsEnabled(appContext, enabled)
     @JavascriptInterface fun postAlertNotification(title: String, body: String): Boolean = OsmatNotificationHelper.postAlertNotification(activity, title, body)
+    @JavascriptInterface fun playAlertSound(): Boolean = OsmatNotificationHelper.playAlertSound(activity)
     @JavascriptInterface fun isPersistentKeepAliveEnabled(): Boolean = OsmatNotificationHelper.isPersistentKeepAliveEnabled(appContext)
 
     @JavascriptInterface
@@ -258,8 +259,7 @@ class OsmatAndroidBridge(
     @JavascriptInterface fun requestOverlayPermission(): Boolean = OsmatWorkOverlayManager.requestOverlayPermission(activity)
     @JavascriptInterface fun isWorkOverlayEnabled(): Boolean = OsmatWorkOverlayManager.isEnabled(appContext)
     @JavascriptInterface fun releaseAbi(): String = BuildConfig.FLAVOR
-    @JavascriptInterface fun isAppInForeground(): Boolean =
-        OsmatNotificationHelper.isForegroundVisible || OsmatWorkOverlayManager.showingSession
+    @JavascriptInterface fun isAppInForeground(): Boolean = OsmatNotificationHelper.taskInForeground
 
     @JavascriptInterface
     fun setWorkOverlayEnabled(enabled: Boolean): Boolean {
@@ -276,6 +276,17 @@ class OsmatAndroidBridge(
 
     @JavascriptInterface
     fun setOverlayToolActivity(enabled: Boolean) = OsmatWorkOverlayManager.setToolActivity(enabled)
+
+    @JavascriptInterface
+    fun setFloatingSessionKey(key: String) {
+        activity.floatingSessionKey = key
+        OsmatWorkOverlayManager.onSessionChanged(activity)
+    }
+
+    @JavascriptInterface
+    fun setOverlayAppearance(dark: Boolean, fill: String, ink: String) {
+        OsmatWorkOverlayManager.setAppearance(dark, fill, ink)
+    }
 
     @JavascriptInterface
     fun setTaskAlerts(enabled: Boolean, replies: Boolean, approvals: Boolean) {

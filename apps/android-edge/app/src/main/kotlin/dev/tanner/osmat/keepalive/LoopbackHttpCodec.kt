@@ -38,6 +38,7 @@ internal object LoopbackHttpCodec {
         val body: String,
         val rawQuery: String = "",
         val bodyBytes: ByteArray = ByteArray(0),
+        val httpVersion: String = "HTTP/1.1",
     )
 
     fun readRequest(input: InputStream): ParsedHttpRequest? {
@@ -49,6 +50,7 @@ internal object LoopbackHttpCodec {
         }
         val method = parts[0].uppercase(Locale.US)
         val rawTarget = parts[1]
+        val httpVersion = parts.getOrNull(2)?.uppercase(Locale.US) ?: "HTTP/1.0"
         val qIndex = rawTarget.indexOf('?')
         val path = if (qIndex >= 0) rawTarget.substring(0, qIndex) else rawTarget
         val rawQuery = if (qIndex >= 0) rawTarget.substring(qIndex + 1) else ""
@@ -69,7 +71,13 @@ internal object LoopbackHttpCodec {
             if (colon > 0) {
                 val name = line.substring(0, colon).trim()
                 val value = line.substring(colon + 1).trim()
-                headers[name] = value
+                if (name.equals("connection", ignoreCase = true)) {
+                    val existingKey = headers.keys.firstOrNull { it.equals("connection", ignoreCase = true) } ?: name
+                    val prev = headers[existingKey]
+                    headers[existingKey] = if (prev.isNullOrEmpty()) value else "$prev, $value"
+                } else {
+                    headers[name] = value
+                }
                 if (name.equals("transfer-encoding", ignoreCase = true)) {
                     hasTransferEncoding = true
                 } else if (name.equals("content-length", ignoreCase = true)) {
@@ -127,7 +135,7 @@ internal object LoopbackHttpCodec {
         } else {
             ""
         }
-        return ParsedHttpRequest(method, path, query, headers, body, rawQuery, rawBytes)
+        return ParsedHttpRequest(method, path, query, headers, body, rawQuery, rawBytes, httpVersion)
     }
 
     fun reasonPhrase(status: Int): String = when (status) {
@@ -175,7 +183,7 @@ internal object LoopbackHttpCodec {
             append("X-Osmat-Auth-Mode: cookie-free-bearer\r\n")
             append("Access-Control-Allow-Origin: http://$loopbackHost:$boundPort\r\n")
             append("Access-Control-Allow-Methods: GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar\r\n")
             append(if (keepAlive) "Connection: keep-alive\r\nKeep-Alive: timeout=12, max=100\r\n\r\n" else "Connection: close\r\n\r\n")
         }.toByteArray(StandardCharsets.UTF_8)
         output.write(header)
@@ -278,10 +286,10 @@ internal object LoopbackHttpCodec {
         output.flush()
     }
 
-    fun writeSseEventWithId(output: OutputStream, seq: Long, event: String, dataJson: String) {
+    fun writeSseEventWithId(output: OutputStream, seq: Long, event: String, dataJson: String, flush: Boolean = true) {
         val frame = formatSseEventWithId(seq, event, dataJson).toByteArray(StandardCharsets.UTF_8)
         output.write(frame)
-        output.flush()
+        if (flush) output.flush()
     }
 
     fun writeStaticAsset(

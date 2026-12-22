@@ -12,13 +12,14 @@ import { MESSAGES } from '../i18n/messages';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import type { RemoteRunnerInfo } from './agenthubRemoteFold';
 import { getAgentBrandMeta, normalizeAgentProviderId } from './agenthubSessionTree';
+import { isPlatformGatewayBuild } from './platformGateway';
 
 export interface CleanRunnerWorkspace {
   /** Exact wire workspace ID or path expected by runner `fs_guard` / `connect` command. */
   wireWorkspaceId: string;
   /** Human-readable folder basename (e.g. `Example-App`). Never an opaque `ws-*` ID. */
   name: string;
-  /** Human-readable normalized directory path (e.g. `D:/DemoSpace/Project/Example-App`). */
+  /** Human-readable normalized directory path (e.g. `D:/Workspace/Project/Example-App`). */
   displayPath: string;
 }
 
@@ -76,7 +77,7 @@ export function isOpaqueWorkspaceId(raw: string | undefined): boolean {
 }
 
 /**
- * Normalizes Windows/POSIX paths and fixes runner redacted drive syntax (`D: Demospace/...` -> `D:/Demospace/...`).
+ * Normalizes Windows/POSIX paths and fixes runner redacted drive syntax (`D: Workspace/...` -> `D:/Workspace/...`).
  */
 export function normalizeReadableWorkspacePath(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -136,7 +137,7 @@ export function buildCleanRunnerWorkspaces(
     const norm = normalizeReadableWorkspacePath(rawCandPath);
     if (!norm || isOpaqueWorkspaceId(norm)) continue;
     const key = canonicalPathKey(norm);
-    // Prefer paths with mixed-case segments (e.g. `D:/DemoSpace`) over all-lowercase redacted labels
+    // Prefer paths with mixed-case segments (e.g. `D:/Workspace`) over all-lowercase redacted labels
     const prev = candidateCasing.get(key);
     if (!prev || (/[A-Z]/.test(norm.slice(2)) && !/[A-Z]/.test(prev.slice(2)))) {
       candidateCasing.set(key, norm);
@@ -340,10 +341,11 @@ export function formatAgentHubBannerError(rawError: string, isEn = false): Forma
   const detail = rawError.trim().replace(/\s+/g, ' ');
   if (!detail) return { summary: '', detail: '' };
   const lower = detail.toLowerCase();
+  const brand = isPlatformGatewayBuild() ? 'Osmat' : 'AgentHub';
 
   if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized') || lower.includes('auth')) {
     return {
-      summary: isEn ? 'AgentHub sign-in expired' : 'AgentHub 登录已失效，请重新登录',
+      summary: isEn ? `${brand} sign-in expired` : `${brand} 登录已失效，请重新登录`,
       detail,
     };
   }
@@ -355,19 +357,19 @@ export function formatAgentHubBannerError(rawError: string, isEn = false): Forma
     lower.includes('network')
   ) {
     return {
-      summary: isEn ? 'AgentHub Gateway unreachable · retrying…' : 'AgentHub 网关暂时不可达，正在后台重试',
+      summary: isEn ? `${brand} Gateway unreachable · retrying…` : `${brand} 网关暂时不可达，正在后台重试`,
       detail,
     };
   }
   if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('abort')) {
     return {
-      summary: isEn ? 'AgentHub Gateway timed out · retrying…' : 'AgentHub 网关连接超时，正在后台重试',
+      summary: isEn ? `${brand} Gateway timed out · retrying…` : `${brand} 网关连接超时，正在后台重试`,
       detail,
     };
   }
   if (lower.includes('http 5') || lower.includes('http_5') || lower.includes('502') || lower.includes('503') || lower.includes('504')) {
     return {
-      summary: isEn ? 'AgentHub Gateway temporarily unavailable' : 'AgentHub 网关暂时异常，正在后台重试',
+      summary: isEn ? `${brand} Gateway temporarily unavailable` : `${brand} 网关暂时异常，正在后台重试`,
       detail,
     };
   }

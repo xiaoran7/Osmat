@@ -20,8 +20,8 @@
 
 ---
 
-## 3. QuickJS `Codemode`（`quickjs-wasi` `~622 KB` WASM）批处理沙箱
+## 3. QuickJS `Codemode`（`quickjs-wasi` `~622.5 KiB` WASM）批处理沙箱
 
-1. **`.d.ts` 工具签名压缩**：`compileToolsToTypeDeclarations` 将 JSON Schema 编译为紧凑 TypeScript 声明（超出预算显式标注 `+N more` 防工具缺失幻觉），节省 `75%+` Prompt Token。
-2. **硬隔离执行与死循环秒断**：服务端通过 `quickjs-wasi` 独立实例运行，强制 `64 MiB` 堆上限、冻结内置原型、Levenshtein `<= 3` 工具名拼写纠错 `Proxy`、最多 `64` 次工具调用配额，以及字节码 + 每 `50` 微任务 `SharedArrayBuffer` 原子中断（封死同步死循环与 `while(true) await` 微任务死循环）；同构预览沙箱同步遮蔽宏/微任务定时器并做锁内序列化。
+1. **`.d.ts` 工具签名压缩**：`compileToolsToTypeDeclarations` 将 JSON Schema 编译为紧凑 TypeScript 声明（超出预算显式标注 `+N more` 防工具缺失幻觉）。
+2. **硬隔离执行与死循环秒断**：服务端通过 `quickjs-wasi` 独立实例运行，强制 `64 MiB` 堆上限、冻结内置原型、Levenshtein `<= 3` 工具名拼写纠错 `Proxy`、工具调用配额默认 `24` / 上限 `64`（`quickjs-runner.ts`），以及**零 Atomics 中断回调**（每 `64` 次字节码轮询采样 `performance.now()`、指令计数上限 `50_000_000`、`AbortSignal` 与 `setTimeout` 看门狗，默认超时 `3_000 ms` / 上限 `15_000 ms`）+ 每 `50` 微任务（`JOBS_PER_POLL = 50`）检查；同构预览沙箱同步遮蔽宏/微任务定时器并做锁内序列化。
 3. **硬件门禁零绕过与崩溃重放**：沙箱无直接宿主 I/O，每次 `await tools.*` 均经宿主路径沙箱、硬件签名与收银台硬围栏校验，并由 `CodemodeJournal` 支持幂等日志重放。

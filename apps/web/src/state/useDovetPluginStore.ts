@@ -168,7 +168,7 @@ export function useDovetPluginStore(params: {
   }, []);
 
   const reloadConfig = useCallback(async () => {
-    if (connectionMode === 'browser-local') return;
+    if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
     const previous = configRef.current;
     const cfg = await fetchDovetPluginConfig();
     if (cfg && previous === configRef.current) {
@@ -182,7 +182,7 @@ export function useDovetPluginStore(params: {
   }, [connectionMode, reloadConfig]);
 
   const refreshChannels = useCallback(async () => {
-    if (!configRef.current.enabled || connectionMode === 'browser-local') return;
+    if (!configRef.current.enabled || connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
     const startedAt = serviceRevision.current;
     const res = await fetchDovetChannels();
     if (startedAt === serviceRevision.current && res.ok && res.data?.channels) {
@@ -199,7 +199,7 @@ export function useDovetPluginStore(params: {
         ? readMessageAnchor(roomKey(configRef.current, room)) : undefined;
       let cursor = beforeId;
       const items: DovetMessageItem[] = [];
-      for (;;) {
+      for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
         const res = await fetchDovetMessages({ room, beforeId: cursor, limit: cursor === undefined ? PAGE_SIZE : 30 });
         if (!pendingPages.current.has(request)) return;
         if (!res.ok || !res.data) {
@@ -209,8 +209,8 @@ export function useDovetPluginStore(params: {
         const page = res.data;
         items.push(...page.items);
         const first = Math.min(...page.items.map(item => item.id));
-        if (!anchor || !page.hasMore || !page.items.length || first <= anchor.id ||
-          (cursor !== undefined && first >= cursor)) {
+        if (!anchor || !page.hasMore || !page.items.length || first <= Number(anchor.id) ||
+          pageIdx === 19 || (cursor !== undefined && first >= cursor)) {
           return { items: items.filter(item => !request.revoked.has(item.id)), hasMore: page.hasMore };
         }
         cursor = first;
@@ -353,7 +353,10 @@ export function useDovetPluginStore(params: {
           return;
         }
         if (ev.type === 'channelRemoved') {
+          for (const req of [...pendingPages.current]) if (req.room === ev.room) pendingPages.current.delete(req);
           setChannels((prev) => prev.filter((c) => c.room !== ev.room));
+          setRoomPages((prev) => { if (!prev.has(ev.room)) return prev; const next = new Map(prev); next.delete(ev.room); return next; });
+          setUnreadByRoom((prev) => { if (!prev.has(ev.room)) return prev; const next = new Map(prev); next.delete(ev.room); return next; });
           if (activeRoomRef.current === ev.room) {
             setActiveRoom('osmat');
             activeRoomRef.current = 'osmat';
@@ -527,7 +530,10 @@ export function useDovetPluginStore(params: {
       onToastRef.current(res.message ?? '删除频道失败');
       return false;
     }
+    for (const req of [...pendingPages.current]) if (req.room === room) pendingPages.current.delete(req);
     setChannels((prev) => prev.filter((c) => c.room !== room));
+    setRoomPages((prev) => { if (!prev.has(room)) return prev; const next = new Map(prev); next.delete(room); return next; });
+    setUnreadByRoom((prev) => { if (!prev.has(room)) return prev; const next = new Map(prev); next.delete(room); return next; });
     if (activeRoomRef.current === room) selectRoom('osmat');
     return true;
   }, [selectRoom, revision]);
@@ -549,10 +555,12 @@ export function useDovetPluginStore(params: {
   );
   const osmatUnread = unreadByRoom.get('osmat') ?? 0;
 
-  return {
+  const roomScopeKey = roomKey(config, activeRoom);
+
+  return useMemo(() => ({
     config,
     serviceRevision: revision,
-    roomScopeKey: roomKey(config, activeRoom),
+    roomScopeKey,
     channels,
     activeRoom,
     roomPages,
@@ -578,5 +586,11 @@ export function useDovetPluginStore(params: {
     deleteChannel,
     revokeMessage,
     markRoomRead,
-  };
+  }), [
+    config, revision, roomScopeKey, channels, activeRoom, roomPages, unreadByRoom,
+    totalUnread, osmatUnread, streamState, loadingRoom, sending, savingConfig,
+    selectRoom, reloadConfig, saveConfig, probeConnection, refreshRoom, refreshChannels,
+    loadOlderMessages, sendText, deliverFile, uploadFiles, pullMessageToWorkspace,
+    createChannel, deleteChannel, revokeMessage, markRoomRead,
+  ]);
 }

@@ -76,7 +76,7 @@ export function useMagpiePluginStore(params: {
   windowRef.current = windowVal;
 
   const reloadConfig = useCallback(async () => {
-    if (connectionMode === 'browser-local') return;
+    if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
     const cfg = await fetchMagpiePluginConfig();
     if (cfg) setConfig(cfg);
   }, [connectionMode]);
@@ -87,7 +87,7 @@ export function useMagpiePluginStore(params: {
 
   // Lightweight statusline poll ONLY when plugin is explicitly enabled
   useEffect(() => {
-    if (!config.enabled || !config.effectiveBaseUrl || connectionMode === 'browser-local') {
+    if (!config.enabled || !config.effectiveBaseUrl || connectionMode === 'browser-local' || connectionMode === 'platform-gateway') {
       setStatusline(null);
       return;
     }

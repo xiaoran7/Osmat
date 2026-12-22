@@ -397,6 +397,24 @@ pub fn ensure_runner_identity_initialized(binary_path: &Path, osmat_dir: &Path) 
     Ok(identity_path)
 }
 
+fn live_codex_endpoint() -> Option<String> {
+    if env::var_os("AGENTHUB_CODEX_REMOTE").is_some()
+        || env::var_os("AGENTHUB_CODEX_SHARED").is_some()
+    {
+        return None;
+    }
+    let path = env::var_os("AGENTHUB_CODEX_SHARED_STATE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| legacy_agenthub_home_dir().join("codex-shared.json"));
+    let state = read_json_object(&path)?;
+    let url = state.get("listen_url")?.as_str()?;
+    let port = url.strip_prefix("ws://127.0.0.1:")?.parse::<u16>().ok()?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    Some(url.to_owned())
+}
+
 /// Builds unified launch arguments so `osmat-runner.exe` reads/writes strictly from
 /// `~/.Osmat/runner/` (`identity.json`, `device.json`, `binding.json`, `local-web.token`,
 /// `agenthub.db`) instead of drifting back to `~/.agenthub/`.
@@ -440,6 +458,10 @@ pub fn build_unified_runner_launch_spec(
     };
 
     args.push("web".to_string());
+    if let Some(url) = live_codex_endpoint() {
+        args.push("--codex-remote".to_string());
+        args.push(url);
+    }
     args.push("--port".to_string());
     args.push(port.to_string());
     args.push("--open-browser".to_string());

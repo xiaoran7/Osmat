@@ -389,8 +389,10 @@ fn spawn_runner_watchdog_once() {
         let backoffs_ms = [2_000u64, 5_000, 15_000, 30_000];
         let mut consecutive_restarts = 0usize;
         let mut healthy_since = Instant::now();
+        let mut idle_streak = 0u32;
         loop {
-            thread::sleep(Duration::from_secs(5));
+            let wait_secs = if idle_streak >= 3 { 30 } else if idle_streak >= 1 { 15 } else { 5 };
+            thread::sleep(Duration::from_secs(wait_secs));
             if APP_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 break;
             }
@@ -398,14 +400,17 @@ fn spawn_runner_watchdog_once() {
                 || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst)
                 || !load_runner_prefs().auto_start_with_osmat
             {
+                idle_streak = idle_streak.saturating_add(1);
                 continue;
             }
             if is_managed_runner_alive().is_some() {
                 if healthy_since.elapsed() >= Duration::from_secs(60) {
                     consecutive_restarts = 0;
                 }
+                idle_streak = idle_streak.saturating_add(1);
                 continue;
             }
+            idle_streak = 0;
             let port = configured_runner_port();
             let live_now = probe_local_runner_live(port, &osmat_runner_home_dir(), &legacy_agenthub_home_dir());
             if live_now.http_reachable || live_now.running_pid.is_some() {

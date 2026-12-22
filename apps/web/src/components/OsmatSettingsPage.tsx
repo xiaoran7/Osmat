@@ -5,9 +5,10 @@
  * - Single unified frameless header with drag support & Windows 11 caption controls on desktop.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
+import { memo, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
+import { usePlatformGateway } from '../lib/platformGateway';
 import type { OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -34,9 +35,19 @@ import { consumeTopOverlayBack, registerOverlayBackHandler, type OsmatThemeMode 
 import { SettingsAppearanceSection } from './SettingsAppearanceSection';
 import { clientVersion } from '../lib/clientRelease';
 import { SettingsChatPanel, SettingsNotificationsPanel } from './SettingsChatAndNotifPanels';
-import { SettingsConnectionPanel } from './SettingsConnectionPanel';
+import { SettingsConnectionPanel, formatHostSummary } from './SettingsConnectionPanel';
 import { SettingsPluginsPanel, SettingsSystemPanel, type PluginSubView } from './SettingsPluginsAndSystemPanels';
 import { SettingsUsagePanel, type UsageSubView } from './SettingsUsagePanel';
+import { PlatformAccountPanel } from './PlatformAccountPanel';
+import {
+  PlatformDevicesPanel,
+  PlatformNotificationsPanel,
+  PlatformSystemAuditPanel,
+} from './PlatformDevicesAndAuditPanels';
+
+const PlatformInsightsPanel = lazy(() =>
+  import('./AgentHubInsightsPanel').then((m) => ({ default: m.AgentHubInsightsPanel })),
+);
 
 export type SettingsCategoryId = 'connection' | 'usage' | 'plugins' | 'chat' | 'notifications' | 'appearance' | 'system';
 
@@ -131,6 +142,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
       setSearchQuery('');
       searchOrigin.current = '';
       setMobileDrillOpen(false);
+      setDrillDir('none');
       setHeaderScrolled(false);
       const restoreTarget = prevFocusRef.current;
       prevFocusRef.current = null;
@@ -150,6 +162,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     if (!externalNavTarget || externalNavTarget.seq <= 0) return;
     setActiveCategory(externalNavTarget.category);
     setSearchQuery('');
+    setDrillDir(isMobile ? 'forward' : 'none');
     if (isMobile) setMobileDrillOpen(true);
     const requestedSub = externalNavTarget.subView ?? externalNavTarget.pluginSubView;
     if (externalNavTarget.category === 'plugins' && requestedSub) {
@@ -162,22 +175,28 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [externalNavTarget, isMobile, Boolean(magpiePlugin)]);
 
+  const [drillDir, setDrillDir] = useState<'none' | 'forward' | 'back'>('none');
   const usageDetail = activeCategory === 'usage' && usageView !== 'root' && !searchQuery.trim() && (!isMobile || mobileDrillOpen);
   const navigateUsage = useCallback((view: UsageSubView) => {
+    setDrillDir(view === 'root' ? 'back' : 'forward');
     setUsageView(view);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
   }, []);
   const back = useRef<() => void>(() => {});
   back.current = () => {
-    if (searchQuery) setSearchQuery('');
+    if (searchQuery) { setDrillDir('none'); setSearchQuery(''); }
     else if (usageDetail) navigateUsage('root');
     else if (searchOrigin.current) {
       setSearchQuery(searchOrigin.current);
       searchOrigin.current = '';
+      setDrillDir('back');
       setMobileDrillOpen(false);
     }
-    else if (isMobile && mobileDrillOpen) setMobileDrillOpen(false);
+    else if (isMobile && mobileDrillOpen) {
+      setDrillDir('back');
+      setMobileDrillOpen(false);
+    }
     else store.setSettingsOpen(false);
   };
   useLayoutEffect(() => {
@@ -186,6 +205,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
 
   const handleSelectCategory = useCallback((id: SettingsCategoryId) => {
     searchOrigin.current = searchQuery;
+    setDrillDir(isMobile ? 'forward' : 'none');
     setActiveCategory(id);
     setConnSubTarget({ seq: 0 });
     setPluginSubTarget({ seq: 0 });
@@ -202,16 +222,73 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   }, []);
 
   const localizedConn = formatLocalizedConnectionLabel(store, locale, t);
-  const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
+  const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const platformCtx = usePlatformGateway();
+  const showMobileOnly = !isPlatformGateway && isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
 
   const onlineRunnersCount = (agentHub?.runners ?? []).filter((r) => r.online).length;
 
   const categories = useMemo<ReadonlyArray<SettingsNavDef>>(
-    () => [
+    () =>
+      isPlatformGateway
+        ? [
+            {
+              id: 'connection',
+              label: isEn ? 'Account & Security' : '账号与安全',
+              summary: platformCtx.account?.user.email || 'Osmat',
+              icon: <IconShieldKey size={16} />,
+              keywords: 'account 账号 security 密码 password sessions 会话 avatar 头像 workspace 工作区 sign out 退出',
+            },
+            {
+              id: 'plugins',
+              label: isEn ? 'Workstations & Devices' : '设备与工作站',
+              summary: isEn ? `${onlineRunnersCount} online · Binding & Remote` : `${onlineRunnersCount} 台在线 · 绑定码与远控`,
+              icon: <IconMonitor size={16} />,
+              keywords: 'devices 设备 binding 绑定码 runner osmat-runner workstation 工作站 远控 telemetry 硬件',
+            },
+            {
+              id: 'usage',
+              label: isEn ? 'Usage & Capabilities' : '用量与能力',
+              summary: isEn ? 'Tokens · Cost · MCP · Plugins' : 'Token · 费用 · MCP 与插件',
+              icon: <IconBarChart size={16} />,
+              keywords: 'usage 用量 统计 insights token cost 费用 mcp skills plugins 插件',
+            },
+            {
+              id: 'chat',
+              label: t.secChat,
+              summary: isEn ? 'Thinking, Tools & Drafts' : '思考过程 · 工具合并 · 草稿',
+              icon: <IconChat size={16} />,
+              keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 draft 草稿 代码换行`,
+            },
+            {
+              id: 'notifications',
+              label: t.secNotifications,
+              summary: isEn ? 'Web Push & Alerts' : '浏览器推送与提醒',
+              icon: <IconAlertFence size={16} />,
+              keywords: `${t.secNotifications} notify 通知 提醒 审批 web push 推送`,
+            },
+            {
+              id: 'appearance',
+              label: isEn ? 'Appearance & Backdrop' : '外观与背景',
+              summary: prefs.surfaceStyle === 'solid' ? t.surfaceSolid : t.surfaceAcrylic,
+              icon: <IconSpark size={16} />,
+              keywords: `${t.secAppearance} language 语言 主题 theme 亚克力 磨砂 acrylic 壁纸 wallpaper 字体 accent 桂花`,
+            },
+            {
+              id: 'system',
+              label: isEn ? 'Audit & About' : '审计与关于',
+              summary: `v${clientVersion}`,
+              icon: <IconPlugins size={16} />,
+              keywords: 'audit 审计 日志 about 关于 version 版本 download 下载 reset 重置',
+            },
+          ]
+        : [
       {
         id: 'connection',
         label: isEn ? 'Account & Models' : '账号与模型',
-        summary: store.settings.hasAgentHubAuth ? 'AgentHub' : localizedConn,
+        summary: store.settings.hasAgentHubAuth
+          ? formatHostSummary(store.settings.agentHubBaseUrl) || 'AgentHub'
+          : localizedConn,
         icon: <IconShieldKey size={16} />,
         keywords: 'account 账号 AgentHub api key model 模型 连接 网关 agenthub local hub 本机控制面',
       },
@@ -268,7 +345,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           : 'desktop 桌面 tray 托盘 zoom 缩放 version 版本 update 检查更新 reset 重置 自启',
       },
     ],
-    [agentHub?.configured, isEn, localizedConn, onlineRunnersCount, prefs.notifications.ntfyEnabled, prefs.surfaceStyle, showMobileOnly, store.serverVersion, store.settings.hasAgentHubAuth, t],
+    [agentHub?.configured, isEn, isPlatformGateway, localizedConn, onlineRunnersCount, platformCtx.account?.user.email, prefs.notifications.ntfyEnabled, prefs.surfaceStyle, showMobileOnly, store.serverVersion, store.settings.agentHubBaseUrl, store.settings.hasAgentHubAuth, t],
   );
 
   if (typeof document === 'undefined') return null;
@@ -288,6 +365,47 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const showMobileIndex = isMobile && !mobileDrillOpen && !q;
 
   const renderActivePane = () => {
+    if (isPlatformGateway) {
+      switch (activeCategory) {
+        case 'connection':
+          return (
+            <PlatformAccountPanel
+              store={store}
+              onWorkspaceSwitched={() => void agentHub?.refreshSnapshot({ forceHello: true })}
+            />
+          );
+        case 'plugins':
+          return <PlatformDevicesPanel store={store} agentHub={agentHub} remoteDesktop={remoteDesktop} />;
+        case 'usage':
+          return (
+            <div className="settings-pane-stack">
+              <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
+                <PlatformInsightsPanel runners={agentHub?.runners ?? []} onToast={store.pushToast} />
+              </Suspense>
+            </div>
+          );
+        case 'chat':
+          return <SettingsChatPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
+        case 'notifications':
+          return <PlatformNotificationsPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} />;
+        case 'appearance':
+          return (
+            <SettingsAppearanceSection
+              themeMode={themeMode}
+              onThemeModeChange={onThemeModeChange}
+              prefs={prefs}
+              updateUiPrefs={updateUiPrefs}
+              customMediaObjectUrl={customMediaObjectUrl}
+              setCustomMediaObjectUrl={setCustomMediaObjectUrl}
+              onToast={store.pushToast}
+              settingsOpen={isOpen}
+              isMobile={false}
+            />
+          );
+        case 'system':
+          return <PlatformSystemAuditPanel store={store} resetAppearance={resetAppearance} />;
+      }
+    }
     switch (activeCategory) {
       case 'connection':
         return (
@@ -308,10 +426,12 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             subView={usageView}
             onNavigate={navigateUsage}
             onOpenPlatformLogin={() => {
+              setDrillDir('none');
               setActiveCategory('connection');
               setConnSubTarget((prev) => ({ view: 'agenthub', seq: prev.seq + 1 }));
             }}
             onOpenMagpieConfig={() => {
+              setDrillDir('none');
               setActiveCategory('plugins');
               setPluginSubTarget((prev) => ({ view: 'magpie', seq: prev.seq + 1 }));
             }}
@@ -406,10 +526,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
                 type="search"
                 placeholder={t.settingsSearchPlaceholder}
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => { setDrillDir('none'); setSearchQuery(e.target.value); }}
               />
               {searchQuery ? (
-                <button type="button" className="remote-search-clear" aria-label="Clear" onClick={() => setSearchQuery('')}>
+                <button type="button" className="remote-search-clear" aria-label="Clear" onClick={() => { setDrillDir('none'); setSearchQuery(''); }}>
                   <IconClose size={12} />
                 </button>
               ) : null}
@@ -441,7 +561,11 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
         ) : null}
 
         <div ref={scrollRef} className="settings-md-detail" onScroll={handleScroll}>
-          <div className="settings-md-detail-inner">
+          <div
+            key={showMobileIndex ? 'index' : q ? 'search' : `${activeCategory}:${usageView}`}
+            className="settings-md-detail-inner"
+            data-dir={drillDir}
+          >
             {q ? (
               <div className="ht-section-card">
                 {matchedCategories.length === 0 ? (

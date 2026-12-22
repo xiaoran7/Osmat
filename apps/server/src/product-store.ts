@@ -54,7 +54,7 @@ export type {
 };
 
 const MAX_CHECKPOINTS = 100;
-const MAX_HOT_SESSIONS = 128;
+const MAX_HOT_SESSIONS = 32;
 
 export class ProductStore {
   readonly dataDir: string | null;
@@ -71,6 +71,7 @@ export class ProductStore {
   private readonly hotSessions = new Map<string, PersistentChatSession>();
   private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
   private readonly sessionEpochs = new Map<string, number>();
+  private readonly sessionRevisions = new Map<string, number>();
   private readonly sessionExtMap = new Map<string, SessionExtRecord>();
   private checkpointsMeta: FileCheckpointRecord[] = [];
   private readonly checkpointsMetaById = new Map<string, FileCheckpointRecord>();
@@ -192,6 +193,8 @@ export class ProductStore {
   getRevision(): number { return this.revision; }
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
+  getSessionRevision(id: string): number | undefined { const c = id.trim(); return this.sessionMeta.has(c) ? (this.sessionRevisions.get(c) ?? 1) : undefined; }
+  private bumpSessionRevision(id: string): void { const c = id.trim(); this.bumpRevision(); this.sessionRevisions.set(c, this.revision); }
 
   getSessionEpoch(sessionId: string): number {
     return this.sessionEpochs.get(sessionId.trim()) ?? 0;
@@ -222,7 +225,7 @@ export class ProductStore {
       if (hot) hot.allowedTools = [...meta.allowedTools];
       this.syncSessionExt(cleanId, meta);
       if (!this.sqlite) this.writer?.markSessionDirty(cleanId);
-      this.bumpRevision();
+      this.bumpSessionRevision(cleanId);
     }
     return [...(meta.allowedTools ?? [])];
   }
@@ -392,7 +395,7 @@ export class ProductStore {
     this.sessionMeta.set(session.sessionId, sessionToSummaryRow(session));
     this.touchHotSession(session);
     this.buildEntryIndex(session.sessionId, session.entries);
-    this.bumpRevision();
+    this.bumpRevision(); this.sessionRevisions.set(session.sessionId, this.revision);
     if (this.sqlite) this.sqlite.scheduleCreateSession(session);
     else this.writer?.markSessionDirty(session.sessionId);
     return cloneSession(session);
@@ -409,7 +412,7 @@ export class ProductStore {
       if (patch.activeLeafId !== undefined || patch.allowedTools !== undefined) {
         this.syncSessionExt(cleanId, meta);
       }
-      this.bumpRevision();
+      this.bumpSessionRevision(cleanId);
       if (this.sqlite) this.sqlite.scheduleUpdateSessionMeta(meta);
       else this.writer?.markSessionDirty(cleanId);
     }
@@ -429,7 +432,7 @@ export class ProductStore {
       hot.todos = meta.todos;
       hot.updatedAt = meta.updatedAt;
     }
-    this.bumpRevision();
+    this.bumpSessionRevision(cleanId);
     if (this.sqlite) this.sqlite.scheduleUpdateTodos(cleanId, meta.updatedAt, meta.todos);
     else this.writer?.markSessionDirty(cleanId);
   }
@@ -482,7 +485,7 @@ export class ProductStore {
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
     meta.lastPreview = derivePreview(existing.entries);
-    this.bumpRevision();
+    this.bumpSessionRevision(cleanId);
 
     if (this.sqlite) {
       this.sqlite.scheduleAppendEntries(cleanId, deltaRows, {
@@ -560,7 +563,7 @@ export class ProductStore {
     meta.entryCount = existing.entries.length;
     meta.lastPreview = derivePreview(existing.entries);
     this.promptCache.invalidate(cleanId);
-    this.bumpRevision();
+    this.bumpSessionRevision(cleanId);
     if (this.sqlite) this.sqlite.scheduleCreateSession(cloneSession(existing));
     else this.writer?.markSessionDirty(cleanId);
     return cloneSession(existing);
@@ -574,6 +577,8 @@ export class ProductStore {
     if (deleted) {
       this.hotSessions.delete(cleanId);
       this.sessionEntryIndex.delete(cleanId);
+      this.sessionEpochs.delete(cleanId);
+      this.sessionRevisions.delete(cleanId);
       this.sessionExtMap.delete(cleanId);
       if (this.sqlite) {
         this.sqlite.setKvJson('session_ext_map', Object.fromEntries(this.sessionExtMap.entries()));

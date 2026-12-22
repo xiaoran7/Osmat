@@ -389,6 +389,10 @@
   gap: 2px;
   overflow-y: auto;
   overscroll-behavior: contain;
+  animation: osmat-fade-in 0.1s ease-out both;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ah-composer-popover { animation: osmat-popover-pop var(--dur-base) var(--ease-spring) both; }
 }
 .ah-composer-popover.is-portaled {
   z-index: 190;

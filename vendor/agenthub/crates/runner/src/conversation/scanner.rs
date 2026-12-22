@@ -98,7 +98,10 @@ pub(crate) fn codex_rollout_matches_session_id(filename: &str, raw_session_id: &
         return false;
     };
     let base = stem.strip_suffix("_continuation").unwrap_or(stem);
-    base == raw_session_id || base.ends_with(&format!("-{raw_session_id}"))
+    base == raw_session_id
+        || base.ends_with(&format!("-{raw_session_id}"))
+        || crate::collectors::codex_rollout::extract_codex_rollout_thread_id(filename).as_deref()
+            == Some(raw_session_id)
 }
 
 pub(crate) fn collect_provider_transcripts(

@@ -1,13 +1,14 @@
 import {
   Archive, ArchiveRestore, ArrowDown, ArrowLeft, ArrowUp, Bell, Blocks, ChartNoAxesColumnIncreasing,
-  Check, ChevronDown, ChevronRight, CircleQuestionMark, Copy, Cpu, Download, Ellipsis,
-  FileText, Folder, FolderPlus, FolderX, GitBranch, Globe, HardDrive, Hash, Image,
-  Layers, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
+  Check, ChevronDown, ChevronRight, CircleQuestionMark, Copy, Cpu, Download, Ellipsis, ExternalLink,
+  Eye, EyeOff, FileText, Folder, FolderPlus, FolderX, GitBranch, Globe, HardDrive, Hash, History,
+  Image, Layers, LogOut, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
   Network, OctagonAlert, PanelLeftClose, PanelLeftOpen, PanelRight,
   Paperclip, PencilLine, Play, Plug, Plus, RefreshCw, Search, Send, SendHorizontal,
   ShieldCheck, ShoppingCart, Slash, SlidersHorizontal, Smartphone, Sparkles, Square,
-  SquareCheck, SquareCode, Sun, Terminal, Trash2, Workflow, X, type LucideIcon, type LucideProps,
+  SquareCheck, SquareCode, Sun, Terminal, Trash2, User, Workflow, X, type LucideIcon, type LucideProps,
 } from 'lucide-react';
+import { publicAssetUrl } from '../lib/platformGateway';
 
 export type IconProps = LucideProps;
 
@@ -39,6 +40,9 @@ export const IconCpu = icon(Cpu);
 export const IconDovet = icon(SendHorizontal);
 export const IconDownload = icon(Download);
 export const IconEdit = icon(PencilLine);
+export const IconExternalLink = icon(ExternalLink);
+export const IconEye = icon(Eye);
+export const IconEyeOff = icon(EyeOff);
 export const IconFileText = icon(FileText);
 export const IconFolder = icon(Folder);
 export const IconFolderOff = icon(FolderX);
@@ -47,8 +51,10 @@ export const IconGlobe = icon(Globe);
 export const IconHardDrive = icon(HardDrive);
 export const IconHash = icon(Hash);
 export const IconHelp = icon(CircleQuestionMark);
+export const IconHistory = icon(History);
 export const IconImage = icon(Image);
 export const IconLayers = icon(Layers);
+export const IconLogOut = icon(LogOut);
 export const IconMemory = icon(MemoryStick);
 export const IconMenu = icon(Menu);
 export const IconMonitor = icon(Monitor);
@@ -76,6 +82,7 @@ export const IconSwarm = icon(Network);
 export const IconTerminal = icon(Terminal);
 export const IconTopology = icon(Workflow);
 export const IconTrash = icon(Trash2);
+export const IconUser = icon(User);
 
 export function IconSidebarLeft({ direction = 'collapse', size = 18, ...props }: IconProps & { direction?: 'collapse' | 'expand' }) {
   const Glyph = direction === 'expand' ? PanelLeftOpen : PanelLeftClose;
@@ -85,7 +92,7 @@ export function IconSidebarLeft({ direction = 'collapse', size = 18, ...props }:
 export function IconMagpie({ size = 18, ...props }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 44 44" fill="currentColor" aria-hidden="true" data-icon="magpie" {...props}>
-      <use href="./icons/magpie.svg#emblem" />
+      <use href={`${publicAssetUrl('icons/magpie.svg')}#emblem`} />
     </svg>
   );
 }

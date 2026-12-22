@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
   buildAgentHubSidebarModel,
@@ -11,6 +11,7 @@ import { syncMirroredArchives, useArchivedRemoteSessions } from '../state/archiv
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { preloadAgentHubMain } from '../utils/viewPreloader';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
 import {
@@ -101,8 +102,24 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const deviceCount = sortedRunners.length + Number(hasSeparateLocal);
   const device = deviceCount > 1 && (sortedRunners.some(runner => runner.id === selectedRunnerId) ||
     (hasSeparateLocal && selectedRunnerId === LOCAL_DEVICE)) ? selectedRunnerId : 'all';
-  const model = useMemo(() => filterConversations(conversations, device, selectedAgentId, searchQuery, isEn),
-    [conversations, device, selectedAgentId, searchQuery, isEn]);
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const warmTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (warmTimerRef.current !== null) window.clearTimeout(warmTimerRef.current); }, []);
+  const cancelWarm = useCallback(() => {
+    if (warmTimerRef.current !== null) { window.clearTimeout(warmTimerRef.current); warmTimerRef.current = null; }
+  }, []);
+  const scheduleWarm = useCallback((item: Conversation, immediate = false) => {
+    if (item.kind === 'local' || !item.canOpen) return;
+    const run = () => {
+      void preloadAgentHubMain().catch(() => {});
+      if (item.hubSessionId) agentHub.warmRemoteSession?.(item.runnerId, item.hubSessionId);
+    };
+    cancelWarm();
+    if (immediate) run();
+    else warmTimerRef.current = window.setTimeout(run, 70);
+  }, [agentHub, cancelWarm]);
+  const model = useMemo(() => filterConversations(conversations, device, selectedAgentId, deferredSearchQuery, isEn),
+    [conversations, device, selectedAgentId, deferredSearchQuery, isEn]);
   const { activeItemsList, archivedItemsList, pinnedItems } = useMemo(() => {
     const active: Conversation[] = [];
     const archived: Conversation[] = [];
@@ -465,6 +482,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                       disabled={!batchMode && !item.canOpen}
                       aria-pressed={batchMode ? isChecked : undefined}
                       title={!batchMode && !item.canOpen ? (isEn ? 'Active on PC (preview unavailable)' : '电脑端运行中（暂不支持预览）') : undefined}
+                      onPointerEnter={(e) => { if (e.pointerType !== 'touch') scheduleWarm(item, false); }}
+                      onPointerLeave={cancelWarm}
+                      onFocus={() => scheduleWarm(item, false)}
+                      onBlur={cancelWarm}
                       onClick={() => void handleOpenItem(item)}
                     >
                       {batchMode ? (

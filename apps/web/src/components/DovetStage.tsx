@@ -16,6 +16,8 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import '../styles/dovet-stage.css';
+import '../styles/dovet-overlays.css';
 import type { DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
@@ -159,7 +161,7 @@ export const DovetStage = memo(function DovetStage({
   }, [activeRoom, messages[0]?.id, hasMore]);
 
   useOsmatChatViewportStage({
-    getScrollHost, sessionScopeKey: dovetPlugin.roomScopeKey, trackMessages: true,
+    getScrollHost, sessionScopeKey: dovetPlugin.roomScopeKey,
     hasItems: rawMessages.length > 0, isLoading: false, isSearchActive: Boolean(search.trim()),
     contentVersion: rawMessages.length, submission,
   });
@@ -372,7 +374,7 @@ export const DovetStage = memo(function DovetStage({
               aria-label={isEn ? 'Refresh' : '刷新'}
               onClick={() => void dovetPlugin.refreshRoom(activeRoom)}
             >
-              <IconRefresh size={15} className={dovetPlugin.loadingRoom ? 'spin' : undefined} />
+              <IconRefresh size={15} className={dovetPlugin.loadingRoom ? 'is-spinning' : undefined} />
             </button>
           </div>
         </header>

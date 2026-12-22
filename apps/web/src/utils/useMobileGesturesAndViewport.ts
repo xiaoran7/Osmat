@@ -90,7 +90,7 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
 
   // 2. Native Android hardware/gesture Back interceptor (`window.__osmatHandleAndroidBack`)
   useEffect(() => {
-    window.__osmatHandleAndroidBack = () => {
+    const handleBack = (): boolean => {
       if (consumeTopOverlayBack()) return true;
       const s = storeRef.current;
       if (s.commandPaletteOpen) { s.setCommandPaletteOpen(false); return true; }
@@ -110,6 +110,11 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
         return true;
       }
       return stageBack.current?.() ?? false;
+    };
+    window.__osmatHandleAndroidBack = () => {
+      const handled = handleBack();
+      if (handled) triggerTactileFeedback('tick');
+      return handled;
     };
     return () => {
       delete window.__osmatHandleAndroidBack;

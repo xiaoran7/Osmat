@@ -1,6 +1,6 @@
 /**
  * Real `quickjs-wasi` WASM Sandbox Runner (`v0.4.0` M1 Server Core).
- * Enforces 64 MiB WASM heap cap, SharedArrayBuffer interrupt flag, wall-clock timeout,
+ * Enforces 64 MiB WASM heap cap, zero-Atomics interrupt callback, wall-clock timeout,
  * and 50-microtask (`JOBS_PER_POLL = 50`) pending job polling without VM re-entrancy.
  * Author: Tanner
  */
@@ -55,9 +55,38 @@ interface PooledWarmVm {
 }
 
 const WARM_POOL_TARGET = 2;
+const WARM_POOL_IDLE_EVICT_MS = 120_000;
 let cachedSnapshotTemplate: Promise<QuickJsSnapshotTemplate> | null = null;
 const warmVmPool: PooledWarmVm[] = [];
-let warmPoolReplenishScheduled = false;
+let warmPoolReplenishTimer: ReturnType<typeof setTimeout> | null = null;
+let warmPoolReplenishing = false;
+let warmPoolIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let warmPoolDisposed = false;
+let warmPoolEpoch = 0;
+
+function drainWarmVmPool(): void {
+  while (warmVmPool.length > 0) {
+    try { warmVmPool.pop()!.vm.dispose(); } catch { /* ignore */ }
+  }
+}
+
+export function disposeQuickJsWarmPool(): void {
+  warmPoolDisposed = true;
+  warmPoolEpoch += 1;
+  if (warmPoolReplenishTimer !== null) { clearTimeout(warmPoolReplenishTimer); warmPoolReplenishTimer = null; }
+  if (warmPoolIdleTimer !== null) { clearTimeout(warmPoolIdleTimer); warmPoolIdleTimer = null; }
+  drainWarmVmPool();
+}
+
+function resetWarmPoolIdleTimer(): void {
+  if (warmPoolIdleTimer !== null) clearTimeout(warmPoolIdleTimer);
+  if (warmVmPool.length === 0) { warmPoolIdleTimer = null; return; }
+  warmPoolIdleTimer = setTimeout(() => {
+    warmPoolIdleTimer = null;
+    drainWarmVmPool();
+  }, WARM_POOL_IDLE_EVICT_MS);
+  warmPoolIdleTimer.unref?.();
+}
 
 function resolveQuickJsWasmPath(): string {
   const sibling = join(dirname(fileURLToPath(import.meta.url)), 'quickjs.wasm');
@@ -123,25 +152,39 @@ async function createWarmRestoredVm(tmpl: QuickJsSnapshotTemplate): Promise<Pool
 }
 
 function scheduleWarmPoolReplenish(tmpl: QuickJsSnapshotTemplate): void {
-  if (warmPoolReplenishScheduled || warmVmPool.length >= WARM_POOL_TARGET) return;
-  warmPoolReplenishScheduled = true;
-  const timer = setTimeout(() => {
-    warmPoolReplenishScheduled = false;
+  if (warmPoolDisposed || warmPoolReplenishing || warmPoolReplenishTimer !== null || warmVmPool.length >= WARM_POOL_TARGET) return;
+  const epoch = warmPoolEpoch;
+  warmPoolReplenishTimer = setTimeout(() => {
+    warmPoolReplenishTimer = null;
+    if (warmPoolDisposed || epoch !== warmPoolEpoch || warmPoolReplenishing) return;
+    warmPoolReplenishing = true;
     void (async () => {
-      while (warmVmPool.length < WARM_POOL_TARGET) {
-        try {
-          warmVmPool.push(await createWarmRestoredVm(tmpl));
-        } catch {
-          break;
+      try {
+        while (!warmPoolDisposed && epoch === warmPoolEpoch && warmVmPool.length < WARM_POOL_TARGET) {
+          try {
+            const restored = await createWarmRestoredVm(tmpl);
+            if (warmPoolDisposed || epoch !== warmPoolEpoch || warmVmPool.length >= WARM_POOL_TARGET) {
+              try { restored.vm.dispose(); } catch { /* ignore */ }
+              break;
+            }
+            warmVmPool.push(restored);
+          } catch {
+            break;
+          }
         }
+        if (!warmPoolDisposed && epoch === warmPoolEpoch) resetWarmPoolIdleTimer();
+      } finally {
+        warmPoolReplenishing = false;
       }
     })();
   }, 0);
-  timer.unref?.();
+  warmPoolReplenishTimer.unref?.();
 }
 
 async function acquireWarmVm(tmpl: QuickJsSnapshotTemplate, interruptFn: () => boolean): Promise<QuickJS> {
+  warmPoolDisposed = false;
   const pooled = warmVmPool.pop();
+  resetWarmPoolIdleTimer();
   scheduleWarmPoolReplenish(tmpl);
   if (pooled) {
     pooled.setInterrupt(interruptFn);

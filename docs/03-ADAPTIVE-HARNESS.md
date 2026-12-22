@@ -16,7 +16,7 @@
 
 `memory_manage` 管理 `MEMORY.md` 和 `USER.md`，可用 `query` 筛选读取结果。写入返回简短回执。桌面会话在检查点刷新已加载的记忆和技能，手机在新一轮运行或检查点重建提示词。
 
-在"设置 → 对话与交互 → Osmat 上下文"调整自动压缩时机和保留轮数。默认阈值 78%，保留最近 2 轮。`contextPolicy.thresholdPct` 可传 10 到 100 的整数，0 表示由模型决定。`keepRecentTurns` 可传 1 到 20。手动输入 `/compact 保留迁移决策` 会把重点写入本地检查点，模型调用次数为零。
+在"设置 → 对话与交互 → Osmat 上下文"调整自动压缩时机和保留轮数。默认阈值 78%，保留最近 2 轮。JSONC 配置项 `compactionThresholdPct` 校验范围为 `[30, 95]`；运行参数 `contextPolicy.thresholdPct` 可传 10 到 100 的整数，0 表示由模型决定。`keepRecentTurns` 可传 1 到 20。手动输入 `/compact 保留迁移决策` 会把重点写入本地检查点，模型调用次数为零。
 
 | `context_checkpoint.action` | 行为 |
 | --- | --- |

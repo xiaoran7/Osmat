@@ -14,6 +14,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   isFileStrictlyNewer,
+  liveCodexEndpoint,
   migrateLegacyRunnerConfig,
   resolveDefaultOsmatHomeDir,
   syncRunnerGatewayHint,
@@ -515,6 +516,8 @@ export class AgentHubRunnerSidecarManager {
       'web', '--port', String(this.port), '--open-browser', 'false',
       '--hide-console', 'true', '--db', osmatDbPath, '--workspace', ws,
     ];
+    const sharedCodex = await liveCodexEndpoint(this.agentHubHomeDir);
+    if (sharedCodex) spawnArgs.push('--codex-remote', sharedCodex);
     const child = spawn(current.binaryPath, spawnArgs, {
       cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: false,
     });

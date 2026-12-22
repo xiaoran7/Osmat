@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
+import { PlatformGatewayShell } from './components/PlatformGatewayShell';
 import './styles/cds-tokens.css';
 import './styles/remote-shell.css';
 import './styles/remote-timeline-composer.css';
@@ -18,15 +19,13 @@ import './styles/agenthub-hub.css';
 import './styles/agenthub-v263.css';
 import './styles/magpie-plugin.css';
 import './styles/magpie-stage.css';
-import './styles/dovet-stage.css';
-import './styles/dovet-overlays.css';
 import './styles/live-progress.css';
 import './styles/ux-craft.css';
 import './styles/shell-settings-v26.css';
-import './styles/device-remote.css';
 import './styles/mchose-glass.css';
 import './styles/ux-v264.css';
 import './styles/ux-v269.css';
+import './styles/platform-gateway.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -36,7 +35,9 @@ if (!rootElement) {
 createRoot(rootElement).render(
   <StrictMode>
     <OsmatErrorBoundary scope="root">
-      <App />
+      <PlatformGatewayShell>
+        <App />
+      </PlatformGatewayShell>
     </OsmatErrorBoundary>
   </StrictMode>
 );

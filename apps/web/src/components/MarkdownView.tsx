@@ -69,6 +69,27 @@ export function stepStreamingMarkdownCache(
   return { nextCache, blocks: fullSplit.blocks };
 }
 
+const MAX_MD_BLOCK_CACHE = 256;
+const MAX_MD_BLOCK_CACHE_CHARS = 64_000;
+const settledMarkdownBlocksCache = new Map<string, string[]>();
+
+function getCachedMarkdownBlocks(content: string): string[] {
+  if (content.length > MAX_MD_BLOCK_CACHE_CHARS) return splitMarkdownBlocks(content);
+  const hit = settledMarkdownBlocksCache.get(content);
+  if (hit) {
+    settledMarkdownBlocksCache.delete(content);
+    settledMarkdownBlocksCache.set(content, hit);
+    return hit;
+  }
+  const blocks = splitMarkdownBlocks(content);
+  settledMarkdownBlocksCache.set(content, blocks);
+  if (settledMarkdownBlocksCache.size > MAX_MD_BLOCK_CACHE) {
+    const oldest = settledMarkdownBlocksCache.keys().next().value;
+    if (oldest !== undefined) settledMarkdownBlocksCache.delete(oldest);
+  }
+  return blocks;
+}
+
 export const MarkdownView = memo(function MarkdownView({
   content,
   findQuery = '',
@@ -88,7 +109,7 @@ export const MarkdownView = memo(function MarkdownView({
   const blocks = useMemo(() => {
     if (!isStreaming) {
       streamCacheRef.current = { settledPrefix: '', settledBlocks: [] };
-      return splitMarkdownBlocks(content);
+      return getCachedMarkdownBlocks(content);
     }
     const { nextCache, blocks: nextBlocks } = stepStreamingMarkdownCache(streamCacheRef.current, content);
     streamCacheRef.current = nextCache;

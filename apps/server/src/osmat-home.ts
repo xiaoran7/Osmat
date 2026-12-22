@@ -8,6 +8,7 @@
 import { execFile } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { createConnection } from 'node:net';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ExecutionPlane, HarnessMode, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { scanSkillContent } from '@osmat/harness';
@@ -167,6 +168,26 @@ export function isFileStrictlyNewer(
   } catch {
     return false;
   }
+}
+
+/** Only reuse a listening local app-server. A stale state file must not start a new one. */
+export async function liveCodexEndpoint(legacyDir: string): Promise<string | null> {
+  if (process.env.AGENTHUB_CODEX_REMOTE !== undefined || process.env.AGENTHUB_CODEX_SHARED !== undefined) return null;
+  const path = process.env.AGENTHUB_CODEX_SHARED_STATE || join(legacyDir, 'codex-shared.json');
+  const url = readJsonFileSafe<{ listen_url?: unknown }>(path)?.listen_url;
+  if (typeof url !== 'string' || !/^ws:\/\/127\.0\.0\.1:\d{1,5}$/.test(url)) return null;
+  const port = Number(url.slice(url.lastIndexOf(':') + 1));
+  if (!port || port > 65535) return null;
+  return new Promise(resolve => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const finish = (endpoint: string | null) => {
+      socket.destroy();
+      resolve(endpoint);
+    };
+    socket.setTimeout(250, () => finish(null));
+    socket.once('error', () => finish(null));
+    socket.once('connect', () => finish(url));
+  });
 }
 
 export function migrateLegacyRunnerConfig(

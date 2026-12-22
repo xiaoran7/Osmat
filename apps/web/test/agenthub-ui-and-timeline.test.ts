@@ -384,6 +384,15 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(groupHtml).not.toContain('ah-diff-rollup');
   });
 
+  it('preserves the mounted group when a second live tool joins the first', () => {
+    const first = { id: 'tool-a', kind: 'tool', title: 'bash', text: '', status: 'running' } as const;
+    const single = buildTurnRenderBlocks([first])[0];
+    const pair = buildTurnRenderBlocks([first, { ...first, id: 'tool-b' }])[0];
+    expect(single?.kind).toBe('activity');
+    expect(pair?.kind).toBe('activity');
+    if (single?.kind === 'activity' && pair?.kind === 'activity') expect(single.key).toBe(pair.key);
+  });
+
   it('merges/unmerges adjacent tools in both Local & AgentHub timelines and respects showReasoning/showToolActivity', () => {
     const items: MergedRemoteTranscriptItem[] = [
       { id: 'u1', kind: 'user', text: 'Check repo' },

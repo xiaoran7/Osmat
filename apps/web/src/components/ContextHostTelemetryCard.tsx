@@ -152,7 +152,10 @@ export function ContextHostTelemetryCard({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities?.platform, store.connectionMode, false);
-  const canQueryLocalHost = !showMobileOnly && store.connectionMode !== 'android-standalone';
+  const canQueryLocalHost =
+    !showMobileOnly &&
+    store.connectionMode !== 'android-standalone' &&
+    store.connectionMode !== 'platform-gateway';
   const [localHostname, setLocalHostname] = useState<string>('');
   const [localRunnerId, setLocalRunnerId] = useState<string>('');
 
@@ -444,7 +447,7 @@ export function ContextHostTelemetryCard({
                     <span className="ctx-host-meter-val tabular">{cpuPct}%</span>
                   </div>
                   <div className="ctx-host-bar">
-                    <div className={`ctx-host-bar-fill tone-${meterTone(cpuPct)}`} style={{ width: `${Math.max(2, cpuPct)}%` }} />
+                    <div className={`ctx-host-bar-fill tone-${meterTone(cpuPct)}`} style={{ transform: `scaleX(${Number.isFinite(cpuPct) && cpuPct > 0 ? Math.max(0.02, Math.min(1, cpuPct / 100)) : 0})` }} />
                   </div>
                 </div>
 
@@ -456,7 +459,7 @@ export function ContextHostTelemetryCard({
                     </span>
                   </div>
                   <div className="ctx-host-bar">
-                    <div className={`ctx-host-bar-fill tone-${meterTone(memPct)}`} style={{ width: `${Math.max(2, memPct)}%` }} />
+                    <div className={`ctx-host-bar-fill tone-${meterTone(memPct)}`} style={{ transform: `scaleX(${Number.isFinite(memPct) && memPct > 0 ? Math.max(0.02, Math.min(1, memPct / 100)) : 0})` }} />
                   </div>
                 </div>
 
@@ -473,7 +476,7 @@ export function ContextHostTelemetryCard({
                     </span>
                   </div>
                   <div className="ctx-host-bar">
-                    <div className={`ctx-host-bar-fill tone-${meterTone(diskPct)}`} style={{ width: `${Math.max(2, diskPct)}%` }} />
+                    <div className={`ctx-host-bar-fill tone-${meterTone(diskPct)}`} style={{ transform: `scaleX(${Number.isFinite(diskPct) && diskPct > 0 ? Math.max(0.02, Math.min(1, diskPct / 100)) : 0})` }} />
                   </div>
                 </div>
               </div>

@@ -3,7 +3,11 @@ import {
   fetchRemoteEventsPage, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { firstPromptTitle } from '../lib/codexTranscript';
+import { hasTranscriptContent } from './agentHubDiff';
+import { setCachedRemoteSessionEvents } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
+
+const MAX_TITLE_PROBES = 12;
 
 export const titleKey = (runnerId: string, nativeId: string) => `${runnerId}::${nativeId.toLowerCase()}`;
 
@@ -43,11 +47,14 @@ export function useRemoteSessionTitles(
       const session = byNative.get(titleKey(runner.id, providerSessionId));
       if ((!session && !runner.localDirect) || (session?.hasExplicitTitle && !session.title.startsWith('[附件'))) return [];
       return [{ runnerId: runner.id, hubSessionId: session?.hubSessionId ?? providerSessionId,
-        provider: candidate.provider, providerSessionId }];
+        provider: candidate.provider, providerSessionId, localDirect: Boolean(runner.localDirect) }];
     }) : []);
   }, [sessions, runners, online]);
-  const target = pending.find(item => !titles.has(titleKey(item.runnerId, item.providerSessionId)));
-  const { runnerId, hubSessionId, provider, providerSessionId } = target ?? {};
+  const saveData = Boolean(typeof navigator !== 'undefined' && (navigator as unknown as { connection?: { saveData?: boolean } }).connection?.saveData);
+  const target = saveData || titles.size >= MAX_TITLE_PROBES
+    ? undefined
+    : pending.find(item => !titles.has(titleKey(item.runnerId, item.providerSessionId)));
+  const { runnerId, hubSessionId, provider, providerSessionId, localDirect } = target ?? {};
   useEffect(() => {
     setTitles(new Map());
   }, [endpoint]);
@@ -57,12 +64,24 @@ export function useRemoteSessionTitles(
     const signal = controller.signal;
     const timer = window.setTimeout(async () => {
       const key = titleKey(runnerId, providerSessionId);
-      let title = peek({ runnerId, hubSessionId })?.promptTitle;
+      const existing = peek({ runnerId, hubSessionId });
+      let title = existing?.promptTitle;
       if (!title) {
-        const response = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, { provider, providerSessionId })
-          .catch(() => null);
+        const response = await fetchRemoteEventsPage(
+          runnerId, hubSessionId, 0, undefined, signal,
+          { provider, providerSessionId, snapshotOnly: localDirect }, false, true,
+        ).catch(() => null);
         if (signal.aborted) return;
-        if (response?.ok) title = promptTitleFromEvents(response.data?.events ?? []);
+        const events = response?.data?.events ?? [];
+        if (response?.ok) {
+          title = promptTitleFromEvents(events);
+          if (!peek({ runnerId, hubSessionId }) && events[0] && response.data?.local_direct) {
+            const snapEvent = { ...events[0], cursor: 0 };
+            if (hasTranscriptContent([snapEvent])) {
+              setCachedRemoteSessionEvents(runnerId, hubSessionId, [snapEvent], 0, { direct: true });
+            }
+          }
+        }
       }
       setTitles(previous => new Map(previous).set(key, title ?? ''));
     }, titles.size ? 100 : 900);
@@ -70,6 +89,6 @@ export function useRemoteSessionTitles(
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [endpoint, runnerId, hubSessionId, provider, providerSessionId, titles.size, peek]);
+  }, [endpoint, runnerId, hubSessionId, provider, providerSessionId, localDirect, titles.size, peek]);
   return titles;
 }

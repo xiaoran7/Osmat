@@ -46,11 +46,17 @@
   background: transparent;
 }
 
+:root[data-has-backdrop="true"] .remote-console,
+:root[data-glass-active="true"] .remote-console {
+  transition: opacity 0.18s var(--ease-out), visibility 0s linear 0s;
+}
+
 :root[data-has-backdrop="true"] .remote-console[data-settings-open="true"],
 :root[data-glass-active="true"] .remote-console[data-settings-open="true"] {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
+  transition: opacity 0.18s var(--ease-out), visibility 0s linear 0.18s;
 }
 
 :root[data-has-backdrop="true"] .settings-page {
@@ -452,10 +458,15 @@
   .osmat-context-sidebar .terminal-well,
   .ht-sheet-panel .ht-section-card,
   .ht-sheet-panel .stat-tile,
-  .ht-sheet-backdrop,
-  dialog.v2-dialog::backdrop,
-  dialog.osmat-dialog::backdrop
+  .ht-sheet-backdrop
 ) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-glass-active="true"] :is(
+  dialog.v2-dialog, dialog.osmat-dialog, dialog.local-int-dialog,
+  .dev-detail-dialog, dialog.dovet-native-dialog, .host-telemetry-dialog
+)::backdrop {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }

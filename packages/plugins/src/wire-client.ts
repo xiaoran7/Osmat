@@ -19,7 +19,7 @@ import {
 import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } from './http-resilience.js';
 
 /**
- * Multi-Protocol SSE Wire Client (`v2.9.8`):
+ * Multi-Protocol SSE Wire Client (`v2.10.5`):
  * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
  * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
  * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
@@ -29,7 +29,7 @@ import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } fr
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const DEFAULT_CALLER_KEY = 'magpie-osmat';
-const OSMAT_WIRE_USER_AGENT = 'osmat/2.9.8';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.5';
 const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
@@ -110,6 +110,7 @@ export function buildWireRequestHeaders(params: {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
+    'Accept-Encoding': 'identity',
     'User-Agent': OSMAT_WIRE_USER_AGENT,
     'X-Magpie-Session': params.sessionId,
   };
@@ -551,7 +552,11 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
 function isTransientWireNetworkError(err: unknown): boolean {
   const info = describeFetchError(err);
   const code = (info.code || '').toUpperCase();
-  if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' || code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+  if (
+    code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' ||
+    code === 'ECONNABORTED' || code === 'EAI_AGAIN' || code === 'ENETUNREACH' ||
+    code === 'EHOSTUNREACH' || code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CONNECT_TIMEOUT'
+  ) {
     return true;
   }
   return /socket|econnreset|etimedout|other side closed/i.test(info.detail);
@@ -590,8 +595,12 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         return createErrorTurnResult(protocol, request.model.id, request.model.provider, msg);
       }
 
-      const headerTimeoutSig = AbortSignal.timeout(WIRE_HEADER_TIMEOUT_MS);
-      const fetchSig = request.signal ? AbortSignal.any([request.signal, headerTimeoutSig]) : headerTimeoutSig;
+      const headerCtrl = new AbortController();
+      const headerTimer = setTimeout(() => {
+        headerCtrl.abort(new DOMException('Wire request header timed out', 'TimeoutError'));
+      }, WIRE_HEADER_TIMEOUT_MS);
+      (headerTimer as { unref?: () => void }).unref?.();
+      const fetchSig = request.signal ? AbortSignal.any([request.signal, headerCtrl.signal]) : headerCtrl.signal;
       const attemptInit: RequestInit & Record<symbol, unknown> = {
         method: 'POST',
         headers,
@@ -602,7 +611,12 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       if (attempt > 0) {
         attemptInit[OSMAT_FRESH_SOCKET_SYMBOL] = true;
       }
-      const res = await fetchFn(url, attemptInit);
+      let res: Response;
+      try {
+        res = await fetchFn(url, attemptInit);
+      } finally {
+        clearTimeout(headerTimer);
+      }
 
       const headerModel = res.headers.get('x-magpie-model') || res.headers.get('x-model');
       const resolvedProvider = res.headers.get('x-magpie-provider') || request.model.provider;
@@ -692,7 +706,9 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       };
     } catch (err) {
       if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && isTransientWireNetworkError(err)) {
-        const waited = await waitAbortable(WIRE_RETRY_DELAYS_MS[attempt] ?? 1500, request.signal);
+        const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
+        const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
+        const waited = await waitAbortable(jittered, request.signal);
         if (waited) continue;
       }
       const info = describeFetchError(err);

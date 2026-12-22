@@ -404,7 +404,7 @@ export function MagpieStage({
                                     </span>
                                   </div>
                                   <div className="mp-quota-bar">
-                                    <div className={`mp-quota-bar-fill is-${tone}`} style={{ width: `${remain}%` }} />
+                                    <div className={`mp-quota-bar-fill is-${tone}`} style={{ transform: `scaleX(${Number.isFinite(remain) && remain > 0 ? Math.max(0.02, Math.min(1, remain / 100)) : 0})` }} />
                                   </div>
                                 </div>
                               );
@@ -417,7 +417,7 @@ export function MagpieStage({
                               <strong className="tabular">{Math.round(card.remainingPct)}%</strong>
                             </div>
                             <div className="mp-quota-bar">
-                              <div className={`mp-quota-bar-fill is-${getMagpieQuotaTone(card.remainingPct)}`} style={{ width: `${Math.max(0, Math.min(100, card.remainingPct))}%` }} />
+                              <div className={`mp-quota-bar-fill is-${getMagpieQuotaTone(card.remainingPct)}`} style={{ transform: `scaleX(${Number.isFinite(card.remainingPct) && card.remainingPct > 0 ? Math.max(0.02, Math.min(1, card.remainingPct / 100)) : 0})` }} />
                             </div>
                           </div>
                         ) : null}

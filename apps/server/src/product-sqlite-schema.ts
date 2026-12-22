@@ -177,10 +177,11 @@ export function rowToCheckpointMeta(row: Record<string, unknown>): FileCheckpoin
 
 const PRODUCT_SQLITE_PRAGMAS_SQL = `
   PRAGMA journal_mode = WAL;
+  PRAGMA wal_autocheckpoint = 1000;
   PRAGMA synchronous = NORMAL;
   PRAGMA temp_store = MEMORY;
-  PRAGMA cache_size = -32000;
-  PRAGMA mmap_size = 134217728;
+  PRAGMA cache_size = -12000;
+  PRAGMA mmap_size = 33554432;
   PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 `;

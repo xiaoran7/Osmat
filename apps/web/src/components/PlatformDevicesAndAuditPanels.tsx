@@ -1,0 +1,467 @@
+/**
+ * Osmat Cloud Platform Devices, Web Push Notifications & Audit Panels (`PlatformDevicesAndAuditPanels.tsx`).
+ * Author: Tanner
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useI18n } from '../i18n/messages';
+import { clientVersion } from '../lib/clientRelease';
+import {
+  createPlatformDeviceBinding,
+  fetchPlatformAudit,
+  fetchPlatformDevices,
+  platformAccountErrorMessage,
+  revokePlatformDevice,
+  type PlatformAuditEvent,
+  type PlatformAuditScope,
+  type PlatformDeviceRecord,
+} from '../lib/platformGateway';
+import {
+  disablePlatformWebPush,
+  enablePlatformWebPush,
+  inspectPlatformWebPush,
+  type PlatformWebPushStatus,
+} from '../lib/platformPush';
+import type { OsmatUiPreferences } from '../state/uiPreferences';
+import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
+import type { OsmatProductStore } from '../types/product';
+import { ContextHostTelemetryCard } from './ContextHostTelemetryCard';
+import { DetailHelpToggletip } from './DetailHelpTip';
+import {
+  IconBell,
+  IconCopy,
+  IconExternalLink,
+  IconHistory,
+  IconMonitor,
+  IconRefresh,
+  IconShieldKey,
+  IconSliders,
+} from './Icons';
+import { formatPlatformShortTime } from './PlatformAccountPanel';
+import {
+  SegmentedControl,
+  SettingsDivider,
+  SettingsInfoRow,
+  SettingsNavRow,
+  SettingsSection,
+  SettingsSwitchRow,
+} from './Primitives';
+
+export function PlatformDevicesPanel({
+  store,
+  agentHub,
+  remoteDesktop,
+}: {
+  store: OsmatProductStore;
+  agentHub?: AgentHubGlobalStore;
+  remoteDesktop?: RemoteDesktopStore;
+}) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
+  const [devices, setDevices] = useState<PlatformDeviceRecord[] | null>(null);
+  const [binding, setBinding] = useState<{ binding_code: string; expires_at: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [pendingRevoke, setPendingRevoke] = useState<PlatformDeviceRecord | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const loadDevices = useCallback(async () => {
+    try {
+      setDevices(await fetchPlatformDevices());
+    } catch (err) {
+      store.pushToast(platformAccountErrorMessage(err, isEn));
+      setDevices([]);
+    }
+  }, [isEn, store]);
+
+  useEffect(() => {
+    void loadDevices();
+  }, [loadDevices]);
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (pendingRevoke && !el.open) el.showModal();
+    else if (!pendingRevoke && el.open) el.close();
+  }, [pendingRevoke]);
+
+  const handleGenerateBinding = async () => {
+    setBusy('bind');
+    setCopied(false);
+    try {
+      setBinding(await createPlatformDeviceBinding());
+    } catch (err) {
+      store.pushToast(platformAccountErrorMessage(err, isEn));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!binding) return;
+    try {
+      await navigator.clipboard.writeText(binding.binding_code);
+      setCopied(true);
+      store.pushToast(isEn ? 'Binding code copied' : '绑定码已复制');
+    } catch {
+      store.pushToast(isEn ? 'Copy failed; select and copy manually' : '复制失败，请手动选中复制');
+    }
+  };
+
+  const handleConfirmRevoke = async () => {
+    if (!pendingRevoke) return;
+    const target = pendingRevoke;
+    setPendingRevoke(null);
+    setBusy(target.device_id);
+    try {
+      await revokePlatformDevice(target.device_id);
+      store.pushToast(isEn ? 'Device revoked' : '设备已撤销');
+      void loadDevices();
+      void agentHub?.refreshSnapshot({ silent: true, forceHello: true });
+    } catch (err) {
+      store.pushToast(platformAccountErrorMessage(err, isEn));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <div className="settings-pane-stack">
+      <SettingsSection title={isEn ? 'Workstations & Binding' : '工作站绑定与设备'}>
+        <div className="platform-list-row">
+          <div className="platform-list-main">
+            <IconMonitor size={16} />
+            <span className="platform-list-title">{isEn ? 'Pair New Workstation' : '绑定新电脑工作站'}</span>
+            <DetailHelpToggletip
+              title={isEn ? 'Pair New Workstation' : '绑定新电脑工作站'}
+              isEn={isEn}
+              detail={isEn
+                ? 'Generate a 10-minute one-time binding code here, or sign in directly inside Osmat Desktop to bind osmat-runner automatically.'
+                : '可在此生成 10 分钟有效的一次性绑定码填入 Runner，或在电脑端 Osmat 直接登录账号自动完成绑定。'}
+            />
+          </div>
+          <div className="platform-inline-actions">
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              disabled={busy === 'bind'}
+              onClick={() => void handleGenerateBinding()}
+            >
+              {busy === 'bind' ? (isEn ? 'Generating…' : '生成中…') : (isEn ? 'Generate code' : '生成绑定码')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              aria-label={isEn ? 'Refresh devices' : '刷新设备列表'}
+              onClick={() => void loadDevices()}
+            >
+              <IconRefresh size={14} />
+            </button>
+          </div>
+        </div>
+
+        {binding ? (
+          <div className="platform-binding-box">
+            <div className="platform-binding-row">
+              <input
+                type="text"
+                readOnly
+                className="platform-binding-input"
+                aria-label={isEn ? 'One-time binding code' : '一次性绑定码'}
+                value={binding.binding_code}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <button type="button" className="btn btn-compact btn-subtle" onClick={() => void handleCopyCode()}>
+                <IconCopy size={14} />
+                <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
+              </button>
+            </div>
+            <span className="platform-list-sub">
+              {isEn
+                ? `Expires ${formatPlatformShortTime(binding.expires_at, true)}`
+                : `有效期至 ${formatPlatformShortTime(binding.expires_at, false)}，仅在当前窗口显示`}
+            </span>
+          </div>
+        ) : null}
+
+        {devices === null ? (
+          <div className="platform-list-row">
+            <span className="platform-list-sub">{isEn ? 'Loading bound devices…' : '正在读取已绑定设备…'}</span>
+          </div>
+        ) : devices.length === 0 ? (
+          <>
+            <SettingsDivider />
+            <div className="platform-list-row">
+              <span className="platform-list-sub">{isEn ? 'No bound devices yet.' : '暂无已绑定设备。'}</span>
+            </div>
+          </>
+        ) : (
+          devices.map((dev) => {
+            const label = dev.display_name?.trim() || dev.device_id;
+            const statusText = dev.revoked
+              ? (isEn ? 'Revoked' : '已撤销')
+              : dev.online
+                ? (isEn ? 'Online' : '在线')
+                : (isEn ? 'Offline' : '离线');
+            return (
+              <div key={dev.device_id}>
+                <SettingsDivider />
+                <div className="platform-list-row">
+                  <div className="platform-list-main">
+                    <span className={`remote-status-dot ${dev.online && !dev.revoked ? 'online' : ''}`} />
+                    <div className="platform-list-copy">
+                      <span className="platform-list-title" title={dev.device_id}>{label}</span>
+                      <span className="platform-list-sub">
+                        {statusText}
+                        {dev.os ? ` · ${dev.os}` : ''}
+                        {dev.runner_version ? ` · v${dev.runner_version}` : ''}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-subtle"
+                    disabled={dev.revoked || busy === dev.device_id}
+                    onClick={() => setPendingRevoke(dev)}
+                  >
+                    {dev.revoked ? (isEn ? 'Revoked' : '已撤销') : busy === dev.device_id ? (isEn ? 'Revoking…' : '撤销中…') : (isEn ? 'Revoke' : '撤销')}
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </SettingsSection>
+
+      <ContextHostTelemetryCard store={store} agentHub={agentHub} remoteDesktop={remoteDesktop} variant="spacious" />
+
+      <dialog ref={dialogRef} className="platform-confirm-dialog" onClose={() => setPendingRevoke(null)}>
+        <h3>{isEn ? `Revoke "${pendingRevoke?.display_name || pendingRevoke?.device_id || ''}"?` : `撤销设备 "${pendingRevoke?.display_name || pendingRevoke?.device_id || ''}"？`}</h3>
+        <p>{isEn ? 'Existing session history is preserved. You can pair the workstation again later with a new binding code.' : '历史对话记录将完整保留。撤销后可随时使用新的绑定码重新配对。'}</p>
+        <div className="platform-confirm-actions">
+          <button type="button" className="btn btn-compact btn-subtle" onClick={() => setPendingRevoke(null)}>
+            {isEn ? 'Cancel' : '保留'}
+          </button>
+          <button type="button" className="btn btn-compact btn-primary" onClick={() => void handleConfirmRevoke()}>
+            {isEn ? 'Revoke device' : '确认撤销'}
+          </button>
+        </div>
+      </dialog>
+    </div>
+  );
+}
+
+export function PlatformNotificationsPanel({
+  store,
+  prefs,
+  updateUiPrefs,
+}: {
+  store: OsmatProductStore;
+  prefs: OsmatUiPreferences;
+  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+}) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
+  const [pushStatus, setPushStatus] = useState<PlatformWebPushStatus | 'loading'>('loading');
+  const [pushBusy, setPushBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void inspectPlatformWebPush().then((st) => { if (active) setPushStatus(st); });
+    return () => { active = false; };
+  }, []);
+
+  const togglePush = async (next: boolean) => {
+    setPushBusy(true);
+    try {
+      const result = next ? await enablePlatformWebPush() : await disablePlatformWebPush();
+      setPushStatus(result);
+      store.pushToast(
+        result === 'subscribed'
+          ? (isEn ? 'Browser push notifications enabled' : '已开启浏览器后台推送')
+          : result === 'denied'
+            ? (isEn ? 'Notification permission denied in browser settings' : '浏览器通知权限被拒绝，请在站点设置中允许')
+            : result === 'disabled'
+              ? (isEn ? 'Server Web Push is not configured' : '服务器未启用 Web Push 推送')
+              : (isEn ? 'Browser push notifications disabled' : '已关闭浏览器后台推送'),
+      );
+    } catch {
+      store.pushToast(isEn ? 'Failed to update push subscription' : '更新浏览器推送订阅失败');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const pushLabel =
+    pushStatus === 'loading'
+      ? (isEn ? 'Checking…' : '检测中…')
+      : pushStatus === 'subscribed'
+        ? (isEn ? 'Active on this browser' : '已在当前浏览器开启')
+        : pushStatus === 'denied'
+          ? (isEn ? 'Blocked by browser' : '浏览器已拦截权限')
+          : pushStatus === 'disabled'
+            ? (isEn ? 'Not enabled on server' : '服务端未配置 VAPID')
+            : pushStatus === 'unsupported'
+              ? (isEn ? 'Unsupported browser' : '当前浏览器不支持')
+              : (isEn ? 'Receive approval & reply alerts in background' : '工作站待审批或回复完成时发送浏览器推送');
+
+  return (
+    <div className="settings-pane-stack">
+      <SettingsSection title={isEn ? 'Browser Push' : '浏览器推送通知'}>
+        <SettingsSwitchRow
+          icon={<IconBell size={15} />}
+          title={isEn ? 'Web Push Notifications' : '开启 Web Push 推送'}
+          detail={pushLabel}
+          checked={pushStatus === 'subscribed'}
+          onChange={(next) => {
+            if (pushBusy || pushStatus === 'loading' || pushStatus === 'unsupported' || pushStatus === 'disabled') return;
+            void togglePush(next);
+          }}
+        />
+      </SettingsSection>
+
+      <SettingsSection title={isEn ? 'In-App Alerts' : '页面提醒偏好'}>
+        <SettingsSwitchRow
+          icon={<IconShieldKey size={15} />}
+          title={isEn ? 'Approval & Question Banners' : '审批与提问顶部提醒'}
+          checked={prefs.notifications.inAppBanner}
+          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, inAppBanner: next } }))}
+        />
+        <SettingsDivider />
+        <SettingsSwitchRow
+          icon={<IconBell size={15} />}
+          title={isEn ? 'Notify on Pending Approvals' : '等待审批时提醒'}
+          checked={prefs.notifications.notifyApprovals}
+          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyApprovals: next } }))}
+        />
+        <SettingsDivider />
+        <SettingsSwitchRow
+          icon={<IconBell size={15} />}
+          title={isEn ? 'Notify on Task Completion' : '任务回复完成时提醒'}
+          checked={prefs.notifications.notifyReplies}
+          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyReplies: next } }))}
+        />
+      </SettingsSection>
+    </div>
+  );
+}
+
+export function PlatformSystemAuditPanel({
+  store,
+  resetAppearance,
+}: {
+  store: OsmatProductStore;
+  resetAppearance: () => Promise<void>;
+}) {
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en';
+  const [scope, setScope] = useState<PlatformAuditScope>('account');
+  const [events, setEvents] = useState<PlatformAuditEvent[]>([]);
+  const [nextBefore, setNextBefore] = useState<string | undefined>(undefined);
+  const [loading, setLoading] = useState(true);
+
+  const loadAudit = useCallback(async (targetScope: PlatformAuditScope, before?: string) => {
+    setLoading(true);
+    try {
+      const page = await fetchPlatformAudit(targetScope, before);
+      setEvents((prev) => (before ? [...prev, ...page.events] : page.events));
+      setNextBefore(page.next_before);
+    } catch {
+      if (!before) setEvents([]);
+      setNextBefore(undefined);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAudit(scope);
+  }, [loadAudit, scope]);
+
+  return (
+    <div className="settings-pane-stack">
+      <SettingsSection title={isEn ? 'Audit Log' : '安全审计记录'}>
+        <div className="platform-list-row">
+          <div className="platform-list-main">
+            <IconHistory size={15} />
+            <SegmentedControl<PlatformAuditScope>
+              ariaLabel={isEn ? 'Audit scope' : '审计范围'}
+              compact
+              value={scope}
+              onChange={(next) => setScope(next)}
+              options={[
+                { value: 'account', label: isEn ? 'Account' : '个人账号' },
+                { value: 'workspace', label: isEn ? 'Workspace' : '工作区' },
+              ]}
+            />
+          </div>
+          <button type="button" className="btn btn-compact btn-subtle" onClick={() => void loadAudit(scope)}>
+            <IconRefresh size={14} />
+          </button>
+        </div>
+
+        {loading && events.length === 0 ? (
+          <div className="platform-list-row">
+            <span className="platform-list-sub">{isEn ? 'Loading audit events…' : '正在加载审计记录…'}</span>
+          </div>
+        ) : events.length === 0 ? (
+          <>
+            <SettingsDivider />
+            <div className="platform-list-row">
+              <span className="platform-list-sub">{isEn ? 'No audit events recorded.' : '暂无审计记录。'}</span>
+            </div>
+          </>
+        ) : (
+          events.map((ev) => (
+            <div key={ev.event_id}>
+              <SettingsDivider />
+              <div className="platform-audit-row">
+                <span className="mono">{ev.action}</span>
+                <span className="platform-audit-time">{formatPlatformShortTime(ev.created_at, isEn)}</span>
+              </div>
+            </div>
+          ))
+        )}
+
+        {nextBefore ? (
+          <>
+            <SettingsDivider />
+            <div className="platform-list-row">
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle"
+                disabled={loading}
+                onClick={() => void loadAudit(scope, nextBefore)}
+              >
+                {loading ? (isEn ? 'Loading…' : '加载中…') : (isEn ? 'Load older events' : '加载更早记录')}
+              </button>
+            </div>
+          </>
+        ) : null}
+      </SettingsSection>
+
+      <SettingsSection title={isEn ? 'About Osmat' : '关于 Osmat'}>
+        <SettingsInfoRow title={isEn ? 'Osmat Web Version' : 'Osmat Web 版本'} value={`v${clientVersion}`} />
+        <SettingsDivider />
+        <SettingsInfoRow title={isEn ? 'Remote Protocol' : '远控协议'} value="Remote v3 (MIT · xiaoran7/agenthub)" />
+        <SettingsDivider />
+        <SettingsNavRow
+          icon={<IconExternalLink size={15} />}
+          title={isEn ? 'Download Desktop & Android' : '下载桌面端与 Android 客户端'}
+          detail="GitHub Releases"
+          onClick={() => window.open('https://github.com/xiaoran7/Osmat/releases', '_blank', 'noopener,noreferrer')}
+        />
+        <SettingsDivider />
+        <SettingsNavRow
+          icon={<IconSliders size={15} />}
+          title={t.rowResetBg}
+          detail={t.rowResetBgDetail}
+          onClick={() => {
+            void resetAppearance();
+            store.pushToast(isEn ? 'Restored default appearance' : '已恢复默认外观与背景');
+          }}
+        />
+      </SettingsSection>
+    </div>
+  );
+}

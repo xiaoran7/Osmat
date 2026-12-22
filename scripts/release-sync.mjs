@@ -7,7 +7,7 @@
  *   node scripts/release-sync.mjs --bump <X.Y.Z>      Bump all monorepo version files (UTF-8 LF)
  *   node scripts/release-sync.mjs --check             Verify version sync & clean git/origin alignment
  *   node scripts/release-sync.mjs --verify-all        Run verify + real-browser viewport smoke + Android tests
- *   node scripts/release-sync.mjs --build-all         Sequentially build Windows + Android & archive Deliverables
+ *   node scripts/release-sync.mjs --build-all         Sequentially build Windows + Android & archive Deliverables (requires VITE_OSMAT_RELEASE_BASE unless --allow-relative-release-base)
  *
  * Author: Tanner
  */
@@ -214,7 +214,55 @@ function archiveDeliverables() {
   console.log(`[OK] Archived 5 verified v${version} deliverables to ${deliverablesDir} and cleaned prior versions.`);
 }
 
+function readConfiguredReleaseBase() {
+  if (process.env.VITE_OSMAT_RELEASE_BASE !== undefined) {
+    return { value: process.env.VITE_OSMAT_RELEASE_BASE.trim(), source: 'env' };
+  }
+  for (const name of ['.env.production.local', '.env.local', '.env.production', '.env']) {
+    const rel = `apps/web/${name}`;
+    if (!existsSync(join(ROOT, rel))) continue;
+    let found = null;
+    for (const rawLine of readLf(rel).split('\n')) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const m = /^VITE_OSMAT_RELEASE_BASE\s*=\s*(.*)$/.exec(line);
+      if (!m) continue;
+      let val = m[1].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1).trim();
+      }
+      found = val;
+    }
+    if (found !== null) return { value: found, source: rel };
+  }
+  return { value: '', source: '' };
+}
+
+function assertClientReleaseBaseConfigured() {
+  const { value, source } = readConfiguredReleaseBase();
+  if (!value) {
+    if (args.includes('--allow-relative-release-base')) {
+      console.warn('[WARN] VITE_OSMAT_RELEASE_BASE is unset; standalone clients will use /releases/osmat/.');
+      return;
+    }
+    throw new Error(
+      'Missing VITE_OSMAT_RELEASE_BASE (set env var or apps/web/.env.local before --build-all; pass --allow-relative-release-base to keep /releases/osmat/).',
+    );
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`Invalid VITE_OSMAT_RELEASE_BASE from ${source}: ${value}`);
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new Error(`Invalid VITE_OSMAT_RELEASE_BASE from ${source}: must be https:// without credentials, query, or hash.`);
+  }
+  console.log(`[release-sync] Client release base (${source}): ${url.href.replace(/\/+$/, '')}/`);
+}
+
 function buildAllAndArchive() {
+  assertClientReleaseBaseConfigured();
   const winDir = join(ROOT, 'apps/desktop-win');
   const androidDir = join(ROOT, 'apps/android-edge');
 
@@ -242,7 +290,7 @@ try {
   if (args.includes('--build-all')) buildAllAndArchive();
   if (args.includes('--archive-only')) archiveDeliverables();
   if (args.length === 0) {
-    console.log('Usage: node scripts/release-sync.mjs [--bump X.Y.Z] [--check] [--verify-all] [--build-all] [--archive-only]');
+    console.log('Usage: node scripts/release-sync.mjs [--bump X.Y.Z] [--check] [--verify-all] [--build-all [--allow-relative-release-base]] [--archive-only]');
   }
 } catch (err) {
   console.error(`[FAIL] release-sync: ${err.message}`);

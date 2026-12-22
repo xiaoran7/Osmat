@@ -226,7 +226,10 @@ impl LiveTranscriptMirror {
             // After emitting a full `history/snapshot`, enforce a cooldown before
             // re-parsing disk and emitting another full snapshot so active bursts
             // (especially Antigravity full-file transcripts) do not flood remote.db/SSE.
-            if entry.snapshot_cooldown_until.is_some_and(|until| now < until) {
+            if entry
+                .snapshot_cooldown_until
+                .is_some_and(|until| now < until)
+            {
                 continue;
             }
             if entry.snapshot_cooldown_until.is_some() {
@@ -247,20 +250,6 @@ impl LiveTranscriptMirror {
             }
             entry.last_fs_seq = provider_fs_seq;
 
-            // O(1) stat fast-path does NOT consume the disk-parse budget so >4 idle
-            // sessions in HashMap order can never starve an actively writing session.
-            if crate::conversation::transcript_fingerprints_unchanged(&entry.file_fingerprints) {
-                let in_active_window = entry.active_until.is_some_and(|until| now < until);
-                entry.next_check_at = if in_active_window {
-                    now + MIRROR_ACTIVE_INTERVAL
-                } else {
-                    entry.active_until = None;
-                    now + MIRROR_CALM_INTERVAL
-                };
-                continue;
-            }
-
-            disk_parses += 1;
             let changed = crate::conversation::load_session_conversation_if_changed(
                 home,
                 provider.clone(),
@@ -272,6 +261,7 @@ impl LiveTranscriptMirror {
             let mut pushed_update = false;
             let mut pushed_item_count = 0usize;
             if let Some((fresh_fingerprints, items)) = changed {
+                disk_parses += 1;
                 let mut fp_changed = false;
                 if fresh_fingerprints.is_empty() && items.is_empty() {
                     entry.missing_streak = entry.missing_streak.saturating_add(1);
@@ -338,10 +328,27 @@ impl LiveTranscriptMirror {
                         entry.file_fingerprints.clone(),
                     ));
                 }
+            } else {
+                // Unchanged sessions must not consume the disk-parse budget.
+                entry.next_check_at = if entry.active_until.is_some_and(|until| now < until) {
+                    now + MIRROR_ACTIVE_INTERVAL
+                } else {
+                    entry.active_until = None;
+                    now + MIRROR_CALM_INTERVAL
+                };
+                continue;
             }
 
+            let primary = if provider == AgentType::Codex {
+                entry
+                    .file_fingerprints
+                    .iter()
+                    .max_by_key(|(_, _, modified)| *modified)
+            } else {
+                entry.file_fingerprints.first()
+            };
             if !binding.control_connected
-                && let Some((primary_path, _, _)) = entry.file_fingerprints.first()
+                && let Some((primary_path, _, _)) = primary
                 && let Some(evt) = maybe_emit_mirror_status_event(
                     generation,
                     hub_id,

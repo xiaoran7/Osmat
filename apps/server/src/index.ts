@@ -40,7 +40,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
 } from './production-executors.js';
-import { executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
+import { disposeQuickJsWarmPool, executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
 import { handleEmbeddedAgentHubRoute } from './routes-agenthub-v3.js';
 import { handleDovetPluginRoute } from './routes-dovet-plugin.js';
 import { handleMagpiePluginRoute } from './routes-magpie-plugin.js';
@@ -162,7 +162,7 @@ function applyCommonHeaders(req: IncomingMessage, res: ServerResponse, boundPort
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1:4390');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar');
   res.setHeader('Access-Control-Expose-Headers', 'x-agenthub-replay-epoch, X-Osmat-Run-Id, X-Osmat-Session-Id, ETag');
 }
 
@@ -723,7 +723,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     await stopAllBackgroundProcesses();
     await Promise.all([store.flush(), productStore.flush()]);
     productStore.close();
-    collab.close();
+    collab.close(); disposeQuickJsWarmPool();
   };
   shutdownHubFn = shutdown;
 

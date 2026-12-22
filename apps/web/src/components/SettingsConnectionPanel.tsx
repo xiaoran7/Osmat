@@ -39,8 +39,7 @@ import {
 
 type ConnSubView = 'root' | 'model' | 'agenthub' | 'gateway';
 
-
-function formatHostSummary(rawUrl: string | undefined): string {
+export function formatHostSummary(rawUrl: string | undefined): string {
   const clean = (rawUrl ?? '').trim();
   if (!clean) return '';
   try {
@@ -752,7 +751,7 @@ export function SettingsConnectionPanel({
         <SettingsNavRow
           icon={<IconShieldKey size={15} />}
           title={isEn ? 'Unified Platform Account (AgentHub)' : '统一平台账号（AgentHub / Runner）'}
-          detail={agentHubHost || 'AgentHub · 一次登录复用工作站与远程操控'}
+          detail={agentHubHost || (isEn ? 'AgentHub · single sign-in for workstations & remote control' : 'AgentHub · 一次登录复用工作站与远程操控')}
           value={
             store.settings.agentHubBaseUrl
               ? store.settings.hasAgentHubAuth

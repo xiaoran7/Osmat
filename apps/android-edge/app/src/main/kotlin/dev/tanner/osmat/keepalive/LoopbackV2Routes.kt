@@ -49,9 +49,10 @@ internal class LoopbackV2Routes(
         output: OutputStream,
         loopbackHost: String,
         boundPort: Int,
+        keepAlive: Boolean = false,
     ): Boolean {
         fun respond(status: Int, body: String) {
-            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort)
+            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort, keepAlive, omitBody = req.method == "HEAD")
         }
         fun parseBody(): JsonObject? =
             if (req.body.isBlank()) buildJsonObject {} else json.parseObjectOrNull(req.body)

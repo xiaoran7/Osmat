@@ -1,6 +1,5 @@
 package dev.tanner.osmat.keepalive
 
-import android.content.Context
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -22,7 +21,6 @@ import java.util.concurrent.atomic.AtomicLong
  * Author: Tanner
  */
 internal class LoopbackSessionAndRunRoutes(
-    private val context: Context?,
     private val json: Json,
     private val configStore: SecureConfigStore,
     private val agentRunner: OnDeviceAgentRunner,
@@ -40,9 +38,10 @@ internal class LoopbackSessionAndRunRoutes(
         output: OutputStream,
         loopbackHost: String,
         boundPort: Int,
+        keepAlive: Boolean = false,
     ): Boolean {
         val respond: (Int, String) -> Unit = { status, body ->
-            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort)
+            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort, keepAlive)
         }
         val parseBody: () -> JsonObject? = {
             if (req.body.isBlank()) buildJsonObject {} else json.parseObjectOrNull(req.body)
@@ -53,12 +52,13 @@ internal class LoopbackSessionAndRunRoutes(
 
         when {
             method == "GET" && path == "/v1/sessions" -> {
+                val summary = req.query["summary"] == "1" || req.query["summary"].equals("true", ignoreCase = true)
                 val list = configStore.listSessions()
                 respond(
                     200,
                     buildJsonObject {
                         put("ok", true)
-                        put("sessions", buildJsonArray { list.forEach { add(it.toJson()) } })
+                        put("sessions", buildJsonArray { list.forEach { add(it.toJson(includeEntries = !summary)) } })
                     }.toString(),
                 )
                 return true
@@ -445,11 +445,7 @@ internal class LoopbackSessionAndRunRoutes(
                             code = code,
                             reason = reason,
                             risk = risk,
-                            onInlineNotify = { approvalId, summary ->
-                                if (context != null && !OsmatNotificationHelper.isForegroundVisible) {
-                                    onInlineApprovalNeeded?.invoke(approvalId, summary)
-                                }
-                            },
+                            onInlineNotify = onInlineApprovalNeeded,
                         )
                     }
                 } else {
@@ -490,13 +486,16 @@ internal class LoopbackSessionAndRunRoutes(
         try {
             var lastSentSeq = afterSeq
             var sawTerminal = false
+            var wroteReplay = false
             for (missed in sub.replay) {
                 if (missed.seq > lastSentSeq) {
-                    LoopbackHttpCodec.writeSseEventWithId(output, missed.seq, missed.event, missed.dataJson)
+                    LoopbackHttpCodec.writeSseEventWithId(output, missed.seq, missed.event, missed.dataJson, flush = false)
                     lastSentSeq = missed.seq
+                    wroteReplay = true
                     if (isTerminalEvent(missed.event)) sawTerminal = true
                 }
             }
+            if (wroteReplay) output.flush()
             if (sub.finished || sawTerminal) return
 
             while (true) {
@@ -506,19 +505,24 @@ internal class LoopbackSessionAndRunRoutes(
                     output.flush()
                     continue
                 }
+                var wroteBatch = false
                 if (first.seq > lastSentSeq) {
-                    LoopbackHttpCodec.writeSseEventWithId(output, first.seq, first.event, first.dataJson)
+                    LoopbackHttpCodec.writeSseEventWithId(output, first.seq, first.event, first.dataJson, flush = false)
                     lastSentSeq = first.seq
-                    if (isTerminalEvent(first.event)) return
+                    wroteBatch = true
+                    if (isTerminalEvent(first.event)) sawTerminal = true
                 }
-                while (true) {
+                while (!sawTerminal) {
                     val next = pendingFrames.poll() ?: break
                     if (next.seq > lastSentSeq) {
-                        LoopbackHttpCodec.writeSseEventWithId(output, next.seq, next.event, next.dataJson)
+                        LoopbackHttpCodec.writeSseEventWithId(output, next.seq, next.event, next.dataJson, flush = false)
                         lastSentSeq = next.seq
-                        if (isTerminalEvent(next.event)) return
+                        wroteBatch = true
+                        if (isTerminalEvent(next.event)) sawTerminal = true
                     }
                 }
+                if (wroteBatch) output.flush()
+                if (sawTerminal) return
             }
         } catch (_: Exception) {
             // Detached subscriber disconnected; background Agent coroutine continues running undisturbed.

@@ -30,11 +30,12 @@ internal class LoopbackDovetRoutes(
         output: OutputStream,
         loopbackHost: String,
         boundPort: Int,
+        keepAlive: Boolean = false,
     ): Boolean {
         if (!req.path.startsWith("/v1/plugins/dovet")) return false
 
         fun reply(status: Int, body: String): Boolean {
-            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort)
+            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort, keepAlive)
             return true
         }
 

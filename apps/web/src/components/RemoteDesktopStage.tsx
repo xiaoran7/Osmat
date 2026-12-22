@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import '../styles/device-remote.css';
 import {
   captureRunnerDesktopFrame,
   fetchRunnerDesktopScreenInfo,
@@ -22,7 +23,7 @@ import {
   type RemoteQualityPreset,
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
-import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
+import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
 import { registerOverlayBackHandler } from './Primitives';
 import { RemoteDesktopCanvasSurface, type RemoteDesktopSurfaceHandle } from './RemoteDesktopCanvasSurface';
 import {
@@ -34,7 +35,6 @@ import {
 
 export interface RemoteDesktopStageProps {
   target: ActiveDeviceDetailTarget;
-  remoteDesktop: RemoteDesktopStore;
   isMobile: boolean;
   isEn: boolean;
   onClose: () => void;
@@ -255,6 +255,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       let consecutiveErrors = 0;
       let frameTimestamps: number[] = [];
       let didOpen = false;
+      let emaRttMs = 0;
+      let autoDownscaled = false;
 
       while (!cancelled) {
         if (typeof document !== 'undefined' && document.hidden) {
@@ -262,8 +264,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           continue;
         }
         const preset = qualityRef.current;
-        const maxWidth = preset === 'hd' ? 1440 : (mobileControls ? 840 : 1024);
-        const jpegQuality = preset === 'hd' ? 74 : 58;
+        const maxWidth = autoDownscaled
+          ? (preset === 'hd' ? 960 : 640)
+          : (preset === 'hd' ? 1440 : (mobileControls ? 840 : 1024));
+        const jpegQuality = autoDownscaled
+          ? (preset === 'hd' ? 60 : 46)
+          : (preset === 'hd' ? 74 : 58);
         const started = performance.now();
         const capturedWindow = activeHwndRef.current;
         const frameRes = await captureRunnerDesktopFrame(
@@ -281,21 +287,35 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
         if (!frameRes.ok || !frameRes.data) {
           consecutiveErrors += 1;
-          if (!didOpen || consecutiveErrors >= 4) {
+          const maxErrs = didOpen ? 6 : 2;
+          if (consecutiveErrors >= maxErrs) {
             setConnecting(false);
             setConnected(false);
             setErrorText(frameRes.error || (isEn ? 'Remote desktop stream interrupted' : '远端桌面画面中断'));
             break;
           }
-          await sleepInterruptible(600);
+          const backoff = Math.min(4_000, 500 * 2 ** (consecutiveErrors - 1));
+          const waitMs = Math.round(backoff * (0.5 + Math.random() * 0.5));
+          await new Promise<void>((resolve) => {
+            if (cancelled || ctrl.signal.aborted) { resolve(); return; }
+            const onAbort = () => { window.clearTimeout(t); resolve(); };
+            const t = window.setTimeout(() => { ctrl.signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
+            ctrl.signal.addEventListener('abort', onAbort, { once: true });
+          });
           continue;
         }
 
         consecutiveErrors = 0;
         const elapsed = Math.max(1, Math.round(performance.now() - started));
+        const frame = frameRes.data;
+        if (!frame.unchanged) {
+          const sample = Math.min(elapsed, 5_000);
+          emaRttMs = emaRttMs === 0 ? sample : emaRttMs * 0.7 + sample * 0.3;
+          if (emaRttMs > 900) autoDownscaled = true;
+          else if (emaRttMs < 400) autoDownscaled = false;
+        }
         setRttMs(elapsed);
 
-        const frame = frameRes.data;
         if (frame.hash) lastHashRef.current = frame.hash;
 
         if (!didOpen) {

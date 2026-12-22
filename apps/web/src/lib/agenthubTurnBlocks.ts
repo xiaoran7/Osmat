@@ -127,7 +127,7 @@ export function buildTurnRenderBlocks(
       }
       // Single tool items MUST render as activity entries, never through AgentHubMessageCard.
       if (g.item.kind === 'tool') {
-        pushActivity(`t:${g.item.id}`, [{ type: 'tool', item: g.item }]);
+        pushActivity(`${mergeAdjacent ? 'g' : 't'}:${g.item.id}`, [{ type: 'tool', item: g.item }]);
         continue;
       }
       if (g.item.kind === 'assistant') {

@@ -33,6 +33,7 @@ interface NativeNotifyBridge {
   openNotificationSettings?: () => boolean;
   setNativeAlertsEnabled?: (enabled: boolean) => boolean;
   postAlertNotification?: (title: string, body: string) => boolean;
+  playAlertSound?: () => boolean;
   isIgnoringBatteryOptimizations?: () => boolean;
   requestIgnoreBatteryOptimizations?: () => boolean;
   openPowerWhitelistSettings?: () => boolean;
@@ -42,6 +43,7 @@ interface NativeNotifyBridge {
   isRemoteWorkVisible?: (runnerId: string, hubSessionId: string) => boolean;
   isAppInForeground?: () => boolean;
   setTaskAlerts?: (enabled: boolean, replies: boolean, approvals: boolean) => void;
+  setFloatingSessionKey?: (key: string) => void;
   setOverlayToolActivity?: (enabled: boolean) => void;
 }
 
@@ -58,21 +60,6 @@ export function setCachedHapticsEnabled(enabled: boolean): void {
 
 export function getCachedHapticsEnabled(): boolean {
   return cachedHapticsEnabled;
-}
-
-export function triggerOsmatHaptic(kind: 'tick' | 'confirm' = 'tick'): void {
-  if (typeof window === 'undefined') return;
-  if (!cachedHapticsEnabled) return;
-  try {
-    const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
-    if (bridge?.performHaptic) {
-      bridge.performHaptic(kind);
-      return;
-    }
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate(kind === 'confirm' ? 16 : 8);
-    }
-  } catch { /* ignore */ }
 }
 
 export function hasAndroidNotificationBridge(): boolean {
@@ -194,14 +181,12 @@ export async function dispatchOsmatNotification(
   let ntfyError: string | undefined;
   let fcmSent = false;
   let fcmError: string | undefined;
-  const hasAndroidBridge =
-    typeof window !== 'undefined' &&
-    Boolean((window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge?.postAlertNotification);
+  const bridge = androidWorkBridge();
+  const hasAndroidBridge = Boolean(bridge?.postAlertNotification);
   const inTauri = isTauriDesktopHost();
 
-  const isUnfocused = typeof document === 'undefined' ? true : (document.hidden || !document.hasFocus());
-  if (!nativeAlreadyHandlesAlert && typeof window !== 'undefined' && (forceEvenIfFocused || isUnfocused)) {
-    const bridge = (window as unknown as { OsmatAndroidBridge?: NativeNotifyBridge }).OsmatAndroidBridge;
+  const focused = bridge?.isAppInForeground?.() ?? (typeof document !== 'undefined' && !document.hidden && document.hasFocus());
+  if (!nativeAlreadyHandlesAlert && typeof window !== 'undefined' && (forceEvenIfFocused || !focused)) {
     if (bridge?.postAlertNotification) {
       localShown = Boolean(bridge.postAlertNotification(title, body));
     } else if (inTauri) {
@@ -230,6 +215,8 @@ export async function dispatchOsmatNotification(
         localShown = true;
       } catch { /* ignore */ }
     }
+  } else if (!nativeAlreadyHandlesAlert && focused) {
+    bridge?.playAlertSound?.();
   }
 
   if (notifPrefs.ntfyEnabled && notifPrefs.ntfyTopic.trim()) {

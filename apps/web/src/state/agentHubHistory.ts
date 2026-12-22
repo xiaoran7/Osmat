@@ -25,16 +25,18 @@ export async function readRemoteHistory(
   source: HistorySource,
   onPage?: (events: RemoteEventEnvelope[], cursor: number) => void,
   preferLocal = false,
+  backgroundPreload = false,
 ) {
   const { runnerId, hubSessionId } = target;
   const context = source();
   const session = context.sessions.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   let local = context.runners.some(runner => runner.id === runnerId && runner.localDirect);
   let gateway = Boolean(local && session?.gatewayHistory && context.streamConnected);
-  if (local && session?.providerSessionId && (preferLocal || !hasTranscriptContent(cached?.events ?? []))) {
+  const skipLocalBounce = Boolean(gateway && cached && !cached.direct && hasTranscriptContent(cached.events) && Date.now() - cached.fetchedAt < 15_000);
+  if (local && session?.providerSessionId && !skipLocalBounce && (preferLocal || !hasTranscriptContent(cached?.events ?? []))) {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
       provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
-    }).catch(() => null);
+    }, false, backgroundPreload).catch(() => null);
     if (signal.aborted) return null;
     const snapshot = page?.data?.local_direct && page.data.events?.[0];
     if (snapshot && hasTranscriptContent([snapshot])) {
@@ -45,7 +47,7 @@ export async function readRemoteHistory(
     }
   }
   const readDetail = async () => {
-    const response = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, gateway).catch(() => null);
+    const response = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, gateway, backgroundPreload).catch(() => null);
     return response?.ok ? response.data : null;
   };
   let detail = await readDetail();
@@ -65,7 +67,7 @@ export async function readRemoteHistory(
     if (!result.ok) context.alreadyPreviewed.delete(plan.previewKey);
     return result.ok;
   };
-  const plan = detail?.commands?.some(command => !command.receipt) ? null : resolveAutoPreviewPlan({
+  const plan = backgroundPreload || detail?.commands?.some(command => !command.receipt) ? null : resolveAutoPreviewPlan({
     ...context, target, detail, mergedCount: cached && hasTranscriptContent(cached.events) ? cached.events.length : 0,
   });
   const missingSnapshot = detail?.binding && detail.resume?.transcript === null;
@@ -76,9 +78,29 @@ export async function readRemoteHistory(
   }
   if (signal.aborted) return null;
   let range = historyFetchWindow(cached, detail);
+  const resumeTranscript = detail?.resume?.transcript;
+  if (
+    cached && !cached.direct && detail && typeof detail.cursor === 'number' &&
+    detail.cursor > 0 && detail.cursor === cached.cursorMeta.lastPolledGlobalCursor &&
+    cached.cursorMeta.replayEpoch === detail.replay_epoch &&
+    range.existingEvents === cached.events && range.startCursor === cached.cursorMeta.cursor &&
+    hasTranscriptContent(cached.events) &&
+    !(typeof resumeTranscript === 'number' && resumeTranscript > cached.cursorMeta.cursor) &&
+    (cached.events.at(-1)?.cursor ?? 0) <= cached.cursorMeta.cursor
+  ) {
+    return {
+      detail, events: cached.events, truncatedReset: false, direct: false,
+      commands: detail.commands ?? cached.commands,
+      cursorMeta: {
+        cursor: cached.cursorMeta.cursor,
+        lastPolledGlobalCursor: detail.cursor,
+        replayEpoch: detail.replay_epoch ?? cached.cursorMeta.replayEpoch,
+      },
+    };
+  }
   const readEvents = () => fetchRemoteEvents(runnerId, hubSessionId, range.startCursor, {
     signal, existingEvents: range.existingEvents, onPage: local && !gateway ? undefined : onPage,
-    epoch: detail?.replay_epoch, resume: detail?.resume, gateway,
+    epoch: detail?.replay_epoch, resume: detail?.resume, gateway, lowPriority: backgroundPreload,
     provider: detail?.provider || session?.agent,
     providerSessionId: detail?.binding?.provider_session_id || session?.providerSessionId,
   });

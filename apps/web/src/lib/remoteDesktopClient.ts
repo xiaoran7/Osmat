@@ -90,13 +90,15 @@ async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/desktop`;
     const url = resolveHubApiUrl(path);
+    const deadline = AbortSignal.timeout(15_000);
+    const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const res = await fetch(
       url,
       withAndroidLoopbackAuth(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal,
+        signal: reqSignal,
       }),
     );
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;

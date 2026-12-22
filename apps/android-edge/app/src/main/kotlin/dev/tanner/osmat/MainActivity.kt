@@ -71,6 +71,7 @@ class MainActivity : FragmentActivity() {
     private var serviceBound: Boolean = false
     private var initialPageLoaded: Boolean = false
     private var loadedLoopbackPort: Int = 0
+    @Volatile internal var floatingSessionKey = ""
     @Volatile private var currentMainFrameUrl: String? = null
     private var backPressedCallback: OnBackPressedCallback? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -178,7 +179,7 @@ class MainActivity : FragmentActivity() {
         val configuredWebView = createConfiguredWebView()
         webView = configuredWebView
         val container = FrameLayout(this).apply {
-            setBackgroundColor(OSMAT_MINT_BG_COLOR)
+            setBackgroundColor(initialSurfaceBgColor())
             addView(
                 configuredWebView,
                 FrameLayout.LayoutParams(
@@ -222,7 +223,7 @@ class MainActivity : FragmentActivity() {
                     "(function(){return window.__osmatHandleAndroidBack && window.__osmatHandleAndroidBack() ? '1' : '0';})()",
                 ) { result ->
                     if (result == "\"1\"") {
-                        wv.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        // Tactile tick is emitted inside JS `window.__osmatHandleAndroidBack` so the haptics toggle is honored.
                     } else if (wv.canGoBack()) {
                         wv.goBack()
                     } else {
@@ -272,6 +273,16 @@ class MainActivity : FragmentActivity() {
         pendingDeepLinkSessionKey?.let { outState.putString(STATE_PENDING_DEEP_LINK, it) }
     }
 
+    override fun onStart() {
+        super.onStart()
+        webView?.let { wv ->
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
@@ -317,8 +328,21 @@ class MainActivity : FragmentActivity() {
         dictation.onPause()
         lastPausedAtMs = System.currentTimeMillis()
         OsmatNotificationHelper.isForegroundVisible = false
-        OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (isChangingConfigurations) return
+        OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, false)
+        if (!OsmatWorkOverlayManager.showingSession) {
+            webView?.let { wv ->
+                runCatching {
+                    wv.onPause()
+                    wv.pauseTimers()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -376,7 +400,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun pushSafeAreaInsetsToWebView() {
         val wv = webView ?: return
-        val floating = OsmatWorkOverlayManager.showingSession
+        val floating = OsmatWorkOverlayManager.hasSessionWindow
         val keyboard = !floating && imeVisible
         val top = if (floating) 0 else safeTopDp
         val bottom = if (floating || keyboard) 0 else safeBottomDp
@@ -393,7 +417,7 @@ class MainActivity : FragmentActivity() {
     private fun createConfiguredWebView(): WebView {
         val view = WebView(this)
         webViewDensity = resources.configuration.densityDpi
-        view.setBackgroundColor(OSMAT_MINT_BG_COLOR)
+        view.setBackgroundColor(initialSurfaceBgColor())
         view.isVerticalScrollBarEnabled = false
         view.isHorizontalScrollBarEnabled = false
         val webMeta = getSharedPreferences("osmat_web_meta", MODE_PRIVATE)
@@ -486,6 +510,7 @@ class MainActivity : FragmentActivity() {
             override fun onPageStarted(wv: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(wv, url, favicon)
                 dictation.cancel()
+                floatingSessionKey = ""
                 currentMainFrameUrl = url
             }
 
@@ -632,13 +657,7 @@ class MainActivity : FragmentActivity() {
             WebViewSecurityPolicy.isTrustedBridgeOrigin(it.url, loadedLoopbackPort)
     }
 
-    internal fun openOverlaySession(key: String) {
-        pendingDeepLinkSessionKey = key
-        pushSafeAreaInsetsToWebView()
-        webView?.evaluateJavascript(OsmatNotificationHelper.buildDeepLinkJs(key), null)
-    }
-
-    internal fun getSafeAreaInsetsJson(): String = if (OsmatWorkOverlayManager.showingSession) {
+    internal fun getSafeAreaInsetsJson(): String = if (OsmatWorkOverlayManager.hasSessionWindow) {
         """{"top":0,"bottom":0,"left":0,"right":0}"""
     } else buildJsonObject {
         put("top", safeTopDp)
@@ -668,6 +687,11 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun initialSurfaceBgColor(): Int {
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        return if (isNight) OSMAT_DARK_BG_COLOR else OSMAT_MINT_BG_COLOR
+    }
+
     internal fun performWebViewHaptic(kind: String) {
         runOnUiThread {
             val feedback = when (kind) {
@@ -675,6 +699,17 @@ class MainActivity : FragmentActivity() {
                     HapticFeedbackConstants.CONFIRM
                 } else {
                     HapticFeedbackConstants.KEYBOARD_TAP
+                }
+                "reject" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.REJECT
+                } else {
+                    HapticFeedbackConstants.LONG_PRESS
+                }
+                "warning" -> HapticFeedbackConstants.LONG_PRESS
+                "light" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    HapticFeedbackConstants.TEXT_HANDLE_MOVE
+                } else {
+                    HapticFeedbackConstants.CLOCK_TICK
                 }
                 else -> HapticFeedbackConstants.CLOCK_TICK
             }
@@ -712,10 +747,11 @@ class MainActivity : FragmentActivity() {
         private const val STATE_NOTIF_PERM_REQUESTED = "osmat_notif_perm_requested"
         private const val STATE_PENDING_DEEP_LINK = "osmat_pending_deep_link"
         private const val ASSET_WORKBENCH_URL = "file:///android_asset/web/index.html"
-        private val OSMAT_MINT_BG_COLOR = 0xFFF7FAF8.toInt()
-        private val OSMAT_DARK_BG_COLOR = 0xFF0F1110.toInt()
+        private val OSMAT_MINT_BG_COLOR = 0xFFF7F9FC.toInt()
+        private val OSMAT_DARK_BG_COLOR = 0xFF0E121B.toInt()
         private const val FALLBACK_HTML =
-            "<!doctype html><html style='color-scheme:light dark;background:#F7FAF8;color:#16221C;font-family:system-ui'>" +
+            "<!doctype html><html style='color-scheme:light dark;font-family:system-ui'>" +
+                "<style>html{background:#F7F9FC;color:#121821}@media(prefers-color-scheme:dark){html{background:#0E121B;color:#EEF2F8}}</style>" +
                 "<body style='margin:24px'><h3>Osmat Edge v${LoopbackControlServer.SERVER_VERSION}</h3><p>正在启动本地服务…</p></body></html>"
     }
 }

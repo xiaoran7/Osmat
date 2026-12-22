@@ -4,7 +4,8 @@
  * Cursor, Qwen, Kimi, Grok, ACP, and Osmat diffs via `universalDiffParser`).
  * Author: Tanner
  */
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { prefersReducedMotion } from '../utils/interactionPhysics';
 import type { ConversationActivityEntry } from '../lib/agenthubRemoteFold';
 import {
   aggregateFileDiffs,
@@ -22,6 +23,10 @@ export const AgentHubTurnDiffRollup = memo(function AgentHubTurnDiffRollup({
   isEn?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [hasExpanded, setHasExpanded] = useState(false);
+  useEffect(() => {
+    if (!expanded && hasExpanded && prefersReducedMotion()) setHasExpanded(false);
+  }, [expanded, hasExpanded]);
 
   const diffs = useMemo<ParsedDiffStats[]>(() => {
     const raw: ParsedDiffStats[] = [];
@@ -46,7 +51,7 @@ export const AgentHubTurnDiffRollup = memo(function AgentHubTurnDiffRollup({
         type="button"
         className="ah-diff-rollup-head"
         aria-expanded={expanded}
-        onClick={() => setExpanded((p) => !p)}
+        onClick={() => { if (!expanded) setHasExpanded(true); setExpanded((p) => !p); }}
       >
         <span className="ah-diff-rollup-left">
           <IconFileText size={13} />
@@ -61,14 +66,23 @@ export const AgentHubTurnDiffRollup = memo(function AgentHubTurnDiffRollup({
             {totalAdded > 0 ? <span className="ah-diff-add">+{totalAdded}</span> : null}
             {totalRemoved > 0 ? <span className="ah-diff-del">-{totalRemoved}</span> : null}
           </span>
-          <span style={{ display: 'inline-flex', transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform 0.16s ease' }}>
+          <span className={`ah-tool-chev${expanded ? ' is-open' : ''}`} aria-hidden="true">
             <IconChevronRight size={13} />
           </span>
         </span>
       </button>
 
-      {expanded ? (
-        <div className="ah-diff-rollup-list">
+      {expanded || hasExpanded ? (
+        <div
+          className={`osmat-disclosure-body${expanded ? ' is-open' : ''}`}
+          aria-hidden={!expanded}
+          inert={!expanded}
+          onTransitionEnd={(e) => {
+            if (!expanded && e.target === e.currentTarget && e.propertyName === 'grid-template-rows') setHasExpanded(false);
+          }}
+        >
+          <div className="osmat-disclosure-inner">
+            <div className="ah-diff-rollup-list">
           {diffs.map((d) => (
             <details key={d.filePath} className="ah-diff-file-item">
               <summary className="ah-diff-file-summary">
@@ -88,6 +102,8 @@ export const AgentHubTurnDiffRollup = memo(function AgentHubTurnDiffRollup({
               />
             </details>
           ))}
+        </div>
+          </div>
         </div>
       ) : null}
     </div>

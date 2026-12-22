@@ -1,9 +1,0 @@
-# Minimal iroh-relay configuration paired with OpenResty TLS 443 + Tailnet direct bind
-# Upstream reference: https://github.com/onekb/OpenUU/blob/main/deploy/iroh-relay.toml (MIT)
-# Uses IPv4 0.0.0.0 binds for compatibility with standard Docker bridge networks without IPv6 enabled.
-
-enable_relay = true
-http_bind_addr = "0.0.0.0:3340"
-enable_quic_addr_discovery = true
-quic_bind_addr = "0.0.0.0:7842"
-enable_metrics = false

@@ -387,7 +387,27 @@ export function normalizeIncomingFrame(
   }
 }
 
-async function consumeSseResponse(res: Response, fallbackSid: string, fallbackModel: string, emit: (ev: NormalizedRunStreamEvent) => void): Promise<void> {
+const RUN_SSE_IDLE_TIMEOUT_MS = 45_000;
+
+async function fetchWithHeaderTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException('SSE header timed out', 'TimeoutError')), timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
+  try {
+    return await fetch(url, { ...init, signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function consumeSseResponse(
+  res: Response,
+  fallbackSid: string,
+  fallbackModel: string,
+  emit: (ev: NormalizedRunStreamEvent) => void,
+  idleTimeoutMs = RUN_SSE_IDLE_TIMEOUT_MS,
+  onEventId?: (seq: number) => void,
+): Promise<void> {
   if (!res.body) return;
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -396,17 +416,41 @@ async function consumeSseResponse(res: Response, fallbackSid: string, fallbackMo
     const trimmed = block.trim();
     if (!trimmed || trimmed.startsWith(':')) return;
     let eventName = 'message';
+    let pendingSeq = 0;
     const dataLines: string[] = [];
     for (const line of trimmed.split('\n')) {
-      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      if (line.startsWith('id:')) {
+        const rawId = line.slice(3).trim();
+        if (/^\d+$/.test(rawId)) {
+          const seq = Number(rawId);
+          if (Number.isSafeInteger(seq) && seq > 0) pendingSeq = seq;
+        }
+      } else if (line.startsWith('event:')) eventName = line.slice(6).trim();
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
     }
     if (!dataLines.length) return;
-    try { normalizeIncomingFrame(eventName, JSON.parse(dataLines.join('\n')) as Record<string, unknown>, fallbackSid, fallbackModel, emit); }
+    try {
+      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      if (pendingSeq > 0) onEventId?.(pendingSeq);
+      normalizeIncomingFrame(eventName, parsed, fallbackSid, fallbackModel, emit);
+    }
     catch { /* ignore malformed frame */ }
   };
+  const readNext = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (idleTimeoutMs <= 0) return reader.read();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        void reader.cancel('SSE_IDLE_TIMEOUT').catch(() => {});
+        reject(new Error('SSE_IDLE_TIMEOUT'));
+      }, idleTimeoutMs);
+      reader.read().then(
+        (chunk) => { clearTimeout(timer); resolve(chunk); },
+        (err) => { clearTimeout(timer); reject(err); },
+      );
+    });
+  };
   while (true) {
-    const { value, done } = await reader.read();
+    const { value, done } = await readNext();
     if (done) break;
     const decoded = decoder.decode(value, { stream: true });
     buffer += decoded.indexOf('\r') === -1 ? decoded : decoded.replace(/\r\n/g, '\n');
@@ -467,7 +511,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.settings.upstreamApiKey ? { upstreamApiKey: params.settings.upstreamApiKey, apiKey: params.settings.upstreamApiKey } : {}),
     }),
   });
-  const res = await fetch(params.streamUrl, reqInit);
+  const res = await fetchWithHeaderTimeout(params.streamUrl, reqInit, 30_000);
   const headerRunId = res.headers.get('x-osmat-run-id')?.trim();
   const headerSid = res.headers.get('x-osmat-session-id')?.trim() || params.sessionId;
   if (!res.ok) {
@@ -476,7 +520,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     params.onEvent({ type: 'run_error', runId: headerRunId ?? params.runId, sessionId: headerSid, turn: 0, message });
     return;
   }
-  await consumeSseResponse(res, headerSid, params.modelId, params.onEvent);
+  await consumeSseResponse(res, headerSid, params.modelId, params.onEvent, RUN_SSE_IDLE_TIMEOUT_MS);
 }
 
 export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[]): Promise<boolean> {
@@ -494,7 +538,7 @@ export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRun
 export async function abortActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string): Promise<boolean> {
   if (mode !== 'server-hub' && mode !== 'android-standalone') return true;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/abort`;
-  try { return (await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST' }))).ok; }
+  try { return (await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST', signal: AbortSignal.timeout(10_000) }))).ok; }
   catch { return false; }
 }
 
@@ -519,7 +563,7 @@ export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string
   const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
   const url = `${baseUrl}/v1/runs/active${qs}`;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(10_000) }));
     if (!res.ok) return [];
     const data = (await res.json()) as { runs?: ActiveRunDescriptor[] };
     return Array.isArray(data.runs) ? data.runs : [];
@@ -531,16 +575,51 @@ export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string
 export async function attachActiveProductRunStream(params: {
   eventsUrl: string; sessionId: string; modelId: string; signal: AbortSignal;
   onEvent: (event: NormalizedRunStreamEvent) => void;
+  onEventId?: (seq: number) => void;
+  idleTimeoutMs?: number;
 }): Promise<boolean> {
-  const reqInit = withAndroidLoopbackAuth(params.eventsUrl, {
-    method: 'GET',
-    headers: { Accept: 'text/event-stream' },
-    signal: params.signal,
+  let lastSeq = 0;
+  let sawTerminal = false;
+  const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
+    if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
+    params.onEvent(ev);
+  };
+  const waitRetry = (attempt: number) => new Promise<void>((resolve) => {
+    const waitMs = Math.round(800 * 2 ** Math.min(attempt, 3) * (0.5 + Math.random() * 0.5));
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => { params.signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
+    params.signal.addEventListener('abort', onAbort, { once: true });
   });
-  const res = await fetch(params.eventsUrl, reqInit);
-  if (!res.ok) return false;
-  await consumeSseResponse(res, params.sessionId, params.modelId, params.onEvent);
-  return true;
+  let consecutiveFailures = 0;
+  for (let totalAttempts = 0; totalAttempts < 8; totalAttempts += 1) {
+    if (params.signal.aborted) return false;
+    const url = lastSeq > 0 ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`) : params.eventsUrl;
+    const headers: Record<string, string> = { Accept: 'text/event-stream', ...(lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : {}) };
+    const reqInit = withAndroidLoopbackAuth(url, { method: 'GET', headers, signal: params.signal });
+    try {
+      const res = await fetchWithHeaderTimeout(url, reqInit, 20_000);
+      if (!res.ok) {
+        if ((res.status === 429 || res.status >= 500) && consecutiveFailures < 2 && totalAttempts < 7) {
+          consecutiveFailures += 1;
+          await waitRetry(consecutiveFailures - 1);
+          continue;
+        }
+        return false;
+      }
+      await consumeSseResponse(res, params.sessionId, params.modelId, wrappedEmit, params.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS, (seq) => {
+        if (seq > lastSeq) { lastSeq = seq; consecutiveFailures = 0; params.onEventId?.(seq); }
+      });
+      if (sawTerminal || params.signal.aborted) return true;
+      if (consecutiveFailures >= 2 || totalAttempts >= 7) return true;
+      consecutiveFailures += 1;
+      await waitRetry(consecutiveFailures - 1);
+    } catch (err) {
+      if (params.signal.aborted || sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
+      consecutiveFailures += 1;
+      await waitRetry(consecutiveFailures - 1);
+    }
+  }
+  return false;
 }
 
 export async function truncateProductSessionEntries(
@@ -557,6 +636,7 @@ export async function truncateProductSessionEntries(
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(opts),
+          signal: AbortSignal.timeout(15_000),
         }),
       );
       if (!res.ok) return null;

@@ -38,8 +38,7 @@ export function triggerTactileFeedback(kind: TactileKind = 'tick'): void {
     if (!getCachedHapticsEnabled()) return;
     const bridge = (window as unknown as { OsmatAndroidBridge?: NativeHapticBridge }).OsmatAndroidBridge;
     if (bridge?.performHaptic) {
-      const mapped = kind === 'confirm' || kind === 'reject' ? 'confirm' : kind === 'light' ? 'light' : 'tick';
-      bridge.performHaptic(mapped);
+      bridge.performHaptic(kind);
       return;
     }
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {

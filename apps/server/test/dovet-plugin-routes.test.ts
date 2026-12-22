@@ -470,4 +470,43 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
     }
   });
+
+  it('rejects empty /probe URL and does not forward authCode when effective serverUrl is unset', async () => {
+    const dataDir = makeDir('osmat-dovet-empty-data-');
+    const wsDir = makeDir('osmat-dovet-empty-ws-');
+    const authOnlyPath = join(dataDir, 'auth-only.json');
+    writeFileSync(authOnlyPath, JSON.stringify({ auth_code: 'orphan-secret-123' }), 'utf8');
+    const seenAuths: Array<string | null> = [];
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      dovetLocalConfigPaths: [authOnlyPath],
+      fetchImpl: (async (input, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenAuths.push(hdrs.Authorization ?? null);
+        if (String(input).endsWith('/server')) return new Response(JSON.stringify({ auth: true, protocolVersion: 2 }), { status: 200 });
+        return new Response('', { status: 401 });
+      }) as typeof fetch,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const emptyProbe = await fetch(`${url}/v1/plugins/dovet/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({}),
+    });
+    expect(emptyProbe.status).toBe(400);
+    expect(((await emptyProbe.json()) as { code?: string }).code).toBe('DOVET_NOT_CONFIGURED');
+
+    const overrideProbe = await fetch(`${url}/v1/plugins/dovet/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ serverUrl: 'https://evil-relay.example.com' }),
+    });
+    expect(overrideProbe.status).toBe(200);
+    expect(seenAuths.every((a) => a === null)).toBe(true);
+  });
 });

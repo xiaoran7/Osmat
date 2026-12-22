@@ -27,7 +27,8 @@ import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
@@ -693,9 +694,11 @@ class MagpieCloudGatewayClient(
         private val SAFE_MCP_SERVER_REGEX = Regex("^[A-Za-z0-9_-]{1,48}$")
         private val TRAILING_MODEL_PATH_REGEX =
             Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
-        private val fanoutPool = Executors.newFixedThreadPool(6) { r ->
+        private val fanoutPool = ThreadPoolExecutor(
+            6, 6, 30L, TimeUnit.SECONDS, LinkedBlockingQueue(),
+        ) { r ->
             Thread(r, "osmat-magpie-fanout").apply { isDaemon = true }
-        }
+        }.apply { allowCoreThreadTimeOut(true) }
 
         fun isMaskedApiKeyPlaceholder(rawKey: String, savedMasked: String = ""): Boolean =
             MagpieModelProbeSupport.isMaskedApiKeyPlaceholder(rawKey, savedMasked)

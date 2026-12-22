@@ -10,10 +10,10 @@
 | :--- | :--- | :--- | :--- |
 | `magpie` | `gateway` | 云端 `:3425` HTTP / SSE / Streamable HTTP MCP（`/v1/models`、`/v1/magpie/*`） | **严格只读客户端**：显式硬拦截 `:3430` 控制面端口与 `3xx` 重定向；自动降级 `403 gateway_key_held`，跨源换址自动清空旧密钥 |
 | `agenthub` | `workstation-fleet` | `@xiaoran7/agenthub-remote-core` Remote v3（`/v3/remote/*`）+ 内置 `osmat-runner` + `stdio` ACP | 代理转发前强制剥离本机 `osmat_token`，禁走公网明文 HTTP；桌面 Sidecar 探测 `:4200` 只读复用已有外部 Runner 绝不双开 |
-| `dovet` | `artifact-bridge` | Dovet Relay Protocol v2（`?room=osmat`、2 MiB 分片 `<= 256 MB`、SSE `/push`、REST `/messages` & `/channels`） | 默认关闭零残留；公网强制 `https://`；出站硬拦 `.env`/`*.env`/私钥/NTFS ADS/软链越界与非成品校验杂项；入站工作区拉取强检 `realpath` 与 `.git`/`dataDir` 禁区 |
-| `hermes-cloud` | `cloud-runtime` | HTTPS + `herald-push/v1` 免 GMS `ntfy` 唤醒 | 云端日程与通知分诊提议仅入待确认队列，未经本地人类确认绝不落盘 |
-| `mobile-edge` | `mobile-edge` | `127.0.0.1:4391` 回环 FGS + StrongBox 签名 | 默认 `armed = false`，收银台硬阻断，技能分享强制经 `SkillPiiScrubber` 脱敏 |
-| `mcp-memory-artifacts` | `mcp-capability` | 标准 MCP Streamable HTTP / 本地定界记忆 | 受 `Kibitzer` 纯陈述句门禁（`<= 200` 行上限、拦截第二人称与多行祈使句、人类 `AGENTS.md` 硬只读）约束 |
+| `dovet` | `artifact-bridge` | Dovet Relay Protocol v2（默认 `?room=osmat`、2 MiB 分片、协议上限 `256 MiB`；Node 代理上传 `/v1/plugins/dovet/upload` 上限 `64 MiB`，Android 回环上传上限 `32 MiB`） | 默认关闭零残留；公网强制 `https://`；出站硬拦 `.env`/`*.env`/私钥/NTFS ADS/软链越界与非成品校验杂项；入站工作区拉取强检 `realpath` 与 `.git`/`dataDir` 禁区 |
+| `hermes-cloud` | `cloud-runtime` | 当前仅注册插件清单（`packages/plugins/src/hermes-plugin.ts`，默认 `endpoint: http://127.0.0.1:8095/v1`）与设置页/Android 独立可选 `ntfy` 推送 | 尚未在 `apps/` 接入独立的 `hermes-cloud` 运行时客户端或 `herald-push/v1` 协议；后续接入须维持云端提议待确认队列边界 |
+| `mobile-edge` | `mobile-edge` | `127.0.0.1:4391` 回环服务（默认关闭常驻通知，可选前台保活）+ StrongBox/TEE 签名 | 默认 `armed = false`，收银台硬阻断，技能分享强制经 `SkillPiiScrubber` 脱敏 |
+| `mcp-memory-artifacts` | `mcp-capability` | 插件清单声明（`hermes-plugin.ts`）；实际 MCP Streamable HTTP 经 Magpie 插件路由调用，本地定界记忆由 `DeclarativeMemoryStore` 管理 | 受 `Kibitzer` 纯陈述句门禁（`<= 200` 行上限、拦截第二人称与祈使句、人类 `AGENTS.md`/`CLAUDE.md` 硬只读）约束 |
 
 ---
 

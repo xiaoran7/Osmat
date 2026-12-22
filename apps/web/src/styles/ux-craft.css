@@ -114,7 +114,8 @@
   overflow: hidden;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .osmat-stage-pane:not(.is-cached-hidden) {
+  .osmat-stage-pane:not(.is-cached-hidden),
+  .ctx-cached-tab:not(.is-cached-hidden) {
     animation: osmat-stage-fade 140ms var(--ease-out) both;
   }
 }

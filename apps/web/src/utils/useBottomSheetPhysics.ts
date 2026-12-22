@@ -66,7 +66,6 @@ export function useBottomSheetPhysics(params: {
         el.classList.remove('is-dragging');
         el.style.transform = '';
         el.style.transition = '';
-        el.style.animation = '';
       } else {
         el.style.transform = `translate3d(0, ${y.toFixed(1)}px, 0)`;
       }
@@ -79,6 +78,13 @@ export function useBottomSheetPhysics(params: {
     if (!open) {
       springRef.current.stop();
       currentOffsetRef.current = 0;
+      const el = panelRef.current;
+      if (el) {
+        el.classList.remove('is-dragging');
+        el.style.transform = '';
+        el.style.transition = '';
+        el.style.animation = '';
+      }
       const prevTrigger = triggerElRef.current;
       triggerElRef.current = null;
       if (prevTrigger && prevTrigger.isConnected) {
@@ -130,7 +136,6 @@ export function useBottomSheetPhysics(params: {
           initialVelocityPxPerMs: Math.max(vel, 0.35),
           onFrame: (val) => applyTransform(val, true),
           onComplete: () => {
-            applyTransform(0, false);
             onDismissRef.current();
           },
         });

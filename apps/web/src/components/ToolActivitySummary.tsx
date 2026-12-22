@@ -1,3 +1,8 @@
+import { useId, useMemo, useState, type ReactNode } from 'react';
+import { aggregateFileDiffs, extractAllToolDiffs, type DiffableToolItem } from '../lib/universalDiffParser';
+import { prefersReducedMotion } from '../utils/interactionPhysics';
+import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
+import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 import { IconChevronRight, IconCodeLab, IconEdit, IconFileText, IconGlobe, IconPlugins, IconSearch, IconTerminal } from './Icons';
 
 const actions = {
@@ -38,8 +43,8 @@ export function toolPreview(name: string, detail: string) {
   return toolFilePath(name, detail).split(/[\\/]/).pop() || detail;
 }
 
-export function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
-  steps: ReadonlyArray<{ name: string; status?: string; detail?: string }>;
+function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
+  steps: ReadonlyArray<{ id: string; name: string; status?: string; detail?: string }>;
   expanded: boolean;
   isEn: boolean;
   onToggle: () => void;
@@ -60,7 +65,7 @@ export function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
     ? (isEn ? `Read ${files.size} files` : `读取 ${files.size} 个文件`)
     : Array.from(labels, ([label, count]) => count > 1 ? `${label} × ${count}` : label).join(' · ');
   return (
-    <button type="button" className="ah-activity-unified-main" aria-expanded={expanded} onClick={onToggle}>
+    <button type="button" className="ah-activity-unified-main" data-message-id={`activity:${steps[0]?.id}`} aria-expanded={expanded} onClick={onToggle}>
       <ToolGlyph category={category} size={16} />
       <span className="ah-activity-summary">
         {summary}
@@ -68,5 +73,192 @@ export function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
       {failed > 0 && <span className="tool-failure-count">{isEn ? `${failed} unsuccessful` : `${failed} 项未成功`}</span>}
       <span className={`ah-activity-chev${expanded ? ' is-open' : ''}`}><IconChevronRight size={13} /></span>
     </button>
+  );
+}
+
+export function ToolCodeSection({ label, text, output = false }: { label: string; text: string; output?: boolean }) {
+  return (
+    <div className="ah-tool-section">
+      <div className="ah-tool-section-label">{label}</div>
+      <pre className={output ? 'ah-output-pre mono' : 'ah-code-pre mono'} tabIndex={0} aria-label={label}>{text}</pre>
+    </div>
+  );
+}
+
+const INITIAL_TOOLS = 8;
+const BATCH_SIZE = 15;
+const LONG_LIST = 10;
+
+type ActivityItem = DiffableToolItem & { id: string; status?: string };
+
+interface ActivityProps<T extends ActivityItem> {
+  tools: readonly T[];
+  isEn: boolean;
+  renderTool: (item: T) => ReactNode;
+  includeBlocked?: boolean;
+}
+
+export function ToolActivityGroup<T extends ActivityItem>({
+  thoughts, isThinkingLive, defaultExpanded, describe, ...props
+}: ActivityProps<T> & {
+  thoughts: readonly string[];
+  isThinkingLive?: boolean;
+  defaultExpanded: boolean;
+  describe: (item: T) => { name: string; detail?: string };
+}) {
+  const { tools, isEn } = props;
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [closing, setClosing] = useState(false);
+  const [readingThought, setReadingThought] = useState(false);
+  const thinking = thoughts.length ? (
+    <AgentHubThinkingAccordion text={thoughts.join('\n\n---\n\n')} segmentCount={thoughts.length}
+      isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought}
+      onOpenChange={open => {
+        setReadingThought(open);
+        // Keep a standalone thought open when the first tool joins it.
+        if (!tools.length) setExpanded(open);
+      }} />
+  ) : null;
+  if (!tools.length) return thinking;
+
+  return (
+    <div className={`ah-activity-unified${expanded ? ' is-open' : ''}`}>
+      <ToolActivitySummary
+        steps={tools.map(item => ({ id: item.id, status: item.status, ...describe(item) }))}
+        expanded={expanded} isEn={isEn}
+        onToggle={() => {
+          setClosing(expanded && !prefersReducedMotion());
+          setExpanded(!expanded);
+        }}
+      />
+      {(expanded || closing) && (
+        <div className={`osmat-disclosure-body${expanded ? ' is-open' : ''}`} aria-hidden={!expanded} inert={!expanded}
+          onTransitionEnd={event => {
+            if (event.target === event.currentTarget && event.propertyName === 'grid-template-rows') setClosing(false);
+          }}>
+          <div className="osmat-disclosure-inner">
+            <ToolActivityPanel {...props} thinking={thinking} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolActivityPanel<T extends ActivityItem>({
+  tools, thinking, isEn, renderTool, includeBlocked,
+}: ActivityProps<T> & { thinking: ReactNode }) {
+  const diffs = useMemo(() => aggregateFileDiffs(
+    tools.flatMap(tool => extractAllToolDiffs(tool)?.diffs ?? []),
+  ), [tools]);
+  const uid = useId();
+  const [showDiff, setShowDiff] = useState(false);
+  const [failedOnly, setFailedOnly] = useState(false);
+  // Keep the first row of the open list mounted as new calls arrive.
+  const [first, setFirst] = useState(() => tools.length > LONG_LIST ? tools.length - INITIAL_TOOLS : 0);
+  const failures = tools.filter(item => item.status === 'failed' || item.status === 'blocked');
+  const filtering = failedOnly && failures.length > 0;
+  const start = tools.length > LONG_LIST ? Math.min(first, tools.length - INITIAL_TOOLS) : 0;
+  const visible = filtering ? failures : tools.slice(start);
+  const hasTabs = diffs.length > 0;
+  const files = hasTabs && showDiff;
+  const added = diffs.reduce((count, diff) => count + diff.added, 0);
+  const removed = diffs.reduce((count, diff) => count + diff.removed, 0);
+  const count = tools.length + (thinking ? 1 : 0);
+
+  const tab = (diff: boolean, label: ReactNode) => {
+    const selected = files === diff;
+    const id = uid + (diff ? '-files' : '-steps');
+    return (
+      <button type="button" role="tab" id={id} aria-controls={id + '-panel'}
+        aria-selected={selected} tabIndex={selected ? 0 : -1}
+        className={`ah-activity-subtab${selected ? ' active' : ''}`}
+        onClick={() => setShowDiff(diff)}
+        onKeyDown={event => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+          event.preventDefault();
+          const next = event.key === 'Home' ? true : event.key === 'End' ? false : !diff;
+          setShowDiff(next);
+          document.getElementById(uid + (next ? '-files' : '-steps'))?.focus({ preventScroll: true });
+        }}>
+        {label}
+      </button>
+    );
+  };
+
+  return (
+    <div className="ah-activity-unified-body" data-message-id={hasTabs ? `panels:${tools[0]?.id}` : undefined}>
+      {hasTabs && (
+        <div className="ah-activity-subtabs" role="tablist" aria-label={isEn ? 'Activity details' : '过程详情'}>
+          {tab(true, <>
+            <span>{isEn ? `Changed files (${diffs.length})` : `文件变更 (${diffs.length})`}</span>
+            <span className="ah-diff-stat-pair tabular">
+              {added > 0 && <span className="ah-diff-add">+{added}</span>}
+              {removed > 0 && <span className="ah-diff-del">-{removed}</span>}
+            </span>
+          </>)}
+          {tab(false, <span>{isEn ? `Steps (${count})` : `执行步骤 (${count})`}</span>)}
+        </div>
+      )}
+      <div className={hasTabs ? 'ah-activity-panels' : undefined}>
+        {hasTabs && (
+          <div className="ah-diff-file-list" role="tabpanel" id={uid + '-files-panel'} aria-labelledby={uid + '-files'}
+            inert={!files} aria-hidden={!files}>
+            {diffs.map((d, index) => (
+              <details key={d.filePath} className="ah-diff-file-item" open={diffs.length <= 2 && index === 0}>
+                <summary className="ah-diff-file-summary">
+                  <span className="ah-diff-file-lead">
+                    <span className={`ctx-diff-status-badge is-${d.status}`}>
+                      {d.status === 'added' ? (isEn ? 'Added' : '新增') : d.status === 'deleted' ? (isEn ? 'Deleted' : '删除') : (isEn ? 'Edited' : '修改')}
+                    </span>
+                    <span className="mono ah-diff-file-name" title={d.filePath}>{d.filePath}</span>
+                  </span>
+                  <span className="ah-diff-stat-pair tabular">
+                    {d.added > 0 && <span className="ah-diff-add">+{d.added}</span>}
+                    {d.removed > 0 && <span className="ah-diff-del">-{d.removed}</span>}
+                  </span>
+                </summary>
+                <UnifiedDiffViewer lines={d.lines} patch={d.patch} maxInitialLines={160} isEn={isEn} showCopy compact />
+              </details>
+            ))}
+          </div>
+        )}
+        <div className="ah-activity-body" role={hasTabs ? 'tabpanel' : undefined} id={uid + '-steps-panel'}
+          aria-labelledby={hasTabs ? uid + '-steps' : undefined} inert={files} aria-hidden={files}>
+          {thinking}
+          {tools.length > LONG_LIST && (
+            <div className="ah-activity-progressive-bar">
+              {!filtering && (start > 0 ? (
+                <>
+                  <button type="button" className="ah-activity-progressive-btn is-primary"
+                    onClick={() => setFirst(Math.max(0, start - BATCH_SIZE))}>
+                    {start <= BATCH_SIZE
+                      ? (isEn ? `Show ${start} earlier` : `展开更早 ${start} 项`)
+                      : (isEn ? `Show ${BATCH_SIZE} earlier (${start} hidden)` : `展开更早 ${BATCH_SIZE} 项（还有 ${start} 项）`)}
+                  </button>
+                  {start > BATCH_SIZE && (
+                    <button type="button" className="ah-activity-progressive-btn" onClick={() => setFirst(0)}>
+                      {isEn ? 'Show all' : '全部展开'}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button type="button" className="ah-activity-progressive-btn" onClick={() => setFirst(tools.length - INITIAL_TOOLS)}>
+                  {isEn ? `Keep latest ${INITIAL_TOOLS}` : `仅保留最近 ${INITIAL_TOOLS} 项`}
+                </button>
+              ))}
+              {failures.length > 0 && (
+                <button type="button" className={`ah-activity-progressive-btn${filtering ? ' is-danger-active' : ''}`}
+                  aria-pressed={filtering} onClick={() => setFailedOnly(!filtering)}>
+                  {filtering ? (isEn ? 'Show all steps' : '显示全部步骤') : isEn ? `Failed only (${failures.length})`
+                    : `${includeBlocked ? '仅看异常' : '仅看失败'} (${failures.length})`}
+                </button>
+              )}
+            </div>
+          )}
+          <div className="ah-activity-tool-list">{visible.map(renderTool)}</div>
+        </div>
+      </div>
+    </div>
   );
 }

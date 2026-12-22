@@ -5,6 +5,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@osmat/protocol': resolve(__dirname, 'packages/protocol/src/index.ts'),
+      '@osmat/harness/prefix-hash': resolve(__dirname, 'packages/harness/src/prefix-hash.ts'),
+      '@osmat/harness/unified-diff': resolve(__dirname, 'packages/harness/src/unified-diff.ts'),
       '@osmat/harness': resolve(__dirname, 'packages/harness/src/index.ts'),
       '@osmat/mobile-bridge': resolve(__dirname, 'packages/mobile-bridge/src/index.ts'),
       '@osmat/plugins': resolve(__dirname, 'packages/plugins/src/index.ts')

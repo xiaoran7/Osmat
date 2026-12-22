@@ -1,4 +1,4 @@
-# 10 — 设备实时硬件遥测与内置自建双路由远程桌面
+# 10 — 设备实时硬件遥测与内置远程操控
 
 - **作者**：Tanner · **关联实现**：`packages/protocol/src/device-telemetry.ts`、`apps/desktop-win/crates/win-driver/src/system_telemetry.rs`、`apps/web/src/components/RemoteDesktopStage.tsx`
 
@@ -12,9 +12,7 @@
 
 ---
 
-## 2. 同源按需加载 OpenUU 引擎与自建双路由安全围栏
+## 2. 零配置 Runner 隧道远程操控与远控端点校验
 
-- **零首屏开销、单窗口/整屏双模**：基于 [onekb/OpenUU](https://github.com/onekb/OpenUU) `v0.9.0`（MIT，见 `apps/web/public/vendor/openuu/UPSTREAM.md`）同源 WASM + WebCodecs 运行时，仅在打开远程桌面时懒加载（零跨源 `<iframe>`）；手机端默认启用 Snug 单窗口就地适配与触控 Dock（免虚拟显卡驱动），支持切换整屏 DXGI（H.265 不可用自动降级 H.264）及外部 `moonlight://`/`rdp://`/`rustdesk://` URI 逃生舱。
-- **硬禁公共中继与公共 STUN（零公网泄漏）**：
-  - 硬锁 `enable_public_fallback: false`，前后端统一拦截 `1kb.ren`、`iroh.network`、`iroh.link`、`iroh.computer`、`n0.computer` 等第三方公共中继，移除硬编码第三方公共 STUN（默认 `iceServers: []`，Tailnet/LAN 零外泄直连）；
-  - 支持 `auto`（先探 Tailnet `/health`，不可达或握手失败自动回退公网 HTTPS/WSS 443）、`tailnet` 与 `public` 三态；公网路由强制 `https://`/`wss://`，PIN 仅用于内存握手并在建连后立即清空，断线/切窗自动回收 `AudioContext`、`WindowVideoDecoder` 与未释放键盘修饰键。
+- **当前实现（Runner 隧道，无独立端口/设备码/PIN）**：`RemoteDesktopOverlayHost.tsx` 按需懒加载 `RemoteDesktopStage.tsx`，经 `remoteDesktopClient.ts` 复用已鉴权 `osmat-runner` 网关通道（`POST /v3/remote/runners/:id/desktop`）。采用自适应 JPEG 增量帧（`lastHash` 跳过未变帧），支持全屏与单窗口切换、鼠标/滚轮/键盘/中文 IME 输入、剪贴板读写、在工作站打开本地网页与移动端触控 Dock（`RemoteDesktopStageChrome.tsx`）。`useRemoteDesktopStore.ts` 仅维护当前打开的设备详情与远控浮层目标，不持久化第三方路由或 PIN。
+- **后端只读探测与公共中继拦截**：未引用的 OpenUU 静态运行时（`apps/web/public/vendor/openuu/`）与中继模板（`deploy/openuu-relay/`）已移除。`system_telemetry.rs` 仍保留对 OpenUU 安装态/9 位设备码、`sunshine.exe` 与 `rdp_enabled` 的只读探测；`cross-device-bridge.ts`、`CrossDeviceUrlSanitizer.kt` 与 `osmat-runner/src/remote_control.rs` 校验远控端点时统一拦截 `1kb.ren`、`openuu.org`、`iroh.network`、`iroh.link`、`iroh.computer`、`n0.computer`、`stun.l.google.com` 与 `stun.cloudflare.com`（不含外部 `moonlight://` / `rdp://` / `rustdesk://` URI 拉起实现）。

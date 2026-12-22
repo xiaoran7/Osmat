@@ -16,6 +16,7 @@ import {
   type RemoteSessionInfo,
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
+import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
 import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -374,6 +375,48 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     [idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setActiveTarget, setSessions, timersRef],
   );
 
+  const changeSessionControl = useCallback(async (
+    mode: 'acquire' | 'release', signal: AbortSignal, progress: (phase: ControlProgress) => void,
+  ) => {
+    if (!activeSession || !activeRunner?.online || activeRunner.hostGeneration !== activeSession.hostGeneration) {
+      throw Error('工作站状态已变化，请刷新后重试');
+    }
+    const epoch = navigationEpochRef.current;
+    const { runnerId, hubSessionId } = activeSession;
+    setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
+    try {
+      const confirmed = mode === 'release'
+        ? await releaseSessionControl(activeSession, signal, progress)
+        : await takeOverIdleCodex(activeSession, signal, progress, activeRunner.localDirect);
+      signal.throwIfAborted();
+      if (epoch !== navigationEpochRef.current) return;
+      const ownerId = confirmed.hubSessionId;
+      const observedAt = Date.now();
+      setSessions(prev => prev.map(item => {
+        if (item.runnerId !== runnerId || item.hubSessionId !== ownerId || item.hostGeneration !== confirmed.hostGeneration ||
+            item.providerSessionId !== confirmed.providerSessionId || item.currentTurnId) return item;
+        return { ...item, controlConnected: confirmed.controlConnected, executionState: confirmed.executionState,
+          currentTurnId: confirmed.currentTurnId, bindingStateAtMs: observedAt, desktopActive: false };
+      }));
+      if (ownerId !== hubSessionId) {
+        // An idle sibling can already own this native thread. Keep unsent messages available for explicit retry.
+        setOptimisticPrompts(prev => prev.map(item =>
+          item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
+          item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));
+      }
+      setControlPhase(p => transitionControlFsm(p, { type: 'CMD_OK', action: mode }));
+      return ownerId;
+    } catch (error) {
+      if (epoch === navigationEpochRef.current) {
+        const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
+        setControlPhase(current?.controlConnected ? 'controlled' : 'readonly');
+      }
+      throw error;
+    } finally {
+      void refreshSnapshot({ silent: true, forceHello: true });
+    }
+  }, [activeRunner, activeSession, navigationEpochRef, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions]);
+
   const sendSessionCommand = useCallback(
     async (command: Record<string, unknown>, label: string, hostGenOverride?: string) => {
       if (!activeSession) return false;
@@ -387,12 +430,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `cmd:${activeSession.runnerId}:${activeSession.hubSessionId}:${action}`;
       if (action !== 'send_prompt' && !idempotencyRef.current.tryAcquire(guardKey)) return false;
 
-      const isTakeControlConnect = action === 'connect' && (command.mode === 'take_control' || command.mode === 'resume');
-      if (isTakeControlConnect) {
-        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_ACQUIRE' }));
-      } else if (action === 'release_control') {
-        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_RELEASE' }));
-      } else if (action === 'interrupt') {
+      if (action === 'interrupt') {
         setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_INTERRUPT' }));
       }
 
@@ -403,18 +441,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (res.ok) {
           succeeded = true;
           triggerTactileFeedback('confirm');
-          if (isTakeControlConnect && res.status !== 202) {
-            setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.runnerId === activeSession.runnerId && s.hubSessionId === activeSession.hubSessionId
-                  ? { ...s, controlConnected: true }
-                  : s,
-              ),
-            );
-          } else if (action === 'release_control') {
-            await refreshActiveHistory(false, { background: true });
-          } else if (action === 'interrupt') {
+          if (action === 'interrupt') {
             setControlPhase((p) => transitionControlFsm(p, { type: 'CMD_OK', action: 'interrupt' }));
           }
           if (action !== 'interrupt') onToastRef.current(`已发送：${label}`);
@@ -430,7 +457,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         endCmdBusy();
       }
     },
-    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshActiveHistory, refreshSnapshot, setControlPhase, setSessions, timersRef],
+    [activeRunner?.hostGeneration, activeSession, beginCmdBusy, endCmdBusy, idempotencyRef, onToastRef, refreshSnapshot, setControlPhase, timersRef],
   );
 
   const sendOptimisticPrompt = useCallback(
@@ -700,6 +727,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     resolvingIds,
     launchWorkspaceSession,
     resumeCandidate,
+    changeSessionControl,
     sendSessionCommand,
     sendOptimisticPrompt,
     retryOptimisticPrompt,

@@ -171,7 +171,7 @@ class SecureConfigStore private constructor(
         val todos: List<StoredTodoItem> = emptyList(),
         val effort: String = "",
     ) {
-        fun toJson(): JsonObject = SessionStoreSupport.sessionRecordToJson(this)
+        fun toJson(includeEntries: Boolean = true): JsonObject = SessionStoreSupport.sessionRecordToJson(this, includeEntries)
     }
 
     private val fileLock = Any()

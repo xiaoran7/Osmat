@@ -1,0 +1,567 @@
+/* ==========================================================================
+   Osmat Cloud Platform Gateway Shell, Account Gate & Settings (`platform-gateway.css`)
+   Uses Osmat design tokens exclusively; zero `!important`; WCAG AA >= 4.5:1.
+   Author: Tanner
+   ========================================================================== */
+
+.osmat-auth-page {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--remote-bg);
+  color: var(--remote-ink);
+  font-family: var(--font-sans);
+  padding: max(16px, var(--safe-top)) max(16px, var(--safe-right)) max(24px, var(--safe-bottom)) max(16px, var(--safe-left));
+  box-sizing: border-box;
+}
+
+.osmat-auth-topbar {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+}
+
+.osmat-auth-brand-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--remote-ink);
+  font-weight: 600;
+  font-size: 1rem;
+  letter-spacing: -0.015em;
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+}
+
+.osmat-auth-brand-link:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 2px;
+}
+
+.osmat-auth-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.osmat-auth-util-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface);
+  color: var(--remote-secondary);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.osmat-auth-util-btn:hover {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
+  border-color: var(--remote-line-strong);
+}
+
+.osmat-auth-util-btn:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 2px;
+}
+
+.osmat-auth-main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 0 36px;
+}
+
+.osmat-auth-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--remote-surface);
+  border: 1px solid var(--remote-line);
+  border-radius: var(--radius-2xl);
+  padding: 32px 28px 28px;
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+:root[data-theme="dark"] .osmat-auth-card {
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.36);
+}
+
+.osmat-auth-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.osmat-auth-head h1 {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.02em;
+  color: var(--remote-ink);
+}
+
+.osmat-auth-sub {
+  margin: -4px 0 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--remote-muted);
+}
+
+.osmat-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.osmat-auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.osmat-auth-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.osmat-auth-field label {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--remote-ink);
+  line-height: 1.35;
+}
+
+.osmat-auth-input {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--remote-line-strong);
+  background: var(--remote-bg);
+  color: var(--remote-ink);
+  font: inherit;
+  font-size: max(1rem, 1em);
+  line-height: 1.4;
+  box-sizing: border-box;
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+
+.osmat-auth-input:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 0;
+  border-color: var(--cds-clay);
+  background: var(--remote-surface);
+}
+
+.osmat-auth-pw-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.osmat-auth-pw-wrap .osmat-auth-input {
+  padding-inline-end: 48px;
+}
+
+.osmat-auth-pw-toggle {
+  position: absolute;
+  inset-inline-end: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--remote-muted);
+  cursor: pointer;
+}
+
+.osmat-auth-pw-toggle:hover {
+  color: var(--remote-ink);
+  background: var(--remote-hover);
+}
+
+.osmat-auth-pw-toggle:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: -2px;
+}
+
+.osmat-auth-submit {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--cds-clay);
+  color: var(--cds-on-clay);
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-decoration: none;
+  box-sizing: border-box;
+  transition: background-color var(--dur-fast) ease, opacity var(--dur-fast) ease;
+}
+
+.osmat-auth-submit:hover:not(:disabled) {
+  background: var(--cds-clay-hover);
+}
+
+.osmat-auth-submit:disabled {
+  opacity: 0.62;
+  cursor: wait;
+}
+
+.osmat-auth-submit:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 2px;
+}
+
+.osmat-auth-link-btn {
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--cds-clay-ink, var(--cds-clay));
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: var(--radius-xs);
+  text-decoration: none;
+}
+
+.osmat-auth-link-btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.osmat-auth-link-btn:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 2px;
+}
+
+.osmat-auth-alert {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  font-size: 0.84375rem;
+  line-height: 1.5;
+  border: 1px solid transparent;
+}
+
+.osmat-auth-alert.is-error {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: rgba(220, 38, 38, 0.28);
+  color: light-dark(#991b1b, #fca5a5);
+}
+
+.osmat-auth-alert.is-notice {
+  background: var(--cds-clay-soft);
+  border-color: rgba(184, 89, 30, 0.28);
+  color: var(--remote-ink);
+}
+
+.osmat-auth-alert.is-ok {
+  background: rgba(22, 163, 74, 0.11);
+  border-color: rgba(22, 163, 74, 0.30);
+  color: light-dark(#166534, #86efac);
+}
+
+.osmat-auth-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--remote-line);
+  font-size: 0.8125rem;
+  color: var(--remote-muted);
+}
+
+.osmat-auth-footer a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--remote-secondary);
+  text-decoration: none;
+  font-weight: 500;
+  border-radius: var(--radius-xs);
+}
+
+.osmat-auth-footer a:hover {
+  color: var(--cds-clay-ink, var(--cds-clay));
+}
+
+.osmat-auth-footer a:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 2px;
+}
+
+/* Geometry-matched console bootstrap skeleton (zero CLS) */
+.osmat-boot-shell {
+  height: 100dvh;
+  display: flex;
+  background: var(--remote-bg);
+  color: var(--remote-ink);
+  overflow: hidden;
+}
+
+.osmat-boot-sidebar {
+  width: 280px;
+  flex-shrink: 0;
+  background: var(--remote-sidebar);
+  border-inline-end: 1px solid var(--remote-line);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.osmat-boot-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.osmat-boot-header {
+  height: 54px;
+  border-bottom: 1px solid var(--remote-line);
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+}
+
+.osmat-boot-stage {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 24px;
+}
+
+@media (max-width: 760px) {
+  .osmat-boot-sidebar {
+    display: none;
+  }
+  .osmat-auth-card {
+    padding: 24px 20px 22px;
+  }
+}
+
+/* Platform Settings inline primitives */
+.platform-profile-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+}
+
+.platform-avatar-circle {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink, var(--cds-clay));
+  font-weight: 600;
+  font-size: 1.0625rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid var(--remote-line);
+}
+
+.platform-avatar-circle img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.platform-profile-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.platform-profile-name {
+  font-size: 0.96875rem;
+  font-weight: 600;
+  color: var(--remote-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.platform-profile-email {
+  font-size: 0.8125rem;
+  color: var(--remote-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.platform-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.platform-binding-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 14px;
+  background: var(--remote-bg);
+  border-top: 1px solid var(--remote-line);
+}
+
+.platform-binding-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.platform-binding-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--remote-line-strong);
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.platform-binding-input:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 0;
+}
+
+.platform-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.platform-list-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.platform-list-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.platform-list-title {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--remote-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.platform-list-sub {
+  font-size: 0.78125rem;
+  color: var(--remote-muted);
+}
+
+.platform-audit-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  font-size: 0.84375rem;
+}
+
+.platform-audit-time {
+  font-size: 0.75rem;
+  color: var(--remote-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.platform-confirm-dialog {
+  max-width: 390px;
+  width: calc(100vw - 32px);
+  padding: 22px 22px 18px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--remote-line-strong);
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  box-shadow: 0 20px 56px rgba(15, 23, 42, 0.28);
+}
+
+.platform-confirm-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.platform-confirm-dialog h3 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.platform-confirm-dialog p {
+  margin: 0 0 18px;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--remote-muted);
+}
+
+.platform-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

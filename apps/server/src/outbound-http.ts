@@ -9,15 +9,18 @@
  * - Never bypasses unit-test custom `fetchImpl` overrides or mocked `globalThis.fetch`.
  * Author: Tanner
  */
-import { request as httpRequest, type IncomingMessage } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import type { Readable } from 'node:stream';
 import { connect as tlsConnect } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { OSMAT_FRESH_SOCKET_SYMBOL } from '@osmat/plugins';
 
+export const OSMAT_REUSED_SOCKET_ERROR_SYMBOL = Symbol.for('osmat.reusedSocketError');
 const NATIVE_GLOBAL_FETCH = globalThis.fetch;
+const KEEP_ALIVE_HTTP_AGENT = new HttpAgent({ keepAlive: true, keepAliveMsecs: 20_000, timeout: 25_000, maxSockets: 16 });
+const KEEP_ALIVE_HTTPS_AGENT = new HttpsAgent({ keepAlive: true, keepAliveMsecs: 20_000, timeout: 25_000, maxSockets: 16 });
 
 function shouldBypassProxy(hostname: string, noProxyRaw: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -137,10 +140,11 @@ export interface FreshNodeHttpParams {
   signal?: AbortSignal;
   proxyUrl: URL | null;
   isSse?: boolean;
+  keepAlive?: boolean;
 }
 
 export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Response> {
-  const { url, method, headers, body, signal, proxyUrl, isSse = false } = params;
+  const { url, method, headers, body, signal, proxyUrl, isSse = false, keepAlive = false } = params;
   return new Promise<Response>((resolveResp, rejectResp) => {
     if (signal?.aborted) {
       rejectResp(signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError'));
@@ -174,11 +178,13 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
             ? body
             : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
 
+    const reusePool = keepAlive && !proxyUrl && !isSse;
+    const hasAcceptEncoding = Object.keys(headers).some((k) => k.toLowerCase() === 'accept-encoding');
     const reqHeaders: Record<string, string> = {
-      'Accept-Encoding': isSse ? 'identity' : 'gzip, deflate, br',
+      ...(!hasAcceptEncoding ? { 'Accept-Encoding': isSse ? 'identity' : 'gzip, deflate, br' } : {}),
       ...headers,
       Host: url.host,
-      Connection: 'close',
+      Connection: reusePool ? 'keep-alive' : 'close',
       ...(bodyBuf !== undefined ? { 'Content-Length': String(bodyBuf.byteLength) } : {}),
     };
     const proxyAuth =
@@ -194,7 +200,12 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
         resolveResp(toWebResponse(req, res, method, signal));
       });
       cleanups.push(() => req.destroy());
-      req.once('error', rejectOnce);
+      req.once('error', (err) => {
+        if (req.reusedSocket && err && typeof err === 'object') {
+          (err as unknown as Record<symbol, boolean>)[OSMAT_REUSED_SOCKET_ERROR_SYMBOL] = true;
+        }
+        rejectOnce(err);
+      });
       if (bodyBuf !== undefined) req.end(bodyBuf);
       else req.end();
     };
@@ -259,7 +270,7 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
       port,
       path: `${url.pathname || '/'}${url.search || ''}`,
       method,
-      agent: false,
+      agent: reusePool ? (isHttps ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT) : false,
       autoSelectFamily: true,
       autoSelectFamilyAttemptTimeout: 500,
       headers: reqHeaders,

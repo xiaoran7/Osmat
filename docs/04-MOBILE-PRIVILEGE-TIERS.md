@@ -11,7 +11,7 @@
 | `tier0_intent_media` | `MediaSessionManager` `TransportControls`、DeepLink、通知监听 | 支持 | 仅外发/改写时 | **是** | 锁屏 `< 50ms` 切歌暂停、URI 直达页面、本地通知分诊 |
 | `tier1_assist_foreground` | 系统数字助理 `VoiceInteractionService`（`AssistStructure`） | 否（前台） | 否（只读） | **是** | 前台视图树按需识屏提取，零 `AccessibilityService` 银行风控 |
 | `tier2_shizuku_vscreen` | `dev.rikka.shizuku` `UserService`（`uid=2000`）：Display `0` 紧凑 XML + 顶层 Activity 实时复核；`720x1280` `VirtualDisplay` 隔离投射 | **支持（解锁态）** | **强制（默认 `armed=false`）** | **是** | 后台搜歌点播、副屏播放课程、跨平台商品查价与加购 |
-| `tier3_seccomp_python` | 协议兼容槽位：由 `< 650 KB` 同构 **QuickJS `codemode`** 沙箱承载（废弃 Chaquopy） | 支持 | 含外部动作时 | **是** | 多 SKU 凑单克重净价精确换算、批量 UI 过滤 |
+| `tier3_seccomp_python` | 协议兼容槽位：由服务端/同构 `< 650 KB` **QuickJS `codemode`** 沙箱承载（废弃 Chaquopy） | 支持 | 含外部动作时 | **是** | 多 SKU 凑单克重净价精确换算、批量 UI 过滤 |
 | `tier4_termux_companion` | `targetSdk = 28` 应用内置裁剪版 Termux（`$PREFIX=/data/data/dev.tanner.osmat/files/usr`）+ `EmbeddedPosixShell` | 支持 | **高危写操作强制** | **是** | 手机本地 `bash`/`git`/`curl`/`ssh`/`pkg` 完整 POSIX 诊断 |
 
 ---

@@ -6,7 +6,9 @@
  * - Parses structured question payloads (`AskUserQuestion`) cleanly.
  * Author: Tanner
  */
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { prefersReducedMotion } from '../utils/interactionPhysics';
+import { copyTextUniversal } from './MarkdownCodeAndBlocks';
 import type { ConversationItem } from '../lib/agenthubRemoteFold';
 import { isCommandPreview } from '../lib/liveTurnProgress';
 import {
@@ -14,17 +16,9 @@ import {
   parseAllUnifiedDiffs,
   type ParsedDiffStats,
 } from '../lib/universalDiffParser';
-import {
-  IconCheck,
-  IconChevronRight,
-  IconCodeLab,
-  IconCopy,
-  IconFileText,
-  IconSearch,
-  IconTerminal,
-} from './Icons';
+import { IconCheck, IconChevronRight, IconCopy } from './Icons';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
-import { toolPreview } from './ToolActivitySummary';
+import { inferToolCategory, ToolCodeSection, ToolGlyph, toolPreview } from './ToolActivitySummary';
 
 export type { ParsedDiffStats };
 
@@ -94,18 +88,10 @@ export function extractToolDiffStats(item: ConversationItem & { diff?: string })
   };
 }
 
-function resolveToolIcon(title: string) {
-  const lower = title.toLowerCase();
-  if (/read|view|open|file|write|edit|patch|replace/.test(lower)) return <IconFileText size={13} />;
-  if (/search|grep|find|glob|list/.test(lower)) return <IconSearch size={13} />;
-  if (/bash|shell|command|exec|run|terminal/.test(lower)) return <IconTerminal size={13} />;
-  return <IconCodeLab size={13} />;
-}
-
 export function formatFriendlyToolLabel(rawLabel: string, isEn: boolean): string {
   const clean = rawLabel.trim();
   const key = clean.toLowerCase().replace(/[\s-]+/g, '_');
-  if (/^(run_command|bash|shell|exec|exec_command|terminal|cmd|powershell)$/.test(key)) {
+  if (/^(run_command|bash|shell|exec|exec_command|exec_shell|termux_exec|terminal|cmd|powershell)$/.test(key)) {
     return isEn ? 'Run' : '命令';
   }
   if (/^(read_file|view_file|open_file|read|cat)$/.test(key)) {
@@ -173,7 +159,13 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  const [hasOpened, setHasOpened] = useState(defaultOpen);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
+  useEffect(() => {
+    if (!open && hasOpened && prefersReducedMotion()) setHasOpened(false);
+  }, [open, hasOpened]);
 
   const { label, detail } = formatCleanToolHeader(item);
   const displayLabel = compact ? formatFriendlyToolLabel(label, isEn) : label;
@@ -196,7 +188,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   const command = !isRedactedPathOnly(item.command) ? item.command : undefined;
   const description = !diffStats && item.description && !isRedactedPathOnly(item.description) &&
     !(command && isCommandPreview(item.description, command)) ? item.description : undefined;
-  const fullDetail = !diffStats && preview !== cleanDetail && cleanDetail !== command && cleanDetail !== description ? cleanDetail : '';
+  const fullDetail = !diffStats && !command && cleanDetail !== description ? cleanDetail : '';
   const hasBody = Boolean(diffStats || fullDetail || command || item.output?.trim() || description);
 
   const handleCopyOutput = async () => {
@@ -209,24 +201,27 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
       diffSource === 'diff' || diffSource === 'rawInput' ? allDiffs.map(diff => diff.patch).join('\n') : '',
     ].filter(Boolean).join('\n\n');
     if (!payload) return;
-    try {
-      await navigator.clipboard.writeText(payload);
+    if (await copyTextUniversal(payload, displayLabel)) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch { /* ignore */ }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    }
   };
 
   return (
-    <div className={`ah-tool-card${compact ? ' is-compact' : ''} status-${status}`}>
+    <div data-message-id={`tool:${item.id}`} className={`ah-tool-card${compact ? ' is-compact' : ''} status-${status}`}>
       <button
         type="button"
         className="ah-tool-head"
+        disabled={!hasBody}
         aria-expanded={hasBody ? open : undefined}
-        onClick={() => { if (hasBody) setOpen((p) => !p); }}
+        onClick={() => { if (!open) setHasOpened(true); setOpen(!open); }}
       >
-        <span className="ah-tool-icon" aria-hidden="true">{resolveToolIcon(label)}</span>
-        <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{displayLabel}</span>
-        {cleanDetail ? <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{preview}</span> : null}
+        <span className="ah-tool-icon" aria-hidden="true"><ToolGlyph category={inferToolCategory(label)} size={16} /></span>
+        <span className="ah-tool-label">
+          <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{displayLabel}</span>
+          {cleanDetail && <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{preview}</span>}
+        </span>
         {allDiffs.length > 0 ? (
           <span className="ah-diff-stat-pair tabular">
             {totalAdded > 0 ? <span className="ah-diff-add">+{totalAdded}</span> : null}
@@ -235,10 +230,10 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
         ) : null}
         {compact && status === 'completed' ? (
           <span className="ah-tool-state-icon is-done" aria-label={statusLabel} title={statusLabel}>
-            <IconCheck size={12} />
+            <IconCheck size={15} />
           </span>
         ) : (
-          <span className={`pill ${status === 'failed' ? 'pill-danger' : status === 'running' ? 'pill-ok' : 'pill-muted'}`}>
+          <span className={`ah-tool-status ${status === 'failed' ? 'pill-danger' : status === 'running' ? 'pill-ok' : 'pill-muted'}`}>
             {statusLabel}
           </span>
         )}
@@ -249,13 +244,21 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
         ) : null}
       </button>
 
-      {open && hasBody ? (
-        <div className="ah-tool-body">
-          {allDiffs.length > 0 ? (
-            <>
-              {diffSource !== 'command' && command ? (
-                <pre className="ah-code-pre mono">$ {command}</pre>
-              ) : null}
+      {(open || hasOpened) && hasBody ? (
+        <div
+          className={`osmat-disclosure-body${open ? ' is-open' : ''}`}
+          aria-hidden={!open}
+          inert={!open}
+          onTransitionEnd={(e) => {
+            if (!open && e.target === e.currentTarget && e.propertyName === 'grid-template-rows') setHasOpened(false);
+          }}
+        >
+          <div className="osmat-disclosure-inner">
+            <div className="ah-tool-body">
+              {diffSource !== 'command' && command && (
+                <ToolCodeSection label={inferToolCategory(label) === 'command'
+                  ? (isEn ? 'Command' : '命令') : (isEn ? 'Input' : '输入')} text={command} />
+              )}
               {allDiffs.length === 1 ? (
                 <UnifiedDiffViewer
                   lines={allDiffs[0]!.lines}
@@ -265,7 +268,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
                   compact
                 />
               ) : (
-                <div className="ah-diff-multi-stack">
+                allDiffs.length > 1 && <div className="ah-diff-multi-stack">
                   {allDiffs.map((d) => (
                     <details key={d.filePath} className="ah-diff-file-item" open>
                       <summary className="ah-diff-file-summary">
@@ -286,24 +289,18 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
                   ))}
                 </div>
               )}
-            </>
-          ) : (
-            <>
-              {command && <pre className="ah-code-pre mono">$ {command}</pre>}
-              {fullDetail && <p className="ah-tool-desc-copy">{fullDetail}</p>}
+              {fullDetail && <ToolCodeSection label={isEn ? 'Input' : '输入'} text={fullDetail} />}
               {description && <p className="ah-tool-desc-copy">{description}</p>}
-            </>
-          )}
-
-          {item.output?.trim() && diffSource !== 'output' ? (
-            <pre className="ah-output-pre mono">{item.output}</pre>
-          ) : null}
-
-          <div className="ah-tool-foot-actions">
-            <button type="button" className="ah-mini-copy-btn" onClick={() => void handleCopyOutput()}>
-              {copied ? <IconCheck size={11} /> : <IconCopy size={11} />}
-              <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy details' : '复制详情')}</span>
-            </button>
+              {item.output?.trim() && diffSource !== 'output' && (
+                <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.output} output />
+              )}
+              <div className="ah-tool-foot-actions">
+                <button type="button" className={`ah-mini-copy-btn${copied ? ' is-copied' : ''}`} onClick={() => void handleCopyOutput()}>
+                  {copied ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                  <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy details' : '复制详情')}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       ) : null}

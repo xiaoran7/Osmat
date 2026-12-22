@@ -1,0 +1,157 @@
+import {
+  dispatchRemoteCommand, fetchRemoteRunnerHello, fetchRemoteSessionDetail, fetchRemoteSessionsSnapshot,
+  formatRemoteErrorCode, makeClientCmdId, type RemoteBinding, type RemoteRunnerInfo, type RemoteSessionInfo,
+} from './agenthubRemoteClient';
+import { buildTakeControlCommand, enrichSessionsWithRunners, isCodexNativeThreadId, isTerminalExecutionState } from './agenthubSessionTree';
+
+export function isIdleState(state?: string) {
+  const value = state?.trim().toLowerCase() ?? '';
+  return value === 'idle' || isTerminalExecutionState(value);
+}
+
+// A native thread has one live owner. Reuse its binding instead of dropping it and racing a second connect.
+export function idleCodexBinding(
+  session: RemoteSessionInfo, runner: RemoteRunnerInfo | null, sessions: readonly RemoteSessionInfo[],
+  pending?: (runnerId: string, hubSessionId: string) => number,
+) {
+  const id = session.providerSessionId?.trim().toLowerCase();
+  if (!id || !isCodexNativeThreadId(id, session.agent) || !runner?.online || runner.id !== session.runnerId ||
+      !runner.hostGeneration || runner.codexSessionControl === false || runner.discoveryPending) return;
+  const candidates = runner.candidates.filter(item => item.providerSessionId.toLowerCase() === id);
+  if (!candidates.length || candidates.some(item => item.provider !== 'codex' || item.desktopActive ||
+      item.resumable === false || item.archived || !isIdleState(item.executionState))) return;
+
+  let owner: RemoteSessionInfo | undefined;
+  for (const item of [session, ...sessions]) {
+    if (item.runnerId !== runner.id || item.providerSessionId?.toLowerCase() !== id) continue;
+    if (!item.online || item.hostGeneration !== runner.hostGeneration || !isIdleState(item.executionState) ||
+        item.desktopActive || item.currentTurnId || pending?.(runner.id, item.hubSessionId) ||
+        runner.pendingApprovals?.some(a => a.hubSessionId === item.hubSessionId) ||
+        runner.pendingQuestions?.some(q => q.hubSessionId === item.hubSessionId)) return;
+    if (item.controlConnected) {
+      if (owner && owner.hubSessionId !== item.hubSessionId) return;
+      owner = item;
+    }
+  }
+  return owner ?? session;
+}
+
+function pause(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel);
+      resolve();
+    }, ms);
+    function cancel() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+}
+
+export type ControlProgress = 'checking' | 'acquiring' | 'queued' | 'waiting' | 'releasing' | 'settling';
+
+function sameBinding(binding: RemoteBinding, session: RemoteSessionInfo) {
+  return binding.host_generation === session.hostGeneration && binding.hub_session_id === session.hubSessionId &&
+    binding.provider_session_id === session.providerSessionId;
+}
+
+async function controlCommand(
+  session: RemoteSessionInfo, command: Record<string, unknown>, signal: AbortSignal, progress: (phase: ControlProgress) => void,
+) {
+  const { runnerId, hubSessionId, hostGeneration } = session;
+  const cmdId = makeClientCmdId();
+  const response = await dispatchRemoteCommand(runnerId, hubSessionId, hostGeneration, command, cmdId, signal);
+  signal.throwIfAborted();
+  let receipt = response.data?.receipt;
+  if (receipt && receipt.client_cmd_id !== cmdId) return 'command_outcome_unknown';
+  if (!response.ok) return response.errorCode ?? 'command_outcome_unknown';
+  if (response.status === 202) {
+    // A queued command may still fail. Only poll its receipt, never resubmit while its result is unknown.
+    const queued = response.data;
+    if (queued?.status !== 'queued' || queued.client_cmd_id !== cmdId) return 'command_outcome_unknown';
+    progress('queued');
+    for (;;) {
+      await pause(800, signal);
+      const detail = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, true);
+      if (!detail.ok) return 'command_outcome_unknown';
+      const match = detail.data?.commands?.find(({ command }) => command.client_cmd_id === cmdId);
+      if (match && (match.command.host_generation !== hostGeneration || match.command.hub_session_id !== hubSessionId)) {
+        return 'command_outcome_unknown';
+      }
+      if (match?.receipt) {
+        receipt = { ...match.receipt, client_cmd_id: cmdId, code: match.receipt.code ?? undefined };
+        break;
+      }
+    }
+  }
+  if (receipt?.status === 'rejected' || receipt?.status === 'failed') return receipt.code ?? 'command_rejected';
+  if (receipt?.status !== 'accepted') return 'command_outcome_unknown';
+  const binding = receipt.result?.binding;
+  if (!binding || !sameBinding(binding, session)) return 'command_outcome_unknown';
+  return binding;
+}
+
+export async function releaseSessionControl(
+  session: RemoteSessionInfo, signal: AbortSignal, progress: (phase: ControlProgress) => void,
+) {
+  const unknown = '尚未确认释放结果，请刷新会话查看控制权';
+  const result = await controlCommand(session, { action: 'release_control' }, signal, progress);
+  if (typeof result === 'string') throw Error(result === 'command_outcome_unknown' ? unknown : formatRemoteErrorCode(result));
+  let binding = result;
+  // Codex clears control_connected on unsubscribe, before the thread actually closes.
+  if (binding.execution_state === 'releasing_control') progress('settling');
+  while (binding.execution_state === 'releasing_control') {
+    await pause(1_500, signal);
+    const detail = await fetchRemoteSessionDetail(session.runnerId, session.hubSessionId, signal);
+    if (!detail.ok || !detail.data?.binding || !sameBinding(detail.data.binding, session)) throw Error(unknown);
+    binding = detail.data.binding;
+  }
+  if (binding.control_connected !== false || !binding.execution_state) throw Error(unknown);
+  return { ...session, controlConnected: false, executionState: binding.execution_state, currentTurnId: binding.current_turn_id };
+}
+
+export async function takeOverIdleCodex(
+  target: RemoteSessionInfo, signal: AbortSignal, progress: (phase: ControlProgress) => void, localDirect = false,
+) {
+  let waiting = false;
+  for (;;) {
+    signal.throwIfAborted();
+    const snapshot = await fetchRemoteSessionsSnapshot(undefined, localDirect ? 'live' : false, signal);
+    let runner = snapshot.runners.find(r => r.id === target.runnerId);
+    if (!runner?.online || runner.hostGeneration !== target.hostGeneration) throw Error('工作站状态已变化，请刷新后重试');
+    if (localDirect !== !!runner.localDirect) throw Error('工作站连接已变化，请刷新后重试');
+    if (!localDirect && !runner.hasFullDiscovery) {
+      runner = (await fetchRemoteRunnerHello(runner.id, signal)).runner ?? undefined;
+    }
+    const matches = snapshot.sessions.filter(item => item.runnerId === target.runnerId &&
+      item.providerSessionId?.toLowerCase() === target.providerSessionId?.toLowerCase());
+    const session = matches.find(item => item.hubSessionId === target.hubSessionId);
+    if (!runner || runner.hostGeneration !== target.hostGeneration || !session) throw Error('无法确认当前会话，已停止接管');
+    // Runner preview bindings are stored as unknown. Only fresh, explicit desktop inactivity can settle a preview.
+    const candidate = runner.candidates.find(c => c.providerSessionId === session.providerSessionId);
+    const preview = session.executionState === 'unknown' && !session.controlConnected && session.currentTurnId === null &&
+      !session.desktopActive && candidate?.desktopActive === false;
+    const active = preview ? enrichSessionsWithRunners([session], [runner])[0]! : session;
+    const binding = idleCodexBinding(active, runner, matches.filter(item => item !== session));
+    if (!binding) throw Error('无法确认会话空闲，已停止接管');
+    signal.throwIfAborted();
+    if (binding.controlConnected) return binding;
+    if (!waiting) progress('acquiring');
+    const result = await controlCommand(binding, buildTakeControlCommand(binding, runner), signal, progress);
+    signal.throwIfAborted();
+    if (typeof result !== 'string') {
+      if (result.control_connected && isIdleState(result.execution_state) && !result.current_turn_id) {
+        return { ...binding, controlConnected: true, executionState: result.execution_state };
+      }
+      throw Error('接管回执与空闲状态不符，请刷新会话查看控制权');
+    }
+    if (result === 'command_outcome_unknown') throw Error('接管结果尚未确认，请刷新会话查看控制权');
+    if (result !== 'native_writer_busy') throw Error(formatRemoteErrorCode(result));
+    progress('waiting');
+    waiting = true;
+    await pause(5_000, signal);
+  }
+}

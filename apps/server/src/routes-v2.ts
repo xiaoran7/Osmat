@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { createProxyAwareServerFetch } from './outbound-http.js';
 
 export const SERVER_VERSION: string = (() => {
   try {
@@ -252,7 +253,7 @@ export async function discoverMagpieModelsReadOnly(
   store: OsmatHubStore,
   configuredMagpieUrl?: string,
   configuredApiKey?: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   cacheOptions?: {
     useCache?: boolean;
     allowStale?: boolean;
@@ -290,7 +291,7 @@ export async function discoverMagpieModelsReadOnly(
   const diyProfile = store.getDiyProfile();
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
   const bearerKey = explicitKey || (cacheOptions?.omitDefaultPlaceholderKey ? '' : 'magpie-osmat');
-  const useCache = cacheOptions?.useCache !== false && fetchImpl === fetch;
+  const useCache = cacheOptions?.useCache !== false && (fetchImpl === undefined || fetchImpl === fetch);
   const allowStale = Boolean(cacheOptions?.allowStale);
   const timeoutMs = cacheOptions?.timeoutMs ?? 3_500;
   const keyDigest = createHash('sha256').update(bearerKey).digest('hex').slice(0, 16);
@@ -312,7 +313,8 @@ export async function discoverMagpieModelsReadOnly(
         headers['x-api-key'] = explicitKey;
         headers['anthropic-version'] = '2023-06-01';
       }
-      const response = await fetchImpl(endpoint, {
+      const effectiveFetch = createProxyAwareServerFetch(fetchImpl);
+      const response = await effectiveFetch(endpoint, {
         headers,
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),

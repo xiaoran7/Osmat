@@ -229,6 +229,9 @@ export function formatLocalizedConnectionLabel(
     if (params.gatewayBaseUrl?.trim()) return t.connRemoteHub;
     return t.connLocalHub;
   }
+  if (params.connectionMode === 'platform-gateway') {
+    return 'Cloud gateway connected';
+  }
   if (params.connectionMode === 'android-standalone') return t.connPhoneStandalone;
   return t.connBrowserLocal;
 }

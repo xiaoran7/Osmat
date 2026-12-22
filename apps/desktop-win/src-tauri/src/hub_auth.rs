@@ -117,8 +117,10 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
         .name("osmat-hub-watchdog".to_string())
         .spawn(move || {
             let mut consecutive_failures = 0u32;
+            let mut healthy_streak = 0u32;
             loop {
-                thread::sleep(Duration::from_secs(5));
+                let wait_secs = if healthy_streak >= 3 { 30 } else if healthy_streak >= 1 { 15 } else { 5 };
+                thread::sleep(Duration::from_secs(wait_secs));
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
@@ -126,8 +128,10 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
                     && verify_local_hub_token_accepted(4390, local_hub_api_token(), 600)
                 {
                     consecutive_failures = 0;
+                    healthy_streak = healthy_streak.saturating_add(1);
                     continue;
                 }
+                healthy_streak = 0;
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 if consecutive_failures > 5 {
                     for _ in 0..15 {

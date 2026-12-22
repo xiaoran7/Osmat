@@ -66,12 +66,14 @@ class NativeAgentHubKeepAliveStream(
 
     private sealed interface ClientSignal {
         class Event(val evt: BufferedSseEvent) : ClientSignal
+        object Heartbeat : ClientSignal
         object Close : ClientSignal
     }
 
     private class ClientSubscriber(
         val onEvent: (BufferedSseEvent) -> Unit,
         val onInvalidate: () -> Unit,
+        val onHeartbeat: () -> Unit,
     )
 
     private data class ReplaySnapshot(
@@ -299,6 +301,7 @@ class NativeAgentHubKeepAliveStream(
                 pending.clear()
                 pending.offer(ClientSignal.Close)
             },
+            onHeartbeat = { pending.offer(ClientSignal.Heartbeat) },
         )
         subscribers.add(subscriber)
         try {
@@ -337,10 +340,12 @@ class NativeAgentHubKeepAliveStream(
             val myGen = snapshot.generation
             while (running.get() && sessionGeneration.get() == myGen) {
                 val first = pending.poll(HEARTBEAT_INTERVAL_SEC, TimeUnit.SECONDS)
-                if (first == null) {
+                if (first == null || first is ClientSignal.Heartbeat) {
                     if (!running.get() || sessionGeneration.get() != myGen) break
-                    clientOutput.write(HEARTBEAT_COMMENT_BYTES)
-                    clientOutput.flush()
+                    if (upstreamConnected.get()) {
+                        clientOutput.write(HEARTBEAT_COMMENT_BYTES)
+                        clientOutput.flush()
+                    }
                     continue
                 }
                 if (first is ClientSignal.Close) break
@@ -356,6 +361,7 @@ class NativeAgentHubKeepAliveStream(
                         closed = true
                         break
                     }
+                    if (next is ClientSignal.Heartbeat) continue
                     val nextEvt = (next as ClientSignal.Event).evt
                     if (nextEvt.localSeq > lastSentSeq) {
                         clientOutput.write(nextEvt.wireBytes)
@@ -558,6 +564,7 @@ class NativeAgentHubKeepAliveStream(
             val hadCursorOrEpoch = sentCursor != null || lastReplayEpoch != null
             var conn: HttpURLConnection? = null
             var receivedAnyFrame = false
+            var connectedAtMs = 0L
             upstreamConnecting.set(true)
             try {
                 conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
@@ -566,6 +573,7 @@ class NativeAgentHubKeepAliveStream(
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS
                     setRequestProperty("Accept", "text/event-stream")
+                    setRequestProperty("Accept-Encoding", "identity")
                     setRequestProperty("Cache-Control", "no-cache")
                     if (!sentCursor.isNullOrBlank()) {
                         setRequestProperty("Last-Event-ID", sentCursor)
@@ -598,7 +606,7 @@ class NativeAgentHubKeepAliveStream(
                         }
                         else -> signalConnectWaiters()
                     }
-                    waitInterruptibly(backoffMs, seqBefore)
+                    waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
                     backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
                     continue
                 }
@@ -618,11 +626,12 @@ class NativeAgentHubKeepAliveStream(
                 if (epochChanged) {
                     bumpGenerationAndDisconnectClients()
                 }
+                connectedAtMs = System.currentTimeMillis()
                 upstreamConnected.set(true)
                 upstreamConnecting.set(false)
                 initialConnectPending.set(false)
                 signalConnectWaiters()
-                backoffMs = INITIAL_BACKOFF_MS
+                subscribers.forEach { it.onHeartbeat() }
 
                 BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
                     var blockBuf = StringBuilder(256)
@@ -639,6 +648,7 @@ class NativeAgentHubKeepAliveStream(
                             if (blockBuf.isNotEmpty() || blockOverflowed) {
                                 val effectiveId = curId?.takeIf { it.isNotBlank() } ?: curCursorComment
                                 if (blockOverflowed) {
+                                    receivedAnyFrame = true
                                     synchronized(ringLock) {
                                         if (effectiveId != null) {
                                             lastUpstreamEventId = effectiveId
@@ -671,6 +681,7 @@ class NativeAgentHubKeepAliveStream(
                             continue
                         }
                         if (line.startsWith(":")) {
+                            receivedAnyFrame = true
                             val cursorMatch = CURSOR_COMMENT_REGEX.matchEntire(line)
                             if (cursorMatch != null) {
                                 val cStr = cursorMatch.groupValues[1]
@@ -720,11 +731,18 @@ class NativeAgentHubKeepAliveStream(
 
             if (!running.get()) break
             reconnectCount.incrementAndGet()
-            val delayMs = if (receivedAnyFrame) INITIAL_BACKOFF_MS else backoffMs
-            waitInterruptibly(delayMs, seqBefore)
+            val baseDelay = if (receivedAnyFrame || (connectedAtMs > 0L && System.currentTimeMillis() - connectedAtMs >= 10_000L)) {
+                backoffMs = INITIAL_BACKOFF_MS
+                INITIAL_BACKOFF_MS
+            } else {
+                backoffMs
+            }
+            waitInterruptibly(jitteredDelay(baseDelay), seqBefore)
             backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
         }
     }
+
+    private fun jitteredDelay(baseMs: Long): Long = (baseMs * (0.5 + Math.random() * 0.5)).toLong()
 
     private fun waitInterruptibly(delayMs: Long, expectedWakeSeq: Long) {
         wakeLock.withLock {
@@ -748,7 +766,7 @@ class NativeAgentHubKeepAliveStream(
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 15_000L
         private const val UNCONFIGURED_IDLE_MS = 10_000L
-        private const val HEARTBEAT_INTERVAL_SEC = 15L
+        private const val HEARTBEAT_INTERVAL_SEC = 10L
         private val CURSOR_COMMENT_REGEX = Regex("^:\\s*cursor\\s+(\\d+)\\s*$")
         private val HEARTBEAT_COMMENT_BYTES = ": keepalive\n\n".toByteArray(StandardCharsets.UTF_8)
 
