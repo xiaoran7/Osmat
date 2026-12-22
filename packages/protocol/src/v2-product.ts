@@ -1,5 +1,5 @@
 import type { CompactionPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
-import type { WireTokenUsage, WireUserMessage } from './m1.js';
+import type { WireTokenUsage, WireToolSchema, WireUserMessage } from './m1.js';
 import type { ExecutionPlane, ReasoningEffort } from './model.js';
 
 /**
@@ -49,6 +49,8 @@ export interface CompiledSystemPrompt {
   compiledAt: string;
   activeSkillIds: string[];
   activeToolNames: string[];
+  deferredToolNames?: string[];
+  registeredTools?: WireToolSchema[];
   tierArchitecture?: PromptTierArchitecture;
   tierSummary?: TieredArchitectureSummary;
 }

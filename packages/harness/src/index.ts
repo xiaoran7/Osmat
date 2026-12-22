@@ -149,3 +149,7 @@ export {
   seedPriorMessages,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+
+export {
+  initializeLoopToolSurface,
+} from './agent-loop-turn-helpers.js';

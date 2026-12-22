@@ -13,15 +13,14 @@ import { join, resolve } from 'node:path';
 import { isReasoningEffort, parseContextPolicy } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
-  TerminalEngineKind, WireToolSchema,
+  TerminalEngineKind,
 } from '@osmat/protocol';
 import {
-  analyzeTaskPrompt, buildHarnessToolSchemas, compileThreeTierSystemPrompt,
+  analyzeTaskPrompt, compileThreeTierSystemPrompt,
   parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
-import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
+import { classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
-import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
   createDetachedRunEventSink,
@@ -32,13 +31,10 @@ import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
-import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
-import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
-import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-agent-tools.js';
-import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { maskSecretKey } from './product-store.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
+import { assembleRuntimeExtraTools, assembleRuntimeToolInventory } from './runtime-tool-assembly.js';
 import type { OsmatHubStore } from './store.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
 
@@ -245,7 +241,17 @@ export async function handleProductRuntimeRoute(
     const capabilities = await probeHostCapabilities(options, resolvedWsRoot);
     const useTieredTools = body.tiered !== false;
     const adbConnected = (capabilities.adbDevicesCount ?? 0) > 0;
-    const activeToolNames = buildHarnessToolSchemas(decision, useTieredTools ? { tiered: true, surface, adbConnected } : undefined).map((t) => t.name);
+    const toolInventory = assembleRuntimeToolInventory({
+      options,
+      workspaceRoot: resolvedWsRoot,
+      sessionId: sessionId ?? 'preview',
+      decision,
+      surface,
+      adbConnected,
+      tieredTools: useTieredTools,
+      priorEntries: existingSession?.entries,
+      activeLeafId: existingSession?.activeLeafId,
+    });
     const startInstruction = typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction;
     const agentsMdContent = readWorkspaceAgentsMd(resolvedWsRoot);
 
@@ -253,7 +259,10 @@ export async function handleProductRuntimeRoute(
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
       skills: productStore.listSkills(),
       memory: productStore.getMemoryState(),
-      startInstruction, activeToolNames,
+      startInstruction,
+      activeToolNames: toolInventory.activeToolNames,
+      deferredToolNames: toolInventory.deferredToolNames,
+      registeredTools: toolInventory.registeredTools,
     };
 
     if (sessionId) {
@@ -554,104 +563,17 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      let magpieExtraHeaders: Record<string, string> | undefined;
-      let magpieExtraTools: WireToolSchema[] | undefined;
-      let magpieExtraToolExecutor:
-        | ((call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>)
-        | undefined;
-      if (options.magpiePluginStore?.getRawConfig().enabled) {
-        const rawMp = options.magpiePluginStore.getRawConfig();
-        const effMp = options.magpiePluginStore.resolveEffectiveConnection();
-        if (effMp.baseUrl && hasSameUrlOrigin(endpointBase, effMp.baseUrl)) {
-          const hdrs: Record<string, string> = {};
-          if (effMp.pinnedAccount) hdrs['X-Magpie-Account'] = effMp.pinnedAccount;
-          if (endpointBase.toLowerCase().startsWith('https://') && effMp.cfClientId && effMp.cfClientSecret) {
-            hdrs['CF-Access-Client-Id'] = effMp.cfClientId;
-            hdrs['CF-Access-Client-Secret'] = effMp.cfClientSecret;
-          }
-          if (Object.keys(hdrs).length > 0) magpieExtraHeaders = hdrs;
-        }
-        if (effMp.baseUrl && rawMp.enabledMcpServers.length > 0) {
-          const allowedServers = rawMp.enabledMcpServers;
-          magpieExtraTools = [
-            {
-              name: 'magpie_mcp',
-              description: `Invoke an enabled read-only Magpie cloud MCP server (${allowedServers.join(', ')}). Pass action="list_tools" to inspect tools on a server, or action="call_tool" with tool and arguments.`,
-              inputSchema: {
-                type: 'object',
-                properties: {
-                  server: { type: 'string', enum: allowedServers, description: 'Enabled Magpie cloud MCP server name.' },
-                  action: { type: 'string', enum: ['list_tools', 'call_tool'], description: 'list_tools or call_tool (default call_tool).' },
-                  tool: { type: 'string', description: 'MCP tool name when action=call_tool.' },
-                  arguments: { type: 'object', description: 'JSON object arguments for the MCP tool.' },
-                },
-                required: ['server'],
-              },
-            },
-          ];
-          magpieExtraToolExecutor = async (call) => {
-            if (call.name !== 'magpie_mcp') return null;
-            const server = typeof call.input.server === 'string' ? call.input.server.trim() : '';
-            if (!allowedServers.includes(server)) {
-              return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `MCP server "${server}" is not enabled in Magpie plugin settings.` }) };
-            }
-            try {
-              const mpClient = new MagpieCloudClient({
-                baseUrl: effMp.baseUrl,
-                apiKey: effMp.apiKey,
-                cfClientId: effMp.cfClientId,
-                cfClientSecret: effMp.cfClientSecret,
-                fetchImpl: createProxyAwareServerFetch(options.fetchImpl),
-              });
-              const action = typeof call.input.action === 'string' ? call.input.action : 'call_tool';
-              if (action === 'list_tools') {
-                const listed = await mpClient.listMcpTools(server);
-                return { ok: listed.ok, isError: !listed.ok, content: JSON.stringify(listed).slice(0, 12_000) };
-              }
-              const tool = typeof call.input.tool === 'string' ? call.input.tool.trim() : '';
-              if (!tool) {
-                return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: 'tool name is required for action=call_tool' }) };
-              }
-              const args = call.input.arguments && typeof call.input.arguments === 'object' && !Array.isArray(call.input.arguments)
-                ? (call.input.arguments as Record<string, unknown>)
-                : {};
-              const out = await mpClient.callMcpTool(server, tool, args);
-              return { ok: out.ok, isError: !out.ok, content: (out.ok ? out.contentText : JSON.stringify(out)).slice(0, 16_000) };
-            } catch (err) {
-              return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) };
-            }
-          };
-        }
-      }
-      const streamTurnWithMagpie = magpieExtraHeaders
-        ? (wireReq: Parameters<typeof baseStreamTurn>[0]) =>
-            baseStreamTurn({ ...wireReq, extraHeaders: { ...magpieExtraHeaders, ...wireReq.extraHeaders } })
-        : baseStreamTurn;
-
-      const dovetToolRuntime = buildDovetAgentToolsRuntime({
-        dovetPluginStore: options.dovetPluginStore,
+      const composedExtras = assembleRuntimeExtraTools({
+        options,
         workspaceRoot: effectiveWorkspace.rootDir,
         sessionId: session.sessionId,
-        dataDir: productStore.dataDir,
-        fetchImpl: options.fetchImpl,
-      });
-      const crossDeviceRuntime = buildCrossDeviceAgentToolsRuntime(options.crossDeviceBridge);
-      const localMcpRuntime = buildLocalMcpToolsRuntime({
-        fetchImpl: options.fetchImpl,
+        endpointBase,
         signal: runCtrl.abortController.signal,
       });
-      const bgProcessRuntime = buildBgProcessToolsRuntime({
-        workspaceRoot: effectiveWorkspace.rootDir,
-      });
-      const composedExtras = composeExtraToolRuntimes([
-        magpieExtraTools && magpieExtraToolExecutor
-          ? { tools: magpieExtraTools, execute: magpieExtraToolExecutor }
-          : null,
-        localMcpRuntime,
-        bgProcessRuntime,
-        dovetToolRuntime,
-        crossDeviceRuntime,
-      ]);
+      const streamTurnWithMagpie = composedExtras.magpieExtraHeaders
+        ? (wireReq: Parameters<typeof baseStreamTurn>[0]) =>
+            baseStreamTurn({ ...wireReq, extraHeaders: { ...composedExtras.magpieExtraHeaders, ...wireReq.extraHeaders } })
+        : baseStreamTurn;
 
       const useTieredTools = body.tieredTools !== false;
       const priorCount = session.entries.length;

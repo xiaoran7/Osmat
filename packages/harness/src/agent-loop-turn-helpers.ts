@@ -202,7 +202,7 @@ export function evaluatePostTurnCompletionGuards(params: {
 }
 
 export function initializeLoopToolSurface(params: {
-  options: LiveAgentLoopOptions;
+  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'extraTools' | 'priorEntries' | 'activeLeafId' | 'extraToolExecutor'>;
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;

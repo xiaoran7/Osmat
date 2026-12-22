@@ -117,15 +117,21 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     initializeLoopToolSurface({ options, decision, surface, adbConnected, subagentDepth, readonlySubagent });
 
   const currentToolNames = (): string[] => activeTools.map((t) => t.name);
+  const currentDeferredTools = () => deferredToolPool.filter((t) => !toolSchemaMap.has(t.name));
   let frozenMemory = memoryStore.getState();
   let frozenSkills = skillsRegistry.list();
-  const resolveSystemPrompt = () => getOrCompileSessionPrompt(promptCache, sessionId, {
-    model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
-    capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
-    agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
-    startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
-    conversationDate: options.conversationDate,
-  });
+  const resolveSystemPrompt = () => {
+    const remainingDeferred = currentDeferredTools();
+    return getOrCompileSessionPrompt(promptCache, sessionId, {
+      model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
+      capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
+      agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
+      startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
+      deferredToolNames: remainingDeferred.map((t) => t.name),
+      registeredTools: [...activeTools, ...remainingDeferred],
+      conversationDate: options.conversationDate,
+    });
+  };
 
   onLoopEvent?.({
     type: 'run_start',

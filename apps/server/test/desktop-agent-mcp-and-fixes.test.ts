@@ -11,6 +11,7 @@ import {
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
 import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
+import { createOsmatServer } from '../src/index.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { buildLocalMcpToolsRuntime, loadLocalMcpServers } from '../src/mcp-client.js';
 import { createServerHostToolHandlers } from '../src/production-executors.js';
@@ -32,6 +33,7 @@ afterEach(() => {
   delete process.env.OSMAT_SEARXNG_URL;
   delete process.env.BRAVE_SEARCH_API_KEY;
   delete process.env.TAVILY_API_KEY;
+  delete process.env.OSMAT_MCP_CONFIG;
 });
 
 function buildTinyBmpBuffer(width: number, height: number): Buffer {
@@ -324,5 +326,142 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     expect(seenArgs[0]).toContain('--delta-y');
     expect(seenArgs[1]).toContain('drag-point');
     expect(seenArgs[1]).toContain('--to-x');
+  });
+
+  it('unifies /v1/prompt/compile tool inventory with /v1/runs/stream (including local_mcp & bg_process) and invalidates promptCache on skill/memory edits', async () => {
+    const wsDir = makeTempDir('osmat-compile-ws-');
+    const dataDir = makeTempDir('osmat-compile-data-');
+    const cfgPath = join(dataDir, 'mcp.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ mcpServers: { docsHttp: { url: 'https://mcp.example.test/rpc' } } }),
+      'utf8',
+    );
+    process.env.OSMAT_MCP_CONFIG = cfgPath;
+
+    const liveTurnTools: string[][] = [];
+    const srv = createOsmatServer({
+      port: 0,
+      workspaceDir: wsDir,
+      dataDir,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      streamTurnOverride: async (req: WireTurnRequest): Promise<WireTurnResult> => {
+        liveTurnTools.push(req.tools.map((t) => t.name));
+        return {
+          text: 'ok',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          wireProtocol: 'openai-responses',
+        };
+      },
+    });
+    const { url } = await srv.start();
+    try {
+      const sessRes = await fetch(`${url}/v1/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Compile Parity', workspacePath: wsDir, modelId: 'gpt-5.4', harnessMode: 'pi-sovereign' }),
+      });
+      const sessJson = (await sessRes.json()) as { session: { sessionId: string } };
+      const sessionId = sessJson.session.sessionId;
+
+      const compileReq = () =>
+        fetch(`${url}/v1/prompt/compile`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, workspacePath: wsDir, modelId: 'gpt-5.4', harnessMode: 'pi-sovereign' }),
+        }).then((r) => r.json() as Promise<{
+          ok: boolean;
+          fromCache: boolean;
+          prompt: {
+            activeToolNames: string[];
+            deferredToolNames?: string[];
+            registeredTools?: Array<{ name: string; description: string }>;
+            activeSkillIds: string[];
+            combinedText: string;
+          };
+        }>);
+
+      const first = await compileReq();
+      expect(first.ok).toBe(true);
+      expect(first.fromCache).toBe(false);
+      const registeredNames = (first.prompt.registeredTools ?? []).map((t) => t.name);
+      expect(registeredNames).toContain('local_mcp');
+      expect(registeredNames).toContain('bg_process');
+      expect(first.prompt.deferredToolNames).toContain('local_mcp');
+      expect(first.prompt.deferredToolNames).toContain('bg_process');
+      expect((first.prompt.registeredTools ?? []).every((t) => typeof t.description === 'string' && t.description.trim().length > 0)).toBe(true);
+
+      // Live /v1/runs/stream should inject the exact same active tools as /v1/prompt/compile
+      const runRes = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          prompt: 'Inspect workspace',
+          workspacePath: wsDir,
+          modelId: 'gpt-5.4',
+          harnessMode: 'pi-sovereign',
+          disableApprovals: true,
+        }),
+      });
+      await runRes.text();
+      expect(liveTurnTools.length).toBeGreaterThan(0);
+      expect(liveTurnTools[0]).toEqual(first.prompt.activeToolNames);
+
+      // Second compile hits cache before any mutation
+      const cached = await compileReq();
+      expect(cached.fromCache).toBe(true);
+
+      // Memory mutation invalidates promptCache immediately
+      const memRes = await fetch(`${url}/v1/memory`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'add', target: 'USER.md', content: 'Prefer concise Chinese replies.' }),
+      });
+      expect(memRes.ok).toBe(true);
+      const afterMem = await compileReq();
+      expect(afterMem.fromCache).toBe(false);
+      expect(afterMem.prompt.combinedText).toContain('Prefer concise Chinese replies.');
+
+      // Skill create / patch / toggle / delete each invalidate promptCache
+      const createRes = await fetch(`${url}/v1/skills`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Release Audit',
+          category: 'code',
+          summary: 'Verify release checklist before push',
+          content: 'Check git status and run tests before releasing.',
+          autoLoad: true,
+        }),
+      });
+      const createdJson = (await createRes.json()) as { ok: boolean; skill?: { id: string } };
+      expect(createdJson.ok).toBe(true);
+      const customSkillId = createdJson.skill!.id;
+
+      const afterCreate = await compileReq();
+      expect(afterCreate.fromCache).toBe(false);
+      expect(afterCreate.prompt.activeSkillIds).toContain(customSkillId);
+
+      const toggleRes = await fetch(`${url}/v1/skills/${encodeURIComponent(customSkillId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(toggleRes.ok).toBe(true);
+      const afterToggle = await compileReq();
+      expect(afterToggle.fromCache).toBe(false);
+      expect(afterToggle.prompt.activeSkillIds).not.toContain(customSkillId);
+
+      const delRes = await fetch(`${url}/v1/skills/${encodeURIComponent(customSkillId)}`, { method: 'DELETE' });
+      expect(delRes.ok).toBe(true);
+      const afterDelete = await compileReq();
+      expect(afterDelete.fromCache).toBe(false);
+    } finally {
+      await srv.close();
+    }
   });
 });

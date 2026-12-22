@@ -11,6 +11,7 @@ import type {
   PromptTierArchitecture,
   SkillDocument,
   TieredArchitectureSummary,
+  WireToolSchema,
 } from '@osmat/protocol';
 import { computeDeterministicPrefixHash } from './prefix-hash.js';
 import { PI_STRONG_CORE_TOOLS } from './adaptive-router.js';
@@ -35,6 +36,8 @@ export interface CompileSystemPromptParams {
   memory?: Partial<DeclarativeMemoryState>;
   startInstruction?: string;
   activeToolNames?: string[];
+  deferredToolNames?: string[];
+  registeredTools?: WireToolSchema[];
   strengthProfile?: ModelStrengthProfile;
   conversationDate?: string;
   previousStablePrefixHash?: string;
@@ -405,6 +408,8 @@ export function compileThreeTierSystemPrompt(
     compiledAt: params.compiledAt ?? new Date().toISOString(),
     activeSkillIds,
     activeToolNames,
+    ...(params.deferredToolNames ? { deferredToolNames: params.deferredToolNames } : {}),
+    ...(params.registeredTools ? { registeredTools: params.registeredTools } : {}),
     tierArchitecture,
     tierSummary,
   };
@@ -418,7 +423,8 @@ export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: str
     decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
     capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
-    params.activeToolNames ?? decision.activeTools, params.conversationDate,
+    params.activeToolNames ?? decision.activeTools, params.deferredToolNames, params.registeredTools?.map((t) => t.name),
+    params.conversationDate,
   ]));
   const cached = cache.get(sessionId);
   if (cached?.configurationHash === configurationHash) return { prompt: cached, fromCache: true };
@@ -464,6 +470,10 @@ export class SessionPromptCache implements PromptCachePort {
 
   public invalidate(sessionId: string): boolean {
     return this.cache.delete(sessionId);
+  }
+
+  public invalidateAll(): void {
+    this.cache.clear();
   }
 
   public clear(): void {

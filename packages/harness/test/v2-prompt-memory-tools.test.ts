@@ -578,4 +578,50 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     expect(isoBlocked?.toolStatus).toBe('blocked');
     expect(isoBlocked?.isError).toBe(true);
   });
+
+  it('preserves registeredTools and deferredToolNames on CompiledSystemPrompt and recompiles when tool inventory changes', () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Inspect repo'), diy, 'pi-sovereign');
+    const cache = new SessionPromptCache();
+    const baseSchemas = buildHarnessToolSchemas(decision, { tiered: true, surface: 'desktop', adbConnected: false });
+    const extraMcp = {
+      name: 'local_mcp',
+      description: 'Invoke local MCP server',
+      inputSchema: { type: 'object' as const, properties: {} },
+    };
+
+    const first = cache.getOrCompile('sess-tools', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      activeToolNames: baseSchemas.map((t) => t.name),
+      deferredToolNames: ['web_fetch'],
+      registeredTools: [...baseSchemas, { name: 'web_fetch', description: 'Fetch web content', inputSchema: { type: 'object', properties: {} } }],
+    });
+    expect(first.fromCache).toBe(false);
+    expect(first.prompt.deferredToolNames).toEqual(['web_fetch']);
+    expect(first.prompt.registeredTools?.some((t) => t.name === 'web_fetch')).toBe(true);
+
+    const hit = cache.getOrCompile('sess-tools', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      activeToolNames: baseSchemas.map((t) => t.name),
+      deferredToolNames: ['web_fetch'],
+      registeredTools: [...baseSchemas, { name: 'web_fetch', description: 'Fetch web content', inputSchema: { type: 'object', properties: {} } }],
+    });
+    expect(hit.fromCache).toBe(true);
+
+    const updated = cache.getOrCompile('sess-tools', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      activeToolNames: baseSchemas.map((t) => t.name),
+      deferredToolNames: ['web_fetch', 'local_mcp'],
+      registeredTools: [...baseSchemas, { name: 'web_fetch', description: 'Fetch web content', inputSchema: { type: 'object', properties: {} } }, extraMcp],
+    });
+    expect(updated.fromCache).toBe(false);
+    expect(updated.prompt.deferredToolNames).toEqual(['web_fetch', 'local_mcp']);
+    expect(updated.prompt.registeredTools?.some((t) => t.name === 'local_mcp')).toBe(true);
+  });
 });

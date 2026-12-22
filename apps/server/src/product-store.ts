@@ -675,7 +675,7 @@ export class ProductStore {
 
   mutateMemory(params: { action: 'read' | 'add' | 'patch' | 'remove'; target: MemoryTargetFile; content?: string; oldText?: string }): MemoryMutationResult {
     const res = this.memoryStore.mutate(params);
-    if (res.ok && params.action !== 'read') this.persistMemoryFiles(res.target);
+    if (res.ok && params.action !== 'read') { this.persistMemoryFiles(res.target); this.promptCache.invalidateAll(); }
     return res;
   }
 
@@ -691,7 +691,7 @@ export class ProductStore {
     const res = this.skillsRegistry.create(input);
     if (res.ok) {
       if (this.osmatHome && res.skill) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
+      this.persistSkills(); this.promptCache.invalidateAll();
     }
     return res;
   }
@@ -699,7 +699,7 @@ export class ProductStore {
     const res = this.skillsRegistry.patch(id, patch);
     if (res.ok) {
       if (this.osmatHome && res.skill && !res.skill.builtin) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
+      this.persistSkills(); this.promptCache.invalidateAll();
     }
     return res;
   }
@@ -707,7 +707,7 @@ export class ProductStore {
     const res = this.skillsRegistry.toggle(id, enabled);
     if (res.ok) {
       if (this.osmatHome && res.skill && !res.skill.builtin) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
+      this.persistSkills(); this.promptCache.invalidateAll();
     }
     return res;
   }
@@ -715,7 +715,7 @@ export class ProductStore {
     const res = this.skillsRegistry.delete(id);
     if (res.ok) {
       if (this.osmatHome) removeCustomSkillFromOsmatHome(this.osmatHome.skillsDir, id);
-      this.persistSkills();
+      this.persistSkills(); this.promptCache.invalidateAll();
     }
     return res;
   }
