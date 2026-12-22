@@ -383,6 +383,8 @@ export class AgentHubRunnerSidecarManager {
     return Boolean(this.managedChild && this.managedChild.exitCode === null && !this.managedChild.killed);
   }
 
+  public invalidateStatusCache(): void { this.cachedStatus = null; }
+
   public async getStatus(forceRefresh = false): Promise<DesktopRunnerStatus> {
     const now = Date.now();
     if (!forceRefresh && this.cachedStatus && now - this.cachedStatus.at < 3_000) {

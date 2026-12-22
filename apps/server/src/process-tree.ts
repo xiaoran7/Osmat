@@ -22,6 +22,17 @@ export async function killProcessTreeSafe(
   } catch {
     // ignore
   }
+  const exitPromise =
+    child && child.exitCode === null && child.signalCode === null
+      ? new Promise<void>((done) => {
+          const timer = setTimeout(done, 1_000);
+          timer.unref?.();
+          child.once('exit', () => {
+            clearTimeout(timer);
+            done();
+          });
+        })
+      : null;
   if (pid && pid > 0) {
     if (process.platform === 'win32') {
       await execQuick('taskkill.exe', ['/PID', String(pid), '/T', '/F'], 2_500);
@@ -43,4 +54,5 @@ export async function killProcessTreeSafe(
   } catch {
     // ignore
   }
+  if (exitPromise) await exitPromise;
 }

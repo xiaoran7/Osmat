@@ -21,9 +21,14 @@ import {
   resolvePreferredWorkspacePath,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
+import {
+  mapLocalFallbackEventFrames,
+  translateLocalExecuteResponse,
+  type LocalDirectHttpResult,
+} from './local-runner-protocol.js';
 import type { ProductStore } from './product-store.js';
 
-export { isRemoteWorkspaceId };
+export { isRemoteWorkspaceId, type LocalDirectHttpResult };
 
 export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
 
@@ -31,12 +36,6 @@ export interface LocalRunnerDirectOptions {
   runnerSidecar: AgentHubRunnerSidecarManager;
   productStore: ProductStore;
   fetchImpl?: typeof fetch;
-}
-
-export interface LocalDirectHttpResult {
-  handled: boolean;
-  status: number;
-  body: Record<string, unknown>;
 }
 
 export interface LocalRunnerLiveSnapshot {
@@ -82,11 +81,24 @@ export class LocalOsmatRunnerDirectClient {
   private cachedLightSnap: { at: number; snap: LocalRunnerLightSnapshot } | null = null;
   private snapGeneration = 0;
   private inFlightLightSnap: Promise<LocalRunnerLightSnapshot | null> | null = null;
+  private forceStatusRefresh = false;
 
   constructor(options: LocalRunnerDirectOptions) {
     this.runnerSidecar = options.runnerSidecar;
     this.productStore = options.productStore;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private invalidateSnapshotCaches(): void {
+    this.snapGeneration += 1;
+    this.cachedLightSnap = null;
+    this.cachedLiveSnap = null;
+  }
+
+  private invalidateRunnerStatusCache(): void {
+    this.forceStatusRefresh = true;
+    (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
+    this.invalidateSnapshotCaches();
   }
 
   private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {
@@ -103,7 +115,9 @@ export class LocalOsmatRunnerDirectClient {
   }
 
   private async getVerifiedLocalRunnerStatus(): Promise<(DesktopRunnerStatus & { hostGeneration: string }) | null> {
-    const status = await this.runnerSidecar.getStatus(false);
+    const force = this.forceStatusRefresh;
+    this.forceStatusRefresh = false;
+    const status = await this.runnerSidecar.getStatus(force);
     if (!status.running || !status.hostGeneration || !status.hostGeneration.trim()) {
       return null;
     }
@@ -402,54 +416,13 @@ export class LocalOsmatRunnerDirectClient {
     }
 
     const res = await this.requestLocalApi(status.port, 'POST', '/api/execute', cmdPayload, 30_000);
-    const envelope = asObj(res.json);
-    if (envelope?.type === 'error') {
-      const errObj = asObj(envelope.result);
-      const code = typeof errObj?.code === 'string' ? errObj.code : 'local_runner_error';
-      return {
-        handled: true,
-        status: code === 'stale_host_generation' ? 409 : 400,
-        body: { ok: false, local_direct: true, error: code, message: code },
-      };
+    const translated = translateLocalExecuteResponse(res, localId, cmdPayload.hub_session_id);
+    if (translated.invalidateRunnerStatus) {
+      this.invalidateRunnerStatusCache();
+    } else if (translated.invalidateSnapshots) {
+      this.invalidateSnapshotCaches();
     }
-    const receipt = unwrapDaemonResult(res.json);
-    if (!res.ok || !receipt || typeof receipt.status !== 'string') {
-      if (res.status >= 400 && res.status < 500) {
-        return { handled: true, status: res.status, body: { ok: false, local_direct: true, error: 'local_runner_rejected' } };
-      }
-      return {
-        handled: true, status: 502,
-        body: { ok: false, local_direct: true, error: 'command_outcome_unknown', message: '工作站回执未收到，正在核对会话' },
-      };
-    }
-    if (receipt.status === 'accepted') {
-      this.snapGeneration += 1;
-      this.cachedLightSnap = null;
-      this.cachedLiveSnap = null;
-      return {
-        handled: true,
-        status: 200,
-        body: {
-          ok: true,
-          local_direct: true,
-          runner_id: localId,
-          hub_session_id: typeof receipt.hub_session_id === 'string' ? receipt.hub_session_id : cmdPayload.hub_session_id,
-          receipt,
-        },
-      };
-    }
-    const code = typeof receipt.code === 'string' ? receipt.code : 'command_rejected';
-    return {
-      handled: true,
-      status: code === 'stale_host_generation' ? 409 : 400,
-      body: {
-        ok: false,
-        local_direct: true,
-        error: code,
-        message: code,
-        receipt,
-      },
-    };
+    return translated.result;
   }
 
   public async enrichRemoteSessionsResponse(
@@ -490,7 +463,10 @@ export class LocalOsmatRunnerDirectClient {
         device_name: prev.device_name ?? live.deviceName,
         ...(local ? { codex_turn_steer: local.codexTurnSteer } : {}),
         hello: {
-          ...prevHello, host_generation: live.hostGeneration,
+          ...prevHello,
+          host_generation: live.hostGeneration,
+          pending_approvals: live.pendingApprovals,
+          pending_questions: live.pendingQuestions,
           ...(local?.availableAgents.length ? { available_agents: local.availableAgents } : {}),
         },
       };
@@ -656,16 +632,7 @@ export class LocalOsmatRunnerDirectClient {
     const unwrapped = unwrapDaemonResult(res.json);
     const rawEvents = Array.isArray(unwrapped?.events) ? unwrapped.events : [];
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
-    const cleanHub = hubSessionId?.trim() || '';
-    const mapped = rawEvents.flatMap((raw) => {
-      const item = asObj(raw);
-      const payload = asObj(item?.payload);
-      const event = asObj(payload?.event);
-      if (!item || typeof item.cursor !== 'number' || payload?.type !== 'event' || !event) return [];
-      const hub = asObj(event.binding)?.hub_session_id || event.hub_session_id;
-      if (cleanHub && hub !== cleanHub) return [];
-      return [{ cursor: item.cursor, runner_id: localId, payload }];
-    });
+    const mapped = mapLocalFallbackEventFrames(rawEvents, localId, hubSessionId);
     const cursor = typeof unwrapped?.cursor === 'number' ? unwrapped.cursor : afterCursor;
     return {
       handled: true,

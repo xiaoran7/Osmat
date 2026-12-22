@@ -581,4 +581,160 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     expect(rbRes.status).toBe(200);
     expect(readFileSync(join(customWs, 'app.ts'), 'utf8')).toBe('export const v = 1;\n');
   });
+
+  it('translates local-direct approvals enrichment, 409 host_generation_mismatch, 202 indeterminate receipts, and fallback frames over HTTP routes', async () => {
+    const { createServer } = await import('node:http');
+    const dataDir = await makeDir('osmat-v2-bridge-data-');
+    const workspaceDir = await makeDir('osmat-v2-bridge-ws-');
+    const runnerHomeDir = await makeDir('osmat-v2-bridge-runner-');
+    const runnerId = 'runner_v2_http_bridge';
+    writeFileSync(join(runnerHomeDir, 'identity.json'), JSON.stringify({ device_id: runnerId }), 'utf8');
+    writeFileSync(join(runnerHomeDir, 'device.json'), JSON.stringify({ device_name: 'Bridge PC' }), 'utf8');
+
+    let hostGen = 'gen-route-1';
+    let executeMode: 'mismatch' | 'indeterminate' = 'mismatch';
+    const liveApproval = { approval_id: 'ap_route_1', hub_session_id: 'hub_r1', tool: 'shell' };
+    const liveQuestion = { question_id: 'q_route_1', hub_session_id: 'hub_r1', prompt: 'Allow?' };
+
+    const mockRunner = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (reqUrl.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html', 'X-AgentHub-Csrf': '0123456789abcdef0123456789abcdef' });
+        res.end('<html></html>');
+        return;
+      }
+      if (reqUrl.pathname === '/api/status') {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: hostGen, remote_enabled: true, remote_connected: true } }));
+        return;
+      }
+      if (reqUrl.pathname === '/api/snapshot') {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({
+          cursor: 80,
+          sessions: [{ hub_session_id: 'hub_r1', agent: 'codex', execution_state: 'waiting_approval' }],
+          pending_approvals: [liveApproval],
+          pending_questions: [liveQuestion],
+        }));
+        return;
+      }
+      if (reqUrl.pathname === '/api/execute') {
+        let raw = '';
+        req.on('data', (chunk) => { raw += chunk; });
+        req.on('end', () => {
+          const parsed = JSON.parse(raw) as { host_generation?: string; hub_session_id?: string; client_cmd_id?: string };
+          res.writeHead(200, jsonHeaders);
+          if (executeMode === 'mismatch' && parsed.host_generation !== hostGen) {
+            res.end(JSON.stringify({ type: 'error', result: { code: 'host_generation_mismatch' } }));
+            return;
+          }
+          if (executeMode === 'indeterminate') {
+            res.end(JSON.stringify({ type: 'receipt', result: { status: 'indeterminate', hub_session_id: parsed.hub_session_id, client_cmd_id: parsed.client_cmd_id } }));
+            return;
+          }
+          res.end(JSON.stringify({ type: 'receipt', result: { status: 'accepted', hub_session_id: parsed.hub_session_id } }));
+        });
+        return;
+      }
+      if (reqUrl.pathname === '/api/events') {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({
+          cursor: 84,
+          events: [
+            { cursor: 81, payload: { type: 'event', event: { kind: 'approval/requested', hub_session_id: 'hub_r1' } } },
+            { cursor: 82, payload: { type: 'receipt', receipt: { status: 'accepted', hub_session_id: 'hub_r1', result: { approval_id: 'ap_route_1', response_sent: true } } } },
+            { cursor: 83, payload: { type: 'ready', host_generation: hostGen } },
+            { cursor: 84, payload: { type: 'host_lost', reason: 'restart' } },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404, jsonHeaders);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const runnerPort = (mockRunner.address() as { port: number }).port;
+
+    const mockCloud = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (reqUrl.pathname === '/v3/remote/sessions') {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({
+          ok: true,
+          cursor: 10,
+          runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-old', pending_approvals: [], pending_questions: [] } }],
+          sessions: [],
+        }));
+        return;
+      }
+      res.writeHead(404, jsonHeaders);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    await new Promise<void>((done) => mockCloud.listen(0, '127.0.0.1', () => done()));
+    const cloudPort = (mockCloud.address() as { port: number }).port;
+
+    try {
+      const srv = createOsmatServer({
+        port: 0,
+        dataDir,
+        workspaceDir,
+        skipAdbProbe: true,
+        agentHubRunnerPort: runnerPort,
+        agentHubHomeDir: runnerHomeDir,
+      });
+      activeServers.push(srv);
+      srv.productStore.updateSettings({ agentHubBaseUrl: `http://127.0.0.1:${cloudPort}` });
+      const { url } = await srv.start(0, '127.0.0.1');
+
+      const sessRes = await fetch(`${url}/v3/remote/sessions`);
+      expect(sessRes.status).toBe(200);
+      const sessJson = (await sessRes.json()) as { runners: Array<{ hello?: { pending_approvals?: unknown[]; pending_questions?: unknown[] } }> };
+      expect(sessJson.runners).toHaveLength(1);
+      expect(sessJson.runners[0]?.hello?.pending_approvals).toEqual([liveApproval]);
+      expect(sessJson.runners[0]?.hello?.pending_questions).toEqual([liveQuestion]);
+
+      hostGen = 'gen-route-2';
+      const mismatchRes = await fetch(`${url}/v3/remote/runners/${runnerId}/commands`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ client_cmd_id: 'c_m1', hub_session_id: 'hub_r1', command: { action: 'resolve_approval', approval_id: 'ap_route_1' } }),
+      });
+      expect(mismatchRes.status).toBe(409);
+      expect(await mismatchRes.json()).toMatchObject({ ok: false, error: 'host_generation_mismatch' });
+
+      const retryRes = await fetch(`${url}/v3/remote/runners/${runnerId}/commands`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ client_cmd_id: 'c_m1', hub_session_id: 'hub_r1', command: { action: 'resolve_approval', approval_id: 'ap_route_1' } }),
+      });
+      expect(retryRes.status).toBe(200);
+
+      executeMode = 'indeterminate';
+      const indetRes = await fetch(`${url}/v3/remote/runners/${runnerId}/commands`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ client_cmd_id: 'c_ind1', hub_session_id: 'hub_r1', command: { action: 'resolve_approval', approval_id: 'ap_route_1' } }),
+      });
+      expect(indetRes.status).toBe(202);
+      expect(await indetRes.json()).toMatchObject({
+        ok: true,
+        indeterminate: true,
+        receipt: { status: 'indeterminate', client_cmd_id: 'c_ind1' },
+      });
+
+      const evRes = await fetch(`${url}/v3/remote/events?runner=${runnerId}&hub=hub_r1&after=80`);
+      expect(evRes.status).toBe(200);
+      const evJson = (await evRes.json()) as { cursor: number; events: Array<{ cursor: number; payload: { type: string } }> };
+      expect(evJson.cursor).toBe(84);
+      expect(evJson.events.map((e) => [e.cursor, e.payload.type])).toEqual([
+        [81, 'event'],
+        [82, 'receipt'],
+        [83, 'ready'],
+        [84, 'host_lost'],
+      ]);
+    } finally {
+      await new Promise<void>((done) => mockRunner.close(() => done()));
+      await new Promise<void>((done) => mockCloud.close(() => done()));
+    }
+  });
 });
