@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 补齐服务端 `pc_control` 本机直连能力（`local-pc-control.ts`、`local-runner-direct.ts`、`cross-device-bridge.ts`）：按 `vendor/agenthub` 规范公式为本机 `osmat-runner` 工作区派生 `ws-*` 标识并保留归一化路径标签；在 AgentHub 云端未配置或离线时通过 `pc_list_devices` 暴露在线本机 Runner，修复 `dispatch_session` 游标读取与本机 502 超时的 `COMMAND_OUTCOME_UNKNOWN`（`status: "indeterminate"`）结构化返回；为 `read_session` 补齐 `hub_session_id`/`command_id` 别名、本机事件回复折叠与有界命令回执账本（缺失或不确定时诚实返回 `COMMAND_STATUS_UNAVAILABLE`）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -17,10 +17,10 @@ import {
   mergeDiscoveryCandidates,
   mergeModelCatalogs,
   normalizeModelsPayload,
-  normalizePathSlashes,
   resolvePreferredWorkspacePath,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
+import { normalizeLocalWorkspaces } from './local-pc-control.js';
 import type { ProductStore } from './product-store.js';
 
 export { isRemoteWorkspaceId };
@@ -339,13 +339,8 @@ export class LocalOsmatRunnerDirectClient {
       typeof statusObj.host_generation === 'string' && statusObj.host_generation.trim()
         ? statusObj.host_generation.trim()
         : status.hostGeneration;
-    const rawWorkspaces = Array.isArray(statusObj.workspaces)
-      ? statusObj.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
-      : [];
-    const workspaceLabels: Record<string, string> = {};
-    for (const ws of rawWorkspaces) {
-      workspaceLabels[ws] = normalizePathSlashes(ws);
-    }
+    const { workspaces: normalizedWorkspaces, workspaceLabels } = normalizeLocalWorkspaces(statusObj.workspaces);
+    this.rememberCloudWorkspaceLabels(workspaceLabels);
 
     if (!Array.isArray(snapObj.sessions)) return null;
     const rawSessions = snapObj.sessions.map(asObj).filter((s): s is Record<string, unknown> => Boolean(s));
@@ -372,7 +367,7 @@ export class LocalOsmatRunnerDirectClient {
       hostGeneration,
       remoteEnabled: statusObj.remote_enabled === true,
       remoteConnected: statusObj.remote_connected === true,
-      workspaces: rawWorkspaces,
+      workspaces: normalizedWorkspaces,
       workspaceLabels,
       sessions: rawSessions,
       pendingApprovals,
@@ -466,7 +461,8 @@ export class LocalOsmatRunnerDirectClient {
     if (fresh === null) return { status: cloudStatus, body: cloudBody };
     const live = fresh ?? await (localOnly || baseRunners.length ? this.fetchLocalSnapshotLight() : this.fetchLiveSnapshot());
     if (!live) return { status: cloudStatus, body: cloudBody };
-    const catalog = fresh ?? this.cachedLiveSnap?.snap;
+    const existingRunnerIdx = baseRunners.findIndex((r) => String(r.runner_id ?? r.id ?? '') === live.runnerId);
+    const catalog = fresh ?? this.cachedLiveSnap?.snap ?? (existingRunnerIdx < 0 && !localOnly ? (await this.fetchLiveSnapshot()) ?? undefined : undefined);
     const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
     const baseSessions = cloudOk && Array.isArray(cloudBody.sessions)
       ? (cloudBody.sessions as Array<Record<string, unknown>>).map(session => ({
@@ -474,7 +470,6 @@ export class LocalOsmatRunnerDirectClient {
         }))
       : [];
 
-    const existingRunnerIdx = baseRunners.findIndex((r) => String(r.runner_id ?? r.id ?? '') === live.runnerId);
     let pathToWsId: Map<string, string> = new Map(this.cachedPathToWsId);
     if (existingRunnerIdx >= 0) {
       const prev = baseRunners[existingRunnerIdx]!;
@@ -536,7 +531,8 @@ export class LocalOsmatRunnerDirectClient {
         ok: true,
         local_direct: true,
         ...(cloudStatus >= 500 && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED' ? { gateway_unavailable: true } : {}),
-        cursor: cloudCursor,
+        cursor: cloudOk ? cloudCursor : live.cursor,
+        local_cursor: live.cursor,
         runners: baseRunners,
         sessions,
       },

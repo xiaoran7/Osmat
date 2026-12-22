@@ -13,6 +13,8 @@ import type { WireToolSchema } from '@osmat/protocol';
 import type { AgentHubGatewayClient } from './agenthub-client.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { LocalCommandOutcomeLedger, readLocalSessionReplies } from './local-pc-control.js';
+import { normalizePathSlashes } from './local-runner-merge.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -199,6 +201,7 @@ function extractRunnerMeta(rawRunner: Record<string, unknown>): {
 export class CrossDeviceBridge {
   private readonly configFile: string | null;
   private config: CrossDeviceConfig;
+  private readonly localCommandLedger = new LocalCommandOutcomeLedger();
 
   constructor(
     private readonly agentHubClient: AgentHubGatewayClient,
@@ -251,28 +254,17 @@ export class CrossDeviceBridge {
     const status = this.agentHubClient.getStatusSummary();
     let warning: string | undefined;
 
+    let sessionsStatus = 503;
+    let sessionsBody: Record<string, unknown> = { error: 'AGENTHUB_NOT_CONFIGURED' };
+
     if (status.configured && status.hasAuth) {
       const [sessionsRes, mobileRes] = await Promise.all([
         this.agentHubClient.proxyJson('GET', '/v3/remote/sessions'),
         this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes'),
       ]);
-      if (sessionsRes.ok && Array.isArray(sessionsRes.body.runners)) {
-        for (const raw of sessionsRes.body.runners as Array<Record<string, unknown>>) {
-          const meta = extractRunnerMeta(raw);
-          if (!meta.id) continue;
-          pcs.push({
-            id: meta.id,
-            kind: 'pc',
-            name: meta.name,
-            online: meta.online,
-            transport: 'platform-runner',
-            workspaces: meta.workspaces,
-            ...(Object.keys(meta.workspaceLabels).length > 0 ? { workspaceLabels: meta.workspaceLabels } : {}),
-            ...(meta.availableAgents.length > 0 ? { availableAgents: meta.availableAgents } : {}),
-            capabilities: ['sessions', 'telemetry', 'remote-control'],
-          });
-        }
-      } else if (!sessionsRes.ok) {
+      sessionsStatus = sessionsRes.status;
+      sessionsBody = sessionsRes.body;
+      if (!sessionsRes.ok) {
         warning = typeof sessionsRes.body.message === 'string' ? sessionsRes.body.message : sessionsRes.code;
       }
 
@@ -289,6 +281,27 @@ export class CrossDeviceBridge {
             capabilities: Array.isArray(n.capabilities) ? (n.capabilities as string[]) : ['observe', 'act', 'launch', 'termux_exec', 'media'],
           });
         }
+      }
+    }
+
+    const enrichedSessions = this.localRunnerDirect
+      ? await this.localRunnerDirect.enrichRemoteSessionsResponse(sessionsStatus, sessionsBody).catch(() => ({ status: sessionsStatus, body: sessionsBody }))
+      : { status: sessionsStatus, body: sessionsBody };
+    if (enrichedSessions.status >= 200 && enrichedSessions.status < 300 && Array.isArray(enrichedSessions.body.runners)) {
+      for (const raw of enrichedSessions.body.runners as Array<Record<string, unknown>>) {
+        const meta = extractRunnerMeta(raw);
+        if (!meta.id) continue;
+        pcs.push({
+          id: meta.id,
+          kind: 'pc',
+          name: meta.name,
+          online: meta.online,
+          transport: 'platform-runner',
+          workspaces: meta.workspaces,
+          ...(Object.keys(meta.workspaceLabels).length > 0 ? { workspaceLabels: meta.workspaceLabels } : {}),
+          ...(meta.availableAgents.length > 0 ? { availableAgents: meta.availableAgents } : {}),
+          capabilities: ['sessions', 'telemetry', 'remote-control'],
+        });
       }
     }
 
@@ -492,13 +505,18 @@ export class CrossDeviceBridge {
         return { ok: false, code: 'MISSING_RUNNER_ID', message: 'runnerId is required. Call pc_list_devices first.' };
       }
       if (action === 'read_session') {
-        const hub = String(input.hubSessionId ?? '').trim();
+        const hub = String(input.hubSessionId ?? input.hub_session_id ?? '').trim();
         const after = input.after ?? 0;
         if (!hub || !Number.isSafeInteger(after) || Number(after) < 0) {
           return { ok: false, code: 'INVALID_SESSION_CURSOR', message: 'Provide hubSessionId and a non-negative cursor.' };
         }
+        const commandId = String(input.commandId ?? input.command_id ?? '').trim();
+        if (this.localRunnerDirect && (await this.localRunnerDirect.matchesLocalRunnerId(runnerId))) {
+          return readLocalSessionReplies(this.localRunnerDirect, this.localCommandLedger, {
+            runnerId, hubSessionId: hub, after: Number(after), ...(commandId ? { commandId } : {}),
+          });
+        }
         const path = '/v3/remote/sessions/' + encodeURIComponent(runnerId) + '/' + encodeURIComponent(hub);
-        const commandId = String(input.commandId ?? '').trim();
         const query = new URLSearchParams({ after: String(after) });
         if (commandId) query.set('commandId', commandId);
         const page = await this.agentHubClient.proxyJson('GET', path + '/replies?' + query);
@@ -542,7 +560,9 @@ export class CrossDeviceBridge {
         if (!target.hostGeneration) {
           return { ok: false, code: 'MISSING_HOST_GENERATION', message: `Target PC "${runnerId}" has not reported host_generation yet.` };
         }
-        const cursor = sessionsProxy.ok ? Number(sessionsProxy.body.cursor ?? 0) : 0;
+        const sessionsOk = sessionsSnap.status >= 200 && sessionsSnap.status < 300;
+        const cursor = sessionsOk && Number.isFinite(Number(sessionsSnap.body.cursor)) ? Number(sessionsSnap.body.cursor) : 0;
+        const localCursor = sessionsOk && Number.isFinite(Number(sessionsSnap.body.local_cursor)) ? Number(sessionsSnap.body.local_cursor) : cursor;
         const explicitSessionId = String(input.hubSessionId ?? input.hub_session_id ?? '').trim();
         const clientCmdId = `xdev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const hubSessionId = explicitSessionId || `osmat-${clientCmdId}`;
@@ -554,10 +574,22 @@ export class CrossDeviceBridge {
           if (this.localRunnerDirect) {
             const direct = await this.localRunnerDirect.executeCommandDirect(runnerId, payload);
             if (direct.handled) {
-              if (direct.body.ok !== true) {
-                return { ok: false, code: String(direct.body.error ?? 'command_rejected'), message: String(direct.body.message ?? 'Local command rejected.') };
+              const localSession = { ...session, cursor: localCursor };
+              if (direct.status === 502 || direct.body.error === 'command_outcome_unknown') {
+                this.localCommandLedger.record({ runnerId, commandId: clientCmdId, hubSessionId, status: 'indeterminate' });
+                return {
+                  ok: false, code: 'COMMAND_OUTCOME_UNKNOWN',
+                  data: { ...localSession, status: 'indeterminate', local: true },
+                  message: 'Use read_session with this commandId before retrying.',
+                };
               }
-              return { ok: true, data: { ...session, status: 'accepted', accepted: true, local: true } };
+              if (direct.body.ok !== true) {
+                const code = String(direct.body.error ?? 'command_rejected');
+                this.localCommandLedger.record({ runnerId, commandId: clientCmdId, hubSessionId, status: 'rejected', code });
+                return { ok: false, code, message: String(direct.body.message ?? 'Local command rejected.') };
+              }
+              this.localCommandLedger.record({ runnerId, commandId: clientCmdId, hubSessionId, status: 'accepted' });
+              return { ok: true, data: { ...localSession, status: 'accepted', accepted: true, local: true } };
             }
           }
           const res = await this.agentHubClient.proxyJson('POST', `/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, payload);
@@ -576,9 +608,10 @@ export class CrossDeviceBridge {
         }
 
         const requestedWs = String(input.workspacePath ?? input.workspace_path ?? '').trim();
+        const normalizedRequestedWs = requestedWs ? normalizePathSlashes(requestedWs) : '';
         const validWorkspaces = target.workspaces.filter((w) => REMOTE_WORKSPACE_ID_RE.test(w));
         const resolvedWs = requestedWs && requestedWs !== '.'
-          ? validWorkspaces.find(id => id === requestedWs || target.workspaceLabels[id] === requestedWs)
+          ? validWorkspaces.find(id => id === requestedWs || target.workspaceLabels[id] === requestedWs || target.workspaceLabels[id] === normalizedRequestedWs)
           : validWorkspaces.find(id => !isEphemeralRemoteWorkspace(id, target.workspaceLabels[id])) ?? validWorkspaces[0];
         if (!resolvedWs) {
           return {
