@@ -38,26 +38,26 @@ pub struct DevicePowerTelemetry {
 pub struct DeviceCpuTelemetry {
     pub model: String,
     pub logical_cores: usize,
-    pub usage_pct: f64,
+    pub usage_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceMemoryTelemetry {
-    pub total_bytes: u64,
-    pub available_bytes: u64,
-    pub used_bytes: u64,
-    pub used_pct: f64,
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub used_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceDiskTelemetry {
     pub mount: String,
-    pub total_bytes: u64,
-    pub free_bytes: u64,
-    pub used_bytes: u64,
-    pub used_pct: f64,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub used_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,27 +201,27 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn sample_cpu_usage_pct() -> f64 {
+fn sample_cpu_usage_pct() -> Option<f64> {
     unsafe {
         let (mut idle1, mut kernel1, mut user1) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut idle1), Some(&mut kernel1), Some(&mut user1)).is_err() {
-            return 0.0;
+            return None;
         }
         thread::sleep(Duration::from_millis(180));
         let (mut idle2, mut kernel2, mut user2) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut idle2), Some(&mut kernel2), Some(&mut user2)).is_err() {
-            return 0.0;
+            return None;
         }
         let d_idle = filetime_to_u64(idle2).saturating_sub(filetime_to_u64(idle1));
         let d_kernel = filetime_to_u64(kernel2).saturating_sub(filetime_to_u64(kernel1));
         let d_user = filetime_to_u64(user2).saturating_sub(filetime_to_u64(user1));
         let total = d_kernel.saturating_add(d_user);
         if total == 0 {
-            return 0.0;
+            return None;
         }
         let busy = total.saturating_sub(d_idle);
         let pct = (busy as f64 / total as f64) * 100.0;
-        (pct.clamp(0.0, 100.0) * 10.0).round() / 10.0
+        Some((pct.clamp(0.0, 100.0) * 10.0).round() / 10.0)
     }
 }
 
@@ -233,10 +233,10 @@ fn sample_memory() -> DeviceMemoryTelemetry {
         };
         if GlobalMemoryStatusEx(&mut mem).is_err() || mem.ullTotalPhys == 0 {
             return DeviceMemoryTelemetry {
-                total_bytes: 0,
-                available_bytes: 0,
-                used_bytes: 0,
-                used_pct: 0.0,
+                total_bytes: None,
+                available_bytes: None,
+                used_bytes: None,
+                used_pct: None,
             };
         }
         let total = mem.ullTotalPhys;
@@ -244,10 +244,10 @@ fn sample_memory() -> DeviceMemoryTelemetry {
         let used = total.saturating_sub(avail);
         let used_pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
         DeviceMemoryTelemetry {
-            total_bytes: total,
-            available_bytes: avail,
-            used_bytes: used,
-            used_pct,
+            total_bytes: Some(total),
+            available_bytes: Some(avail),
+            used_bytes: Some(used),
+            used_pct: Some(used_pct),
         }
     }
 }
@@ -278,10 +278,10 @@ fn sample_disk() -> DeviceDiskTelemetry {
         {
             return DeviceDiskTelemetry {
                 mount,
-                total_bytes: 0,
-                free_bytes: 0,
-                used_bytes: 0,
-                used_pct: 0.0,
+                total_bytes: None,
+                free_bytes: None,
+                used_bytes: None,
+                used_pct: None,
             };
         }
         let free = free_avail.min(total);
@@ -289,10 +289,10 @@ fn sample_disk() -> DeviceDiskTelemetry {
         let used_pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
         DeviceDiskTelemetry {
             mount,
-            total_bytes: total,
-            free_bytes: free,
-            used_bytes: used,
-            used_pct,
+            total_bytes: Some(total),
+            free_bytes: Some(free),
+            used_bytes: Some(used),
+            used_pct: Some(used_pct),
         }
     }
 }
@@ -550,9 +550,42 @@ mod tests {
         assert_eq!(snap.os_name, "Windows");
         assert!(!snap.hostname.is_empty());
         assert!(snap.cpu.logical_cores >= 1);
-        assert!(snap.cpu.usage_pct >= 0.0 && snap.cpu.usage_pct <= 100.0);
-        assert!(snap.memory.total_bytes > 0);
-        assert!(snap.disk.total_bytes > 0);
+        if let Some(pct) = snap.cpu.usage_pct {
+            assert!((0.0..=100.0).contains(&pct));
+        }
+        assert!(snap.memory.total_bytes.is_some_and(|v| v > 0));
+        assert!(snap.disk.total_bytes.is_some_and(|v| v > 0));
+    }
+
+    #[test]
+    fn nullable_metrics_serialize_as_json_null() {
+        let cpu = DeviceCpuTelemetry {
+            model: "Test CPU".to_string(),
+            logical_cores: 4,
+            usage_pct: None,
+        };
+        let mem = DeviceMemoryTelemetry {
+            total_bytes: None,
+            available_bytes: None,
+            used_bytes: None,
+            used_pct: None,
+        };
+        let disk = DeviceDiskTelemetry {
+            mount: "C:\\".to_string(),
+            total_bytes: None,
+            free_bytes: None,
+            used_bytes: None,
+            used_pct: None,
+        };
+        let cpu_json: serde_json::Value = serde_json::to_value(&cpu).unwrap();
+        let mem_json: serde_json::Value = serde_json::to_value(&mem).unwrap();
+        let disk_json: serde_json::Value = serde_json::to_value(&disk).unwrap();
+        assert!(cpu_json.get("usagePct").is_some_and(|v| v.is_null()));
+        assert!(mem_json.get("totalBytes").is_some_and(|v| v.is_null()));
+        assert!(mem_json.get("usedPct").is_some_and(|v| v.is_null()));
+        assert!(disk_json.get("totalBytes").is_some_and(|v| v.is_null()));
+        assert!(disk_json.get("freeBytes").is_some_and(|v| v.is_null()));
+        assert!(disk_json.get("usedPct").is_some_and(|v| v.is_null()));
     }
 
     #[test]

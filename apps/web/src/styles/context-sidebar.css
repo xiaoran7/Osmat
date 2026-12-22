@@ -465,6 +465,28 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
 .ctx-host-bar-fill.tone-ok { background: var(--remote-green); }
 .ctx-host-bar-fill.tone-warn { background: var(--warn-ink, var(--remote-amber)); }
 .ctx-host-bar-fill.tone-danger { background: var(--remote-red); }
+.ctx-host-bar-fill.tone-unknown { background: transparent; }
+
+.ctx-host-freshness {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  font-size: 11px; color: var(--remote-secondary); min-height: 20px;
+}
+.ctx-host-source {
+  font-weight: 500; color: var(--remote-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px;
+}
+.ctx-host-freshness-meta {
+  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+}
+.ctx-host-fresh-pill {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+  border: 0; font: inherit; font-size: 10.5px; font-weight: 500;
+  background: var(--well-bg, var(--cds-surface-0)); color: var(--remote-secondary);
+}
+.ctx-host-fresh-pill.is-stale {
+  background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600; cursor: pointer;
+}
+.ctx-host-fresh-pill.is-stale:disabled { opacity: 0.6; cursor: default; }
 
 .ctx-host-skeleton { display: flex; flex-direction: column; gap: 7px; }
 .ctx-host-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding-top: 2px; }

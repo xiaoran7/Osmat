@@ -12,7 +12,9 @@ import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import {
   fetchLocalDesktopSystemStatus,
   fetchRemoteRunnerSystemStatus,
+  formatSampledAtLabel,
   formatStorageBytes,
+  getTelemetryFreshness,
 } from '../lib/remoteDesktopClient';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -36,9 +38,18 @@ export interface ContextHostTelemetryCardProps {
   onOpenAgentHubRunner?: () => void;
   onBeforeNavigate?: () => void;
   variant?: 'compact' | 'spacious';
+  initialSnapshot?: DeviceSystemSnapshot | null;
+  nowMs?: number;
 }
 
-function meterTone(pct: number): 'ok' | 'warn' | 'danger' {
+function toNullablePct(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(100, Math.round(value)))
+    : null;
+}
+
+function meterTone(pct: number | null): 'ok' | 'warn' | 'danger' | 'unknown' {
+  if (pct === null) return 'unknown';
   if (pct >= 90) return 'danger';
   if (pct >= 75) return 'warn';
   return 'ok';
@@ -148,6 +159,8 @@ export function ContextHostTelemetryCard({
   onOpenAgentHubRunner,
   onBeforeNavigate,
   variant = 'compact',
+  initialSnapshot = null,
+  nowMs,
 }: ContextHostTelemetryCardProps) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
@@ -199,16 +212,27 @@ export function ContextHostTelemetryCard({
   }, [activeRunnerId]);
 
   const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
-  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(initialSnapshot);
   const [errorMsg, setErrorMsg] = useState('');
   const [localRunnerOnline, setLocalRunnerOnline] = useState<boolean | null>(null);
+  const [clockMs, setClockMs] = useState<number>(() => nowMs ?? Date.now());
 
   useEffect(() => {
     return () => {
       seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!snapshot || nowMs !== undefined) return;
+    setClockMs(Date.now());
+    const timer = window.setInterval(() => setClockMs(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, [snapshot, nowMs]);
 
   useEffect(() => {
     if (!canQueryLocalHost) return;
@@ -243,20 +267,26 @@ export function ContextHostTelemetryCard({
   const loadSnapshot = useCallback(
     async (force: boolean) => {
       if (!effectiveTarget) {
+        abortRef.current?.abort();
+        abortRef.current = null;
         setSnapshot(null);
         setErrorMsg('');
         return;
       }
       const seq = ++seqRef.current;
-      const isStale = () => seqRef.current !== seq;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStale = () => seqRef.current !== seq || controller.signal.aborted;
       setLoading(true);
       setErrorMsg('');
       try {
         if (effectiveTarget.isLocalHost) {
-          const res = await fetchLocalDesktopSystemStatus(force);
+          const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (isStale()) return;
           if (res.ok && res.snapshot) {
             setSnapshot(res.snapshot);
+            setClockMs(Date.now());
             if (res.snapshot.hostname?.trim()) {
               setLocalHostname(res.snapshot.hostname.trim());
             }
@@ -267,14 +297,15 @@ export function ContextHostTelemetryCard({
           return;
         }
         if (effectiveTarget.runnerId) {
-          const res = await fetchRemoteRunnerSystemStatus(effectiveTarget.runnerId, force);
+          const res = await fetchRemoteRunnerSystemStatus(effectiveTarget.runnerId, force, controller.signal);
           if (isStale()) return;
           if (res.ok && res.snapshot) {
             setSnapshot(res.snapshot);
+            setClockMs(Date.now());
             return;
           }
           if (canQueryLocalHost) {
-            const localProbe = await fetchLocalDesktopSystemStatus(force);
+            const localProbe = await fetchLocalDesktopSystemStatus(force, controller.signal);
             if (isStale()) return;
             if (localProbe.ok && localProbe.snapshot?.hostname?.trim()) {
               setLocalHostname(localProbe.snapshot.hostname.trim());
@@ -285,6 +316,7 @@ export function ContextHostTelemetryCard({
               localProbe.snapshot.hostname.toLowerCase() === effectiveTarget.deviceName.trim().toLowerCase()
             ) {
               setSnapshot(localProbe.snapshot);
+              setClockMs(Date.now());
               return;
             }
           }
@@ -292,6 +324,7 @@ export function ContextHostTelemetryCard({
           setErrorMsg(res.error || (isEn ? 'Telemetry unavailable on this runner' : '该工作站暂未上报实时硬件状态'));
         }
       } finally {
+        if (abortRef.current === controller) abortRef.current = null;
         if (!isStale()) setLoading(false);
       }
     },
@@ -337,9 +370,12 @@ export function ContextHostTelemetryCard({
       : (effectiveTarget?.deviceName ?? (isEn ? 'Workstation' : '电脑工作站'));
   const powerLabel = formatCompactPower(snapshot, isEn);
   const activityLabel = formatCompactActivity(snapshot, Boolean(effectiveTarget?.online), isEn);
-  const cpuPct = Math.max(0, Math.min(100, Math.round(snapshot?.cpu.usagePct ?? 0)));
-  const memPct = Math.max(0, Math.min(100, Math.round(snapshot?.memory.usedPct ?? 0)));
-  const diskPct = Math.max(0, Math.min(100, Math.round(snapshot?.disk.usedPct ?? 0)));
+  const cpuPct = toNullablePct(snapshot?.cpu.usagePct);
+  const memPct = toNullablePct(snapshot?.memory.usedPct);
+  const diskPct = toNullablePct(snapshot?.disk.usedPct);
+  const freshness = snapshot ? getTelemetryFreshness(snapshot, nowMs ?? clockMs) : null;
+  const sampledAtText = snapshot ? formatSampledAtLabel(snapshot.sampledAt) : '--';
+  const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const sectionHeading =
     isViewingSelfLocalPc && targets.length <= 1
       ? (isEn ? 'This PC' : '本机电脑状态')
@@ -444,10 +480,15 @@ export function ContextHostTelemetryCard({
                 <div className="ctx-host-meter-row">
                   <div className="ctx-host-meter-head">
                     <span className="ctx-host-meter-label"><IconCpu size={12} /><span>CPU</span></span>
-                    <span className="ctx-host-meter-val tabular">{cpuPct}%</span>
+                    <span className="ctx-host-meter-val tabular">
+                      {cpuPct !== null ? `${cpuPct}%` : unavailableText}
+                    </span>
                   </div>
                   <div className="ctx-host-bar">
-                    <div className={`ctx-host-bar-fill tone-${meterTone(cpuPct)}`} style={{ transform: `scaleX(${Number.isFinite(cpuPct) && cpuPct > 0 ? Math.max(0.02, Math.min(1, cpuPct / 100)) : 0})` }} />
+                    <div
+                      className={`ctx-host-bar-fill tone-${meterTone(cpuPct)}`}
+                      style={{ transform: `scaleX(${cpuPct !== null && cpuPct > 0 ? Math.max(0.02, Math.min(1, cpuPct / 100)) : 0})` }}
+                    />
                   </div>
                 </div>
 
@@ -455,11 +496,16 @@ export function ContextHostTelemetryCard({
                   <div className="ctx-host-meter-head">
                     <span className="ctx-host-meter-label"><IconMemory size={12} /><span>{isEn ? 'RAM' : '内存'}</span></span>
                     <span className="ctx-host-meter-val tabular">
-                      {formatStorageBytes(snapshot.memory.usedBytes)} / {formatStorageBytes(snapshot.memory.totalBytes)} ({memPct}%)
+                      {snapshot.memory.totalBytes !== null
+                        ? `${formatStorageBytes(snapshot.memory.usedBytes)} / ${formatStorageBytes(snapshot.memory.totalBytes)}${memPct !== null ? ` (${memPct}%)` : ''}`
+                        : unavailableText}
                     </span>
                   </div>
                   <div className="ctx-host-bar">
-                    <div className={`ctx-host-bar-fill tone-${meterTone(memPct)}`} style={{ transform: `scaleX(${Number.isFinite(memPct) && memPct > 0 ? Math.max(0.02, Math.min(1, memPct / 100)) : 0})` }} />
+                    <div
+                      className={`ctx-host-bar-fill tone-${meterTone(memPct)}`}
+                      style={{ transform: `scaleX(${memPct !== null && memPct > 0 ? Math.max(0.02, Math.min(1, memPct / 100)) : 0})` }}
+                    />
                   </div>
                 </div>
 
@@ -470,15 +516,45 @@ export function ContextHostTelemetryCard({
                       <span>{isEn ? 'Disk' : '磁盘'}{snapshot.disk.mount ? ` ${snapshot.disk.mount}` : ''}</span>
                     </span>
                     <span className="ctx-host-meter-val tabular">
-                      {isEn
-                        ? `${formatStorageBytes(snapshot.disk.freeBytes)} free`
-                        : `余 ${formatStorageBytes(snapshot.disk.freeBytes)}`} ({diskPct}%)
+                      {snapshot.disk.totalBytes !== null
+                        ? `${isEn ? `${formatStorageBytes(snapshot.disk.freeBytes)} free` : `余 ${formatStorageBytes(snapshot.disk.freeBytes)}`}${diskPct !== null ? ` (${diskPct}%)` : ''}`
+                        : unavailableText}
                     </span>
                   </div>
                   <div className="ctx-host-bar">
-                    <div className={`ctx-host-bar-fill tone-${meterTone(diskPct)}`} style={{ transform: `scaleX(${Number.isFinite(diskPct) && diskPct > 0 ? Math.max(0.02, Math.min(1, diskPct / 100)) : 0})` }} />
+                    <div
+                      className={`ctx-host-bar-fill tone-${meterTone(diskPct)}`}
+                      style={{ transform: `scaleX(${diskPct !== null && diskPct > 0 ? Math.max(0.02, Math.min(1, diskPct / 100)) : 0})` }}
+                    />
                   </div>
                 </div>
+              </div>
+
+              <div className="ctx-host-freshness" role="status">
+                <span className="ctx-host-source mono">{snapshot.source}</span>
+                <span className="ctx-host-freshness-meta">
+                  <time
+                    className="tabular"
+                    dateTime={snapshot.sampledAt || undefined}
+                    title={snapshot.sampledAt || undefined}
+                  >
+                    {sampledAtText}
+                  </time>
+                  {freshness?.cached ? (
+                    <span className="ctx-host-fresh-pill">{isEn ? 'Cached' : '缓存'}</span>
+                  ) : null}
+                  {freshness?.isStale ? (
+                    <button
+                      type="button"
+                      className="ctx-host-fresh-pill is-stale"
+                      disabled={loading}
+                      onClick={() => void loadSnapshot(true)}
+                      title={isEn ? 'Snapshot stale — click to refresh' : '采样已过期，点击立即刷新'}
+                    >
+                      {isEn ? 'Stale' : '已过期'}
+                    </button>
+                  ) : null}
+                </span>
               </div>
             </>
           ) : loading ? (

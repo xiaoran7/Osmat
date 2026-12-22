@@ -11,7 +11,9 @@ import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import {
   fetchLocalDesktopSystemStatus,
   fetchRemoteRunnerSystemStatus,
+  formatSampledAtLabel,
   formatStorageBytes,
+  getTelemetryFreshness,
 } from '../lib/remoteDesktopClient';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import {
@@ -34,6 +36,14 @@ export interface DeviceDetailSheetProps {
   onClose: () => void;
   onViewTasks: (target: ActiveDeviceDetailTarget) => void;
   onToast: (msg: string) => void;
+  initialSnapshot?: DeviceSystemSnapshot | null;
+  nowMs?: number;
+}
+
+function toNullablePct(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(100, Math.round(value)))
+    : null;
 }
 
 function formatActivityLabel(snap: DeviceSystemSnapshot | null, online: boolean, isEn: boolean): string {
@@ -71,33 +81,50 @@ export function DeviceDetailSheet({
   onClose,
   onViewTasks,
   onToast,
+  initialSnapshot = null,
+  nowMs,
 }: DeviceDetailSheetProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
-  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(initialSnapshot);
   const [errorMsg, setErrorMsg] = useState('');
+  const [clockMs, setClockMs] = useState<number>(() => nowMs ?? Date.now());
 
   useEffect(() => {
     return () => {
       loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!target || !snapshot || nowMs !== undefined) return;
+    setClockMs(Date.now());
+    const timer = window.setInterval(() => setClockMs(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, [target, snapshot, nowMs]);
 
   const loadTelemetry = useCallback(
     async (force: boolean) => {
       if (!target) return;
       const reqSeq = ++loadSeqRef.current;
-      const isStale = () => loadSeqRef.current !== reqSeq;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStale = () => loadSeqRef.current !== reqSeq || controller.signal.aborted;
       setLoading(true);
       setErrorMsg('');
       try {
         if (target.isLocalHost) {
-          const localRes = await fetchLocalDesktopSystemStatus(force);
+          const localRes = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (isStale()) return;
           if (localRes.ok && localRes.snapshot) {
             setSnapshot(localRes.snapshot);
+            setClockMs(Date.now());
           } else {
             setSnapshot(null);
             setErrorMsg(localRes.error || (isEn ? 'Unable to read local host status' : '无法读取本机状态'));
@@ -105,17 +132,18 @@ export function DeviceDetailSheet({
           return;
         }
         if (target.runnerId) {
-          const remoteRes = await fetchRemoteRunnerSystemStatus(target.runnerId, force);
+          const remoteRes = await fetchRemoteRunnerSystemStatus(target.runnerId, force, controller.signal);
           if (isStale()) return;
           if (remoteRes.ok && remoteRes.snapshot) {
             setSnapshot(remoteRes.snapshot);
+            setClockMs(Date.now());
             return;
           }
           const isAndroidWebView =
             typeof window !== 'undefined' &&
             Boolean((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge);
           if (!isAndroidWebView) {
-            const localProbe = await fetchLocalDesktopSystemStatus(force);
+            const localProbe = await fetchLocalDesktopSystemStatus(force, controller.signal);
             if (isStale()) return;
             if (
               localProbe.ok &&
@@ -123,6 +151,7 @@ export function DeviceDetailSheet({
               localProbe.snapshot.hostname.toLowerCase() === target.deviceName.trim().toLowerCase()
             ) {
               setSnapshot(localProbe.snapshot);
+              setClockMs(Date.now());
               return;
             }
           }
@@ -130,6 +159,7 @@ export function DeviceDetailSheet({
           setErrorMsg(remoteRes.error || (isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态'));
         }
       } finally {
+        if (abortRef.current === controller) abortRef.current = null;
         if (!isStale()) setLoading(false);
       }
     },
@@ -140,7 +170,7 @@ export function DeviceDetailSheet({
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (target) {
-      setSnapshot(null);
+      setSnapshot(initialSnapshot);
       setErrorMsg('');
       if (!dialog.open) {
         if (typeof dialog.showModal === 'function') {
@@ -152,9 +182,11 @@ export function DeviceDetailSheet({
       void loadTelemetry(false);
     } else {
       loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
       if (dialog.open) dialog.close();
     }
-  }, [target, loadTelemetry]);
+  }, [target, loadTelemetry, initialSnapshot]);
 
   useEffect(() => {
     if (!target) return;
@@ -210,9 +242,12 @@ export function DeviceDetailSheet({
     ? `${snapshot.osName}${snapshot.osVersion ? ` · ${snapshot.osVersion}` : ''}`
     : (target.isLocalHost ? (isEn ? 'Local Workstation' : '本机工作站') : (isEn ? 'AgentHub Workstation' : 'AgentHub 远端工作站'));
 
-  const cpuPct = Math.round(snapshot?.cpu.usagePct ?? 0);
-  const memPct = Math.round(snapshot?.memory.usedPct ?? 0);
-  const diskPct = Math.round(snapshot?.disk.usedPct ?? 0);
+  const cpuPct = toNullablePct(snapshot?.cpu.usagePct);
+  const memPct = toNullablePct(snapshot?.memory.usedPct);
+  const diskPct = toNullablePct(snapshot?.disk.usedPct);
+  const freshness = snapshot ? getTelemetryFreshness(snapshot, nowMs ?? clockMs) : null;
+  const sampledAtText = snapshot ? formatSampledAtLabel(snapshot.sampledAt) : '--';
+  const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const canLaunchRemote = Boolean(target.runnerId && target.online);
 
   const handleOpenRemoteDesktop = () => {
@@ -306,6 +341,26 @@ export function DeviceDetailSheet({
               </button>
             </div>
 
+            {snapshot ? (
+              <div className="dev-telemetry-freshness" role="status">
+                <span className="dev-telemetry-source mono">{snapshot.source}</span>
+                <span className="dev-telemetry-dot" aria-hidden="true">·</span>
+                <time
+                  className="dev-telemetry-time tabular"
+                  dateTime={snapshot.sampledAt || undefined}
+                  title={snapshot.sampledAt || undefined}
+                >
+                  {isEn ? `Sampled ${sampledAtText}` : `采样 ${sampledAtText}`}
+                </time>
+                {freshness?.cached ? (
+                  <span className="dev-telemetry-pill">{isEn ? 'Cached' : '缓存'}</span>
+                ) : null}
+                {freshness?.isStale ? (
+                  <span className="dev-telemetry-pill is-stale">{isEn ? 'Stale' : '已过期'}</span>
+                ) : null}
+              </div>
+            ) : null}
+
             {loading && !snapshot ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} aria-busy="true">
                 <div className="osmat-skeleton-card" style={{ height: 112 }} />
@@ -325,16 +380,20 @@ export function DeviceDetailSheet({
                       </span>
                       <div className="dev-metric-model" title={snapshot.cpu.model}>{snapshot.cpu.model}</div>
                     </div>
-                    <div className="dev-metric-big">{cpuPct}%</div>
+                    <div className="dev-metric-big">{cpuPct !== null ? `${cpuPct}%` : '--'}</div>
                   </div>
                   <progress
-                    className={`dev-meter${cpuPct >= 80 ? ' is-warn' : cpuPct >= 60 ? ' is-high' : ''}`}
+                    className={`dev-meter${cpuPct === null ? ' is-unknown' : cpuPct >= 80 ? ' is-warn' : cpuPct >= 60 ? ' is-high' : ''}`}
                     max={100}
-                    value={cpuPct}
+                    value={cpuPct ?? 0}
                     aria-label={isEn ? 'CPU usage percentage' : 'CPU 使用率'}
+                    aria-valuetext={cpuPct !== null ? `${cpuPct}%` : unavailableText}
                   />
                   <div className="dev-metric-foot">
-                    <span>{snapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}</span>
+                    <span>
+                      {snapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}
+                      {cpuPct === null ? ` · ${unavailableText}` : ''}
+                    </span>
                     <span className="dev-task-pill">
                       <span className="dev-task-pill-dot" />
                       <span>
@@ -352,17 +411,24 @@ export function DeviceDetailSheet({
                     </span>
                     <div>
                       <span className="dev-metric-big">{formatStorageBytes(snapshot.memory.availableBytes)}</span>
-                      <span className="dev-metric-big-unit">{isEn ? 'free' : '可用'}</span>
+                      {snapshot.memory.availableBytes !== null ? (
+                        <span className="dev-metric-big-unit">{isEn ? 'free' : '可用'}</span>
+                      ) : (
+                        <span className="dev-metric-big-unit">{unavailableText}</span>
+                      )}
                     </div>
                     <progress
-                      className={`dev-meter${memPct >= 85 ? ' is-warn' : ''}`}
+                      className={`dev-meter${memPct === null ? ' is-unknown' : memPct >= 85 ? ' is-warn' : ''}`}
                       max={100}
-                      value={memPct}
+                      value={memPct ?? 0}
                       aria-label={isEn ? 'Memory usage percentage' : '内存占用率'}
+                      aria-valuetext={memPct !== null ? `${memPct}%` : unavailableText}
                     />
                     <div className="dev-metric-foot">
                       <span>
-                        {isEn ? 'Total' : '共'} {formatStorageBytes(snapshot.memory.totalBytes)} · {isEn ? 'Used' : '已用'} {memPct}%
+                        {snapshot.memory.totalBytes !== null
+                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(snapshot.memory.totalBytes)} · ${isEn ? 'Used' : '已用'} ${memPct !== null ? `${memPct}%` : '--'}`
+                          : (isEn ? 'Memory probe unavailable' : '内存指标暂不可用')}
                       </span>
                     </div>
                   </article>
@@ -374,17 +440,24 @@ export function DeviceDetailSheet({
                     </span>
                     <div>
                       <span className="dev-metric-big">{formatStorageBytes(snapshot.disk.freeBytes)}</span>
-                      <span className="dev-metric-big-unit">{isEn ? 'left' : '剩余'}</span>
+                      {snapshot.disk.freeBytes !== null ? (
+                        <span className="dev-metric-big-unit">{isEn ? 'left' : '剩余'}</span>
+                      ) : (
+                        <span className="dev-metric-big-unit">{unavailableText}</span>
+                      )}
                     </div>
                     <progress
-                      className={`dev-meter${diskPct >= 88 ? ' is-warn' : ''}`}
+                      className={`dev-meter${diskPct === null ? ' is-unknown' : diskPct >= 88 ? ' is-warn' : ''}`}
                       max={100}
-                      value={diskPct}
+                      value={diskPct ?? 0}
                       aria-label={isEn ? 'Disk usage percentage' : '磁盘占用率'}
+                      aria-valuetext={diskPct !== null ? `${diskPct}%` : unavailableText}
                     />
                     <div className="dev-metric-foot">
                       <span>
-                        {isEn ? 'Total' : '共'} {formatStorageBytes(snapshot.disk.totalBytes)} · {isEn ? 'Used' : '已用'} {diskPct}%
+                        {snapshot.disk.totalBytes !== null
+                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(snapshot.disk.totalBytes)} · ${isEn ? 'Used' : '已用'} ${diskPct !== null ? `${diskPct}%` : '--'}`
+                          : (isEn ? 'Disk probe unavailable' : '磁盘指标暂不可用')}
                       </span>
                     </div>
                   </article>

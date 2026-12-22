@@ -12,6 +12,13 @@ import {
   probeOpenUuConfigMetadata,
   type OsmatServerHandle,
 } from '../src/index.js';
+import { DesktopNativeBridge } from '../src/desktop-bridge.js';
+import {
+  DEFAULT_TELEMETRY_STALE_AFTER_MS,
+  DesktopSystemTelemetryService,
+  sampleNodeCpuUsagePct,
+  sampleNodeDisk,
+} from '../src/desktop-system-telemetry.js';
 
 describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery', () => {
   const servers: OsmatServerHandle[] = [];
@@ -105,5 +112,94 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     const res = await fetch(`${url}/sample.wasm`);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('application/wasm');
+  });
+
+  it('returns null instead of 0 on zero CPU tick delta, statfsSync failure, or zero total memory/disk', async () => {
+    const frozenCpu = [{ model: 'Frozen CPU', speed: 3000, times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 } }];
+    const cpuPct = await sampleNodeCpuUsagePct(5, () => frozenCpu);
+    expect(cpuPct).toBeNull();
+
+    const failedDisk = sampleNodeDisk(() => {
+      throw new Error('EACCES');
+    });
+    expect(failedDisk.totalBytes).toBeNull();
+    expect(failedDisk.freeBytes).toBeNull();
+    expect(failedDisk.usedBytes).toBeNull();
+    expect(failedDisk.usedPct).toBeNull();
+
+    const zeroTotalDisk = sampleNodeDisk(
+      () => ({ type: 0, bsize: 4096, blocks: 0, bfree: 0, bavail: 0, files: 0, ffree: 0 }),
+    );
+    expect(zeroTotalDisk.totalBytes).toBeNull();
+    expect(zeroTotalDisk.usedPct).toBeNull();
+
+    const svc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.5',
+      probes: {
+        cpus: () => frozenCpu,
+        totalmem: () => 0,
+        freemem: () => 0,
+        statfsSync: () => {
+          throw new Error('EIO');
+        },
+      },
+    });
+    const fresh = await svc.getSnapshot(true);
+    expect(fresh.cpu.usagePct).toBeNull();
+    expect(fresh.memory).toEqual({ totalBytes: null, availableBytes: null, usedBytes: null, usedPct: null });
+    expect(fresh.disk.totalBytes).toBeNull();
+    expect(fresh.disk.freeBytes).toBeNull();
+    expect(fresh.cached).toBe(false);
+    expect(fresh.staleAfterMs).toBe(DEFAULT_TELEMETRY_STALE_AFTER_MS);
+
+    const cached = await svc.getSnapshot(false);
+    expect(cached.cached).toBe(true);
+    expect(cached.sampledAt).toBe(fresh.sampledAt);
+    expect(cached.staleAfterMs).toBe(DEFAULT_TELEMETRY_STALE_AFTER_MS);
+  });
+
+  it('DesktopNativeBridge.systemStatus parses nullable metrics without clamping to 0 and preserves valid sampledAt', async () => {
+    const dir = makeDir('osmat-driver-bin-');
+    const fakeBin = join(dir, 'osmat-win-driver.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    const driverSampledAt = '2026-12-22T09:12:34Z';
+    const bridge = new DesktopNativeBridge({
+      driverBinPath: fakeBin,
+      runnerOverride: async () => ({
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          source: 'osmat-win-driver',
+          hostname: 'WIN-WORKSTATION',
+          osName: 'Windows',
+          osVersion: '10.0.26100',
+          arch: 'x86_64',
+          activityState: 'active',
+          idleSeconds: 12,
+          power: { source: 'ac', batteryPct: null, charging: null },
+          cpu: { model: 'Ryzen 9', logicalCores: 16, usagePct: null },
+          memory: { totalBytes: 34359738368, availableBytes: 17179869184, usedBytes: 17179869184, usedPct: 50 },
+          disk: { mount: 'C:\\', totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null },
+          version: { component: 'osmat-desktop', currentVersion: '2.10.5' },
+          remoteDesktop: { openuu: { installed: false, running: false, serviceInstalled: false }, sunshineDetected: false, rdpEnabled: false },
+          sampledAt: driverSampledAt,
+        }),
+      }),
+    });
+
+    const snap = await bridge.systemStatus();
+    expect(snap).not.toBeNull();
+    expect(snap?.sampledAt).toBe(driverSampledAt);
+    expect(snap?.cpu.usagePct).toBeNull();
+    expect(snap?.memory.totalBytes).toBe(34359738368);
+    expect(snap?.memory.usedPct).toBe(50);
+    expect(snap?.disk).toEqual({
+      mount: 'C:\\',
+      totalBytes: null,
+      freeBytes: null,
+      usedBytes: null,
+      usedPct: null,
+    });
   });
 });

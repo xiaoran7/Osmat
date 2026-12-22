@@ -275,21 +275,220 @@ export async function writeRunnerDesktopClipboard(
   return { ok: true, status: res.status, data: { written: Boolean(res.data?.written ?? true) } };
 }
 
-export async function fetchLocalDesktopSystemStatus(force = false): Promise<FetchDeviceTelemetryResult> {
+export const DEFAULT_TELEMETRY_STALE_AFTER_MS = 30_000;
+
+export interface TelemetryFreshness {
+  sampledAtMs: number | null;
+  ageMs: number | null;
+  staleAfterMs: number;
+  isStale: boolean;
+  cached: boolean;
+}
+
+function asObj(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function optFinite(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function optNonNeg(value: unknown): number | null {
+  const n = optFinite(value);
+  return n !== null && n >= 0 ? n : null;
+}
+
+function optPct(value: unknown): number | null {
+  const n = optFinite(value);
+  return n !== null && n >= 0 ? Math.min(100, n) : null;
+}
+
+function round1Pct(used: number, total: number): number {
+  return Math.round(Math.max(0, Math.min(100, (used / total) * 100)) * 10) / 10;
+}
+
+function normalizeSource(
+  raw: unknown,
+  fallback: DeviceSystemSnapshot['source'],
+): DeviceSystemSnapshot['source'] {
+  if (raw === 'osmat-win-driver' || raw === 'osmat-node' || raw === 'agenthub-runner') {
+    return raw;
+  }
+  return fallback;
+}
+
+export function normalizeDeviceSystemSnapshot(
+  raw: unknown,
+  defaultSource: DeviceSystemSnapshot['source'] = 'agenthub-runner',
+): DeviceSystemSnapshot | null {
+  const root = asObj(raw);
+  if (!root || root.ok === false) return null;
+  const cpuRaw = asObj(root.cpu);
+  if (!cpuRaw) return null;
+  const memRaw = asObj(root.memory) ?? {};
+  const diskRaw = asObj(root.disk) ?? {};
+  const powerRaw = asObj(root.power) ?? {};
+  const versionRaw = asObj(root.version) ?? {};
+
+  const memTotal = optNonNeg(memRaw.totalBytes ?? memRaw.total_bytes);
+  const hasMem = memTotal !== null && memTotal > 0;
+  const memAvailRaw = hasMem ? optNonNeg(memRaw.availableBytes ?? memRaw.available_bytes) : null;
+  const memAvail = hasMem && memAvailRaw !== null ? Math.min(memAvailRaw, memTotal) : null;
+  const memUsedRaw = hasMem ? optNonNeg(memRaw.usedBytes ?? memRaw.used_bytes) : null;
+  const memUsed = hasMem
+    ? (memUsedRaw !== null ? Math.min(memUsedRaw, memTotal) : memAvail !== null ? Math.max(0, memTotal - memAvail) : null)
+    : null;
+  const memPctRaw = hasMem ? optPct(memRaw.usedPct ?? memRaw.used_pct) : null;
+  const memPct = hasMem ? (memPctRaw ?? (memUsed !== null ? round1Pct(memUsed, memTotal) : null)) : null;
+
+  const diskTotal = optNonNeg(diskRaw.totalBytes ?? diskRaw.total_bytes);
+  const hasDisk = diskTotal !== null && diskTotal > 0;
+  const diskFreeRaw = hasDisk ? optNonNeg(diskRaw.freeBytes ?? diskRaw.free_bytes) : null;
+  const diskFree = hasDisk && diskFreeRaw !== null ? Math.min(diskFreeRaw, diskTotal) : null;
+  const diskUsedRaw = hasDisk ? optNonNeg(diskRaw.usedBytes ?? diskRaw.used_bytes) : null;
+  const diskUsed = hasDisk
+    ? (diskUsedRaw !== null ? Math.min(diskUsedRaw, diskTotal) : diskFree !== null ? Math.max(0, diskTotal - diskFree) : null)
+    : null;
+  const diskPctRaw = hasDisk ? optPct(diskRaw.usedPct ?? diskRaw.used_pct) : null;
+  const diskPct = hasDisk ? (diskPctRaw ?? (diskUsed !== null ? round1Pct(diskUsed, diskTotal) : null)) : null;
+
+  const rawSampledAt = typeof root.sampledAt === 'string'
+    ? root.sampledAt.trim()
+    : typeof root.sampled_at === 'string'
+      ? root.sampled_at.trim()
+      : '';
+  const sampledAt = rawSampledAt && Number.isFinite(Date.parse(rawSampledAt)) ? rawSampledAt : '';
+  const staleAfterMs = optNonNeg(root.staleAfterMs ?? root.stale_after_ms);
+  const cached = typeof root.cached === 'boolean' ? root.cached : undefined;
+
+  const logicalCoresRaw = optFinite(cpuRaw.logicalCores ?? cpuRaw.logical_cores);
+  const physicalCoresRaw = optFinite(cpuRaw.physicalCores ?? cpuRaw.physical_cores);
+  const versionComp =
+    versionRaw.component === 'agenthub-runner' ||
+    versionRaw.component === 'osmat-server' ||
+    versionRaw.component === 'osmat-desktop'
+      ? versionRaw.component
+      : defaultSource === 'agenthub-runner'
+        ? 'agenthub-runner'
+        : 'osmat-server';
+
+  return {
+    ok: true,
+    source: normalizeSource(root.source, defaultSource),
+    hostname: typeof root.hostname === 'string' ? root.hostname : '',
+    osName: typeof root.osName === 'string' ? root.osName : (typeof root.os_name === 'string' ? root.os_name : ''),
+    osVersion: typeof root.osVersion === 'string' ? root.osVersion : (typeof root.os_version === 'string' ? root.os_version : ''),
+    arch: typeof root.arch === 'string' ? root.arch : '',
+    activityState:
+      root.activityState === 'active' || root.activityState === 'idle'
+        ? root.activityState
+        : root.activity_state === 'active' || root.activity_state === 'idle'
+          ? root.activity_state
+          : 'unknown',
+    idleSeconds: optNonNeg(root.idleSeconds ?? root.idle_seconds),
+    power: {
+      source: powerRaw.source === 'ac' || powerRaw.source === 'battery' ? powerRaw.source : 'unknown',
+      batteryPct: optPct(powerRaw.batteryPct ?? powerRaw.battery_pct),
+      charging: typeof powerRaw.charging === 'boolean' ? powerRaw.charging : null,
+    },
+    cpu: {
+      model: typeof cpuRaw.model === 'string' ? cpuRaw.model : '',
+      logicalCores: logicalCoresRaw !== null && logicalCoresRaw >= 1 ? Math.round(logicalCoresRaw) : 1,
+      ...(physicalCoresRaw !== null && physicalCoresRaw >= 1 ? { physicalCores: Math.round(physicalCoresRaw) } : {}),
+      usagePct: optPct(cpuRaw.usagePct ?? cpuRaw.usage_pct),
+    },
+    memory: {
+      totalBytes: hasMem ? memTotal : null,
+      availableBytes: memAvail,
+      usedBytes: memUsed,
+      usedPct: memPct,
+    },
+    disk: {
+      mount: typeof diskRaw.mount === 'string' ? diskRaw.mount : '',
+      totalBytes: hasDisk ? diskTotal : null,
+      freeBytes: diskFree,
+      usedBytes: diskUsed,
+      usedPct: diskPct,
+    },
+    version: {
+      component: versionComp,
+      currentVersion:
+        typeof versionRaw.currentVersion === 'string'
+          ? versionRaw.currentVersion
+          : typeof versionRaw.current_version === 'string'
+            ? versionRaw.current_version
+            : '',
+      latestVersion:
+        typeof versionRaw.latestVersion === 'string'
+          ? versionRaw.latestVersion
+          : versionRaw.latestVersion === null
+            ? null
+            : undefined,
+      upToDate: typeof versionRaw.upToDate === 'boolean' ? versionRaw.upToDate : versionRaw.upToDate === null ? null : undefined,
+    },
+    ...(root.remoteDesktop && typeof root.remoteDesktop === 'object'
+      ? { remoteDesktop: root.remoteDesktop as DeviceSystemSnapshot['remoteDesktop'] }
+      : {}),
+    sampledAt,
+    ...(cached !== undefined ? { cached } : {}),
+    ...(staleAfterMs !== null && staleAfterMs > 0 ? { staleAfterMs } : {}),
+  };
+}
+
+export function getTelemetryFreshness(
+  snapshot: Pick<DeviceSystemSnapshot, 'sampledAt' | 'cached' | 'staleAfterMs'>,
+  nowMs = Date.now(),
+): TelemetryFreshness {
+  const staleAfterMs =
+    typeof snapshot.staleAfterMs === 'number' && Number.isFinite(snapshot.staleAfterMs) && snapshot.staleAfterMs > 0
+      ? snapshot.staleAfterMs
+      : DEFAULT_TELEMETRY_STALE_AFTER_MS;
+  const parsed = snapshot.sampledAt ? Date.parse(snapshot.sampledAt) : Number.NaN;
+  const sampledAtMs = Number.isFinite(parsed) ? parsed : null;
+  const ageMs = sampledAtMs !== null ? Math.max(0, nowMs - sampledAtMs) : null;
+  return {
+    sampledAtMs,
+    ageMs,
+    staleAfterMs,
+    isStale: ageMs !== null && ageMs >= staleAfterMs,
+    cached: Boolean(snapshot.cached),
+  };
+}
+
+export function formatSampledAtLabel(sampledAt: string): string {
+  const ms = sampledAt ? Date.parse(sampledAt) : Number.NaN;
+  if (!Number.isFinite(ms)) return '--';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export async function fetchLocalDesktopSystemStatus(
+  force = false,
+  signal?: AbortSignal,
+): Promise<FetchDeviceTelemetryResult> {
   try {
     const url = resolveHubApiUrl(`/v1/desktop/system-status${force ? '?force=1' : ''}`);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
-    const data = (await res.json().catch(() => null)) as DeviceSystemSnapshot | { ok?: boolean; error?: string; message?: string } | null;
-    if (res.ok && data && 'cpu' in data && data.ok) {
-      return { ok: true, snapshot: data };
+    const res = await fetch(url, withAndroidLoopbackAuth(url, signal ? { signal } : undefined));
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (res.ok && data) {
+      const normalized = normalizeDeviceSystemSnapshot(data, 'osmat-node');
+      if (normalized) {
+        return { ok: true, snapshot: normalized };
+      }
     }
     return {
       ok: false,
       snapshot: null,
       unsupported: res.status === 501 || res.status === 404,
-      error: (data && 'message' in data && data.message) || `无法读取本机状态 (HTTP ${res.status})`,
+      error: (data && typeof data.message === 'string' && data.message) || `无法读取本机状态 (HTTP ${res.status})`,
     };
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { ok: false, snapshot: null, error: 'aborted' };
+    }
     return {
       ok: false,
       snapshot: null,
@@ -301,16 +500,17 @@ export async function fetchLocalDesktopSystemStatus(force = false): Promise<Fetc
 export async function fetchRemoteRunnerSystemStatus(
   runnerId: string,
   force = false,
+  signal?: AbortSignal,
 ): Promise<FetchDeviceTelemetryResult> {
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/system${force ? '?force=1' : ''}`;
     const url = resolveHubApiUrl(path);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, signal ? { signal } : undefined));
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.ok && raw) {
-      const candidate = (raw.system ?? raw) as DeviceSystemSnapshot;
-      if (candidate && typeof candidate === 'object' && 'cpu' in candidate && candidate.cpu) {
-        return { ok: true, snapshot: { ...candidate, ok: true } };
+      const normalized = normalizeDeviceSystemSnapshot(raw.system ?? raw, 'agenthub-runner');
+      if (normalized) {
+        return { ok: true, snapshot: normalized };
       }
     }
     const errCode = typeof raw?.error === 'string' ? raw.error : '';
@@ -329,6 +529,9 @@ export async function fetchRemoteRunnerSystemStatus(
         : (typeof raw?.message === 'string' ? raw.message : errCode || `查询失败 (HTTP ${res.status})`),
     };
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { ok: false, snapshot: null, error: 'aborted' };
+    }
     return {
       ok: false,
       snapshot: null,
@@ -337,13 +540,15 @@ export async function fetchRemoteRunnerSystemStatus(
   }
 }
 
-export function formatStorageBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+export function formatStorageBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '--';
+  if (bytes === 0) return '0 B';
   const tb = 1024 ** 4;
   const gb = 1024 ** 3;
   const mb = 1024 ** 2;
   if (bytes >= tb) return `${(bytes / tb).toFixed(1)} TB`;
   if (bytes >= gb) return `${(bytes / gb).toFixed(1)} GB`;
   if (bytes >= mb) return `${Math.round(bytes / mb)} MB`;
-  return `${Math.round(bytes / 1024)} KB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
 }
