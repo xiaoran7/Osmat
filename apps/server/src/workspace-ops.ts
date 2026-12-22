@@ -6,15 +6,25 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import type {
   WorkspaceEditInput, WorkspaceEditResult, WorkspaceFileEntry,
   WorkspaceOperations, WorkspaceReadResult, WorkspaceShellResult, WorkspaceWriteResult,
 } from '@osmat/protocol';
 import { buildUnifiedDiffPatch, computeLineHash2, formatHashlinesText, verifyAndApplyHashlineEdit } from '@osmat/harness';
 import { applySmartEdit, checkPostEditSyntaxAndLines, computeContentReadToken } from './code-intel-and-edit.js';
+import {
+  canonicalizeSegment,
+  createProtectedDataDirContext,
+  hasForbiddenSegment,
+  isPathWithin,
+  isProtectedDataPath,
+  isRelativeEscape,
+  MAX_READ_FILE_BYTES,
+  type ProtectedDataDirContext,
+  resolveJailedWorkspacePath,
+} from './workspace-jail.js';
 
-const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_READ_LINES = 2_000;
 const MAX_SLICE_BYTES = 50 * 1024;
 const MAX_CHECKPOINT_READ_BYTES = 8 * 1024 * 1024;
@@ -24,65 +34,10 @@ const MAX_READ_TOKEN_CACHE = 4_096;
 const MAX_LINE_COUNT_CACHE = 8_192;
 const MAX_WORKSPACE_FILES = 20_000;
 const IO_CONCURRENCY = 24;
-const FORBIDDEN_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
 const IGNORED_DIRS = new Set([
   '.git', '.ssh', 'node_modules', '.osmat', '.osmat-data',
   'target', 'dist', 'build', '.gradle', '.next', '.turbo', 'out', '__pycache__',
 ]);
-
-function canonicalizeSegment(seg: string): string {
-  return seg.trim().replace(/[. ]+$/, '').toLowerCase();
-}
-
-function hasNtfsAdsColon(rawPath: string): boolean {
-  if (!rawPath || !rawPath.includes(':')) return false;
-  const trimmed = rawPath.trim();
-  const parts = trimmed.split(/[/\\]+/).filter(Boolean);
-  for (let i = 0; i < parts.length; i += 1) {
-    const p = parts[i]!;
-    if (i === 0 && /^[a-zA-Z]:$/.test(p) && /^[a-zA-Z]:(?:[/\\]|$)/.test(trimmed)) continue;
-    if (p.includes(':')) return true;
-  }
-  return false;
-}
-
-function hasForbiddenSegment(relOrPath: string): boolean {
-  if (!relOrPath) return false;
-  const parts = relOrPath.split(/[/\\]+/);
-  for (let i = 0; i < parts.length; i += 1) {
-    if (FORBIDDEN_SEGMENTS.has(canonicalizeSegment(parts[i]!))) return true;
-  }
-  return false;
-}
-
-function isRelativeEscape(rel: string): boolean {
-  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
-}
-
-function isPathWithin(baseDir: string, targetPath: string): boolean {
-  const normBase = process.platform === 'win32' ? baseDir.toLowerCase() : baseDir;
-  const normTarget = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
-  const rel = relative(normBase, normTarget);
-  return rel === '' || !isRelativeEscape(rel);
-}
-
-function resolveRealPathOrAncestor(targetPath: string): string {
-  const abs = resolve(targetPath);
-  const tailSegments: string[] = [];
-  let probe = abs;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) return abs;
-    tailSegments.unshift(relative(parent, probe));
-    probe = parent;
-  }
-  try {
-    const realBase = realpathSync(probe);
-    return tailSegments.length > 0 ? join(realBase, ...tailSegments) : realBase;
-  } catch {
-    return abs;
-  }
-}
 const ANCHOR_RE = /^\s*(\d+)#([A-Za-z]{2})(?:\|.*)?$/;
 const ECHOED_PREFIX_RE = /^\s*\d+#[A-Za-z]{2}\|/;
 
@@ -198,8 +153,7 @@ async function killChildProcessTree(pid: number | undefined): Promise<void> {
 
 export class NodeWorkspaceOperations implements WorkspaceOperations {
   readonly rootDir: string;
-  private readonly protectedDataDir: string | null;
-  private readonly protectedDataDirReal: string | null;
+  private readonly protectedDataDirCtx: ProtectedDataDirContext;
   private readonly protectedDataInsideRoot: boolean;
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly latestReadTokens = new Map<string, string>();
@@ -209,11 +163,10 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   constructor(rootDir: string, options?: { dataDir?: string | null }) {
     mkdirSync(rootDir, { recursive: true });
     this.rootDir = realpathSync(rootDir);
-    this.protectedDataDir = options?.dataDir?.trim() ? resolve(options.dataDir.trim()) : null;
-    this.protectedDataDirReal = this.protectedDataDir ? resolveRealPathOrAncestor(this.protectedDataDir) : null;
+    this.protectedDataDirCtx = createProtectedDataDirContext(options?.dataDir);
     this.protectedDataInsideRoot = Boolean(
-      (this.protectedDataDir && isPathWithin(this.rootDir, this.protectedDataDir)) ||
-      (this.protectedDataDirReal && isPathWithin(this.rootDir, this.protectedDataDirReal)),
+      (this.protectedDataDirCtx.protectedDataDir && isPathWithin(this.rootDir, this.protectedDataDirCtx.protectedDataDir)) ||
+      (this.protectedDataDirCtx.protectedDataDirReal && isPathWithin(this.rootDir, this.protectedDataDirCtx.protectedDataDirReal)),
     );
   }
 
@@ -222,16 +175,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   }
 
   private isProtectedDataPath(absOrReal: string, skipRealpathFallback = false): boolean {
-    if (!this.protectedDataDir) return false;
-    if (isPathWithin(this.protectedDataDir, absOrReal)) return true;
-    if (this.protectedDataDirReal && isPathWithin(this.protectedDataDirReal, absOrReal)) return true;
-    if (skipRealpathFallback) return false;
-    try {
-      if (this.protectedDataDirReal && existsSync(absOrReal)) {
-        return isPathWithin(this.protectedDataDirReal, realpathSync(absOrReal));
-      }
-    } catch { /* ignore */ }
-    return false;
+    return isProtectedDataPath(this.protectedDataDirCtx, absOrReal, skipRealpathFallback);
   }
 
   private setReadToken(relPath: string, token: string): void {
@@ -251,55 +195,11 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   }
 
   private resolveJailedPath(rawPath: string, allowRoot = false): { absPath: string; relPath: string } {
-    if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
-      throw new Error('WorkspaceBoundaryError: invalid or null-byte path rejected.');
-    }
-    const trimmed = rawPath.trim();
-    if (!trimmed) {
-      if (allowRoot) return { absPath: this.rootDir, relPath: '' };
-      throw new Error('WorkspaceBoundaryError: empty path rejected.');
-    }
-    if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
-      throw new Error(`WorkspaceBoundaryError: UNC path "${trimmed}" rejected.`);
-    }
-    if (hasNtfsAdsColon(trimmed)) {
-      throw new Error(`WorkspaceBoundaryError: NTFS alternate data stream ":" in "${rawPath}" rejected.`);
-    }
-    const candidate = isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed)
-      ? resolve(trimmed)
-      : resolve(this.rootDir, trimmed);
-    const rel = relative(this.rootDir, candidate);
-    if (isRelativeEscape(rel) || (!allowRoot && rel === '')) {
-      throw new Error(`WorkspaceBoundaryError: path "${rawPath}" escapes workspace root.`);
-    }
-    if (rel !== '' && hasForbiddenSegment(rel)) {
-      throw new Error(`WorkspaceBoundaryError: access to protected directory in "${rawPath}" is forbidden.`);
-    }
-    if ((rel !== '' || !allowRoot) && this.isProtectedDataPath(candidate)) {
-      throw new Error(`WorkspaceBoundaryError: access to Osmat dataDir via "${rawPath}" is forbidden.`);
-    }
-
-    let probe = candidate;
-    while (!existsSync(probe)) {
-      if (lstatSync(probe, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        throw new Error(`WorkspaceBoundaryError: broken symlink "${rawPath}" rejected.`);
-      }
-      const parent = dirname(probe);
-      if (parent === probe) break;
-      probe = parent;
-    }
-    const probeReal = realpathSync(probe);
-    const relReal = relative(this.rootDir, probeReal);
-    if (isRelativeEscape(relReal)) {
-      throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" escapes workspace root.`);
-    }
-    if (relReal !== '' && hasForbiddenSegment(relReal)) {
-      throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" enters protected directory.`);
-    }
-    if ((relReal !== '' || !allowRoot) && this.isProtectedDataPath(probeReal)) {
-      throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" enters Osmat dataDir.`);
-    }
-    return { absPath: candidate, relPath: rel.replaceAll('\\', '/') };
+    return resolveJailedWorkspacePath(this.rootDir, rawPath, {
+      allowRoot,
+      dataDirCtx: this.protectedDataDirCtx,
+      rootAlreadyReal: true,
+    });
   }
 
   private async withFileLock<T>(relPath: string, task: () => Promise<T>): Promise<T> {

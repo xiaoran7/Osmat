@@ -7,7 +7,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type {
   CollabDispatchMode,
@@ -27,6 +27,7 @@ import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from '
 import { readJsonBody, sendJson } from './routes-v2.js';
 import { WorktreeSlotManager } from './worktree-slot-manager.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
+import { MAX_READ_FILE_BYTES, resolveJailedWorkspacePath } from './workspace-jail.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export interface CollabRuntimeOptions {
@@ -86,10 +87,12 @@ function parseWriteScopeInput(raw: unknown): WriteScopeSpec | undefined {
 export class CollabRuntime {
   readonly arbiter: RepoArbiter;
   readonly slots: WorktreeSlotManager;
+  readonly dataDir: string | null;
   private readonly defaultWorkspace: NodeWorkspaceOperations;
   private readonly workspaceBrowser?: RegisteredWorkspaceBrowser;
 
   constructor(options: CollabRuntimeOptions) {
+    this.dataDir = options.dataDir?.trim() || null;
     this.defaultWorkspace = options.workspace;
     this.workspaceBrowser = options.workspaceBrowser;
     this.arbiter = new RepoArbiter(options.dataDir);
@@ -237,6 +240,77 @@ export class CollabRuntime {
       release: () => {
         this.arbiter.releaseLease(input.runId);
       },
+    };
+  }
+}
+
+type ArbiterFileProbeResult =
+  | { ok: true; relPath: string; exists: boolean; hash: string }
+  | { ok: false; status: number; error: string; message: string };
+
+async function probeJailedArbiterFile(
+  authWs: string,
+  relPath: string,
+  dataDir: string | null,
+  needHash: boolean,
+): Promise<ArbiterFileProbeResult> {
+  let jailed: { absPath: string; relPath: string };
+  try {
+    jailed = resolveJailedWorkspacePath(authWs, relPath, { dataDir });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'workspace_boundary_violation',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  try {
+    const st = await stat(jailed.absPath);
+    if (!st.isFile()) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_file_type',
+        message: `Path "${jailed.relPath}" is not a regular file.`,
+      };
+    }
+    if (!needHash) {
+      return { ok: true, relPath: jailed.relPath, exists: true, hash: '' };
+    }
+    if (st.size > MAX_READ_FILE_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'file_too_large',
+        message: `File "${jailed.relPath}" exceeds ${Math.round(MAX_READ_FILE_BYTES / (1024 * 1024))} MiB arbiter read limit.`,
+      };
+    }
+    return {
+      ok: true,
+      relPath: jailed.relPath,
+      exists: true,
+      hash: computeContentReadToken(await readFile(jailed.absPath)),
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return { ok: true, relPath: jailed.relPath, exists: false, hash: '' };
+    }
+    if (code === 'ENOTDIR') {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_file_type',
+        message: `Path "${jailed.relPath}" traverses a non-directory component.`,
+      };
+    }
+    return {
+      ok: false,
+      status: 403,
+      error: 'workspace_boundary_violation',
+      message: err instanceof Error ? err.message : String(err),
     };
   }
 }
@@ -474,16 +548,16 @@ export async function handleCollabRoute(
       sendJson(res, !authWs ? 403 : 400, { ok: false, error: !authWs ? 'workspace_not_registered' : 'invalid_request' });
       return true;
     }
-    let readHash = typeof body.readHash === 'string' ? body.readHash.trim() : '';
-    if (!readHash) {
-      const abs = resolve(authWs, relPath);
-      if (existsSync(abs)) {
-        readHash = computeContentReadToken(await readFile(abs));
-      }
+    const providedHash = typeof body.readHash === 'string' ? body.readHash.trim() : '';
+    const probe = await probeJailedArbiterFile(authWs, relPath, runtime.dataDir, !providedHash);
+    if (!probe.ok) {
+      sendJson(res, probe.status, { ok: false, error: probe.error, message: probe.message });
+      return true;
     }
+    const readHash = providedHash || probe.hash;
     const id = resolveCanonicalRepoIdentity(authWs);
-    if (readHash) runtime.arbiter.recordReadSnapshot({ runId, repoKey: id.repoKey, relPath, readHash });
-    sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash });
+    if (readHash) runtime.arbiter.recordReadSnapshot({ runId, repoKey: id.repoKey, relPath: probe.relPath, readHash });
+    sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath: probe.relPath, readHash });
     return true;
   }
 
@@ -496,18 +570,19 @@ export async function handleCollabRoute(
       sendJson(res, !authWs ? 403 : 400, { ok: false, error: !authWs ? 'workspace_not_registered' : 'invalid_request' });
       return true;
     }
-    const id = resolveCanonicalRepoIdentity(authWs);
-    const abs = resolve(authWs, relPath);
-    const fileExists = existsSync(abs);
-    let currentDiskHash = typeof body.currentDiskHash === 'string' ? body.currentDiskHash.trim() : '';
-    if (!currentDiskHash && fileExists) {
-      currentDiskHash = computeContentReadToken(await readFile(abs));
+    const providedHash = typeof body.currentDiskHash === 'string' ? body.currentDiskHash.trim() : '';
+    const probe = await probeJailedArbiterFile(authWs, relPath, runtime.dataDir, !providedHash);
+    if (!probe.ok) {
+      sendJson(res, probe.status, { ok: false, error: probe.error, message: probe.message });
+      return true;
     }
+    const id = resolveCanonicalRepoIdentity(authWs);
+    const currentDiskHash = providedHash || probe.hash;
     const result = runtime.arbiter.checkWriteAllowed({
       runId,
       repoKey: id.repoKey,
-      relPath,
-      fileExists,
+      relPath: probe.relPath,
+      fileExists: probe.exists,
       currentDiskHash: currentDiskHash || undefined,
       expectedReadHash: typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined,
     });
@@ -524,15 +599,17 @@ export async function handleCollabRoute(
       sendJson(res, !authWs ? 403 : 400, { ok: false, error: !authWs ? 'workspace_not_registered' : 'invalid_request' });
       return true;
     }
-    const id = resolveCanonicalRepoIdentity(authWs);
-    let nextHash = typeof body.nextHash === 'string' ? body.nextHash.trim() : '';
-    if (!nextHash) {
-      const abs = resolve(authWs, relPath);
-      if (existsSync(abs)) nextHash = computeContentReadToken(await readFile(abs));
+    const providedHash = typeof body.nextHash === 'string' ? body.nextHash.trim() : '';
+    const probe = await probeJailedArbiterFile(authWs, relPath, runtime.dataDir, !providedHash);
+    if (!probe.ok) {
+      sendJson(res, probe.status, { ok: false, error: probe.error, message: probe.message });
+      return true;
     }
+    const id = resolveCanonicalRepoIdentity(authWs);
+    const nextHash = providedHash || probe.hash;
     const entry = runtime.arbiter.recordFileChange({
       repoKey: id.repoKey,
-      relPath,
+      relPath: probe.relPath,
       prevHash: typeof body.prevHash === 'string' ? body.prevHash : '',
       nextHash,
       authorRunId,

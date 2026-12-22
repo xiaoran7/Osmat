@@ -10,11 +10,40 @@ import {
   evaluateWriteScope,
   formatStaleConflictFeedback,
   formatWorkspaceDecisionsDelta,
+  normalizeCollabRelPath,
   parseOsc7501Status,
   recommendCollabDispatchMode,
 } from '../src/collab-guards.js';
 
 describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
+  it('normalizes valid relative paths and rejects traversal, null bytes, UNC, and Windows drive prefixes', () => {
+    expect(normalizeCollabRelPath('src/app.ts')).toBe('src/app.ts');
+    expect(normalizeCollabRelPath('./src/app.ts')).toBe('src/app.ts');
+    expect(normalizeCollabRelPath('./src/./nested\\app.ts')).toBe('src/nested/app.ts');
+    expect(normalizeCollabRelPath('src/a..b.ts')).toBe('src/a..b.ts');
+    expect(normalizeCollabRelPath('packages/harness/**')).toBe('packages/harness/**');
+
+    for (const bad of [
+      '',
+      '   ',
+      '.',
+      './',
+      '..',
+      '../outside-canary.txt',
+      '..\\outside-canary.txt',
+      'src/../../etc/passwd',
+      'src/..',
+      'src/app.ts\0.txt',
+      'C:\\Windows\\win.ini',
+      'C:/Windows/win.ini',
+      'c:relative.txt',
+      '\\\\server\\share\\file.txt',
+      '//server/share/file.txt',
+    ]) {
+      expect(normalizeCollabRelPath(bad), JSON.stringify(bad)).toBe('');
+    }
+  });
+
   it('enforces WriteScope allowGlobs and protects shared hotspot files from wildcard edits', () => {
     const scope = { allowGlobs: ['packages/harness/**', 'apps/web/src/components/**'] };
     expect(evaluateWriteScope('packages/harness/src/omo-dag.ts', scope).allowed).toBe(true);

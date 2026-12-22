@@ -33,9 +33,19 @@ export const DEFAULT_PROTECTED_HOTSPOTS: readonly string[] = [
 ];
 
 export function normalizeCollabRelPath(raw: string): string {
-  const slashed = (raw ?? '').trim().replaceAll('\\', '/').replace(/\/+/g, '/');
+  if (typeof raw !== 'string' || raw.includes('\0')) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || /^[a-zA-Z]:/.test(trimmed) || trimmed.startsWith('\\\\') || trimmed.startsWith('//')) return '';
+  const slashed = trimmed.replaceAll('\\', '/').replace(/\/+/g, '/');
   const stripped = slashed.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
-  return stripped;
+  if (!stripped) return '';
+  const out: string[] = [];
+  for (const part of stripped.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') return '';
+    out.push(part);
+  }
+  return out.join('/');
 }
 
 function isWildcardPattern(pattern: string): boolean {

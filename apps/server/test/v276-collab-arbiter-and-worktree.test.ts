@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -344,5 +344,129 @@ describe('HTTP /v1/collab/* and /v1/arbiter/* Routes', () => {
     });
     expect(mergeRes.status).toBe(200);
     expect(existsSync(join(repo, 'src', 'http-slot.ts'))).toBe(true);
+  });
+
+  it('enforces workspace jail, symlink, forbidden segment, dataDir, regular-file, and 16 MiB bounds across /v1/arbiter/*', async () => {
+    const parentDir = makeTempDir('osmat-arbiter-jail-');
+    const repo = join(parentDir, 'workspace');
+    const nestedDataDir = join(repo, 'custom-osmat-data');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, '.osmat-data'), { recursive: true });
+    mkdirSync(join(repo, '.ssh'), { recursive: true });
+    mkdirSync(nestedDataDir, { recursive: true });
+
+    const outsideCanary = join(parentDir, 'outside-canary.txt');
+    writeFileSync(outsideCanary, 'OUTSIDE_CANARY_SECRET_CONTENT\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'app.ts'), 'export const OK = true;\n', 'utf8');
+    writeFileSync(join(repo, '.git', 'config'), '[core]\nrepositoryformatversion = 0\n', 'utf8');
+    writeFileSync(join(repo, '.osmat-data', 'secret.json'), '{"key":"secret"}\n', 'utf8');
+    writeFileSync(join(repo, '.ssh', 'id_ed25519'), 'PRIVATE_KEY\n', 'utf8');
+    writeFileSync(join(nestedDataDir, 'state.json'), '{"token":"secret"}\n', 'utf8');
+
+    const escapeLink = join(repo, 'src', 'escape-link.txt');
+    const brokenLink = join(repo, 'src', 'broken-link.txt');
+    symlinkSync(outsideCanary, escapeLink);
+    symlinkSync(join(parentDir, 'missing-outside.txt'), brokenLink);
+
+    const oversizedFile = join(repo, 'src', 'huge.bin');
+    writeFileSync(oversizedFile, '');
+    truncateSync(oversizedFile, 16 * 1024 * 1024 + 1);
+
+    let fifoRelPath: string | null = null;
+    if (process.platform !== 'win32') {
+      const fifoAbs = join(repo, 'src', 'hang.fifo');
+      execFileSync('mkfifo', [fifoAbs], { stdio: 'pipe' });
+      fifoRelPath = 'src/hang.fifo';
+    }
+
+    const server = createOsmatServer({
+      port: 0,
+      workspaceDir: repo,
+      dataDir: nestedDataDir,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+    });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const postArbiter = async (endpoint: 'read' | 'check' | 'record', relPath: string) => {
+      const res = await fetch(`${url}/v1/arbiter/${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspacePath: repo, runId: 'verify-run-1', relPath }),
+      });
+      const body = (await res.json()) as Record<string, unknown>;
+      return { status: res.status, body };
+    };
+
+    const endpoints: Array<'read' | 'check' | 'record'> = ['read', 'check', 'record'];
+
+    // 1. Traversal, null byte, and Windows drive prefixes -> HTTP 400 with no leaked hash
+    for (const badRel of ['../outside-canary.txt', 'src/../../outside-canary.txt', 'src/app.ts\0.txt', 'C:\\Windows\\win.ini']) {
+      for (const ep of endpoints) {
+        const { status, body } = await postArbiter(ep, badRel);
+        expect(status, `${ep} ${badRel}`).toBe(400);
+        expect(body.ok).toBe(false);
+        expect(body.readHash).toBeUndefined();
+        expect(body.currentDiskHash).toBeUndefined();
+        expect(body.entry).toBeUndefined();
+      }
+    }
+
+    // 2. Symlink escape, broken symlink, forbidden directories, and dataDir -> HTTP 403 with no leaked hash
+    for (const blockedRel of [
+      'src/escape-link.txt',
+      'src/broken-link.txt',
+      '.git/config',
+      '.osmat-data/secret.json',
+      '.ssh/id_ed25519',
+      'custom-osmat-data/state.json',
+    ]) {
+      for (const ep of endpoints) {
+        const { status, body } = await postArbiter(ep, blockedRel);
+        expect(status, `${ep} ${blockedRel}`).toBe(403);
+        expect(body.ok).toBe(false);
+        expect(body.readHash).toBeUndefined();
+        expect(body.currentDiskHash).toBeUndefined();
+        expect(body.entry).toBeUndefined();
+      }
+    }
+
+    // 3. Non-regular files (directory, FIFO) -> HTTP 400 without hanging
+    const nonRegularPaths = fifoRelPath ? ['src', fifoRelPath] : ['src'];
+    for (const nonReg of nonRegularPaths) {
+      for (const ep of endpoints) {
+        const { status, body } = await postArbiter(ep, nonReg);
+        expect(status, `${ep} ${nonReg}`).toBe(400);
+        expect(body.ok).toBe(false);
+        expect(body.error).toBe('invalid_file_type');
+      }
+    }
+
+    // 4. Oversized file (> 16 MiB) -> HTTP 413 without hashing
+    for (const ep of endpoints) {
+      const { status, body } = await postArbiter(ep, 'src/huge.bin');
+      expect(status, `${ep} huge.bin`).toBe(413);
+      expect(body.ok).toBe(false);
+      expect(body.error).toBe('file_too_large');
+    }
+
+    // 5. Valid existing workspace-relative paths (including ./ prefix) continue to work
+    const readValid = await postArbiter('read', './src/app.ts');
+    expect(readValid.status).toBe(200);
+    expect(readValid.body.ok).toBe(true);
+    expect(readValid.body.relPath).toBe('src/app.ts');
+    expect(typeof readValid.body.readHash).toBe('string');
+    expect((readValid.body.readHash as string).startsWith('sha256:')).toBe(true);
+
+    // 6. Non-existent paths inside workspace remain allowed on /check and /record (new file creation flow)
+    const checkNew = await postArbiter('check', 'src/brand-new/file.ts');
+    expect(checkNew.status).toBe(200);
+    expect(checkNew.body.ok).toBe(true);
+
+    const recordNew = await postArbiter('record', 'src/brand-new/file.ts');
+    expect(recordNew.status).toBe(200);
+    expect(recordNew.body.ok).toBe(true);
   });
 });
