@@ -7,6 +7,14 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CheckpointsModal,
+  CommandPaletteModal,
+  MAX_LOCAL_SESSION_RESULTS,
+  MAX_REMOTE_SESSION_RESULTS,
+  filterPaletteEntries,
+  type PaletteEntry,
+} from '../src/components/CommandPaletteAndCheckpoints';
+import {
   resetComposerDraftScopeForTest,
   syncComposerDraftScope,
 } from '../src/components/ComposerAuxiliaryBars';
@@ -333,5 +341,141 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(controlsHtml).toContain('win-caption-group');
     expect(controlsHtml).toContain('最小化窗口');
     expect(controlsHtml).toContain('关闭窗口');
+  });
+
+  it('filters full local and remote sessions before applying display caps and localizes CommandPaletteModal & CheckpointsModal', () => {
+    const entries: PaletteEntry[] = [
+      { id: 'ah-sidebar', group: 'sessions', label: 'Open all conversations', keywords: 'conversations 全部对话', run: () => {} },
+      ...Array.from({ length: 12 }, (_, idx): PaletteEntry => {
+        const n = String(idx + 1).padStart(2, '0');
+        return {
+          id: `ah-sess-r1-h${n}`,
+          group: 'remote',
+          capBucket: 'remoteSessions',
+          label: `Remote session: RemoteSession-${n}`,
+          keywords: `remote session 远端 会话 RemoteSession-${n}`,
+          run: () => {},
+        };
+      }),
+      ...Array.from({ length: 20 }, (_, idx): PaletteEntry => {
+        const n = String(idx + 1).padStart(2, '0');
+        return {
+          id: `sess-local-${n}`,
+          group: 'sessions',
+          capBucket: 'localSessions',
+          label: `AuditSession-${n}`,
+          keywords: `AuditSession-${n} session 会话`,
+          run: () => {},
+        };
+      }),
+    ];
+
+    // Empty query preserves default caps (8 remote, 15 local) without capping non-session entries
+    const defaultFiltered = filterPaletteEntries(entries, '');
+    expect(defaultFiltered.filter((e) => e.capBucket === 'remoteSessions')).toHaveLength(MAX_REMOTE_SESSION_RESULTS);
+    expect(defaultFiltered.filter((e) => e.capBucket === 'localSessions')).toHaveLength(MAX_LOCAL_SESSION_RESULTS);
+    expect(defaultFiltered.some((e) => e.id === 'ah-sidebar')).toBe(true);
+
+    // Exact queries find sessions past the default display caps
+    const matchLocal20 = filterPaletteEntries(entries, 'AuditSession-20');
+    expect(matchLocal20.map((e) => e.id)).toEqual(['sess-local-20']);
+    const matchRemote12 = filterPaletteEntries(entries, 'RemoteSession-12');
+    expect(matchRemote12.map((e) => e.id)).toEqual(['ah-sess-r1-h12']);
+
+    // Broad queries still cap matched results per bucket
+    expect(filterPaletteEntries(entries, 'AuditSession')).toHaveLength(MAX_LOCAL_SESSION_RESULTS);
+    expect(filterPaletteEntries(entries, 'RemoteSession')).toHaveLength(MAX_REMOTE_SESSION_RESULTS);
+
+    const mockStore = {
+      connectionMode: 'local-hub',
+      hostCapabilities: { platform: 'desktop-web' },
+      commandPaletteOpen: true,
+      checkpointsModalOpen: true,
+      setCommandPaletteOpen: () => {},
+      setCheckpointsModalOpen: () => {},
+      openContextSidebar: () => {},
+      openWelcome: () => {},
+      setStrengthProfile: () => {},
+      refreshBootstrap: async () => {},
+      setSettingsOpen: () => {},
+      setFindInChatOpen: () => {},
+      exportSessionMarkdown: async () => {},
+      selectSession: () => {},
+      setActivePage: () => {},
+      toggleSkill: async () => {},
+      rollbackCheckpoint: async () => {},
+      activeSession: { sessionId: 'sess-1' },
+      sessions: [
+        { sessionId: 'sess-1', title: 'AuditSession-01', modelId: 'openai/gpt-5', pinned: true, archived: false },
+        { sessionId: 'sess-2', title: 'AuditSession-02', modelId: 'openai/gpt-5', pinned: false, archived: true },
+      ],
+      skills: [
+        { id: 'sk-1', name: 'CodeReview', summary: 'Review diffs', category: 'dev', enabled: true },
+        { id: 'sk-2', name: 'DocGen', summary: 'Generate docs', category: 'docs', enabled: false },
+      ],
+      checkpoints: [
+        { checkpointId: 'cp-1', sessionId: 'sess-1', filePath: 'src/app.ts', additions: 3, deletions: 1, rolledBack: false, diffPatch: '+const x = 1;' },
+        { checkpointId: 'cp-2', sessionId: 'sess-2', filePath: 'src/old.ts', additions: 1, deletions: 0, rolledBack: true, diffPatch: '' },
+      ],
+    } as unknown as OsmatProductStore;
+
+    const mockAgentHub = {
+      runners: [{ id: 'r1', deviceName: 'Workstation-A' }],
+      sessions: [
+        { runnerId: 'r1', hubSessionId: 'h1', title: 'RemoteBuild-01', agent: 'codex', workspacePath: '/repo' },
+      ],
+      refreshSnapshot: async () => {},
+    } as unknown as Parameters<typeof CommandPaletteModal>[0]['agentHub'];
+
+    const renderModals = (locale: 'en' | 'zh') => ({
+      paletteHtml: renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(CommandPaletteModal, {
+            store: mockStore,
+            localChatId: 'sess-1',
+            agentHub: mockAgentHub,
+            themeMode: 'light',
+            onOpenAgentHubSidebar: () => {},
+            onOpenSettingsUsage: () => {},
+            onOpenSettingsRunner: () => {},
+            onOpenRemoteSession: () => {},
+            onToggleQuickTheme: () => {},
+          }),
+        ),
+      ),
+      checkpointsHtml: renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(CheckpointsModal, { store: mockStore }),
+        ),
+      ),
+    });
+
+    const en = renderModals('en');
+    expect(en.paletteHtml).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(en.paletteHtml).toContain('Command Palette');
+    expect(en.paletteHtml).toContain('Remote session: RemoteBuild-01');
+    expect(en.paletteHtml).toContain('Sessions');
+    expect(en.paletteHtml).toContain('Pinned');
+    expect(en.paletteHtml).toContain('Archived');
+    expect(en.paletteHtml).toContain('Disable skill: CodeReview');
+    expect(en.checkpointsHtml).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(en.checkpointsHtml).toContain('File Checkpoints &amp; Rollback');
+    expect(en.checkpointsHtml).toContain('Current session (1)');
+    expect(en.checkpointsHtml).toContain('All checkpoints (2)');
+    expect(en.checkpointsHtml).toContain('Rollback file');
+
+    const zh = renderModals('zh');
+    expect(zh.paletteHtml).toContain('全局命令面板');
+    expect(zh.paletteHtml).toContain('远端会话：RemoteBuild-01');
+    expect(zh.paletteHtml).toContain('已置顶');
+    expect(zh.paletteHtml).toContain('已归档');
+    expect(zh.checkpointsHtml).toContain('文件检查点与回滚');
+    expect(zh.checkpointsHtml).toContain('当前会话 (1)');
+    expect(zh.checkpointsHtml).toContain('全部检查点 (2)');
+    expect(zh.checkpointsHtml).toContain('一键回滚文件');
   });
 });

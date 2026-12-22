@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { createContext, createElement, useContext, useMemo, type ReactNode } from 'react';
+import { MODAL_MESSAGES_EN, MODAL_MESSAGES_ZH } from './modalMessages';
 
 export type OsmatLocale = 'zh' | 'en';
 
@@ -305,6 +306,7 @@ export const MESSAGES = {
     clearMediaBtn: '移除壁纸',
     mediaUrlPlaceholder: '或粘贴图片 / 视频直链地址…',
     applyUrlBtn: '应用链接',
+    ...MODAL_MESSAGES_ZH,
   },
   en: {
     // Shell & Sidebar
@@ -602,6 +604,7 @@ export const MESSAGES = {
     clearMediaBtn: 'Remove Media',
     mediaUrlPlaceholder: 'Or paste direct image / video URL…',
     applyUrlBtn: 'Apply URL',
+    ...MODAL_MESSAGES_EN,
   },
 } as const;
 
