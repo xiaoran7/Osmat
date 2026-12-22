@@ -173,6 +173,24 @@ pub fn clear_caption_hit_rects() {
     }
 }
 
+pub fn scale_factor_to_dpi(scale_factor: f64) -> u32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        (scale_factor * 96.0).round().clamp(48.0, 960.0) as u32
+    } else {
+        96
+    }
+}
+
+pub fn sync_window_dpi(dpi: u32) -> u32 {
+    let eff_dpi = if dpi == 0 { 96 } else { dpi.clamp(48, 960) };
+    CACHED_DPI.store(eff_dpi, Ordering::Relaxed);
+    let zoom_millis = CACHED_ZOOM_MILLIS.load(Ordering::Relaxed);
+    if let Ok(mut guard) = caption_state().lock() {
+        recompute_physical_rects(&mut guard, eff_dpi, zoom_millis);
+    }
+    eff_dpi
+}
+
 pub fn set_zoom_factor(factor: f64) -> f64 {
     let safe = sanitize_zoom_factor(factor);
     let millis = zoom_factor_to_millis(safe);
@@ -300,11 +318,7 @@ unsafe extern "system" fn osmat_subclass_proc(
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xffff) as u32;
                 if new_dpi > 0 {
-                    CACHED_DPI.store(new_dpi, Ordering::Relaxed);
-                    let cur_zoom = CACHED_ZOOM_MILLIS.load(Ordering::Relaxed);
-                    if let Ok(mut guard) = caption_state().lock() {
-                        recompute_physical_rects(&mut guard, new_dpi, cur_zoom);
-                    }
+                    let _ = sync_window_dpi(new_dpi);
                 }
             }
             WM_ERASEBKGND => {
@@ -435,5 +449,39 @@ mod tests {
         assert_eq!(sanitize_zoom_factor(f64::NAN), 1.0);
         assert_eq!(sanitize_zoom_factor(2.5), 1.35);
         assert_eq!(sanitize_zoom_factor(0.4), 0.75);
+    }
+
+    #[test]
+    fn scale_factor_to_dpi_and_sync_window_dpi_rescale_cached_rects() {
+        assert_eq!(scale_factor_to_dpi(1.0), 96);
+        assert_eq!(scale_factor_to_dpi(1.25), 120);
+        assert_eq!(scale_factor_to_dpi(1.5), 144);
+        assert_eq!(scale_factor_to_dpi(2.0), 192);
+        assert_eq!(scale_factor_to_dpi(f64::NAN), 96);
+        assert_eq!(scale_factor_to_dpi(-1.0), 96);
+        assert_eq!(scale_factor_to_dpi(0.0), 96);
+        assert_eq!(scale_factor_to_dpi(20.0), 960);
+
+        set_zoom_factor(1.0);
+        set_caption_hit_rects(
+            52.0,
+            vec![CssRect {
+                x: 100.0,
+                y: 8.0,
+                width: 40.0,
+                height: 32.0,
+            }],
+        );
+        assert_eq!(sync_window_dpi(144), 144);
+        assert_eq!(CACHED_DPI.load(Ordering::Relaxed), 144);
+        assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 78);
+        let guard = caption_state().lock().unwrap();
+        assert_eq!(guard.scaled_dpi, 144);
+        assert_eq!(guard.interactive_px_rects[0].left, 150);
+        assert_eq!(guard.interactive_px_rects[0].right, 210);
+        drop(guard);
+
+        assert_eq!(sync_window_dpi(0), 96);
+        assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 52);
     }
 }

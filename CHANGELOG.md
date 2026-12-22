@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 Windows 桌面端宿主新增 `ScaleFactorChanged`、`Resized`（去重）与缩放更新事件派发，并在 `osmat_window_toggle_maximize` 中核验实际 `is_maximized()` 状态；前端 `tauriHostBridge.ts` 接入宿主最大化/DPI/缩放事件、标题栏双击最大化广播及递归 `devicePixelRatio` 媒体查询监听，消除跨 DPI 拖拽与缩放后的标题栏命中区域漂移及最大化图标延迟。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

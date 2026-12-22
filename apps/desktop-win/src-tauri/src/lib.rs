@@ -8,6 +8,7 @@ pub mod hub_auth;
 pub mod runner_runtime;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
+mod window_events;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
@@ -42,6 +43,10 @@ use win32_shell::{
     clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
     install_window_shell_hooks_raw, is_dark_theme_enabled, set_caption_hit_rects,
     set_theme_preference_only, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+};
+use window_events::{
+    emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
+    reset_emitted_maximized_state, resolve_toggled_maximized_state,
 };
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -240,6 +245,7 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
     WINDOW_GEN.fetch_add(1, Ordering::SeqCst);
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
+    reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         win.destroy().is_ok()
@@ -323,12 +329,14 @@ fn osmat_window_is_maximized(app: AppHandle) -> bool {
 fn osmat_window_toggle_maximize(app: AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("main") {
         let maximized = win.is_maximized().unwrap_or(false);
-        if maximized {
-            let _ = win.unmaximize();
-            return false;
-        }
-        let _ = win.maximize();
-        return true;
+        let toggle_res = if maximized {
+            win.unmaximize()
+        } else {
+            win.maximize()
+        };
+        let actual = resolve_toggled_maximized_state(maximized, toggle_res, win.is_maximized());
+        notify_maximized_state_if_changed(&win, actual);
+        return actual;
     }
     false
 }
@@ -357,7 +365,11 @@ fn osmat_window_close(app: AppHandle) -> bool {
 fn osmat_window_set_zoom(app: AppHandle, factor: f64) -> bool {
     let safe_factor = set_zoom_factor(factor);
     if let Some(win) = app.get_webview_window("main") {
-        return win.set_zoom(safe_factor).is_ok();
+        let ok = win.set_zoom(safe_factor).is_ok();
+        if ok {
+            emit_window_zoom_event(&win, safe_factor);
+        }
+        return ok;
     }
     false
 }
@@ -564,8 +576,13 @@ pub fn run_desktop_host() {
     let app = tauri::Builder::default()
         .manage(dictation::Dictation::default())
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
-                window.state::<dictation::Dictation>().cancel();
+            if window.label() == "main" {
+                if matches!(event, WindowEvent::Destroyed) {
+                    reset_emitted_maximized_state();
+                    window.state::<dictation::Dictation>().cancel();
+                } else {
+                    handle_main_window_metric_event(window, event);
+                }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if QUIT_REQUESTED.load(Ordering::SeqCst) {
