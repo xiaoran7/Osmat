@@ -6,7 +6,7 @@ import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
-import { idleCodexBinding, isIdleState } from '../lib/codexTakeover';
+import { resolveCodexControlView } from '../lib/codexControlView';
 import { resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import {
@@ -223,15 +223,27 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     online: session.online, runningTaskCount: agentHub.sessions.filter(item =>
       item.runnerId === session.runnerId && isRemoteSessionRunning(item)).length,
   }));
-  const idle = !waiting && !session.currentTurnId && !isRemoteRunning;
-  const canRelease = isControlled && session.online && resolvedRunner?.sessionRelease !== false && idle &&
-    !hasQueued && !agentHub.hasPendingOptimisticPrompt &&
-    !agentHub.pendingCountForSession(session.runnerId, session.hubSessionId) &&
-    (session.agent !== 'codex' || isIdleState(session.executionState));
-  const canTakeoverIdleCodex = !isControlled && idle && !agentHub.fromCache && agentHub.browserOnline &&
-    agentHub.launchingKey !== session.providerSessionId && controlPhase !== 'interrupting' && controlPhase !== 'releasing' &&
-    !hasQueued && !agentHub.hasPendingOptimisticPrompt && !agentHub.cmdBusy && stageVisible !== false &&
-    !!idleCodexBinding(session, resolvedRunner, agentHub.sessions, agentHub.pendingCountForSession);
+  const { slimStatusNote, canRelease, canTakeoverIdleCodex, showContext } = resolveCodexControlView({
+    session,
+    runner: resolvedRunner,
+    sessions: agentHub.sessions,
+    controlPhase,
+    browserOnline: agentHub.browserOnline,
+    fromCache: agentHub.fromCache,
+    stageVisible,
+    isEn,
+    waiting,
+    isRemoteRunning,
+    releasing,
+    hasQueued,
+    hasPendingOptimisticPrompt: agentHub.hasPendingOptimisticPrompt,
+    cmdBusy: agentHub.cmdBusy,
+    launchingKey: agentHub.launchingKey,
+    pendingCountForSession: agentHub.pendingCountForSession,
+    controlPending: control.pending,
+    controlNotice: control.notice,
+    controlReleased: control.released,
+  });
   const retryBlocked = !canSendToRunner || isRemoteRunning || releasing || waiting || agentHub.hasPendingOptimisticPrompt;
   const writerStatus = () => {
     if (control.writerStatus) return control.writerStatus;
@@ -272,20 +284,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     return /error|interrupt|abort|stopped/i.test(session.executionState);
   }, [activeItems, cmdBusy, isRemoteRunning, session.executionState]);
 
-  const slimStatusNote = !agentHub.browserOnline
-    ? (isEn ? 'Offline' : '离线')
-    : !session.online
-      ? (isEn ? 'Workstation offline' : '工作站离线')
-      : controlPhase === 'interrupting'
-        ? (isEn ? 'Stopping…' : '中断中…')
-        : releasing ? (isEn ? 'Releasing…' : '正在释放…') : '';
   const isSessionLaunching = Boolean(
     session.providerSessionId && agentHub.launchingKey === session.providerSessionId,
   );
   const isRenderingEmpty = !turns.length && (loadingHistory || isSessionLaunching ||
     (isRemoteRunning && !agentHub.historyFailed && !activeItems.length && !agentHub.activePlanSteps.length));
   const waitingForReply = activeItems.at(-1)?.optimisticStatus === 'sent';
-  const showContext = control.pending || control.notice || control.released || session.agent !== 'codex' || Boolean(slimStatusNote) || canRelease || canTakeoverIdleCodex;
   const localOnline = resolvedRunner?.localDirect && resolvedRunner.online;
   const disconnected = agentHub.streamState === 'disconnected' && isRemoteRunning;
   const retryingText = isRemoteRunning && !waiting ? reconnectLabel(agentHub, isEn) : null;

@@ -40,7 +40,7 @@ export type AgentHubControlPhase =
   | 'interrupting';
 
 export type ControlFsmEvent =
-  | { type: 'SYNC_HOST'; controlConnected: boolean }
+  | { type: 'SYNC_HOST'; controlConnected: boolean; releasingControl?: boolean }
   | { type: 'BEGIN_ACQUIRE' }
   | { type: 'BEGIN_RELEASE' }
   | { type: 'BEGIN_INTERRUPT' }
@@ -109,10 +109,13 @@ export function transitionControlFsm(
   switch (event.type) {
     case 'SYNC_HOST':
       if (current === 'acquiring' && event.controlConnected) return 'controlled';
-      if (current === 'releasing' && !event.controlConnected) return 'readonly';
+      if (current === 'releasing' && !event.controlConnected) {
+        return event.releasingControl ? 'releasing' : 'readonly';
+      }
       if (current === 'acquiring' || current === 'releasing' || current === 'interrupting') {
         return current;
       }
+      if (event.releasingControl && !event.controlConnected) return 'releasing';
       return event.controlConnected ? 'controlled' : 'readonly';
     case 'BEGIN_ACQUIRE':
       return current === 'controlled' ? 'controlled' : 'acquiring';

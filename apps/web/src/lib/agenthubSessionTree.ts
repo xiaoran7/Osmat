@@ -429,7 +429,8 @@ export function enrichSessionsWithRunners(
       (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
     // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
     const idlePreview = rawState === 'unknown' && !controlConnected && currentTurnId === null && !sess.desktopActive &&
-      cand?.provider === 'codex' && cand.desktopActive === false && candState === 'idle';
+      cand?.provider === 'codex' && cand.desktopActive === false &&
+      (candState === '' || candState === 'idle' || candIsTerminal);
     if (finishedControlledTurn || idlePreview) {
       resolvedState = 'idle';
     } else if (candCanDriveStatus && candExplicitlySettled

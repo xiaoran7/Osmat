@@ -19,7 +19,8 @@ export function idleCodexBinding(
       !runner.hostGeneration || runner.codexSessionControl === false || runner.discoveryPending) return;
   const candidates = runner.candidates.filter(item => item.providerSessionId.toLowerCase() === id);
   if (!candidates.length || candidates.some(item => item.provider !== 'codex' || item.desktopActive ||
-      item.resumable === false || item.archived || !isIdleState(item.executionState))) return;
+      item.resumable === false || item.archived ||
+      !(isIdleState(item.executionState) || (item.desktopActive === false && !item.executionState?.trim())))) return;
 
   let owner: RemoteSessionInfo | undefined;
   for (const item of [session, ...sessions]) {

@@ -31,6 +31,7 @@ import type {
   SendRemotePromptOptions,
 } from './useAgentHubActions';
 import { isCodexNativeThreadId, isLiveRunningExecutionState, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
+import { stabilizeSessionBinding } from '../lib/codexControlView';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 
 export interface AgentHubGlobalStore {
@@ -336,17 +337,7 @@ export function stabilizeSessions(
   let allSame = prev.length === next.length;
   const stabilized = next.map((incoming, idx) => {
     const old = prevByKey.get(`${incoming.runnerId}::${incoming.hubSessionId}`);
-    let session = incoming;
-    if (snapshotStartedAt !== undefined && old && old.hostGeneration === incoming.hostGeneration &&
-        old.providerSessionId === incoming.providerSessionId) {
-      const changed = old.controlConnected !== incoming.controlConnected || old.executionState !== incoming.executionState ||
-        (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
-      if ((old.bindingStateAtMs ?? 0) > snapshotStartedAt) session = old;
-      else if (changed || old.bindingStateAtMs !== undefined) {
-        session = { ...incoming, bindingStateAtMs: changed ? snapshotStartedAt : old.bindingStateAtMs, desktopActive: false };
-      }
-    }
-    session = preserveFinishedCodexTurn(old, session);
+    const session = preserveFinishedCodexTurn(old, stabilizeSessionBinding(old, incoming, snapshotStartedAt));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clearAgentHubInsightsCache, preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
+import { syncControlPhaseForSession } from '../lib/codexControlView';
 import { nativeSessionId } from '../lib/conversationList';
 import type { OsmatProductStore } from '../types/product';
 import {
@@ -654,17 +655,15 @@ export function useAgentHubStore(params: {
     }, streamState === 'connected' ? VISIBLE_SYNC_INTERVAL_MS : 3_500);
     return () => window.clearInterval(timer);
   }, [configured, network.online, preloader, streamState]);
-  const activeSession = useMemo<RemoteSessionInfo | null>(
-    () =>
-      !activeTarget
-        ? null
-        : hydratedSessions.find((s) => s.runnerId === activeTarget.runnerId && s.hubSessionId === activeTarget.hubSessionId) ??
-          buildConnectingSessionPlaceholder(activeTarget, titledRunners),
-    [activeTarget, hydratedSessions, titledRunners],
-  );
+  const activeSession = useMemo<RemoteSessionInfo | null>(() => !activeTarget ? null
+    : hydratedSessions.find((s) => s.runnerId === activeTarget.runnerId && s.hubSessionId === activeTarget.hubSessionId) ??
+      buildConnectingSessionPlaceholder(activeTarget, titledRunners), [activeTarget, hydratedSessions, titledRunners]);
+  const controlSessionKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    setControlPhase(activeSession?.controlConnected ? 'controlled' : 'readonly');
-  }, [activeSession?.runnerId, activeSession?.hubSessionId, activeSession?.controlConnected]);
+    const prevKey = controlSessionKeyRef.current;
+    controlSessionKeyRef.current = activeSession ? `${activeSession.runnerId}::${activeSession.hubSessionId}` : null;
+    setControlPhase((prev) => syncControlPhaseForSession(prev, prevKey, activeSession));
+  }, [activeSession?.runnerId, activeSession?.hubSessionId, activeSession?.controlConnected, activeSession?.executionState]);
 
   const activeRunner = useMemo(() => (activeTarget ? titledRunners.find((r) => r.id === activeTarget.runnerId) ?? null : null), [activeTarget, titledRunners]);
 

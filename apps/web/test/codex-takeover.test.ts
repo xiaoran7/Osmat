@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { resolveCodexControlView, syncControlPhaseForSession } from '../src/lib/codexControlView';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 
@@ -197,5 +198,74 @@ describe('Codex handoff', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await check;
     expect(writes).toEqual(['release_control']);
+  });
+
+  it('preserves incoming desktopActive after prior binding updates while fencing late snapshots', () => {
+    const prev = [{ ...session, executionState: 'unknown', bindingStateAtMs: 200, desktopActive: false }];
+    const activeIncoming = [{ ...session, executionState: 'unknown', desktopActive: true }];
+    const staleIncoming = [{ ...session, executionState: 'idle', controlConnected: true, desktopActive: false }];
+    expect(stabilizeSessions(prev, staleIncoming, 150)).toBe(prev);
+    const updated = stabilizeSessions(prev, activeIncoming, 250);
+    expect(updated[0]?.desktopActive).toBe(true);
+    expect(updated[0]?.bindingStateAtMs).toBe(200);
+  });
+
+  it.each(['idle', 'completed', 'done', ''])(
+    'settles post-release unknown preview to idle for desktop-inactive candidate state %j',
+    (candState) => {
+      const released = { ...session, executionState: 'unknown', bindingStateAtMs: 200, desktopActive: false };
+      const candRunner = { ...runner, candidates: [{ ...candidate, executionState: candState, desktopActive: false }] };
+      const enriched = enrichSessionsWithRunners([released], [candRunner])[0]!;
+      expect(enriched.executionState).toBe('idle');
+      expect(idleCodexBinding(enriched, candRunner, [enriched])?.hubSessionId).toBe('hub');
+    },
+  );
+
+  it('preserves releasing phase during releasing_control and resets cleanly on session switch', () => {
+    const key = `${session.runnerId}::${session.hubSessionId}`;
+    const releasingSession = { ...session, controlConnected: false, executionState: 'releasing_control' };
+    expect(syncControlPhaseForSession('releasing', key, releasingSession)).toBe('releasing');
+    expect(syncControlPhaseForSession('releasing', key, { ...session, controlConnected: false, executionState: 'unknown' })).toBe('readonly');
+    expect(syncControlPhaseForSession('acquiring', key, { ...session, controlConnected: false, executionState: 'idle' })).toBe('acquiring');
+    expect(syncControlPhaseForSession('releasing', key, { ...session, hubSessionId: 'hub-2', controlConnected: true, executionState: 'idle' })).toBe('controlled');
+    expect(syncControlPhaseForSession('releasing', key, { ...session, hubSessionId: 'hub-2', controlConnected: false, executionState: 'idle' })).toBe('readonly');
+  });
+
+  it('derives desktop-occupied status pill and post-release takeover in resolveCodexControlView', () => {
+    const occupiedSession = { ...session, executionState: 'running', desktopActive: true, controlConnected: false };
+    const occupiedRunner = { ...runner, candidates: [{ ...candidate, executionState: 'running', desktopActive: true }] };
+    const occupiedView = resolveCodexControlView({
+      session: occupiedSession, runner: occupiedRunner, sessions: [occupiedSession],
+      controlPhase: 'readonly', browserOnline: true, fromCache: false, isEn: true,
+      waiting: false, isRemoteRunning: true, releasing: false, hasQueued: false,
+      hasPendingOptimisticPrompt: false, cmdBusy: false, controlPending: false,
+      controlNotice: '', controlReleased: false,
+    });
+    expect(occupiedView).toEqual({
+      desktopOccupied: true,
+      slimStatusNote: 'Active in Codex Desktop',
+      canRelease: false,
+      canTakeoverIdleCodex: false,
+      showContext: true,
+    });
+
+    const releasedIdle = enrichSessionsWithRunners(
+      [{ ...session, executionState: 'unknown', bindingStateAtMs: 200, desktopActive: false }],
+      [{ ...runner, candidates: [{ ...candidate, executionState: 'completed', desktopActive: false }] }],
+    )[0]!;
+    const takeoverView = resolveCodexControlView({
+      session: releasedIdle, runner: { ...runner, candidates: [{ ...candidate, executionState: 'completed', desktopActive: false }] },
+      sessions: [releasedIdle], controlPhase: 'readonly', browserOnline: true, fromCache: false, isEn: false,
+      waiting: false, isRemoteRunning: false, releasing: false, hasQueued: false,
+      hasPendingOptimisticPrompt: false, cmdBusy: false, controlPending: false,
+      controlNotice: '', controlReleased: true,
+    });
+    expect(takeoverView).toEqual({
+      desktopOccupied: false,
+      slimStatusNote: '',
+      canRelease: false,
+      canTakeoverIdleCodex: true,
+      showContext: true,
+    });
   });
 });

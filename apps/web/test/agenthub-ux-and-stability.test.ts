@@ -14,6 +14,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
+import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
@@ -35,6 +36,7 @@ import {
   enrichSessionsWithRunners,
   resolveCandidateConnectPlan,
 } from '../src/lib/agenthubSessionTree';
+import { resolveCodexControlView } from '../src/lib/codexControlView';
 import {
   buildCleanRunnerWorkspaces,
   formatAgentHubBannerError,
@@ -690,5 +692,80 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
     expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+
+    // 4. Codex Desktop-occupied preview keeps AgentHubControlStrip mounted with muted pill and no takeover button
+    const codexId = '019d7000-0000-7000-8000-000000000001';
+    const desktopRunner = makeRunner({
+      id: 'pc-codex',
+      candidates: [{
+        provider: 'codex',
+        providerSessionId: codexId,
+        title: 'Desktop Active Task',
+        workspacePath: 'osmat/apps/web',
+        executionState: 'running',
+        desktopActive: true,
+      }],
+    });
+    const prevDesktopSession: RemoteSessionInfo = {
+      ...session,
+      runnerId: desktopRunner.id,
+      providerSessionId: codexId,
+      bindingStateAtMs: 100,
+      desktopActive: false,
+    };
+    const syncedDesktop = stabilizeSessions(
+      [prevDesktopSession],
+      [{ ...prevDesktopSession, desktopActive: true, executionState: 'running' }],
+      200,
+    );
+    expect(syncedDesktop[0]?.desktopActive).toBe(true);
+    const occupiedView = resolveCodexControlView({
+      session: syncedDesktop[0]!,
+      runner: desktopRunner,
+      sessions: syncedDesktop,
+      controlPhase: 'readonly',
+      browserOnline: true,
+      fromCache: false,
+      isEn: true,
+      waiting: false,
+      isRemoteRunning: true,
+      releasing: false,
+      hasQueued: false,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: false,
+      controlNotice: '',
+      controlReleased: false,
+    });
+    expect(occupiedView.showContext).toBe(true);
+    expect(occupiedView.desktopOccupied).toBe(true);
+    expect(occupiedView.canTakeoverIdleCodex).toBe(false);
+    const stripHtml = renderToStaticMarkup(
+      createElement(AgentHubControlStrip, {
+        control: {
+          start: async () => {},
+          stop: () => {},
+          pending: false,
+          notice: '',
+          label: null,
+          writerStatus: '',
+          released: false,
+          stopLabel: 'Stop waiting',
+          takeoverLabel: 'Take over',
+        },
+        canRelease: occupiedView.canRelease,
+        canAcquire: occupiedView.canTakeoverIdleCodex,
+        busy: false,
+        statusNote: occupiedView.slimStatusNote,
+        workspace: 'osmat/apps/web',
+        isEn: true,
+        connected: true,
+        offline: false,
+      }),
+    );
+    expect(stripHtml).toContain('pill-muted');
+    expect(stripHtml).toContain('Active in Codex Desktop');
+    expect(stripHtml).not.toContain('Take over');
+    expect(stripHtml).not.toContain('Release control');
   });
 });
