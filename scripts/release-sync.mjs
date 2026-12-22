@@ -44,8 +44,11 @@ function bumpAllVersions(nextVersion) {
   const major = Number(majS);
   const minor = Number(minS);
   const patch = Number(patS);
+  if (minor > 99) {
+    throw new Error(`Minor ${minor} > 99 collides with Android versionCode formula (major*10000 + minor*100 + patch*10 + abi). Bump major instead.`);
+  }
   if (patch > 9) {
-    throw new Error(`Patch ${patch} > 9 collides with Android versionCode formula. Bump minor instead.`);
+    throw new Error(`Patch ${patch} > 9 collides with Android versionCode formula (major*10000 + minor*100 + patch*10 + abi). Bump minor instead.`);
   }
   const arm64Code = major * 10000 + minor * 100 + patch * 10;
   const x86Code = arm64Code + 1;
@@ -65,8 +68,12 @@ function bumpAllVersions(nextVersion) {
     'apps/android-edge/package.json',
   ];
   for (const rel of [...jsonFiles, 'apps/desktop-win/src-tauri/tauri.conf.json']) {
-    const updated = readLf(rel).replace(/"version": "\d+\.\d+\.\d+"/, `"version": "${nextVersion}"`);
-    writeLf(rel, updated);
+    const parsed = JSON.parse(readLf(rel));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.version !== 'string') {
+      throw new Error(`${rel}: expected top-level string "version" field.`);
+    }
+    parsed.version = nextVersion;
+    writeLf(rel, `${JSON.stringify(parsed, null, 2)}\n`);
   }
 
   const lock = JSON.parse(readLf('package-lock.json'));
