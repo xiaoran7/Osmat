@@ -103,7 +103,7 @@ export function planConcurrentReadonlyPrefetch(params: {
     }
     const candSig = `${cand.name}:${stableJson(cand.input)}`;
     const nextRep = cand.name === simLastName && candSig === simLastSig ? simRepeats + 1 : 1;
-    if (nextRep >= 3 && params.decision.enabledGuards.includes('repeat-call-circuit-breaker')) break;
+    if (nextRep >= resolveRepeatCallBlockThreshold(cand) && params.decision.enabledGuards.includes('repeat-call-circuit-breaker')) break;
     simLastName = cand.name;
     simLastSig = candSig;
     simRepeats = nextRep;
@@ -372,14 +372,67 @@ export async function enforcePreToolApprovalGate(params: {
   return 'proceed';
 }
 
+export const DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3;
+export const READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD = 9;
+
+export function resolveRepeatCallBlockThreshold(call: {
+  name: string;
+  input: Record<string, unknown>;
+}): number {
+  if (call.name === 'pc_control' && String(call.input.action ?? '').trim() === 'read_session') {
+    return READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD;
+  }
+  return DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD;
+}
+
+export function evaluateRepeatCallStep(params: {
+  call: { name: string; input: Record<string, unknown> };
+  lastCallName: string;
+  lastCallInput: unknown;
+  lastCallSig: string | null;
+  consecutiveRepeats: number;
+  enabledGuards: readonly string[];
+}): {
+  lastCallSig: string | null;
+  currentSig: string | null;
+  candidateRepeats: number;
+  blocked: boolean;
+  blockedMessage?: string;
+} {
+  const { call, lastCallName, lastCallInput, consecutiveRepeats, enabledGuards } = params;
+  let lastCallSig = params.lastCallSig;
+  let currentSig: string | null = null;
+  let isSameAsLast = false;
+  if (call.name === lastCallName) {
+    if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
+    currentSig = `${call.name}:${stableJson(call.input)}`;
+    isSameAsLast = currentSig === lastCallSig;
+  }
+  const candidateRepeats = isSameAsLast ? consecutiveRepeats + 1 : 1;
+  const blockThreshold = resolveRepeatCallBlockThreshold(call);
+  const blocked = candidateRepeats >= blockThreshold && enabledGuards.includes('repeat-call-circuit-breaker');
+  return {
+    lastCallSig,
+    currentSig,
+    candidateRepeats,
+    blocked,
+    ...(blocked
+      ? {
+          blockedMessage: `[GUARD:repeat-call-circuit-breaker] Tool "${call.name}" repeated ${blockThreshold} consecutive times with identical arguments; execution blocked to break loop.`,
+        }
+      : {}),
+  };
+}
+
 export async function executeExtraToolSafely(params: {
   call: WireToolCall;
   executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']>;
+  signal?: AbortSignal;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'failed', isError: boolean, content: string) => void;
 }): Promise<boolean> {
   try {
-    const extraRes = await params.executor(params.call);
+    const extraRes = await params.executor(params.call, params.signal ? { signal: params.signal } : undefined);
     if (extraRes !== null) {
       const st: 'completed' | 'failed' = extraRes.ok ? 'completed' : 'failed';
       params.emitToolExchange(params.call, st, extraRes.content, extraRes.isError ?? !extraRes.ok);

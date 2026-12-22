@@ -33,6 +33,7 @@ import {
 import {
   enforcePreToolApprovalGate,
   evaluatePostTurnCompletionGuards,
+  evaluateRepeatCallStep,
   executeExtraToolSafely,
   executeProgressiveToolSearch,
   handlePostToolApprovalPause,
@@ -42,7 +43,7 @@ import {
   type PostTurnGuardState,
   type PrefetchedToolMap,
 } from './agent-loop-turn-helpers.js';
-import { dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
+import { dispatchWorkspaceOrCodemodeTool } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
@@ -523,27 +524,22 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const toolStartMs = prefetchedEntry?.startedMs ?? prefetchedSub?.startedMs ?? Date.now();
       onLoopEvent?.({ type: 'tool_start', sessionId, turn, toolCallId: call.id, toolName: call.name, input: call.input });
 
-      let currentSig: string | null = null;
-      let isSameAsLast = false;
-      if (call.name === lastCallName) {
-        if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
-        currentSig = `${call.name}:${stableJson(call.input)}`;
-        isSameAsLast = currentSig === lastCallSig;
-      }
-      const candidateRepeats = isSameAsLast ? consecutiveRepeats + 1 : 1;
+      const repeatCheck = evaluateRepeatCallStep({
+        call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: decision.enabledGuards,
+      });
+      lastCallSig = repeatCheck.lastCallSig;
       const recordCall = () => {
-        consecutiveRepeats = candidateRepeats;
+        consecutiveRepeats = repeatCheck.candidateRepeats;
         lastCallName = call.name;
         lastCallInput = call.input;
-        lastCallSig = currentSig;
+        lastCallSig = repeatCheck.currentSig;
       };
 
-      if (candidateRepeats >= 3 && decision.enabledGuards.includes('repeat-call-circuit-breaker')) {
+      if (repeatCheck.blocked && repeatCheck.blockedMessage) {
         recordCall();
         recordGuard('repeat-call-circuit-breaker');
-        const blockedMsg = `[GUARD:repeat-call-circuit-breaker] Tool "${call.name}" repeated 3 consecutive times with identical arguments; execution blocked to break loop.`;
-        emitToolExchange(call, 'blocked', blockedMsg, true);
-        emitToolEnd(turn, call, 'blocked', true, blockedMsg, toolStartMs);
+        emitToolExchange(call, 'blocked', repeatCheck.blockedMessage, true);
+        emitToolEnd(turn, call, 'blocked', true, repeatCheck.blockedMessage, toolStartMs);
         continue;
       }
 
@@ -628,7 +624,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
       } else if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
         const ranExtra = await executeExtraToolSafely({
-          call, executor: options.extraToolExecutor,
+          call, executor: options.extraToolExecutor, signal,
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });

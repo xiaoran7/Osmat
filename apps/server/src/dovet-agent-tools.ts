@@ -12,10 +12,13 @@ import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { deliverWorkspaceFileViaDovet, pullDovetFileToWorkspace } from './routes-dovet-plugin.js';
 
-export type ExtraToolExecutor = (call: {
-  name: string;
-  input: Record<string, unknown>;
-}) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+export type ExtraToolExecutor = (
+  call: {
+    name: string;
+    input: Record<string, unknown>;
+  },
+  options?: { signal?: AbortSignal },
+) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 
 export interface ExtraToolRuntime {
   tools: WireToolSchema[];
@@ -37,9 +40,9 @@ export function composeExtraToolRuntimes(
       }
     }
   }
-  const extraToolExecutor: ExtraToolExecutor = async (call) => {
+  const extraToolExecutor: ExtraToolExecutor = async (call, options) => {
     for (const rt of active) {
-      const res = await rt.execute(call);
+      const res = await rt.execute(call, options);
       if (res !== null) return res;
     }
     return null;

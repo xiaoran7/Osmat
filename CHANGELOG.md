@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 跨端 PC 委派（桌面端与 Android）在 `408`/`429`/`499`/`5xx` 等不确定回执下保留 `commandId`/`hubSessionId`/`runnerId`/`cursor` 并返回 `COMMAND_OUTCOME_UNKNOWN`；兼容 `200 { status: "accepted" }` 同步回执；`read_session` 透传非 2xx 上游错误码与消息；新增 `pc_control(action="cancel_session" | "interrupt")` 取消远端回合，并将 `AbortSignal` / 协程取消透传至网关代理；规范化 Android 显式 `agent` 名称并优先回退至首个可用执行引擎；为 `pc_control(action="read_session")` 放宽重复调用熔断上限至连续 8 次（其余工具保持 3 次）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -324,6 +324,8 @@ export async function handleEmbeddedAgentHubRoute(
           ? 403
           : result.code === 'MISSING_RUNNER_ID' ||
               result.code === 'PROMPT_REQUIRED' ||
+              result.code === 'HUB_SESSION_ID_REQUIRED' ||
+              result.code === 'INVALID_SESSION_CURSOR' ||
               result.code === 'INVALID_WORKSPACE_ID' ||
               result.code === 'INVALID_MEDIA_ACTION' ||
               result.code === 'UNSUPPORTED_ACTION' ||

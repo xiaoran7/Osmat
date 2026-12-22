@@ -484,4 +484,194 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
     expect(timeout).toMatchObject({ ok: false, data: { status: 'indeterminate', commandId: dispatched[2]?.client_cmd_id } });
     expect(dispatched).toHaveLength(3);
   });
+
+  it('preserves commandId on 408/429/499/5xx, accepts synchronous 200 accepted, forwards read_session errors, supports cancel_session/interrupt, and propagates AbortSignal', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'osmat-p2-reconcile-'));
+    cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
+
+    const dispatched: Array<Record<string, unknown>> = [];
+    const fakePlatform = await startJsonServer((method, url, body) => {
+      if (method === 'POST' && url === '/v1/auth/login') {
+        return {
+          status: 200,
+          headers: { 'Set-Cookie': ['agent_pulse_session=sess-rec; Path=/; HttpOnly'] },
+          body: { ok: true },
+        };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions') {
+        return {
+          status: 200,
+          body: {
+            cursor: 42,
+            runners: [
+              {
+                runner_id: 'pc-rec',
+                online: true,
+                hello: {
+                  device_name: 'Reconcile-PC',
+                  host_generation: 'gen-rec-1',
+                  workspaces: ['ws-rec-0123456789abcdef'],
+                  available_agents: [{ id: 'claude_code', available: true, launchable: true }],
+                },
+              },
+            ],
+            sessions: [],
+          },
+        };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions/pc-rec/missing-hub/replies?after=0') {
+        return {
+          status: 404,
+          body: { error: 'session_not_found', code: 'SESSION_NOT_FOUND', message: 'Delegated session does not exist.' },
+        };
+      }
+      if (method === 'POST' && url === '/v3/remote/runners/pc-rec/commands') {
+        dispatched.push(body);
+        const hub = String(body.hub_session_id ?? '');
+        if (hub === 'hub-408') return { status: 408, body: { error: 'request_timeout', message: 'Timed out' } };
+        if (hub === 'hub-429') return { status: 429, body: { error: 'rate_limited', message: 'Rate limited' } };
+        if (hub === 'hub-503') return { status: 503, body: { error: 'unavailable', message: 'Upstream busy' } };
+        if (hub === 'hub-400') return { status: 400, body: { error: 'invalid_payload', message: 'Bad request' } };
+        if (hub === 'hub-acc-direct') return { status: 200, body: { status: 'accepted' } };
+        if (hub === 'hub-acc-match') return { status: 200, body: { status: 'accepted', client_cmd_id: body.client_cmd_id } };
+        return { status: 202, body: { status: 'queued', client_cmd_id: body.client_cmd_id } };
+      }
+      return { status: 404, body: { ok: false, error: 'not_found' } };
+    });
+    cleanups.push(fakePlatform.close);
+
+    const productStore = new ProductStore({ dataDir: tempDir, workspaceRoot: tempDir });
+    cleanups.push(async () => productStore.close());
+    const ahClient = new AgentHubGatewayClient(productStore);
+    await ahClient.login({ baseUrl: `http://127.0.0.1:${fakePlatform.port}`, email: 't@e.test', password: 'pw' });
+    const bridge = new CrossDeviceBridge(ahClient, undefined, undefined, tempDir);
+
+    // 1. 408 / 429 / 503 preserve commandId as COMMAND_OUTCOME_UNKNOWN (indeterminate)
+    for (const hub of ['hub-408', 'hub-429', 'hub-503']) {
+      const res = await bridge.executeTool('pc_control', {
+        runnerId: 'pc-rec', action: 'dispatch_session', hubSessionId: hub, prompt: 'check',
+      });
+      const sent = dispatched.at(-1);
+      expect(res).toMatchObject({
+        ok: false,
+        code: 'COMMAND_OUTCOME_UNKNOWN',
+        data: {
+          runnerId: 'pc-rec',
+          hubSessionId: hub,
+          commandId: sent?.client_cmd_id,
+          cursor: 42,
+          status: 'indeterminate',
+        },
+      });
+    }
+
+    // Definite 400 rejection does NOT mask as COMMAND_OUTCOME_UNKNOWN
+    const badReq = await bridge.executeTool('pc_control', {
+      runnerId: 'pc-rec', action: 'dispatch_session', hubSessionId: 'hub-400', prompt: 'check',
+    });
+    expect(badReq).toMatchObject({ ok: false, code: 'invalid_payload', status: 400 });
+
+    // 2. Synchronous 200 { status: "accepted" } succeeds (with or without echoed client_cmd_id)
+    for (const hub of ['hub-acc-direct', 'hub-acc-match']) {
+      const acc = await bridge.executeTool('pc_control', {
+        runnerId: 'pc-rec', action: 'dispatch_session', hubSessionId: hub, prompt: 'fast run',
+      });
+      const sent = dispatched.at(-1);
+      expect(acc).toMatchObject({
+        ok: true,
+        data: {
+          runnerId: 'pc-rec',
+          hubSessionId: hub,
+          commandId: sent?.client_cmd_id,
+          cursor: 42,
+          status: 'accepted',
+        },
+      });
+    }
+
+    // 3. read_session preserves upstream code, error, message, and HTTP status on non-2xx /replies
+    const read404 = await bridge.executeTool('pc_control', {
+      runnerId: 'pc-rec', action: 'read_session', hubSessionId: 'missing-hub', after: 0,
+    });
+    expect(read404).toMatchObject({
+      ok: false,
+      code: 'SESSION_NOT_FOUND',
+      error: 'session_not_found',
+      status: 404,
+      message: 'Delegated session does not exist.',
+    });
+
+    // 4. cancel_session and interrupt alias dispatch { action: "interrupt" } and require hubSessionId
+    const missingHub = await bridge.executeTool('pc_control', {
+      runnerId: 'pc-rec', action: 'cancel_session',
+    });
+    expect(missingHub).toMatchObject({ ok: false, code: 'HUB_SESSION_ID_REQUIRED' });
+
+    for (const action of ['cancel_session', 'interrupt']) {
+      const cancelRes = await bridge.executeTool('pc_control', {
+        runnerId: 'pc-rec', action, hubSessionId: 'hub-active-1',
+      });
+      const sent = dispatched.at(-1);
+      expect(cancelRes).toMatchObject({
+        ok: true,
+        data: { runnerId: 'pc-rec', hubSessionId: 'hub-active-1', commandId: sent?.client_cmd_id, status: 'queued' },
+      });
+      expect(sent?.host_generation).toBe('gen-rec-1');
+      expect(sent?.command).toEqual({ action: 'interrupt' });
+    }
+
+    // 5. Runtime schema exposes cancel_session & interrupt, and AbortSignal propagates to proxyJson (499 CLIENT_ABORTED)
+    const runtime = buildCrossDeviceAgentToolsRuntime(bridge);
+    const pcSchema = runtime?.tools.find((t) => t.name === 'pc_control');
+    const actionEnum = (pcSchema?.inputSchema.properties?.action as { enum?: string[] } | undefined)?.enum ?? [];
+    expect(actionEnum).toContain('cancel_session');
+    expect(actionEnum).toContain('interrupt');
+
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRes = await runtime!.execute(
+      { name: 'pc_control', input: { runnerId: 'pc-rec', action: 'read_session', hubSessionId: 'hub-1', after: 0 } },
+      { signal: ac.signal },
+    );
+    expect(abortedRes?.ok).toBe(false);
+    const abortedJson = JSON.parse(abortedRes!.content) as { ok: boolean; code: string; status: number };
+    expect(abortedJson).toMatchObject({ ok: false, code: 'CLIENT_ABORTED', status: 499 });
+
+    // 499 CLIENT_ABORTED on POST /commands preserves commandId as indeterminate
+    const midFlightAbort = new AbortController();
+    const origProxy = ahClient.proxyJson.bind(ahClient);
+    let proxyCallCount = 0;
+    const spyProxy: typeof ahClient.proxyJson = async (method, path, payload, opts) => {
+      proxyCallCount += 1;
+      if (method === 'POST' && path.endsWith('/commands')) {
+        midFlightAbort.abort();
+      }
+      return origProxy(method, path, payload, opts);
+    };
+    ahClient.proxyJson = spyProxy;
+    try {
+      const res499 = await bridge.executeTool(
+        'pc_control',
+        { runnerId: 'pc-rec', action: 'dispatch_session', hubSessionId: 'hub-499', prompt: 'abort mid-flight' },
+        { signal: midFlightAbort.signal },
+      );
+      expect(proxyCallCount).toBeGreaterThanOrEqual(2);
+      expect(res499).toMatchObject({
+        ok: false,
+        code: 'COMMAND_OUTCOME_UNKNOWN',
+        status: 499,
+        data: { runnerId: 'pc-rec', hubSessionId: 'hub-499', cursor: 42, status: 'indeterminate' },
+      });
+      expect(typeof (res499.data as Record<string, unknown>)?.commandId).toBe('string');
+    } finally {
+      ahClient.proxyJson = origProxy;
+    }
+
+    // 6. Auto-agent fallback selects first available launchable agent when osmat is absent
+    const autoAgentRes = await bridge.executeTool('pc_control', {
+      runnerId: 'pc-rec', action: 'dispatch_session', prompt: 'auto pick',
+    });
+    expect(autoAgentRes.ok).toBe(true);
+    expect((dispatched.at(-1)?.command as Record<string, unknown>)?.agent_type).toBe('claude_code');
+  });
 });

@@ -412,6 +412,7 @@ internal object OnDeviceAgentHelpers {
         onTodoUpdated: (JsonArray) -> Unit,
         onShellDelta: (stream: String, delta: String) -> Unit,
         onActiveProcess: ((Process?) -> Unit)?,
+        isCancelled: (() -> Boolean)? = null,
     ): Pair<Boolean, String> = when (name) {
         "list_files" -> OnDeviceFileAndSkillTools.executeListFiles(deps.posixShell.workspaceRoot, args)
         "read_file" -> OnDeviceFileAndSkillTools.executeReadFile(deps.posixShell.workspaceRoot, args)
@@ -535,7 +536,7 @@ internal object OnDeviceAgentHelpers {
             client.listRooms().let { it.ok to it.bodyJson.take(12_000) }
         }
         "pc_list_devices", "pc_control" -> {
-            deps.crossDeviceBridge?.executePcTool(name, args)
+            deps.crossDeviceBridge?.executePcTool(name, args, isCancelled)
                 ?: (false to """{"ok":false,"code":"CROSS_DEVICE_UNAVAILABLE","error":"Cross-device PC control bridge unavailable."}""")
         }
         else -> false to buildJsonObject { put("ok", false); put("error", "unknown_tool:$name") }.toString()

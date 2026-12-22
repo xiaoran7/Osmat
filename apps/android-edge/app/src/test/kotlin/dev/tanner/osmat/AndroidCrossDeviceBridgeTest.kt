@@ -570,4 +570,209 @@ class AndroidCrossDeviceBridgeTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun pcControlPreservesCommandIdOnTimeoutAndAbortAcceptsSyncReceiptSupportsCancelAndNormalizesAgents() {
+        val recordedCommands = CopyOnWriteArrayList<JsonObject>()
+        val (server, stopServer) = startMockHub { method, target, body ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions" -> 200 to """
+                    {
+                      "cursor": 21,
+                      "runners": [
+                        {
+                          "runner_id": "pc-rec",
+                          "online": true,
+                          "hello": {
+                            "device_name": "Workstation-Rec",
+                            "host_generation": "hg-rec-1",
+                            "workspaces": ["ws-rec-1"],
+                            "available_agents": [
+                              {"id": "disabled_cli", "available": false, "launchable": false},
+                              {"id": "claude_code", "available": true, "launchable": true},
+                              {"id": "codex", "available": true, "launchable": true}
+                            ]
+                          }
+                        }
+                      ],
+                      "sessions": []
+                    }
+                """.trimIndent()
+                method == "POST" && target == "/v3/remote/runners/pc-rec/commands" -> {
+                    val cmd = json.parseToJsonElement(body).jsonObject
+                    recordedCommands.add(cmd)
+                    when (cmd["hub_session_id"]?.jsonPrimitive?.content) {
+                        "hub-408" -> 408 to """{"error":"request_timeout","message":"Timed out"}"""
+                        "hub-429" -> 429 to """{"error":"rate_limited","message":"Too many requests"}"""
+                        "hub-503" -> 503 to """{"error":"service_unavailable"}"""
+                        "hub-acc-direct" -> 200 to """{"status":"accepted"}"""
+                        "hub-acc-match" -> 200 to """{"status":"accepted","client_cmd_id":${cmd["client_cmd_id"]}}"""
+                        else -> 202 to """{"status":"queued","client_cmd_id":${cmd["client_cmd_id"]}}"""
+                    }
+                }
+                else -> 404 to """{"ok":false,"error":"not_found"}"""
+            }
+        }
+
+        val tempDir = Files.createTempDirectory("osmat-xdev-reconcile-").toFile()
+        try {
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x37 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-rec")
+            val bridge = AndroidCrossDeviceBridge(
+                context = null,
+                configStore = configStore,
+                agentHubClient = AgentHubGatewayClient(configStore = configStore),
+                posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+
+            // 1. 408 / 429 / 503 preserve commandId with COMMAND_OUTCOME_UNKNOWN & status=indeterminate
+            for (hub in listOf("hub-408", "hub-429", "hub-503")) {
+                val (ok, raw) = bridge.executePcTool(
+                    "pc_control",
+                    buildJsonObject {
+                        put("runnerId", "pc-rec")
+                        put("action", "dispatch_session")
+                        put("hubSessionId", hub)
+                        put("prompt", "reconcile check")
+                    },
+                )!!
+                assertFalse("Status $hub must return ok=false", ok)
+                val obj = json.parseToJsonElement(raw).jsonObject
+                assertEquals("COMMAND_OUTCOME_UNKNOWN", obj["code"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("indeterminate", obj["status"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("pc-rec", obj["runnerId"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(hub, obj["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(recordedCommands.last()["client_cmd_id"], obj["commandId"])
+                assertEquals("21", obj["cursor"]?.jsonPrimitive?.contentOrNull)
+            }
+
+            // 2. Synchronous 200 { status: "accepted" } succeeds (with or without client_cmd_id)
+            for (hub in listOf("hub-acc-direct", "hub-acc-match")) {
+                val (ok, raw) = bridge.executePcTool(
+                    "pc_control",
+                    buildJsonObject {
+                        put("runnerId", "pc-rec")
+                        put("action", "dispatch_session")
+                        put("hubSessionId", hub)
+                        put("prompt", "sync check")
+                    },
+                )!!
+                assertTrue("Sync accepted $hub must return ok=true", ok)
+                val obj = json.parseToJsonElement(raw).jsonObject
+                assertEquals("accepted", obj["status"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(recordedCommands.last()["client_cmd_id"], obj["commandId"])
+            }
+
+            // 3. Explicit agent lowercase normalization + launchable fallback when osmat is absent
+            val (okUpper, _) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject {
+                    put("runnerId", "pc-rec")
+                    put("action", "dispatch_session")
+                    put("prompt", "upper agent")
+                    put("agent", "CODEX")
+                },
+            )!!
+            assertTrue(okUpper)
+            assertEquals("codex", recordedCommands.last()["command"]!!.jsonObject["agent_type"]?.jsonPrimitive?.contentOrNull)
+
+            val (okAuto, _) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject {
+                    put("runnerId", "pc-rec")
+                    put("action", "dispatch_session")
+                    put("prompt", "auto fallback")
+                },
+            )!!
+            assertTrue(okAuto)
+            assertEquals("claude_code", recordedCommands.last()["command"]!!.jsonObject["agent_type"]?.jsonPrimitive?.contentOrNull)
+
+            // 4. cancel_session and interrupt dispatch { action: "interrupt" } and require hubSessionId
+            val (okNoHub, rawNoHub) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject { put("runnerId", "pc-rec"); put("action", "cancel_session") },
+            )!!
+            assertFalse(okNoHub)
+            assertTrue(rawNoHub.contains("HUB_SESSION_ID_REQUIRED"))
+
+            for (act in listOf("cancel_session", "interrupt")) {
+                val (okCancel, rawCancel) = bridge.executePcTool(
+                    "pc_control",
+                    buildJsonObject {
+                        put("runnerId", "pc-rec")
+                        put("action", act)
+                        put("hubSessionId", "hub-running-1")
+                    },
+                )!!
+                assertTrue(okCancel)
+                val sent = recordedCommands.last()
+                assertEquals("hg-rec-1", sent["host_generation"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("interrupt", sent["command"]!!.jsonObject["action"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(sent["client_cmd_id"], json.parseToJsonElement(rawCancel).jsonObject["commandId"])
+            }
+
+            // 5. Caller cancellation (isCancelled) aborts read_session with 499 CLIENT_ABORTED
+            // and preserves commandId as indeterminate when cancelling POST /commands
+            val (okAborted, rawAborted) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject {
+                    put("runnerId", "pc-rec")
+                    put("action", "read_session")
+                    put("hubSessionId", "hub-running-1")
+                    put("after", 0)
+                },
+                isCancelled = { true },
+            )!!
+            assertFalse(okAborted)
+            assertTrue(rawAborted.contains("CLIENT_ABORTED"))
+
+            val cancelChecks = AtomicInteger(0)
+            val (okMidAbort, rawMidAbort) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject {
+                    put("runnerId", "pc-rec")
+                    put("action", "dispatch_session")
+                    put("hubSessionId", "hub-499")
+                    put("prompt", "abort on post")
+                },
+                // First 2 checks happen during GET /v3/remote/sessions; flip cancelled before POST /commands
+                isCancelled = { cancelChecks.incrementAndGet() >= 3 },
+            )!!
+            assertFalse(okMidAbort)
+            val obj499 = json.parseToJsonElement(rawMidAbort).jsonObject
+            assertEquals("COMMAND_OUTCOME_UNKNOWN", obj499["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("indeterminate", obj499["status"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("hub-499", obj499["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+            assertTrue(obj499["commandId"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+
+            // 6. OnDeviceAgentRunner repeat-call threshold widens only for pc_control(read_session)
+            assertEquals(
+                9,
+                dev.tanner.osmat.keepalive.OnDeviceAgentRunner.resolveRepeatCallBlockThreshold(
+                    "pc_control",
+                    buildJsonObject { put("action", "read_session"); put("runnerId", "pc-rec") },
+                ),
+            )
+            assertEquals(
+                3,
+                dev.tanner.osmat.keepalive.OnDeviceAgentRunner.resolveRepeatCallBlockThreshold(
+                    "pc_control",
+                    buildJsonObject { put("action", "dispatch_session"); put("runnerId", "pc-rec") },
+                ),
+            )
+            assertEquals(
+                3,
+                dev.tanner.osmat.keepalive.OnDeviceAgentRunner.resolveRepeatCallBlockThreshold(
+                    "list_files",
+                    buildJsonObject {},
+                ),
+            )
+        } finally {
+            stopServer()
+            tempDir.deleteRecursively()
+        }
+    }
 }

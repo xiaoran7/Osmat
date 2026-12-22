@@ -216,7 +216,9 @@ class AgentHubGatewayClient(
         pathWithQuery: String,
         requestBody: String?,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
+        isCancelled: (() -> Boolean)? = null,
     ): GatewayCallResult {
+        if (isRequestCancelled(isCancelled)) return clientAbortedResult()
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
             ?: return GatewayCallResult(
@@ -256,9 +258,9 @@ class AgentHubGatewayClient(
         }
         val isLongPoll = querySuffix.contains("wait_ms=", ignoreCase = true)
         val allowRetry = upperMethod == "GET" && !isLongPoll
-        val coalesce = allowRetry && isCoalesceableReadPath(normalizedPath)
+        val coalesce = allowRetry && isCancelled == null && isCoalesceableReadPath(normalizedPath)
         if (!coalesce) {
-            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
         }
 
         val flightKey = "$targetUrl|${cfg.token.hashCode()}|${cfg.cookie.hashCode()}|${cfg.cfClientId.hashCode()}"
@@ -266,11 +268,11 @@ class AgentHubGatewayClient(
         val existing = inFlightGets.putIfAbsent(flightKey, created)
         if (existing != null) {
             return runCatching { existing.get() }.getOrElse {
-                executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+                executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
             }
         }
         return try {
-            val result = executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+            val result = executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
             created.complete(result)
             result
         } catch (t: Throwable) {
@@ -279,6 +281,31 @@ class AgentHubGatewayClient(
         } finally {
             inFlightGets.remove(flightKey, created)
         }
+    }
+
+    private fun isRequestCancelled(isCancelled: (() -> Boolean)?): Boolean =
+        isCancelled?.invoke() == true || Thread.currentThread().isInterrupted
+
+    private fun clientAbortedResult(): GatewayCallResult = GatewayCallResult(
+        ok = false,
+        status = 499,
+        bodyJson = """{"ok":false,"error":"CLIENT_ABORTED","code":"CLIENT_ABORTED","message":"Request cancelled by caller."}""",
+    )
+
+    private fun sleepWithCancel(delayMs: Long, isCancelled: (() -> Boolean)?): Boolean {
+        var remaining = delayMs
+        while (remaining > 0L) {
+            if (isRequestCancelled(isCancelled)) return false
+            val step = minOf(remaining, 50L)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            remaining -= step
+        }
+        return !isRequestCancelled(isCancelled)
     }
 
     private fun executeProxyJson(
@@ -290,14 +317,17 @@ class AgentHubGatewayClient(
         cfg: SecureConfigStore.AgentHubGatewayConfig,
         effectiveReadTimeout: Int,
         allowRetry: Boolean,
+        isCancelled: (() -> Boolean)? = null,
     ): GatewayCallResult {
         val maxAttempts = if (allowRetry) MAX_IDEMPOTENT_GET_ATTEMPTS else 1
         var lastResult: GatewayCallResult? = null
         var lastError: Exception? = null
 
         for (attempt in 0 until maxAttempts) {
+            if (isRequestCancelled(isCancelled)) return clientAbortedResult()
             if (attempt > 0) {
-                runCatching { Thread.sleep(RETRY_BACKOFF_MS[minOf(attempt - 1, RETRY_BACKOFF_MS.lastIndex)]) }
+                val backoff = RETRY_BACKOFF_MS[minOf(attempt - 1, RETRY_BACKOFF_MS.lastIndex)]
+                if (!sleepWithCancel(backoff, isCancelled)) return clientAbortedResult()
             }
             var conn: HttpURLConnection? = null
             var shouldDisconnect = false
@@ -351,10 +381,12 @@ class AgentHubGatewayClient(
                 return res
             } catch (e: IOException) {
                 shouldDisconnect = true
+                if (isRequestCancelled(isCancelled)) return clientAbortedResult()
                 lastError = e
                 if (!allowRetry || attempt + 1 >= maxAttempts) break
             } catch (e: Exception) {
                 shouldDisconnect = true
+                if (isRequestCancelled(isCancelled)) return clientAbortedResult()
                 lastError = e
                 break
             } finally {

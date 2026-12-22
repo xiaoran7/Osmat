@@ -13,6 +13,12 @@ import type { WireToolSchema } from '@osmat/protocol';
 import type { AgentHubGatewayClient } from './agenthub-client.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import {
+  asObject,
+  executePcControlAction,
+  extractRunnerMeta,
+  type CrossDeviceToolResult,
+} from './cross-device-pc-actions.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -73,37 +79,6 @@ const BLOCKED_PUBLIC_RELAY_HOSTS = [
   'stun.cloudflare.com',
 ];
 
-const REMOTE_WORKSPACE_ID_RE = /^ws-[A-Za-z0-9_-]{1,24}-[0-9a-f]{16}$/u;
-
-function isEphemeralRemoteWorkspace(wsId: string, label?: string): boolean {
-  const idLower = wsId.toLowerCase();
-  if (
-    idLower.startsWith('ws-_tmp') ||
-    idLower.startsWith('ws-.tmp') ||
-    idLower.startsWith('ws-agenthub-native-') ||
-    idLower.startsWith('ws-temp-') ||
-    idLower.startsWith('ws-probe-workspace-') ||
-    idLower.startsWith('ws-outputs-')
-  ) {
-    return true;
-  }
-  const lbl = (label ?? '').replace(/\\/g, '/').toLowerCase();
-  return (
-    lbl.includes('/appdata/local/temp') ||
-    lbl.includes('/.claude/worktrees/') ||
-    lbl.includes('/_scratch/') ||
-    lbl.includes('/e2e-data/')
-  );
-}
-
-function normalizeRemoteAgentType(raw: unknown, available: string[]): string {
-  const clean = String(raw ?? '').trim().toLowerCase();
-  if (!clean || clean === 'auto') return available.includes('osmat') ? 'osmat' : 'codex';
-  if (clean === 'claude' || clean === 'claude-code' || clean === 'claude_code') return 'claude_code';
-  if (clean === 'antigravity' || clean === 'agy') return 'antigravity';
-  return clean;
-}
-
 function isStrictPrivateOrTailnetHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h === '::1' || h.endsWith('.ts.net')) return true;
@@ -151,49 +126,6 @@ export function sanitizeRemoteControlUrl(
   } catch {
     return { isTailnet: false, normalized: '' };
   }
-}
-
-function asObject(val: unknown): Record<string, unknown> | null {
-  return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
-}
-
-function extractRunnerMeta(rawRunner: Record<string, unknown>): {
-  id: string;
-  name: string;
-  online: boolean;
-  hostGeneration: string;
-  workspaces: string[];
-  workspaceLabels: Record<string, string>;
-  availableAgents: string[];
-} {
-  const hello = asObject(rawRunner.hello);
-  const id = String(rawRunner.runner_id ?? rawRunner.id ?? '').trim();
-  const name = String(
-    hello?.device_name ?? rawRunner.device_name ?? rawRunner.deviceName ?? id,
-  ).trim() || id;
-  const hostGeneration = String(
-    hello?.host_generation ?? rawRunner.host_generation ?? rawRunner.hostGeneration ?? '',
-  ).trim();
-  const rawWs = Array.isArray(hello?.workspaces)
-    ? hello.workspaces
-    : Array.isArray(rawRunner.workspaces)
-      ? rawRunner.workspaces
-      : [];
-  const workspaces = rawWs.filter((w): w is string => typeof w === 'string' && w.trim().length > 0);
-  const workspaceLabels: Record<string, string> = {};
-  const rawLabels = asObject(hello?.workspace_labels ?? rawRunner.workspace_labels);
-  if (rawLabels) {
-    for (const [k, v] of Object.entries(rawLabels)) {
-      if (typeof v === 'string' && v.trim()) workspaceLabels[k] = v.trim();
-    }
-  }
-  const rawAgents = Array.isArray(hello?.available_agents) ? hello.available_agents : [];
-  const availableAgents = rawAgents
-    .map((item) => asObject(item))
-    .filter((a): a is Record<string, unknown> => Boolean(a && a.available !== false && a.launchable !== false))
-    .map((a) => String(a.id ?? '').trim())
-    .filter(Boolean);
-  return { id, name, online: Boolean(rawRunner.online), hostGeneration, workspaces, workspaceLabels, availableAgents };
 }
 
 export class CrossDeviceBridge {
@@ -245,16 +177,19 @@ export class CrossDeviceBridge {
     return this.getConfig();
   }
 
-  public async listPeers(): Promise<{ ok: boolean; pcs: CrossDevicePeerSummary[]; phones: CrossDevicePeerSummary[]; warning?: string }> {
+  public async listPeers(
+    options?: { signal?: AbortSignal },
+  ): Promise<{ ok: boolean; pcs: CrossDevicePeerSummary[]; phones: CrossDevicePeerSummary[]; warning?: string }> {
     const pcs: CrossDevicePeerSummary[] = [];
     const phones: CrossDevicePeerSummary[] = [];
     const status = this.agentHubClient.getStatusSummary();
+    const proxyOpts = options?.signal ? { signal: options.signal } : {};
     let warning: string | undefined;
 
     if (status.configured && status.hasAuth) {
       const [sessionsRes, mobileRes] = await Promise.all([
-        this.agentHubClient.proxyJson('GET', '/v3/remote/sessions'),
-        this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes'),
+        this.agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, proxyOpts),
+        this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes', undefined, proxyOpts),
       ]);
       if (sessionsRes.ok && Array.isArray(sessionsRes.body.runners)) {
         for (const raw of sessionsRes.body.runners as Array<Record<string, unknown>>) {
@@ -316,6 +251,7 @@ export class CrossDeviceBridge {
     runnerId?: string;
     deviceName?: string;
     isLocalHost?: boolean;
+    signal?: AbortSignal;
   }): Promise<RemoteControlSessionPlan> {
     const runnerId = (params.runnerId ?? '').trim();
     const deviceName = params.deviceName?.trim() || runnerId || 'Workstation';
@@ -368,7 +304,8 @@ export class CrossDeviceBridge {
       }
     } else if (runnerId) {
       const encoded = encodeURIComponent(runnerId);
-      const rcRes = await this.agentHubClient.proxyJson('POST', `/v3/remote/runners/${encoded}/remote-control/session`, {});
+      const proxyOpts = params.signal ? { signal: params.signal } : {};
+      const rcRes = await this.agentHubClient.proxyJson('POST', `/v3/remote/runners/${encoded}/remote-control/session`, {}, proxyOpts);
       if (rcRes.ok) {
         source = 'osmat-runner';
         const b = rcRes.body;
@@ -381,7 +318,7 @@ export class CrossDeviceBridge {
         ingestGenericEndpoint(b.coord_url ?? b.coordUrl, b.relay_url ?? b.relayUrl);
         hostRunning = b.host_running !== false;
       } else {
-        const sysRes = await this.agentHubClient.proxyJson('GET', `/v3/remote/runners/${encoded}/system`);
+        const sysRes = await this.agentHubClient.proxyJson('GET', `/v3/remote/runners/${encoded}/system`, undefined, proxyOpts);
         if (sysRes.ok) {
           const snap = (asObject(sysRes.body.system) ?? asObject(sysRes.body.snapshot) ?? sysRes.body) as Record<string, unknown>;
           const rd = asObject(asObject(snap.remoteDesktop)?.openuu);
@@ -473,7 +410,9 @@ export class CrossDeviceBridge {
   public async executeTool(
     toolName: string,
     input: Record<string, unknown>,
-  ): Promise<{ ok: boolean; data?: unknown; code?: string; message?: string }> {
+    options?: { signal?: AbortSignal },
+  ): Promise<CrossDeviceToolResult> {
+    const signal = options?.signal;
     if (toolName === 'pc_list_devices' || toolName === 'pc_control') {
       if (!this.config.enablePcControlTools) {
         return {
@@ -483,117 +422,16 @@ export class CrossDeviceBridge {
         };
       }
       if (toolName === 'pc_list_devices') {
-        const peers = await this.listPeers();
+        const peers = await this.listPeers({ signal });
         return { ok: true, data: { pcs: peers.pcs, count: peers.pcs.length, warning: peers.warning } };
       }
-      const action = String(input.action ?? 'system_status').trim();
-      const runnerId = String(input.runnerId ?? input.runner_id ?? '').trim();
-      if (!runnerId) {
-        return { ok: false, code: 'MISSING_RUNNER_ID', message: 'runnerId is required. Call pc_list_devices first.' };
-      }
-      if (action === 'read_session') {
-        const hub = String(input.hubSessionId ?? '').trim();
-        const after = input.after ?? 0;
-        if (!hub || !Number.isSafeInteger(after) || Number(after) < 0) {
-          return { ok: false, code: 'INVALID_SESSION_CURSOR', message: 'Provide hubSessionId and a non-negative cursor.' };
-        }
-        const path = '/v3/remote/sessions/' + encodeURIComponent(runnerId) + '/' + encodeURIComponent(hub);
-        const commandId = String(input.commandId ?? '').trim();
-        const query = new URLSearchParams({ after: String(after) });
-        if (commandId) query.set('commandId', commandId);
-        const page = await this.agentHubClient.proxyJson('GET', path + '/replies?' + query);
-        if (!page.ok) return { ok: false, code: page.code ?? 'HTTP_' + page.status, message: 'Cannot read the delegated session.' };
-        if (commandId && (page.body.commandId !== commandId || !page.body.status)) {
-          return { ok: false, code: 'COMMAND_STATUS_UNAVAILABLE', message: 'Gateway did not return the requested command status.' };
-        }
-        return { ok: true, data: page.body };
-      }
-      if (action === 'system_status') {
-        const res = await this.agentHubClient.proxyJson('GET', `/v3/remote/runners/${encodeURIComponent(runnerId)}/system`);
-        if (res.ok) return { ok: true, data: res.body.system ?? res.body };
-        if (res.status === 404 || res.status === 501) {
-          return {
-            ok: false,
-            code: 'UNSUPPORTED_GATEWAY_FEATURE',
-            message: 'Gateway or target runner does not expose /v3/remote/runners/:id/system yet.',
-          };
-        }
-        return { ok: false, code: res.code ?? `HTTP_${res.status}`, message: String(res.body.message ?? 'Unable to read remote PC telemetry.') };
-      }
-      if (action === 'remote_control_info') {
-        const plan = await this.resolveRunnerRemoteControlSession({ runnerId });
-        return { ok: plan.ok, data: plan, message: plan.message };
-      }
-      if (action === 'dispatch_session') {
-        const prompt = String(input.prompt ?? '').trim();
-        if (!prompt) {
-          return { ok: false, code: 'PROMPT_REQUIRED', message: 'prompt is required for pc_control(action="dispatch_session").' };
-        }
-        const sessionsProxy = await this.agentHubClient.proxyJson('GET', '/v3/remote/sessions');
-        const sessionsSnap = this.localRunnerDirect
-          ? await this.localRunnerDirect.enrichRemoteSessionsResponse(sessionsProxy.status, sessionsProxy.body)
-          : sessionsProxy;
-        const runners = Array.isArray(sessionsSnap.body.runners) ? (sessionsSnap.body.runners as Array<Record<string, unknown>>) : [];
-        const targetRaw = runners.find((r) => String(r.runner_id ?? r.id ?? '') === runnerId);
-        const target = targetRaw ? extractRunnerMeta(targetRaw) : null;
-        if (!target || !target.online) {
-          return { ok: false, code: 'RUNNER_OFFLINE', message: `Target PC "${runnerId}" is offline or unreachable.` };
-        }
-        if (!target.hostGeneration) {
-          return { ok: false, code: 'MISSING_HOST_GENERATION', message: `Target PC "${runnerId}" has not reported host_generation yet.` };
-        }
-        const cursor = sessionsProxy.ok ? Number(sessionsProxy.body.cursor ?? 0) : 0;
-        const explicitSessionId = String(input.hubSessionId ?? input.hub_session_id ?? '').trim();
-        const clientCmdId = `xdev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const hubSessionId = explicitSessionId || `osmat-${clientCmdId}`;
-        const dispatchCommand = async (command: Record<string, unknown>, workspaceId?: string) => {
-          const payload = {
-            client_cmd_id: clientCmdId, hub_session_id: hubSessionId, host_generation: target.hostGeneration, command,
-          };
-          const session = { runnerId, hubSessionId, workspaceId, cursor, commandId: clientCmdId };
-          if (this.localRunnerDirect) {
-            const direct = await this.localRunnerDirect.executeCommandDirect(runnerId, payload);
-            if (direct.handled) {
-              if (direct.body.ok !== true) {
-                return { ok: false, code: String(direct.body.error ?? 'command_rejected'), message: String(direct.body.message ?? 'Local command rejected.') };
-              }
-              return { ok: true, data: { ...session, status: 'accepted', accepted: true, local: true } };
-            }
-          }
-          const res = await this.agentHubClient.proxyJson('POST', `/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, payload);
-          if (!res.ok && res.status < 500) {
-            return { ok: false, code: res.code ?? `HTTP_${res.status}`, message: String(res.body.message ?? 'Remote PC command rejected.') };
-          }
-          if (!res.ok || res.body.status !== 'queued' || res.body.client_cmd_id !== clientCmdId) {
-            return { ok: false, code: 'COMMAND_OUTCOME_UNKNOWN', data: { ...session, status: 'indeterminate' },
-              message: 'Use read_session with this commandId before retrying.' };
-          }
-          return { ok: true, data: { ...session, status: 'queued' } };
-        };
-
-        if (explicitSessionId) {
-          return dispatchCommand({ action: 'send_prompt', text: prompt, acquire_control: true });
-        }
-
-        const requestedWs = String(input.workspacePath ?? input.workspace_path ?? '').trim();
-        const validWorkspaces = target.workspaces.filter((w) => REMOTE_WORKSPACE_ID_RE.test(w));
-        const resolvedWs = requestedWs && requestedWs !== '.'
-          ? validWorkspaces.find(id => id === requestedWs || target.workspaceLabels[id] === requestedWs)
-          : validWorkspaces.find(id => !isEphemeralRemoteWorkspace(id, target.workspaceLabels[id])) ?? validWorkspaces[0];
-        if (!resolvedWs) {
-          return {
-            ok: false,
-            code: 'INVALID_WORKSPACE_ID',
-            message: 'A valid remote workspace ID (ws-*) is required to create a new PC session; call pc_list_devices to inspect workspaces.',
-          };
-        }
-        return dispatchCommand({
-          action: 'connect', mode: 'create', workspace_path: resolvedWs,
-          agent_type: normalizeRemoteAgentType(input.agent, target.availableAgents),
-          initial_prompt: { text: prompt },
-        }, resolvedWs);
-      }
-      return { ok: false, code: 'UNSUPPORTED_ACTION', message: `Unsupported pc_control action: "${action}".` };
+      return executePcControlAction({
+        agentHubClient: this.agentHubClient,
+        localRunnerDirect: this.localRunnerDirect,
+        resolveRemoteControl: (runnerId, sig) => this.resolveRunnerRemoteControlSession({ runnerId, signal: sig }),
+        input,
+        signal,
+      });
     }
 
     if (toolName === 'remote_phone_list' || toolName === 'remote_phone_control') {
@@ -605,14 +443,14 @@ export class CrossDeviceBridge {
         };
       }
       if (toolName === 'remote_phone_list') {
-        const peers = await this.listPeers();
+        const peers = await this.listPeers({ signal });
         return { ok: true, data: { phones: peers.phones, count: peers.phones.length, warning: peers.warning } };
       }
       const action = String(input.action ?? 'observe').trim();
       const nodeId = String(input.nodeId ?? input.node_id ?? '').trim();
       const params = (asObject(input.params) ?? input) as Record<string, unknown>;
 
-      const peers = await this.listPeers();
+      const peers = await this.listPeers({ signal });
       const chosen = nodeId
         ? peers.phones.find((p) => p.id === nodeId && p.online)
         : peers.phones.find((p) => p.online && p.transport === 'platform-mobile-node') ?? peers.phones.find((p) => p.online);
@@ -633,7 +471,7 @@ export class CrossDeviceBridge {
         'POST',
         `/v3/remote/mobile-nodes/${encodeURIComponent(chosen.id)}/invoke`,
         { action, params, timeout_ms: 25_000 },
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, ...(signal ? { signal } : {}) },
       );
       if (invokeRes.status === 404 || invokeRes.status === 501) {
         return {
@@ -659,7 +497,10 @@ export function buildCrossDeviceAgentToolsRuntime(
   bridge?: CrossDeviceBridge,
 ): {
   tools: WireToolSchema[];
-  execute: (call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+  execute: (
+    call: { name: string; input: Record<string, unknown> },
+    options?: { signal?: AbortSignal },
+  ) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 } | null {
   if (!bridge) return null;
   const cfg = bridge.getConfig();
@@ -674,17 +515,17 @@ export function buildCrossDeviceAgentToolsRuntime(
       },
       {
         name: 'pc_control',
-        description: 'dispatch_session starts or continues a PC task. For queued tasks use read_session with commandId to check acceptance before retrying. Read replies by cursor and append matching segments in order.',
+        description: 'dispatch_session starts or continues a PC task, cancel_session (or interrupt) stops an active turn. For queued or indeterminate tasks use read_session with commandId to check acceptance before retrying. Read replies by cursor and append matching segments in order.',
         inputSchema: {
           type: 'object',
           properties: {
             runnerId: { type: 'string', description: 'Target PC runner ID from pc_list_devices.' },
-            action: { type: 'string', enum: ['system_status', 'remote_control_info', 'dispatch_session', 'read_session'] },
+            action: { type: 'string', enum: ['system_status', 'remote_control_info', 'dispatch_session', 'read_session', 'cancel_session', 'interrupt'] },
             after: { type: 'integer', description: 'For read_session use the cursor returned by dispatch or the last page.' },
             commandId: { type: 'string', description: 'For read_session pass the commandId of a queued dispatch.' },
             prompt: { type: 'string', description: 'Prompt to dispatch when action="dispatch_session".' },
             workspacePath: { type: 'string', description: 'Remote workspace ID (ws-*) from pc_list_devices for new sessions.' },
-            hubSessionId: { type: 'string', description: 'Existing hub session ID when continuing an active remote session.' },
+            hubSessionId: { type: 'string', description: 'Existing hub session ID when continuing, reading, or canceling a remote session.' },
             agent: { type: 'string', description: 'Target agent engine (codex / claude_code / antigravity / osmat).' },
           },
           required: ['runnerId', 'action'],
@@ -720,9 +561,9 @@ export function buildCrossDeviceAgentToolsRuntime(
   const registered = new Set(tools.map((t) => t.name));
   return {
     tools,
-    execute: async (call) => {
+    execute: async (call, options) => {
       if (!registered.has(call.name)) return null;
-      const res = await bridge.executeTool(call.name, call.input);
+      const res = await bridge.executeTool(call.name, call.input, options);
       return {
         ok: res.ok,
         content: JSON.stringify(res),

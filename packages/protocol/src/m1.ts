@@ -340,7 +340,10 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   strengthProfile?: ModelStrengthProfile;
   tieredTools?: boolean;
   extraTools?: WireToolSchema[];
-  extraToolExecutor?: (call: WireToolCall) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+  extraToolExecutor?: (
+    call: WireToolCall,
+    options?: { signal?: AbortSignal },
+  ) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 }
 
 export interface LiveAgentLoopResult {

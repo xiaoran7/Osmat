@@ -459,6 +459,62 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(failRes.errorMessage).toBe('Upstream 502 Bad Gateway');
   });
 
+  it('allows up to 8 consecutive identical pc_control(read_session) polls before tripping repeat-call-circuit-breaker and forwards AbortSignal to extraToolExecutor', async () => {
+    const diy = makeDiy({ forcedGuards: ['repeat-call-circuit-breaker'] });
+    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('轮询远端任务', 'desktop'), diy, 'omo-guarded');
+    const { workspace } = createMemoryWorkspace();
+    const extraTools = [{
+      name: 'pc_control',
+      description: 'PC control',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          runnerId: { type: 'string' },
+          action: { type: 'string' },
+          hubSessionId: { type: 'string' },
+          after: { type: 'integer' },
+        },
+        required: ['runnerId', 'action'],
+      },
+    }];
+
+    let pollExecutions = 0;
+    let receivedSignal: AbortSignal | undefined;
+    const pollCall = { runnerId: 'pc-1', action: 'read_session', hubSessionId: 'hub-1', after: 10 };
+    const { streamTurn } = createScriptedStream([
+      ...Array.from({ length: 9 }, (_, i) => () => ({
+        toolCalls: [makeCall(`p${i + 1}`, 'pc_control', pollCall)],
+      })),
+      () => ({ text: '已停止重复轮询。' }),
+    ]);
+
+    const ac = new AbortController();
+    const res = await runAdaptiveAgentLoop({
+      prompt: '轮询远端任务',
+      sessionId: 'sess-read-poll-guard',
+      model: WEAK_MODEL,
+      decision,
+      diy,
+      streamTurn,
+      workspace,
+      maxTurns: 12,
+      tieredTools: false,
+      extraTools,
+      signal: ac.signal,
+      extraToolExecutor: async (_call, opts) => {
+        pollExecutions += 1;
+        receivedSignal = opts?.signal;
+        return { ok: true, content: JSON.stringify({ ok: true, data: { cursor: 10, state: 'running', replies: [] } }) };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(pollExecutions).toBe(8);
+    expect(receivedSignal).toBeDefined();
+    expect(receivedSignal?.aborted).toBe(false);
+    expect(res.guardsTriggered).toContain('repeat-call-circuit-breaker');
+  });
+
   it('enforces write-barrier ordering, CRLF grep $, cashier pre-check, session tier switch, prior-error filtering, and blind write_file lock', async () => {
     const diy = makeDiy();
     const { workspace } = createMemoryWorkspace({ 'existing.ts': 'export const oldVal = 1;\r\n' });

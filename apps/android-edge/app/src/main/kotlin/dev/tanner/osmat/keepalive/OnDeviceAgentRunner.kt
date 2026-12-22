@@ -10,6 +10,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -389,11 +390,12 @@ class OnDeviceAgentRunner(
                     val nextRepeats = if (callSig == lastCallSig) consecutiveRepeats + 1 else 1
                     consecutiveRepeats = nextRepeats
                     lastCallSig = callSig
+                    val repeatBlockThreshold = resolveRepeatCallBlockThreshold(call.name, call.arguments)
 
                     val (toolStatus, toolOk, toolOutputJson) = when {
-                        resolvedMode != "pi-sovereign" && nextRepeats >= 3 -> Triple("blocked", false, buildJsonObject {
+                        resolvedMode != "pi-sovereign" && nextRepeats >= repeatBlockThreshold -> Triple("blocked", false, buildJsonObject {
                             put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
-                            put("error", "Tool '${call.name}' repeated 3 consecutive times with identical arguments; blocked to break loop.")
+                            put("error", "Tool '${call.name}' repeated $repeatBlockThreshold consecutive times with identical arguments; blocked to break loop.")
                         }.toString())
                         call.parseError != null -> Triple("failed", false, buildJsonObject {
                             put("ok", false); put("code", "INVALID_TOOL_ARGUMENTS_JSON")
@@ -497,8 +499,14 @@ class OnDeviceAgentRunner(
             }
             if (dec.allowInSession) sessionAllowedTools.add(call.name)
         }
+        val currentJob = currentCoroutineContext()[Job]
+        val isCancelled: () -> Boolean = {
+            runControl?.isCancelled?.invoke() == true ||
+                currentJob?.isCancelled == true ||
+                Thread.currentThread().isInterrupted
+        }
         val (ok, rawOut) = OnDeviceAgentHelpers.executeOnDeviceTool(
-            toolDeps, call.name, call.arguments, params.sessionId, onTodoUpdated, onShellDelta, runControl?.onActiveProcess,
+            toolDeps, call.name, call.arguments, params.sessionId, onTodoUpdated, onShellDelta, runControl?.onActiveProcess, isCancelled,
         )
         val status = when {
             ok -> "completed"
@@ -556,6 +564,17 @@ class OnDeviceAgentRunner(
     companion object {
         const val DEFAULT_MAX_TURNS = 25
         private const val MAX_ALLOWED_TURNS = 48
+        internal const val DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3
+        internal const val READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD = 9
+
+        internal fun resolveRepeatCallBlockThreshold(toolName: String, arguments: JsonObject): Int {
+            val action = (arguments["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+            return if (toolName == "pc_control" && action == "read_session") {
+                READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD
+            } else {
+                DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD
+            }
+        }
 
         fun buildToolSpecs(enabledMagpieMcpServers: List<String> = emptyList(), dovetEnabled: Boolean = false): List<PhoneDirectWireClient.AgentToolSpec> =
             OnDeviceAgentHelpers.buildToolSpecs(enabledMagpieMcpServers, dovetEnabled)
