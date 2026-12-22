@@ -498,7 +498,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     );
 
     expect(html).toContain('选择 Agent');
-    expect(html).toContain('aria-label="选择模型 · 思考强度"');
+    expect(html).toContain('<span class="sr-only"> · 选择模型 · 思考强度</span>');
     expect(html).toContain('默认模型');
     expect(html).not.toContain('is-effort');
     expect(html).toContain('权限');
@@ -546,7 +546,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       }),
     );
 
-    expect(html).toContain('aria-label="选择模型 · 思考强度"');
+    expect(html).toContain('<span class="sr-only"> · 选择模型 · 思考强度</span>');
     expect(html).toContain('o3');
   });
 

@@ -383,6 +383,7 @@ body {
 code, pre, .mono { font-family: var(--font-mono); }
 strong, b { font-weight: 600; }
 .tabular { font-variant-numeric: tabular-nums lining-nums; }
+.sr-only,
 .visually-hidden:where(:not(:focus-within, :active)) {
   position: absolute !important;
   clip-path: inset(50%) !important;

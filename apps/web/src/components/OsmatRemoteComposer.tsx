@@ -499,7 +499,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               type="button"
               className={`composer-workspace-pill${openMenu === 'workspace' ? ' active' : ''}`}
               aria-expanded={openMenu === 'workspace'}
-              aria-label={t.pickWorkspace}
               title={activeRemoteLaunch ? `${activeRemoteLaunch.runnerName} · ${activeRemoteLaunch.displayPath || activeRemoteLaunch.label}` : (currentWsPath || t.pickWorkspace)}
               onClick={() => {
                 if (isMobile) textareaRef.current?.blur();
@@ -519,6 +518,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               {!activeRemoteLaunch && isWelcomeComposer && currentWsLabel ? (
                 <span className="composer-ws-origin-tag">{t.localLabel}</span>
               ) : null}
+              <span className="sr-only"> · {t.pickWorkspace}</span>
               <IconChevronDown size={12} />
             </button>
 
@@ -542,7 +542,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
             <div ref={agentWrapRef} className="remote-attach-menu-wrap" data-composer-popover="remote-agent-trigger">
               <button type="button" className="composer-workspace-pill is-remote-agent-trigger"
                 aria-expanded={openMenu === 'remote-agent'} title={activeRemoteAgentLabel || currentAgent?.label}
-                aria-label={t.selectRemoteAgent}
                 onClick={() => {
                   if (isMobile) textareaRef.current?.blur();
                   if (openMenu !== 'remote-agent' && agentHub?.configured) void agentHub.refreshSnapshot({ silent: true, forceHello: true });
@@ -550,6 +549,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                 }}>
                 <AgentHubBrandIcon agent={activeRemoteAgentId || store.selectedAgentId} size={16} />
                 <span className="composer-tool-label">{activeRemoteAgentLabel || (currentAgent?.id === 'osmat' ? 'Osmat' : currentAgent?.label || store.selectedAgentId)}</span>
+                <span className="sr-only"> · {t.selectRemoteAgent}</span>
                 <IconChevronDown size={12} />
               </button>
               {openMenu === 'remote-agent' && (

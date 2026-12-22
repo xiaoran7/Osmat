@@ -148,9 +148,10 @@ export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef 
   const label = isEn ? item.en : item.zh;
   return (
     <button ref={buttonRef} type="button" className="composer-tool-btn is-permission" aria-expanded={open}
-      aria-label={MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} aria-description={label} title={label} onClick={onClick}>
+      aria-description={label} title={label} onClick={onClick}>
       {mode === 'auto' ? <IconShieldKey size={17} /> : <ShieldOff size={17} strokeWidth={1.85} aria-hidden="true" />}
       <span className="composer-tool-label">{isEn ? item.shortEn : item.zh}</span>
+      <span className="sr-only"> · {MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel}</span>
       <IconChevronDown size={12} className="composer-tool-caret" />
     </button>
   );

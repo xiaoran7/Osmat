@@ -544,7 +544,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   --effort-fill: linear-gradient(105deg, #260e4b, var(--effort-violet), #39215f);
 }
 .ah-effort-model { align-self: center; width: min(202px, 100%); padding: 3px 10px; }
-.ah-effort-model > span { display: flex; align-items: center; justify-content: center; gap: 3px; min-height: 1lh; }
+.ah-effort-model > span:not(.sr-only) { display: flex; align-items: center; justify-content: center; gap: 3px; min-height: 1lh; }
 .ah-effort-model span span, .ah-effort-level { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ah-effort-model svg { flex: none; }
 .ah-effort-level { display: block; font-size: 1rem; font-weight: 500; color: var(--effort-accent); }

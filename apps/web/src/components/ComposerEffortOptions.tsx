@@ -98,10 +98,11 @@ export function ComposerModelControl<Level extends string>({
   return (
     <div className="composer-tier-wrap is-model-wrap" data-composer-popover="model-trigger">
       <button ref={anchorRef} type="button" className="composer-tool-btn is-model" aria-expanded={open}
-        aria-haspopup="dialog" aria-label={title} aria-description={`${modelLabel} · ${label}`}
+        aria-haspopup="dialog" aria-description={`${modelLabel} · ${label}`}
         title={`${modelLabel} · ${label}  Ctrl+Shift+M`} aria-keyshortcuts="Control+Shift+M" onClick={onToggle}>
         <span className="composer-model-label">{modelLabel}</span>
         {!!supported?.length && <span key={value} className="composer-effort-label" data-level={value}>{label}</span>}
+        <span className="sr-only"> · {title}</span>
       </button>
       {style && (open || visible) && createPortal(
         <div ref={panel} data-composer-popover={showModels ? 'model' : 'effort'} inert={!open}
@@ -177,9 +178,10 @@ export function ComposerEffortOptions<Level extends string>({
 
   return (
     <div className="ah-effort-picker" style={style} data-level={current} data-persistent={Boolean(persistent)}>
-      <button type="button" className="ah-effort-model" onClick={onOpenModel} title={switchModel} aria-label={switchModel}>
+      <button type="button" className="ah-effort-model" onClick={onOpenModel} title={switchModel}>
         <strong className="ah-effort-level" key={current}>{continuous ? persistentLabel : label}</strong>
         <span><span>{continuous ? persistentHint : modelLabel}</span>{!continuous && <IconChevronRight size={13} />}</span>
+        <span className="sr-only"> · {continuous ? switchModel : text.switchModel}</span>
       </button>
       {last > 0 || persistent ? (
         <div className="ah-effort-strip" data-dragging={drag !== null}>

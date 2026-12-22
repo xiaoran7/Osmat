@@ -74,10 +74,10 @@ function AuthTopBar({
           type="button"
           className="osmat-auth-util-btn"
           onClick={onToggleLocale}
-          aria-label={isEn ? 'Switch to Chinese' : '切换为英文'}
         >
           <IconGlobe size={15} />
           <span>{isEn ? '中文' : 'EN'}</span>
+          <span className="sr-only"> · {isEn ? 'Switch to Chinese' : '切换为英文'}</span>
         </button>
         <button
           type="button"

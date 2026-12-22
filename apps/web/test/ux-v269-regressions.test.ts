@@ -257,9 +257,10 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     const partial = renderHistory({ activeContext: { used: 42, window: 0, source: 'usage_only' } });
     expect(partial).toContain('aria-label="上下文占用 · 42"');
     expect(partial).not.toContain('ctx-ring-fill');
-    const model = buttons.filter(button => button.includes('aria-label="选择模型 · 思考强度"'));
+    const model = buttons.filter(button => button.includes('<span class="sr-only"> · 选择模型 · 思考强度</span>'));
     expect(model).toHaveLength(1);
     expect(model[0]).toContain('composer-model-label');
+    expect(model[0]).not.toContain('aria-label=');
     expect(composerHtml).not.toContain('aria-label="思考强度"');
   });
 

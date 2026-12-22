@@ -440,9 +440,9 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           </span>
           <div className="ah-queued-actions">
             {queueLength > 1 && onQueueIndexChange && (
-              <button type="button" className="remote-card-mini-copy" aria-label={isEn ? 'Next queued message' : '查看下一条排队消息'}
+              <button type="button" className="remote-card-mini-copy"
                 onClick={() => onQueueIndexChange((queueIndex + 1) % queueLength)}>
-                {queueIndex + 1}/{queueLength} <IconChevronDown size={12} />
+                {queueIndex + 1}/{queueLength}<span className="sr-only"> · {isEn ? 'Next queued message' : '查看下一条排队消息'}</span> <IconChevronDown size={12} />
               </button>
             )}
             {canSteer && queuedState !== 'failed' && !queuedPrompt.startsWith('/') && !sendingQueued ? (
