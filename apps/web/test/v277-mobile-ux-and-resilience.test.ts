@@ -28,6 +28,7 @@ import {
   resetAndroidLoopbackTokenCacheForTest,
   syncAndroidLoopbackTokenFromNative,
 } from '../src/state/productAndroidBridge';
+import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 import type { RemoteCommandRecord, RemoteSessionInfo, RemoteTranscriptItem } from '../src/lib/agenthubRemoteClient';
 
 function makeRemoteSession(overrides: Partial<RemoteSessionInfo> = {}): RemoteSessionInfo {
@@ -373,5 +374,56 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
       (globalThis as { window?: unknown }).window = prevWindow;
       resetAndroidLoopbackTokenCacheForTest();
     }
+  });
+
+  it('9. guards desktop/mobile IME Enter confirmation, Safari post-compositionend ordering, fast follow-up Enter, and blur/reset recovery', async () => {
+    let nowMs = 1000;
+    const guard = createImeCompositionGuard({ now: () => nowMs });
+
+    // 1. Active composition & Process / keyCode 229 signals suppress Enter
+    expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: true } })).toBe(true);
+    expect(guard.isComposingKeyEvent({ key: 'Process', nativeEvent: { isComposing: false } })).toBe(true);
+    expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false, keyCode: 229 } })).toBe(true);
+
+    // 2. Mobile WebView aborted composition: compositionstart -> blur without compositionend must not stick
+    guard.onCompositionStart();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false } })).toBe(true);
+    guard.onBlur();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false } })).toBe(false);
+
+    // 3. Safari/WebKit same-tick post-compositionend Enter is suppressed; immediate second deliberate Enter sends
+    guard.onCompositionStart();
+    guard.onCompositionEnd({ timeStamp: 1000 });
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1001, nativeEvent: { isComposing: false } })).toBe(true);
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1020, nativeEvent: { isComposing: false } })).toBe(false);
+
+    // 4. Safari/WebKit async post-compositionend Enter within 100ms window (after microtask drains) is suppressed
+    nowMs = 2000;
+    guard.onCompositionStart();
+    guard.onCompositionEnd({ timeStamp: 2000 });
+    await Promise.resolve();
+    nowMs = 2060;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 2060, nativeEvent: { isComposing: false } })).toBe(true);
+    // Second deliberate Enter right after is allowed
+    nowMs = 2080;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 2080, nativeEvent: { isComposing: false } })).toBe(false);
+
+    // 5. Next non-Enter key clears post-compositionend suppression immediately for fast Enter-to-send
+    nowMs = 3000;
+    guard.onCompositionStart();
+    guard.onCompositionEnd({ timeStamp: 3000 });
+    await Promise.resolve();
+    nowMs = 3015;
+    expect(guard.isComposingKeyEvent({ key: 'a', timeStamp: 3015, nativeEvent: { isComposing: false } })).toBe(false);
+    nowMs = 3030;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 3030, nativeEvent: { isComposing: false } })).toBe(false);
+
+    // 6. Enter after conservative 100ms window passes through without being blocked
+    nowMs = 4000;
+    guard.onCompositionStart();
+    guard.onCompositionEnd({ timeStamp: 4000 });
+    await Promise.resolve();
+    nowMs = 4120;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 4120, nativeEvent: { isComposing: false } })).toBe(false);
   });
 });

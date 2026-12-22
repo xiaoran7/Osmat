@@ -16,7 +16,9 @@ import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
+import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
+import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { I18nProvider } from '../src/i18n/messages';
@@ -690,5 +692,51 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
     expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+  });
+
+  it('renders ComposerWorkspaceMenu search and browse inputs cleanly and suppresses IME Enter/navigation until committed', () => {
+    const store = createStubStore({
+      workspaces: [{ id: 'ws-1', label: '中文项目', path: 'D:/Projects/中文项目' }] as OsmatProductStore['workspaces'],
+    });
+    const searchHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(ComposerWorkspaceMenu, {
+          store,
+          currentWsPath: '',
+          currentWsLabel: '',
+          initialMode: 'workspaces',
+          onClose: () => {},
+        }),
+      ),
+    );
+    expect(searchHtml).toContain('type="search"');
+
+    const browseHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(ComposerWorkspaceMenu, {
+          store,
+          currentWsPath: 'D:/Projects/中文项目',
+          currentWsLabel: '中文项目',
+          initialMode: 'browse',
+          onClose: () => {},
+        }),
+      ),
+    );
+    expect(browseHtml).toContain('type="text"');
+
+    let nowMs = 500;
+    const guard = createImeCompositionGuard({ now: () => nowMs });
+    guard.onCompositionStart();
+    expect(guard.isComposingKeyEvent({ key: 'ArrowDown', nativeEvent: { isComposing: false } })).toBe(true);
+    expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false } })).toBe(true);
+    guard.onCompositionEnd({ timeStamp: 510 });
+    nowMs = 515;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 515, nativeEvent: { isComposing: false } })).toBe(true);
+    guard.reset();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 520, nativeEvent: { isComposing: false } })).toBe(false);
   });
 });

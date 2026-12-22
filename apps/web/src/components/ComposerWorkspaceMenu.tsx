@@ -16,6 +16,7 @@ import {
   ensureDesktopLocalHub, getActiveCssZoom, isMobilePlatformContext, isTauriDesktopHost,
 } from '../utils/tauriHostBridge';
 import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreloader';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useI18n } from '../i18n/messages';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import { buildCleanRunnerWorkspaces } from '../lib/agenthubWorkspaceFormat';
@@ -98,6 +99,7 @@ export function ComposerWorkspaceMenu({
   const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
   const [isMobileSheet, setIsMobileSheet] = useState<boolean>(isMobile);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const imeGuard = useImeCompositionGuard({ scopeKey: dirMode });
 
   useEffect(() => {
     setDirMode(initialMode);
@@ -208,6 +210,7 @@ export function ComposerWorkspaceMenu({
   const canBrowseOrGit = store.connectionMode === 'server-hub';
 
   const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (imeGuard.isComposingKeyEvent(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setKeyboardNavActive(true);
@@ -220,6 +223,7 @@ export function ComposerWorkspaceMenu({
       );
     } else if (e.key === 'Enter' && (keyboardNavActive || searchQuery.trim().length > 0) && filteredWorkspaces[safeHighlightIdx]) {
       e.preventDefault();
+      imeGuard.reset();
       onSelectRemoteLaunchTarget?.(null);
       if (!isAndroidStandalone) void store.selectWorkspacePath(filteredWorkspaces[safeHighlightIdx]!.path);
       onClose();
@@ -539,6 +543,9 @@ export function ComposerWorkspaceMenu({
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  onCompositionStart={imeGuard.onCompositionStart}
+                  onCompositionEnd={imeGuard.onCompositionEnd}
+                  onBlur={imeGuard.onBlur}
                   onKeyDown={handleSearchKeyDown}
                   placeholder={isEn ? 'Search Projects' : '搜索工作区或分支…'}
                   aria-label={isEn ? 'Search Projects' : '搜索工作区'}
@@ -689,9 +696,14 @@ export function ComposerWorkspaceMenu({
               type="text"
               value={customPathInput}
               onChange={(e) => setCustomPathInput(e.target.value)}
+              onCompositionStart={imeGuard.onCompositionStart}
+              onCompositionEnd={imeGuard.onCompositionEnd}
+              onBlur={imeGuard.onBlur}
               onKeyDown={(e) => {
+                if (imeGuard.isComposingKeyEvent(e)) return;
                 if (e.key === 'Enter' && customPathInput.trim()) {
                   e.preventDefault();
+                  imeGuard.reset();
                   onSelectRemoteLaunchTarget?.(null);
                   void store.selectWorkspacePath(customPathInput.trim());
                   onClose();

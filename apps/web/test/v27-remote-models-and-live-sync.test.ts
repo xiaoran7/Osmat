@@ -40,6 +40,7 @@ import {
 } from '../src/state/useRemoteComposerPreferences';
 import { mergeHelloRunners, mergeSlimRunnersWithoutFlash, stabilizeSessions, type AgentHubGlobalStore } from '../src/state/agentHubDiff';
 import type { OsmatProductStore } from '../src/types/product';
+import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 
 function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo {
   return {
@@ -596,5 +597,24 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
 
     const mobileRemoteChoices = resolveRunnerRemoteAgents(localRunner, { excludeOsmat: false });
     expect(mobileRemoteChoices.some((c) => c.brandId === 'osmat')).toBe(true);
+  });
+
+  it('resets shared IME composition guard on session/scope switch and submit so Enter-to-send never sticks', async () => {
+    let nowMs = 1000;
+    const guard = createImeCompositionGuard({ now: () => nowMs });
+
+    // Simulate switching sessions mid-composition without compositionend firing
+    guard.onCompositionStart();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1010, nativeEvent: { isComposing: false } })).toBe(true);
+    guard.reset();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1015, nativeEvent: { isComposing: false } })).toBe(false);
+
+    // Simulate explicit reset right after compositionend (e.g. submit or scope change before microtask drains)
+    guard.onCompositionStart();
+    guard.onCompositionEnd({ timeStamp: 1050 });
+    guard.reset();
+    await Promise.resolve();
+    nowMs = 1060;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1060, nativeEvent: { isComposing: false } })).toBe(false);
   });
 });

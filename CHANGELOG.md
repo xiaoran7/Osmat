@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 抽取共享 IME 组合输入守卫 Hook `useImeCompositionGuard`（`apps/web/src/utils/useImeCompositionGuard.ts`）并接入 `AgentHubComposer`、`OsmatRemoteComposer` 与 `ComposerWorkspaceMenu` 的搜索及自定义路径输入框，统一处理 `compositionstart`/`compositionend`、`isComposing`/`Process`/`keyCode === 229`、Safari/WebKit 组合结束同帧微任务与 100 ms 尾随回车抑制，并在失焦、会话/作用域切换、菜单关闭及提交时自动复位，避免中文/日文选词误发送与移动端 WebView 回车发送卡死。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

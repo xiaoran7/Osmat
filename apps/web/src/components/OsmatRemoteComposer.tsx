@@ -22,6 +22,7 @@ import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import {
   attachFilesToComposerQuotes, ComposerApprovalBanner, ComposerDelegateFolderModal,
   ComposerFoldedPill, ComposerImageTray, ComposerQueuedBar, ComposerQuotesTray,
@@ -143,8 +144,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const agentWrapRef = useRef<HTMLDivElement | null>(null);
   const gitWrapRef = useRef<HTMLDivElement | null>(null);
   const permWrapRef = useRef<HTMLDivElement | null>(null);
-  const isComposingRef = useRef<boolean>(false);
-  const lastCompEndRef = useRef<number | null>(null);
 
   const strengthItems: ReadonlyArray<{ value: ModelStrengthProfile; label: string; desc: string }> = useMemo(
     () => [
@@ -219,6 +218,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const attachedImages = store.attachedImages ?? [];
   const canSendIdle = Boolean(composerText.trim() || store.quotes.length || attachedImages.length);
   const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning;
+  const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible && !collapsed ? draftScopeKey : null });
   useEffect(() => {
     if (!stageVisible || collapsed) setOpenMenu(null);
   }, [stageVisible, collapsed]);
@@ -341,6 +341,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   };
 
   const dispatchMidRunPrompt = (rawText: string, alternate = false) => {
+    imeGuard.reset();
     const text = rawText.trim();
     if (!canSendIdle || !checkLocalImages()) return;
     const activeSid = store.activeSession?.sessionId;
@@ -366,6 +367,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    imeGuard.reset();
     if (voice.active) return;
     if (isCurrentSessionRunning) {
       if (canSendIdle) dispatchMidRunPrompt(composerText);
@@ -426,15 +428,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   };
 
   const handleTextareaKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    const nativeEvt = event.nativeEvent as KeyboardEvent & { keyCode?: number };
-    if (
-      nativeEvt.isComposing ||
-      isComposingRef.current ||
-      nativeEvt.keyCode === 229 ||
-      (lastCompEndRef.current !== null && Math.abs(event.timeStamp - lastCompEndRef.current) < 50)
-    ) {
-      return;
-    }
+    if (imeGuard.isComposingKeyEvent(event)) return;
     if (acMatch && acMatch.items.length > 0) {
       if (event.key === 'ArrowDown') { event.preventDefault(); setAcIndex((i) => (i + 1) % acMatch.items.length); return; }
       if (event.key === 'ArrowUp') { event.preventDefault(); setAcIndex((i) => (i - 1 + acMatch.items.length) % acMatch.items.length); return; }
@@ -655,8 +649,9 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               onSelect={(e) => syncCursorFromTextarea(e.currentTarget)}
               onClick={(e) => syncCursorFromTextarea(e.currentTarget)}
               onKeyUp={(e) => syncCursorFromTextarea(e.currentTarget)}
-              onCompositionStart={() => { isComposingRef.current = true; }}
-              onCompositionEnd={(e) => { isComposingRef.current = false; lastCompEndRef.current = e.timeStamp; syncCursorFromTextarea(e.currentTarget); }}
+              onCompositionStart={imeGuard.onCompositionStart}
+              onCompositionEnd={(e) => { imeGuard.onCompositionEnd(e); syncCursorFromTextarea(e.currentTarget); }}
+              onBlur={imeGuard.onBlur}
               onPaste={handleTextareaPaste}
               onKeyDown={handleTextareaKeyDown}
             />
@@ -734,6 +729,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         store={store}
         composerText={composerText}
         onClearDraft={() => {
+          imeGuard.reset();
           composerTextRef.current = '';
           writeSessionDraft(draftScopeKey, '');
           store.setComposerText('');

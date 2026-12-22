@@ -37,6 +37,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
@@ -200,7 +201,9 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const permBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const lastCompEndRef = useRef<number | null>(null);
+  const imeGuard = useImeCompositionGuard({
+    scopeKey: stageVisible ? `${session.runnerId}:${session.hubSessionId}:${session.agent ?? ''}` : null,
+  });
 
   const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {
@@ -359,6 +362,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
       return;
     }
+    imeGuard.reset();
     submitting.current = true;
     setOpenPopover(null);
     void onSubmitPrompt({
@@ -376,12 +380,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
-    const composing =
-      native.isComposing ||
-      native.keyCode === 229 ||
-      (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50);
-    if (composing) return;
+    if (imeGuard.isComposingKeyEvent(e)) return;
     if (slashMatch && slashMatch.items.length > 0) {
       if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIndex((i) => (i + 1) % slashMatch.items.length); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIndex((i) => (i - 1 + slashMatch.items.length) % slashMatch.items.length); return; }
@@ -551,10 +550,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             onClick={(event) => syncCursor(event.currentTarget)}
             onKeyUp={(event) => syncCursor(event.currentTarget)}
             onPaste={handlePaste}
+            onCompositionStart={imeGuard.onCompositionStart}
             onCompositionEnd={(event) => {
-              lastCompEndRef.current = event.timeStamp;
+              imeGuard.onCompositionEnd(event);
               syncCursor(event.currentTarget);
             }}
+            onBlur={imeGuard.onBlur}
             onKeyDown={handleKeyDown}
           />
         </ComposerInput>
