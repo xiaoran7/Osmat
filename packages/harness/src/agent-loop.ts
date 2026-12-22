@@ -31,6 +31,7 @@ import {
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
 import {
+  drainPrefetchedBatch,
   enforcePreToolApprovalGate,
   evaluatePostTurnCompletionGuards,
   executeExtraToolSafely,
@@ -494,6 +495,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     const deferredPostToolNotes: string[] = [];
     const prefetchedByIndex: PrefetchedToolMap = new Map();
     const prefetchedSubagents: PrefetchedSubagentMap = new Map();
+    const consumedToolIndices = new Set<number>();
+    const consumedSubagentIndices = new Set<number>();
     const batchAbort = new AbortController();
     if (signal?.aborted) batchAbort.abort();
     const onParentAbort = () => batchAbort.abort();
@@ -608,6 +611,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolEnd(turn, call, 'completed', false, content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
         recordCall();
+        if (prefetchedSub) consumedSubagentIndices.add(callIdx);
         const subOutcome = prefetchedSub
           ? await prefetchedSub.promise
           : await runIsolatedDelegatedSubagent({
@@ -636,6 +640,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       } else {
         let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
         if (prefetchedEntry) {
+          consumedToolIndices.add(callIdx);
           const prefetchedRes = await prefetchedEntry.promise;
           if (!prefetchedRes.ok) throw prefetchedRes.error;
           outcome = prefetchedRes.outcome;
@@ -701,9 +706,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         if (midTurnSteers.length > 0) {
           for (let remIdx = callIdx + 1; remIdx < turnRes.toolCalls.length; remIdx += 1) {
             const skippedCall = turnRes.toolCalls[remIdx]!;
-            const skipMsg = '[Skipped due to live user steer instruction]';
+            const prefetchedStartMs = prefetchedByIndex.get(remIdx)?.startedMs ?? prefetchedSubagents.get(remIdx)?.startedMs;
+            const skipMsg = prefetchedStartMs !== undefined
+              ? '[Skipped due to live user steer instruction (prefetched branch cancelled in-flight)]'
+              : '[Skipped due to live user steer instruction (never started)]';
             emitToolExchange(skippedCall, 'blocked', skipMsg, false);
-            emitToolEnd(turn, skippedCall, 'blocked', false, skipMsg, Date.now());
+            emitToolEnd(turn, skippedCall, 'blocked', false, skipMsg, prefetchedStartMs ?? Date.now());
           }
           injectSteerMessages(turn, midTurnSteers);
           break;
@@ -713,6 +721,15 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     } finally {
       batchAbort.abort();
       signal?.removeEventListener('abort', onParentAbort);
+      await drainPrefetchedBatch({
+        prefetchedByIndex,
+        prefetchedSubagents,
+        consumedToolIndices,
+        consumedSubagentIndices,
+        totalUsage,
+        recordModified,
+        timeoutMs: options.prefetchDrainTimeoutMs,
+      });
     }
 
     for (const note of deferredPostToolNotes) {

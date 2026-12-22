@@ -341,6 +341,7 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   tieredTools?: boolean;
   extraTools?: WireToolSchema[];
   extraToolExecutor?: (call: WireToolCall) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+  prefetchDrainTimeoutMs?: number;
 }
 
 export interface LiveAgentLoopResult {

@@ -576,4 +576,203 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(elapsedMs).toBeLessThan(165);
     expect(emitted).toEqual(['c1', 'c2', 'c3']);
   });
+
+  it('F1 & F4: mid-turn steer drains prefetched sibling subagent before turn 2, distinguishes branch states, and preserves sibling usage', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Parallel subagents with steer', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+    const steerQueue: string[] = [];
+    const toolEndEvents: Array<{ id: string; preview: string }> = [];
+    let sibling2Done = false;
+    let sibling2FinishedBeforeTurn2 = false;
+    let parentTurn = 0;
+
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-f1-f4',
+      prompt: 'Delegate two parallel readonly subagents then write summary',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      hostHandlers: { drainSteerMessages: () => steerQueue.splice(0).map((content) => ({ role: 'user', content })) },
+      onLoopEvent: (ev) => {
+        if (ev.type === 'tool_end') toolEndEvents.push({ id: ev.toolCallId, preview: ev.outputPreview });
+      },
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          const isSub2 = req.messages.some((m) => m.content.includes('Task B'));
+          if (isSub2) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 35);
+              req.signal?.addEventListener('abort', () => { clearTimeout(t); setTimeout(resolve, 15); }, { once: true });
+            });
+            sibling2Done = true;
+            return {
+              ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Sub2 partial', thinking: '', toolCalls: [],
+              resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+              usage: { inputTokens: 500, outputTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            };
+          }
+          steerQueue.push('Stop sibling B and switch focus now');
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Sub1 done', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [
+              makeCall('sub1', 'delegate_subagent', { role: 'ExplorerA', task: 'Task A', readonly: true }),
+              makeCall('sub2', 'delegate_subagent', { role: 'ExplorerB', task: 'Task B', readonly: true }),
+              makeCall('w3', 'write_file', { path: 'never.ts', content: 'unused' }),
+            ],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 60, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        sibling2FinishedBeforeTurn2 = sibling2Done;
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Redirected after steer.', thinking: '', toolCalls: [],
+          resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+          usage: { inputTokens: 60, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(sibling2FinishedBeforeTurn2).toBe(true);
+    // Parent turn 1 (60) + Sub1 (100) + drained Sub2 (500) + Parent turn 2 (60) = 720 (no silent loss, no double-count)
+    expect(res.totalUsage.inputTokens).toBe(720);
+    expect(res.totalUsage.outputTokens).toBe(130);
+    const sub2Entry = res.entries.find((e) => e.kind === 'tool_result' && e.toolCallId === 'sub2');
+    const w3Entry = res.entries.find((e) => e.kind === 'tool_result' && e.toolCallId === 'w3');
+    expect(sub2Entry?.content).toContain('prefetched branch cancelled in-flight');
+    expect(w3Entry?.content).toContain('never started');
+    expect(toolEndEvents.find((e) => e.id === 'sub2')?.preview).toContain('prefetched branch cancelled in-flight');
+    expect(toolEndEvents.find((e) => e.id === 'w3')?.preview).toContain('never started');
+  });
+
+  it('F2 & F3: parent abort drains in-flight prefetched subagents and workspace reads before returning', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Abort parallel batch', 'desktop'), diy, 'pi-sovereign');
+
+    // F2: parent abort drains slow sibling subagent before runAdaptiveAgentLoop returns
+    const acSub = new AbortController();
+    let slowSubagentActive = false;
+    const { workspace: wsSub } = createMemoryWorkspace();
+    const subRes = await runAdaptiveAgentLoop({
+      sessionId: 'sess-f2',
+      prompt: 'Parallel subagents aborted',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace: wsSub,
+      signal: acSub.signal,
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          const isSlow = req.messages.some((m) => m.content.includes('Slow sub'));
+          if (isSlow) {
+            slowSubagentActive = true;
+            await new Promise<void>((resolve) => {
+              req.signal?.addEventListener('abort', () => setTimeout(() => { slowSubagentActive = false; resolve(); }, 20), { once: true });
+            });
+            return {
+              ok: false, protocolUsed: 'anthropic-messages', stopReason: 'error', text: '', thinking: '', toolCalls: [],
+              resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+              usage: { inputTokens: 40, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            };
+          }
+          acSub.abort();
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Fast sub done', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 30, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+          toolCalls: [
+            makeCall('f2-a', 'delegate_subagent', { role: 'Fast', task: 'Fast sub', readonly: true }),
+            makeCall('f2-b', 'delegate_subagent', { role: 'Slow', task: 'Slow sub', readonly: true }),
+          ],
+          resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+          usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    expect(subRes.ok).toBe(false);
+    expect(slowSubagentActive).toBe(false);
+
+    // F3: parent abort drains slow prefetched workspace read_file before returning
+    const acRead = new AbortController();
+    let slowReadActive = false;
+    const { workspace: baseWs } = createMemoryWorkspace({ 'fast.ts': 'fast', 'slow.ts': 'slow' });
+    const abortWorkspace: WorkspaceOperations = {
+      ...baseWs,
+      async readFile(req) {
+        if (req.path === 'slow.ts') {
+          slowReadActive = true;
+          await new Promise((r) => setTimeout(r, 25));
+          slowReadActive = false;
+          return baseWs.readFile(req);
+        }
+        acRead.abort();
+        return baseWs.readFile(req);
+      },
+    };
+    const { streamTurn: readStream } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('r1', 'read_file', { path: 'fast.ts' }), makeCall('r2', 'read_file', { path: 'slow.ts' })] }),
+    ]);
+    const readRes = await runAdaptiveAgentLoop({
+      sessionId: 'sess-f3',
+      prompt: 'Read fast and slow files',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace: abortWorkspace,
+      signal: acRead.signal,
+      streamTurn: readStream,
+    });
+    expect(readRes.ok).toBe(false);
+    expect(slowReadActive).toBe(false);
+  });
+
+  it('bounds drain wait when a non-cooperative prefetched tool ignores AbortSignal', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Hung prefetch test', 'desktop'), diy, 'pi-sovereign');
+    const ac = new AbortController();
+    const { workspace: baseWs } = createMemoryWorkspace({ 'ok.ts': 'ok' });
+    const hungWorkspace: WorkspaceOperations = {
+      ...baseWs,
+      async readFile(req) {
+        if (req.path === 'hung.ts') return new Promise(() => {});
+        ac.abort();
+        return baseWs.readFile(req);
+      },
+    };
+    const { streamTurn } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('h1', 'read_file', { path: 'ok.ts' }), makeCall('h2', 'read_file', { path: 'hung.ts' })] }),
+    ]);
+
+    const t0 = performance.now();
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-timeout-bound',
+      prompt: 'Read ok and hung files',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace: hungWorkspace,
+      signal: ac.signal,
+      prefetchDrainTimeoutMs: 40,
+      streamTurn,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(res.ok).toBe(false);
+    expect(elapsedMs).toBeGreaterThanOrEqual(30);
+    expect(elapsedMs).toBeLessThan(200);
+  });
 });

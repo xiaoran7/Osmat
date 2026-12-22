@@ -8,10 +8,13 @@ import type {
   SkillsRegistryPort,
   TodoChecklistItem,
   WireConversationMessage,
+  WireTokenUsage,
   WireToolCall,
   WireToolSchema,
   WorkspaceOperations,
 } from '@osmat/protocol';
+import { accumulateUsage } from './agent-context.js';
+import type { PrefetchedSubagentMap } from './agent-loop-subagents.js';
 import {
   evaluateToolApprovalRequirement,
   resolveEffectiveLeafId,
@@ -138,6 +141,74 @@ export function planConcurrentReadonlyPrefetch(params: {
         ),
       });
     }
+  }
+}
+
+export const DEFAULT_PREFETCH_DRAIN_TIMEOUT_MS = 250;
+
+/**
+ * Bounded isomorphic drain for unconsumed prefetched read-only tools and subagents.
+ * Awaits unsettled promises up to `timeoutMs`, reconciles token usage and modified paths
+ * from settled unconsumed subagents without double-counting, and clears timers cleanly.
+ */
+export async function drainPrefetchedBatch(params: {
+  prefetchedByIndex: PrefetchedToolMap;
+  prefetchedSubagents: PrefetchedSubagentMap;
+  consumedToolIndices: ReadonlySet<number>;
+  consumedSubagentIndices: ReadonlySet<number>;
+  totalUsage: WireTokenUsage;
+  recordModified: (path: string) => void;
+  timeoutMs?: number;
+}): Promise<void> {
+  const {
+    prefetchedByIndex,
+    prefetchedSubagents,
+    consumedToolIndices,
+    consumedSubagentIndices,
+    totalUsage,
+    recordModified,
+    timeoutMs = DEFAULT_PREFETCH_DRAIN_TIMEOUT_MS,
+  } = params;
+
+  let drained = false;
+  const pending: Array<Promise<void>> = [];
+
+  for (const [idx, entry] of prefetchedByIndex) {
+    if (consumedToolIndices.has(idx)) continue;
+    pending.push(entry.promise.then(() => undefined, () => undefined));
+  }
+
+  for (const [idx, entry] of prefetchedSubagents) {
+    if (consumedSubagentIndices.has(idx)) continue;
+    pending.push(
+      entry.promise.then(
+        (outcome) => {
+          if (drained || !outcome.subResult) return;
+          accumulateUsage(totalUsage, outcome.subResult.totalUsage);
+          for (const p of outcome.subResult.workspaceFilesModified) recordModified(p);
+        },
+        () => undefined,
+      ),
+    );
+  }
+
+  if (pending.length === 0) return;
+
+  const boundedMs = Math.max(0, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, boundedMs);
+        if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    drained = true;
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
