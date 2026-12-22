@@ -12,7 +12,15 @@ import type {
   ToolApprovalRequest,
   WireImageAttachment,
 } from '@osmat/protocol';
+import { parkRunOnSignal, resumeParkedRunWithSignal } from '@osmat/harness';
 import { createHardwareApprovalRequest, signHardwareApproval } from '@osmat/mobile-bridge';
+import {
+  checkResumeUpstreamReadiness,
+  classifyToolReplaySafety,
+  launchResumedParkedRun,
+  mapApprovalParkReason,
+  type ParkedApprovalResumeDescriptor,
+} from './durable-approval-park.js';
 import { hasProxyForwardingHeaders } from './http-security.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
@@ -55,7 +63,7 @@ export function writeSseFrameWithId(res: ServerResponse, seq: number, ev: RunStr
 export function createDetachedRunEventSink(params: {
   runId: string;
   sessionId: string;
-  res: ServerResponse;
+  res?: ServerResponse;
   store: OsmatHubStore;
   options: OsmatProductRouteOptions;
 }) {
@@ -68,21 +76,25 @@ export function createDetachedRunEventSink(params: {
   let deltaTimer: ReturnType<typeof setTimeout> | null = null;
   let approvalNonceSeq = 0;
 
-  const unsubscribeInitial = productStore.subscribeRunEvents(runId, 0, (seq, ev) => {
-    writeSseFrameWithId(res, seq, ev);
-  }).unsubscribe;
+  const unsubscribeInitial = res
+    ? productStore.subscribeRunEvents(runId, 0, (seq, ev) => {
+        writeSseFrameWithId(res, seq, ev);
+      }).unsubscribe
+    : () => {};
 
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded) res.write(': ping\n\n');
-  }, 15_000);
-  heartbeat.unref?.();
+  const heartbeat = res
+    ? setInterval(() => {
+        if (!res.writableEnded) res.write(': ping\n\n');
+      }, 15_000)
+    : null;
+  heartbeat?.unref?.();
 
   const onInitialClose = (): void => {
     // Decoupled from run abort! Closing WebView2 to tray only detaches this SSE subscriber.
-    clearInterval(heartbeat);
+    if (heartbeat) clearInterval(heartbeat);
     unsubscribeInitial();
   };
-  res.on('close', onInitialClose);
+  res?.on('close', onInitialClose);
 
   const flushPendingDelta = (): void => {
     if (deltaTimer !== null) {
@@ -138,7 +150,14 @@ export function createDetachedRunEventSink(params: {
     productStore.pushRunEvent(runId, frame);
   };
 
-  const createApprovalWaiter = (turnRef: () => number, signal: AbortSignal) => {
+  const createApprovalWaiter = (
+    turnRef: () => number,
+    signal: AbortSignal,
+    resumeCtx?: Omit<
+      ParkedApprovalResumeDescriptor,
+      'runId' | 'sessionId' | 'approvalId' | 'toolCallId' | 'toolName' | 'toolInput' | 'code' | 'reason' | 'risk' | 'replaySafety' | 'createdAt' | 'activeLeafId'
+    > & { getActiveLeafId?: () => string | null | undefined },
+  ) => {
     return (req: ToolApprovalRequest): Promise<ToolApprovalDecision> => {
       flushPendingDelta();
       approvalNonceSeq += 1;
@@ -154,12 +173,50 @@ export function createDetachedRunEventSink(params: {
       store.upsertApproval(pendingApproval);
       const approvalId = pendingApproval.approvalId;
 
+      const replaySafety = classifyToolReplaySafety(req.toolName, req.risk);
+      const parkTicket = parkRunOnSignal({
+        runId,
+        sessionId,
+        reason: mapApprovalParkReason(req.code, req.risk),
+        checkpointStep: approvalNonceSeq,
+        replaySafety,
+      });
+      const sessSnap = productStore.getSession(sessionId);
+      const settingsSnap = productStore.getSettings();
+      const descriptor: ParkedApprovalResumeDescriptor = {
+        runId,
+        sessionId,
+        approvalId,
+        toolCallId: req.toolCallId,
+        toolName: req.toolName,
+        toolInput: { ...req.input },
+        code: req.code,
+        reason: req.reason,
+        risk: req.risk,
+        replaySafety,
+        activeLeafId: resumeCtx?.getActiveLeafId ? resumeCtx.getActiveLeafId() : sessSnap?.activeLeafId,
+        modelId: resumeCtx?.modelId || sessSnap?.modelId || settingsSnap.defaultModelId || 'anthropic/claude-opus-4-6',
+        harnessMode: resumeCtx?.harnessMode ?? sessSnap?.harnessMode ?? settingsSnap.defaultHarnessMode,
+        permissionPolicy: resumeCtx?.permissionPolicy ?? 'strict',
+        executionPlane: resumeCtx?.executionPlane ?? sessSnap?.executionPlane ?? settingsSnap.defaultExecutionPlane,
+        strengthProfile: resumeCtx?.strengthProfile ?? sessSnap?.strengthProfile ?? 'auto',
+        ...(resumeCtx?.workspacePath ?? sessSnap?.workspacePath
+          ? { workspacePath: resumeCtx?.workspacePath ?? sessSnap?.workspacePath }
+          : {}),
+        maxTurns: resumeCtx?.maxTurns ?? 25,
+        tieredTools: resumeCtx?.tieredTools ?? true,
+        createdAt: pendingApproval.createdAt,
+      };
+      productStore.durableParks.saveParkedApproval({ ticket: parkTicket, descriptor });
+      store.saveParkedRun(parkTicket);
+
       return new Promise<ToolApprovalDecision>((resolveDecision) => {
         let settled = false;
         const finishDecision = (dec: ToolApprovalDecision): void => {
           if (settled) return;
           settled = true;
           signal.removeEventListener('abort', onAbort);
+          productStore.removePendingApproval(runId, approvalId);
           publishEvent({
             type: 'approval_resolved',
             sessionId,
@@ -223,10 +280,10 @@ export function createDetachedRunEventSink(params: {
 
   const cleanup = (): void => {
     flushPendingDelta();
-    clearInterval(heartbeat);
-    res.off('close', onInitialClose);
+    if (heartbeat) clearInterval(heartbeat);
+    res?.off('close', onInitialClose);
     unsubscribeInitial();
-    if (!res.writableEnded) res.end();
+    if (res && !res.writableEnded) res.end();
   };
 
   return { publishEvent, flushPendingDelta, createApprovalWaiter, cleanup };
@@ -323,6 +380,120 @@ export async function handleDetachedRunControlRoute(
     const approved = typeof body.approved === 'boolean' ? body.approved : body.decision === 'approved';
     const allowInSession = body.allowInSession === true;
     const reason = typeof body.reason === 'string' ? body.reason : undefined;
+
+    const durableLookup = productStore.durableParks.getByApprovalOrToolCallId(approvalId);
+    if (durableLookup.found) {
+      if (durableLookup.corrupt) {
+        sendJson(res, 409, { ok: false, error: 'corrupt_park_descriptor', message: durableLookup.message });
+        return true;
+      }
+      const { ticket, descriptor } = durableLookup.record;
+      if (ticket.status === 'expired') {
+        sendJson(res, 409, { ok: false, error: 'park_ticket_expired', message: `Parked approval "${descriptor.approvalId}" has expired.` });
+        return true;
+      }
+      if (ticket.status !== 'parked') {
+        sendJson(res, 409, { ok: false, error: 'already_resumed', message: `Parked approval "${descriptor.approvalId}" has already been resumed.` });
+        return true;
+      }
+
+      const activeLiveCtrl = productStore.getActiveRun(descriptor.runId);
+      const hasLiveWaiter = Boolean(activeLiveCtrl?.pendingApprovals.has(descriptor.approvalId));
+
+      let resumeEndpointBase = '';
+      let resumeApiKey = '';
+      if (!hasLiveWaiter) {
+        if (!productStore.getSession(descriptor.sessionId)) {
+          sendJson(res, 409, {
+            ok: false,
+            error: 'session_not_found',
+            message: `Session "${descriptor.sessionId}" no longer exists for parked approval "${descriptor.approvalId}".`,
+          });
+          return true;
+        }
+        const readiness = checkResumeUpstreamReadiness(descriptor, options);
+        if (!readiness.ok) {
+          sendJson(res, readiness.status, { ok: false, error: readiness.error, message: readiness.message });
+          return true;
+        }
+        resumeEndpointBase = readiness.endpointBase;
+        resumeApiKey = readiness.apiKey;
+      }
+
+      const signalPayload = JSON.stringify({ approvalId: descriptor.approvalId, approved, allowInSession, ...(reason ? { reason } : {}) });
+      let resumedTicket;
+      try {
+        resumedTicket = resumeParkedRunWithSignal(ticket, signalPayload);
+      } catch (err) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'park_resume_rejected',
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return true;
+      }
+
+      // Atomically claim the parked ticket before waking or launching continuation to prevent duplicate unsafe execution.
+      if (!productStore.durableParks.tryMarkResumedAtomic(descriptor.approvalId, resumedTicket)) {
+        sendJson(res, 409, { ok: false, error: 'already_resumed', message: `Parked approval "${descriptor.approvalId}" has already been resumed.` });
+        return true;
+      }
+      store.saveParkedRun(resumedTicket);
+
+      const baseApproval =
+        store.getApproval(descriptor.approvalId) ??
+        {
+          ...createHardwareApprovalRequest({
+            runId: descriptor.runId,
+            action: descriptor.toolName,
+            detail: `${descriptor.code}: ${descriptor.reason}`,
+            risk: descriptor.risk === 'critical' ? 'critical' : 'high',
+            signer: descriptor.code.includes('CASHIER') ? 'StrongBox_EC_P256' : 'Desktop_Owner_Confirm',
+            nonce: `${descriptor.toolCallId}:resumed`,
+            createdAt: descriptor.createdAt,
+          }),
+          approvalId: descriptor.approvalId,
+        };
+      const signed = signHardwareApproval(baseApproval, approved);
+      store.upsertApproval(signed);
+
+      const liveRes = productStore.resolvePendingApproval(descriptor.approvalId, { approved, allowInSession, reason });
+      if (liveRes.found) {
+        sendJson(res, 200, {
+          ok: true,
+          resumed: true,
+          runId: liveRes.runId ?? descriptor.runId,
+          sessionId: liveRes.sessionId ?? descriptor.sessionId,
+          ticket: resumedTicket,
+          approval: signed,
+        });
+        return true;
+      }
+
+      if (approved && allowInSession) {
+        productStore.allowToolInSession(descriptor.sessionId, descriptor.toolName);
+      }
+      const launched = launchResumedParkedRun({
+        descriptor,
+        approved,
+        reason,
+        endpointBase: resumeEndpointBase,
+        apiKey: resumeApiKey,
+        store,
+        options,
+        createSink: (sinkParams) => createDetachedRunEventSink(sinkParams),
+      });
+      sendJson(res, 200, {
+        ok: true,
+        resumed: true,
+        restarted: true,
+        runId: launched.runId,
+        sessionId: launched.sessionId,
+        ticket: resumedTicket,
+        approval: signed,
+      });
+      return true;
+    }
 
     const liveRes = productStore.resolvePendingApproval(approvalId, { approved, allowInSession, reason });
     const storeId = liveRes.approval?.approvalId ?? approvalId;

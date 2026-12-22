@@ -5,9 +5,14 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { RunStreamSseEvent, ToolApprovalDecision, WireUserMessage } from '@osmat/protocol';
-import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } from './product-store-helpers.js';
+import type {
+  ActiveRunController,
+  ActiveRunSummary,
+  PendingRunApprovalState,
+  PendingRunApprovalSummary,
+} from './product-store-helpers.js';
 
-export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
+export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState, PendingRunApprovalSummary };
 
 const MAX_BUFFERED_EVENTS_PER_RUN = 1024;
 const FINISHED_RUN_TTL_MS = 60_000;
@@ -34,12 +39,15 @@ export class ProductRunRegistry {
   }
 
   private cancelPendingApproval(ctrl: ActiveRunController, reason: string): void {
-    const pending = ctrl.pendingApproval;
-    if (!pending) return;
-    ctrl.pendingApproval = undefined;
-    try {
-      pending.resolve({ approved: false, reason });
-    } catch { /* ignore */ }
+    if (ctrl.pendingApprovals.size === 0) return;
+    const pendingList = [...ctrl.pendingApprovals.values()];
+    ctrl.pendingApprovals.clear();
+    ctrl.pendingApprovalsByToolCallId.clear();
+    for (const pending of pendingList) {
+      try {
+        pending.resolve({ approved: false, reason });
+      } catch { /* ignore */ }
+    }
   }
 
   private terminateRunWithError(ctrl: ActiveRunController, reason: string): void {
@@ -92,6 +100,8 @@ export class ProductRunRegistry {
       events: [],
       lastSeq: 0,
       subscribers: new Set(),
+      pendingApprovals: new Map(),
+      pendingApprovalsByToolCallId: new Map(),
     };
     this.recentFinished.delete(cleanRunId);
     this.activeRuns.set(cleanRunId, ctrl);
@@ -162,25 +172,50 @@ export class ProductRunRegistry {
   setPendingApproval(runId: string, pending: PendingRunApprovalState): void {
     const ctrl = this.activeRuns.get(runId.trim());
     if (!ctrl) return;
-    ctrl.pendingApproval = pending;
+    ctrl.pendingApprovals.set(pending.approvalId, pending);
+    if (pending.toolCallId) {
+      ctrl.pendingApprovalsByToolCallId.set(pending.toolCallId, pending.approvalId);
+    }
     ctrl.status = 'awaiting_approval';
+  }
+
+  removePendingApproval(runId: string, approvalId: string): boolean {
+    const ctrl = this.activeRuns.get(runId.trim());
+    if (!ctrl) return false;
+    const existing = ctrl.pendingApprovals.get(approvalId.trim());
+    if (!existing) return false;
+    ctrl.pendingApprovals.delete(existing.approvalId);
+    if (existing.toolCallId && ctrl.pendingApprovalsByToolCallId.get(existing.toolCallId) === existing.approvalId) {
+      ctrl.pendingApprovalsByToolCallId.delete(existing.toolCallId);
+    }
+    if (ctrl.pendingApprovals.size === 0 && ctrl.status === 'awaiting_approval') {
+      ctrl.status = 'running';
+    }
+    return true;
   }
 
   resolvePendingApproval(
     approvalIdOrToolCallId: string,
     decision: ToolApprovalDecision,
-  ): { found: boolean; runId?: string; sessionId?: string; approval?: Omit<PendingRunApprovalState, 'resolve'> } {
+  ): { found: boolean; runId?: string; sessionId?: string; approval?: PendingRunApprovalSummary } {
     const target = approvalIdOrToolCallId.trim();
     for (const ctrl of this.activeRuns.values()) {
-      const p = ctrl.pendingApproval;
+      const mappedApprovalId = ctrl.pendingApprovals.has(target)
+        ? target
+        : ctrl.pendingApprovalsByToolCallId.get(target);
+      if (!mappedApprovalId) continue;
+      const p = ctrl.pendingApprovals.get(mappedApprovalId);
       if (!p) continue;
-      if (p.approvalId === target || p.toolCallId === target) {
-        const { resolve, ...meta } = p;
-        ctrl.pendingApproval = undefined;
-        ctrl.status = 'running';
-        resolve(decision);
-        return { found: true, runId: ctrl.runId, sessionId: ctrl.sessionId, approval: meta };
+      const { resolve, ...meta } = p;
+      ctrl.pendingApprovals.delete(p.approvalId);
+      if (p.toolCallId && ctrl.pendingApprovalsByToolCallId.get(p.toolCallId) === p.approvalId) {
+        ctrl.pendingApprovalsByToolCallId.delete(p.toolCallId);
       }
+      if (ctrl.pendingApprovals.size === 0 && ctrl.status === 'awaiting_approval') {
+        ctrl.status = 'running';
+      }
+      resolve(decision);
+      return { found: true, runId: ctrl.runId, sessionId: ctrl.sessionId, approval: meta };
     }
     return { found: false };
   }
@@ -190,19 +225,19 @@ export class ProductRunRegistry {
     const out: ActiveRunSummary[] = [];
     for (const ctrl of this.activeRuns.values()) {
       if (cleanSid && ctrl.sessionId !== cleanSid) continue;
-      const pending = ctrl.pendingApproval
-        ? (() => {
-            const { resolve: _r, ...meta } = ctrl.pendingApproval!;
-            return meta;
-          })()
-        : null;
+      const pendingApprovals: PendingRunApprovalSummary[] = [];
+      for (const p of ctrl.pendingApprovals.values()) {
+        const { resolve: _r, ...meta } = p;
+        pendingApprovals.push(meta);
+      }
       out.push({
         runId: ctrl.runId,
         sessionId: ctrl.sessionId,
         status: ctrl.status,
         startedAt: ctrl.startedAt,
         lastSeq: ctrl.lastSeq,
-        pendingApproval: pending,
+        pendingApproval: pendingApprovals[0] ?? null,
+        pendingApprovals,
       });
     }
     return out;

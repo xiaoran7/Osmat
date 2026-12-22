@@ -257,6 +257,25 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
     fts_rowid INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS parked_approvals (
+    approval_id TEXT PRIMARY KEY,
+    park_id TEXT NOT NULL UNIQUE,
+    run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'parked',
+    ticket_json TEXT NOT NULL,
+    descriptor_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_parked_approvals_status
+    ON parked_approvals (status, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_parked_approvals_session
+    ON parked_approvals (session_id, status);
+  CREATE INDEX IF NOT EXISTS idx_parked_approvals_tool_call
+    ON parked_approvals (tool_call_id);
 `;
 
 export function probeFtsTableAvailable(db: SqliteDatabaseLike): boolean {
@@ -272,7 +291,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer >= 5) {
+  if (userVer >= 6) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
@@ -292,7 +311,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   } catch {
     ftsMode = 'none';
   }
-  db.exec('PRAGMA user_version = 5;');
+  db.exec('PRAGMA user_version = 6;');
   return ftsMode;
 }
 

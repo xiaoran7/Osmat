@@ -26,6 +26,7 @@ import {
   writeCustomSkillToOsmatHome,
   type OsmatHomeLayout,
 } from './osmat-home.js';
+import { DurableParkedApprovalStore, mergeParkedRunsIntoActiveSummaries } from './durable-approval-park.js';
 import { ProductRunRegistry } from './product-run-registry.js';
 import {
   ProductSqliteEngine, tryLoadNodeSqlite,
@@ -62,6 +63,7 @@ export class ProductStore {
   readonly promptCache = new SessionPromptCache();
   readonly memoryStore: DeclarativeMemoryStore;
   readonly skillsRegistry: SkillsRegistry;
+  readonly durableParks: DurableParkedApprovalStore;
 
   private readonly workspaceLabel: string;
   private readonly defaultUpstreamBaseUrl: string;
@@ -99,6 +101,7 @@ export class ProductStore {
         this.sqlite = null;
       }
     }
+    this.durableParks = new DurableParkedApprovalStore(this.sqlite);
 
     let loadedSettings: Partial<ProductSettings> | null = null;
     let loadedSkills: SkillDocument[] | null = null;
@@ -536,6 +539,7 @@ export class ProductStore {
     const cleanId = sessionId.trim();
     this.bumpSessionEpoch(cleanId);
     this.runRegistry.abortSessionRun(cleanId);
+    this.durableParks.expireSessionParks(cleanId);
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
@@ -573,6 +577,7 @@ export class ProductStore {
     const cleanId = id.trim();
     this.bumpSessionEpoch(cleanId);
     this.runRegistry.abortSessionRun(cleanId);
+    this.durableParks.expireSessionParks(cleanId);
     const deleted = this.sessionMeta.delete(cleanId);
     if (deleted) {
       this.hotSessions.delete(cleanId);
@@ -738,60 +743,29 @@ export class ProductStore {
     return this.getSettings();
   }
 
-  registerRun(runId: string | undefined, sessionId: string): ActiveRunController {
-    return this.runRegistry.registerRun(runId, sessionId);
-  }
-
-  finishRun(runId: string, expectedCtrl?: ActiveRunController): void {
-    this.runRegistry.finishRun(runId, expectedCtrl);
-  }
-
-  getActiveRun(runIdOrSessionId: string): ActiveRunController | undefined {
-    return this.runRegistry.getActiveRun(runIdOrSessionId);
-  }
-
+  registerRun(runId: string | undefined, sessionId: string): ActiveRunController { return this.runRegistry.registerRun(runId, sessionId); }
+  finishRun(runId: string, expectedCtrl?: ActiveRunController): void { this.runRegistry.finishRun(runId, expectedCtrl); }
+  getActiveRun(runIdOrSessionId: string): ActiveRunController | undefined { return this.runRegistry.getActiveRun(runIdOrSessionId); }
   listActiveRuns(sessionId?: string): ActiveRunSummary[] {
-    return this.runRegistry.listActiveRuns(sessionId);
+    return mergeParkedRunsIntoActiveSummaries(this.runRegistry.listActiveRuns(sessionId), this.durableParks.listParked(sessionId));
   }
-
-  pushRunEvent(runId: string, event: RunStreamSseEvent): number {
-    return this.runRegistry.pushRunEvent(runId, event);
-  }
-
+  pushRunEvent(runId: string, event: RunStreamSseEvent): number { return this.runRegistry.pushRunEvent(runId, event); }
   subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void) {
     return this.runRegistry.subscribeRun(runId, afterSeq, listener);
   }
-
-  setPendingApproval(runId: string, pending: PendingRunApprovalState): void {
-    this.runRegistry.setPendingApproval(runId, pending);
-  }
-
+  setPendingApproval(runId: string, pending: PendingRunApprovalState): void { this.runRegistry.setPendingApproval(runId, pending); }
+  removePendingApproval(runId: string, approvalId: string): boolean { return this.runRegistry.removePendingApproval(runId, approvalId); }
   resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision) {
     return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision);
   }
-
-  enqueueSteer(runId: string, message: WireUserMessage) {
-    return this.runRegistry.enqueueSteer(runId, message);
-  }
-
-  drainSteer(runId: string) {
-    return this.runRegistry.drainSteer(runId);
-  }
-
+  enqueueSteer(runId: string, message: WireUserMessage) { return this.runRegistry.enqueueSteer(runId, message); }
+  drainSteer(runId: string) { return this.runRegistry.drainSteer(runId); }
   abortRun(runId: string): { ok: boolean; sessionId?: string } {
-    return this.runRegistry.abortRun(runId);
+    const res = this.runRegistry.abortRun(runId);
+    const expired = this.durableParks.expireRunParks(runId);
+    return res.ok || expired > 0 ? { ok: true, sessionId: res.sessionId } : res;
   }
-
-  abortAllActiveRuns(): void {
-    this.runRegistry.abortAllActiveRuns();
-  }
-
-  async flush(): Promise<void> {
-    if (this.sqlite) this.sqlite.flushSync();
-    if (this.writer) await this.writer.flush();
-  }
-
-  close(): void {
-    this.sqlite?.close();
-  }
+  abortAllActiveRuns(): void { this.runRegistry.abortAllActiveRuns(); }
+  async flush(): Promise<void> { if (this.sqlite) this.sqlite.flushSync(); if (this.writer) await this.writer.flush(); }
+  close(): void { this.sqlite?.close(); }
 }

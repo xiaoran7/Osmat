@@ -57,13 +57,17 @@ export interface PendingRunApprovalState {
   resolve: (decision: ToolApprovalDecision) => void;
 }
 
+export type PendingRunApprovalSummary = Omit<PendingRunApprovalState, 'resolve'>;
+
 export interface ActiveRunSummary {
   runId: string;
   sessionId: string;
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed';
   startedAt: string;
   lastSeq: number;
-  pendingApproval: Omit<PendingRunApprovalState, 'resolve'> | null;
+  pendingApproval: PendingRunApprovalSummary | null;
+  pendingApprovals: PendingRunApprovalSummary[];
+  parked?: boolean;
 }
 
 export interface ActiveRunController {
@@ -77,7 +81,8 @@ export interface ActiveRunController {
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;
   subscribers: Set<(seq: number, event: RunStreamSseEvent) => void>;
-  pendingApproval?: PendingRunApprovalState;
+  pendingApprovals: Map<string, PendingRunApprovalState>;
+  pendingApprovalsByToolCallId: Map<string, string>;
   finishedAtMs?: number;
 }
 

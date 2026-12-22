@@ -32,6 +32,19 @@ import {
 
 export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
+export interface ParkedApprovalSqliteRow {
+  approvalId: string;
+  parkId: string;
+  runId: string;
+  sessionId: string;
+  toolCallId: string;
+  status: 'parked' | 'resumed' | 'expired';
+  ticketJson: string;
+  descriptorJson: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export class ProductSqliteEngine {
   readonly dbPath: string;
   private db: SqliteDatabaseLike;
@@ -68,6 +81,13 @@ export class ProductSqliteEngine {
   private stPruneCheckpoints!: SqliteStatementLike;
   private stGetKv!: SqliteStatementLike;
   private stSetKv!: SqliteStatementLike;
+  private stUpsertParkedApproval!: SqliteStatementLike;
+  private stSelectParkedApprovalById!: SqliteStatementLike;
+  private stSelectParkedApprovalsByStatus!: SqliteStatementLike;
+  private stSelectParkedApprovalsBySessionStatus!: SqliteStatementLike;
+  private stTransitionParkedApprovalStatus!: SqliteStatementLike;
+  private stExpireParkedApprovalsBySession!: SqliteStatementLike;
+  private stExpireParkedApprovalsByRun!: SqliteStatementLike;
 
   // Coalesced async batcher for write-behind durability
   private readonly pendingOps: Array<() => void> = [];
@@ -182,6 +202,39 @@ export class ProductSqliteEngine {
     `);
     this.stGetKv = this.db.prepare(`SELECT v FROM kv_store WHERE k = ?`);
     this.stSetKv = this.db.prepare(`INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`);
+    this.stUpsertParkedApproval = this.db.prepare(`
+      INSERT INTO parked_approvals (
+        approval_id, park_id, run_id, session_id, tool_call_id,
+        status, ticket_json, descriptor_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(approval_id) DO UPDATE SET
+        status=excluded.status, ticket_json=excluded.ticket_json,
+        descriptor_json=excluded.descriptor_json, updated_at=excluded.updated_at
+    `);
+    this.stSelectParkedApprovalById = this.db.prepare(`
+      SELECT * FROM parked_approvals
+      WHERE approval_id = ? OR tool_call_id = ?
+      ORDER BY created_at DESC LIMIT 1
+    `);
+    this.stSelectParkedApprovalsByStatus = this.db.prepare(`
+      SELECT * FROM parked_approvals WHERE status = ? ORDER BY created_at ASC
+    `);
+    this.stSelectParkedApprovalsBySessionStatus = this.db.prepare(`
+      SELECT * FROM parked_approvals WHERE session_id = ? AND status = ? ORDER BY created_at ASC
+    `);
+    this.stTransitionParkedApprovalStatus = this.db.prepare(`
+      UPDATE parked_approvals
+      SET status = ?, ticket_json = ?, updated_at = ?
+      WHERE approval_id = ? AND status = ?
+    `);
+    this.stExpireParkedApprovalsBySession = this.db.prepare(`
+      UPDATE parked_approvals SET status = 'expired', updated_at = ?
+      WHERE session_id = ? AND status = 'parked'
+    `);
+    this.stExpireParkedApprovalsByRun = this.db.prepare(`
+      UPDATE parked_approvals SET status = 'expired', updated_at = ?
+      WHERE run_id = ? AND status = 'parked'
+    `);
   }
 
   private migrateLegacyJsonIfNeeded(maxCheckpoints: number): void {
@@ -527,6 +580,95 @@ export class ProductSqliteEngine {
     this.flushSync();
     if (this.closed) return false;
     return this.stSelectCheckpointById.get(checkpointId.trim()) !== undefined;
+  }
+
+  private rowToParkedApproval(row: Record<string, unknown>): ParkedApprovalSqliteRow {
+    const rawStatus = String(row.status ?? 'parked');
+    const status: ParkedApprovalSqliteRow['status'] =
+      rawStatus === 'resumed' || rawStatus === 'expired' ? rawStatus : 'parked';
+    return {
+      approvalId: String(row.approval_id),
+      parkId: String(row.park_id),
+      runId: String(row.run_id),
+      sessionId: String(row.session_id),
+      toolCallId: String(row.tool_call_id),
+      status,
+      ticketJson: String(row.ticket_json ?? '{}'),
+      descriptorJson: String(row.descriptor_json ?? '{}'),
+      createdAt: String(row.created_at ?? ''),
+      updatedAt: String(row.updated_at ?? ''),
+    };
+  }
+
+  upsertParkedApprovalSync(row: ParkedApprovalSqliteRow): void {
+    if (this.closed) return;
+    this.flushSync();
+    this.runInTransaction(() => {
+      this.stUpsertParkedApproval.run(
+        row.approvalId, row.parkId, row.runId, row.sessionId, row.toolCallId,
+        row.status, row.ticketJson, row.descriptorJson, row.createdAt, row.updatedAt,
+      );
+    });
+  }
+
+  getParkedApprovalByIdOrToolCall(id: string): ParkedApprovalSqliteRow | undefined {
+    if (this.closed) return undefined;
+    this.flushSync();
+    const clean = id.trim();
+    const row = this.stSelectParkedApprovalById.get(clean, clean);
+    return row ? this.rowToParkedApproval(row) : undefined;
+  }
+
+  listParkedApprovalsByStatus(
+    status: ParkedApprovalSqliteRow['status'],
+    sessionId?: string,
+  ): ParkedApprovalSqliteRow[] {
+    if (this.closed) return [];
+    this.flushSync();
+    const cleanSid = sessionId?.trim();
+    const rows = cleanSid
+      ? this.stSelectParkedApprovalsBySessionStatus.all(cleanSid, status)
+      : this.stSelectParkedApprovalsByStatus.all(status);
+    return rows.map((r) => this.rowToParkedApproval(r));
+  }
+
+  transitionParkedApprovalStatusSync(
+    approvalId: string,
+    fromStatus: ParkedApprovalSqliteRow['status'],
+    toStatus: ParkedApprovalSqliteRow['status'],
+    ticketJson: string,
+    updatedAt: string,
+  ): boolean {
+    if (this.closed) return false;
+    this.flushSync();
+    let changed = false;
+    this.runInTransaction(() => {
+      const res = this.stTransitionParkedApprovalStatus.run(toStatus, ticketJson, updatedAt, approvalId.trim(), fromStatus);
+      changed = Number(res.changes ?? 0) === 1;
+    });
+    return changed;
+  }
+
+  expireParkedApprovalsForSessionSync(sessionId: string, updatedAt: string): number {
+    if (this.closed) return 0;
+    this.flushSync();
+    let count = 0;
+    this.runInTransaction(() => {
+      const res = this.stExpireParkedApprovalsBySession.run(updatedAt, sessionId.trim());
+      count = Number(res.changes ?? 0);
+    });
+    return count;
+  }
+
+  expireParkedApprovalsForRunSync(runId: string, updatedAt: string): number {
+    if (this.closed) return 0;
+    this.flushSync();
+    let count = 0;
+    this.runInTransaction(() => {
+      const res = this.stExpireParkedApprovalsByRun.run(updatedAt, runId.trim());
+      count = Number(res.changes ?? 0);
+    });
+    return count;
   }
 
   close(): void {

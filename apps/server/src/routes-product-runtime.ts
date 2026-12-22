@@ -157,7 +157,7 @@ export async function probeHostCapabilities(
   return { ...(await runProbe()) };
 }
 
-function readWorkspaceAgentsMd(workspaceRoot: string): string | undefined {
+export function readWorkspaceAgentsMd(workspaceRoot: string): string | undefined {
   for (const name of ['AGENTS.md', 'AGENT.md', 'CLAUDE.md']) {
     const candidate = join(workspaceRoot, name);
     if (existsSync(candidate)) {
@@ -178,7 +178,7 @@ function readWorkspaceAgentsMd(workspaceRoot: string): string | undefined {
   return undefined;
 }
 
-async function resolveModelDescriptor(params: {
+export async function resolveModelDescriptor(params: {
   requestedModelId: string;
   store: OsmatHubStore;
   upstreamBaseUrl: string;
@@ -683,7 +683,11 @@ export async function handleProductRuntimeRoute(
         onAllowToolInSession: (toolName) => { productStore.allowToolInSession(session!.sessionId, toolName); },
         ...(availableModels ? { availableModels } : {}),
         ...(effectiveActiveLeafId !== undefined ? { activeLeafId: effectiveActiveLeafId } : {}),
-        ...(enableLiveApprovals ? { awaitToolApproval: sink.createApprovalWaiter(() => currentTurnNum, runCtrl.abortController.signal) } : {}),
+        ...(enableLiveApprovals ? { awaitToolApproval: sink.createApprovalWaiter(() => currentTurnNum, runCtrl.abortController.signal, {
+          modelId: model.id, harnessMode: requestedMode, permissionPolicy: effectivePermissionPolicy, executionPlane: requestedPlane,
+          strengthProfile, workspacePath: effectiveWsRoot, maxTurns, tieredTools: useTieredTools,
+          getActiveLeafId: () => productStore.getSession(session!.sessionId)?.activeLeafId ?? effectiveActiveLeafId,
+        }) } : {}),
         extraTools: composedExtras.extraTools,
         extraToolExecutor: composedExtras.extraToolExecutor,
         streamTurn: streamTurnWithMagpie,
