@@ -2,7 +2,14 @@ import type {
   CompactionPayload, ContextEditPayload, SessionTreeEntry, TodoChecklistItem, WireConversationMessage,
   WireProtocol, WireTokenUsage, WireToolSchema,
 } from '@osmat/protocol';
-import { buildStructuredCompactionSummary, estimateTranscriptTokens, findFirstKeptEntryId, messagesFromProjection } from './agent-loop-helpers.js';
+import {
+  buildStructuredCompactionSummary,
+  estimateTranscriptTokens,
+  findFirstKeptEntryId,
+  isCountedUserTurnEntry,
+  isManualCompactMetaEntry,
+  messagesFromProjection,
+} from './agent-loop-helpers.js';
 import { estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
 
 export interface CheckpointRequest {
@@ -84,22 +91,25 @@ export function prepareCheckpoint(params: {
   const branch = sessionBranch(entries, leaf);
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
-  const history = activeEntries.filter(entry => entry.kind !== 'compaction');
-  const keep = request.trigger === 'manual' ? request.keepRecentTurns + 1 : request.keepRecentTurns;
+  const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
-    : findFirstKeptEntryId(history, keep, params.keepRecentTokens);
+    : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
   const cut = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
   const kept = history.slice(cut);
   const old = history.slice(0, cut);
-  const first = branch.find(entry => entry.kind === 'user');
-  const notes = old.filter(entry => entry.id !== first?.id && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
+  const first = branch.find(isCountedUserTurnEntry) ?? branch.find(entry => entry.kind === 'user' && !isManualCompactMetaEntry(entry));
+  const primaryGoal = first?.content?.trim() || previous?.compaction?.goal?.trim() || request.goal.trim() || 'Continue the current task';
+  const effectiveGoal = request.trigger === 'model-self-checkpoint' && request.goal.trim() ? request.goal.trim() : primaryGoal;
+  const focusSummary = request.trigger === 'manual' && request.summary.trim() ? `Focus: ${request.summary.trim()}` : request.summary.trim();
+  const notes = old
+    .filter(entry => entry.id !== first?.id && !isManualCompactMetaEntry(entry) && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
     .slice(-6).map(entry => `${entry.kind}: ${entry.content!.slice(0, 180)}`);
   const prior = previous?.compaction?.done.join('\n') ?? previous?.content;
-  const details = [...new Set([prior?.slice(-1200), ...notes, request.summary, ...request.nextSteps ?? []].filter(Boolean))];
+  const details = [...new Set([prior?.slice(-1200), ...notes, focusSummary, ...request.nextSteps ?? []].filter(Boolean))];
   const resume = pcSessionNotes(branch);
   if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${first.content.slice(0, 220)}`);
   const summary = buildStructuredCompactionSummary({
-    goal: request.goal, customSummary: [...resume, ...details].join('\n'),
+    goal: effectiveGoal, customSummary: [...resume, ...details].join('\n'),
     readFiles: params.readFiles, modifiedFiles: params.modifiedFiles, todos: params.todos,
   });
 
@@ -130,10 +140,12 @@ export function prepareCheckpoint(params: {
   const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
   const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
   const compaction: CompactionPayload = {
-    trigger: request.trigger, goal: request.goal, constraints: params.constraints,
+    trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
     done: [details.join('\n')], inProgress: [], keyDecisions: [], nextSteps: request.nextSteps ?? [],
     readFiles: [...params.readFiles], modifiedFiles: params.modifiedFiles,
     tokensBefore, tokensAfter, firstKeptEntryId,
   };
   return { projected, edits, summary, compaction };
 }
+
+export type StagedCheckpoint = ReturnType<typeof prepareCheckpoint>;

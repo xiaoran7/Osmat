@@ -424,11 +424,20 @@ describe('@osmat/harness desktop agent parity', () => {
     const mem = makeMemWorkspace({ 'src/a.ts': 'export const a = 1;\n', 'src/b.ts': 'export const b = 2;\n' });
     const piDecision = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('inspect workspace', 'desktop'), DIY, 'pi-sovereign');
 
-    // 1. Manual `/compact` shortcut requires 0 wire calls
+    // 1. Manual `/compact` shortcut requires 0 wire calls (commits when tokens shrink, skips when short)
     let wireCalls = 0;
+    const compactPrior: SessionTreeEntry[] = [
+      { id: 'c-u1', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Primary auth refactor ' + 'A'.repeat(1600) },
+      { id: 'c-a1', parentId: 'c-u1', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Auth analysis ' + 'B'.repeat(1600) },
+      { id: 'c-u2', parentId: 'c-a1', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Follow-up auth step' },
+      { id: 'c-a2', parentId: 'c-u2', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Auth step done' },
+      { id: 'c-u3', parentId: 'c-a2', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Latest auth check' },
+      { id: 'c-a3', parentId: 'c-u3', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Verified' },
+    ];
     const compactRes = await runAdaptiveAgentLoop({
       prompt: '/compact keep auth decisions',
       sessionId: 's_compact',
+      priorEntries: compactPrior,
       model: FRONTIER,
       decision: piDecision,
       diy: DIY,
@@ -442,6 +451,22 @@ describe('@osmat/harness desktop agent parity', () => {
     expect(wireCalls).toBe(0);
     expect(compactRes.compactionsTriggered).toBe(1);
     expect(compactRes.entries.some((e) => e.kind === 'compaction' && e.compaction?.trigger === 'manual')).toBe(true);
+    const shortSkipRes = await runAdaptiveAgentLoop({
+      prompt: '/compact empty session',
+      sessionId: 's_compact_short',
+      model: FRONTIER,
+      decision: piDecision,
+      diy: DIY,
+      streamTurn: async () => {
+        wireCalls += 1;
+        throw new Error('must not call model on /compact');
+      },
+      workspace: mem.ws,
+    });
+    expect(shortSkipRes.ok).toBe(true);
+    expect(wireCalls).toBe(0);
+    expect(shortSkipRes.compactionsTriggered).toBe(0);
+    expect(shortSkipRes.entries.some((e) => e.kind === 'compaction')).toBe(false);
 
     // 2. Progressive tool_search + single-tool-boundary Steer skipping remaining queued tool call
     const steerQueue: string[] = [];

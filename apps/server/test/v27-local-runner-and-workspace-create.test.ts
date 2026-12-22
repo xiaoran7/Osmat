@@ -397,7 +397,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       { role: 'user', text: 'report status' }, { role: 'assistant', text: 'verified' },
     ]);
     expect(output).not.toContain('private thought');
-    expect(frames.some(f => f.params?.update?.content?.text?.includes('已保存上下文检查点'))).toBe(true);
+    expect(frames.some(f => f.params?.update?.content?.text?.includes('已跳过上下文压缩'))).toBe(true);
     expect(frames.at(-1)?.result?.stopReason).toBe('end_turn');
   });
 

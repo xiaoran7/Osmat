@@ -1,4 +1,4 @@
-import { accumulateUsage, contextMeter, prepareCheckpoint, recallSession, type CheckpointRequest } from './agent-context.js';
+import { accumulateUsage, contextMeter, prepareCheckpoint, recallSession, type CheckpointRequest, type StagedCheckpoint } from './agent-context.js';
 import type {
   DagNodeState,
   FileCheckpointRecord,
@@ -195,6 +195,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     lastIncompleteTodoCount: -1,
   };
   let lastCheckSize = 0;
+  let overflowRecoveryUsed = false;
   let liveDagNodes: DagNodeState[] | null = null;
 
   const recordGuard = (guardId: string): void => {
@@ -283,16 +284,19 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   };
 
   const meter = () => contextMeter(activePrompt.systemBlocks, activeTools, messages, activeModel.contextWindow, totalUsage, protocolUsed);
-  const compact = (request: CheckpointRequest) => {
-    const { projected, edits, summary, compaction } = prepareCheckpoint({
-      request, entries, leaf: lastEntryId, messages, system: activePrompt.systemBlocks, protocol: protocolUsed,
+  const stageCompaction = (request: CheckpointRequest, baselineMessages: WireConversationMessage[] = messages): StagedCheckpoint =>
+    prepareCheckpoint({
+      request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, protocol: protocolUsed,
       currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
       keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
       modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],
     });
+  const canCommitCompaction = (staged: StagedCheckpoint): boolean =>
+    !signal?.aborted && staged.compaction.tokensAfter < staged.compaction.tokensBefore;
+  const commitCompaction = (staged: StagedCheckpoint) => {
+    if (!canCommitCompaction(staged)) return;
+    const { projected, edits, summary, compaction } = staged;
     const { trigger, tokensBefore, tokensAfter } = compaction;
-    const automatic = trigger === 'threshold' || trigger === 'overflow-recovery';
-    if (signal?.aborted || (automatic && tokensAfter >= tokensBefore)) return;
     for (const edit of edits) appendEntry({ kind: 'context_edit', contextEdit: edit, tokenEstimate: 0 });
     appendEntry({ kind: 'compaction', title: `Context Checkpoint (${tokensBefore} -> ${tokensAfter} tokens)`,
       content: summary, compaction });
@@ -307,6 +311,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: refreshed.fromCache });
     return compaction;
   };
+  const compact = (request: CheckpointRequest) => commitCompaction(stageCompaction(request));
 
   const buildResult = (
     ok: boolean,
@@ -342,11 +347,15 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
   const manualCompact = parseManualCompactSlashCommand(prompt);
   if (manualCompact && subagentDepth === 0) {
-    const checkpoint = compact({
+    if (signal?.aborted) return finishAborted(0);
+    const staged = stageCompaction({
       trigger: 'manual', summary: manualCompact.focus, goal: manualCompact.focus || 'Continue the current task', keepRecentTurns,
-    });
-    if (!checkpoint) return finishAborted(0);
-    const content = `已保存上下文检查点，估算用量 ${checkpoint.tokensBefore} → ${checkpoint.tokensAfter} Token。`;
+    }, messages.slice(0, -1));
+    const checkpoint = commitCompaction(staged);
+    if (signal?.aborted) return finishAborted(0);
+    const content = checkpoint
+      ? `已保存上下文检查点，估算用量 ${checkpoint.tokensBefore} → ${checkpoint.tokensAfter} Token。`
+      : `已跳过上下文压缩，估算用量未降低（${staged.compaction.tokensBefore} → ${staged.compaction.tokensAfter} Token），保留现有历史不变。`;
     appendEntry({ kind: 'assistant', title: 'Manual Compaction', content });
     onLoopEvent?.({ type: 'text_delta', sessionId, turn: 0, delta: content });
     onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted: 0, resolvedModel, usage: totalUsage });
@@ -388,10 +397,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         lastCheckSize = meter().estimatedTokens;
       }
     }
-    const invokeWireTurn = () =>
+    const invokeWireTurn = (overrideMessages?: WireConversationMessage[]) =>
       streamTurn({
         endpointBase, apiKey, sessionId, model: activeModel, effort: decision.recommendedEffort,
-        systemBlocks: activePrompt.systemBlocks, messages: messages.slice(), tools: wireTools,
+        systemBlocks: activePrompt.systemBlocks, messages: (overrideMessages ?? messages).slice(), tools: wireTools,
         maxOutputTokens: activeModel.maxOutputTokens > 0 ? activeModel.maxOutputTokens : undefined, signal,
         onEvent: (event) => {
           if (event.type === 'thinking_delta') {
@@ -405,10 +414,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       });
 
     let turnRes = await invokeWireTurn();
-    if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !signal?.aborted) {
+    if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !signal?.aborted && !overflowRecoveryUsed) {
       protocolUsed = turnRes.protocolUsed;
-      const reduced = compact({ trigger: 'overflow-recovery', summary: 'Context limit', goal: prompt, keepRecentTurns: 1 });
-      if (reduced) turnRes = await invokeWireTurn();
+      const staged = stageCompaction({ trigger: 'overflow-recovery', summary: 'Context limit', goal: prompt, keepRecentTurns: 1 });
+      if (canCommitCompaction(staged)) {
+        overflowRecoveryUsed = true;
+        const retryRes = await invokeWireTurn(staged.projected);
+        if (retryRes.ok && !signal?.aborted) {
+          commitCompaction(staged);
+          lastCheckSize = meter().estimatedTokens;
+        }
+        turnRes = retryRes;
+      }
     }
 
     turnsExecuted += 1;

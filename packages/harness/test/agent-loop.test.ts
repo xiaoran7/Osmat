@@ -340,17 +340,21 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
       () => ({ toolCalls: [makeCall('get', 'pc_control', { action: 'read_session', ...task, after: 3 })] }),
       () => ({ text: 'waiting' }),
     ]);
-    const original = await runAdaptiveAgentLoop({ ...common, prompt: 'verify the import', streamTurn: dispatch.streamTurn,
+    const original = await runAdaptiveAgentLoop({ ...common, prompt: 'verify the import ' + 'details '.repeat(60), streamTurn: dispatch.streamTurn,
       extraToolExecutor: async call => {
         const status = call.id === 'send' ? { status: 'queued', cursor: 3 }
-          : { status: 'accepted', cursor: 18, replies: [{ text: 'private output' }] };
+          : { status: 'accepted', cursor: 18, replies: [{ text: 'private output ' + 'log '.repeat(60) }] };
         return { ok: true, content: JSON.stringify({ ok: true, data: { ...task, ...status } }) };
       },
     });
-    const first = await runAdaptiveAgentLoop({ ...common, priorEntries: original.entries,
+    const followUp = await runAdaptiveAgentLoop({ ...common, priorEntries: original.entries,
+      prompt: 'check follow-up', streamTurn: createScriptedStream([() => ({ text: 'still waiting' })]).streamTurn });
+    const first = await runAdaptiveAgentLoop({ ...common, priorEntries: followUp.entries,
       prompt: '/compact focus', streamTurn: createScriptedStream([]).streamTurn });
     const second = await runAdaptiveAgentLoop({ ...common, priorEntries: first.entries,
       prompt: '/compact verify', streamTurn: createScriptedStream([]).streamTurn });
+    expect(first.compactionsTriggered).toBe(1);
+    expect(second.compactionsTriggered).toBe(0);
     const resume = createScriptedStream([() => ({ text: 'ready' })]);
     await runAdaptiveAgentLoop({ ...common, priorEntries: second.entries, promptCache: new SessionPromptCache(),
       prompt: 'resume', streamTurn: resume.streamTurn });
@@ -360,6 +364,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(restored.messages[0]?.content).toContain('verify the import');
     expect(restored.messages[0]?.content).toContain('"commandId":"cmd","after":18');
     expect(restored.messages[0]?.content).not.toContain('"after":3');
+    expect(JSON.stringify(restored.messages)).toContain('check follow-up');
     expect(JSON.stringify(restored.messages)).not.toContain('private output');
     const sibling = createScriptedStream([() => ({ text: 'other' })]);
     await runAdaptiveAgentLoop({ ...common, priorEntries: second.entries, activeLeafId: original.entries[0]!.id,
@@ -575,5 +580,220 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(started).toEqual(['a.ts', 'b.ts', 'c.ts']);
     expect(elapsedMs).toBeLessThan(165);
     expect(emitted).toEqual(['c1', 'c2', 'c3']);
+  });
+
+  it('enforces unified savings guard for manual /compact and model-self-checkpoint without bloating or mutating cache', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('quick check', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'README.md': 'short readme\n' });
+    const promptCache = new SessionPromptCache();
+    const base = await runAdaptiveAgentLoop({
+      prompt: 'Inspect README briefly', sessionId: 'sess-short-guard', model: FRONTIER_MODEL, decision, diy,
+      promptCache, workspace, contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 },
+      streamTurn: createScriptedStream([() => ({ text: 'Looks short.' })]).streamTurn,
+    });
+    const events: string[] = [];
+    const manualRes = await runAdaptiveAgentLoop({
+      prompt: '/compact keep brief', sessionId: 'sess-short-guard', model: FRONTIER_MODEL, decision, diy,
+      promptCache, workspace, priorEntries: base.entries, contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 },
+      onLoopEvent: (ev) => events.push(ev.type),
+      streamTurn: createScriptedStream([]).streamTurn,
+    });
+    expect(manualRes.ok).toBe(true);
+    expect(manualRes.compactionsTriggered).toBe(0);
+    expect(manualRes.entries.some((e) => e.kind === 'compaction' || e.kind === 'context_edit')).toBe(false);
+    expect(manualRes.entries.at(-1)?.content).toContain('已跳过上下文压缩');
+    expect(events).not.toContain('compaction_done');
+    expect(events).not.toContain('run_error');
+    expect(promptCache.get('sess-short-guard')).toBeDefined();
+
+    // model-self-checkpoint also skips commit when tokensAfter >= tokensBefore
+    const selfRes = await runAdaptiveAgentLoop({
+      prompt: 'tiny self checkpoint', sessionId: 'sess-self-guard', model: FRONTIER_MODEL, decision, diy,
+      workspace, contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 },
+      streamTurn: createScriptedStream([
+        () => ({ toolCalls: [makeCall('cp1', 'context_checkpoint', { action: 'fold_outputs', summary: 'nothing large to fold' })] }),
+        () => ({ text: 'Done without bloating.' }),
+      ]).streamTurn,
+    });
+    expect(selfRes.ok).toBe(true);
+    expect(selfRes.compactionsTriggered).toBe(0);
+    expect(selfRes.entries.some((e) => e.kind === 'compaction' || e.kind === 'context_edit')).toBe(false);
+  });
+
+  it('preserves branch isolation, prefix stability, primary goal, and recent 1/3 turns across double /compact and cold start', async () => {
+    const diy = makeDiy({ compactionThresholdPct: 0 });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('refactor auth module', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'src/auth.ts': 'export const ok = true;\n' });
+    const promptCache = new SessionPromptCache();
+    const extraTools = [{ name: 'audit_scan', description: 'Scan auth', inputSchema: { type: 'object' as const, properties: {} } }];
+    const common = {
+      sessionId: 'sess-e2e-compact', model: FRONTIER_MODEL, decision, diy, workspace, promptCache, extraTools,
+      contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 },
+    };
+
+    // Root turn before fork
+    const root = await runAdaptiveAgentLoop({
+      ...common, prompt: 'Primary Goal: Harden auth token verification',
+      streamTurn: createScriptedStream([() => ({ text: 'Baseline reviewed. ' + 'ctx '.repeat(70) })]).streamTurn,
+    });
+    const forkLeafId = root.entries.at(-1)!.id;
+
+    // Compacted branch: discover tool + delegate subagent + save file checkpoint + follow-up turns (6 real turns total)
+    const branch1 = await runAdaptiveAgentLoop({
+      ...common, priorEntries: root.entries, activeLeafId: forkLeafId,
+      prompt: 'Follow-up task 1: discover audit tool, delegate check, and write checkpoint',
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          return {
+            ok: true, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'end_turn',
+            text: 'Subagent verified auth invariants.', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+            usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        const seenTools = req.messages.filter((m) => m.role === 'tool_result').length;
+        if (seenTools === 0) {
+          return {
+            ok: true, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [
+              makeCall('ts1', 'tool_search', { query: 'audit_scan' }),
+              makeCall('sub1', 'delegate_subagent', { role: 'Auditor', task: 'Check auth invariants', readonly: true }),
+              makeCall('wf1', 'write_file', { path: 'src/auth-check.ts', content: 'export const checked = true;\n' }),
+            ],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+            usage: { inputTokens: 50, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'end_turn',
+          text: 'Saved checkpoint and audited. ' + 'audit '.repeat(80), thinking: '', toolCalls: [],
+          resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+          usage: { inputTokens: 50, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    expect(branch1.checkpoints).toHaveLength(1);
+    expect(branch1.compactionsTriggered).toBe(0); // thresholdPct=0 strictly honored
+
+    let cur = branch1;
+    const epochPrefixes: string[] = [cur.compiledPrompt.stablePrefixHash];
+    for (const n of [2, 3, 4, 5]) {
+      cur = await runAdaptiveAgentLoop({
+        ...common, priorEntries: cur.entries, prompt: `Follow-up task ${n}: verify stage ${n}`,
+        streamTurn: createScriptedStream([() => ({ text: `Stage ${n} verified. ` + 'detail '.repeat(80) })]).streamTurn,
+      });
+      epochPrefixes.push(cur.compiledPrompt.stablePrefixHash);
+      expect(cur.compactionsTriggered).toBe(0);
+    }
+    expect(new Set(epochPrefixes).size).toBe(1); // prefix stability within compaction epoch
+
+    // Two consecutive /compact calls
+    const c1 = await runAdaptiveAgentLoop({
+      ...common, priorEntries: cur.entries, prompt: '/compact keep auth edge cases',
+      streamTurn: createScriptedStream([]).streamTurn,
+    });
+    const c2 = await runAdaptiveAgentLoop({
+      ...common, priorEntries: c1.entries, prompt: '/compact second pass focus',
+      streamTurn: createScriptedStream([]).streamTurn,
+    });
+    expect(c1.compactionsTriggered).toBe(1);
+    expect(c2.compactionsTriggered).toBe(0); // unified savings guard prevents redundant 2nd commit
+    expect(c2.ok).toBe(true);
+
+    // Cold start on compacted branch
+    const cold = createScriptedStream([() => ({ text: 'Resumed.' })]);
+    await runAdaptiveAgentLoop({
+      ...common, promptCache: new SessionPromptCache(), priorEntries: c2.entries,
+      prompt: 'Resume after cold start', streamTurn: cold.streamTurn,
+    });
+    const coldMsgs = cold.requests[0]!.messages;
+    const summaryText = coldMsgs[0]?.content ?? '';
+    const keptText = JSON.stringify(coldMsgs.slice(1));
+    expect(summaryText).toContain('Goal: Primary Goal: Harden auth token verification'); // 首条目标
+    expect(summaryText).toContain('Focus: keep auth edge cases'); // supplementary focus guidance
+    expect(summaryText).toContain('src/auth-check.ts'); // 可续接性
+    expect(keptText).toContain('Follow-up task 4'); // 最近 1/3 真实任务未被驱逐
+    expect(keptText).toContain('Follow-up task 5');
+    expect(keptText).not.toContain('/compact');
+    expect(keptText).not.toContain('Manual Compaction');
+
+    // Sibling branch forked before compaction remains completely isolated
+    const siblingStream = createScriptedStream([() => ({ text: 'Sibling clean.' })]);
+    const siblingRes = await runAdaptiveAgentLoop({
+      ...common, priorEntries: c2.entries, activeLeafId: forkLeafId,
+      prompt: 'Work on sibling branch', streamTurn: siblingStream.streamTurn,
+    });
+    expect(siblingStream.requests[0]!.tools.map((t) => t.name)).not.toContain('audit_scan');
+    const siblingMsgs = JSON.stringify(siblingStream.requests[0]!.messages);
+    expect(siblingMsgs).not.toContain('Context Checkpoint Summary');
+    expect(siblingMsgs).not.toContain('Follow-up task 4');
+    expect(siblingRes.ok).toBe(true);
+  });
+
+  it('stages overflow recovery transactionally, rolls back on retry failure, and caps retries to once per run', async () => {
+    const diy = makeDiy({ compactionThresholdPct: 0 });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('overflow test', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+    const priorEntries: SessionTreeEntry[] = [
+      { id: 'ov-u1', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Primary Goal: Large log ' + 'X'.repeat(4000) },
+      { id: 'ov-a1', parentId: 'ov-u1', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Analysis ' + 'Y'.repeat(4000) },
+    ];
+
+    // 1) Retry fails -> zero persisted compaction or context_edit entries
+    let failCalls = 0;
+    const failRes = await runAdaptiveAgentLoop({
+      prompt: 'Trigger overflow failure', sessionId: 'sess-ovf-fail', model: FRONTIER_MODEL, decision, diy,
+      priorEntries, workspace, contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 },
+      streamTurn: async () => {
+        failCalls += 1;
+        return {
+          ok: false, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'error', text: '', thinking: '',
+          toolCalls: [], resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          errorMessage: '400 maximum context length exceeded',
+        };
+      },
+    });
+    expect(failRes.ok).toBe(false);
+    expect(failCalls).toBe(2); // initial + 1 retry
+    expect(failRes.compactionsTriggered).toBe(0);
+    expect(failRes.entries.filter((e) => e.kind === 'compaction' || e.kind === 'context_edit')).toHaveLength(0);
+
+    // 2) Turn 1 overflow succeeds on retry (commits once), Turn 2 overflow does NOT retry again (per-run cap = 1)
+    let capCalls = 0;
+    const capRes = await runAdaptiveAgentLoop({
+      prompt: 'Trigger overflow cap', sessionId: 'sess-ovf-cap', model: FRONTIER_MODEL, decision, diy,
+      priorEntries, workspace, contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 },
+      streamTurn: async () => {
+        capCalls += 1;
+        if (capCalls === 1) {
+          return {
+            ok: false, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'error', text: '', thinking: '',
+            toolCalls: [], resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            errorMessage: '400 maximum context length exceeded',
+          };
+        }
+        if (capCalls === 2) {
+          return {
+            ok: true, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [makeCall('ls1', 'list_files', {})],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+            usage: { inputTokens: 50, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: false, protocolUsed: FRONTIER_MODEL.preferredWireApi, stopReason: 'error', text: '', thinking: '',
+          toolCalls: [], resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 2,
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          errorMessage: '400 maximum context length exceeded',
+        };
+      },
+    });
+    expect(capRes.ok).toBe(false);
+    expect(capCalls).toBe(3); // turn 1 fail + turn 1 retry ok + turn 2 fail (NO 2nd retry)
+    expect(capRes.compactionsTriggered).toBe(1);
+    expect(capRes.entries.filter((e) => e.kind === 'compaction')).toHaveLength(1);
   });
 });

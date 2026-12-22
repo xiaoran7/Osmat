@@ -227,7 +227,7 @@ describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', ()
 
     const promptCache = new SessionPromptCache();
     const memoryStore = new DeclarativeMemoryStore({ memoryEntries: ['Seed entry v1'] });
-    const { workspace } = createV2Workspace({ 'src/a.ts': 'export const x = 1;\n' });
+    const { workspace } = createV2Workspace({ 'src/a.ts': 'export const x = 1;\n', 'src/big.log': 'Z'.repeat(2000) });
 
     const { streamTurn, requests } = createScriptedStream([
       (req) => {
@@ -237,7 +237,7 @@ describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', ()
           toolCalls: [
             makeCall('m1', 'memory_manage', { action: 'add', target: 'MEMORY.md', content: 'Added mid-session fact' }),
             makeCall('read-note', 'memory_manage', { action: 'read', target: 'MEMORY.md', query: 'mid-session' }),
-            makeCall('r1', 'write_file', { path: 'src/big.log', content: 'Z'.repeat(400) }),
+            makeCall('r1', 'read_file', { path: 'src/big.log' }),
           ],
         };
       },

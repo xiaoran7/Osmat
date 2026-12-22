@@ -173,6 +173,16 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     });
     activeServers.push(srv);
     const { url } = await srv.start(0, '127.0.0.1');
+    srv.productStore.createSession({ sessionId: 'manual', title: 'Manual Compact' });
+    const ts = new Date().toISOString();
+    srv.productStore.appendSessionEntries('manual', [
+      { id: 'm-u1', parentId: null, timestamp: ts, harnessMode: 'pi-sovereign', kind: 'user', content: 'Initial task ' + 'X'.repeat(1600) },
+      { id: 'm-a1', parentId: 'm-u1', timestamp: ts, harnessMode: 'pi-sovereign', kind: 'assistant', content: 'Detailed analysis ' + 'Y'.repeat(1600) },
+      { id: 'm-u2', parentId: 'm-a1', timestamp: ts, harnessMode: 'pi-sovereign', kind: 'user', content: 'Follow-up 1' },
+      { id: 'm-a2', parentId: 'm-u2', timestamp: ts, harnessMode: 'pi-sovereign', kind: 'assistant', content: 'Done 1' },
+      { id: 'm-u3', parentId: 'm-a2', timestamp: ts, harnessMode: 'pi-sovereign', kind: 'user', content: 'Follow-up 2' },
+      { id: 'm-a3', parentId: 'm-u3', timestamp: ts, harnessMode: 'pi-sovereign', kind: 'assistant', content: 'Done 2' },
+    ]);
     const res = await fetch(`${url}/v1/runs/stream`, {
       method: 'POST', headers: jsonHeaders,
       body: JSON.stringify({ sessionId: 'manual', prompt: '/compact keep next steps', harnessMode: 'omo-dag' }),

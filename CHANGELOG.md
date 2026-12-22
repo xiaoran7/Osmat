@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 上下文压缩改为内存暂存与提交分离（Transactional Compaction Staging）：所有触发源（`manual`、`threshold`、`overflow-recovery`、`model-self-checkpoint`）统一执行 `tokensAfter < tokensBefore` 收益守卫，未降低估算用量或已中止时丢弃暂存结果并保持会话历史与 `SessionPromptCache` 不变，短历史手动 `/compact` 返回非中止跳过提示；溢出恢复限制单次运行最多重试 1 次，仅在重试成功且未中止后落盘 `context_edit`/`compaction`；从 `keepRecentTurns` 计数、摘要记录与上下文投影中排除 `/compact` 指令与 `Manual Compaction` 元消息，连续 `/compact` 不再驱逐最近真实任务轮次，并保留首条真实用户目标（将 `/compact <focus>` 仅作为补充聚焦提示）。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。
