@@ -9,6 +9,7 @@ import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformG
 
 const STREAM_CONNECT_TIMEOUT_MS = 25_000;
 const AUTH_RETRY_WAIT_MS = 45_000;
+const PLATFORM_COOKIE_AUTH_SIG = '__platform_gateway_cookie__';
 
 function waitForAuthChangeOrAbort(signal?: AbortSignal | null): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
@@ -35,14 +36,20 @@ function authHeaderSignature(headers?: HeadersInit): string {
   return `${h.get('authorization') ?? ''}\0${h.get('x-osmat-token') ?? ''}`;
 }
 
+function resolveAuthSignature(headers?: HeadersInit): string {
+  const headerSig = authHeaderSignature(headers);
+  if (headerSig !== '' && headerSig !== '\0') return headerSig;
+  return isPlatformGatewayBuild() ? PLATFORM_COOKIE_AUTH_SIG : '';
+}
+
 export function createGuardedStreamFetch(baseFetch: typeof fetch = (...args) => globalThis.fetch(...args)): typeof fetch {
   let blockedAuthSig: string | null = null;
   let lastAttemptAt = 0;
 
   return async (input, init) => {
-    const sig = authHeaderSignature(init?.headers);
-    const hasAuthHeader = sig !== '' && sig !== '\0';
-    if (hasAuthHeader && blockedAuthSig !== null && blockedAuthSig === sig) {
+    const sig = resolveAuthSignature(init?.headers);
+    const hasAuth = sig !== '';
+    if (hasAuth && blockedAuthSig !== null && blockedAuthSig === sig) {
       await waitForAuthChangeOrAbort(init?.signal);
       if (init?.signal?.aborted) {
         throw init.signal.reason instanceof Error ? init.signal.reason : new DOMException('Stream aborted', 'AbortError');
