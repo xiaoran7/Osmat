@@ -149,10 +149,17 @@ internal object OsmatNotificationHelper {
         next
     }.getOrDefault(1)
 
-    private fun isPermanentlyDenied(context: Context): Boolean = runCatching {
+    fun isPermanentlyDenied(context: Context): Boolean = runCatching {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_NOTIF_PERM_PERMANENTLY_DENIED, false)
     }.getOrDefault(false)
+
+    fun prepareRuntimePermissionLaunch(activity: Activity, userInitiated: Boolean = false) {
+        lastPermRequestUserInitiated = userInitiated
+        lastPermPromptedBefore = hasPromptedBefore(activity)
+        lastPermRequestAtMs = System.currentTimeMillis()
+        recordPromptAttempt(activity)
+    }
 
     private fun setPermanentlyDenied(context: Context, denied: Boolean) {
         runCatching {
@@ -342,10 +349,7 @@ internal object OsmatNotificationHelper {
             StartupNotificationPromptAction.NONE -> return false
             StartupNotificationPromptAction.RUNTIME_DIALOG -> {
                 onMarkRequestedThisLaunch()
-                lastPermRequestUserInitiated = false
-                lastPermPromptedBefore = hasPromptedBefore(activity)
-                lastPermRequestAtMs = System.currentTimeMillis()
-                recordPromptAttempt(activity)
+                prepareRuntimePermissionLaunch(activity, userInitiated = false)
                 runCatching { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 return true
             }
@@ -414,10 +418,7 @@ internal object OsmatNotificationHelper {
                 true
             }
             ManualNotificationPermissionAction.RUNTIME_DIALOG -> {
-                lastPermRequestUserInitiated = true
-                lastPermPromptedBefore = hasPromptedBefore(activity)
-                lastPermRequestAtMs = System.currentTimeMillis()
-                recordPromptAttempt(activity)
+                prepareRuntimePermissionLaunch(activity, userInitiated = true)
                 launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 false
             }
@@ -428,7 +429,18 @@ internal object OsmatNotificationHelper {
         }
     }
 
-    fun onPermissionResult(activity: Activity, granted: Boolean): Boolean {
+    fun onPermissionResult(
+        activity: Activity,
+        granted: Boolean,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        canAskAgainProvider: () -> Boolean = {
+            sdkInt >= Build.VERSION_CODES.TIRAMISU &&
+                ActivityCompat.shouldShowRequestPermissionRationale(
+                    activity,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                )
+        },
+    ): Boolean {
         val wasUserInitiated = lastPermRequestUserInitiated
         val promptedBefore = lastPermPromptedBefore
         val elapsedMs = System.currentTimeMillis() - lastPermRequestAtMs
@@ -439,9 +451,8 @@ internal object OsmatNotificationHelper {
             OsmatPushManager.syncAfterPermissionGrantedAsync(activity)
             return true
         }
-        val canAskAgain = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS)
-        if (shouldMarkPermanentlyDeniedAfterDenial(Build.VERSION.SDK_INT, promptedBefore, canAskAgain)) {
+        val canAskAgain = canAskAgainProvider()
+        if (shouldMarkPermanentlyDeniedAfterDenial(sdkInt, promptedBefore, canAskAgain)) {
             setPermanentlyDenied(activity, true)
         }
         if (wasUserInitiated && elapsedMs < 350L) {
