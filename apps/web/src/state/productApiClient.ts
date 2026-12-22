@@ -701,18 +701,33 @@ export const bootstrapProductEmbeddedTermux = () =>
 export const invokeProductMedia = (action: string) =>
   callAndroidNative(action === 'status' ? '/v1/android/media/status' : '/v1/android/media/action', action === 'status' ? { method: 'GET' } : jsonPost('POST', { action }), 5_000);
 
+export async function resolveProductApprovalDetailed(
+  approvalId: string,
+  approved: boolean,
+  allowInSession = false,
+  scope?: { sessionId?: string; runId?: string },
+): Promise<{ ok: boolean; status: number }> {
+  const cleanId = approvalId.trim();
+  if (!cleanId) return { ok: false, status: 0 };
+  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return { ok: false, status: 0 };
+  const payload: Record<string, unknown> = {
+    approved,
+    ...(allowInSession ? { allowInSession: true } : {}),
+    ...(scope?.sessionId?.trim() ? { sessionId: scope.sessionId.trim() } : {}),
+    ...(scope?.runId?.trim() ? { runId: scope.runId.trim() } : {}),
+  };
+  const res = await fetchJson(
+    resolveHubApiUrl(`/v1/approvals/${encodeURIComponent(cleanId)}`),
+    jsonPost('POST', payload),
+  );
+  return { ok: res.ok, status: res.status };
+}
+
 export async function resolveProductApproval(
   approvalId: string,
   approved: boolean,
   allowInSession = false,
+  scope?: { sessionId?: string; runId?: string },
 ): Promise<boolean> {
-  const cleanId = approvalId.trim();
-  if (!cleanId) return false;
-  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return false;
-  return (
-    await fetchJson(
-      resolveHubApiUrl(`/v1/approvals/${encodeURIComponent(cleanId)}`),
-      jsonPost('POST', { approved, ...(allowInSession ? { allowInSession: true } : {}) }),
-    )
-  ).ok;
+  return (await resolveProductApprovalDetailed(approvalId, approved, allowInSession, scope)).ok;
 }

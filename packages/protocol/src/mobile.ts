@@ -81,7 +81,7 @@ export interface HardwareApprovalRequest {
   detail: string;
   risk: 'medium' | 'high' | 'critical';
   signer: 'StrongBox_EC_P256' | 'TEE_EC_P256' | 'Desktop_Owner_Confirm';
-  status: 'pending' | 'approved' | 'declined';
+  status: 'pending' | 'approved' | 'declined' | 'aborted' | 'expired';
   createdAt: string;
   signatureHex?: string;
 }

@@ -406,7 +406,7 @@ export function useProductStore(): OsmatProductStore {
   }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
 
   const saveGatewayBaseUrl = useCallback(async (url: string) => {
-    setStoredGatewayBaseUrl(url); setGatewayBaseUrl(getStoredGatewayBaseUrl());
+    setPendingApproval(null); setStoredGatewayBaseUrl(url); setGatewayBaseUrl(getStoredGatewayBaseUrl());
     await refreshBootstrap();
     pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
   }, [refreshBootstrap, pushToast]);

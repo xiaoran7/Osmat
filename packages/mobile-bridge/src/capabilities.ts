@@ -287,6 +287,9 @@ export function signHardwareApproval(
   approval: HardwareApprovalRequest,
   approved: boolean,
 ): HardwareApprovalRequest {
+  if (typeof approved !== 'boolean') {
+    throw new TypeError('signHardwareApproval requires a boolean `approved` decision.');
+  }
   if (!approved) {
     const { signatureHex: _omitted, ...rest } = approval;
     return {

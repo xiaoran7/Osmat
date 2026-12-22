@@ -171,7 +171,14 @@ export function createDetachedRunEventSink(params: {
           });
           resolveDecision(dec);
         };
+        const markTerminalIfPending = (terminalStatus: 'aborted' | 'expired'): void => {
+          const current = store.getApproval(approvalId);
+          if (current && current.status === 'pending') {
+            store.upsertApproval({ ...current, status: terminalStatus });
+          }
+        };
         const onAbort = (): void => {
+          markTerminalIfPending('aborted');
           finishDecision({ approved: false, reason: 'Run aborted while waiting for approval.' });
         };
         if (signal.aborted) {
@@ -190,6 +197,9 @@ export function createDetachedRunEventSink(params: {
           risk: req.risk,
           createdAt: pendingApproval.createdAt,
           resolve: finishDecision,
+          onCancel: (cancelReason: string) => {
+            markTerminalIfPending(cancelReason.toLowerCase().includes('finish') ? 'expired' : 'aborted');
+          },
         });
 
         publishEvent({
@@ -320,16 +330,66 @@ export async function handleDetachedRunControlRoute(
   if (approvalMatch) {
     const approvalId = decodeURIComponent(approvalMatch[1]!);
     const body = await readJsonBody(req);
-    const approved = typeof body.approved === 'boolean' ? body.approved : body.decision === 'approved';
+    if (typeof body.approved !== 'boolean') {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_approval_payload',
+        message: 'Request body must include boolean `approved`.',
+      });
+      return true;
+    }
+    const approved = body.approved;
     const allowInSession = body.allowInSession === true;
     const reason = typeof body.reason === 'string' ? body.reason : undefined;
+    const scopeSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    const scopeRunId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : undefined;
 
-    const liveRes = productStore.resolvePendingApproval(approvalId, { approved, allowInSession, reason });
+    const liveRes = productStore.resolvePendingApproval(
+      approvalId,
+      { approved, allowInSession, reason },
+      { sessionId: scopeSessionId, runId: scopeRunId },
+    );
+    if (liveRes.conflict) {
+      sendJson(res, 409, {
+        ok: false,
+        error: liveRes.conflict,
+        message: liveRes.message ?? `Approval ${approvalId} scope conflict.`,
+      });
+      return true;
+    }
     const storeId = liveRes.approval?.approvalId ?? approvalId;
     const existing = store.getApproval(storeId);
     if (!existing && !liveRes.found) {
       sendJson(res, 404, { ok: false, error: 'not_found', message: `Approval ${approvalId} not found.` });
       return true;
+    }
+    if (!liveRes.found && existing) {
+      if (scopeRunId && existing.runId && existing.runId !== scopeRunId) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'scope_mismatch',
+          message: `Approval ${storeId} belongs to run "${existing.runId}", not "${scopeRunId}".`,
+        });
+        return true;
+      }
+      if (existing.status !== 'pending') {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'approval_already_resolved',
+          message: `Approval ${storeId} is already in terminal state "${existing.status}".`,
+          approval: existing,
+        });
+        return true;
+      }
+      if (existing.signer === 'Desktop_Owner_Confirm') {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'approval_no_active_waiter',
+          message: `Approval ${storeId} has no active run waiter.`,
+          approval: existing,
+        });
+        return true;
+      }
     }
     const signed = existing ? signHardwareApproval(existing, approved) : undefined;
     if (signed) store.upsertApproval(signed);

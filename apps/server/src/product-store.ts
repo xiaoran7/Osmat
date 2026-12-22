@@ -766,8 +766,8 @@ export class ProductStore {
     this.runRegistry.setPendingApproval(runId, pending);
   }
 
-  resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision) {
-    return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision);
+  resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision, scope?: { sessionId?: string; runId?: string }) {
+    return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision, scope);
   }
 
   enqueueSteer(runId: string, message: WireUserMessage) {

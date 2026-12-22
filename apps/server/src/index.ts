@@ -640,13 +640,20 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
       if (req.method === 'POST' && pathname.startsWith('/v1/approvals/')) {
         const approvalId = decodeURIComponent(pathname.slice('/v1/approvals/'.length));
         const body = await readJsonBody(req);
+        if (typeof body.approved !== 'boolean') {
+          sendJson(res, 400, { ok: false, error: 'invalid_approval_payload', message: 'Request body must include boolean `approved`.' });
+          return;
+        }
         const existing = store.getApproval(approvalId);
         if (!existing) {
           sendJson(res, 404, { ok: false, error: 'not_found', message: `Approval ${approvalId} not found.` });
           return;
         }
-        const approved = typeof body.approved === 'boolean' ? body.approved : body.decision === 'approved';
-        const signed = signHardwareApproval(existing, approved);
+        if (existing.status !== 'pending') {
+          sendJson(res, 409, { ok: false, error: 'approval_already_resolved', message: `Approval ${approvalId} is already "${existing.status}".`, approval: existing });
+          return;
+        }
+        const signed = signHardwareApproval(existing, body.approved);
         store.upsertApproval(signed);
         sendJson(res, 200, { ok: true, approval: signed });
         return;

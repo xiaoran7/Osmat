@@ -22,7 +22,7 @@ import {
 } from './productSessionTree';
 import {
   createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
-  resolveHubApiUrl, resolveProductApproval, sortSessionsList,
+  resolveHubApiUrl, resolveProductApprovalDetailed, sortSessionsList,
 } from './productApiClient';
 import {
   abortActiveProductRun, attachActiveProductRunStream, fetchActiveProductRuns,
@@ -713,13 +713,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     await settling;
   }, [activeRunSettledRef, connectionMode, manualAbortedRef, pushToast, queuedBySessionRef, runAbortRef, setLastRunAborted, setPendingApproval, setQueuedBySession, streamingRunRef]);
 
+  const submittingApprovalIdRef = useRef<string | null>(null);
   const resolvePendingApproval = useCallback(async (approved: boolean, allowInSession = false) => {
     const cur = pendingApproval;
-    if (!cur || cur.submitting) return;
+    if (!cur || cur.submitting || submittingApprovalIdRef.current === cur.id) return;
+    submittingApprovalIdRef.current = cur.id;
     const submitting = !approved ? 'decline' : allowInSession ? 'session' : 'allow';
     setPendingApproval(prev => prev?.id === cur.id ? { ...cur, submitting, failed: false } : prev);
-    const ok = await resolveProductApproval(cur.approvalId ?? cur.id, approved, allowInSession).catch(() => false);
-    setPendingApproval(prev => prev?.id !== cur.id ? prev : ok ? null : { ...cur, failed: true });
+    try {
+      const res = await resolveProductApprovalDetailed(cur.approvalId ?? cur.id, approved, allowInSession, { sessionId: cur.sessionId, runId: cur.runId }).catch(() => ({ ok: false, status: 0 }));
+      const clear = res.ok || res.status === 404 || res.status === 409;
+      setPendingApproval(prev => prev?.id !== cur.id ? prev : clear ? null : { ...cur, failed: true });
+    } finally {
+      if (submittingApprovalIdRef.current === cur.id) submittingApprovalIdRef.current = null;
+    }
   }, [pendingApproval, setPendingApproval]);
 
   const regenerateFromEntry = useCallback(async (assistantEntryId: string) => {
@@ -782,13 +789,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   }, [activeSessionIdRef, connectionMode, sendPromptRef, sessionsRef, streamingRunRef]);
 
   return {
-    sendPrompt,
-    reattachActiveSessionRun,
-    steerActiveRun,
-    abortRun,
-    resolvePendingApproval,
-    regenerateFromEntry,
-    editUserEntryAndRerun,
-    retryLastTurn,
+    sendPrompt, reattachActiveSessionRun, steerActiveRun, abortRun,
+    resolvePendingApproval, regenerateFromEntry, editUserEntryAndRerun, retryLastTurn,
   };
 }

@@ -55,6 +55,7 @@ export interface PendingRunApprovalState {
   risk: 'medium' | 'high' | 'critical';
   createdAt: string;
   resolve: (decision: ToolApprovalDecision) => void;
+  onCancel?: (reason: string) => void;
 }
 
 export interface ActiveRunSummary {
@@ -63,7 +64,7 @@ export interface ActiveRunSummary {
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed';
   startedAt: string;
   lastSeq: number;
-  pendingApproval: Omit<PendingRunApprovalState, 'resolve'> | null;
+  pendingApproval: Omit<PendingRunApprovalState, 'resolve' | 'onCancel'> | null;
 }
 
 export interface ActiveRunController {

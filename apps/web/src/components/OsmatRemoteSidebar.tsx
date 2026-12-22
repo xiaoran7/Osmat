@@ -94,6 +94,10 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
               <div className="remote-attention-item-title">{approval.title}</div>
               <div className="remote-attention-item-desc">{approval.detail}</div>
               <div className="remote-attention-actions">
+                {approval.sessionId && approval.sessionId !== store.activeSession?.sessionId ? (
+                  <button type="button" className="remote-attention-decline"
+                    onClick={() => openLocal(approval.sessionId)}>{locale === 'en' ? 'Review' : '查看审批'}</button>
+                ) : null}
                 <button type="button" className="remote-attention-decline" disabled={!!approval.submitting}
                   onClick={() => void store.resolvePendingApproval(false)}>{t.decline}</button>
                 <button type="button" className="remote-attention-approve" disabled={!!approval.submitting}

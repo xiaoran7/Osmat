@@ -9,6 +9,20 @@ import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } f
 
 export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
 
+export interface ApprovalResolveScope {
+  sessionId?: string;
+  runId?: string;
+}
+
+export interface ResolvePendingApprovalResult {
+  found: boolean;
+  conflict?: 'scope_mismatch' | 'ambiguous_tool_call_id';
+  message?: string;
+  runId?: string;
+  sessionId?: string;
+  approval?: Omit<PendingRunApprovalState, 'resolve' | 'onCancel'>;
+}
+
 const MAX_BUFFERED_EVENTS_PER_RUN = 1024;
 const FINISHED_RUN_TTL_MS = 60_000;
 const MAX_RECENT_FINISHED_RUNS = 32;
@@ -37,6 +51,9 @@ export class ProductRunRegistry {
     const pending = ctrl.pendingApproval;
     if (!pending) return;
     ctrl.pendingApproval = undefined;
+    try {
+      pending.onCancel?.(reason);
+    } catch { /* ignore */ }
     try {
       pending.resolve({ approved: false, reason });
     } catch { /* ignore */ }
@@ -169,20 +186,45 @@ export class ProductRunRegistry {
   resolvePendingApproval(
     approvalIdOrToolCallId: string,
     decision: ToolApprovalDecision,
-  ): { found: boolean; runId?: string; sessionId?: string; approval?: Omit<PendingRunApprovalState, 'resolve'> } {
+    scope?: ApprovalResolveScope,
+  ): ResolvePendingApprovalResult {
     const target = approvalIdOrToolCallId.trim();
+    if (!target) return { found: false };
+    const reqSessionId = scope?.sessionId?.trim() || undefined;
+    const reqRunId = scope?.runId?.trim() || undefined;
+    const candidates: ActiveRunController[] = [];
     for (const ctrl of this.activeRuns.values()) {
       const p = ctrl.pendingApproval;
       if (!p) continue;
       if (p.approvalId === target || p.toolCallId === target) {
-        const { resolve, ...meta } = p;
-        ctrl.pendingApproval = undefined;
-        ctrl.status = 'running';
-        resolve(decision);
-        return { found: true, runId: ctrl.runId, sessionId: ctrl.sessionId, approval: meta };
+        candidates.push(ctrl);
       }
     }
-    return { found: false };
+    if (candidates.length === 0) return { found: false };
+    const scoped = candidates.filter(
+      (ctrl) => (!reqSessionId || ctrl.sessionId === reqSessionId) && (!reqRunId || ctrl.runId === reqRunId),
+    );
+    if (scoped.length === 0) {
+      return {
+        found: false,
+        conflict: 'scope_mismatch',
+        message: `Approval "${target}" does not match the provided sessionId/runId scope.`,
+      };
+    }
+    if (scoped.length > 1) {
+      return {
+        found: false,
+        conflict: 'ambiguous_tool_call_id',
+        message: `Multiple active runs share approval target "${target}"; specify sessionId and runId.`,
+      };
+    }
+    const ctrl = scoped[0]!;
+    const p = ctrl.pendingApproval!;
+    const { resolve, onCancel: _c, ...meta } = p;
+    ctrl.pendingApproval = undefined;
+    ctrl.status = 'running';
+    resolve(decision);
+    return { found: true, runId: ctrl.runId, sessionId: ctrl.sessionId, approval: meta };
   }
 
   listActiveRuns(sessionId?: string): ActiveRunSummary[] {
@@ -192,7 +234,7 @@ export class ProductRunRegistry {
       if (cleanSid && ctrl.sessionId !== cleanSid) continue;
       const pending = ctrl.pendingApproval
         ? (() => {
-            const { resolve: _r, ...meta } = ctrl.pendingApproval!;
+            const { resolve: _r, onCancel: _c, ...meta } = ctrl.pendingApproval!;
             return meta;
           })()
         : null;
