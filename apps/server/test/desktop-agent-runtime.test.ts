@@ -521,4 +521,97 @@ describe('@osmat/server desktop agent runtime parity', () => {
       if (prevShut !== undefined) process.env.OSMAT_HOST_SHUTDOWN_TOKEN = prevShut;
     }
   });
+
+  it('preserves relative indentation shifts in Tier 3 and honors replaceAll in Tier 2 and Tier 3 of applySmartEdit', () => {
+    // 1. Positive indent shift (+4 spaces) in Tier 3
+    const pyBase = 'def run(flag):\n    if flag:\n        value = 1\n        return value\n';
+    const posShift = applySmartEdit(pyBase, 'run.py', [
+      { oldText: '    value = 1\n    return value', newText: '        value = 1\n        return value' },
+    ]);
+    expect(posShift.ok).toBe(true);
+    if (posShift.ok) {
+      expect(posShift.nextLf).toBe('def run(flag):\n    if flag:\n            value = 1\n            return value\n');
+    }
+
+    // 2. Negative unindent shift (-4 spaces) and clamping at column 0 in Tier 3
+    const negShift = applySmartEdit(pyBase, 'run.py', [
+      { oldText: '    value = 1\n    return value', newText: 'value = 1\nreturn value' },
+    ]);
+    expect(negShift.ok).toBe(true);
+    if (negShift.ok) {
+      expect(negShift.nextLf).toBe('def run(flag):\n    if flag:\n    value = 1\n    return value\n');
+    }
+
+    const clampZero = applySmartEdit('  x = 1\n', 'clamp.py', [
+      { oldText: '      x = 1', newText: 'x = 2' },
+    ]);
+    expect(clampZero.ok).toBe(true);
+    if (clampZero.ok) {
+      expect(clampZero.nextLf).toBe('x = 2\n');
+    }
+
+    // 3. Mixed if/else Python wrapping + empty line preservation in Tier 3
+    const pyWrap = applySmartEdit(pyBase, 'run.py', [
+      {
+        oldText: '    value = 1\n    return value',
+        newText: '    value = 1\n\nelse:\n    value = 2\n    return value',
+      },
+    ]);
+    expect(pyWrap.ok).toBe(true);
+    if (pyWrap.ok) {
+      expect(pyWrap.nextLf).toBe(
+        'def run(flag):\n    if flag:\n        value = 1\n\n    else:\n        value = 2\n        return value\n',
+      );
+    }
+
+    // 4. Tab-indented basePrefix preserved on negative and positive shifts
+    const tabSrc = 'fn main() {\n\t\tlet x = 1;\n}\n';
+    const tabUnindent = applySmartEdit(tabSrc, 'main.rs', [
+      { oldText: '\tlet x = 1;', newText: 'let x = 2;' },
+    ]);
+    expect(tabUnindent.ok).toBe(true);
+    if (tabUnindent.ok) {
+      expect(tabUnindent.nextLf).toBe('fn main() {\n\tlet x = 2;\n}\n');
+    }
+
+    // 5. Tier 2 trailing-whitespace replaceAll (non-overlapping left-to-right) and ambiguity error
+    const tier2Src = 'const a = 1;  \nconst a = 1;  \nconst a = 1;  \n';
+    const tier2Ambig = applySmartEdit(tier2Src, 'dup.ts', [
+      { oldText: 'const a = 1;\nconst a = 1;', newText: 'const b = 2;' },
+    ]);
+    expect(tier2Ambig.ok).toBe(false);
+    if (!tier2Ambig.ok) expect(tier2Ambig.error).toContain('replaceAll=true');
+
+    const tier2All = applySmartEdit(tier2Src, 'dup.ts', [
+      { oldText: 'const a = 1;\nconst a = 1;', newText: 'const b = 2;', replaceAll: true },
+    ]);
+    expect(tier2All.ok).toBe(true);
+    if (tier2All.ok) {
+      expect(tier2All.nextLf).toBe('const b = 2;\nconst a = 1;  \n');
+    }
+
+    const tier2Multi = applySmartEdit('foo()  \nbar()\nfoo()   \n', 'multi.ts', [
+      { oldText: 'foo()\n', newText: 'baz()\nqux()\n', replaceAll: true },
+    ]);
+    expect(tier2Multi.ok).toBe(true);
+    if (tier2Multi.ok) {
+      expect(tier2Multi.nextLf).toBe('baz()\nqux()\nbar()\nbaz()\nqux()\n');
+    }
+
+    // 6. Tier 3 indent-fuzzy replaceAll across different depths and ambiguity error
+    const tier3MultiSrc = 'function a() {\n  log(1);\n  if (ok) {\n      log(1);\n  }\n}\n';
+    const tier3Ambig = applySmartEdit(tier3MultiSrc, 'multi.ts', [
+      { oldText: '        log(1);', newText: '        log(2);' },
+    ]);
+    expect(tier3Ambig.ok).toBe(false);
+    if (!tier3Ambig.ok) expect(tier3Ambig.error).toContain('replaceAll=true');
+
+    const tier3All = applySmartEdit(tier3MultiSrc, 'multi.ts', [
+      { oldText: '        log(1);', newText: '          log(2);\n        done();', replaceAll: true },
+    ]);
+    expect(tier3All.ok).toBe(true);
+    if (tier3All.ok) {
+      expect(tier3All.nextLf).toBe('function a() {\n    log(2);\n  done();\n  if (ok) {\n        log(2);\n      done();\n  }\n}\n');
+    }
+  });
 });

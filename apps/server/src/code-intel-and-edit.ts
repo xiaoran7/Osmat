@@ -48,6 +48,69 @@ function leadingIndentPrefix(line: string): string {
   return m ? m[0] : '';
 }
 
+function stripLeadingIndentColumns(line: string, cols: number): string {
+  let removed = 0;
+  let idx = 0;
+  while (idx < line.length && removed < cols) {
+    const ch = line.charCodeAt(idx);
+    if (ch === 32) { removed += 1; idx += 1; }
+    else if (ch === 9) { removed += 2; idx += 1; }
+    else break;
+  }
+  return line.slice(idx);
+}
+
+function trimTrailingIndentColumns(prefix: string, cols: number): string {
+  if (cols <= 0 || prefix.length === 0) return prefix;
+  let removed = 0;
+  let end = prefix.length;
+  while (end > 0 && removed < cols) {
+    const ch = prefix.charCodeAt(end - 1);
+    removed += ch === 9 ? 2 : 1;
+    end -= 1;
+  }
+  return prefix.slice(0, end);
+}
+
+function findMinIndentPrefix(lines: string[]): string {
+  let basePrefix = '';
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const w = leadingIndentWidth(line);
+    if (w < minIndent) {
+      minIndent = w;
+      basePrefix = leadingIndentPrefix(line);
+    }
+  }
+  return basePrefix;
+}
+
+function reindentRelativeLines(newLines: string[], oldMinIndent: number, basePrefix: string): string[] {
+  return newLines.map((line) => {
+    if (line.trim().length === 0) return '';
+    const lineIndent = leadingIndentWidth(line);
+    if (lineIndent >= oldMinIndent) {
+      return `${basePrefix}${stripLeadingIndentColumns(line, oldMinIndent)}`;
+    }
+    const trimmedPrefix = trimTrailingIndentColumns(basePrefix, oldMinIndent - lineIndent);
+    const content = line.slice(leadingIndentPrefix(line).length);
+    return `${trimmedPrefix}${content}`;
+  });
+}
+
+function selectNonOverlappingHits(hits: number[], winLen: number): number[] {
+  const selected: number[] = [];
+  let nextAllowed = 0;
+  for (const at of hits) {
+    if (at >= nextAllowed) {
+      selected.push(at);
+      nextAllowed = at + winLen;
+    }
+  }
+  return selected;
+}
+
 function dedentLines(lines: string[]): { dedented: string[]; minIndent: number } {
   let minIndent = Number.POSITIVE_INFINITY;
   for (const line of lines) {
@@ -55,18 +118,9 @@ function dedentLines(lines: string[]): { dedented: string[]; minIndent: number }
     minIndent = Math.min(minIndent, leadingIndentWidth(line));
   }
   if (!Number.isFinite(minIndent)) minIndent = 0;
-  const dedented = lines.map((line) => {
-    if (line.trim().length === 0) return '';
-    let removed = 0;
-    let idx = 0;
-    while (idx < line.length && removed < minIndent) {
-      const ch = line.charCodeAt(idx);
-      if (ch === 32) { removed += 1; idx += 1; }
-      else if (ch === 9) { removed += 2; idx += 1; }
-      else break;
-    }
-    return line.slice(idx).trimEnd();
-  });
+  const dedented = lines.map((line) => (
+    line.trim().length === 0 ? '' : stripLeadingIndentColumns(line, minIndent).trimEnd()
+  ));
   return { dedented, minIndent };
 }
 
@@ -156,20 +210,26 @@ function applySingleSmartHunk(
       }
       if (ok) hits.push(i);
     }
-    if (hits.length === 1) {
-      const at = hits[0]!;
-      const merged = [...fileLines.slice(0, at), ...newLines, ...fileLines.slice(at + winLen)];
+    if (hits.length === 1 || (hits.length > 1 && hunk.replaceAll)) {
+      const selected = hits.length === 1 ? hits : selectNonOverlappingHits(hits, winLen);
+      const merged: string[] = [];
+      let cursor = 0;
+      for (const at of selected) {
+        merged.push(...fileLines.slice(cursor, at), ...newLines);
+        cursor = at + winLen;
+      }
+      merged.push(...fileLines.slice(cursor));
       return { ok: true, nextLf: merged.join('\n'), matchMode: 'trim-ws' };
     }
     if (hits.length > 1) {
       return {
         ok: false,
-        error: `oldText matched ${hits.length} locations (trailing-whitespace match) in "${relPath}". Include more unique context lines.`,
+        error: `oldText matched ${hits.length} locations (trailing-whitespace match) in "${relPath}". Include more unique context lines or set replaceAll=true.`,
       };
     }
 
-    // Tier 3: Relative-indentation-normalized match (re-indents newText to match target file indentation)
-    const { dedented: dedOld } = dedentLines(oldLines);
+    // Tier 3: Relative-indentation-normalized match (re-indents newText relative to oldText and each target slice)
+    const { dedented: dedOld, minIndent: oldMinIndent } = dedentLines(oldLines);
     if (dedOld.some((l) => l.length > 0)) {
       const indentHits: number[] = [];
       for (let i = 0; i <= fileLines.length - winLen; i += 1) {
@@ -184,28 +244,24 @@ function applySingleSmartHunk(
         }
         if (ok) indentHits.push(i);
       }
-      if (indentHits.length === 1) {
-        const at = indentHits[0]!;
-        const targetSlice = fileLines.slice(at, at + winLen);
-        let basePrefix = '';
-        let minTargetIndent = Number.POSITIVE_INFINITY;
-        for (const line of targetSlice) {
-          if (line.trim().length === 0) continue;
-          const w = leadingIndentWidth(line);
-          if (w < minTargetIndent) {
-            minTargetIndent = w;
-            basePrefix = leadingIndentPrefix(line);
-          }
+      if (indentHits.length === 1 || (indentHits.length > 1 && hunk.replaceAll)) {
+        const selected = indentHits.length === 1 ? indentHits : selectNonOverlappingHits(indentHits, winLen);
+        const merged: string[] = [];
+        let cursor = 0;
+        for (const at of selected) {
+          const targetSlice = fileLines.slice(at, at + winLen);
+          const basePrefix = findMinIndentPrefix(targetSlice);
+          const reindented = reindentRelativeLines(newLines, oldMinIndent, basePrefix);
+          merged.push(...fileLines.slice(cursor, at), ...reindented);
+          cursor = at + winLen;
         }
-        const { dedented: dedNew } = dedentLines(newLines);
-        const reindented = dedNew.map((l) => (l.length > 0 ? `${basePrefix}${l}` : ''));
-        const merged = [...fileLines.slice(0, at), ...reindented, ...fileLines.slice(at + winLen)];
+        merged.push(...fileLines.slice(cursor));
         return { ok: true, nextLf: merged.join('\n'), matchMode: 'indent-fuzzy' };
       }
       if (indentHits.length > 1) {
         return {
           ok: false,
-          error: `oldText matched ${indentHits.length} locations (indent-normalized) in "${relPath}". Include more unique context lines.`,
+          error: `oldText matched ${indentHits.length} locations (indent-normalized) in "${relPath}". Include more unique context lines or set replaceAll=true.`,
         };
       }
     }
