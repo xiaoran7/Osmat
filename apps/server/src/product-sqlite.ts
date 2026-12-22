@@ -29,6 +29,7 @@ import {
   type SqliteDatabaseLike,
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
+import { isSqliteCorruptionError, quarantineSqliteFiles } from './storage-errors.js';
 
 export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
@@ -89,6 +90,12 @@ export class ProductSqliteEngine {
       this.prepareStatements();
       this.migrateLegacyJsonIfNeeded(options?.maxCheckpoints ?? 100);
     } catch (err) {
+      if (isSqliteCorruptionError(err)) {
+        const quarantinePath = quarantineSqliteFiles(this.dbPath);
+        this.closed = true;
+        try { this.db.close(); } catch { /* ignore */ }
+        throw Object.assign(err as object, { __osmatQuarantinePath: quarantinePath });
+      }
       this.closed = true;
       try {
         this.db.close();
@@ -517,8 +524,8 @@ export class ProductSqliteEngine {
     const base = rowToCheckpointMeta(row);
     const blob = this.stSelectCheckpointBlob.get(base.checkpointId);
     if (blob) {
-      base.beforeContent = decodeBlob(blob.before_content, Number(blob.before_compressed ?? 0));
-      base.afterContent = decodeBlob(blob.after_content, Number(blob.after_compressed ?? 0));
+      base.beforeContent = decodeBlob(blob.before_content, Number(blob.before_compressed ?? 0), this.dbPath);
+      base.afterContent = decodeBlob(blob.after_content, Number(blob.after_compressed ?? 0), this.dbPath);
     }
     return base;
   }

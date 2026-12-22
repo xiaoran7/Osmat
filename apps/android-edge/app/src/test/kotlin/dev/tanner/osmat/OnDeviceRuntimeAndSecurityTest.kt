@@ -7,6 +7,7 @@ import dev.tanner.osmat.keepalive.PhoneDirectWireClient
 import dev.tanner.osmat.keepalive.WebViewSecurityPolicy
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionStorageCorruptionException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -319,6 +320,38 @@ class OnDeviceRuntimeAndSecurityTest {
             assertTrue("Step-limit finalText must be non-empty", summary.finalText.isNotBlank())
             val savedAssistant = store.getSession("s_limit")?.messages?.lastOrNull { it.role == "assistant" }?.content.orEmpty()
             assertTrue("Saved session assistant message must not be empty", savedAssistant.isNotBlank())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun secureConfigStore_quarantinesCorruptSessionsJsonAndThrows() {
+        val tempRoot = Files.createTempDirectory("osmat-corrupt-sessions-test").toFile()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = tempRoot)
+            val corruptPayload = """[{"id":"sess_keep","title":"Broken"""
+            val sessionsFile = File(tempRoot, "sessions.json")
+            sessionsFile.writeText(corruptPayload)
+
+            var caught: SessionStorageCorruptionException? = null
+            try {
+                store.listSessions()
+            } catch (err: SessionStorageCorruptionException) {
+                caught = err
+            }
+            assertNotNull("Corrupt sessions.json must throw SessionStorageCorruptionException", caught)
+            val ex = caught!!
+            assertEquals(sessionsFile.absolutePath, ex.filePath)
+            assertNotNull("Quarantine backup path must be populated", ex.quarantinePath)
+            val quarantineFile = File(ex.quarantinePath!!)
+            assertTrue("Quarantine backup file must exist", quarantineFile.isFile)
+            assertTrue(
+                "Quarantine filename must match sessions.json.corrupt.<timestamp>",
+                quarantineFile.name.startsWith("sessions.json.corrupt."),
+            )
+            assertEquals("Quarantine backup must preserve original bytes", corruptPayload, quarantineFile.readText())
+            assertEquals("Original sessions.json must remain untouched", corruptPayload, sessionsFile.readText())
         } finally {
             tempRoot.deleteRecursively()
         }

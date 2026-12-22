@@ -9,6 +9,7 @@ import type {
   ParkedRunTicket,
 } from '@osmat/protocol';
 import type { OsmatHubEvent, StoredRunRecord } from './store.js';
+import { StorageCorruptionError, quarantineCorruptFile } from './storage-errors.js';
 
 export interface PersistedHubSnapshot {
   schemaVersion: 1;
@@ -43,16 +44,31 @@ async function renameAtomically(tmpPath: string, targetPath: string): Promise<vo
   }
 }
 
-function parseSnapshotText(raw: string): PersistedHubSnapshot | null {
+function parseSnapshotText(raw: string, filePath: string): PersistedHubSnapshot | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as PersistedHubSnapshot;
-  } catch {
-    return null;
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const quarantinePath = quarantineCorruptFile(filePath);
+    throw new StorageCorruptionError({
+      code: 'json_corrupt',
+      filePath,
+      quarantinePath,
+      cause: err,
+    });
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const quarantinePath = quarantineCorruptFile(filePath);
+    throw new StorageCorruptionError({
+      code: 'json_corrupt',
+      filePath,
+      quarantinePath,
+      message: `Storage corruption (json_corrupt) in "${filePath}": expected JSON object snapshot.${quarantinePath ? ` Quarantined backup saved to "${quarantinePath}".` : ''}`,
+    });
+  }
+  return parsed as PersistedHubSnapshot;
 }
 
 /**
@@ -91,20 +107,14 @@ export class OsmatDiskPersistence {
 
   loadSnapshot(): PersistedHubSnapshot | null {
     if (!existsSync(this.statePath)) return null;
-    try {
-      return parseSnapshotText(readFileSync(this.statePath, 'utf8'));
-    } catch {
-      return null;
-    }
+    const raw = readFileSync(this.statePath, 'utf8');
+    return parseSnapshotText(raw, this.statePath);
   }
 
   async loadSnapshotAsync(): Promise<PersistedHubSnapshot | null> {
     if (!existsSync(this.statePath)) return null;
-    try {
-      return parseSnapshotText(await readFile(this.statePath, 'utf8'));
-    } catch {
-      return null;
-    }
+    const raw = await readFile(this.statePath, 'utf8');
+    return parseSnapshotText(raw, this.statePath);
   }
 
   scheduleSave(): void {

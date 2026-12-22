@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { isCancelRpcLine } from '../src/acp-server.js';
 import { OsmatAcpServer, SERVER_VERSION, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { OsmatDiskPersistence } from '../src/persistence.js';
+import { StorageCorruptionError } from '../src/storage-errors.js';
 
 describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & ACP stdio', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -448,5 +450,34 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     const discLines = await cappedAcp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 999, method: 'agenthub/discover', params: {} }));
     const discSessions = (JSON.parse(discLines[0]!) as { result: { sessions: unknown[] } }).result.sessions;
     expect(discSessions).toHaveLength(256);
+  });
+
+  it('fails fast and quarantines corrupt state.json on sync and async snapshot loads', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-corrupt-state-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const corruptBody = '{"schemaVersion": 1, "runs": [CORRUPT_JSON';
+    const statePath = join(dataDir, 'state.json');
+    writeFileSync(statePath, corruptBody, 'utf8');
+
+    const persistence = new OsmatDiskPersistence(dataDir);
+    let syncErr: unknown;
+    try {
+      persistence.loadSnapshot();
+    } catch (err) {
+      syncErr = err;
+    }
+    expect(syncErr).toBeInstanceOf(StorageCorruptionError);
+    const typedSync = syncErr as StorageCorruptionError;
+    expect(typedSync.code).toBe('json_corrupt');
+    expect(typedSync.filePath).toBe(statePath);
+    expect(typedSync.quarantinePath).toBeTruthy();
+    expect(existsSync(typedSync.quarantinePath!)).toBe(true);
+    expect(readFileSync(typedSync.quarantinePath!, 'utf8')).toBe(corruptBody);
+    expect(readFileSync(statePath, 'utf8')).toBe(corruptBody);
+
+    await expect(persistence.loadSnapshotAsync()).rejects.toBeInstanceOf(StorageCorruptionError);
+    const backups = readdirSync(dataDir).filter((f) => f.startsWith('state.json.corrupt.'));
+    expect(backups.length).toBeGreaterThanOrEqual(2);
   });
 });

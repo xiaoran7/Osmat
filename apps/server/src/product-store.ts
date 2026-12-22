@@ -42,8 +42,9 @@ import {
 } from './product-store-helpers.js';
 import {
   ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
-  readJsonFileSafe, writeAtomicUtf8Sync,
+  readJsonFileStrict, writeAtomicUtf8Sync,
 } from './product-store-io.js';
+import { StorageCorruptionError, handleSqliteInitError } from './storage-errors.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export { maskSecretKey };
@@ -95,8 +96,8 @@ export class ProductStore {
     if (this.dataDir && tryLoadNodeSqlite()) {
       try {
         this.sqlite = new ProductSqliteEngine(this.dataDir, { maxCheckpoints: MAX_CHECKPOINTS });
-      } catch {
-        this.sqlite = null;
+      } catch (err) {
+        handleSqliteInitError(join(this.dataDir, 'osmat-product.db'), err);
       }
     }
 
@@ -118,8 +119,8 @@ export class ProductStore {
         this.checkpointsMetaById.set(rec.checkpointId, rec);
       }
     } else if (this.dataDir) {
-      loadedSettings = readJsonFileSafe<Partial<ProductSettings>>(join(this.dataDir, 'product-settings.json'));
-      loadedSkills = readJsonFileSafe<SkillDocument[]>(join(this.dataDir, 'product-skills.json'));
+      loadedSettings = readJsonFileStrict<Partial<ProductSettings>>(join(this.dataDir, 'product-settings.json'));
+      loadedSkills = readJsonFileStrict<SkillDocument[]>(join(this.dataDir, 'product-skills.json'));
       for (const s of loadPersistedSessions(this.dataDir)) {
         const normalized: PersistentChatSession = {
           ...s,
@@ -653,7 +654,11 @@ export class ProductStore {
     if ((meta as { truncated?: boolean }).truncated === true) {
       return { ok: false, error: `Checkpoint "${checkpointId}" exceeded 8 MiB capture limit and cannot be rolled back.` };
     }
-    const target = this.materializeCheckpoint(cleanId);
+    let target: FileCheckpointRecord | undefined;
+    try { target = this.materializeCheckpoint(cleanId); } catch (err) {
+      if (err instanceof StorageCorruptionError) return { ok: false, error: err.message };
+      throw err;
+    }
     if (!target) return { ok: false, error: `Checkpoint "${checkpointId}" not found.` };
 
     if (target.existedBefore) {
@@ -738,21 +743,10 @@ export class ProductStore {
     return this.getSettings();
   }
 
-  registerRun(runId: string | undefined, sessionId: string): ActiveRunController {
-    return this.runRegistry.registerRun(runId, sessionId);
-  }
-
-  finishRun(runId: string, expectedCtrl?: ActiveRunController): void {
-    this.runRegistry.finishRun(runId, expectedCtrl);
-  }
-
-  getActiveRun(runIdOrSessionId: string): ActiveRunController | undefined {
-    return this.runRegistry.getActiveRun(runIdOrSessionId);
-  }
-
-  listActiveRuns(sessionId?: string): ActiveRunSummary[] {
-    return this.runRegistry.listActiveRuns(sessionId);
-  }
+  registerRun(runId: string | undefined, sessionId: string): ActiveRunController { return this.runRegistry.registerRun(runId, sessionId); }
+  finishRun(runId: string, expectedCtrl?: ActiveRunController): void { this.runRegistry.finishRun(runId, expectedCtrl); }
+  getActiveRun(runIdOrSessionId: string): ActiveRunController | undefined { return this.runRegistry.getActiveRun(runIdOrSessionId); }
+  listActiveRuns(sessionId?: string): ActiveRunSummary[] { return this.runRegistry.listActiveRuns(sessionId); }
 
   pushRunEvent(runId: string, event: RunStreamSseEvent): number {
     return this.runRegistry.pushRunEvent(runId, event);

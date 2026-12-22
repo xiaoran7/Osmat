@@ -14,7 +14,8 @@ import type {
   SkillDocument,
   TodoChecklistItem,
 } from '@osmat/protocol';
-import { loadPersistedCheckpoints, loadPersistedSessions, readJsonFileSafe } from './product-store-io.js';
+import { loadPersistedCheckpoints, loadPersistedSessions, readJsonFileStrict } from './product-store-io.js';
+import { StorageCorruptionError } from './storage-errors.js';
 
 export interface SqliteStatementLike {
   run: (...params: unknown[]) => { changes?: number | bigint; lastInsertRowid?: number | bigint };
@@ -108,7 +109,7 @@ export function encodeBlob(raw: string): { data: Uint8Array | string; compressed
   return { data: deflateRawSync(Buffer.from(raw, 'utf8'), { level: 1 }), compressed: 1 };
 }
 
-export function decodeBlob(val: unknown, compressed: number): string {
+export function decodeBlob(val: unknown, compressed: number, filePath = 'checkpoint_blobs'): string {
   if (val === null || val === undefined) return '';
   if (compressed === 1) {
     const buf =
@@ -117,8 +118,13 @@ export function decodeBlob(val: unknown, compressed: number): string {
         : Buffer.from(String(val), 'utf8');
     try {
       return inflateRawSync(buf).toString('utf8');
-    } catch {
-      return buf.toString('utf8');
+    } catch (err) {
+      throw new StorageCorruptionError({
+        code: 'checkpoint_blob_corrupt',
+        filePath,
+        message: `Corrupt compressed checkpoint blob in "${filePath}": inflate failed; workspace restore aborted.`,
+        cause: err,
+      });
     }
   }
   if (typeof val === 'string') return val;
@@ -322,10 +328,10 @@ export function loadLegacyJsonMigrationData(dataDir: string, maxCheckpoints: num
   return {
     hasAnyLegacy,
     legacySessionsExists,
-    sessions: loadPersistedSessions(dataDir),
+    sessions: loadPersistedSessions(dataDir, { cleanupLegacy: false }),
     checkpoints: loadPersistedCheckpoints(dataDir, maxCheckpoints),
-    settings: readJsonFileSafe<Record<string, unknown>>(join(dataDir, 'product-settings.json')),
-    skills: readJsonFileSafe<SkillDocument[]>(join(dataDir, 'product-skills.json')),
+    settings: readJsonFileStrict<Record<string, unknown>>(join(dataDir, 'product-settings.json')),
+    skills: readJsonFileStrict<SkillDocument[]>(join(dataDir, 'product-skills.json')),
   };
 }
 

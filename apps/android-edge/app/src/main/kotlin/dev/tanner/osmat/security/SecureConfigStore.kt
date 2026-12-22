@@ -28,6 +28,17 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
+ * Raised when local `sessions.json` cannot be decoded. The original damaged file is preserved and
+ * copied to `sessions.json.corrupt.<timestamp>` so local mobile history is never silently wiped.
+ */
+class SessionStorageCorruptionException(
+    val filePath: String,
+    val quarantinePath: String?,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+/**
  * AES-256-GCM authenticated configuration store + bounded structured local file store (`sessions.json`,
  * `MEMORY.md <= 2200 chars`, `USER.md <= 1375 chars`) for Osmat Android Edge.
  *
@@ -377,12 +388,44 @@ class SecureConfigStore private constructor(
         )
     }
 
+    private fun quarantineCorruptFile(f: File): File? {
+        if (!f.isFile) return null
+        val ts = System.currentTimeMillis()
+        val parent = f.parentFile ?: storageDir
+        var target = File(parent, "${f.name}.corrupt.$ts")
+        var suffix = 1
+        while (target.exists()) {
+            target = File(parent, "${f.name}.corrupt.$ts.$suffix")
+            suffix += 1
+        }
+        f.copyTo(target, overwrite = false)
+        return target
+    }
+
     fun listSessions(): List<StoredSessionRecord> = synchronized(fileLock) {
         val f = File(storageDir, FILE_SESSIONS_JSON); val stamp = fileStamp(f)
         cachedSessions?.takeIf { stamp == cachedSessionsStamp }?.let { return@synchronized it }
-        val loaded = if (!f.isFile) emptyList() else runCatching {
-            json.decodeFromString<List<StoredSessionRecord>>(f.readText(StandardCharsets.UTF_8))
-        }.getOrDefault(emptyList())
+        if (!f.isFile) {
+            cachedSessions = emptyList(); cachedSessionsStamp = stamp; return@synchronized emptyList()
+        }
+        val raw = f.readText(StandardCharsets.UTF_8)
+        val loaded = if (raw.isBlank()) {
+            emptyList()
+        } else {
+            try {
+                json.decodeFromString<List<StoredSessionRecord>>(raw)
+            } catch (err: Exception) {
+                val quarantine = quarantineCorruptFile(f)
+                throw SessionStorageCorruptionException(
+                    filePath = f.absolutePath,
+                    quarantinePath = quarantine?.absolutePath,
+                    message = "Corrupt session store at ${f.absolutePath}" +
+                        (quarantine?.let { "; quarantined backup at ${it.absolutePath}" } ?: "") +
+                        ". Inspect or repair the backup before retrying.",
+                    cause = err,
+                )
+            }
+        }
         cachedSessions = loaded; cachedSessionsStamp = stamp; loaded
     }
 

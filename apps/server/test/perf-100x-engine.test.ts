@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { get as httpGet } from 'node:http';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
@@ -17,6 +17,7 @@ import { StaticAssetCache } from '../src/http-perf.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
 import { ProductStore } from '../src/product-store.js';
+import { StorageCorruptionError } from '../src/storage-errors.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 import { runAdaptiveAgentLoop, analyzeTaskPrompt, routeTaskAndModel } from '@osmat/harness';
 import { DEFAULT_DIY_PROFILE, getBuiltinModelCatalog } from '@osmat/plugins';
@@ -457,5 +458,121 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
       },
     });
     expect(overRes.checkpoints).toHaveLength(0);
+  });
+
+  it('fails fast with quarantine on corrupt osmat-product.db, preserves product-sessions.json on failed migration, and blocks corrupt checkpoint_blobs rollback', async () => {
+    const sqliteMod = tryLoadNodeSqlite();
+    if (!sqliteMod) return;
+
+    // 1. Corrupt osmat-product.db (+ -wal/-shm) must quarantine and throw StorageCorruptionError
+    const corruptDir = makeTempDir('osmat-corrupt-db-');
+    const corruptBytes = 'NOT_A_SQLITE_DATABASE_CORRUPT_HEADER';
+    writeFileSync(join(corruptDir, 'osmat-product.db'), corruptBytes, 'utf8');
+    writeFileSync(join(corruptDir, 'osmat-product.db-wal'), 'CORRUPT_WAL', 'utf8');
+    writeFileSync(join(corruptDir, 'osmat-product.db-shm'), 'CORRUPT_SHM', 'utf8');
+
+    let caughtErr: unknown;
+    try {
+      new ProductStore({ dataDir: corruptDir });
+    } catch (err) {
+      caughtErr = err;
+    }
+    expect(caughtErr).toBeInstanceOf(StorageCorruptionError);
+    const dbErr = caughtErr as StorageCorruptionError;
+    expect(dbErr.code).toBe('sqlite_corrupt');
+    expect(dbErr.filePath).toBe(join(corruptDir, 'osmat-product.db'));
+    expect(dbErr.quarantinePath).toBeTruthy();
+    expect(existsSync(dbErr.quarantinePath!)).toBe(true);
+    expect(readFileSync(dbErr.quarantinePath!, 'utf8')).toBe(corruptBytes);
+    expect(readFileSync(join(corruptDir, 'osmat-product.db'), 'utf8')).toBe(corruptBytes);
+    const corruptFiles = readdirSync(corruptDir);
+    expect(corruptFiles.some((f) => f.startsWith('osmat-product.db-wal.corrupt.'))).toBe(true);
+    expect(corruptFiles.some((f) => f.startsWith('osmat-product.db-shm.corrupt.'))).toBe(true);
+
+    // 2. Failed SQLite migration must roll back and leave product-sessions.json intact for safe retry
+    const migDir = makeTempDir('osmat-mig-fail-');
+    const seedEngine = new ProductSqliteEngine(migDir);
+    seedEngine.close();
+    const rawMigDb = new sqliteMod.DatabaseSync(join(migDir, 'osmat-product.db'));
+    rawMigDb.exec("DELETE FROM kv_store WHERE k = 'legacy_json_migrated';");
+    rawMigDb.exec("CREATE TRIGGER fail_legacy_mig BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'simulated_migration_failure'); END;");
+    rawMigDb.close();
+
+    const legacyJson = JSON.stringify([
+      {
+        sessionId: 'sess_mig_retry_01',
+        title: 'Retryable Legacy Session',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'ws',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'auto',
+        executionPlane: 'hybrid-auto',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        todos: [],
+        entries: [{ id: 'e1', parentId: null, timestamp: '2026-12-01T00:00:01.000Z', kind: 'user', harnessMode: 'auto', content: 'Keep legacy data safe' }],
+      },
+    ]);
+    writeFileSync(join(migDir, 'product-sessions.json'), legacyJson, 'utf8');
+
+    expect(() => new ProductStore({ dataDir: migDir })).toThrow(/simulated_migration_failure/);
+    expect(existsSync(join(migDir, 'product-sessions.json'))).toBe(true);
+    expect(readFileSync(join(migDir, 'product-sessions.json'), 'utf8')).toBe(legacyJson);
+
+    // Removing the fault allows the next boot to migrate cleanly and delete product-sessions.json after commit
+    const fixDb = new sqliteMod.DatabaseSync(join(migDir, 'osmat-product.db'));
+    fixDb.exec('DROP TRIGGER fail_legacy_mig;');
+    fixDb.close();
+
+    const retriedStore = new ProductStore({ dataDir: migDir });
+    try {
+      expect(retriedStore.getSession('sess_mig_retry_01')?.entries[0]?.content).toBe('Keep legacy data safe');
+      expect(existsSync(join(migDir, 'product-sessions.json'))).toBe(false);
+    } finally {
+      retriedStore.close();
+    }
+
+    // 3. Corrupt compressed checkpoint_blobs must block rollbackCheckpoint and leave workspace untouched
+    const blobDir = makeTempDir('osmat-blob-corrupt-data-');
+    const blobWs = makeTempDir('osmat-blob-corrupt-ws-');
+    mkdirSync(join(blobWs, 'src'), { recursive: true });
+    const safeContent = 'export const safe = "DO_NOT_OVERWRITE";\n';
+    writeFileSync(join(blobWs, 'src/protected.ts'), safeContent, 'utf8');
+
+    const cpStore1 = new ProductStore({ dataDir: blobDir, workspaceRoot: blobWs });
+    cpStore1.addCheckpoint({
+      checkpointId: 'cp_corrupt_blob_01',
+      sessionId: 'sess_cp_corrupt',
+      filePath: 'src/protected.ts',
+      existedBefore: true,
+      beforeContent: 'export const before = "LONG_BEFORE_CONTENT";\n'.repeat(200),
+      afterContent: safeContent.repeat(200),
+      additions: 1,
+      deletions: 1,
+      diffPatch: '',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      rolledBack: false,
+    });
+    await cpStore1.flush();
+    cpStore1.close();
+
+    const rawBlobDb = new sqliteMod.DatabaseSync(join(blobDir, 'osmat-product.db'));
+    rawBlobDb
+      .prepare('UPDATE checkpoint_blobs SET before_content = ?, before_compressed = 1 WHERE checkpoint_id = ?')
+      .run(Buffer.from([0xff, 0xfe, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef]), 'cp_corrupt_blob_01');
+    rawBlobDb.close();
+
+    const cpStore2 = new ProductStore({ dataDir: blobDir, workspaceRoot: blobWs });
+    try {
+      expect(() => cpStore2.getCheckpoint('cp_corrupt_blob_01')).toThrow(StorageCorruptionError);
+      const wsOps = new NodeWorkspaceOperations(blobWs);
+      const rb = await cpStore2.rollbackCheckpoint('cp_corrupt_blob_01', wsOps);
+      expect(rb.ok).toBe(false);
+      expect(rb.error).toContain('Corrupt compressed checkpoint blob');
+      expect(readFileSync(join(blobWs, 'src/protected.ts'), 'utf8')).toBe(safeContent);
+    } finally {
+      cpStore2.close();
+    }
   });
 });

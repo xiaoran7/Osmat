@@ -10,6 +10,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FileCheckpointRecord, PersistentChatSession, SkillDocument } from '@osmat/protocol';
+import { StorageCorruptionError, quarantineCorruptFile } from './storage-errors.js';
 
 const toPureLf = (text: string): string => (text.indexOf('\r') === -1 ? text : text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
 const legacyFileSlug = (id: string): string => id.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -32,6 +33,23 @@ export function readJsonFileSafe<T>(filePath: string): T | null {
     return raw ? (JSON.parse(raw) as T) : null;
   } catch {
     return null;
+  }
+}
+
+export function readJsonFileStrict<T>(filePath: string): T | null {
+  if (!existsSync(filePath)) return null;
+  const raw = readFileSync(filePath, 'utf8').trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    const quarantinePath = quarantineCorruptFile(filePath);
+    throw new StorageCorruptionError({
+      code: 'json_corrupt',
+      filePath,
+      quarantinePath,
+      cause: err,
+    });
   }
 }
 
@@ -84,29 +102,35 @@ async function writeAtomicAsync(filePath: string, content: string): Promise<void
   }
 }
 
-export function loadPersistedSessions(dataDir: string): PersistentChatSession[] {
+export function loadPersistedSessions(
+  dataDir: string,
+  options?: { cleanupLegacy?: boolean },
+): PersistentChatSession[] {
+  const cleanupLegacy = options?.cleanupLegacy ?? true;
   const byId = new Map<string, PersistentChatSession>();
   const legacyPath = join(dataDir, 'product-sessions.json');
   const hadLegacyFile = existsSync(legacyPath);
-  const legacy = hadLegacyFile ? readJsonFileSafe<PersistentChatSession[]>(legacyPath) : null;
+  const legacy = hadLegacyFile ? readJsonFileStrict<PersistentChatSession[]>(legacyPath) : null;
   if (Array.isArray(legacy)) {
     for (const s of legacy) if (s?.sessionId?.trim()) byId.set(s.sessionId, s);
   }
   const sessionsDir = join(dataDir, 'sessions');
   if (existsSync(sessionsDir)) {
+    let files: string[] = [];
     try {
-      for (const file of readdirSync(sessionsDir)) {
-        if (!file.endsWith('.json')) continue;
-        const s = readJsonFileSafe<PersistentChatSession>(join(sessionsDir, file));
-        if (!s?.sessionId?.trim()) continue;
-        const prev = byId.get(s.sessionId);
-        if (!prev || (s.updatedAt ?? '') >= (prev.updatedAt ?? '')) {
-          byId.set(s.sessionId, s);
-        }
+      files = readdirSync(sessionsDir);
+    } catch { /* ignore unreadable dir */ }
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const s = readJsonFileStrict<PersistentChatSession>(join(sessionsDir, file));
+      if (!s?.sessionId?.trim()) continue;
+      const prev = byId.get(s.sessionId);
+      if (!prev || (s.updatedAt ?? '') >= (prev.updatedAt ?? '')) {
+        byId.set(s.sessionId, s);
       }
-    } catch { /* ignore */ }
+    }
   }
-  if (hadLegacyFile) {
+  if (hadLegacyFile && cleanupLegacy) {
     try {
       mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
       for (const s of byId.values()) {
@@ -122,7 +146,7 @@ export function loadPersistedSessions(dataDir: string): PersistentChatSession[] 
 }
 
 export function loadPersistedCheckpoints(dataDir: string, maxCheckpoints: number): FileCheckpointRecord[] {
-  const loaded = readJsonFileSafe<Array<FileCheckpointRecord & { blobExternalized?: boolean }>>(
+  const loaded = readJsonFileStrict<Array<FileCheckpointRecord & { blobExternalized?: boolean }>>(
     join(dataDir, 'product-checkpoints.json'),
   );
   if (!Array.isArray(loaded)) return [];
@@ -130,10 +154,10 @@ export function loadPersistedCheckpoints(dataDir: string, maxCheckpoints: number
   return loaded.slice(-maxCheckpoints).map((raw) => {
     if (!raw.blobExternalized) return raw;
     const blob =
-      readJsonFileSafe<{ beforeContent?: string; afterContent?: string }>(
+      readJsonFileStrict<{ beforeContent?: string; afterContent?: string }>(
         join(blobsDir, `${safeFileSlug(raw.checkpointId)}.json`),
       ) ??
-      readJsonFileSafe<{ beforeContent?: string; afterContent?: string }>(
+      readJsonFileStrict<{ beforeContent?: string; afterContent?: string }>(
         join(blobsDir, `${legacyFileSlug(raw.checkpointId)}.json`),
       );
     const { blobExternalized: _ignored, ...rest } = raw;
