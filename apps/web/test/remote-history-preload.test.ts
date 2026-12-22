@@ -440,4 +440,61 @@ describe('Recent remote sessions', () => {
     await vi.runAllTimersAsync();
     expect(peekRemoteSession(active)).toBeUndefined();
   });
+
+  it('bypasses the equal-cursor cache shortcut on gap reconciliation and zero-cursor SSE frames', async () => {
+    vi.useFakeTimers();
+    const item = { ...session('gap', 7, true), agent: 'claude' };
+    const base = snapshot('gap', 100);
+    const missed = {
+      cursor: 101, runner_id: runner.id,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/completed', hub_session_id: 'gap',
+          raw: { params: { turnId: 'turn', item: { type: 'agentMessage', id: 'recovered', text: 'Recovered message' } } },
+        },
+      },
+    };
+    const cached = {
+      events: [base], cursor: 100, commands: [], fetchedAt: Date.now(), direct: false,
+      cursorMeta: { cursor: 100, lastPolledGlobalCursor: 500, replayEpoch: 'epoch' },
+    };
+    let eventCalls = 0;
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.includes('/sessions/')) return Response.json(detail(item, 100));
+      eventCalls += 1;
+      return Response.json({ events: [missed], has_more: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const signal = new AbortController().signal;
+    const skipped = await readRemoteHistory(item, cached, signal, historySource([item]));
+    expect(eventCalls).toBe(0);
+    expect(skipped?.events).toEqual([base]);
+
+    const reconciled = await readRemoteHistory(item, cached, signal, historySource([item]), undefined, false, false, true);
+    expect(eventCalls).toBe(1);
+    expect(reconciled?.events.map(ev => ev.cursor)).toEqual([100, 101]);
+    expect(foldRemoteEvents(reconciled!.events, 'gap').items.filter(m => m.text === 'Recovered message')).toHaveLength(1);
+
+    // Preloaded live target receiving a zero-cursor SSE frame with unchanged detail.cursor (500)
+    const active = session('shown', 8, true);
+    const loader = createRemotePreloader(historySource([active, item]));
+    let preloadEventCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.includes('/sessions/')) return Response.json(detail(item, 100));
+      preloadEventCalls += 1;
+      return Response.json({ events: preloadEventCalls === 1 ? [base] : [missed], has_more: false });
+    }));
+    loader.update([active, item], active);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(preloadEventCalls).toBe(1);
+    expect(peekRemoteSession(item)?.cursorMeta).toMatchObject({ cursor: 100, lastPolledGlobalCursor: 500 });
+
+    loader.accept([frame('gap', 0, 'item/agentMessage/delta')]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(preloadEventCalls).toBe(2);
+    expect(peekRemoteSession(item)?.events.map(ev => ev.cursor)).toEqual([100, 101]);
+    loader.clear();
+    await vi.runAllTimersAsync();
+  });
 });

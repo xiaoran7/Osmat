@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 泛化 Remote v3 终态守卫（`preserveFinishedCodexTurn`）至全部 Agent（Codex、Claude、ACP、Osmat 等）及全部活跃运行态（`running`/`working`/`streaming`/`active`/`executing`/`thinking`/`busy`/`in_progress`），防止已完成轮次因迟到的绑定或快照更新回退为运行中；同时为 `readRemoteHistory` 增加 `reconcileGap` 标志，在收到零游标 SSE 帧触发 `needsDetailReconcile` 时跳过等游标缓存快路径并强制拉取 `/v3/remote/events`（含活跃会话合并刷新与预加载活跃目标），避免静默丢消息。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

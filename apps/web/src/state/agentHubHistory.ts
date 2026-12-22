@@ -26,6 +26,7 @@ export async function readRemoteHistory(
   onPage?: (events: RemoteEventEnvelope[], cursor: number) => void,
   preferLocal = false,
   backgroundPreload = false,
+  reconcileGap = false,
 ) {
   const { runnerId, hubSessionId } = target;
   const context = source();
@@ -80,6 +81,7 @@ export async function readRemoteHistory(
   let range = historyFetchWindow(cached, detail);
   const resumeTranscript = detail?.resume?.transcript;
   if (
+    !reconcileGap &&
     cached && !cached.direct && detail && typeof detail.cursor === 'number' &&
     detail.cursor > 0 && detail.cursor === cached.cursorMeta.lastPolledGlobalCursor &&
     cached.cursorMeta.replayEpoch === detail.replay_epoch &&

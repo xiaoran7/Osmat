@@ -122,7 +122,7 @@ export function useAgentHubStore(params: {
   const snapshotRequest = useRef<AbortController | null>(null);
   useEffect(() => () => snapshotRequest.current?.abort(), []);
   const historyRequest = useRef<AbortController | null>(null);
-  const pendingRefresh = useRef<{ background: true; preferLocal?: boolean } | null>(null);
+  const pendingRefresh = useRef<{ background: true; preferLocal?: boolean; reconcileGap?: boolean } | null>(null);
   const navigationEpochRef = useRef<number>(0);
   const autoPreviewedKeysRef = useRef<Set<string>>(new Set());
   const backoffAttemptRef = useRef<number>(0);
@@ -344,11 +344,11 @@ export function useAgentHubStore(params: {
     });
   }, []);
 
-  const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean; preferLocal?: boolean }) => {
+  const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean; preferLocal?: boolean; reconcileGap?: boolean }) => {
     const target = activeTargetRef.current;
     if (!target) return;
     if (opts?.background && historyRequest.current) {
-      pendingRefresh.current = { background: true, preferLocal: opts.preferLocal || pendingRefresh.current?.preferLocal };
+      pendingRefresh.current = { background: true, preferLocal: opts.preferLocal || pendingRefresh.current?.preferLocal, reconcileGap: opts.reconcileGap || pendingRefresh.current?.reconcileGap };
       return;
     }
     pendingRefresh.current = null;
@@ -369,7 +369,7 @@ export function useAgentHubStore(params: {
     const detailRequestedAt = Date.now();
     let outcome: typeof historyState = hasTranscriptContent(activeEventsRef.current) ? 'ready' : 'failed';
     try {
-      if (!forceFull && await preloader.waitInFlight(target, request.signal)) {
+      if (!forceFull && !opts?.reconcileGap && await preloader.waitInFlight(target, request.signal)) {
         if (request.signal.aborted || activeTargetRef.current !== target) return;
         cachedHit = getCachedRemoteSessionEvents(target.runnerId, target.hubSessionId);
         const currentSession = sessionsRef.current.find((s) => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
@@ -389,7 +389,7 @@ export function useAgentHubStore(params: {
         setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor);
         setHistoryState('ready');
         outcome = 'ready';
-      }, opts?.preferLocal);
+      }, opts?.preferLocal, false, opts?.reconcileGap);
       if (request.signal.aborted || activeTargetRef.current !== target || !result) return;
       const { detail, commands: nextCommands, cursorMeta } = result;
       const merged = mergeHistoryWithLiveEvents(result, cachedHit, activeEventsRef.current);
@@ -579,7 +579,7 @@ export function useAgentHubStore(params: {
           timersRef.current.schedule(
             `reconcile:${curTarget.runnerId}::${curTarget.hubSessionId}`,
             () => {
-              if (activeTargetRef.current === curTarget) void refreshActiveHistory(false, { background: true });
+              if (activeTargetRef.current === curTarget) void refreshActiveHistory(false, { background: true, reconcileGap: true });
             },
             120,
           );

@@ -92,10 +92,10 @@ export function isTerminalExecutionState(state: string): boolean {
 }
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
-  if (previous?.agent !== 'codex' || !previous.controlConnected || !incoming.controlConnected ||
+  if (!previous || !previous.controlConnected || !incoming.controlConnected ||
       previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
       previous.currentTurnId !== null || incoming.currentTurnId !== null ||
-      !isTerminalExecutionState(previous.executionState) || incoming.executionState !== 'running') return incoming;
+      !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
 }
 

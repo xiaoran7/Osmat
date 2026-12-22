@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { buildAgentHubSidebarModel, enrichSessionsWithRunners, sanitizeSessionTitle, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import { buildAgentHubSidebarModel, enrichSessionsWithRunners, isRemoteSessionRunning, sanitizeSessionTitle, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { clearPromptImages, rememberSentImages } from '../src/state/remotePromptImages';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { combineConversations, filterConversations, nativeSessionId } from '../src/lib/conversationList';
 import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/lib/agenthubWorkspaceFormat';
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
-import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
-import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
+import { applyBindingUpdatesToSessions, mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
+import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeSessions, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
 import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
 import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { readFileAsRemoteAttachment } from '../src/components/AgentHubComposer';
@@ -613,5 +613,39 @@ describe('Remote session recovery', () => {
       payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } },
     }));
     expect(foldRemoteEvents(events, 'hub').items.at(-1)).toMatchObject({ text: '完成', durationMs: 12500 });
+  });
+
+  it('keeps completed turns settled across all agents and live running states on late updates', () => {
+    const runner: RemoteRunnerInfo = {
+      id: 'pc', online: true, hostGeneration: 'gen', workspaces: [], workspaceLabels: {}, remoteFsSupported: false, candidates: [],
+    };
+    const liveStates = ['running', 'working', 'streaming', 'active', 'executing', 'thinking', 'busy', 'in_progress'];
+    for (const agent of ['codex', 'claude', 'acp', 'osmat']) {
+      const base: RemoteSessionInfo = {
+        runnerId: 'pc', hubSessionId: `hub-${agent}`, providerSessionId: `native-${agent}`,
+        agent, online: true, controlConnected: true, hostGeneration: 'gen', workspacePath: 'work',
+        executionState: 'running', currentTurnId: 'turn-1', title: agent,
+      };
+      const done: RemoteSessionInfo = { ...base, executionState: 'completed', currentTurnId: null };
+      const toBinding = (s: RemoteSessionInfo) => ({
+        runnerId: s.runnerId, provider: s.agent,
+        binding: {
+          hub_session_id: s.hubSessionId, provider_session_id: s.providerSessionId,
+          execution_state: s.executionState, control_connected: s.controlConnected,
+          current_turn_id: s.currentTurnId, workspace_path: s.workspacePath, host_generation: s.hostGeneration,
+        },
+      });
+      const settled = applyBindingUpdatesToSessions([base], [toBinding(done)], [runner], 10);
+      for (const lateState of liveStates) {
+        const late: RemoteSessionInfo = { ...done, executionState: lateState };
+        const afterFsm = applyBindingUpdatesToSessions(settled, [toBinding(late)], [runner], 20);
+        expect(afterFsm[0]?.executionState).toBe('completed');
+        expect(isRemoteSessionRunning(afterFsm[0])).toBe(false);
+        const afterPoll = stabilizeSessions(settled, [{ ...late, bindingStateAtMs: 25 }]);
+        expect(afterPoll[0]).toMatchObject({ executionState: 'completed', bindingStateAtMs: 10 });
+      }
+      const nextTurn = applyBindingUpdatesToSessions(settled, [toBinding({ ...base, currentTurnId: 'turn-2', executionState: 'working' })], [runner], 30);
+      expect(isRemoteSessionRunning(nextTurn[0])).toBe(true);
+    }
   });
 });
