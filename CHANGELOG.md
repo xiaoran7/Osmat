@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 委派子代理边界的审批暂停与检查点透传：`runIsolatedDelegatedSubagent` 将子代理 `FileCheckpointRecord`、`onCheckpointCreated` 与选择性 `checkpoint_created` 事件归一化至父 `sessionId`，保留子代理流式事件、Steer 与 Todo 隔离；当子代理触发 `CASHIER_HARD_FENCE_BLOCKED` 等审批暂停时，父循环立即将 `delegate_subagent` 记为 `blocked`、追加 `approval_gate`、仅发一次 `approval_needed`/`run_done` 并返回 `pausedForApproval`；同时在父循环合并全部子代理检查点（含暂停/失败路径），并在 `executeLiveOmoDagPrelude` 为 Wave 1 并行节点增加逐节点错误隔离。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

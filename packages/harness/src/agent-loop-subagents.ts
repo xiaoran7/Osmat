@@ -38,7 +38,17 @@ export function parseManualCompactSlashCommand(prompt: string): { isCompact: tru
 
 export function buildIsolatedSubagentHostHandlers(
   parentHandlers: ExtendedHostToolHandlers,
+  parentSessionId?: string,
 ): ExtendedHostToolHandlers {
+  const onCheckpointCreated = parentHandlers.onCheckpointCreated
+    ? parentSessionId
+      ? (checkpoint: Parameters<NonNullable<ExtendedHostToolHandlers['onCheckpointCreated']>>[0]) => {
+          parentHandlers.onCheckpointCreated?.(
+            checkpoint.sessionId === parentSessionId ? checkpoint : { ...checkpoint, sessionId: parentSessionId },
+          );
+        }
+      : parentHandlers.onCheckpointCreated
+    : undefined;
   return {
     globFiles: parentHandlers.globFiles,
     grepSearch: parentHandlers.grepSearch,
@@ -53,7 +63,7 @@ export function buildIsolatedSubagentHostHandlers(
     desktopAct: parentHandlers.desktopAct,
     webFetch: parentHandlers.webFetch,
     webSearch: parentHandlers.webSearch,
-    onCheckpointCreated: parentHandlers.onCheckpointCreated,
+    onCheckpointCreated,
     onSkillMutated: parentHandlers.onSkillMutated,
     // Strictly isolated: child subagents must NEVER consume parent's live steer queue or overwrite parent's todo list.
     drainSteerMessages: undefined,
@@ -74,7 +84,7 @@ export interface DelegatedSubagentRunParams {
 
 export async function runIsolatedDelegatedSubagent(
   params: DelegatedSubagentRunParams,
-): Promise<{ ok: boolean; content: string; subResult?: LiveAgentLoopResult }> {
+): Promise<PrefetchedSubagentOutcome> {
   const {
     call,
     parentOptions,
@@ -102,7 +112,7 @@ export async function runIsolatedDelegatedSubagent(
   subagentRunSeq += 1;
   const sanitizedCallSuffix = call.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6) || 'c0';
   const childSessionId = `${parentOptions.sessionId}-sub-${subagentRunSeq.toString(36)}-${sanitizedCallSuffix}`;
-  const isolatedHandlers = buildIsolatedSubagentHostHandlers(parentHostHandlers);
+  const isolatedHandlers = buildIsolatedSubagentHostHandlers(parentHostHandlers, parentOptions.sessionId);
 
   const subRes = await runLoop({
     ...parentOptions,
@@ -127,26 +137,51 @@ export async function runIsolatedDelegatedSubagent(
     sessionAllowedTools: Array.from(sessionAllowedTools),
     promptCache: new SessionPromptCache(),
     hostHandlers: isolatedHandlers,
+    onCheckpointCreated: isolatedHandlers.onCheckpointCreated,
     drainSteerMessages: undefined,
     onTodoUpdate: undefined,
     startInstruction: `You are a delegated child specialist (${role}, access=${readonly ? 'readonly' : 'readwrite'}). Complete the subtask thoroughly and return a concise, verified report with concrete file paths and facts.`,
     onEntry: undefined,
     onStreamDelta: undefined,
-    onLoopEvent: undefined,
+    onLoopEvent: parentOptions.onLoopEvent
+      ? (event) => {
+          if (event.type === 'checkpoint_created') {
+            parentOptions.onLoopEvent?.({
+              ...event,
+              sessionId: parentOptions.sessionId,
+              checkpoint: {
+                ...event.checkpoint,
+                sessionId: parentOptions.sessionId,
+              },
+            });
+          }
+        }
+      : undefined,
   });
 
+  const normalizedCheckpoints = subRes.checkpoints?.map((cp) =>
+    cp.sessionId === parentOptions.sessionId ? cp : { ...cp, sessionId: parentOptions.sessionId },
+  );
+  const normalizedSubResult: LiveAgentLoopResult = normalizedCheckpoints
+    ? { ...subRes, checkpoints: normalizedCheckpoints }
+    : subRes;
+
+  const pausedForApproval = subRes.pausedForApproval;
+  const effectiveOk = subRes.ok && !pausedForApproval;
   const lastReply = [...subRes.entries].reverse().find((e) => e.kind === 'assistant' && e.content)?.content ?? '';
   return {
-    ok: subRes.ok,
-    subResult: subRes,
+    ok: effectiveOk,
+    subResult: normalizedSubResult,
+    ...(pausedForApproval ? { pausedForApproval } : {}),
     content: JSON.stringify({
-      ok: subRes.ok,
+      ok: effectiveOk,
       role,
       readonly,
       modelUsed: subRes.resolvedModel,
       turnsExecuted: subRes.turnsExecuted,
       filesModified: subRes.workspaceFilesModified,
       report: lastReply.slice(0, 8_000),
+      ...(pausedForApproval ? { pausedForApproval } : {}),
       ...(subRes.errorMessage ? { error: subRes.errorMessage } : {}),
     }),
   };
@@ -220,33 +255,44 @@ export async function executeLiveOmoDagPrelude(params: {
         input: { role: node.title, task: taskPrompt, readonly: true },
         inputJson: JSON.stringify({ role: node.title, task: taskPrompt, readonly: true }),
       };
-      const out = await runIsolatedDelegatedSubagent({
-        call,
-        parentOptions: options,
-        parentHostHandlers,
-        sessionAllowedTools,
-        subagentDepth: 0,
-        maxTurns: 8,
-        modelOverride: workerModel,
-        runLoop,
-      });
-      if (out.subResult) {
-        accumulateUsage(totalUsage, out.subResult.totalUsage);
-      }
-      let report = '';
       try {
-        const parsed = JSON.parse(out.content) as { report?: string; error?: string };
-        report = parsed.report || parsed.error || out.content;
-      } catch {
-        report = out.content;
+        const out = await runIsolatedDelegatedSubagent({
+          call,
+          parentOptions: options,
+          parentHostHandlers,
+          sessionAllowedTools,
+          subagentDepth: 0,
+          maxTurns: 8,
+          modelOverride: workerModel,
+          runLoop,
+        });
+        if (out.subResult) {
+          accumulateUsage(totalUsage, out.subResult.totalUsage);
+        }
+        let report = '';
+        try {
+          const parsed = JSON.parse(out.content) as { report?: string; error?: string };
+          report = parsed.report || parsed.error || out.content;
+        } catch {
+          report = out.content;
+        }
+        return {
+          nodeId: node.id,
+          ok: out.ok,
+          report: report.slice(0, 2400),
+          durationMs: Math.max(1, Date.now() - started),
+          modelUsed: workerModel.id,
+        };
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        return {
+          nodeId: node.id,
+          ok: false,
+          report: errorMessage.slice(0, 2400),
+          durationMs: Math.max(1, Date.now() - started),
+          modelUsed: workerModel.id,
+        };
       }
-      return {
-        nodeId: node.id,
-        ok: out.ok,
-        report: report.slice(0, 2400),
-        durationMs: Math.max(1, Date.now() - started),
-        modelUsed: workerModel.id,
-      };
     }),
   );
 
@@ -321,7 +367,12 @@ export async function executeLiveOmoDagPrelude(params: {
   return { nodes: dag, contextBrief, activeModel, escalated, totalUsage };
 }
 
-export type PrefetchedSubagentOutcome = { ok: boolean; content: string; subResult?: LiveAgentLoopResult };
+export type PrefetchedSubagentOutcome = {
+  ok: boolean;
+  content: string;
+  subResult?: LiveAgentLoopResult;
+  pausedForApproval?: LiveAgentLoopResult['pausedForApproval'];
+};
 export type PrefetchedSubagentMap = Map<number, { startedMs: number; promise: Promise<PrefetchedSubagentOutcome> }>;
 
 /**

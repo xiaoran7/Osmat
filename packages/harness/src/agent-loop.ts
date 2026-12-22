@@ -622,6 +622,39 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         if (subOutcome.subResult) {
           accumulateUsage(totalUsage, subOutcome.subResult.totalUsage);
           for (const p of subOutcome.subResult.workspaceFilesModified) recordModified(p);
+          if (subOutcome.subResult.checkpoints) {
+            for (const cp of subOutcome.subResult.checkpoints) {
+              checkpoints.push(cp.sessionId === sessionId ? cp : { ...cp, sessionId });
+            }
+          }
+        }
+        const paused = subOutcome.pausedForApproval ?? subOutcome.subResult?.pausedForApproval;
+        if (paused) {
+          emitToolExchange(call, 'blocked', subOutcome.content, true);
+          emitToolEnd(turn, call, 'blocked', true, subOutcome.content, toolStartMs);
+          appendEntry({
+            kind: 'approval_gate',
+            title: `Approval Gate (${paused.code})`,
+            toolCallId: call.id,
+            toolName: call.name,
+            toolStatus: 'blocked',
+            content: paused.reason,
+          });
+          onLoopEvent?.({
+            type: 'approval_needed',
+            sessionId,
+            turn,
+            toolCallId: call.id,
+            toolName: call.name,
+            code: paused.code,
+            reason: paused.reason,
+          });
+          onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted, resolvedModel, usage: totalUsage });
+          return buildResult(true, true, undefined, {
+            toolCallId: call.id,
+            code: paused.code,
+            reason: paused.reason,
+          });
         }
         const st: 'completed' | 'failed' = subOutcome.ok ? 'completed' : 'failed';
         emitToolExchange(call, st, subOutcome.content, !subOutcome.ok);
