@@ -27,7 +27,7 @@ import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBri
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
-  exportProductSessionMarkdown, fetchProductBootstrap, fetchHubSessionSummaries, fetchProductSession, getActiveConnectionInfo,
+  exportProductSessionMarkdown, fetchProductBootstrap, fetchProductCheckpoints, fetchHubSessionSummaries, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
   rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
   updateProductSession, updateProductSettings,
@@ -41,7 +41,7 @@ import {
 import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   RIGHT_SIDEBAR_OPEN_KEY, RIGHT_SIDEBAR_WIDTH_KEY, SIDEBAR_COLLAPSED_KEY, SIDEBAR_WIDTH_KEY,
-  clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession, readInitialRightSidebarOpen,
+  clampRightSidebarWidth, mergeBootstrapSessionsPreservingEntries, mergeCheckpointsPreservingDiffs, mergeFetchedCheckpoints, mergeSkillsPreservingContent, pruneCachedSessionEntries, recordHydratedSession, readInitialRightSidebarOpen,
   readInitialRightSidebarWidth, readInitialSidebarCollapsed, readInitialSidebarWidth,
   resolveActiveQueuedPrompt, upsertDeduplicatedToast,
   useProductStoreAux,
@@ -244,7 +244,7 @@ export function useProductStore(): OsmatProductStore {
   const {
     agents: rawAgents, setAgents, workspaces, setWorkspaces,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, refreshSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
@@ -304,8 +304,8 @@ export function useProductStore(): OsmatProductStore {
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
     if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
-    setMemory(boot.memory); setSkills(boot.skills);
-    setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
+    setMemory(boot.memory); setSkills((prev) => mergeSkillsPreservingContent(prev, boot.skills));
+    setCheckpoints((prev) => mergeCheckpointsPreservingDiffs(prev, boot.checkpoints)); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
     setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
@@ -709,12 +709,13 @@ export function useProductStore(): OsmatProductStore {
     setActiveSessionId(branched.sessionId); setActivePageState('chat'); pushToast('已创建分支对话');
   }, [pushToast, setActiveSessionId]);
   const switchSessionBranchLeaf = useCallback(async (sessionId: string, leafId: string) => {
-    const cleanSid = sessionId.trim();
-    const cleanLeaf = leafId.trim();
+    const cleanSid = sessionId.trim(), cleanLeaf = leafId.trim();
     if (!cleanSid || !cleanLeaf) return;
+    const hasLeaf = Boolean(sessionsRef.current.find((s) => s.sessionId === cleanSid)?.entries.some((e) => e.id === cleanLeaf));
     setSessions((prev) => prev.map((s) => (s.sessionId === cleanSid ? { ...s, activeLeafId: cleanLeaf } : s)));
     await updateProductSession(cleanSid, { activeLeafId: cleanLeaf }).catch(() => null);
-  }, []);
+    if (!hasLeaf && activeSessionIdRef.current === cleanSid) await loadHistory(cleanSid);
+  }, [loadHistory]);
   const exportSessionMarkdown = useCallback(async (sessionId: string) => {
     const out = await exportProductSessionMarkdown(sessionId, sessionsRef.current.find((s) => s.sessionId === sessionId));
     if (!out) { pushToast('未找到可导出的对话'); return; }
@@ -726,22 +727,22 @@ export function useProductStore(): OsmatProductStore {
     pushToast(`已导出 ${out.filename}`);
   }, [pushToast]);
 
+  const refreshCheckpoints = useCallback(async (sessionId?: string): Promise<FileCheckpointRecord[]> => {
+    const fetched = await fetchProductCheckpoints(sessionId).catch(() => null);
+    if (fetched) setCheckpoints((prev) => mergeFetchedCheckpoints(prev, fetched, sessionId));
+    return fetched ?? [];
+  }, []);
   const rollbackCheckpoint = useCallback(async (checkpointId: string) => {
     const res = await rollbackProductCheckpoint(checkpointId);
     if (!res.ok || !res.checkpoint) { pushToast(res.error ?? '回滚失败'); return; }
     setCheckpoints((prev) => prev.map((c) => (c.checkpointId === checkpointId ? res.checkpoint! : c)));
     pushToast(`已恢复文件 ${res.checkpoint.filePath}`);
   }, [pushToast]);
-
   const updateSettings = useCallback(async (patch: ProductSettingsPatch): Promise<boolean> => {
     const outcome = await updateProductSettings(patch, settingsRef.current);
     setSettings(outcome.settings);
-    if (outcome.ok) {
-      pushToast('设置已保存');
-      return true;
-    }
-    pushToast(outcome.error ?? '保存设置失败，请检查服务连接');
-    return false;
+    pushToast(outcome.ok ? '设置已保存' : (outcome.error ?? '保存设置失败，请检查服务连接'));
+    return outcome.ok;
   }, [pushToast]);
 
   return useMemo<OsmatProductStore>(() => ({
@@ -766,8 +767,8 @@ export function useProductStore(): OsmatProductStore {
     attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts, sendPrompt, steerActiveRun,
     enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval,
-    resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, settings, updateSettings, compiledPrompt,
-    refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, refreshCheckpoints, rollbackCheckpoint, settings, updateSettings, compiledPrompt,
+    refreshCompiledPrompt, memory, mutateMemory, skills, refreshSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, terminalBusy, terminalHistory, commandHistoryRing,
     execTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, refreshAndroidStatus,
     invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
@@ -786,8 +787,8 @@ export function useProductStore(): OsmatProductStore {
     quotes, addQuote, removeQuote, clearQuotes, attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts,
     sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, resolvePendingApproval,
-    retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints,
-    rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills,
+    retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, refreshCheckpoints,
+    rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills, refreshSkills,
     toggleSkill, createSkill, patchSkill, deleteSkill, terminalEngine, terminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus,
     refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,

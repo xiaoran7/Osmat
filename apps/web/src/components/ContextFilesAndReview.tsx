@@ -82,6 +82,7 @@ export function ContextReviewPanel({
   const isEn = locale === 'en';
   const [sourceTab, setSourceTab] = useState<'session' | 'git'>('session');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [loadingCheckpointId, setLoadingCheckpointId] = useState<string | null>(null);
   const [gitLoading, setGitLoading] = useState<boolean>(false);
   const [gitDiff, setGitDiff] = useState<WorkspaceGitDiffPayload | null>(null);
 
@@ -384,13 +385,26 @@ export function ContextReviewPanel({
           {osmatCheckpoints.map((cp) => {
             const open = expandedId === cp.checkpointId;
             const parsed = open && cp.diffPatch ? (parseAllUnifiedDiffs(cp.diffPatch, cp.filePath)[0] ?? null) : null;
+            const toggleRow = () => {
+              if (open) {
+                setExpandedId(null);
+                return;
+              }
+              setExpandedId(cp.checkpointId);
+              if (!cp.diffPatch && store.refreshCheckpoints) {
+                setLoadingCheckpointId(cp.checkpointId);
+                void store.refreshCheckpoints(cp.sessionId).finally(() => {
+                  setLoadingCheckpointId((cur) => (cur === cp.checkpointId ? null : cur));
+                });
+              }
+            };
             return (
               <div key={cp.checkpointId} className="ctx-card">
                 <div className="ctx-card-row">
                   <button
                     type="button"
                     className="ctx-file-trigger"
-                    onClick={() => setExpandedId(open ? null : cp.checkpointId)}
+                    onClick={toggleRow}
                   >
                     <IconLayers size={14} />
                     <span className="ctx-file-name mono" title={cp.filePath}>{cp.filePath}</span>
@@ -410,7 +424,7 @@ export function ContextReviewPanel({
                     <button
                       type="button"
                       className="remote-card-mini-copy"
-                      onClick={() => setExpandedId(open ? null : cp.checkpointId)}
+                      onClick={toggleRow}
                     >
                       <span>{open ? (isEn ? 'Hide diff' : '收起对比') : (isEn ? 'View diff' : '查看对比')}</span>
                     </button>
@@ -434,6 +448,10 @@ export function ContextReviewPanel({
                     showCopy
                     compact
                   />
+                ) : open && loadingCheckpointId === cp.checkpointId ? (
+                  <div className="ctx-muted-meta" style={{ padding: '6px 2px' }}>
+                    {isEn ? 'Loading diff…' : '正在加载差异补丁…'}
+                  </div>
                 ) : null}
               </div>
             );

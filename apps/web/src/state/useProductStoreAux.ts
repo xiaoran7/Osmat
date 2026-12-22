@@ -10,6 +10,7 @@ import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
   DeclarativeMemoryState,
   EmbeddedAgentDescriptor,
+  FileCheckpointRecord,
   MemoryMutationResult,
   MemoryTargetFile,
   NativeShizukuLiveStatus,
@@ -36,6 +37,7 @@ import {
   execProductTerminal,
   fetchAgentHubOverview,
   fetchProductAndroidStatus,
+  fetchProductSkills,
   fetchProductWorkspaceFiles,
   fetchProductWorkspaceGit,
   invokeProductMedia,
@@ -164,7 +166,11 @@ export function mergeBootstrapSessionsPreservingEntries(
     const existing = prevById.get(item.sessionId);
     const nextItem =
       item.entries.length === 0 && existing && existing.entries.length > 0
-        ? { ...item, entries: existing.entries }
+        ? {
+            ...item,
+            entries: existing.entries,
+            ...(existing.siblingBranches ? { siblingBranches: existing.siblingBranches } : {}),
+          }
         : item;
     if (
       existing &&
@@ -188,6 +194,56 @@ export function mergeBootstrapSessionsPreservingEntries(
     return nextItem;
   });
   return anyChanged ? merged : prev;
+}
+
+export function mergeCheckpointsPreservingDiffs(
+  prev: readonly FileCheckpointRecord[],
+  incoming: readonly FileCheckpointRecord[],
+): FileCheckpointRecord[] {
+  if (prev.length === 0) return [...incoming];
+  const prevById = new Map(prev.map((c) => [c.checkpointId, c]));
+  return incoming.map((item) => {
+    const existing = prevById.get(item.checkpointId);
+    if (!item.diffPatch && existing?.diffPatch) {
+      return { ...item, diffPatch: existing.diffPatch };
+    }
+    return item;
+  });
+}
+
+export function mergeFetchedCheckpoints(
+  prev: readonly FileCheckpointRecord[],
+  fetched: readonly FileCheckpointRecord[],
+  sessionId?: string,
+): FileCheckpointRecord[] {
+  if (!sessionId?.trim()) return [...fetched];
+  const byId = new Map(fetched.map((c) => [c.checkpointId, c]));
+  const seen = new Set<string>();
+  const updated = prev.map((item) => {
+    const fresh = byId.get(item.checkpointId);
+    if (fresh) {
+      seen.add(fresh.checkpointId);
+      return fresh;
+    }
+    return item;
+  });
+  const extras = fetched.filter((c) => !seen.has(c.checkpointId));
+  return extras.length > 0 ? [...extras, ...updated] : updated;
+}
+
+export function mergeSkillsPreservingContent(
+  prev: readonly SkillDocument[],
+  incoming: readonly SkillDocument[],
+): SkillDocument[] {
+  if (prev.length === 0) return [...incoming];
+  const prevById = new Map(prev.map((s) => [s.id, s]));
+  return incoming.map((item) => {
+    const existing = prevById.get(item.id);
+    if (!item.content && existing?.content && existing.updatedAt === item.updatedAt) {
+      return { ...item, content: existing.content };
+    }
+    return item;
+  });
 }
 
 const MAX_RETAINED_SESSION_ENTRIES = 10;
@@ -339,6 +395,15 @@ export function useProductStoreAux(params: {
     [pushToast],
   );
 
+  const refreshSkills = useCallback(async (): Promise<SkillDocument[]> => {
+    const fetched = await fetchProductSkills().catch(() => null);
+    if (fetched) {
+      setSkills(fetched);
+      return fetched;
+    }
+    return skills;
+  }, [skills]);
+
   const toggleSkill = useCallback(
     async (id: string, enabled: boolean) => {
       setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, enabled } : s)));
@@ -471,7 +536,7 @@ export function useProductStoreAux(params: {
   return {
     agents, setAgents, workspaces, setWorkspaces,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, refreshSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,

@@ -23,6 +23,12 @@ import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import {
+  buildActiveSiblingBranchesRecord,
+  summarizeCheckpointForBootstrap,
+  summarizeMemoryForBootstrap,
+  summarizeSkillForBootstrap,
+} from './product-store-helpers.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
@@ -130,9 +136,9 @@ export async function handleOsmatProductRoute(
       version: SERVER_VERSION,
       sessions: summaryMode ? productStore.listSessionSummaries(includeArchived) : productStore.listSessions(includeArchived),
       approvals: store.listApprovals(),
-      memory: productStore.getMemoryState(),
-      skills: productStore.listSkills(),
-      checkpoints: productStore.listCheckpoints(),
+      memory: summaryMode ? summarizeMemoryForBootstrap(productStore.getMemoryState()) : productStore.getMemoryState(),
+      skills: summaryMode ? productStore.listSkills().map(summarizeSkillForBootstrap) : productStore.listSkills(),
+      checkpoints: summaryMode ? productStore.listCheckpoints().map(summarizeCheckpointForBootstrap) : productStore.listCheckpoints(),
       settings: productStore.getPublicSettings(),
       hostCapabilities,
       models: discovery.models,
@@ -563,8 +569,11 @@ export async function handleOsmatProductRoute(
       getProductResponseCache(productStore).send(req, res, cacheKey, etag, () => {
         const session = productStore.getSession(sid)!;
         if (!activeBranchOnly) return { ok: true, session };
+        const isFlatLegacy = !session.entries.some((e) => Boolean(e.parentId)) && session.entries.some((e) => e.kind !== 'user');
         const leaf = session.activeLeafId === undefined ? session.entries.at(-1)?.id ?? null : session.activeLeafId;
-        return { ok: true, session: { ...session, entries: sessionBranch(session.entries, leaf) } };
+        const activeEntries = isFlatLegacy ? [...session.entries] : sessionBranch(session.entries, leaf);
+        const siblingBranches = buildActiveSiblingBranchesRecord(session.entries, activeEntries);
+        return { ok: true, session: { ...session, entries: activeEntries, siblingBranches } };
       });
       return true;
     }

@@ -71,7 +71,11 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   const memoryChars = (store.memory?.memoryChars ?? 0) + (store.memory?.userChars ?? 0);
   const autoLoadSkillsTokens = (store.skills ?? [])
     .filter((s) => s.enabled && s.autoLoad)
-    .reduce((sum, s) => sum + estimateTextTokens(s.content), 0);
+    .reduce(
+      (sum, s) =>
+        sum + (s.content ? estimateTextTokens(s.content) : (typeof s.contentTokenEstimate === 'number' ? s.contentTokenEstimate : 0)),
+      0,
+    );
   const memoryTokens = Math.ceil(memoryChars / 3.0) + autoLoadSkillsTokens;
 
   const compiledTotal = store.compiledPrompt?.totalTokens ?? 0;

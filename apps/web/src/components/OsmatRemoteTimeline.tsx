@@ -66,7 +66,16 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const session = store.activeSession;
   const sessionId = session?.sessionId ?? '';
   const allEntries = session?.entries ?? [];
-  const siblingBranches = useMemo(() => buildSiblingBranchIndex(allEntries), [allEntries]);
+  const serverSiblingBranches = session?.siblingBranches;
+  const siblingBranches = useMemo(() => {
+    const local = buildSiblingBranchIndex(allEntries);
+    if (!serverSiblingBranches) return local;
+    const merged = new Map(Object.entries(serverSiblingBranches));
+    for (const [id, info] of local) {
+      if (!merged.has(id)) merged.set(id, info);
+    }
+    return merged;
+  }, [serverSiblingBranches, allEntries]);
   const entries = useMemo(
     () => getSessionActiveBranchEntries(allEntries, session?.activeLeafId),
     [allEntries, session?.activeLeafId],

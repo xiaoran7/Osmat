@@ -120,6 +120,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [editContent, setEditContent] = useState<string>('');
   const [editAutoLoad, setEditAutoLoad] = useState<boolean>(false);
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
+  const [loadingEdit, setLoadingEdit] = useState<boolean>(false);
   const [editError, setEditError] = useState<string>('');
   const isAndroidStandalone = store.connectionMode === 'android-standalone';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
@@ -315,11 +316,21 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                     (isEn ? 'Built-in capability invoked by this skill' : '该技能调用的内置执行工具'),
                 }));
 
-                const startEditCustomSkill = () => {
-                  setEditName(selectedSkill.name);
-                  setEditSummary(selectedSkill.summary);
-                  setEditContent(selectedSkill.content);
-                  setEditAutoLoad(selectedSkill.autoLoad);
+                const startEditCustomSkill = async () => {
+                  let target = selectedSkill;
+                  if (!target.content && store.refreshSkills) {
+                    setLoadingEdit(true);
+                    try {
+                      const hydrated = await store.refreshSkills();
+                      target = hydrated.find((s) => s.id === selectedSkill.id) ?? target;
+                    } finally {
+                      setLoadingEdit(false);
+                    }
+                  }
+                  setEditName(target.name);
+                  setEditSummary(target.summary);
+                  setEditContent(target.content);
+                  setEditAutoLoad(target.autoLoad);
                   setEditError('');
                   setEditingSkill(true);
                 };
@@ -365,9 +376,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                             <button
                               type="button"
                               className="btn btn-compact btn-subtle"
-                              onClick={() => (editingSkill ? setEditingSkill(false) : startEditCustomSkill())}
+                              disabled={loadingEdit}
+                              onClick={() => (editingSkill ? setEditingSkill(false) : void startEditCustomSkill())}
                             >
-                              {editingSkill ? (isEn ? 'Cancel' : '取消编辑') : (isEn ? 'Edit' : '编辑')}
+                              {loadingEdit ? (isEn ? 'Loading…' : '加载中…') : editingSkill ? (isEn ? 'Cancel' : '取消编辑') : (isEn ? 'Edit' : '编辑')}
                             </button>
                             <button
                               type="button"

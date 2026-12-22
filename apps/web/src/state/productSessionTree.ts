@@ -3,7 +3,9 @@
  * Extracted from `useProductStore.ts` / `productRunActions.ts` to keep every file clean and <= 800 lines.
  * Author: Tanner
  */
-import type { SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
+import type { BranchSiblingInfo, BranchSiblingTarget, SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
+
+export type { BranchSiblingInfo, BranchSiblingTarget };
 
 export interface QueuedFollowUpItem {
   paused?: boolean;
@@ -12,19 +14,6 @@ export interface QueuedFollowUpItem {
   text: string;
   images?: WireImageAttachment[];
   createdAt: number;
-}
-
-export interface BranchSiblingTarget {
-  entryId: string;
-  leafId: string;
-}
-
-export interface BranchSiblingInfo {
-  index: number;
-  total: number;
-  prevLeafId: string | null;
-  nextLeafId: string | null;
-  siblings: BranchSiblingTarget[];
 }
 
 export const WELCOME_ATTACHMENT_SCOPE = '__welcome__';

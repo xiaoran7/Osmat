@@ -351,8 +351,22 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [scope, setScope] = useState<'session' | 'all'>('session');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [loadingDiffs, setLoadingDiffs] = useState<boolean>(false);
+  const fetchedOnOpenRef = useRef<boolean>(false);
 
   useSyncedModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false));
+
+  useEffect(() => {
+    if (!store.checkpointsModalOpen) {
+      fetchedOnOpenRef.current = false;
+      return;
+    }
+    if (fetchedOnOpenRef.current || !store.refreshCheckpoints) return;
+    if (!store.checkpoints.some((c) => !c.diffPatch)) return;
+    fetchedOnOpenRef.current = true;
+    setLoadingDiffs(true);
+    void store.refreshCheckpoints().finally(() => setLoadingDiffs(false));
+  }, [store.checkpointsModalOpen, store.checkpoints, store.refreshCheckpoints]);
 
   const sessionId = store.activeSession?.sessionId ?? '';
   const sessionList = useMemo(
@@ -418,6 +432,8 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
                     return <div key={idx} className={add ? 'remote-diff-chunk add' : del ? 'remote-diff-chunk del' : ''} style={{ padding: '1px 6px', borderRadius: 4 }}>{ln || ' '}</div>;
                   })}
                 </div>
+              ) : loadingDiffs ? (
+                <div className="muted-text" style={{ fontSize: 12 }}>正在加载差异补丁…</div>
               ) : null}
             </section>
           ))

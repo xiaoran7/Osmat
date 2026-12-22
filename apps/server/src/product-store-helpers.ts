@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { isReasoningEffort } from '@osmat/protocol';
 import type {
-  ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
+  BranchSiblingInfo, DeclarativeMemoryState, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
@@ -268,6 +268,89 @@ export function mergeSeedSkills(persisted: SkillDocument[] | null): SkillDocumen
 export function stripCheckpointBlobs(cp: FileCheckpointRecord): FileCheckpointRecord {
   if (!cp.beforeContent && !cp.afterContent) return { ...cp };
   return { ...cp, beforeContent: '', afterContent: '' };
+}
+
+export function estimateTextTokens(text: string | undefined): number {
+  if (!text) return 0;
+  let cjk = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk += 1;
+  }
+  const nonCjk = len - cjk;
+  return Math.ceil(cjk * 0.72 + nonCjk / 3.8);
+}
+
+export function summarizeCheckpointForBootstrap(cp: FileCheckpointRecord): FileCheckpointRecord {
+  return { ...cp, beforeContent: '', afterContent: '', diffPatch: '' };
+}
+
+export function summarizeSkillForBootstrap(skill: SkillDocument): SkillDocument {
+  return {
+    ...skill,
+    content: '',
+    contentTokenEstimate: estimateTextTokens(skill.content),
+  };
+}
+
+export function summarizeMemoryForBootstrap(memory: DeclarativeMemoryState): DeclarativeMemoryState {
+  return {
+    ...memory,
+    memoryEntries: [],
+    userEntries: [],
+  };
+}
+
+export function buildActiveSiblingBranchesRecord(
+  allEntries: readonly SessionTreeEntry[],
+  activeEntries: readonly SessionTreeEntry[],
+): Record<string, BranchSiblingInfo> {
+  const result: Record<string, BranchSiblingInfo> = {};
+  if (allEntries.length < 2 || (!allEntries.some((entry) => entry.parentId) && allEntries.some((entry) => entry.kind !== 'user'))) {
+    return result;
+  }
+  const activeIds = new Set(activeEntries.map((entry) => entry.id));
+  if (activeIds.size === 0) return result;
+  const lastChild = new Map<string, string>();
+  const groups = new Map<string, string[]>();
+  for (const entry of allEntries) {
+    if (entry.parentId) lastChild.set(entry.parentId, entry.id);
+    if (entry.kind !== 'user' && entry.kind !== 'assistant') continue;
+    const key = `${entry.kind}:${entry.parentId ?? ''}`;
+    const group = groups.get(key);
+    if (group) group.push(entry.id);
+    else groups.set(key, [entry.id]);
+  }
+  const leaves = new Map<string, string>();
+  const resolveDeepestLeafId = (startId: string): string => {
+    let current = startId;
+    const seen = new Set<string>();
+    while (!leaves.has(current) && lastChild.has(current)) {
+      seen.add(current);
+      const next = lastChild.get(current)!;
+      if (seen.has(next)) return current;
+      current = next;
+    }
+    const leaf = leaves.get(current) ?? current;
+    for (const ancestor of seen) leaves.set(ancestor, leaf);
+    return leaf;
+  };
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const siblings = group.map((entryId) => ({ entryId, leafId: resolveDeepestLeafId(entryId) }));
+    siblings.forEach(({ entryId }, position) => {
+      if (!activeIds.has(entryId)) return;
+      result[entryId] = {
+        index: position,
+        total: siblings.length,
+        siblings,
+        prevLeafId: siblings[position - 1]?.leafId ?? null,
+        nextLeafId: siblings[position + 1]?.leafId ?? null,
+      };
+    });
+  }
+  return result;
 }
 
 export function normalizeProductSettings(base: ProductSettings, patch: Partial<ProductSettings>): ProductSettings {

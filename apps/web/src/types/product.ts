@@ -254,6 +254,7 @@ export interface OsmatProductStore {
 
   // Checkpoints
   checkpoints: FileCheckpointRecord[];
+  refreshCheckpoints?: (sessionId?: string) => Promise<FileCheckpointRecord[]>;
   rollbackCheckpoint: (checkpointId: string) => Promise<void>;
 
   // Prompt, Skills & Memory
@@ -269,6 +270,7 @@ export interface OsmatProductStore {
     oldText?: string;
   }) => Promise<MemoryMutationResult>;
   skills: SkillDocument[];
+  refreshSkills?: () => Promise<SkillDocument[]>;
   toggleSkill: (id: string, enabled: boolean) => Promise<void>;
   createSkill: (input: {
     name: string;

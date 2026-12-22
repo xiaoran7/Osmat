@@ -471,7 +471,7 @@ export async function fetchHubSessionSummaries(): Promise<PersistentChatSession[
 
 export async function fetchProductSession(sessionId: string, signal?: AbortSignal): Promise<PersistentChatSession | null> {
   if (activeConn.mode === 'server-hub') {
-    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { signal }, 12_000);
+    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}?branch=active`), { signal }, 12_000);
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
   if (activeConn.mode === 'android-standalone') {
@@ -594,6 +594,13 @@ export async function exportProductSessionMarkdown(sessionId: string, fallbackSe
   return target ? formatSessionMarkdown(target) : null;
 }
 
+export async function fetchProductCheckpoints(sessionId?: string): Promise<FileCheckpointRecord[] | null> {
+  if (activeConn.mode !== 'server-hub') return null;
+  const qs = sessionId?.trim() ? `?sessionId=${encodeURIComponent(sessionId.trim())}` : '';
+  const res = await fetchJson(resolveHubApiUrl(`/v1/checkpoints${qs}`), {}, 8_000);
+  return res.ok && Array.isArray(res.data?.checkpoints) ? (res.data.checkpoints as FileCheckpointRecord[]) : null;
+}
+
 export async function rollbackProductCheckpoint(checkpointId: string): Promise<{ ok: boolean; checkpoint?: FileCheckpointRecord; error?: string }> {
   if (activeConn.mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/checkpoints/${encodeURIComponent(checkpointId)}/rollback`), { method: 'POST' });
@@ -615,6 +622,12 @@ export async function mutateProductMemory(params: {
     await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
   }
   return result;
+}
+
+export async function fetchProductSkills(): Promise<SkillDocument[] | null> {
+  if (activeConn.mode !== 'server-hub') return null;
+  const res = await fetchJson(resolveHubApiUrl('/v1/skills'), {}, 8_000);
+  return res.ok && Array.isArray(res.data?.skills) ? (res.data.skills as SkillDocument[]) : null;
 }
 
 async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ ok: boolean; skills: SkillDocument[]; error?: string } | null> {

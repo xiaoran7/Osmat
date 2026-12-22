@@ -98,6 +98,7 @@ export interface SkillDocument {
   builtin: boolean;
   requiresTools: string[];
   content: string;
+  contentTokenEstimate?: number;
   scanStatus: SkillScanStatus;
   scanFindings: string[];
   updatedAt: string;
@@ -126,6 +127,19 @@ export interface FileCheckpointRecord {
   rolledBack: boolean;
 }
 
+export interface BranchSiblingTarget {
+  entryId: string;
+  leafId: string;
+}
+
+export interface BranchSiblingInfo {
+  index: number;
+  total: number;
+  prevLeafId: string | null;
+  nextLeafId: string | null;
+  siblings: BranchSiblingTarget[];
+}
+
 export interface PersistentChatSession {
   sessionId: string;
   title: string;
@@ -144,6 +158,7 @@ export interface PersistentChatSession {
   entries: SessionTreeEntry[];
   todos: TodoChecklistItem[];
   activeLeafId?: string | null;
+  siblingBranches?: Record<string, BranchSiblingInfo>;
   allowedTools?: string[];
   parentSessionId?: string;
   branchedFromEntryId?: string;
