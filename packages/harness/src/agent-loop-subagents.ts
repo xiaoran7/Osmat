@@ -2,14 +2,18 @@ import { accumulateUsage } from './agent-context.js';
 import type {
   DagNodeState,
   ExtendedHostToolHandlers,
+  HarnessDecision,
   LiveAgentLoopOptions,
   LiveAgentLoopResult,
   ModelDescriptor,
+  PermissionPolicy,
   SessionTreeEntry,
   TaskCategory,
   WireToolCall,
+  WireToolSchema,
 } from '@osmat/protocol';
 import { analyzeTaskPrompt } from './adaptive-router.js';
+import { evaluateConcurrentPrefetchSegment } from './agent-loop-turn-helpers.js';
 import {
   advanceDagFrontier,
   cloneDagNodes,
@@ -334,7 +338,14 @@ export function planConcurrentReadonlySubagents(params: {
   prefetchedSubagents: PrefetchedSubagentMap;
   parentOptions: LiveAgentLoopOptions;
   parentHostHandlers: ExtendedHostToolHandlers;
+  toolSchemaMap: ReadonlyMap<string, WireToolSchema>;
+  decision: HarnessDecision;
+  permissionPolicy: PermissionPolicy;
   sessionAllowedTools: Set<string>;
+  lastCallName: string;
+  lastCallSig: string | null;
+  lastCallInput: unknown;
+  consecutiveRepeats: number;
   subagentDepth: number;
   maxTurns: number;
   signal: AbortSignal;
@@ -342,17 +353,21 @@ export function planConcurrentReadonlySubagents(params: {
 }): void {
   const { callIdx, toolCalls, prefetchedSubagents, subagentDepth } = params;
   if (subagentDepth >= 1 || prefetchedSubagents.has(callIdx)) return;
-  const first = toolCalls[callIdx];
-  if (!first || first.name !== 'delegate_subagent' || first.parseError || first.input.readonly === false) return;
 
-  let segEnd = callIdx;
-  const maxEnd = Math.min(toolCalls.length, callIdx + 4);
-  while (segEnd < maxEnd) {
-    const cand = toolCalls[segEnd]!;
-    if (cand.name !== 'delegate_subagent' || cand.parseError || cand.input.readonly === false) break;
-    if (typeof cand.input.task !== 'string' || !cand.input.task.trim()) break;
-    segEnd += 1;
-  }
+  const segEnd = evaluateConcurrentPrefetchSegment({
+    callIdx,
+    toolCalls,
+    toolSchemaMap: params.toolSchemaMap,
+    decision: params.decision,
+    permissionPolicy: params.permissionPolicy,
+    sessionAllowedTools: params.sessionAllowedTools,
+    lastCallName: params.lastCallName,
+    lastCallSig: params.lastCallSig,
+    lastCallInput: params.lastCallInput,
+    consecutiveRepeats: params.consecutiveRepeats,
+    maxBatchSize: 4,
+    isCandidateEligible: (cand) => cand.name === 'delegate_subagent' && cand.input?.readonly !== false,
+  });
   if (segEnd - callIdx < 2) return;
 
   const childParentOptions: LiveAgentLoopOptions = { ...params.parentOptions, signal: params.signal };

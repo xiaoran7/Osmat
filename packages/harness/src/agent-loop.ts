@@ -507,15 +507,17 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       planConcurrentReadonlyPrefetch({
         callIdx, toolCalls: turnRes.toolCalls, prefetchedByIndex, hasCatchAllExtraExecutor,
         extraToolNames, toolSchemaMap, lastCallName, lastCallSig, lastCallInput, consecutiveRepeats,
-        decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath, sessionId,
+        decision, permissionPolicy, sessionAllowedTools, workspace, codemodeRunner, readTokensByPath,
+        lastKnownContentByPath, sessionId,
         nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
         hostHandlers, memoryStore, skillsRegistry, signal: batchAbort.signal,
       });
 
       planConcurrentReadonlySubagents({
         callIdx, toolCalls: turnRes.toolCalls, prefetchedSubagents, parentOptions: options,
-        parentHostHandlers: hostHandlers, sessionAllowedTools, subagentDepth, maxTurns,
-        signal: batchAbort.signal, runLoop: runAdaptiveAgentLoop,
+        parentHostHandlers: hostHandlers, toolSchemaMap, decision, permissionPolicy,
+        sessionAllowedTools, lastCallName, lastCallSig, lastCallInput, consecutiveRepeats,
+        subagentDepth, maxTurns, signal: batchAbort.signal, runLoop: runAdaptiveAgentLoop,
       });
 
       const prefetchedEntry = prefetchedByIndex.get(callIdx);

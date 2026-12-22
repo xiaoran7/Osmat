@@ -13,6 +13,8 @@ import {
   seedPriorMessages,
   validateToolCallArguments,
 } from '../src/agent-loop-helpers.js';
+import { planConcurrentReadonlySubagents, type PrefetchedSubagentMap } from '../src/agent-loop-subagents.js';
+import { evaluateConcurrentPrefetchSegment } from '../src/agent-loop-turn-helpers.js';
 import { buildUnifiedDiffPatch } from '../src/production-tool-schemas.js';
 import { analyzeTaskPrompt, buildHarnessToolSchemas, formatHashlines, routeTaskAndModel, runAdaptiveAgentLoop } from '../src/index.js';
 
@@ -612,5 +614,131 @@ describe('@osmat/harness desktop agent parity', () => {
     expect(prefetchRes.ok).toBe(true);
     expect(prefetchRes.entries.some((e) => e.toolCallId === 'pf_2' && e.content?.includes('Skipped due to live user steer'))).toBe(true);
     expect(typeof siblingAborted).toBe('boolean');
+  });
+
+  it('gates concurrent readonly delegate_subagent batches on authorization, schema, repeat limits, and approval policies while preserving valid parallelism', async () => {
+    const mem = makeMemWorkspace({ 'a.ts': 'export const a = 1;\n', 'b.ts': 'export const b = 2;\n' });
+    const baseOmo = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('delegate subagents', 'desktop'), DIY, 'omo-guarded');
+    const decision = { ...baseOmo, enabledGuards: Array.from(new Set([...baseOmo.enabledGuards, 'repeat-call-circuit-breaker' as const])) };
+    const fullSchemas = new Map(buildHarnessToolSchemas(decision).map((s) => [s.name, s]));
+    const usage = { inputTokens: 8, outputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const turn = (stopReason: 'tool_use' | 'end_turn', text: string, toolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []) =>
+      ({ ok: true as const, protocolUsed: 'anthropic-messages' as const, stopReason, thinking: '', text, toolCalls, resolvedModel: FRONTIER.id, resolvedProvider: 'anthropic', ttftMs: 1, usage });
+
+    // 1. Authorization: absent from toolSchemaMap -> prefetch skips and spawns 0 child loops
+    const unauthSchemaMap = new Map(fullSchemas);
+    unauthSchemaMap.delete('delegate_subagent');
+    const prefetchedUnauth: PrefetchedSubagentMap = new Map();
+    let unauthSpawns = 0;
+    planConcurrentReadonlySubagents({
+      callIdx: 0,
+      toolCalls: [
+        { id: 'u1', name: 'delegate_subagent', input: { role: 'Explorer', task: 'Inspect a.ts', readonly: true } },
+        { id: 'u2', name: 'delegate_subagent', input: { role: 'Explorer', task: 'Inspect b.ts', readonly: true } },
+      ],
+      prefetchedSubagents: prefetchedUnauth,
+      parentOptions: { prompt: 'x', sessionId: 's_unauth', model: FRONTIER, decision, diy: DIY, streamTurn: async () => { throw new Error('unused'); }, workspace: mem.ws },
+      parentHostHandlers: {}, toolSchemaMap: unauthSchemaMap, decision, permissionPolicy: 'strict',
+      sessionAllowedTools: new Set(), lastCallName: '', lastCallSig: null, lastCallInput: null, consecutiveRepeats: 0,
+      subagentDepth: 0, maxTurns: 8, signal: new AbortController().signal,
+      runLoop: async () => { unauthSpawns += 1; throw new Error('must not spawn'); },
+    });
+    expect(prefetchedUnauth.size).toBe(0);
+    expect(unauthSpawns).toBe(0);
+
+    // 2. Approval policy: shared gate blocks approval-gated calls before prefetch
+    const approvalSegEnd = evaluateConcurrentPrefetchSegment({
+      callIdx: 0,
+      toolCalls: [
+        { id: 'ap1', name: 'delegate_subagent', input: { role: 'Builder', task: 'Edit a.ts', readonly: false } },
+        { id: 'ap2', name: 'delegate_subagent', input: { role: 'Builder', task: 'Edit b.ts', readonly: false } },
+      ],
+      toolSchemaMap: fullSchemas, decision, permissionPolicy: 'strict', sessionAllowedTools: new Set(),
+      lastCallName: '', lastCallSig: null, lastCallInput: null, consecutiveRepeats: 0,
+      isCandidateEligible: (c) => c.name === 'delegate_subagent',
+    });
+    expect(approvalSegEnd).toBe(0);
+
+    // 3. Schema validation: missing role and string readonly:"false" spawn 0 child loops
+    let invalidSpawns = 0;
+    let invalidTurn = 0;
+    const invalidRes = await runAdaptiveAgentLoop({
+      prompt: 'Invalid subagent batches', sessionId: 's_sub_invalid', model: FRONTIER, decision, diy: DIY, workspace: mem.ws,
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) { invalidSpawns += 1; return turn('end_turn', 'unexpected'); }
+        invalidTurn += 1;
+        return invalidTurn === 1
+          ? turn('tool_use', '', [
+              { id: 'inv_r1', name: 'delegate_subagent', input: { task: 'Check a.ts', readonly: true } },
+              { id: 'inv_r2', name: 'delegate_subagent', input: { task: 'Check b.ts', readonly: true } },
+              { id: 'inv_b1', name: 'delegate_subagent', input: { role: 'Auditor', task: 'Check a.ts', readonly: 'false' } },
+              { id: 'inv_b2', name: 'delegate_subagent', input: { role: 'Auditor', task: 'Check b.ts', readonly: 'false' } },
+            ])
+          : turn('end_turn', 'Handled invalid.');
+      },
+    });
+    expect(invalidRes.ok).toBe(true);
+    expect(invalidSpawns).toBe(0);
+    expect(invalidRes.entries.filter((e) => e.kind === 'tool_result' && (e.content ?? '').includes('[VALIDATION_ERROR]'))).toHaveLength(4);
+
+    // 4. Repeat limits: 3 identical readonly delegate_subagent calls spawn at most 2 child loops; 3rd hits circuit breaker
+    let repeatSpawns = 0;
+    let repeatTurn = 0;
+    const repeatRes = await runAdaptiveAgentLoop({
+      prompt: 'Repeat subagent batch', sessionId: 's_sub_repeat', model: FRONTIER, decision, diy: DIY, workspace: mem.ws,
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) { repeatSpawns += 1; return turn('end_turn', `child-${repeatSpawns}`); }
+        repeatTurn += 1;
+        const sameInput = { role: 'Explorer', task: 'Inspect a.ts', readonly: true };
+        return repeatTurn === 1
+          ? turn('tool_use', '', [
+              { id: 'rep_1', name: 'delegate_subagent', input: sameInput },
+              { id: 'rep_2', name: 'delegate_subagent', input: sameInput },
+              { id: 'rep_3', name: 'delegate_subagent', input: sameInput },
+            ])
+          : turn('end_turn', 'Repeat guarded.');
+      },
+    });
+    expect(repeatRes.ok).toBe(true);
+    expect(repeatSpawns).toBe(2);
+    expect(repeatRes.guardsTriggered).toContain('repeat-call-circuit-breaker');
+    expect(repeatRes.entries.some((e) => e.kind === 'tool_result' && e.toolCallId === 'rep_3' && (e.content ?? '').includes('[GUARD:repeat-call-circuit-breaker]'))).toBe(true);
+
+    // 5. Valid parallel batch of 2 distinct readonly subagents + denied writable subagent barrier
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let writableSpawns = 0;
+    let parallelTurn = 0;
+    const approvals: string[] = [];
+    const parallelRes = await runAdaptiveAgentLoop({
+      prompt: 'Parallel readonly subagents', sessionId: 's_sub_parallel', model: FRONTIER, decision, diy: DIY,
+      permissionPolicy: 'strict', workspace: mem.ws,
+      awaitToolApproval: async (req) => { approvals.push(req.code); return { approved: false, reason: 'Denied write subagent' }; },
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          if (req.messages[0]?.content.includes('WRITABLE_DENIED')) writableSpawns += 1;
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 20));
+          inFlight -= 1;
+          return turn('end_turn', `done:${req.messages[0]?.content}`);
+        }
+        parallelTurn += 1;
+        return parallelTurn === 1
+          ? turn('tool_use', '', [
+              { id: 'par_1', name: 'delegate_subagent', input: { role: 'ReaderA', task: 'Read a.ts', readonly: true } },
+              { id: 'par_2', name: 'delegate_subagent', input: { role: 'ReaderB', task: 'Read b.ts', readonly: true } },
+              { id: 'par_w', name: 'delegate_subagent', input: { role: 'Writer', task: 'WRITABLE_DENIED edit', readonly: false } },
+            ])
+          : turn('end_turn', 'Parallel done.');
+      },
+    });
+    expect(parallelRes.ok).toBe(true);
+    expect(maxInFlight).toBe(2);
+    expect(writableSpawns).toBe(0);
+    expect(approvals).toEqual(['DELEGATE_WRITE_SUBAGENT_APPROVAL']);
+    const toolResults = parallelRes.entries.filter((e) => e.kind === 'tool_result');
+    expect(toolResults.map((e) => e.toolCallId)).toEqual(['par_1', 'par_2', 'par_w']);
+    expect(toolResults[2]?.content).toContain('[USER_DENIED_APPROVAL]');
   });
 });

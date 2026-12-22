@@ -48,6 +48,70 @@ export interface PrefetchedToolEntry {
 
 export type PrefetchedToolMap = Map<number, PrefetchedToolEntry>;
 
+export interface PrefetchGuardParams {
+  callIdx: number;
+  toolCalls: readonly WireToolCall[];
+  toolSchemaMap: ReadonlyMap<string, WireToolSchema>;
+  decision: HarnessDecision;
+  permissionPolicy: PermissionPolicy;
+  sessionAllowedTools: Set<string>;
+  lastCallName: string;
+  lastCallSig: string | null;
+  lastCallInput: unknown;
+  consecutiveRepeats: number;
+  maxBatchSize?: number;
+  isCandidateEligible: (call: WireToolCall) => boolean;
+}
+
+/**
+ * Pure pre-execution guard gate shared by concurrent read-only tool and subagent prefetchers.
+ * Evaluates authorization, JSON parse status, schema validation, approval policy, and simulated
+ * repeat-call circuit-breaker counts without mutating loop state.
+ */
+export function evaluateConcurrentPrefetchSegment(params: PrefetchGuardParams): number {
+  const {
+    callIdx,
+    toolCalls,
+    toolSchemaMap,
+    decision,
+    permissionPolicy,
+    sessionAllowedTools,
+    maxBatchSize,
+    isCandidateEligible,
+  } = params;
+  const first = toolCalls[callIdx];
+  if (!first || first.parseError || !isCandidateEligible(first)) return callIdx;
+
+  const limit = maxBatchSize !== undefined ? Math.min(toolCalls.length, callIdx + maxBatchSize) : toolCalls.length;
+  const repeatBreakerEnabled = decision.enabledGuards.includes('repeat-call-circuit-breaker');
+  let simLastName = params.lastCallName;
+  let simLastSig = params.lastCallSig ?? (simLastName ? `${simLastName}:${stableJson(params.lastCallInput)}` : null);
+  let simRepeats = params.consecutiveRepeats;
+  let segEnd = callIdx;
+
+  while (segEnd < limit) {
+    const cand = toolCalls[segEnd]!;
+    if (
+      cand.parseError ||
+      !isCandidateEligible(cand) ||
+      !toolSchemaMap.has(cand.name) ||
+      validateToolCallArguments(cand, toolSchemaMap.get(cand.name)) !== null ||
+      evaluateToolApprovalRequirement({ call: cand, policy: permissionPolicy, sessionAllowedTools }) !== null
+    ) {
+      break;
+    }
+    const candSig = `${cand.name}:${stableJson(cand.input)}`;
+    const nextRep = cand.name === simLastName && candSig === simLastSig ? simRepeats + 1 : 1;
+    if (nextRep >= 3 && repeatBreakerEnabled) break;
+    simLastName = cand.name;
+    simLastSig = candSig;
+    simRepeats = nextRep;
+    segEnd += 1;
+  }
+
+  return segEnd;
+}
+
 export function planConcurrentReadonlyPrefetch(params: {
   callIdx: number;
   toolCalls: readonly WireToolCall[];
@@ -60,6 +124,8 @@ export function planConcurrentReadonlyPrefetch(params: {
   lastCallInput: unknown;
   consecutiveRepeats: number;
   decision: HarnessDecision;
+  permissionPolicy: PermissionPolicy;
+  sessionAllowedTools: Set<string>;
   workspace: WorkspaceOperations;
   codemodeRunner: LiveAgentLoopOptions['codemodeRunner'];
   readTokensByPath: Map<string, string>;
@@ -72,43 +138,21 @@ export function planConcurrentReadonlyPrefetch(params: {
   signal?: AbortSignal;
 }): void {
   const { callIdx, toolCalls, prefetchedByIndex, hasCatchAllExtraExecutor, extraToolNames, toolSchemaMap } = params;
-  const call = toolCalls[callIdx];
-  if (
-    !call ||
-    prefetchedByIndex.has(callIdx) ||
-    hasCatchAllExtraExecutor ||
-    extraToolNames.has(call.name) ||
-    !toolSchemaMap.has(call.name) ||
-    call.parseError ||
-    !CONCURRENT_READONLY_TOOLS.has(call.name) ||
-    validateToolCallArguments(call, toolSchemaMap.get(call.name))
-  ) {
-    return;
-  }
+  if (prefetchedByIndex.has(callIdx) || hasCatchAllExtraExecutor) return;
 
-  let simLastName = params.lastCallName;
-  let simLastSig = params.lastCallSig ?? (simLastName ? `${simLastName}:${stableJson(params.lastCallInput)}` : null);
-  let simRepeats = params.consecutiveRepeats;
-  let segEnd = callIdx;
-  while (segEnd < toolCalls.length) {
-    const cand = toolCalls[segEnd]!;
-    if (
-      cand.parseError ||
-      extraToolNames.has(cand.name) ||
-      !toolSchemaMap.has(cand.name) ||
-      !CONCURRENT_READONLY_TOOLS.has(cand.name) ||
-      validateToolCallArguments(cand, toolSchemaMap.get(cand.name))
-    ) {
-      break;
-    }
-    const candSig = `${cand.name}:${stableJson(cand.input)}`;
-    const nextRep = cand.name === simLastName && candSig === simLastSig ? simRepeats + 1 : 1;
-    if (nextRep >= 3 && params.decision.enabledGuards.includes('repeat-call-circuit-breaker')) break;
-    simLastName = cand.name;
-    simLastSig = candSig;
-    simRepeats = nextRep;
-    segEnd += 1;
-  }
+  const segEnd = evaluateConcurrentPrefetchSegment({
+    callIdx,
+    toolCalls,
+    toolSchemaMap,
+    decision: params.decision,
+    permissionPolicy: params.permissionPolicy,
+    sessionAllowedTools: params.sessionAllowedTools,
+    lastCallName: params.lastCallName,
+    lastCallSig: params.lastCallSig,
+    lastCallInput: params.lastCallInput,
+    consecutiveRepeats: params.consecutiveRepeats,
+    isCandidateEligible: (cand) => !extraToolNames.has(cand.name) && CONCURRENT_READONLY_TOOLS.has(cand.name),
+  });
 
   if (segEnd - callIdx >= 2) {
     for (let k = callIdx; k < segEnd; k += 1) {
