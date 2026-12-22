@@ -1,6 +1,8 @@
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { buildExtendedDeviceAndStateSchemas, dispatchDesktopTool } from '@osmat/harness';
-import { ControlBrowser, browserTool } from './control-browser.js';
+import { ControlBrowser, ControlBrowserError, browserTool } from './control-browser.js';
 import { DesktopNativeBridge } from './desktop-bridge.js';
 import { createDesktopHandlers } from './production-executors.js';
 import { SERVER_VERSION } from './routes-v2.js';
@@ -75,6 +77,22 @@ async function call(name: string, input: Record<string, unknown>) {
   return result(outcome.content, outcome.isError, outcome.images?.[0]?.dataBase64);
 }
 
+export function formatControlError(error: unknown): Record<string, unknown> {
+  const message = error instanceof Error ? (error.message.split('\n')[0] || 'Control failed') : 'Control failed';
+  if (error instanceof ControlBrowserError) {
+    return {
+      ok: false,
+      error: message,
+      code: error.code,
+      actionDispatched: error.actionDispatched,
+      doNotReplay: error.doNotReplay,
+      nextStep: error.retryAction,
+      ...(error.retryAction === 'control_status' ? { retry: 'control_status' } : {}),
+    };
+  }
+  return { ok: false, error: message, retry: 'control_status' };
+}
+
 async function handle(line: string) {
   let request;
   try {
@@ -108,20 +126,24 @@ async function handle(line: string) {
       try {
         return { id, result: await call(params?.name, params?.arguments ?? {}) };
       } catch (error) {
-        const message = error instanceof Error ? error.message.split('\n')[0] : 'Control failed';
-        return { id, result: result({ ok: false, error: message, retry: 'control_status' }, true) };
+        return { id, result: result(formatControlError(error), true) };
       }
     default: return { id, error: { code: -32601, message: 'Method not found' } };
   }
 }
 
-// Serial execution keeps the last snapshot and the target of each action in order.
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-try {
-  for await (const line of lines) {
-    const reply = await handle(line);
-    if (reply) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...reply }) + '\n');
+export const handleControlMcpLine = handle;
+
+const isDirectRun = Boolean(process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url));
+if (isDirectRun) {
+  // Serial execution keeps the last snapshot and the target of each action in order.
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      const reply = await handle(line);
+      if (reply) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...reply }) + '\n');
+    }
+  } finally {
+    await browser.close();
   }
-} finally {
-  await browser.close();
 }

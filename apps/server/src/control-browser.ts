@@ -74,18 +74,91 @@ export function findControlBrowser() {
   return undefined;
 }
 
+export type ControlBrowserErrorCode =
+  | 'ACTION_RECEIPT_INDETERMINATE'
+  | 'ACTION_TIMEOUT'
+  | 'BROWSER_DISCONNECTED'
+  | 'BROWSER_MISSING'
+  | 'TAB_UNAVAILABLE'
+  | 'STALE_SNAPSHOT'
+  | 'INVALID_INPUT';
+
+export type ControlBrowserRetryAction = 'control_status' | 'snapshot' | 'tabs' | 'none';
+
+export interface ControlBrowserErrorOptions {
+  code: ControlBrowserErrorCode;
+  actionDispatched?: boolean;
+  doNotReplay?: boolean;
+  retryAction: ControlBrowserRetryAction;
+  cause?: unknown;
+}
+
+export class ControlBrowserError extends Error {
+  readonly code: ControlBrowserErrorCode;
+  readonly actionDispatched: boolean;
+  readonly doNotReplay: boolean;
+  readonly retryAction: ControlBrowserRetryAction;
+
+  constructor(message: string, options: ControlBrowserErrorOptions) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'ControlBrowserError';
+    this.code = options.code;
+    this.actionDispatched = options.actionDispatched ?? false;
+    this.doNotReplay = options.doNotReplay ?? false;
+    this.retryAction = options.retryAction;
+  }
+}
+
+function invalidInput(message: string) {
+  return new ControlBrowserError(message, { code: 'INVALID_INPUT', retryAction: 'none' });
+}
+
+function hasPostDispatchSignal(error: unknown, action: string): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/click action done|press action done|fill action done|waiting for scheduled navigations to finish/i.test(message)) {
+    return true;
+  }
+  return action === 'press' && /elementHandle\.press\(/i.test(message);
+}
+
+function isTimeoutError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'TimeoutError') return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bTimeout\b.*\bexceeded\b/i.test(message);
+}
+
+function isPageClosedOrUnavailable(page: Page, error: unknown): boolean {
+  if (page.isClosed()) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /target page, context or browser has been closed|page closed|target closed/i.test(message);
+}
+
+function indeterminateReceipt(action: string, page: Page, error: unknown): ControlBrowserError {
+  const retryAction: ControlBrowserRetryAction = isPageClosedOrUnavailable(page, error) ? 'tabs' : 'snapshot';
+  return new ControlBrowserError(
+    `ACTION_RECEIPT_INDETERMINATE: ${action} 已派发，但页面仍在导航或状态读取失败，请先用 ${retryAction} 检查页面结果，切勿重复提交。`,
+    {
+      code: 'ACTION_RECEIPT_INDETERMINATE',
+      actionDispatched: true,
+      doNotReplay: true,
+      retryAction,
+      cause: error,
+    },
+  );
+}
+
 function fillText(text: unknown, points: unknown): string {
   if (points === undefined) {
-    if (typeof text !== 'string' || text.includes('\0')) throw new Error('fill 需要有效文本，精确输入可使用 codePoints。');
+    if (typeof text !== 'string' || text.includes('\0')) throw invalidInput('fill 需要有效文本，精确输入可使用 codePoints。');
     return text;
   }
   if (text !== undefined || !Array.isArray(points) || !points.length) {
-    throw new Error('精确输入需要非空 codePoints 数组，请省略 text。');
+    throw invalidInput('精确输入需要非空 codePoints 数组，请省略 text。');
   }
   return points.map(point => {
-    if (typeof point !== 'string' || !/^U\+[0-9a-f]{4,6}$/i.test(point)) throw new Error('请按 U+XXXX 格式提供码点。');
+    if (typeof point !== 'string' || !/^U\+[0-9a-f]{4,6}$/i.test(point)) throw invalidInput('请按 U+XXXX 格式提供码点。');
     const value = Number.parseInt(point.slice(2), 16);
-    if (!value || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) throw new Error('无效或不可输入的 Unicode 码点。');
+    if (!value || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) throw invalidInput('无效或不可输入的 Unicode 码点。');
     return String.fromCodePoint(value);
   }).join('');
 }
@@ -93,7 +166,7 @@ function fillText(text: unknown, points: unknown): string {
 function pageUrl(value: unknown) {
   const url = typeof value === 'string' ? URL.parse(value) : null;
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    throw new Error('请提供不含登录凭据的 HTTP 或 HTTPS 地址。');
+    throw invalidInput('请提供不含登录凭据的 HTTP 或 HTTPS 地址。');
   }
   return url.href;
 }
@@ -143,9 +216,12 @@ export class ControlBrowser {
     await this.close();
     const executablePath = findControlBrowser();
     if (!executablePath) {
-      throw new Error(process.env.OSMAT_CONTROL_BROWSER?.trim()
+      throw new ControlBrowserError(process.env.OSMAT_CONTROL_BROWSER?.trim()
         ? 'BROWSER_MISSING: OSMAT_CONTROL_BROWSER 必须指向可用的浏览器 exe 绝对路径。'
-        : 'BROWSER_MISSING: 请安装 Chrome 或 Edge，或设置 OSMAT_CONTROL_BROWSER。');
+        : 'BROWSER_MISSING: 请安装 Chrome 或 Edge，或设置 OSMAT_CONTROL_BROWSER。', {
+        code: 'BROWSER_MISSING',
+        retryAction: 'control_status',
+      });
     }
     const { chromium } = await import('playwright-core');
     const dir = await newProfile();
@@ -184,10 +260,12 @@ export class ControlBrowser {
       }
       return { ok: true, state: 'ready' };
     } catch (error) {
-      const missing = error instanceof Error && error.message.startsWith('BROWSER_MISSING');
+      const missing = error instanceof ControlBrowserError
+        ? error.code === 'BROWSER_MISSING'
+        : error instanceof Error && error.message.startsWith('BROWSER_MISSING');
       return {
         ok: false, state: missing ? 'missing' : 'unavailable',
-        error: missing ? error.message : 'BROWSER_UNAVAILABLE: 隔离浏览器启动或读取失败，请重新检测。',
+        error: missing ? (error as Error).message : 'BROWSER_UNAVAILABLE: 隔离浏览器启动或读取失败，请重新检测。',
       };
     } finally {
       if (owner !== this) await owner.close();
@@ -206,14 +284,37 @@ export class ControlBrowser {
     }
   }
 
+  private rethrowSessionError(page: Page, error: unknown): never {
+    if (!this.context?.browser()?.isConnected()) {
+      throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+        code: 'BROWSER_DISCONNECTED',
+        retryAction: 'control_status',
+        cause: error,
+      });
+    }
+    if (isPageClosedOrUnavailable(page, error)) {
+      throw new ControlBrowserError('TAB_UNAVAILABLE: 请用 tabs 重新获取标签页。', {
+        code: 'TAB_UNAVAILABLE',
+        retryAction: 'tabs',
+        cause: error,
+      });
+    }
+    throw error;
+  }
+
   async run(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const { action, ref, text } = input;
-    if (input.codePoints !== undefined && action !== 'fill') throw new Error('codePoints 仅适用于 fill。');
+    if (input.codePoints !== undefined && action !== 'fill') throw invalidInput('codePoints 仅适用于 fill。');
     const value = action === 'fill' ? fillText(text, input.codePoints) : undefined;
     let exactMatch: boolean | undefined;
     const url = action === 'open' || action === 'navigate' ? pageUrl(input.url) : undefined;
     if (action === 'tabs' || action === 'open') await this.connect();
-    if (!this.context?.browser()?.isConnected()) throw new Error('BROWSER_DISCONNECTED: 请用 open 重新连接。');
+    if (!this.context?.browser()?.isConnected()) {
+      throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+        code: 'BROWSER_DISCONNECTED',
+        retryAction: 'control_status',
+      });
+    }
     if (action === 'tabs') {
       const tabs = await Promise.all(Array.from(this.tabs, async ([tabId, page]) =>
         ({ tabId, title: await page.title(), url: page.url() })));
@@ -227,64 +328,108 @@ export class ControlBrowser {
       tabId = Array.from(this.tabs).find(([, item]) => item === page)?.[0];
     }
     const page = typeof tabId === 'number' && this.tabs.get(tabId);
-    if (!page || page.isClosed()) throw new Error('TAB_UNAVAILABLE: 请用 tabs 重新获取标签页。');
+    if (!page || page.isClosed()) {
+      throw new ControlBrowserError('TAB_UNAVAILABLE: 请用 tabs 重新获取标签页。', {
+        code: 'TAB_UNAVAILABLE',
+        retryAction: 'tabs',
+      });
+    }
     if (action === 'close') {
       await page.close();
       if (!this.tabs.size) await this.close();
       return { ok: true, tabId };
     }
     if (ref !== undefined && input.snapshotId !== undefined && input.snapshotId !== this.snapshots.get(page)?.id) {
-      throw new Error('STALE_SNAPSHOT: 请重新获取快照和元素引用。');
+      throw new ControlBrowserError('STALE_SNAPSHOT: 请重新获取快照和元素引用。', {
+        code: 'STALE_SNAPSHOT',
+        retryAction: 'snapshot',
+      });
     }
     if (action !== 'snapshot' && action !== 'screenshot') this.snapshots.delete(page);
+    let actionDispatched = false;
     if (url) {
       await page.goto(url, { waitUntil: 'domcontentloaded' });
     } else if (action === 'scroll' && ref === undefined) {
       if (typeof input.deltaY !== 'number' || !Number.isSafeInteger(input.deltaY) || !input.deltaY) {
-        throw new Error('scroll 需要 ref 或非零整数 deltaY。');
+        throw invalidInput('scroll 需要 ref 或非零整数 deltaY。');
       }
       await page.evaluate(delta => window.scrollBy({ top: delta, behavior: 'instant' }), input.deltaY);
     } else if (action === 'click' || action === 'fill' || action === 'press' || action === 'scroll') {
-      if (typeof ref !== 'string' || !/^(f\d+)?e\d+$/.test(ref)) throw new Error('请提供最近一次快照中的 ref。');
+      if (typeof ref !== 'string' || !/^(f\d+)?e\d+$/.test(ref)) throw invalidInput('请提供最近一次快照中的 ref。');
+      if (action === 'press' && (typeof text !== 'string' || !text)) throw invalidInput('请提供按键名称 text。');
       const target = page.getByRef(ref);
-      if (action === 'scroll') await target.scrollIntoViewIfNeeded();
-      else if (action === 'click') await target.click();
-      else if (value !== undefined) {
-        await target.fill(value);
-        if (input.codePoints !== undefined) {
-          const actual = await target.evaluate(element => 'value' in element ? element.value : element.textContent);
-          exactMatch = actual === value;
+      try {
+        if (action === 'scroll') await target.scrollIntoViewIfNeeded();
+        else if (action === 'click') {
+          await target.click();
+          actionDispatched = true;
+        } else if (value !== undefined) {
+          await target.fill(value);
+          actionDispatched = true;
+          if (input.codePoints !== undefined) {
+            const actual = await target.evaluate(element => 'value' in element ? element.value : element.textContent);
+            exactMatch = actual === value;
+          }
+        } else {
+          await target.press(text as string);
+          actionDispatched = true;
         }
-      } else if (typeof text === 'string' && text) await target.press(text);
-      else throw new Error('请提供按键名称 text。');
+      } catch (error) {
+        if (error instanceof ControlBrowserError) throw error;
+        if (actionDispatched || hasPostDispatchSignal(error, action)) {
+          throw indeterminateReceipt(action, page, error);
+        }
+        if (isTimeoutError(error)) {
+          throw new ControlBrowserError(`ACTION_TIMEOUT: ${action} 在派发前超时，请重新获取快照后重试。`, {
+            code: 'ACTION_TIMEOUT',
+            actionDispatched: false,
+            doNotReplay: false,
+            retryAction: 'snapshot',
+            cause: error,
+          });
+        }
+        this.rethrowSessionError(page, error);
+      }
     } else if (action === 'screenshot') {
       const image = await page.screenshot({ type: 'png' });
       return { ok: true, tabId, screenshotPngBase64: image.toString('base64') };
     } else if (action !== 'snapshot') {
-      throw new Error('未知的浏览器操作。');
+      throw invalidInput('未知的浏览器操作。');
     }
     if (page.isClosed()) return { ok: true, tabId, closed: true };
     const offset = action === 'snapshot' && input.offset !== undefined ? input.offset : 0;
-    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid snapshot offset.');
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw invalidInput('Invalid snapshot offset.');
     let record = this.snapshots.get(page);
-    if (!offset) {
-      record = { id: this.nextSnapshotId++, text: await page.ariaSnapshot({ mode: 'ai' }) };
-      this.snapshots.set(page, record);
-    } else if (!record || input.snapshotId !== record.id || offset >= record.text.length) {
-      throw new Error('STALE_SNAPSHOT: 请省略 offset 和 snapshotId 获取新快照。');
+    try {
+      if (!offset) {
+        record = { id: this.nextSnapshotId++, text: await page.ariaSnapshot({ mode: 'ai' }) };
+        this.snapshots.set(page, record);
+      } else if (!record || input.snapshotId !== record.id || offset >= record.text.length) {
+        throw new ControlBrowserError('STALE_SNAPSHOT: 请省略 offset 和 snapshotId 获取新快照。', {
+          code: 'STALE_SNAPSHOT',
+          retryAction: 'snapshot',
+        });
+      }
+      const total = record.text.length;
+      let end = Math.min(offset + 8_000, total);
+      if (end < total) {
+        const line = record.text.lastIndexOf('\n', end - 1);
+        if (line >= offset + 4_000) end = line + 1;
+        else if (/[\uD800-\uDBFF]/.test(record.text[end - 1]!)) end--;
+      }
+      const scrollY = action === 'scroll' ? await page.evaluate(() => window.scrollY) : undefined;
+      const title = await page.title();
+      return {
+        ok: true, tabId, title, url: page.url(), scrollY, exactMatch,
+        snapshotId: record.id, offset, total, nextOffset: end < total ? end : null,
+        snapshot: record.text.slice(offset, end),
+      };
+    } catch (error) {
+      if (error instanceof ControlBrowserError) throw error;
+      if (actionDispatched) {
+        throw indeterminateReceipt(String(action), page, error);
+      }
+      this.rethrowSessionError(page, error);
     }
-    const total = record.text.length;
-    let end = Math.min(offset + 8_000, total);
-    if (end < total) {
-      const line = record.text.lastIndexOf('\n', end - 1);
-      if (line >= offset + 4_000) end = line + 1;
-      else if (/[\uD800-\uDBFF]/.test(record.text[end - 1]!)) end--;
-    }
-    const scrollY = action === 'scroll' ? await page.evaluate(() => window.scrollY) : undefined;
-    return {
-      ok: true, tabId, title: await page.title(), url: page.url(), scrollY, exactMatch,
-      snapshotId: record.id, offset, total, nextOffset: end < total ? end : null,
-      snapshot: record.text.slice(offset, end),
-    };
   }
 }
