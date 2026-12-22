@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复本地 SQLite 会话检索（`ProductSqliteEngine` / `ProductStore` / `GET /v1/sessions/search`）：保留 `unicode61` 轻量 FTS5 索引，改为关联 `session_entries` 与 `sessions` 原始文本按命中词居中截取干净摘要（消除中文插空格与长工具输出截断错位）；使用独立自增序列表 `session_title_fts_seq` 与 `UNIQUE(fts_rowid)` 分配无碰撞负向标题 rowid 并复用既有映射（兼容现有 `user_version = 5` 数据库）；补全 `ESCAPE '\'` 转义并将 `LIKE` 回退扩展至 `session_entries` 历史轮次以支持 Emoji 与字面 `%`/`_` 检索；为 `GET /v1/sessions/search` 与存储层补齐 `offset` 分页参数及 `offset`/`limit` 返回字段。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

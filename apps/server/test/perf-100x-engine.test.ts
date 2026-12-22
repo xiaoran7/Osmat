@@ -458,4 +458,199 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
     });
     expect(overRes.checkpoints).toHaveLength(0);
   });
+
+  it('returns clean unspaced Chinese snippets, centered tool excerpts, earlier-entry emoji hits, escaped LIKE wildcards, collision-free title rowids, and offset pagination', () => {
+    const dataDir = makeTempDir('osmat-search-regression-');
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    try {
+      // 1. Chinese clean snippet + long tool output centered excerpt + emoji in earlier entry + literal % and _
+      engine.scheduleCreateSession({
+        sessionId: 'sess_search_zh',
+        title: '数据库全文检索排查',
+        pinned: true,
+        archived: false,
+        workspaceLabel: 'ws',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        executionPlane: 'cloud-hub',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:05:00.000Z',
+        todos: [],
+        entries: [
+          {
+            id: 'e_early_emoji',
+            parentId: null,
+            timestamp: '2026-12-10T00:00:01.000Z',
+            kind: 'user',
+            harnessMode: 'pi-sovereign',
+            content: '早期轮次包含火箭 🚀 以及 100% 校验与 snake_case 标记',
+          },
+          {
+            id: 'e_long_tool_out',
+            parentId: 'e_early_emoji',
+            timestamp: '2026-12-10T00:01:00.000Z',
+            kind: 'tool_result',
+            harnessMode: 'pi-sovereign',
+            content: `${'A'.repeat(240)}核心错误定位中文短语${'B'.repeat(240)}`,
+          },
+          {
+            id: 'e_latest_plain',
+            parentId: 'e_long_tool_out',
+            timestamp: '2026-12-10T00:02:00.000Z',
+            kind: 'assistant',
+            harnessMode: 'pi-sovereign',
+            content: '已完成排查并记录普通结论',
+          },
+        ],
+      });
+
+      // Unrelated session whose JSON metadata contains underscores (e.g., e_unrelated_1, tool_result) but content has none
+      engine.scheduleCreateSession({
+        sessionId: 'sess_unrelated_plain',
+        title: 'Plain English Session',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'ws',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        executionPlane: 'cloud-hub',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:04:00.000Z',
+        todos: [],
+        entries: [
+          {
+            id: 'e_unrelated_1',
+            parentId: null,
+            timestamp: '2026-12-10T00:00:02.000Z',
+            kind: 'tool_result',
+            harnessMode: 'pi-sovereign',
+            content: 'Ordinary status output without symbols',
+          },
+        ],
+      });
+
+      // 2. Colliding 32-bit title hashes: 'sess_Aa' and 'sess_BB' share identical 31-multiplier 32-bit hash
+      engine.scheduleCreateSession({
+        sessionId: 'sess_Aa',
+        title: '碰撞标题甲唯一词',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'ws',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        executionPlane: 'cloud-hub',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:03:00.000Z',
+        todos: [],
+        entries: [],
+      });
+      engine.scheduleCreateSession({
+        sessionId: 'sess_BB',
+        title: '碰撞标题乙唯一词',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'ws',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        executionPlane: 'cloud-hub',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:02:00.000Z',
+        todos: [],
+        entries: [],
+      });
+      engine.flushSync();
+
+      // Clean unspaced Chinese snippet centered around match in long tool output
+      const longHits = engine.searchSessions('核心错误定位中文短语', 10);
+      expect(longHits).toHaveLength(1);
+      expect(longHits[0]!.sessionId).toBe('sess_search_zh');
+      expect(longHits[0]!.entryId).toBe('e_long_tool_out');
+      expect(longHits[0]!.snippet).toContain('核心错误定位中文短语');
+      expect(longHits[0]!.snippet).not.toContain('核 心');
+      expect(longHits[0]!.snippet.length).toBeLessThanOrEqual(180);
+
+      // Clean unspaced Chinese title snippet
+      const titleHits = engine.searchSessions('碰撞标题甲唯一词', 10);
+      expect(titleHits).toHaveLength(1);
+      expect(titleHits[0]!.sessionId).toBe('sess_Aa');
+      expect(titleHits[0]!.snippet).toBe('碰撞标题甲唯一词');
+
+      // Both colliding-hash title rows remain intact in session_fts with distinct negative rowids
+      const internalDb = (engine as unknown as {
+        db: { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>>; get: (...args: unknown[]) => Record<string, unknown> | undefined } };
+      }).db;
+      const titleMapRows = internalDb.prepare(`SELECT session_id, fts_rowid FROM session_title_fts_map WHERE session_id IN ('sess_Aa', 'sess_BB') ORDER BY session_id ASC`).all();
+      expect(titleMapRows).toHaveLength(2);
+      const rowIdAa = Number(titleMapRows[0]!.fts_rowid);
+      const rowIdBb = Number(titleMapRows[1]!.fts_rowid);
+      expect(rowIdAa).toBeLessThan(0);
+      expect(rowIdBb).toBeLessThan(0);
+      expect(rowIdAa).not.toBe(rowIdBb);
+      const ftsTitles = internalDb.prepare(`SELECT session_id FROM session_fts WHERE entry_id = '__title__' AND session_id IN ('sess_Aa', 'sess_BB')`).all();
+      expect(ftsTitles).toHaveLength(2);
+
+      // Updating a session title reuses its mapped fts_rowid without allocating a new one
+      const metaAa = engine.getSessionMeta('sess_Aa')!;
+      engine.scheduleUpdateSessionMeta({ ...metaAa, title: '碰撞标题甲更新后', updatedAt: '2026-12-10T00:06:00.000Z' });
+      engine.flushSync();
+      const updatedMapAa = internalDb.prepare(`SELECT fts_rowid FROM session_title_fts_map WHERE session_id = 'sess_Aa'`).get();
+      expect(Number(updatedMapAa?.fts_rowid)).toBe(rowIdAa);
+      expect(engine.searchSessions('碰撞标题甲更新后', 10)[0]?.sessionId).toBe('sess_Aa');
+
+      // Emoji in earlier entry (not in last_preview)
+      const emojiHits = engine.searchSessions('🚀', 10);
+      expect(emojiHits).toHaveLength(1);
+      expect(emojiHits[0]!.sessionId).toBe('sess_search_zh');
+      expect(emojiHits[0]!.entryId).toBe('e_early_emoji');
+      expect(emojiHits[0]!.snippet).toContain('🚀');
+
+      // Literal % and _ must NOT act as SQL wildcards or match JSON metadata keys
+      const pctHits = engine.searchSessions('%', 10);
+      expect(pctHits.map((h) => h.sessionId)).toEqual(['sess_search_zh']);
+      const underscoreHits = engine.searchSessions('_', 10);
+      expect(underscoreHits.map((h) => h.sessionId)).toEqual(['sess_search_zh']);
+      expect(engine.searchSessions('100%', 10).map((h) => h.sessionId)).toEqual(['sess_search_zh']);
+
+      // Offset pagination in SQLite engine
+      for (let i = 0; i < 5; i += 1) {
+        engine.scheduleCreateSession({
+          sessionId: `sess_pg_${i}`,
+          title: `分页检索目标 ${i}`,
+          pinned: false,
+          archived: false,
+          workspaceLabel: 'ws',
+          modelId: 'anthropic/claude-opus-4-6',
+          harnessMode: 'pi-sovereign',
+          executionPlane: 'cloud-hub',
+          createdAt: `2026-12-11T00:00:0${i}.000Z`,
+          updatedAt: `2026-12-11T00:00:0${i}.000Z`,
+          todos: [],
+          entries: [],
+        });
+      }
+      engine.flushSync();
+      const page1 = engine.searchSessions('分页检索目标', 2, 0);
+      const page2 = engine.searchSessions('分页检索目标', 2, 2);
+      const page3 = engine.searchSessions('分页检索目标', 2, 4);
+      expect(page1.map((h) => h.sessionId)).toEqual(['sess_pg_4', 'sess_pg_3']);
+      expect(page2.map((h) => h.sessionId)).toEqual(['sess_pg_2', 'sess_pg_1']);
+      expect(page3.map((h) => h.sessionId)).toEqual(['sess_pg_0']);
+    } finally {
+      engine.close();
+    }
+
+    // In-memory ProductStore (no dataDir) also supports offset pagination & centered snippets
+    const memStore = new ProductStore({});
+    for (let i = 0; i < 3; i += 1) {
+      memStore.createSession({
+        sessionId: `mem_pg_${i}`,
+        title: `内存分页主题 ${i}`,
+      });
+    }
+    const memP1 = memStore.searchSessions('内存分页主题', 2, 0);
+    const memP2 = memStore.searchSessions('内存分页主题', 2, 2);
+    expect(memP1).toHaveLength(2);
+    expect(memP2).toHaveLength(1);
+    expect(new Set([...memP1, ...memP2].map((h) => h.sessionId)).size).toBe(3);
+  });
 });

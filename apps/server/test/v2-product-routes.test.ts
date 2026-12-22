@@ -581,4 +581,78 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     expect(rbRes.status).toBe(200);
     expect(readFileSync(join(customWs, 'app.ts'), 'utf8')).toBe('export const v = 1;\n');
   });
+
+  it('supports GET /v1/sessions/search offset pagination, clean Chinese snippets, earlier-entry emoji hits, and literal wildcard escaping', async () => {
+    const dataDir = await makeDir('osmat-v2-search-data-');
+    const workspaceDir = await makeDir('osmat-v2-search-ws-');
+    const srv = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    for (let i = 0; i < 4; i += 1) {
+      const s = srv.productStore.createSession({
+        sessionId: `sess_route_pg_${i}`,
+        title: `接口分页检索会话 ${i}`,
+      });
+      srv.productStore.appendSessionEntriesFast(s.sessionId, [
+        {
+          id: `e_route_${i}_1`,
+          parentId: null,
+          timestamp: `2026-12-12T00:00:0${i}.000Z`,
+          kind: 'user',
+          harnessMode: 'pi-sovereign',
+          content: i === 1 ? '早期包含火箭 🚀 与 50% 折扣说明' : `普通内容 ${i}`,
+        },
+        {
+          id: `e_route_${i}_2`,
+          parentId: `e_route_${i}_1`,
+          timestamp: `2026-12-12T00:01:0${i}.000Z`,
+          kind: 'assistant',
+          harnessMode: 'pi-sovereign',
+          content: '最新普通回复',
+        },
+      ]);
+    }
+    await srv.productStore.flush();
+
+    // Default offset=0 and explicit offset pagination without duplicates
+    const p1 = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('接口分页检索会话')}&limit=2`)).json()) as {
+      ok: boolean; query: string; count: number; offset: number; limit: number; hits: Array<{ sessionId: string; snippet: string }>;
+    };
+    expect(p1.ok).toBe(true);
+    expect(p1.offset).toBe(0);
+    expect(p1.limit).toBe(2);
+    expect(p1.count).toBe(2);
+    expect(p1.hits[0]!.snippet).toContain('接口分页检索会话');
+    expect(p1.hits[0]!.snippet).not.toContain('接 口');
+
+    const p2 = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('接口分页检索会话')}&limit=2&offset=2`)).json()) as {
+      ok: boolean; count: number; offset: number; limit: number; hits: Array<{ sessionId: string }>;
+    };
+    expect(p2.ok).toBe(true);
+    expect(p2.offset).toBe(2);
+    expect(p2.limit).toBe(2);
+    expect(p2.count).toBe(2);
+    expect(new Set([...p1.hits, ...p2.hits].map((h) => h.sessionId)).size).toBe(4);
+
+    // Negative offset clamps to 0
+    const negRes = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('接口分页检索会话')}&limit=2&offset=-5`)).json()) as {
+      offset: number; hits: Array<{ sessionId: string }>;
+    };
+    expect(negRes.offset).toBe(0);
+    expect(negRes.hits.map((h) => h.sessionId)).toEqual(p1.hits.map((h) => h.sessionId));
+
+    // Emoji in earlier entry + literal % escaping
+    const emojiRes = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('🚀')}`)).json()) as {
+      hits: Array<{ sessionId: string; entryId?: string; snippet: string }>;
+    };
+    expect(emojiRes.hits).toHaveLength(1);
+    expect(emojiRes.hits[0]!.sessionId).toBe('sess_route_pg_1');
+    expect(emojiRes.hits[0]!.entryId).toBe('e_route_1_1');
+
+    const pctRes = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('%')}`)).json()) as {
+      hits: Array<{ sessionId: string }>;
+    };
+    expect(pctRes.hits.map((h) => h.sessionId)).toEqual(['sess_route_pg_1']);
+  });
 });

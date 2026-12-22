@@ -34,7 +34,7 @@ import {
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildDefaultProductSettings, buildNewSessionRecord,
   cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown, hydrateSessionExtFromRecord,
-  maskSecretKey, mergeSeedSkills, normalizeProductSettings, sessionToSummaryRow,
+  maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   sliceEntriesUpToBranch, stripCheckpointBlobs, summaryRowToSession, syncSessionExtMapEntry, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
@@ -347,31 +347,12 @@ export class ProductStore {
     };
   }
 
-  /** Sub-millisecond cross-session full-text search via SQLite FTS5 trigram index (with in-memory fallback). */
-  searchSessions(query: string, limit = 20): SessionSearchHit[] {
+  /** Sub-millisecond cross-session full-text search via SQLite FTS5 unicode61 index (with safe LIKE and in-memory fallback). */
+  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
     const clean = query.trim();
     if (!clean) return [];
-    if (this.sqlite) return this.sqlite.searchSessions(clean, limit);
-    const lower = clean.toLowerCase();
-    const hits: SessionSearchHit[] = [];
-    for (const s of this.hotSessions.values()) {
-      if (s.title.toLowerCase().includes(lower)) {
-        hits.push({ sessionId: s.sessionId, title: s.title, updatedAt: s.updatedAt, snippet: s.title });
-      } else {
-        const hitEntry = s.entries.find((e) => (e.content ?? '').toLowerCase().includes(lower));
-        if (hitEntry) {
-          hits.push({
-            sessionId: s.sessionId,
-            title: s.title,
-            updatedAt: s.updatedAt,
-            entryId: hitEntry.id,
-            snippet: (hitEntry.content ?? '').slice(0, 180),
-          });
-        }
-      }
-      if (hits.length >= limit) break;
-    }
-    return hits;
+    if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset);
+    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset);
   }
 
   /** Zero-copy scalar accessor for hot paths that only inspect session workspace/metadata. */

@@ -445,8 +445,10 @@ export async function handleOsmatProductRoute(
     const q = (reqUrl.searchParams.get('q') ?? '').trim();
     const limitRaw = Number.parseInt(reqUrl.searchParams.get('limit') ?? '20', 10);
     const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, limitRaw)) : 20;
-    const hits = productStore.searchSessions(q, limit);
-    sendJson(res, 200, { ok: true, query: q, hits, count: hits.length });
+    const offsetRaw = Number.parseInt(reqUrl.searchParams.get('offset') ?? '0', 10);
+    const offset = Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : 0;
+    const hits = productStore.searchSessions(q, limit, offset);
+    sendJson(res, 200, { ok: true, query: q, hits, count: hits.length, offset, limit });
     return true;
   }
 

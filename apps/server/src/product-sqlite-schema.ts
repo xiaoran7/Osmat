@@ -93,6 +93,90 @@ export function buildFtsMatchQuery(raw: string): string {
   return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
 }
 
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+export function hasFtsStrippedChars(raw: string): boolean {
+  return /[^\p{L}\p{N}\s]/u.test(raw);
+}
+
+export function extractEntryContent(payloadJson: unknown): string {
+  if (typeof payloadJson !== 'string' || !payloadJson) return '';
+  try {
+    const parsed = JSON.parse(payloadJson) as { content?: unknown };
+    return typeof parsed?.content === 'string' ? parsed.content : '';
+  } catch {
+    return '';
+  }
+}
+
+function adjustSurrogateBounds(text: string, start: number, end: number): [number, number] {
+  let s = start;
+  let e = end;
+  if (s > 0 && s < text.length) {
+    const code = text.charCodeAt(s);
+    if (code >= 0xdc00 && code <= 0xdfff) s += 1;
+  }
+  if (e > s && e < text.length) {
+    const code = text.charCodeAt(e - 1);
+    if (code >= 0xd800 && code <= 0xdbff) e -= 1;
+  }
+  return [s, e];
+}
+
+export function extractRawSnippet(rawText: string, query: string, maxLen = 180): string {
+  const cleanText = rawText.replace(/\s+/g, ' ').trim();
+  if (!cleanText || maxLen <= 0) return '';
+  if (cleanText.length <= maxLen) return cleanText;
+
+  const lowerText = cleanText.toLowerCase();
+  const cleanQuery = query.replace(/\s+/g, ' ').trim().toLowerCase();
+  let matchIdx = cleanQuery ? lowerText.indexOf(cleanQuery) : -1;
+  let matchLen = matchIdx >= 0 ? cleanQuery.length : 0;
+
+  if (matchIdx < 0 && cleanQuery) {
+    const terms = cleanQuery.split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const term of terms) {
+      const idx = lowerText.indexOf(term);
+      if (idx >= 0) {
+        matchIdx = idx;
+        matchLen = term.length;
+        break;
+      }
+    }
+  }
+
+  if (matchIdx < 0) {
+    const budget = Math.max(1, maxLen - 1);
+    const [, end] = adjustSurrogateBounds(cleanText, 0, Math.min(cleanText.length, budget));
+    return `${cleanText.slice(0, end)}…`;
+  }
+
+  let start = Math.max(0, matchIdx - Math.floor(Math.max(0, maxLen - matchLen) / 2));
+  let end = Math.min(cleanText.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+
+  const hasPrefix = start > 0;
+  const hasSuffix = end < cleanText.length;
+  const ellipsisCount = (hasPrefix ? 1 : 0) + (hasSuffix ? 1 : 0);
+  if (ellipsisCount > 0 && end - start > maxLen - ellipsisCount) {
+    const trim = end - start - (maxLen - ellipsisCount);
+    const trimLeft = hasPrefix ? Math.ceil(trim / 2) : 0;
+    const trimRight = trim - trimLeft;
+    start = Math.min(matchIdx, start + trimLeft);
+    end = Math.max(matchIdx + Math.min(matchLen, maxLen - ellipsisCount), end - trimRight);
+    if (end - start > maxLen - ellipsisCount) {
+      end = start + (maxLen - ellipsisCount);
+    }
+  }
+
+  const [safeStart, safeEnd] = adjustSurrogateBounds(cleanText, start, end);
+  return `${hasPrefix ? '…' : ''}${cleanText.slice(safeStart, safeEnd)}${hasSuffix ? '…' : ''}`;
+}
+
 export function derivePreview(entries: readonly SessionTreeEntry[]): string {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const e = entries[i]!;
@@ -255,7 +339,11 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
 
   CREATE TABLE IF NOT EXISTS session_title_fts_map (
     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
-    fts_rowid INTEGER NOT NULL
+    fts_rowid INTEGER NOT NULL UNIQUE
+  );
+
+  CREATE TABLE IF NOT EXISTS session_title_fts_seq (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT
   );
 `;
 
@@ -273,6 +361,10 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
   if (userVer >= 5) {
+    db.exec(`CREATE TABLE IF NOT EXISTS session_title_fts_seq (seq INTEGER PRIMARY KEY AUTOINCREMENT);`);
+    try {
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_title_fts_map_rowid ON session_title_fts_map (fts_rowid);`);
+    } catch { /* legacy DBs may contain pre-existing colliding rowids; new allocations still check uniqueness */ }
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
