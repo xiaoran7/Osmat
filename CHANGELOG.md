@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复多工作站本机与云端快照交错时的会话去重、状态覆盖、设备筛选重置与后台切焦点问题：`mergeDiscoveryCandidates` 改用去空白小写 `provider_session_id` 归一化键并补齐 `last_activity_at_ms` 新鲜度守卫，`mergeDedupedRemoteSessions` 按时间戳打破优先级平局且禁止较旧本机空闲记录覆盖较新云端运行态；侧栏提取纯函数 `resolveDeviceFilter`，在 `localRunner` 到达时将 `LOCAL_DEVICE` 平滑迁移至 `localRunner.id` 并在局部快照期间保留所选设备；`useAgentHubStore` 将原生会话交接改为仅在显式导航时触发，消除后台 `fromCache` 切换抢占焦点。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

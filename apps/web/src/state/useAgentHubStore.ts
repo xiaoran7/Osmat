@@ -45,6 +45,7 @@ import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import {
   useAgentHubActions, type ActiveRemoteTarget, type LaunchWorkspaceOptions, type SendRemotePromptOptions,
 } from './useAgentHubActions';
+import { applyExplicitRemoteSelection, resolveLocalRunnerId } from './agentHubNativeHandoff';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -89,17 +90,11 @@ export function useAgentHubStore(params: {
   const [sessions, setSessions] = useState<RemoteSessionInfo[]>(() => sanitizeColdCachedSessions(cached?.cachedAt, cached?.sessions));
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => cached?.cachedAt ?? null);
   const [fromCache, setFromCache] = useState<boolean>(() => Boolean(cached));
-  const [selected, setActiveTarget] = useState<ActiveRemoteTarget | null>(initial.changed ? null : initialTarget);
+  const [activeTarget, setActiveTarget] = useState<ActiveRemoteTarget | null>(initial.changed ? null : initialTarget);
   const nativeIds = useMemo(() => new Set(params.native?.sessions.map(session => session.sessionId)), [params.native?.sessions]);
-  const localId = fromCache ? undefined : runners.find(runner => runner.localDirect)?.id;
-  const nativeId = selected && nativeSessionId(nativeIds, localId, sessions.find(session =>
-    session.runnerId === selected.runnerId && session.hubSessionId === selected.hubSessionId));
-  const activeTarget = nativeId ? null : selected;
-  useEffect(() => {
-    if (!nativeId) return;
-    setActiveTarget(null);
-    params.native?.selectSession(nativeId);
-  }, [nativeId, params.native?.selectSession]);
+  const nativeRef = useRef({ ids: nativeIds, select: params.native?.selectSession });
+  nativeRef.current = { ids: nativeIds, select: params.native?.selectSession };
+  const localId = resolveLocalRunnerId(runners, fromCache);
   const [loadedEvents, setActiveEvents] = useState<RemoteEventEnvelope[]>([]);
   const [loadedCommands, setActiveCommands] = useState<RemoteCommandRecord[]>([]);
   const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticRemotePrompt[]>([]);
@@ -720,7 +715,10 @@ export function useAgentHubStore(params: {
 
   const selectRemoteSession = useCallback((runnerId: string, hubSessionId: string) => {
     navigationEpochRef.current += 1;
-    setActiveTarget((prev) => (prev && prev.runnerId === runnerId && prev.hubSessionId === hubSessionId ? prev : { runnerId, hubSessionId }));
+    applyExplicitRemoteSelection({ runnerId, hubSessionId }, {
+      nativeIds: nativeRef.current.ids, runners: runnersRef.current, sessions: sessionsRef.current,
+      fromCache: fromCacheRef.current, onSelectNative: nativeRef.current.select, setActiveTarget,
+    });
   }, []);
   const warmRemoteSession = useCallback((runnerId: string, hubSessionId: string) => preloader.warm({ runnerId, hubSessionId }), [preloader]);
   const clearRemoteTarget = useCallback(() => {

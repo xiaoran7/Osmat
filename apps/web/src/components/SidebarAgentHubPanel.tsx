@@ -5,7 +5,7 @@ import {
   type AgentHubSidebarItem,
 } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
-import { combineConversations, filterConversations, LOCAL_DEVICE, type Conversation } from '../lib/conversationList';
+import { combineConversations, filterConversations, LOCAL_DEVICE, resolveDeviceFilter, type Conversation } from '../lib/conversationList';
 import { LocalSessionActions, SessionRenameInput } from './LocalSessionActions';
 import { syncMirroredArchives, useArchivedRemoteSessions } from '../state/archivedSessionsStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -91,6 +91,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [agentHub.activeTarget, agentHub.pendingCountForSession, agentHub.sessions, isEn, sortedRunners],
   );
   const localRunner = sortedRunners.find(runner => runner.localDirect);
+  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
+  if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
   const conversations = useMemo(() => combineConversations(store.sessions ?? [], remote.items, localRunner,
     store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn),
   [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn]);
@@ -100,8 +102,17 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   }, [conversations, archiveStore.archivedKeys, store.archiveSession, store.sessionsUnavailable]);
   const hasSeparateLocal = !localRunner && Boolean(store.sessions?.length);
   const deviceCount = sortedRunners.length + Number(hasSeparateLocal);
-  const device = deviceCount > 1 && (sortedRunners.some(runner => runner.id === selectedRunnerId) ||
-    (hasSeparateLocal && selectedRunnerId === LOCAL_DEVICE)) ? selectedRunnerId : 'all';
+  const device = resolveDeviceFilter({
+    selectedRunnerId,
+    runners: sortedRunners,
+    hasSeparateLocal,
+    lastLocalRunnerId: lastLocalRunnerIdRef.current,
+  });
+  useEffect(() => {
+    if (selectedRunnerId === LOCAL_DEVICE && localRunner?.id) {
+      setSelectedRunnerId(localRunner.id);
+    }
+  }, [localRunner?.id, selectedRunnerId]);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const warmTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (warmTimerRef.current !== null) window.clearTimeout(warmTimerRef.current); }, []);
@@ -134,7 +145,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
-    if (deviceCount > 1) {
+    if (deviceCount > 1 || device !== 'all') {
       const anyOnline = agentHub.onlineRunners.length > 0;
       opts.push({
         value: 'all',
@@ -154,8 +165,16 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
         icon: <span className={`remote-status-dot ${r.online ? 'online' : ''}`} />,
       });
     }
+    if (device !== 'all' && !opts.some(opt => opt.value === device)) {
+      opts.push({
+        value: device,
+        label: device === LOCAL_DEVICE ? (isEn ? 'This device' : '本机') : device,
+        badge: device === LOCAL_DEVICE ? undefined : (isEn ? 'Offline' : '离线'),
+        icon: device === LOCAL_DEVICE ? <IconMonitor size={14} /> : <span className="remote-status-dot" />,
+      });
+    }
     return opts;
-  }, [agentHub.onlineRunners.length, isEn, sortedRunners, hasSeparateLocal, deviceCount]);
+  }, [agentHub.onlineRunners.length, device, isEn, sortedRunners, hasSeparateLocal, deviceCount]);
 
   const agentSelectOptions = useMemo<CdsSelectOption[]>(
     () =>
@@ -253,7 +272,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     <div className="ah-sb-panel">
       {/* 1. Full-Width Symmetrical Filter Controls */}
       <div className="ah-sb-controls">
-        {deviceCount > 1 ? (
+        {deviceCount > 1 || device !== 'all' ? (
           <div className="ah-sb-device-bar">
             <div className="ah-sb-device-select">
               <CdsSelect

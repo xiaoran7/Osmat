@@ -16,6 +16,8 @@ import {
   stabilizeTranscriptItems,
 } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
+import { LOCAL_DEVICE, resolveDeviceFilter } from '../src/lib/conversationList';
+import { applyExplicitRemoteSelection } from '../src/state/agentHubNativeHandoff';
 import { remoteWorkState, syncAndroidWork } from '../src/state/useAppNotifications';
 import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 
@@ -497,5 +499,63 @@ describe('UI layout & CSS invariants for Images 1-4', () => {
     expect(earlyReturnIdx).toBeGreaterThan(0);
     const afterEarlyReturn = sidebarSrc.slice(earlyReturnIdx);
     expect(afterEarlyReturn).not.toMatch(/\buse(?:Memo|State|Effect|Callback|Ref)\s*\(/);
+  });
+
+  it('migrates LOCAL_DEVICE filter to localRunner.id on arrival and preserves selected runner across partial snapshots', () => {
+    expect(resolveDeviceFilter({
+      selectedRunnerId: LOCAL_DEVICE,
+      runners: [{ id: 'ws-a', localDirect: false }],
+      hasSeparateLocal: true,
+    })).toBe(LOCAL_DEVICE);
+
+    expect(resolveDeviceFilter({
+      selectedRunnerId: LOCAL_DEVICE,
+      runners: [{ id: 'pc-local', localDirect: true }, { id: 'ws-a', localDirect: false }],
+      hasSeparateLocal: false,
+    })).toBe('pc-local');
+
+    expect(resolveDeviceFilter({
+      selectedRunnerId: 'pc-local',
+      runners: [{ id: 'ws-a', localDirect: false }],
+      hasSeparateLocal: true,
+      lastLocalRunnerId: 'pc-local',
+    })).toBe(LOCAL_DEVICE);
+
+    expect(resolveDeviceFilter({
+      selectedRunnerId: 'ws-a',
+      runners: [{ id: 'pc-local', localDirect: true }],
+      hasSeparateLocal: false,
+      lastLocalRunnerId: 'pc-local',
+    })).toBe('ws-a');
+  });
+
+  it('hands off native sessions only on explicit navigation and never steals focus on background fromCache transitions', () => {
+    const selectedNative: string[] = [];
+    let activeTarget: { runnerId: string; hubSessionId: string } | null = { runnerId: 'pc-local', hubSessionId: 'hub-1' };
+    const runners = [{ id: 'pc-local', localDirect: true }];
+    const sessions = [{ runnerId: 'pc-local', hubSessionId: 'hub-1', providerSessionId: 'osmat_native1', agent: 'osmat' }];
+    const nativeIds = new Set(['native1']);
+
+    // While fromCache is true, explicit navigation stays on the remote target without invoking native selectSession.
+    applyExplicitRemoteSelection({ runnerId: 'pc-local', hubSessionId: 'hub-1' }, {
+      nativeIds, runners, sessions, fromCache: true,
+      onSelectNative: id => selectedNative.push(id),
+      setActiveTarget: updater => { activeTarget = updater(activeTarget); },
+    });
+    expect(selectedNative).toEqual([]);
+    expect(activeTarget).toEqual({ runnerId: 'pc-local', hubSessionId: 'hub-1' });
+
+    // Once live (fromCache === false), explicit navigation hands off cleanly to the native session.
+    applyExplicitRemoteSelection({ runnerId: 'pc-local', hubSessionId: 'hub-1' }, {
+      nativeIds, runners, sessions, fromCache: false,
+      onSelectNative: id => selectedNative.push(id),
+      setActiveTarget: updater => { activeTarget = updater(activeTarget); },
+    });
+    expect(selectedNative).toEqual(['native1']);
+    expect(activeTarget).toBeNull();
+
+    // Verify useAgentHubStore.ts has no reactive effect calling params.native?.selectSession on background sync.
+    const storeSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/state/useAgentHubStore.ts'), 'utf8');
+    expect(storeSrc).not.toContain('params.native?.selectSession(');
   });
 });

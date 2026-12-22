@@ -71,6 +71,27 @@ export function combineConversations(
     (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0));
 }
 
+export function resolveDeviceFilter(params: {
+  selectedRunnerId: string;
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[];
+  hasSeparateLocal: boolean;
+  lastLocalRunnerId?: string;
+}): string {
+  const { selectedRunnerId, runners, hasSeparateLocal, lastLocalRunnerId } = params;
+  if (!selectedRunnerId || selectedRunnerId === 'all') return 'all';
+  const localRunner = runners.find(runner => runner.localDirect);
+  if (selectedRunnerId === LOCAL_DEVICE) {
+    return localRunner?.id ?? LOCAL_DEVICE;
+  }
+  if (runners.some(runner => runner.id === selectedRunnerId)) {
+    return selectedRunnerId;
+  }
+  if (!localRunner && hasSeparateLocal && lastLocalRunnerId && selectedRunnerId === lastLocalRunnerId) {
+    return LOCAL_DEVICE;
+  }
+  return selectedRunnerId;
+}
+
 export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {
   const pool = device === 'all' ? items : items.filter(item => item.runnerId === device);
   const counts = new Map<string, number>();
