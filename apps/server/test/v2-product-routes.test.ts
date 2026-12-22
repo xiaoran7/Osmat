@@ -148,6 +148,16 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     });
     expect(delRes.status).toBe(200);
 
+    const preRestartBoot = await fetch(`${url1}/v1/product/bootstrap`);
+    expect(preRestartBoot.status).toBe(200);
+    const preRestartBootEtag = preRestartBoot.headers.get('etag') ?? '';
+    const preRestartList = await fetch(`${url1}/v1/sessions`);
+    expect(preRestartList.status).toBe(200);
+    const preRestartListEtag = preRestartList.headers.get('etag') ?? '';
+    const preRestartItem = await fetch(`${url1}/v1/sessions/${s1.sessionId}`);
+    expect(preRestartItem.status).toBe(200);
+    const preRestartItemEtag = preRestartItem.headers.get('etag') ?? '';
+
     await srv1.shutdown();
     activeServers.pop();
 
@@ -155,13 +165,25 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     activeServers.push(srv2);
     const { url: url2 } = await srv2.start(0, '127.0.0.1');
 
-    const boot2 = (await (await fetch(`${url2}/v1/product/bootstrap`)).json()) as {
+    const boot2Res = await fetch(`${url2}/v1/product/bootstrap`, { headers: { 'If-None-Match': preRestartBootEtag } });
+    expect(boot2Res.status).toBe(200);
+    const boot2 = (await boot2Res.json()) as {
       sessions: PersistentChatSession[]; settings: { startInstruction: string };
     };
     expect(boot2.settings.startInstruction).toBe('Always verify edits with unit tests.');
     expect(boot2.sessions.map((s) => s.sessionId)).toContain(s1.sessionId);
     expect(boot2.sessions.map((s) => s.sessionId)).toContain(branched.sessionId);
     expect(boot2.sessions.map((s) => s.sessionId)).not.toContain(s2.sessionId);
+
+    const list2Res = await fetch(`${url2}/v1/sessions`, { headers: { 'If-None-Match': preRestartListEtag } });
+    expect(list2Res.status).toBe(200);
+    const list2 = (await list2Res.json()) as { sessions: PersistentChatSession[] };
+    expect(list2.sessions.map((s) => s.sessionId)).toContain(s1.sessionId);
+
+    const item2Res = await fetch(`${url2}/v1/sessions/${s1.sessionId}`, { headers: { 'If-None-Match': preRestartItemEtag } });
+    expect(item2Res.status).toBe(200);
+    const item2 = (await item2Res.json()) as { session: PersistentChatSession };
+    expect(item2.session.sessionId).toBe(s1.sessionId);
   });
 
   it('saves a manual checkpoint without selecting a model or probing the provider', async () => {

@@ -17,7 +17,6 @@ import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { JsonResponseCache } from './http-perf.js';
-const SESSION_ETAG_BOOT = randomBytes(4).toString('hex');
 import { SERVER_VERSION } from './index.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
@@ -58,15 +57,23 @@ export interface OsmatProductRouteOptions {
   onShutdownRequested?: () => void;
 }
 
+interface ProductResponseCacheEntry {
+  cache: JsonResponseCache;
+  bootNonce: string;
+}
+
 const parseBoolParam = (val: string | null): boolean => val === '1' || val?.toLowerCase() === 'true';
-const productResponseCaches = new WeakMap<ProductStore, JsonResponseCache>();
-function getProductResponseCache(store: ProductStore): JsonResponseCache {
-  let cache = productResponseCaches.get(store);
-  if (!cache) {
-    cache = new JsonResponseCache(48);
-    productResponseCaches.set(store, cache);
+const productResponseCaches = new WeakMap<ProductStore, ProductResponseCacheEntry>();
+function getProductResponseCache(store: ProductStore): ProductResponseCacheEntry {
+  let entry = productResponseCaches.get(store);
+  if (!entry) {
+    entry = {
+      cache: new JsonResponseCache(48),
+      bootNonce: randomBytes(4).toString('hex'),
+    };
+    productResponseCaches.set(store, entry);
   }
-  return cache;
+  return entry;
 }
 
 export function resolveStrictRegisteredWorkspace(rawPath: string, options: OsmatProductRouteOptions): string | null {
@@ -123,9 +130,10 @@ export async function handleOsmatProductRoute(
       .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
       .digest('hex')
       .slice(0, 16);
-    const etag = `W/"b-${productStore.getRevision()}-${store.getRevision()}-${summaryMode ? 1 : 0}-${includeArchived ? 1 : 0}-${fastMode ? 1 : 0}-${discovery.connected ? 1 : 0}-${discovery.discoveredCount}-${hostCapabilities.gitDirtyCount ?? 0}-${hostCapabilities.adbDevicesCount ?? 0}-${hostCapabilities.desktopDriverAvailable ? 1 : 0}-${dynHash}"`;
+    const { cache, bootNonce } = getProductResponseCache(productStore);
+    const etag = `W/"b-${bootNonce}-${productStore.getRevision()}-${store.getRevision()}-${summaryMode ? 1 : 0}-${includeArchived ? 1 : 0}-${fastMode ? 1 : 0}-${discovery.connected ? 1 : 0}-${discovery.discoveredCount}-${hostCapabilities.gitDirtyCount ?? 0}-${hostCapabilities.adbDevicesCount ?? 0}-${hostCapabilities.desktopDriverAvailable ? 1 : 0}-${dynHash}"`;
     const cacheKey = `bootstrap:${productStore.dataDir ?? 'mem'}:${includeArchived ? 1 : 0}:${summaryMode ? 1 : 0}:${fastMode ? 1 : 0}`;
-    getProductResponseCache(productStore).send(req, res, cacheKey, etag, () => ({
+    cache.send(req, res, cacheKey, etag, () => ({
       ok: true,
       version: SERVER_VERSION,
       sessions: summaryMode ? productStore.listSessionSummaries(includeArchived) : productStore.listSessions(includeArchived),
@@ -453,9 +461,10 @@ export async function handleOsmatProductRoute(
   if (method === 'GET' && pathname === '/v1/sessions') {
     const includeArchived = parseBoolParam(reqUrl.searchParams.get('includeArchived'));
     const summaryMode = parseBoolParam(reqUrl.searchParams.get('summary'));
-    const etag = `W/"s-${productStore.getRevision()}-${includeArchived ? 1 : 0}-${summaryMode ? 1 : 0}"`;
+    const { cache, bootNonce } = getProductResponseCache(productStore);
+    const etag = `W/"s-${bootNonce}-${productStore.getRevision()}-${includeArchived ? 1 : 0}-${summaryMode ? 1 : 0}"`;
     const cacheKey = `sessions:${productStore.dataDir ?? 'mem'}:${includeArchived ? 1 : 0}:${summaryMode ? 1 : 0}`;
-    getProductResponseCache(productStore).send(req, res, cacheKey, etag, () => ({
+    cache.send(req, res, cacheKey, etag, () => ({
       ok: true,
       sessions: summaryMode ? productStore.listSessionSummaries(includeArchived) : productStore.listSessions(includeArchived),
     }));
@@ -559,8 +568,9 @@ export async function handleOsmatProductRoute(
       }
       const activeBranchOnly = reqUrl.searchParams.get('branch') === 'active';
       const cacheKey = activeBranchOnly ? `sess:${sid}:active` : `sess:${sid}`;
-      const etag = `W/"${activeBranchOnly ? 'sia' : 'si'}-${SESSION_ETAG_BOOT}-${sRev}-${encodeURIComponent(sid)}"`;
-      getProductResponseCache(productStore).send(req, res, cacheKey, etag, () => {
+      const { cache, bootNonce } = getProductResponseCache(productStore);
+      const etag = `W/"${activeBranchOnly ? 'sia' : 'si'}-${bootNonce}-${sRev}-${encodeURIComponent(sid)}"`;
+      cache.send(req, res, cacheKey, etag, () => {
         const session = productStore.getSession(sid)!;
         if (!activeBranchOnly) return { ok: true, session };
         const leaf = session.activeLeafId === undefined ? session.entries.at(-1)?.id ?? null : session.activeLeafId;
@@ -603,7 +613,7 @@ export async function handleOsmatProductRoute(
     if (method === 'DELETE') {
       const deleted = productStore.deleteSession(sid);
       options.sessionCwds.delete(sid);
-      const respCache = getProductResponseCache(productStore);
+      const { cache: respCache } = getProductResponseCache(productStore);
       respCache.delete(`sess:${sid}`);
       respCache.delete(`sess:${sid}:active`);
       if (!deleted) sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });

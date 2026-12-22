@@ -260,6 +260,92 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
     expect(assetCache.getTotalBytes()).toBe(Buffer.byteLength(assetContent, 'utf8'));
   });
 
+  it('scopes ETag boot nonces per ProductStore instance across restarts and isolates per-session ETags', async () => {
+    const dataDir = makeTempDir('osmat-etag-nonce-data-');
+    const wsDir = makeTempDir('osmat-etag-nonce-ws-');
+
+    const srv1 = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    activeServers.push(srv1);
+    await srv1.start(0, '127.0.0.1');
+
+    // Seed two sessions and restart once so session A starts at revision 1 on boot
+    srv1.productStore.createSession({ sessionId: 'sess_etag_a', title: 'Session A v1' });
+    srv1.productStore.createSession({ sessionId: 'sess_etag_b', title: 'Session B v1' });
+    await srv1.productStore.flush();
+    await srv1.shutdown();
+    activeServers.pop();
+
+    const srv2 = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    activeServers.push(srv2);
+    const { url: url2 } = await srv2.start(0, '127.0.0.1');
+
+    const boot1 = await fetch(`${url2}/v1/product/bootstrap?summary=1&fast=1`);
+    expect(boot1.status).toBe(200);
+    const bootEtag1 = boot1.headers.get('etag') ?? '';
+    expect(bootEtag1).toMatch(/^W\/"b-[0-9a-f]{8}-/);
+
+    const list1 = await fetch(`${url2}/v1/sessions?summary=1`);
+    expect(list1.status).toBe(200);
+    const listEtag1 = list1.headers.get('etag') ?? '';
+    expect(listEtag1).toMatch(/^W\/"s-[0-9a-f]{8}-/);
+
+    const itemA1 = await fetch(`${url2}/v1/sessions/sess_etag_a`);
+    expect(itemA1.status).toBe(200);
+    const itemAEtag1 = itemA1.headers.get('etag') ?? '';
+    expect(itemAEtag1).toMatch(/^W\/"si-[0-9a-f]{8}-1-sess_etag_a"$/);
+
+    // Same-instance conditional GETs return 304 Not Modified
+    expect((await fetch(`${url2}/v1/product/bootstrap?summary=1&fast=1`, { headers: { 'If-None-Match': bootEtag1 } })).status).toBe(304);
+    expect((await fetch(`${url2}/v1/sessions?summary=1`, { headers: { 'If-None-Match': listEtag1 } })).status).toBe(304);
+    expect((await fetch(`${url2}/v1/sessions/sess_etag_a`, { headers: { 'If-None-Match': itemAEtag1 } })).status).toBe(304);
+
+    // Cross-session ETag must never leak session A's cache or 304 into session B
+    const itemBWithA = await fetch(`${url2}/v1/sessions/sess_etag_b`, { headers: { 'If-None-Match': itemAEtag1 } });
+    expect(itemBWithA.status).toBe(200);
+    const itemBJson = (await itemBWithA.json()) as { ok: boolean; session: { sessionId: string; title: string } };
+    expect(itemBJson.ok).toBe(true);
+    expect(itemBJson.session.sessionId).toBe('sess_etag_b');
+    expect(itemBJson.session.title).toBe('Session B v1');
+
+    // Mutate persisted data and restart in-process on the same dataDir
+    srv2.productStore.updateSession('sess_etag_a', { title: 'Session A v2' });
+    srv2.productStore.createSession({ sessionId: 'sess_etag_c', title: 'Session C v1' });
+    await srv2.productStore.flush();
+    await srv2.shutdown();
+    activeServers.pop();
+
+    const srv3 = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    activeServers.push(srv3);
+    const { url: url3 } = await srv3.start(0, '127.0.0.1');
+
+    // Old If-None-Match ETags from before restart must return 200 with fresh data and new boot nonces
+    const bootAfter = await fetch(`${url3}/v1/product/bootstrap?summary=1&fast=1`, { headers: { 'If-None-Match': bootEtag1 } });
+    expect(bootAfter.status).toBe(200);
+    const bootEtag2 = bootAfter.headers.get('etag') ?? '';
+    expect(bootEtag2).not.toBe(bootEtag1);
+    const bootAfterJson = (await bootAfter.json()) as { sessions: Array<{ sessionId: string }> };
+    expect(bootAfterJson.sessions.map((s) => s.sessionId)).toContain('sess_etag_c');
+
+    const listAfter = await fetch(`${url3}/v1/sessions?summary=1`, { headers: { 'If-None-Match': listEtag1 } });
+    expect(listAfter.status).toBe(200);
+    const listEtag2 = listAfter.headers.get('etag') ?? '';
+    expect(listEtag2).not.toBe(listEtag1);
+    const listAfterJson = (await listAfter.json()) as { sessions: Array<{ sessionId: string }> };
+    expect(listAfterJson.sessions.map((s) => s.sessionId)).toContain('sess_etag_c');
+
+    const itemAAfter = await fetch(`${url3}/v1/sessions/sess_etag_a`, { headers: { 'If-None-Match': itemAEtag1 } });
+    expect(itemAAfter.status).toBe(200);
+    const itemAEtag2 = itemAAfter.headers.get('etag') ?? '';
+    expect(itemAEtag2).not.toBe(itemAEtag1);
+    const itemAAfterJson = (await itemAAfter.json()) as { session: { title: string } };
+    expect(itemAAfterJson.session.title).toBe('Session A v2');
+
+    // New ETags still hit 304 within the restarted instance
+    expect((await fetch(`${url3}/v1/product/bootstrap?summary=1&fast=1`, { headers: { 'If-None-Match': bootEtag2 } })).status).toBe(304);
+    expect((await fetch(`${url3}/v1/sessions?summary=1`, { headers: { 'If-None-Match': listEtag2 } })).status).toBe(304);
+    expect((await fetch(`${url3}/v1/sessions/sess_etag_a`, { headers: { 'If-None-Match': itemAEtag2 } })).status).toBe(304);
+  });
+
   it('recovers from missing FTS5 (user_version=4) & SQLITE_BUSY, avoids case/separator collisions, and migrates inline checkpoints', async () => {
     const sqliteMod = tryLoadNodeSqlite();
     if (sqliteMod) {
