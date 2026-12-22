@@ -295,4 +295,7 @@ class OsmatAndroidBridge(
 
     @JavascriptInterface
     fun consumePendingDeepLinkSession(): String = activity.consumePendingDeepLinkSession()
+
+    @JavascriptInterface
+    fun retryWorkbenchLoad(): Boolean = activity.retryWorkbenchLoadFromBridge()
 }

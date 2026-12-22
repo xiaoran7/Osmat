@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 Android Edge WebView 恢复增加 120s 静默窗口重置与回环页面 `onPageFinished` 健康重置，避免长时间会话中连续崩溃 4 次后永久锁死；回退页提供受来源校验保护的手动重连按钮；`WEB_ASSET_STAMP` 改为对 `apps/web/dist` 全量排序文件（排除 `wallpapers/osma-desktop.webp`）计算 SHA-256 并在打包构建中拦截 `"missing"` 印记，确保升级 APK 时及时失效旧 Web 缓存。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -370,6 +370,91 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
+    fun `auto recovery resets consecutive budget after quiet window while capping within window`() {
+        val windowMs = WebViewRecoveryHelper.RECOVERY_WINDOW_RESET_MS
+        assertFalse(
+            WebViewRecoveryHelper.shouldAttemptAutoRecovery(
+                nowMs = 10_000L + windowMs - 1L,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            4,
+            WebViewRecoveryHelper.effectiveConsecutiveRecoveries(
+                nowMs = 10_000L + windowMs - 1L,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertTrue(
+            WebViewRecoveryHelper.shouldAttemptAutoRecovery(
+                nowMs = 10_000L + windowMs,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            0,
+            WebViewRecoveryHelper.effectiveConsecutiveRecoveries(
+                nowMs = 10_000L + windowMs,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            1,
+            WebViewRecoveryHelper.nextConsecutiveRecoveries(
+                nowMs = 10_000L + windowMs,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            3,
+            WebViewRecoveryHelper.nextConsecutiveRecoveries(
+                nowMs = 12_600L,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 2,
+            ),
+        )
+    }
+
+    @Test
+    fun `healthy loopback url check only accepts trusted loaded loopback origin`() {
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/index.html?osmat_token=abc", 4391))
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/", 4391))
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:43910/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4392/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/index.html", 0))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("file:///android_asset/web/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1/", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("https://example.com/", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl(null, 4391))
+    }
+
+    @Test
+    fun `fallback html renders retry button and bridge retry guard blocks external origins`() {
+        val html = WebViewRecoveryHelper.buildFallbackHtml("2.10.5")
+        assertTrue(html.contains("Osmat Edge v2.10.5"))
+        assertTrue(html.contains("<button"))
+        assertTrue(html.contains("OsmatAndroidBridge.retryWorkbenchLoad"))
+
+        val escapedHtml = WebViewRecoveryHelper.buildFallbackHtml("1.0<script>")
+        assertFalse(escapedHtml.contains("<script>"))
+        assertTrue(escapedHtml.contains("1.0&lt;script&gt;"))
+
+        assertTrue(WebViewRecoveryHelper.isRetryAllowedOrigin(WebViewRecoveryHelper.FALLBACK_BASE_URL, loadedLoopbackPort = 0))
+        assertTrue(WebViewRecoveryHelper.isRetryAllowedOrigin("file:///android_asset/web/index.html", loadedLoopbackPort = 0))
+        assertTrue(WebViewRecoveryHelper.isRetryAllowedOrigin("http://127.0.0.1:4391/index.html", loadedLoopbackPort = 4391, boundPort = 4391))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin(WebViewRecoveryHelper.FALLBACK_BASE_URL, loadedLoopbackPort = 4391, boundPort = 4391))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin("https://evil.example/", loadedLoopbackPort = 0))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin("http://127.0.0.1:9999/index.html", loadedLoopbackPort = 0, boundPort = 4391))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin(null, loadedLoopbackPort = 0))
+    }
+
+    @Test
     fun `token sync and resume probe scripts safely escape inputs and dispatch resume event`() {
         val syncJs = WebViewRecoveryHelper.buildSyncLoopbackTokenJs("tok_\"quoted\"_123")
         assertTrue(syncJs.contains("window.__osmatSyncLoopbackToken"))
