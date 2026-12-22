@@ -1,9 +1,21 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { useAgentHubActions } from '../src/state/useAgentHubActions';
+import { createTimerBag } from '../src/state/ephemeralStores';
+import { migrateStagedAttachmentsMap, remoteQueuePath } from '../src/state/useRemotePromptQueue';
+import {
+  consumeMigratedDraft,
+  createIdempotencyGuard,
+  migrateSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../src/utils/experienceContinuity';
 
 const id = '01234567-1234-4321-9123-123456789abc';
 const session: RemoteSessionInfo = {
@@ -197,5 +209,122 @@ describe('Codex handoff', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await check;
     expect(writes).toEqual(['release_control']);
+  });
+
+  it('rejects non-holder or releasing_control interrupt and blocks sendOptimisticPrompt during releasing_control', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const captureActions = (activeSession: RemoteSessionInfo) => {
+      let api!: ReturnType<typeof useAgentHubActions>;
+      const Probe = () => {
+        api = useAgentHubActions({
+          runners: [runner],
+          sessionsRef: { current: [activeSession] },
+          navigationEpochRef: { current: 1 },
+          activeSession,
+          activeRunner: runner,
+          canonicalItems: [],
+          optimisticPrompts: [],
+          setOptimisticPrompts: vi.fn(),
+          setSessions: vi.fn(),
+          setActiveTarget: vi.fn(),
+          setControlPhase: vi.fn(),
+          setGlobalApprovals: vi.fn(),
+          setGlobalQuestions: vi.fn(),
+          refreshSnapshot: vi.fn(async () => {}),
+          refreshActiveHistory: vi.fn(async () => {}),
+          idempotencyRef: { current: createIdempotencyGuard() },
+          timersRef: { current: createTimerBag() },
+          onToastRef: { current: vi.fn() },
+        });
+        return null;
+      };
+      renderToStaticMarkup(createElement(Probe));
+      return api;
+    };
+
+    const nonHolder = captureActions({ ...session, controlConnected: false, desktopActive: true, executionState: 'unknown' });
+    await expect(nonHolder.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')).resolves.toBe(false);
+
+    const releasing = captureActions({ ...session, controlConnected: true, executionState: 'releasing_control' });
+    await expect(releasing.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')).resolves.toBe(false);
+    await expect(releasing.sendOptimisticPrompt('Continue from last step', { acquireControl: true })).resolves.toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('migrates drafts and staged attachments on sibling takeover without clobbering existing target drafts', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      location: { hostname: 'localhost', protocol: 'http:', origin: 'http://localhost', port: '', pathname: '/', href: 'http://localhost/' },
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, val: string) => { store.set(key, val); },
+      },
+    });
+    const fromKey = 'ah:pc::hub';
+    const toKey = 'ah:pc::owner';
+    writeSessionDraft(fromKey, 'unsent sibling prompt');
+    expect(migrateSessionDraft(fromKey, toKey)).toBe(true);
+    expect(readSessionDraft(fromKey)).toBe('');
+    expect(readSessionDraft(toKey)).toBe('unsent sibling prompt');
+    expect(consumeMigratedDraft(fromKey)).toBe(true);
+    expect(consumeMigratedDraft(fromKey)).toBe(false);
+
+    // Does not clobber an existing non-empty target draft
+    writeSessionDraft(fromKey, 'older draft');
+    writeSessionDraft(toKey, 'existing owner draft');
+    expect(migrateSessionDraft(fromKey, toKey)).toBe(false);
+    expect(readSessionDraft(toKey)).toBe('existing owner draft');
+    expect(readSessionDraft(fromKey)).toBe('older draft');
+
+    // Moves staged attachments from hubSessionId to ownerId
+    const ep = 'https://gw.example';
+    const fromTarget = { runnerId: 'pc', hubSessionId: 'hub' };
+    const toTarget = { runnerId: 'pc', hubSessionId: 'owner' };
+    const fileA = { name: 'a.txt', media_type: 'text/plain', encoding: 'utf8' as const, data: 'hello' };
+    const fromAttachKey = JSON.stringify([ep, remoteQueuePath(fromTarget)]);
+    const toAttachKey = JSON.stringify([ep, remoteQueuePath(toTarget)]);
+    const migrated = migrateStagedAttachmentsMap({ [fromAttachKey]: [fileA] }, ep, fromTarget, toTarget);
+    expect(migrated[fromAttachKey]).toBeUndefined();
+    expect(migrated[toAttachKey]).toEqual([fileA]);
+
+    // Sibling takeover in changeSessionControl triggers both draft and attachment migration
+    store.clear();
+    writeSessionDraft(fromKey, 'carry across takeover');
+    const migrateAttachments = vi.fn();
+    const data = await snapshot().json();
+    data.runners[0].local_direct = true;
+    data.sessions.unshift({ ...data.sessions[0], binding: { ...binding, hub_session_id: 'owner', execution_state: 'idle' } });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(data)));
+    let api!: ReturnType<typeof useAgentHubActions>;
+    const Probe = () => {
+      api = useAgentHubActions({
+        runners: [{ ...runner, localDirect: true }],
+        sessionsRef: { current: [session] },
+        navigationEpochRef: { current: 1 },
+        activeSession: session,
+        activeRunner: { ...runner, localDirect: true },
+        canonicalItems: [],
+        optimisticPrompts: [],
+        setOptimisticPrompts: vi.fn(),
+        setSessions: vi.fn(),
+        setActiveTarget: vi.fn(),
+        setControlPhase: vi.fn(),
+        setGlobalApprovals: vi.fn(),
+        setGlobalQuestions: vi.fn(),
+        refreshSnapshot: vi.fn(async () => {}),
+        refreshActiveHistory: vi.fn(async () => {}),
+        idempotencyRef: { current: createIdempotencyGuard() },
+        timersRef: { current: createTimerBag() },
+        onToastRef: { current: vi.fn() },
+        migrateAttachments,
+      });
+      return null;
+    };
+    renderToStaticMarkup(createElement(Probe));
+    await expect(api.changeSessionControl('acquire', new AbortController().signal, vi.fn())).resolves.toBe('owner');
+    expect(readSessionDraft(toKey)).toBe('carry across takeover');
+    expect(readSessionDraft(fromKey)).toBe('');
+    expect(migrateAttachments).toHaveBeenCalledWith(fromTarget, toTarget);
   });
 });

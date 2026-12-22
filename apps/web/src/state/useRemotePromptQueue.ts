@@ -32,6 +32,24 @@ export function queueCommand(draft: RemoteDraft) {
 const sameTarget = (left: Target, right: Target) =>
   left.runnerId === right.runnerId && left.hubSessionId === right.hubSessionId;
 
+export function migrateStagedAttachmentsMap(
+  previous: Record<string, Attachments>,
+  endpoint: string,
+  fromTarget: Target,
+  toTarget: Target,
+): Record<string, Attachments> {
+  if (sameTarget(fromTarget, toTarget)) return previous;
+  const fromKey = JSON.stringify([endpoint, remoteQueuePath(fromTarget)]);
+  const staged = previous[fromKey];
+  if (!staged?.length) return previous;
+  const toKey = JSON.stringify([endpoint, remoteQueuePath(toTarget)]);
+  const existing = previous[toKey];
+  const next = { ...previous };
+  delete next[fromKey];
+  next[toKey] = existing?.length ? [...existing, ...staged] : staged;
+  return next;
+}
+
 export function canStartQueuedTurn(session: RemoteSessionInfo, prompts: readonly OptimisticRemotePrompt[] = []) {
   return session.online && !session.currentTurnId && !session.desktopActive &&
     (session.executionState === 'idle' || isTerminalExecutionState(session.executionState)) &&
@@ -71,6 +89,9 @@ export function useRemotePromptQueue(
       return next;
     });
   }, [key]);
+  const migrateAttachments = useCallback((fromTarget: Target, toTarget: Target) => {
+    setFiles(previous => migrateStagedAttachmentsMap(previous, endpoint, fromTarget, toTarget));
+  }, [endpoint]);
   const request = useCallback(async (body: { action: string; id?: string; command?: unknown; turn?: string }) => {
     const write = body.action !== 'list';
     if (!path || scope.writing || (!write && scope.loading)) return false;
@@ -136,7 +157,7 @@ export function useRemotePromptQueue(
   const attachments = files[key] ?? EMPTY_ATTACHMENTS;
   const busy = mutating === key;
   return useMemo(
-    () => ({ items, enqueue, busy, attachments, setAttachments, remove, steer }),
-    [items, enqueue, busy, attachments, setAttachments, remove, steer],
+    () => ({ items, enqueue, busy, attachments, setAttachments, migrateAttachments, remove, steer }),
+    [items, enqueue, busy, attachments, setAttachments, migrateAttachments, remove, steer],
   );
 }

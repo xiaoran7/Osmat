@@ -21,7 +21,7 @@ import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agen
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
-import type { createIdempotencyGuard } from '../utils/experienceContinuity';
+import { migrateSessionDraft, type createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
   remoteUserKey,
@@ -86,6 +86,7 @@ export interface UseAgentHubActionsParams {
   idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
   timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
   onToastRef: MutableRefObject<(message: string) => void>;
+  migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
 }
 
 export function useAgentHubActions(params: UseAgentHubActionsParams) {
@@ -108,6 +109,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     idempotencyRef,
     timersRef,
     onToastRef,
+    migrateAttachments,
   } = params;
 
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
@@ -399,7 +401,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           currentTurnId: confirmed.currentTurnId, bindingStateAtMs: observedAt, desktopActive: false };
       }));
       if (ownerId !== hubSessionId) {
-        // An idle sibling can already own this native thread. Keep unsent messages available for explicit retry.
+        // An idle sibling can already own this native thread. Keep unsent messages, drafts, and attachments.
+        migrateSessionDraft(`ah:${runnerId}::${hubSessionId}`, `ah:${runnerId}::${ownerId}`);
+        migrateAttachments?.({ runnerId, hubSessionId }, { runnerId, hubSessionId: ownerId });
         setOptimisticPrompts(prev => prev.map(item =>
           item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
           item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));
@@ -415,18 +419,21 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     } finally {
       void refreshSnapshot({ silent: true, forceHello: true });
     }
-  }, [activeRunner, activeSession, navigationEpochRef, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions]);
+  }, [activeRunner, activeSession, migrateAttachments, navigationEpochRef, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions]);
 
   const sendSessionCommand = useCallback(
     async (command: Record<string, unknown>, label: string, hostGenOverride?: string) => {
       if (!activeSession) return false;
+      const action = String(command.action ?? '');
+      if (action === 'interrupt' && (!activeSession.controlConnected || activeSession.executionState === 'releasing_control')) {
+        return false;
+      }
       // Always prefer live runner host_generation over potentially stale bound session host_generation
       const hostGen = hostGenOverride || activeRunner?.hostGeneration || activeSession.hostGeneration || '';
       if (!hostGen) {
         onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
         return false;
       }
-      const action = String(command.action ?? '');
       const guardKey = `cmd:${activeSession.runnerId}:${activeSession.hubSessionId}:${action}`;
       if (action !== 'send_prompt' && !idempotencyRef.current.tryAcquire(guardKey)) return false;
 
@@ -467,7 +474,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const acquireControl = !opts.expectedTurnId && opts.acquireControl !== false;
       const text = rawText.trim();
       const hasAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
-      if ((!text && !hasAttachments) || !target) return false;
+      if ((!text && !hasAttachments) || !target || target.executionState === 'releasing_control') return false;
       const runner = runners.find(item => item.id === target.runnerId);
       const hostGen = runner?.hostGeneration || target.hostGeneration || '';
       if (!hostGen) {

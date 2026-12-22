@@ -14,6 +14,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
+import { AgentHubComposer } from '../src/components/AgentHubComposer';
+import { AgentHubMainStage } from '../src/components/AgentHubMainStage';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
@@ -33,6 +35,7 @@ import {
   buildAgentHubSidebarModel,
   buildTakeControlCommand,
   enrichSessionsWithRunners,
+  isRemoteSessionRunning,
   resolveCandidateConnectPlan,
 } from '../src/lib/agenthubSessionTree';
 import {
@@ -690,5 +693,56 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
     expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+  });
+
+  it('gates Stop to controlled non-pending sessions and suppresses Continue chip during releasing_control', () => {
+    const runner = makeRunner();
+    const roSession: RemoteSessionInfo = {
+      runnerId: runner.id, hubSessionId: 'hub_ro', providerSessionId: '019d7000-0000-7000-8000-000000000002',
+      title: 'Desktop active Codex', agent: 'codex', workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+      executionState: 'unknown', desktopActive: true, controlConnected: false, hostGeneration: 'gen-live-2',
+      online: true, currentTurnId: null,
+    };
+    expect(isRemoteSessionRunning(roSession)).toBe(true);
+    const noop = () => {};
+    const noopAsync = async () => {};
+    const renderComposer = (session: RemoteSessionInfo, controlPending = false) =>
+      renderToStaticMarkup(createElement(AgentHubComposer, {
+        session, runnerLabel: 'demo-pc', isMobile: false, isEn: true, isRemoteRunning: true, cmdBusy: false,
+        controlPending, browserOnline: true, promptDraft: '', queuedPrompt: '', attachments: [],
+        setAttachments: noop, onPromptDraftChange: noop, onSubmitPrompt: noopAsync, onInterrupt: noop,
+        onFlushQueuedNow: noop, onEditQueued: noop, onCancelQueued: noop,
+      }));
+    expect(renderComposer(roSession, false)).not.toContain('remote-interrupt-btn');
+    const controlled = { ...roSession, controlConnected: true, executionState: 'running' };
+    expect(renderComposer(controlled, true)).not.toContain('remote-interrupt-btn');
+    expect(renderComposer(controlled, false)).toContain('remote-interrupt-btn');
+
+    const renderStage = (executionState: string) => {
+      const target: RemoteSessionInfo = { ...roSession, desktopActive: false, executionState };
+      const hub = {
+        configured: true, loading: false, error: '', streamState: 'connected', browserOnline: true,
+        gatewayPhase: 'connected', controlPhase: executionState === 'releasing_control' ? 'releasing' : 'readonly',
+        lastSyncedAt: Date.now(), fromCache: false, runners: [runner], onlineRunners: [runner], sessions: [target],
+        activeTarget: { runnerId: target.runnerId, hubSessionId: target.hubSessionId }, activeSession: target,
+        activeRunner: runner, activeItems: [
+          { id: 'u1', kind: 'user', text: 'Check tests', createdAt: 1 },
+          { id: 's1', kind: 'system', text: 'Turn interrupted', createdAt: 2 },
+        ],
+        activeContext: null, activePlanSteps: [], activePendingApprovals: [], activePendingQuestions: [],
+        loadingHistory: false, historyFailed: false, hasPendingOptimisticPrompt: false,
+        queue: { items: [], enqueue: async () => true, busy: false, attachments: [], setAttachments: noop, migrateAttachments: noop, remove: async () => true, steer: async () => true },
+        launchingKey: null, cmdBusy: false, resolvingIds: new Set<string>(), allPendingApprovals: [], allPendingQuestions: [],
+        pendingCountForSession: () => 0, refreshSnapshot: noopAsync, refreshActiveHistory: noopAsync,
+        selectRemoteSession: noop, clearRemoteTarget: noop, launchWorkspaceSession: async () => null,
+        resumeCandidate: async () => null, changeSessionControl: async () => undefined, sendSessionCommand: async () => true,
+        sendOptimisticPrompt: async () => true, retryOptimisticPrompt: async () => true, dismissOptimisticPrompt: noop,
+        resolveApproval: async () => 'confirmed', answerQuestion: async () => true, delegateOsmatToRunner: async () => true,
+      } as unknown as AgentHubGlobalStore;
+      return renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: noop },
+        createElement(AgentHubMainStage, { agentHub: hub, session: target, isMobile: false })));
+    };
+    expect(renderStage('releasing_control')).not.toContain('ah-continue-chip');
+    expect(renderStage('interrupted')).toContain('ah-continue-chip');
   });
 });

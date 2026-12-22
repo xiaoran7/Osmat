@@ -140,6 +140,9 @@ function readDraftMap(): Record<string, string> {
   }
 }
 
+const liveDraftRefs = new Map<string, { current: string }>();
+const migratedDraftKeys = new Set<string>();
+
 export function readSessionDraft(scopeKey: string): string {
   if (!scopeKey) return '';
   const map = readDraftMap();
@@ -148,6 +151,7 @@ export function readSessionDraft(scopeKey: string): string {
 
 export function writeSessionDraft(scopeKey: string, text: string): void {
   if (!scopeKey) return;
+  migratedDraftKeys.delete(scopeKey);
   const map = readDraftMap();
   if (!text) {
     if (!(scopeKey in map)) return;
@@ -164,10 +168,37 @@ export function writeSessionDraft(scopeKey: string, text: string): void {
   safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
 }
 
+export function migrateSessionDraft(fromKey: string, toKey: string): boolean {
+  if (!fromKey || !toKey || fromKey === toKey) return false;
+  const map = readDraftMap();
+  const live = liveDraftRefs.get(fromKey);
+  const source = live?.current || (typeof map[fromKey] === 'string' ? map[fromKey]! : '');
+  if (!source) return false;
+  const target = typeof map[toKey] === 'string' ? map[toKey]! : '';
+  if (target) return false;
+  map[toKey] = source;
+  delete map[fromKey];
+  const keys = Object.keys(map);
+  if (keys.length > MAX_STORED_DRAFTS) {
+    for (const oldKey of keys.slice(0, keys.length - MAX_STORED_DRAFTS)) {
+      delete map[oldKey];
+    }
+  }
+  safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  migratedDraftKeys.add(fromKey);
+  return true;
+}
+
+export function consumeMigratedDraft(scopeKey: string): boolean {
+  return migratedDraftKeys.delete(scopeKey);
+}
+
 export function useDraftPersistence(scopeKey: string, text: string, latest: { current: string }) {
   useEffect(() => {
+    liveDraftRefs.set(scopeKey, latest);
     const flush = () => {
       cancel();
+      if (migratedDraftKeys.has(scopeKey)) return;
       writeSessionDraft(scopeKey, latest.current);
     };
     const onVisibility = () => { if (document.hidden) flush(); };
@@ -179,7 +210,10 @@ export function useDraftPersistence(scopeKey: string, text: string, latest: { cu
     const timer = window.setTimeout(flush, 180);
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', onVisibility);
-    return cancel;
+    return () => {
+      cancel();
+      if (liveDraftRefs.get(scopeKey) === latest) liveDraftRefs.delete(scopeKey);
+    };
   }, [scopeKey, text, latest]);
 }
 

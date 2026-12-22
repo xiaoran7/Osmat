@@ -401,6 +401,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const canSend = Boolean(promptDraft.trim() || attachments.length > 0);
+  const canStop = isRemoteRunning && session.controlConnected && !controlPending;
 
   const openSlashMenu = () => {
     setOpenPopover(null);
@@ -561,7 +562,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
         <ComposerToolbar voice={voice} canSend={canSend && !controlPending}
           sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
-          onStop={isRemoteRunning ? onInterrupt : undefined} stopDisabled={cmdBusy}
+          onStop={canStop ? onInterrupt : undefined} stopDisabled={cmdBusy}
           stopLabel={copy.stopBtn}>
           <button
             ref={plusBtnRef}
@@ -596,7 +597,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         permissionMode={permissionMode}
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
-        onStop={isRemoteRunning && canSend && !cmdBusy ? onInterrupt : undefined}
+        onStop={canStop && canSend && !cmdBusy ? onInterrupt : undefined}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}

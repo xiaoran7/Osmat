@@ -3,6 +3,7 @@ import { LoaderCircle } from 'lucide-react';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { ControlProgress } from '../lib/codexTakeover';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import { migrateSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 
 export function useSessionControl(hub: AgentHubGlobalStore, session: RemoteSessionInfo, visible: boolean | undefined, isEn: boolean) {
@@ -47,7 +48,14 @@ export function useSessionControl(hub: AgentHubGlobalStore, session: RemoteSessi
       setReleased(mode === 'release');
       hub.pushToast?.(mode === 'acquire' ? (isEn ? 'Session control acquired' : '已接管会话')
         : (isEn ? 'Control released' : '已释放控制权'));
-      if (hubId !== session.hubSessionId) hub.selectRemoteSession(session.runnerId, hubId);
+      if (hubId !== session.hubSessionId) {
+        migrateSessionDraft(`ah:${session.runnerId}::${session.hubSessionId}`, `ah:${session.runnerId}::${hubId}`);
+        hub.queue?.migrateAttachments?.(
+          { runnerId: session.runnerId, hubSessionId: session.hubSessionId },
+          { runnerId: session.runnerId, hubSessionId: hubId },
+        );
+        hub.selectRemoteSession(session.runnerId, hubId);
+      }
     } catch (error) {
       if (request.current !== current) return;
       if (current.signal.aborted) {

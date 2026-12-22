@@ -729,10 +729,12 @@ export function useAgentHubStore(params: {
   }, []);
   const pushToast = useCallback((message: string) => { onToastRef.current(message); }, []);
 
+  const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
+    activeSession, optimisticPrompts, pushToast);
   const actions = useAgentHubActions({
     runners, sessionsRef, navigationEpochRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
     setSessions, setActiveTarget, setControlPhase, setGlobalApprovals, setGlobalQuestions,
-    refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef,
+    refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef, migrateAttachments: queue.migrateAttachments,
   });
 
   const onlineRunners = useMemo(() => titledRunners.filter((r) => r.online), [titledRunners]);
@@ -772,8 +774,6 @@ export function useAgentHubStore(params: {
     () => allPendingApprovals.filter(app => app.runnerId === activeTarget?.runnerId && app.hubSessionId === activeTarget.hubSessionId),
     [activeTarget, allPendingApprovals],
   );
-  const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
-    activeSession, optimisticPrompts, pushToast);
   return useMemo<AgentHubGlobalStore>(() => ({
     queue,
     configured, loading, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,

@@ -10,7 +10,7 @@ import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { useSharedDraft } from '../state/useSharedDraft';
-import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
+import { consumeMigratedDraft, readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
 
@@ -74,7 +74,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
 
   const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft);
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
-  useEffect(() => () => writeSessionDraft(sessionScopeKey, draftRef.current), [sessionScopeKey]);
+  useEffect(() => () => {
+    if (consumeMigratedDraft(sessionScopeKey)) return;
+    writeSessionDraft(sessionScopeKey, draftRef.current);
+  }, [sessionScopeKey]);
 
   const handleComposerSubmit = useCallback(
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
@@ -96,8 +99,11 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   );
 
   const handleInterrupt = useCallback(
-    () => void agentHub.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次'),
-    [agentHub],
+    () => {
+      if (!session.controlConnected || controlPending || session.executionState === 'releasing_control') return;
+      void agentHub.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次');
+    },
+    [agentHub, controlPending, session.controlConnected, session.executionState],
   );
   const handleFlushQueuedNow = useCallback(() => {
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);

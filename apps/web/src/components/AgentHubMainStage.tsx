@@ -264,13 +264,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   }, [resolvedRunner?.workspaceLabels, session.workspacePath]);
 
   const canOfferContinue = useMemo(() => {
-    if (isRemoteRunning || cmdBusy || activeItems.length === 0) return false;
+    if (isRemoteRunning || cmdBusy || releasing || control.pending || activeItems.length === 0) return false;
     const last = activeItems.at(-1);
     if (!last) return false;
     if (last.kind === 'system' && /中断|interrupt|abort|cancel|失败|error/i.test(last.text)) return true;
     if (last.kind === 'tool' && last.status === 'failed') return true;
     return /error|interrupt|abort|stopped/i.test(session.executionState);
-  }, [activeItems, cmdBusy, isRemoteRunning, session.executionState]);
+  }, [activeItems, cmdBusy, control.pending, isRemoteRunning, releasing, session.executionState]);
 
   const slimStatusNote = !agentHub.browserOnline
     ? (isEn ? 'Offline' : '离线')
