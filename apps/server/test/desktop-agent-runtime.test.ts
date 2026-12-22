@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WireStreamFn } from '@osmat/protocol';
 import {
   OsmatAcpServer,
@@ -520,5 +520,76 @@ describe('@osmat/server desktop agent runtime parity', () => {
     } finally {
       if (prevShut !== undefined) process.env.OSMAT_HOST_SHUTDOWN_TOKEN = prevShut;
     }
+  });
+
+  it('passes stable session createdAt conversationDate and preserves Tier 1 & Tier 2 blocks across follow-up guard flips on /v1/runs/stream', async () => {
+    const dir = await makeTmp();
+    const seenSystemBlocks: string[][] = [];
+    const srv = createOsmatServer({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir: join(dir, 'data'),
+      workspaceDir: dir,
+      skipAdbProbe: true,
+      streamTurnOverride: async (req) => {
+        seenSystemBlocks.push([...req.systemBlocks]);
+        return {
+          ok: true,
+          protocolUsed: 'anthropic-messages',
+          stopReason: 'end_turn',
+          text: 'ok',
+          thinking: '',
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: req.model.provider,
+          ttftMs: 4,
+          usage: { inputTokens: 12, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    activeServers.push(srv);
+    const { url: base } = await srv.start(0, '127.0.0.1');
+
+    // Pre-create session with a fixed createdAt (2026-12-20T17:00:00.000Z => 2026-12-21 in Asia/Shanghai UTC+08:00)
+    const isoSpy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValueOnce('2026-12-20T17:00:00.000Z');
+    const created = srv.productStore.createSession({
+      sessionId: 'sess_kv_date',
+      title: 'KV Cache Date Test',
+      modelId: 'anthropic/claude-opus-4-6',
+      harnessMode: 'omo-guarded',
+    });
+    isoSpy.mockRestore();
+    expect(created.createdAt).toBe('2026-12-20T17:00:00.000Z');
+
+    const t1 = await fetch(`${base}/v1/runs/stream`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        sessionId: 'sess_kv_date',
+        prompt: 'Inspect the repository files',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'omo-guarded',
+      }),
+    });
+    expect(await t1.text()).toContain('event: run_done');
+
+    const t2 = await fetch(`${base}/v1/runs/stream`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        sessionId: 'sess_kv_date',
+        prompt: 'Fix the checkout payment flow',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'omo-guarded',
+      }),
+    });
+    expect(await t2.text()).toContain('event: run_done');
+
+    expect(seenSystemBlocks).toHaveLength(2);
+    expect(seenSystemBlocks[0]?.[0]).toBe(seenSystemBlocks[1]?.[0]);
+    expect(seenSystemBlocks[0]?.[1]).toBe(seenSystemBlocks[1]?.[1]);
+    expect(seenSystemBlocks[0]?.[2]).toContain('Conversation started: 2026-12-21 (Asia/Shanghai, UTC+08:00)');
+    expect(seenSystemBlocks[1]?.[2]).toContain('Conversation started: 2026-12-21 (Asia/Shanghai, UTC+08:00)');
+    expect(seenSystemBlocks[1]?.[2]).toContain('financial-checkout-fence');
   });
 });

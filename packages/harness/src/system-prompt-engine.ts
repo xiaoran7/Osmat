@@ -143,7 +143,7 @@ function buildModeDisciplineBlock(
   const familyLabel = isClaudeFamily ? 'claude-family' : model.provider || 'general';
   if (decision.resolvedMode !== 'omo-dag') {
     return [
-      `<omo_weak_model_guardrails model="${model.id}" family="${familyLabel}" guards="${decision.enabledGuards.join(',') || 'standard'}">`,
+      `<omo_weak_model_guardrails model="${model.id}" family="${familyLabel}">`,
       '1. Step Decomposition First: For any task with >= 2 steps, call `todo_write` (`pending` -> `in_progress` -> `completed`) BEFORE mutating files.',
       '2. Hard Read-Before-Edit Lock: ALWAYS call `read_file` on an existing file before calling `edit_file`; un-read edits are rejected.',
       decision.hashlineEnabled
@@ -155,7 +155,7 @@ function buildModeDisciplineBlock(
   }
 
   return [
-    `<omo_dag_orchestration model="${model.id}" family="${familyLabel}" guards="${decision.enabledGuards.join(',') || 'dag-standard'}">`,
+    `<omo_dag_orchestration model="${model.id}" family="${familyLabel}">`,
     '- Execute complex work in four explicit phases (`调研 -> 规划 -> 实装 -> 验证`), keeping the live checklist synchronized via `todo_write`.',
     '- Fan out independent `glob_files`, `grep_search`, and `read_file` calls in parallel during `调研` before mutating files in `实装`.',
     decision.hashlineEnabled
@@ -211,18 +211,12 @@ function buildStableLayer(
 
 function buildContextLayer(params: CompileSystemPromptParams): CompiledPromptLayer {
   const workspaceRoot = params.capabilities?.workspaceRoot || '/';
-  const gitParts: string[] = [];
-  if (params.capabilities?.gitBranch) {
-    gitParts.push(`branch=${params.capabilities.gitBranch}`);
-  }
-  if (typeof params.capabilities?.gitDirtyCount === 'number') {
-    gitParts.push(`dirtyFiles=${params.capabilities.gitDirtyCount}`);
-  }
+  const gitBranch = params.capabilities?.gitBranch;
 
   const sections: string[] = [
     '<workspace_context>',
     `workspaceRoot: ${workspaceRoot}`,
-    ...(gitParts.length > 0 ? [`gitSnapshot: ${gitParts.join(', ')}`] : []),
+    ...(gitBranch ? [`gitSnapshot: branch=${gitBranch}`] : []),
     '</workspace_context>',
   ];
 
@@ -254,7 +248,11 @@ function buildCapabilitySnapshotBlock(
   const lines: string[] = [
     `platform=${caps?.platform ?? 'browser'}`,
     `executionPlane=${decision.executionPlane}`,
+    `activeGuards=${decision.enabledGuards.join(',') || 'none'}`,
   ];
+  if (typeof caps?.gitDirtyCount === 'number') {
+    lines.push(`gitDirtyFiles=${caps.gitDirtyCount}`);
+  }
   if (caps?.shizuku) {
     const s = caps.shizuku;
     lines.push(
@@ -413,12 +411,13 @@ export function compileThreeTierSystemPrompt(
 // Memory, skills and transient device/git state stay frozen until a checkpoint or explicit refresh.
 export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
   const { model, decision, capabilities } = params;
+  const includeCodemodeApi = decision.resolvedMode !== 'pi-sovereign' && Boolean(params.activeToolNames?.includes('codemode'));
   const configurationHash = computeDeterministicPrefixHash(JSON.stringify([
     model.id, model.provider, decision.resolvedMode, decision.executionPlane, params.strengthProfile ?? 'auto',
     decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
     capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
-    params.activeToolNames ?? decision.activeTools, params.conversationDate,
+    includeCodemodeApi, params.conversationDate,
   ]));
   const cached = cache.get(sessionId);
   if (cached?.configurationHash === configurationHash) return { prompt: cached, fromCache: true };

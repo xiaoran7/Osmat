@@ -17,7 +17,7 @@ import type {
 } from '@osmat/protocol';
 import {
   analyzeTaskPrompt, buildHarnessToolSchemas, compileThreeTierSystemPrompt,
-  parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
+  formatShanghaiDate, parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
 import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
@@ -702,6 +702,7 @@ export async function handleProductRuntimeRoute(
         priorEntries: session.entries, initialTodos: session.todos,
         promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: productStore.skillsRegistry,
         startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
+        conversationDate: formatShanghaiDate(session.createdAt && !Number.isNaN(Date.parse(session.createdAt)) ? new Date(session.createdAt) : new Date()),
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {
           if (isRunStillAuthoritative()) {

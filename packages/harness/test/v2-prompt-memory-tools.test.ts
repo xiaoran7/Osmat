@@ -280,6 +280,166 @@ describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', ()
     expect(requests[0]?.systemBlocks[1]).toBe(requests[2]?.systemBlocks[1]);
     expect(res.compiledPrompt?.cachePrefixPreserved).toBe(true);
   });
+
+  it('Scenario A: preserves Tier 1 & Tier 2 prefix across mid-session guard/executionPlane flips in omo-guarded and omo-dag while enforcing financial-checkout-fence', async () => {
+    const diy = makeDiy({ forcedGuards: [] });
+    const promptCache = new SessionPromptCache();
+    const { workspace } = createV2Workspace({ 'src/cart.ts': 'export const total = 100;\n' });
+    const agentsMd = '# Project Rules\nKeep edits minimal.\n';
+    const hostCapabilities = { platform: 'windows' as const, workspaceRoot: '/workspace/osmat-v2', gitBranch: 'main', gitDirtyCount: 0 };
+
+    // Turn 1: readonly inspection prompt (no financial-checkout-fence)
+    const d1 = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Read src/cart.ts and explain the total calculation', 'desktop'), diy, 'omo-guarded');
+    expect(d1.enabledGuards).not.toContain('financial-checkout-fence');
+    const s1 = createScriptedStream([() => ({ text: 'Readonly inspection complete.' })]);
+    const r1 = await runAdaptiveAgentLoop({
+      prompt: 'Read src/cart.ts and explain the total calculation',
+      sessionId: 'sess-scenario-a',
+      model: CLAUDE_MODEL,
+      decision: d1,
+      diy,
+      streamTurn: s1.streamTurn,
+      workspace,
+      promptCache,
+      agentsMdContent: agentsMd,
+      hostCapabilities,
+      conversationDate: '2026-12-21',
+    });
+
+    // Turn 2: follow-up prompt mentions checkout/payment -> enables financial-checkout-fence + plane flip
+    const d2 = routeTaskAndModel(
+      CLAUDE_MODEL,
+      analyzeTaskPrompt('Now fix the checkout payment flow and click pay', 'android'),
+      { ...diy, defaultExecutionPlane: 'phone-direct-api' },
+      'omo-guarded',
+    );
+    expect(d2.enabledGuards).toContain('financial-checkout-fence');
+    expect(d2.executionPlane).not.toBe(d1.executionPlane);
+
+    const s2 = createScriptedStream([
+      () => ({ toolCalls: [makeCall('pay1', 'phone_screen_act', { actions: ['tap #checkout-pay'] })] }),
+    ]);
+    const r2 = await runAdaptiveAgentLoop({
+      prompt: 'Now fix the checkout payment flow and click pay',
+      sessionId: 'sess-scenario-a',
+      model: CLAUDE_MODEL,
+      decision: d2,
+      diy,
+      streamTurn: s2.streamTurn,
+      workspace,
+      promptCache,
+      priorEntries: r1.entries,
+      agentsMdContent: agentsMd,
+      hostCapabilities: { ...hostCapabilities, adbDevicesCount: 1 },
+      conversationDate: '2026-12-21',
+      phoneScreenAct: async () => ({ ok: false, code: 'CASHIER_HARD_FENCE_BLOCKED', hint: 'Payment sheet requires owner.' }),
+    });
+
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r2.compiledPrompt?.cachePrefixPreserved).toBe(true);
+    expect(r2.compiledPrompt?.stablePrefixHash).toBe(r1.compiledPrompt?.stablePrefixHash);
+    expect(s1.requests[0]?.systemBlocks[0]).toBe(s2.requests[0]?.systemBlocks[0]);
+    expect(s1.requests[0]?.systemBlocks[1]).toBe(s2.requests[0]?.systemBlocks[1]);
+    expect(s1.requests[0]?.systemBlocks[0]).not.toContain('guards=');
+    expect(s2.requests[0]?.systemBlocks[2]).toContain('activeGuards=');
+    expect(s2.requests[0]?.systemBlocks[2]).toContain('financial-checkout-fence');
+    expect(s2.requests[0]?.systemBlocks[2]).toContain(`executionPlane=${d2.executionPlane}`);
+    expect(r2.guardsTriggered).toContain('financial-checkout-fence');
+    expect(r2.pausedForApproval?.code).toBe('CASHIER_HARD_FENCE_BLOCKED');
+
+    // Also verify omo-dag mode preserves Tier 1 & Tier 2 when guards flip
+    const dagCache = new SessionPromptCache();
+    const dag1 = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Audit architecture modules', 'desktop'), diy, 'omo-dag');
+    const dag2 = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Audit payment checkout module', 'desktop'), diy, 'omo-dag');
+    expect(dag2.enabledGuards).toContain('financial-checkout-fence');
+    const pDag1 = dagCache.getOrCompile('sess-dag-a', {
+      model: CLAUDE_MODEL, decision: dag1, diy, capabilities: hostCapabilities, agentsMdContent: agentsMd, conversationDate: '2026-12-21',
+    });
+    const pDag2 = dagCache.getOrCompile('sess-dag-a', {
+      model: CLAUDE_MODEL, decision: dag2, diy, capabilities: hostCapabilities, agentsMdContent: agentsMd, conversationDate: '2026-12-21',
+    });
+    expect(pDag2.prompt.cachePrefixPreserved).toBe(true);
+    expect(pDag2.prompt.stablePrefixHash).toBe(pDag1.prompt.stablePrefixHash);
+    expect(pDag2.prompt.layers[0]?.content).toBe(pDag1.prompt.layers[0]?.content);
+    expect(pDag2.prompt.layers[1]?.content).toBe(pDag1.prompt.layers[1]?.content);
+    expect(pDag2.prompt.layers[2]?.content).toContain('financial-checkout-fence');
+  });
+
+  it('Scenario B: preserves Tier 1 & Tier 2 prefix in pi-sovereign across gitDirtyCount changes, deferred tool activation, and compaction', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Edit file and search', 'desktop'), diy, 'pi-sovereign');
+    const promptCache = new SessionPromptCache();
+    const { workspace } = createV2Workspace({ 'src/app.ts': 'export const v = 1;\n' });
+    const hostCapabilities = { platform: 'linux' as const, workspaceRoot: '/workspace/osmat-v2', gitBranch: 'main', gitDirtyCount: 0 };
+    const agentsMd = '# Repo Rules\nAlways verify.\n';
+
+    const compiledEvents: Array<{ fromCache: boolean; hash: string; preserved: boolean }> = [];
+    const { streamTurn, requests } = createScriptedStream([
+      () => {
+        hostCapabilities.gitDirtyCount = 1;
+        return {
+          toolCalls: [
+            makeCall('w1', 'write_file', { path: 'src/new.ts', content: 'export const n = 2;\n' }),
+            makeCall('ts1', 'tool_search', { query: 'grep_search' }),
+          ],
+        };
+      },
+      () => ({
+        toolCalls: [
+          makeCall('cp1', 'context_checkpoint', { action: 'fold_outputs', summary: 'Compacted after file edit' }),
+        ],
+      }),
+      () => ({ text: 'Done after deferred tool activation and compaction.' }),
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Edit file, activate grep_search, and compact',
+      sessionId: 'sess-scenario-b',
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      streamTurn,
+      workspace,
+      promptCache,
+      tieredTools: true,
+      agentsMdContent: agentsMd,
+      hostCapabilities,
+      conversationDate: '2026-12-21',
+      onLoopEvent: (ev) => {
+        if (ev.type === 'prompt_compiled') {
+          compiledEvents.push({ fromCache: ev.fromCache, hash: ev.prompt.stablePrefixHash, preserved: ev.prompt.cachePrefixPreserved });
+        }
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(requests).toHaveLength(3);
+    // Tier 1 & Tier 2 stay byte-identical across turn 1, deferred tool activation (turn 2), and compaction (turn 3)
+    expect(requests[0]?.systemBlocks[0]).toBe(requests[1]?.systemBlocks[0]);
+    expect(requests[0]?.systemBlocks[0]).toBe(requests[2]?.systemBlocks[0]);
+    expect(requests[0]?.systemBlocks[1]).toBe(requests[1]?.systemBlocks[1]);
+    expect(requests[0]?.systemBlocks[1]).toBe(requests[2]?.systemBlocks[1]);
+    expect(requests[0]?.systemBlocks[1]).not.toContain('dirtyFiles=');
+    // Tier 3 shows updated gitDirtyFiles=1 after compaction
+    expect(requests[0]?.systemBlocks[2]).toContain('gitDirtyFiles=0');
+    expect(requests[2]?.systemBlocks[2]).toContain('gitDirtyFiles=1');
+    expect(res.compiledPrompt?.cachePrefixPreserved).toBe(true);
+    expect(compiledEvents.every((e) => e.preserved && e.hash === compiledEvents[0]?.hash)).toBe(true);
+
+    // Direct check: activating a non-codemode deferred tool hits promptCache (fromCache: true)
+    const directHit = promptCache.getOrCompile('sess-scenario-b', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy,
+      capabilities: hostCapabilities,
+      agentsMdContent: agentsMd,
+      activeToolNames: ['read_file', 'write_file', 'edit_file', 'exec_shell', 'tool_search', 'grep_search', 'glob_files'],
+      conversationDate: '2026-12-21',
+    });
+    expect(directHit.fromCache).toBe(true);
+    expect(directHit.prompt.cachePrefixPreserved).toBe(true);
+  });
 });
 
 describe('@osmat/harness v2.0 — DeclarativeMemoryStore & SkillsRegistry', () => {
