@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { OSMAT_FRESH_SOCKET_SYMBOL } from '../src/http-resilience.js';
 import { MagpieCloudClient, MagpieCloudError, validateMagpieEndpoint } from '../src/magpie-cloud-client.js';
+import { normalizeBucketList, summarizeUsageWindowFromSeries } from '../src/magpie-cloud-normalizers.js';
 
 describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => {
   it('enforces HTTPS on public hosts & CF Access while allowing Tailnet/LAN/Loopback HTTP', () => {
@@ -281,5 +282,81 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     expect(downDash.ok).toBe(false);
     expect(downDash.error).toContain('CERT_HAS_EXPIRED');
     expect(downDash.error).not.toContain('?format=');
+  });
+
+  it('prefers explicit token totals and avoids double-counting inclusive cacheReadTokens while preserving separate-cache payloads', async () => {
+    const recentIso = new Date(Date.now() - 2 * 3600_000).toISOString();
+
+    // 1. summarizeUsageWindowFromSeries: explicit tokens + inclusive omitted-total bucket
+    const inclusiveSeries = summarizeUsageWindowFromSeries(
+      {
+        series: [
+          { time: recentIso, calls: 2, tokens: 1200, input: 1000, output: 200, cache_read: 800, cost: 0.05 },
+          { time: recentIso, calls: 1, input: 500, output: 100, cache_read: 400, cost: 0.02 },
+        ],
+      },
+      '24h',
+    );
+    expect(inclusiveSeries?.totalTokens).toBe(1800);
+    expect(inclusiveSeries?.cacheReadTokens).toBe(1200);
+
+    // 2. summarizeUsageWindowFromSeries: separate-cache (Anthropic) without explicit tokens
+    const separateSeries = summarizeUsageWindowFromSeries(
+      {
+        series: [
+          { time: recentIso, calls: 1, input: 200, output: 200, cache_read: 800, cache_write: 100, cost: 0.04 },
+        ],
+      },
+      '24h',
+    );
+    expect(separateSeries?.totalTokens).toBe(1300);
+
+    // 3. normalizeBucketList: inclusive vs separate vs explicit vs legacy
+    const buckets = normalizeBucketList([
+      { model: 'gpt-5', requests: 2, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 800, cost_usd: 0.05 },
+      { model: 'claude-sonnet', requests: 1, input_tokens: 200, output_tokens: 200, cache_read_tokens: 800, cache_write_tokens: 100, cost_usd: 0.04 },
+      { model: 'explicit-model', requests: 1, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 800, total_tokens: 1200, cost_usd: 0.05 },
+      { model: 'legacy-model', requests: 1, input_tokens: 700, output_tokens: 300, cost_usd: 0.01 },
+    ]);
+    expect(buckets.map((b) => [b.key, b.totalTokens])).toEqual([
+      ['gpt-5', 1200],
+      ['claude-sonnet', 1300],
+      ['explicit-model', 1200],
+      ['legacy-model', 1000],
+    ]);
+
+    // 4. getUsage fallback (30d skips series aggregation)
+    const inclusiveClient = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            totals: { requests: 2, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 800, cost_usd: 0.05 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+    const usageInclusive = await inclusiveClient.getUsage('30d');
+    expect(usageInclusive.totalTokens).toBe(1200);
+
+    const separateClient = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            totals: {
+              requests: 1,
+              input_tokens: 200,
+              output_tokens: 200,
+              cache_read_tokens: 800,
+              cache_write_tokens: 100,
+              cost_usd: 0.04,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+    const usageSeparate = await separateClient.getUsage('30d');
+    expect(usageSeparate.totalTokens).toBe(1300);
   });
 });

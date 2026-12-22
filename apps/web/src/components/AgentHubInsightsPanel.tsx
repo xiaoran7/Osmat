@@ -39,6 +39,20 @@ export interface InsightsOutputSpeedSummary {
   measured: boolean;
 }
 
+export function formatInsightsCacheHitRate(
+  input?: number | null,
+  cacheRead?: number | null,
+  cacheWrite?: number | null,
+): string {
+  if (typeof input !== 'number' || !Number.isFinite(input)) return '--';
+  if (typeof cacheRead !== 'number' || !Number.isFinite(cacheRead)) return '--';
+  const safeIn = input > 0 ? input : 0;
+  const safeRead = cacheRead > 0 ? cacheRead : 0;
+  const safeWrite = typeof cacheWrite === 'number' && Number.isFinite(cacheWrite) && cacheWrite > 0 ? cacheWrite : 0;
+  if (safeIn + safeRead + safeWrite <= 0) return '--';
+  return formatCacheHitRate(safeIn, safeRead, safeWrite);
+}
+
 export function resolveInsightsOutputSpeed(digest: RemoteUsageDigest): InsightsOutputSpeedSummary {
   const speed = formatOutputSpeed(digest);
   const cacheSub = `缓存读 ${formatCompactTokens(digest.cache_read)}`;
@@ -102,12 +116,18 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             setUsageDigest(hit.aggregate);
             setSummaryRunners(Array.isArray(hit.runners) ? hit.runners : []);
             hadCached = true;
+          } else {
+            setUsageDigest(null);
+            setSummaryRunners([]);
           }
         } else {
+          setSummaryRunners([]);
           const hit = getCachedRunnerUsage(scopeRunnerId, period);
           if (hit) {
             setUsageDigest(hit.usage);
             hadCached = true;
+          } else {
+            setUsageDigest(null);
           }
         }
       } else if (subTab === 'capabilities' && selectedCapRunner) {
@@ -115,15 +135,23 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
         if (hit) {
           setCaps(hit);
           hadCached = true;
+        } else {
+          setCaps(null);
         }
+      } else if (subTab === 'capabilities') {
+        setCaps(null);
       } else if (subTab === 'plugins') {
         const hit = getCachedRemotePlugins(scopeRunnerId === 'all' ? undefined : scopeRunnerId);
         if (hit) {
           const flat: RemotePluginItem[] = Array.isArray(hit.plugins) ? [...hit.plugins] : [];
           setPlugins(flat);
           hadCached = true;
+        } else {
+          setPlugins([]);
         }
       }
+    } else if (subTab === 'usage' && scopeRunnerId !== 'all') {
+      setSummaryRunners([]);
     }
 
     if (!hadCached || force) setLoading(true);
@@ -352,7 +380,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                 <span className="muted-text" style={{ fontSize: 11.5 }}>调用 / 会话</span>
                 <strong className="tabular mono" style={{ fontSize: 18 }}>{usageDigest.calls} / {usageDigest.sessions}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  缓存命中 {formatCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write)}
+                  缓存命中 {formatInsightsCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write)}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>

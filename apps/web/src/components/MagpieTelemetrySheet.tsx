@@ -12,6 +12,11 @@
 import { useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { MagpieQuotaCard, MagpieQuotaWindow } from '@osmat/protocol';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
+import {
+  formatMagpieOptionalCount,
+  formatMagpieOptionalUsd,
+  resolveMagpieQuotaWindowDisplay,
+} from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore, MagpieUsageWindow } from '../state/useMagpiePluginStore';
 import { IconAlertFence, IconCheck, IconChevronRight, IconRefresh, IconSliders } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
@@ -235,10 +240,10 @@ export function MagpieTelemetrySheet({
                   {(limit.dailyBudgetUsd !== undefined || limit.monthlyBudgetUsd !== undefined || limit.rpmLimit !== undefined) ? (
                     <div className="mp-kpi-strip tabular">
                       {limit.dailyBudgetUsd !== undefined ? (
-                        <span>日耗：{formatUsd(limit.dailySpentUsd ?? 0)} / {formatUsd(limit.dailyBudgetUsd)}</span>
+                        <span>日耗：{formatMagpieOptionalUsd(limit.dailySpentUsd)} / {formatUsd(limit.dailyBudgetUsd)}</span>
                       ) : null}
                       {limit.monthlyBudgetUsd !== undefined ? (
-                        <span>月耗：{formatUsd(limit.monthlySpentUsd ?? 0)} / {formatUsd(limit.monthlyBudgetUsd)}</span>
+                        <span>月耗：{formatMagpieOptionalUsd(limit.monthlySpentUsd)} / {formatUsd(limit.monthlyBudgetUsd)}</span>
                       ) : null}
                       {limit.rpmLimit !== undefined ? <span>RPM：{limit.rpmLimit}</span> : null}
                     </div>
@@ -285,15 +290,16 @@ export function MagpieTelemetrySheet({
                             {wins.length > 0 ? (
                               <div className="mp-windows-list">
                                 {wins.map((w, wIdx) => {
-                                  const wRemain = w.remainingPct !== undefined ? Math.round(w.remainingPct) : null;
+                                  const winDisplay = resolveMagpieQuotaWindowDisplay(w);
+                                  const wRemain = winDisplay.remain;
                                   const resetLabel = formatQuotaResetTime(w.resetsAt);
                                   return (
                                     <div key={`${card.id}-w-${wIdx}`} className="mp-window-item">
                                       <div className="mp-window-head">
                                         <span className="mp-window-name">{w.label || '配额窗口'}</span>
-                                        {wRemain !== null ? (
-                                          <span className="mp-progress-val tabular">剩余 {wRemain}%</span>
-                                        ) : null}
+                                        <span className="mp-progress-val tabular">
+                                          {wRemain !== null ? `剩余 ${wRemain}%` : '未知'}
+                                        </span>
                                       </div>
                                       {wRemain !== null ? (
                                         <div className="mp-progress-track">
@@ -442,6 +448,9 @@ export function MagpieTelemetrySheet({
                           <strong className="mono" style={{ fontSize: 12.5 }}>{row.model}</strong>
                           <span className="tabular muted-text" style={{ fontSize: 12 }}>
                             {formatCompactTokens(row.inputTokens + row.outputTokens)} tok
+                            {typeof row.cacheReadTokens === 'number' && row.cacheReadTokens > 0
+                              ? ` · 缓存读 ${formatCompactTokens(row.cacheReadTokens)}`
+                              : ''}
                             {row.costUsd !== undefined ? ` · ${formatUsd(row.costUsd)}` : ''}
                           </span>
                         </div>
@@ -463,11 +472,11 @@ export function MagpieTelemetrySheet({
               <div className="mp-kpi-grid tabular">
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">在途并发</span>
-                  <strong className="mp-kpi-num">{concurrency?.active ?? 0}</strong>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalCount(concurrency?.active)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">排队等待</span>
-                  <strong className="mp-kpi-num">{concurrency?.waiting ?? 0}</strong>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalCount(concurrency?.waiting)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">上游账号</span>
@@ -496,7 +505,7 @@ export function MagpieTelemetrySheet({
                         <div className="mp-row-between">
                           <strong className="mono" style={{ fontSize: 12.5 }}>{tr.model || tr.path || tr.id}</strong>
                           <span className={`pill ${tr.status && tr.status >= 400 ? 'pill-danger' : 'pill-muted'} tabular`}>
-                            {tr.status ? `HTTP ${tr.status}` : 'OK'}
+                            {tr.status !== undefined ? `HTTP ${tr.status}` : '--'}
                             {tr.ttftMs !== undefined ? ` · TTFT ${Math.round(tr.ttftMs)}ms` : ''}
                           </span>
                         </div>

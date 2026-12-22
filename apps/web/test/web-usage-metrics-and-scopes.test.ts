@@ -1,0 +1,502 @@
+/**
+ * Regression suite for Web usage metrics, unknown-state rendering, and stale scope race guards:
+ * - MagpieStage & MagpieTelemetrySheet explicit `--` / unknown quota / neutral status pills
+ * - MagpieTelemetrySheet ledger `cacheReadTokens` visibility without inflating input+output
+ * - AgentHubInsightsPanel `formatInsightsCacheHitRate` guard + cache-miss / single-runner scope clear
+ * - useMagpiePluginStore out-of-order `refreshDashboard` abort/seq guard + `saveConfig` scope clear
+ * Author: Tanner
+ */
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MagpieDashboardSnapshot, PublicMagpiePluginConfig } from '@osmat/protocol';
+
+interface HookHarness {
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  stateIdx: number;
+  refIdx: number;
+  effects: Array<() => void>;
+  initialTabOverride?: string;
+}
+
+const harnessBox = vi.hoisted(() => ({ current: null as HookHarness | null }));
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useState(init: unknown) {
+      const h = harnessBox.current;
+      if (!h) return actual.useState(init);
+      if (h.initialTabOverride !== undefined && init === 'quotas') {
+        return actual.useState(h.initialTabOverride);
+      }
+      if (h.initialTabOverride !== undefined) return actual.useState(init);
+      const idx = h.stateIdx++;
+      if (!(idx in h.states)) {
+        h.states[idx] = typeof init === 'function' ? (init as () => unknown)() : init;
+      }
+      const setter = (next: unknown) => {
+        h.states[idx] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(h.states[idx]) : next;
+      };
+      return [h.states[idx], setter];
+    },
+    useRef(init: unknown) {
+      const h = harnessBox.current;
+      if (!h || h.initialTabOverride !== undefined) return actual.useRef(init);
+      const idx = h.refIdx++;
+      if (!(idx in h.refs)) h.refs[idx] = { current: init };
+      return h.refs[idx];
+    },
+    useCallback(fn: unknown, deps: unknown[]) {
+      const h = harnessBox.current;
+      if (!h || h.initialTabOverride !== undefined) return actual.useCallback(fn as never, deps);
+      return fn;
+    },
+    useMemo(fn: () => unknown, deps: unknown[]) {
+      const h = harnessBox.current;
+      if (!h || h.initialTabOverride !== undefined) return actual.useMemo(fn, deps);
+      return fn();
+    },
+    useEffect(fn: () => void, deps?: unknown[]) {
+      const h = harnessBox.current;
+      if (!h || h.initialTabOverride !== undefined) return actual.useEffect(fn, deps);
+      h.effects.push(fn);
+    },
+  };
+});
+
+import {
+  clearAgentHubInsightsCache,
+  fetchCachedRemotePlugins,
+  fetchCachedRunnerCapabilities,
+  fetchCachedUsageSummary,
+} from '../src/lib/agenthubInsightsCache';
+import * as magpiePluginClient from '../src/lib/magpiePluginClient';
+import * as agenthubRemoteClient from '../src/lib/agenthubRemoteClient';
+import {
+  formatMagpieOptionalCount,
+  formatMagpieOptionalTokens,
+  formatMagpieOptionalUsd,
+  resolveMagpieQuotaWindowDisplay,
+  resolveMagpieStatusPill,
+} from '../src/lib/magpieStageHelpers';
+import { MagpieStage } from '../src/components/MagpieStage';
+import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
+import { AgentHubInsightsPanel, formatInsightsCacheHitRate } from '../src/components/AgentHubInsightsPanel';
+import { I18nProvider } from '../src/i18n/messages';
+import {
+  shouldClearMagpieTelemetryOnConfigChange,
+  useMagpiePluginStore,
+  type MagpiePluginStore,
+} from '../src/state/useMagpiePluginStore';
+import type { OsmatProductStore } from '../src/types/product';
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeBaseConfig(overrides: Partial<PublicMagpiePluginConfig> = {}): PublicMagpiePluginConfig {
+  return {
+    enabled: true,
+    reusePrimaryEndpoint: false,
+    baseUrl: 'http://127.0.0.1:3425',
+    effectiveBaseUrl: 'http://127.0.0.1:3425',
+    hasApiKey: true,
+    apiKeyMasked: 'mp-***1',
+    cfClientId: '',
+    hasCfSecret: false,
+    pinnedAccount: '',
+    enabledMcpServers: [],
+    ...overrides,
+  };
+}
+
+function makeDashboard(window: string, requests: number, totalTokens: number): MagpieDashboardSnapshot {
+  return {
+    ok: true,
+    configured: true,
+    enabled: true,
+    probedAt: new Date().toISOString(),
+    effectiveBaseUrl: 'http://127.0.0.1:3425',
+    heldKeyMode: false,
+    degradedEndpoints: [],
+    hello: { ok: true, service: 'magpie', version: '0.2.0' },
+    statusline: { ok: true, text: `win=${window}`, compact: `win=${window}` },
+    limit: null,
+    quotas: { ok: true, cards: [] },
+    accounts: [],
+    usage: {
+      ok: true,
+      window,
+      requests,
+      inputTokens: totalTokens,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens,
+      costUsd: 1.25,
+      errors: 0,
+      byModel: [],
+      byProvider: [],
+      byAccount: [],
+    },
+    recentRequests: [],
+    concurrency: { ok: true, active: 1, waiting: 0, requests: [], keys: [], tools: [] },
+    trace: [],
+    mcpServers: [],
+  };
+}
+
+function makeDigest(overrides: Partial<agenthubRemoteClient.RemoteUsageDigest> = {}): agenthubRemoteClient.RemoteUsageDigest {
+  return {
+    period: '7d',
+    from: '2026-12-15',
+    to: '2026-12-22',
+    heat_from: '2026-12-01',
+    heat_to: '2026-12-22',
+    calls: 0,
+    sessions: 0,
+    input: 0,
+    output: 0,
+    cache_read: 0,
+    cache_write: 0,
+    tokens: 0,
+    cost: 0,
+    errors: 0,
+    recovered: 0,
+    retried: 0,
+    floor_out: 0,
+    floor_ms: 0,
+    floor_n: 0,
+    series: [],
+    heat: [],
+    by: { model: [], agent: [], provider: [] },
+    ...overrides,
+  };
+}
+
+describe('Web usage unknown metrics, ledger cache reads, and scope race guards', () => {
+  beforeEach(() => {
+    harnessBox.current = null;
+    vi.restoreAllMocks();
+    clearAgentHubInsightsCache();
+  });
+
+  it('formats unknown Magpie metrics explicitly without fabricating 0, $0.00, 100%, or HTTP 200', () => {
+    expect(formatMagpieOptionalCount(null)).toBe('--');
+    expect(formatMagpieOptionalCount(undefined)).toBe('--');
+    expect(formatMagpieOptionalCount(0)).toBe('0');
+    expect(formatMagpieOptionalTokens(null)).toBe('--');
+    expect(formatMagpieOptionalUsd(null)).toBe('--');
+
+    const unknownWin = resolveMagpieQuotaWindowDisplay({ label: '5 hours' }, false);
+    expect(unknownWin).toEqual({ remain: null, tone: 'unknown', labelText: '未知', barScale: 0 });
+    expect(resolveMagpieQuotaWindowDisplay({ label: '5 hours' }, true).labelText).toBe('--');
+    expect(resolveMagpieQuotaWindowDisplay({ label: '5 hours', usedPct: 35 }, false)).toMatchObject({
+      remain: 65,
+      tone: 'ok',
+      labelText: '余 65%',
+    });
+
+    expect(resolveMagpieStatusPill(undefined)).toEqual({ className: 'pill pill-muted tabular', label: '--' });
+    expect(resolveMagpieStatusPill(200)).toEqual({ className: 'pill pill-ok tabular', label: '200' });
+    expect(resolveMagpieStatusPill(502)).toEqual({ className: 'pill pill-danger tabular', label: '502' });
+
+    const stubStore = {
+      sessions: [],
+      activeSessionId: '',
+      connectionMode: 'hub-local',
+      models: [],
+      pushToast: () => {},
+    } as unknown as OsmatProductStore;
+
+    const stubMagpie = {
+      config: makeBaseConfig(),
+      dashboard: {
+        ok: true,
+        configured: true,
+        enabled: true,
+        probedAt: '2026-12-22T00:00:00Z',
+        effectiveBaseUrl: 'http://127.0.0.1:3425',
+        heldKeyMode: false,
+        degradedEndpoints: [],
+        hello: { ok: true, service: 'magpie', version: '0.2.0' },
+        statusline: null,
+        limit: { ok: true, full: true, held: false, dailyBudgetUsd: 10 },
+        quotas: {
+          ok: true,
+          cards: [
+            {
+              id: 'q-unknown',
+              provider: 'openai',
+              label: 'OpenAI',
+              windows: [{ label: '5 hours' }],
+              stale: false,
+            },
+          ],
+        },
+        accounts: [],
+        usage: null,
+        recentRequests: [
+          {
+            id: 'req-1',
+            timestamp: '2026-12-22T00:00:00Z',
+            model: 'gpt-5',
+            inputTokens: 1000,
+            outputTokens: 200,
+            cacheReadTokens: 9000,
+          },
+        ],
+        concurrency: null,
+        trace: [{ id: 'tr-1', timestamp: '2026-12-22T00:00:00Z', model: 'gpt-5' }],
+        mcpServers: [],
+      },
+      window: '24h',
+      sheetOpen: true,
+      loadingDashboard: false,
+      refreshingQuotas: false,
+      savingConfig: false,
+      setWindow: () => {},
+      setSheetOpen: () => {},
+      refreshDashboard: async () => {},
+      refreshQuotas: async () => {},
+      toggleMcpServer: async () => {},
+      listMcpTools: async () => ({ ok: true, server: '', tools: [] }),
+      invokeMcpTool: async () => ({ ok: true, server: '', tool: '', contentText: '' }),
+      fetchSessionRoute: async () => null,
+      reloadConfig: async () => {},
+      saveConfig: async () => true,
+      probeConnection: async () => ({ ok: true }),
+    } as unknown as MagpiePluginStore;
+
+    const stageHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieStage, { store: stubStore, magpiePlugin: stubMagpie, onBackToChat: () => {} }),
+      ),
+    );
+    expect(stageHtml).toContain('未知');
+    expect(stageHtml).toContain('scaleX(0)');
+    expect(stageHtml).toContain('--');
+    expect(stageHtml).not.toContain('余 100%');
+    expect(stageHtml).not.toContain('$0.00');
+    expect(stageHtml).not.toContain('· 0 并发');
+
+    const sheetHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieTelemetrySheet, { magpiePlugin: stubMagpie, onOpenSettings: () => {}, inline: true }),
+      ),
+    );
+    expect(sheetHtml).toContain('未知');
+    expect(sheetHtml).toContain('日耗：-- / $10.00');
+    expect(sheetHtml).not.toContain('$0.00');
+
+    // Render usage & trace tabs of MagpieTelemetrySheet and usage tab of MagpieStage
+    for (const targetTab of ['usage', 'trace'] as const) {
+      harnessBox.current = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], initialTabOverride: targetTab };
+      try {
+        const tabHtml = renderToStaticMarkup(
+          createElement(
+            I18nProvider,
+            { locale: 'zh', setLocale: () => {} },
+            createElement(MagpieTelemetrySheet, { magpiePlugin: stubMagpie, onOpenSettings: () => {}, inline: true }),
+          ),
+        );
+        if (targetTab === 'usage') {
+          expect(tabHtml).toContain('1.2K tok');
+          expect(tabHtml).toContain('缓存读 9.0K');
+        } else {
+          expect(tabHtml).toContain('<strong class="mp-kpi-num">--</strong>');
+          expect(tabHtml).not.toContain('>OK<');
+        }
+      } finally {
+        harnessBox.current = null;
+      }
+    }
+  });
+
+  it('guards AgentHub cache hit rate against zero-prompt and missing fields without mutating vendor', () => {
+    expect(formatInsightsCacheHitRate(0, 0, 0)).toBe('--');
+    expect(formatInsightsCacheHitRate(undefined, undefined, undefined)).toBe('--');
+    expect(formatInsightsCacheHitRate(1000, undefined, 0)).toBe('--');
+    expect(formatInsightsCacheHitRate(Number.NaN, 100, 0)).toBe('--');
+    expect(formatInsightsCacheHitRate(1000, 0, 0)).toBe('0%');
+    expect(formatInsightsCacheHitRate(1000, 500, 0)).toBe('33.3%');
+  });
+
+  it('detects Magpie config changes that must clear stale dashboard and statusline', () => {
+    const base = makeBaseConfig();
+    expect(shouldClearMagpieTelemetryOnConfigChange(base, { ...base, enabled: false }, { enabled: false })).toBe(true);
+    expect(
+      shouldClearMagpieTelemetryOnConfigChange(
+        base,
+        { ...base, effectiveBaseUrl: 'https://gw2.example.com' },
+        { baseUrl: 'https://gw2.example.com' },
+      ),
+    ).toBe(true);
+    expect(
+      shouldClearMagpieTelemetryOnConfigChange(
+        base,
+        { ...base, reusePrimaryEndpoint: true },
+        { reusePrimaryEndpoint: true },
+      ),
+    ).toBe(true);
+    expect(shouldClearMagpieTelemetryOnConfigChange(base, base, { apiKey: 'mp-new-secret' })).toBe(true);
+    expect(shouldClearMagpieTelemetryOnConfigChange(base, base, { clearApiKey: true })).toBe(true);
+    expect(shouldClearMagpieTelemetryOnConfigChange(base, base, { cfClientSecret: 'cf-new' })).toBe(true);
+    expect(
+      shouldClearMagpieTelemetryOnConfigChange(
+        base,
+        { ...base, enabledMcpServers: ['web-search'] },
+        { enabledMcpServers: ['web-search'] },
+      ),
+    ).toBe(false);
+  });
+
+  it('aborts earlier refreshDashboard requests, discards out-of-order responses, and clears state on saveConfig change', async () => {
+    const harness: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [] };
+    harnessBox.current = harness;
+
+    const req24h = createDeferred<MagpieDashboardSnapshot | null>();
+    const req7d = createDeferred<MagpieDashboardSnapshot | null>();
+    const signals: Array<AbortSignal | undefined> = [];
+
+    vi.spyOn(magpiePluginClient, 'fetchMagpieDashboard').mockImplementation((win, signal) => {
+      signals.push(signal);
+      return win === '24h' ? req24h.promise : req7d.promise;
+    });
+    vi.spyOn(magpiePluginClient, 'updateMagpiePluginConfig').mockResolvedValue(
+      makeBaseConfig({ baseUrl: 'https://gw2.example.com', effectiveBaseUrl: 'https://gw2.example.com' }),
+    );
+
+    const renderStore = () => {
+      harness.stateIdx = 0;
+      harness.refIdx = 0;
+      harness.effects = [];
+      return useMagpiePluginStore({
+        connectionMode: 'hub-local',
+        primaryBaseUrl: 'http://127.0.0.1:3425',
+        onToast: () => {},
+      });
+    };
+
+    try {
+      let store = renderStore();
+      const p1 = store.refreshDashboard('24h');
+      const p2 = store.refreshDashboard('7d');
+
+      expect(signals).toHaveLength(2);
+      expect(signals[0]?.aborted).toBe(true);
+      expect(signals[1]?.aborted).toBe(false);
+
+      // Resolve newer 7d request first, then stale 24h request arrives late
+      req7d.resolve(makeDashboard('7d', 77, 77_000));
+      await p2;
+      store = renderStore();
+      expect(store.dashboard?.usage?.window).toBe('7d');
+      expect(store.dashboard?.usage?.requests).toBe(77);
+      expect(store.loadingDashboard).toBe(false);
+
+      req24h.resolve(makeDashboard('24h', 24, 24_000));
+      await p1;
+      store = renderStore();
+      expect(store.dashboard?.usage?.window).toBe('7d');
+      expect(store.dashboard?.usage?.requests).toBe(77);
+
+      // Changing gateway URL via saveConfig must immediately clear stale dashboard and statusline
+      const saved = await store.saveConfig({ baseUrl: 'https://gw2.example.com' });
+      expect(saved).toBe(true);
+      store = renderStore();
+      expect(store.dashboard).toBeNull();
+      expect(store.statusline).toBeNull();
+    } finally {
+      harnessBox.current = null;
+    }
+  });
+
+  it('clears stale AgentHubInsightsPanel scope state on cache miss and single-runner switch', async () => {
+    // Seed cache for '7d' all-runners summary, caps for r1, and plugins for all
+    vi.spyOn(agenthubRemoteClient, 'fetchRemoteUsageSummary').mockResolvedValue({
+      ok: true,
+      status: 200,
+      data: {
+        period: '7d',
+        aggregate: makeDigest({ tokens: 5000, input: 3000, output: 2000, cache_read: 0, calls: 5, sessions: 2 }),
+        runners: [{ runner: 'r1', device_name: 'PC-1', online: true, usage: makeDigest({ tokens: 5000 }) }],
+      },
+    });
+    const pendingRunnerUsage = createDeferred<agenthubRemoteClient.RemoteApiResult<agenthubRemoteClient.RemoteRunnerUsageResponse>>();
+    vi.spyOn(agenthubRemoteClient, 'fetchRemoteRunnerUsage').mockReturnValue(pendingRunnerUsage.promise);
+    vi.spyOn(agenthubRemoteClient, 'fetchRemoteRunnerCapabilities').mockResolvedValue({
+      ok: true,
+      status: 200,
+      data: {
+        runner_id: 'r1',
+        agents: [],
+        capabilities: { total_mcp_servers: 1, total_skills: 0, total_hooks: 0, mcp_servers: [], skills: [], hooks: [] },
+      },
+    });
+    vi.spyOn(agenthubRemoteClient, 'fetchRemotePlugins').mockResolvedValue({
+      ok: true,
+      status: 200,
+      data: { plugins: [{ id: 'p1', name: 'Plugin 1', enabled: true }] },
+    });
+
+    await fetchCachedUsageSummary('7d', false);
+    await fetchCachedRunnerCapabilities('r1', false);
+    await fetchCachedRemotePlugins(undefined, false);
+
+    const runners: agenthubRemoteClient.RemoteRunnerInfo[] = [
+      { id: 'r1', deviceName: 'PC-1', online: true, agents: ['codex'], workspaces: [] },
+      { id: 'r2', deviceName: 'PC-2', online: true, agents: ['codex'], workspaces: [] },
+    ];
+
+    const harness: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [] };
+    harnessBox.current = harness;
+
+    const invokePanel = () => {
+      harness.stateIdx = 0;
+      harness.refIdx = 0;
+      harness.effects = [];
+      AgentHubInsightsPanel({ runners, onToast: () => {} });
+    };
+
+    try {
+      // Initial render hydrates cached 7d summary and summaryRunners
+      invokePanel();
+      // State indices in AgentHubInsightsPanel:
+      // 0: subTab, 1: period, 2: scopeRunnerId, 3: rankBy, 4: metric,
+      // 5: loading, 6: errorMsg, 7: usageDigest, 8: summaryRunners, 9: caps, 10: plugins
+      expect((harness.states[7] as agenthubRemoteClient.RemoteUsageDigest | null)?.tokens).toBe(5000);
+      expect((harness.states[8] as unknown[]).length).toBe(1);
+
+      // Switch to single runner 'r2' (cache miss) -> must clear BOTH usageDigest AND summaryRunners immediately
+      harness.states[2] = 'r2';
+      invokePanel();
+      harness.effects.forEach((fn) => fn());
+      expect(harness.states[7]).toBeNull();
+      expect(harness.states[8]).toEqual([]);
+
+      pendingRunnerUsage.resolve({
+        ok: true,
+        status: 200,
+        data: { runner_id: 'r2', period: '7d', usage: makeDigest({ tokens: 900 }) },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    } finally {
+      harnessBox.current = null;
+    }
+  });
+});

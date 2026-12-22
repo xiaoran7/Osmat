@@ -34,6 +34,7 @@ import {
   normalizeQuotaCard,
   normalizeRequestRow,
   parseMcpRpcResponse,
+  resolveUsageTotalTokens,
   summarizeUsageWindowFromSeries,
 } from './magpie-cloud-normalizers.js';
 
@@ -347,7 +348,7 @@ export class MagpieCloudClient {
       outputTokens: output,
       cacheReadTokens: cacheRead,
       cacheWriteTokens: cacheWrite,
-      totalTokens: asNum(totals.total_tokens ?? totals.totalTokens ?? totals.tokens, input + output + cacheRead + cacheWrite),
+      totalTokens: resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite),
       costUsd: asNum(totals.cost_usd ?? totals.costUsd ?? totals.cost),
       errors: asNum(totals.errors),
       byModel: normalizeBucketList(o.by_model ?? o.byModel ?? o.models).slice(0, 24),

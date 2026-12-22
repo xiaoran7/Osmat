@@ -28,6 +28,33 @@ import {
 
 export type MagpieUsageWindow = '24h' | '7d' | '30d';
 
+export function shouldClearMagpieTelemetryOnConfigChange(
+  prev: PublicMagpiePluginConfig,
+  next: PublicMagpiePluginConfig,
+  patch: MagpiePluginConfigPatch,
+): boolean {
+  if (!next.enabled) return true;
+  if (
+    prev.enabled !== next.enabled ||
+    prev.effectiveBaseUrl !== next.effectiveBaseUrl ||
+    prev.baseUrl !== next.baseUrl ||
+    prev.reusePrimaryEndpoint !== next.reusePrimaryEndpoint ||
+    prev.hasApiKey !== next.hasApiKey ||
+    prev.apiKeyMasked !== next.apiKeyMasked ||
+    prev.cfClientId !== next.cfClientId ||
+    prev.hasCfSecret !== next.hasCfSecret
+  ) {
+    return true;
+  }
+  return Boolean(
+    patch.apiKey !== undefined ||
+    patch.clearApiKey ||
+    patch.cfClientId !== undefined ||
+    patch.cfClientSecret !== undefined ||
+    patch.clearCfSecret,
+  );
+}
+
 export interface MagpiePluginStore {
   config: PublicMagpiePluginConfig;
   statusline: MagpieStatuslinePayload | null;
@@ -74,6 +101,15 @@ export function useMagpiePluginStore(params: {
   onToastRef.current = onToast;
   const windowRef = useRef<MagpieUsageWindow>(windowVal);
   windowRef.current = windowVal;
+  const configRef = useRef<PublicMagpiePluginConfig>(config);
+  configRef.current = config;
+  const dashboardReqSeqRef = useRef<number>(0);
+  const dashboardAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    dashboardAbortRef.current?.abort();
+    dashboardAbortRef.current = null;
+  }, []);
 
   const reloadConfig = useCallback(async () => {
     if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
@@ -110,15 +146,23 @@ export function useMagpiePluginStore(params: {
 
   const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow) => {
     const win = winOverride ?? windowRef.current;
+    dashboardAbortRef.current?.abort();
+    const controller = new AbortController();
+    dashboardAbortRef.current = controller;
+    const seq = ++dashboardReqSeqRef.current;
     setLoadingDashboard(true);
     try {
-      const snap = await fetchMagpieDashboard(win);
+      const snap = await fetchMagpieDashboard(win, controller.signal);
+      if (seq !== dashboardReqSeqRef.current || controller.signal.aborted) return;
       if (snap) {
         setDashboard(snap);
         if (snap.statusline) setStatusline(snap.statusline);
       }
     } finally {
-      setLoadingDashboard(false);
+      if (seq === dashboardReqSeqRef.current) {
+        if (dashboardAbortRef.current === controller) dashboardAbortRef.current = null;
+        setLoadingDashboard(false);
+      }
     }
   }, []);
 
@@ -126,21 +170,28 @@ export function useMagpiePluginStore(params: {
     if (sheetOpen && config.enabled) {
       void refreshDashboard(windowVal);
     }
-  }, [sheetOpen, config.enabled, windowVal, refreshDashboard]);
+  }, [sheetOpen, config.enabled, config.effectiveBaseUrl, windowVal, refreshDashboard]);
 
   const saveConfig = useCallback(async (patch: MagpiePluginConfigPatch) => {
     setSavingConfig(true);
     try {
+      const prevConfig = configRef.current;
       const updated = await updateMagpiePluginConfig(patch);
       if (!updated) {
         onToastRef.current('保存 Magpie 插件配置失败');
         return false;
       }
       setConfig(updated);
-      if (!updated.enabled) {
-        setSheetOpen(false);
+      if (shouldClearMagpieTelemetryOnConfigChange(prevConfig, updated, patch)) {
+        dashboardAbortRef.current?.abort();
+        dashboardAbortRef.current = null;
+        dashboardReqSeqRef.current += 1;
+        setLoadingDashboard(false);
         setDashboard(null);
         setStatusline(null);
+      }
+      if (!updated.enabled) {
+        setSheetOpen(false);
       }
       return true;
     } finally {

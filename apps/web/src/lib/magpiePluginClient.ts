@@ -317,9 +317,13 @@ export async function fetchMagpieStatusline(): Promise<MagpieStatuslinePayload |
   };
 }
 
-export async function fetchMagpieDashboard(window = '24h'): Promise<MagpieDashboardSnapshot | null> {
+export async function fetchMagpieDashboard(
+  window = '24h',
+  signal?: AbortSignal,
+): Promise<MagpieDashboardSnapshot | null> {
   const res = await fetchMagpieJson<Record<string, unknown>>(
     `/v1/plugins/magpie/dashboard?window=${encodeURIComponent(window)}`,
+    signal ? { signal } : undefined,
   );
   if (!res.data) return null;
   const d = res.data;

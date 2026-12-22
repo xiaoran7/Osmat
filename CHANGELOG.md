@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Web 用量统计与多视图作用域竞态：`magpie-cloud-normalizers.ts` 与 `magpie-cloud-client.ts` 优先累计显式 `tokens`/`total_tokens`/`totalTokens` 并在缺失时避免重复计入 inclusive `cacheReadTokens`；`MagpieStage`、`MagpieTelemetrySheet` 与 `AgentHubInsightsPanel` 对缺失指标改为显式未知态（`--`/未知/中性标签/空进度条）并展示台账正数 `cacheReadTokens`；`useMagpiePluginStore.refreshDashboard` 补齐单调序号与 `AbortController`、`saveConfig` 在地址/开关/凭据变更时清理旧态，`AgentHubInsightsPanel` 在 cache miss 或切单工作站时清理旧 scope 数据。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

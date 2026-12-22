@@ -15,9 +15,14 @@ import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
 import { fetchMagpieModelsRemote } from '../lib/magpiePluginClient';
 import {
   cleanMagpieCardTitle,
+  formatMagpieOptionalCount,
+  formatMagpieOptionalTokens,
+  formatMagpieOptionalUsd,
   formatMagpieResetTime,
   getMagpieQuotaTone,
   isMagpieUnreadPlaceholder,
+  resolveMagpieQuotaWindowDisplay,
+  resolveMagpieStatusPill,
   selectMagpieDisplayWindows,
   type MagpieStageTabId,
 } from '../lib/magpieStageHelpers';
@@ -273,18 +278,18 @@ export function MagpieStage({
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">{isEn ? `Requests (${win})` : `请求数 (${win})`}</span>
-                  <strong className="mp-kpi-val tabular">{usage?.requests ?? 0}</strong>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(usage?.requests)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">{isEn ? `Tokens (${win})` : `总 Token (${win})`}</span>
-                  <strong className="mp-kpi-val tabular">{formatCompactTokens(usage?.totalTokens ?? 0)}</strong>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalTokens(usage?.totalTokens)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">{isEn ? 'Cost / Active' : '预估费用 / 并发'}</span>
                   <strong className="mp-kpi-val tabular">
-                    <span>{formatUsd(usage?.costUsd ?? 0)}</span>
+                    <span>{formatMagpieOptionalUsd(usage?.costUsd)}</span>
                     <span className="mp-kpi-sub">
-                      · {concurrency?.active ?? 0} {isEn ? 'live' : '并发'}
+                      · {formatMagpieOptionalCount(concurrency?.active)} {isEn ? 'live' : '并发'}
                     </span>
                   </strong>
                 </div>
@@ -349,7 +354,7 @@ export function MagpieStage({
                       <div className="mp-kpi-tile">
                         <span className="mp-kpi-label">日耗 / 日限额</span>
                         <strong className="mp-kpi-val tabular">
-                          {formatUsd(limit.dailySpentUsd ?? 0)} / {formatUsd(limit.dailyBudgetUsd)}
+                          {formatMagpieOptionalUsd(limit.dailySpentUsd)} / {formatUsd(limit.dailyBudgetUsd)}
                         </strong>
                       </div>
                     ) : null}
@@ -357,7 +362,7 @@ export function MagpieStage({
                       <div className="mp-kpi-tile">
                         <span className="mp-kpi-label">月耗 / 月限额</span>
                         <strong className="mp-kpi-val tabular">
-                          {formatUsd(limit.monthlySpentUsd ?? 0)} / {formatUsd(limit.monthlyBudgetUsd)}
+                          {formatMagpieOptionalUsd(limit.monthlySpentUsd)} / {formatUsd(limit.monthlyBudgetUsd)}
                         </strong>
                       </div>
                     ) : null}
@@ -392,19 +397,18 @@ export function MagpieStage({
                         {wins.length > 0 ? (
                           <div className="mp-quota-windows">
                             {wins.map((w, idx) => {
-                              const remain = Math.max(0, Math.min(100, Math.round(w.remainingPct ?? (w.usedPct !== undefined ? 100 - w.usedPct : 100))));
-                              const tone = getMagpieQuotaTone(remain);
+                              const winDisplay = resolveMagpieQuotaWindowDisplay(w, isEn);
                               return (
                                 <div key={`${card.id}-w-${idx}`} className="mp-quota-win-row">
                                   <div className="mp-quota-win-meta">
                                     <span className="mp-quota-win-label">{w.label || '窗口配额'}</span>
                                     <span className="mp-quota-win-val tabular">
-                                      {w.display ? w.display : `余 ${remain}%`}
+                                      {winDisplay.labelText}
                                       {w.resetsAt ? ` · ${formatMagpieResetTime(w.resetsAt)}` : ''}
                                     </span>
                                   </div>
                                   <div className="mp-quota-bar">
-                                    <div className={`mp-quota-bar-fill is-${tone}`} style={{ transform: `scaleX(${Number.isFinite(remain) && remain > 0 ? Math.max(0.02, Math.min(1, remain / 100)) : 0})` }} />
+                                    <div className={`mp-quota-bar-fill is-${winDisplay.tone}`} style={{ transform: `scaleX(${winDisplay.barScale})` }} />
                                   </div>
                                 </div>
                               );
@@ -562,21 +566,23 @@ export function MagpieStage({
                   <div className="mp-empty">暂无最近请求记录</div>
                 ) : (
                   <div className="mp-ledger-list">
-                    {requests.slice(0, 30).map((r) => (
+                    {requests.slice(0, 30).map((r) => {
+                      const statusPill = resolveMagpieStatusPill(r.status);
+                      return (
                       <div key={r.id} className="mp-ledger-row">
                         <div className="mp-ledger-main">
                           <strong className="mono">{r.model}</strong>
                           <span className="mp-muted tabular">
                             {r.account || r.provider || 'default'} · ↑{formatCompactTokens(r.inputTokens)} ↓{formatCompactTokens(r.outputTokens)}
+                            {r.cacheReadTokens && r.cacheReadTokens > 0 ? ` · 缓存 ${formatCompactTokens(r.cacheReadTokens)}` : ''}
                             {r.ttftMs !== undefined ? ` · TTFT ${r.ttftMs}ms` : ''}
                             {r.latencyMs !== undefined ? ` · ${r.latencyMs}ms` : ''}
                           </span>
                         </div>
-                        <span className={`pill ${r.status && r.status >= 400 ? 'pill-danger' : 'pill-ok'} tabular`}>
-                          {r.status ?? 200}
-                        </span>
+                        <span className={statusPill.className}>{statusPill.label}</span>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -589,11 +595,11 @@ export function MagpieStage({
               <div className="mp-kpi-row">
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">当前并发</span>
-                  <strong className="mp-kpi-val tabular">{concurrency?.active ?? 0}</strong>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrency?.active)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">排队等待</span>
-                  <strong className="mp-kpi-val tabular">{concurrency?.waiting ?? 0}</strong>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrency?.waiting)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">上游账号池</span>
@@ -654,7 +660,9 @@ export function MagpieStage({
                   <div className="mp-empty">暂无最近路由追踪记录</div>
                 ) : (
                   <div className="mp-ledger-list">
-                    {traces.slice(0, 30).map((tr) => (
+                    {traces.slice(0, 30).map((tr) => {
+                      const statusPill = resolveMagpieStatusPill(tr.status);
+                      return (
                       <div key={tr.id} className="mp-ledger-row">
                         <div className="mp-ledger-main">
                           <strong className="mono">{tr.model || tr.path || 'request'}</strong>
@@ -664,11 +672,10 @@ export function MagpieStage({
                             {tr.latencyMs !== undefined ? ` · ${tr.latencyMs}ms` : ''}
                           </span>
                         </div>
-                        <span className={`pill ${tr.status && tr.status >= 400 ? 'pill-danger' : 'pill-ok'} tabular`}>
-                          {tr.status ?? 200}
-                        </span>
+                        <span className={statusPill.className}>{statusPill.label}</span>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
