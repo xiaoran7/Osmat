@@ -324,7 +324,7 @@ export async function dispatchExtendedProductionTool(params: {
     const pattern = String(input.pattern ?? '**/*').trim() || '**/*';
     const subPath = typeof input.subPath === 'string' && input.subPath.trim() ? input.subPath.trim() : undefined;
     if (hostHandlers?.globFiles) {
-      const hostRes = await hostHandlers.globFiles({ pattern, subPath });
+      const hostRes = await hostHandlers.globFiles({ pattern, subPath, signal });
       const files = Array.isArray(hostRes) ? hostRes : hostRes.files;
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, pattern, count: files.length, files }) };
     }
@@ -352,7 +352,7 @@ export async function dispatchExtendedProductionTool(params: {
     const maxResults = Math.max(1, Math.min(500, typeof input.maxResults === 'number' ? input.maxResults : 50));
 
     if (hostHandlers?.grepSearch) {
-      const hostRes = await hostHandlers.grepSearch({ query, isRegex, subPath, maxResults });
+      const hostRes = await hostHandlers.grepSearch({ query, isRegex, subPath, maxResults, signal });
       const matches = Array.isArray(hostRes) ? hostRes : hostRes.matches;
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, query, count: matches.length, matches }) };
     }
@@ -734,7 +734,7 @@ export async function dispatchExtendedProductionTool(params: {
     const url = String(input.url ?? '').trim();
     const maxChars = Math.max(500, Math.min(100_000, typeof input.maxChars === 'number' ? input.maxChars : 16_000));
     if (hostHandlers?.webFetch) {
-      const res = await hostHandlers.webFetch({ url, maxChars });
+      const res = await hostHandlers.webFetch({ url, maxChars, signal });
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
     }
     if (!isSafeIsomorphicPublicUrl(url)) {

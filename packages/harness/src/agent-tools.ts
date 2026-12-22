@@ -614,10 +614,12 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
     if (call.name === 'codemode') {
       const code = String(input.code ?? '');
       const cmRes = codemodeRunner
-        ? await codemodeRunner(code, { signal, productionOnly: true })
+        ? await codemodeRunner(code, { signal, productionOnly: true, readTokensByPath })
         : await executeCustomCodemodeScript(code);
       lastKnownContentByPath?.clear();
       const modifiedPaths: string[] = [];
+      let totalAdditions = 0;
+      let totalDeletions = 0;
       for (const j of cmRes.journal) {
         if (
           (j.toolName === 'write_file' ||
@@ -627,6 +629,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
             j.toolName === 'workspace_edit_file') &&
           !j.resultPreview.includes('"ok":false')
         ) {
+          if (j.diffStat) {
+            totalAdditions += j.diffStat.additions;
+            totalDeletions += j.diffStat.deletions;
+          }
           try {
             const parsedArgs = JSON.parse(j.argsPreview) as { path?: unknown };
             const p = typeof parsedArgs.path === 'string' ? normalizeWorkspacePath(parsedArgs.path) : '';
@@ -636,6 +642,14 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           }
         }
       }
+      const aggregatedDiffStat =
+        modifiedPaths.length > 0
+          ? {
+              additions: totalAdditions,
+              deletions: totalDeletions,
+              patch: `codemode modified ${modifiedPaths.length} file(s): ${modifiedPaths.join(', ')}`,
+            }
+          : undefined;
       const summary = {
         ok: cmRes.ok,
         engine: cmRes.engine ?? 'preview-async-fn',
@@ -648,6 +662,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       return {
         toolStatus: cmRes.ok ? 'completed' : 'failed',
         isError: !cmRes.ok,
+        ...(aggregatedDiffStat ? { diffStat: aggregatedDiffStat } : {}),
         ...(modifiedPaths.length > 0 ? { modifiedPaths } : {}),
         content: JSON.stringify(summary),
       };

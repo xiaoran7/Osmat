@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 QuickJS `codemode` 执行器：为宿主工具批次增加按轮次 `AbortController` 超时/取消竞态与 `globFiles`/`grepSearch`/`webFetch` 信号透传，补齐脚本内先读后写令牌校验、变更 `diffStat` 与 `delete_file` 完结验真门禁，以及 `simulateCrashReplay` 规范参数比对与跳过 `unsafe` 干跑写盘。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

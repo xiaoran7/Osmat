@@ -293,7 +293,14 @@ export interface WorkspaceOperations {
 
 export type CodemodeSandboxRunner = (
   code: string,
-  options?: { maxToolCalls?: number; timeoutMs?: number; simulateCrashReplay?: boolean; signal?: AbortSignal; productionOnly?: boolean },
+  options?: {
+    maxToolCalls?: number;
+    timeoutMs?: number;
+    simulateCrashReplay?: boolean;
+    signal?: AbortSignal;
+    productionOnly?: boolean;
+    readTokensByPath?: Map<string, string>;
+  },
 ) => Promise<CodemodeExecutionResult>;
 
 export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {

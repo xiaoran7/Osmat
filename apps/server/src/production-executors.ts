@@ -479,6 +479,11 @@ export function createDesktopHandlers(desktopBridge?: DesktopNativeBridge): Exte
   };
 }
 
+function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
+}
+
 export function createServerHostToolHandlers(options: ServerHostToolHandlerOptions): ExtendedHostToolHandlers {
   const sessionCwds = options.sessionCwds ?? new Map<string, string>();
   const adbHandlers = createAdbPhoneHandlers({
@@ -488,8 +493,11 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
   });
 
   return {
-    async globFiles({ pattern, subPath }) {
+    async globFiles({ pattern, subPath, signal }) {
+      const effectiveSignal = combineAbortSignals(options.signal, signal);
+      if (effectiveSignal?.aborted) throw new Error('AbortError: globFiles aborted');
       const relPaths = await options.workspace.listFilePaths(subPath);
+      if (effectiveSignal?.aborted) throw new Error('AbortError: globFiles aborted');
       const cleanSub = subPath?.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') ?? '';
       const subPrefix = cleanSub ? `${cleanSub}/` : '';
       const re = globToRegExp(pattern || '**/*');
@@ -503,7 +511,9 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       return { files };
     },
 
-    async grepSearch({ query, isRegex = false, subPath, maxResults = 50 }) {
+    async grepSearch({ query, isRegex = false, subPath, maxResults = 50, signal }) {
+      const effectiveSignal = combineAbortSignals(options.signal, signal);
+      if (effectiveSignal?.aborted) throw new Error('AbortError: grepSearch aborted');
       const cap = Math.max(1, Math.min(500, Math.floor(maxResults || 50)));
       if (!isRegex && query.indexOf('\n') !== -1) return { matches: [], truncated: false };
       const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -548,6 +558,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       };
 
       for (let base = 0; base < relPaths.length; base += BATCH_SIZE) {
+        if (effectiveSignal?.aborted) throw new Error('AbortError: grepSearch aborted');
         if (matches.length >= cap) {
           truncated = true;
           break;
@@ -648,11 +659,11 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
 
     ...createDesktopHandlers(options.desktopBridge),
 
-    async webFetch({ url, maxChars }) {
+    async webFetch({ url, maxChars, signal }) {
       return executeSafeWebFetch({
         url,
         maxChars,
-        signal: options.signal,
+        signal: combineAbortSignals(options.signal, signal),
         fetchImpl: options.fetchImpl,
       });
     },

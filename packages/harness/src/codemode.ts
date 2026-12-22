@@ -171,7 +171,25 @@ export function findClosestToolSuggestion(unknownProp: string, knownTools: strin
   return bestName;
 }
 
-export interface PriorJournalSeed { seq: number; toolName: string; result: unknown; resultPreview: string; }
+export function canonicalizeCodemodeArgs(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalizeCodemodeArgs(item)).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const pairs: string[] = [];
+  for (const key of keys) {
+    if (record[key] !== undefined) pairs.push(`${JSON.stringify(key)}:${canonicalizeCodemodeArgs(record[key])}`);
+  }
+  return `{${pairs.join(',')}}`;
+}
+
+export interface PriorJournalSeed {
+  seq: number;
+  toolName: string;
+  canonicalArgs?: string;
+  result: unknown;
+  resultPreview: string;
+}
 export type ToolHandlerMap = Record<string, (args: Record<string, unknown>) => { result: unknown; durationMs: number }>;
 
 export function createGuardedToolsProxy(
@@ -197,8 +215,13 @@ export function createGuardedToolsProxy(
       return (rawArgs: Record<string, unknown> = {}): unknown => {
         const seq = ++seqCounter;
         const argsPreview = JSON.stringify(rawArgs);
+        const canonicalArgs = canonicalizeCodemodeArgs(rawArgs);
         const cached = priorJournal?.get(seq);
-        if (cached && cached.toolName === prop) {
+        if (
+          cached &&
+          cached.toolName === prop &&
+          (cached.canonicalArgs === undefined || cached.canonicalArgs === canonicalArgs)
+        ) {
           journalOut.push({
             seq, toolName: prop, argsPreview, replayedFromJournal: true,
             replaySafety: spec.replaySafety, durationMs: 0.4, resultPreview: cached.resultPreview
@@ -383,8 +406,10 @@ export function executeCodemodePreset(
     priorJournal = new Map<number, PriorJournalSeed>();
     for (const entry of dryJournal) {
       if (entry.seq <= checkpointLimit) {
+        let canonicalArgs = entry.argsPreview;
+        try { canonicalArgs = canonicalizeCodemodeArgs(JSON.parse(entry.argsPreview)); } catch { /* keep raw */ }
         priorJournal.set(entry.seq, {
-          seq: entry.seq, toolName: entry.toolName,
+          seq: entry.seq, toolName: entry.toolName, canonicalArgs,
           result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
         });
       }

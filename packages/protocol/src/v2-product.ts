@@ -376,12 +376,14 @@ export interface ExtendedHostToolHandlers {
   globFiles?: (params: {
     pattern: string;
     subPath?: string;
+    signal?: AbortSignal;
   }) => Promise<string[] | { files: string[]; [key: string]: unknown }>;
   grepSearch?: (params: {
     query: string;
     isRegex?: boolean;
     subPath?: string;
     maxResults?: number;
+    signal?: AbortSignal;
   }) => Promise<GrepSearchMatch[] | { matches: GrepSearchMatch[]; truncated?: boolean; [key: string]: unknown }>;
   codeOutline?: (params: {
     path: string;
@@ -431,6 +433,7 @@ export interface ExtendedHostToolHandlers {
   webFetch?: (params: {
     url: string;
     maxChars?: number;
+    signal?: AbortSignal;
   }) => Promise<WebFetchResult>;
   webSearch?: (params: {
     query: string;

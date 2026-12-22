@@ -8,6 +8,7 @@ import {
   type PriorJournalSeed,
   type ToolHandlerMap,
   buildDefaultCodemodeHandlers,
+  canonicalizeCodemodeArgs,
   findClosestToolSuggestion,
   getDefaultCodemodeTools,
   parseSpecWeightGrams
@@ -234,8 +235,13 @@ export function createAsyncGuardedToolsProxy(params: {
         const seq = ++seqCounter;
         const safeArgs = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
         const argsPreview = JSON.stringify(safeArgs);
+        const canonicalArgs = canonicalizeCodemodeArgs(safeArgs);
         const cached = priorJournal?.get(seq);
-        if (cached && cached.toolName === prop) {
+        if (
+          cached &&
+          cached.toolName === prop &&
+          (cached.canonicalArgs === undefined || cached.canonicalArgs === canonicalArgs)
+        ) {
           journalOut.push({
             seq, toolName: prop, argsPreview, replayedFromJournal: true,
             replaySafety: spec.replaySafety, durationMs: 0.4, resultPreview: cached.resultPreview
@@ -400,8 +406,10 @@ export async function executeCustomCodemodeScript(
       priorJournal = new Map<number, PriorJournalSeed>();
       for (const entry of dryJournal) {
         if (entry.seq <= checkpointLimit) {
+          let canonicalArgs = entry.argsPreview;
+          try { canonicalArgs = canonicalizeCodemodeArgs(JSON.parse(entry.argsPreview)); } catch { /* keep raw */ }
           priorJournal.set(entry.seq, {
-            seq: entry.seq, toolName: entry.toolName,
+            seq: entry.seq, toolName: entry.toolName, canonicalArgs,
             result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
           });
         }

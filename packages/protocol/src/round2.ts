@@ -35,6 +35,7 @@ export interface CodemodeJournalEntry {
   replaySafety: 'safe' | 'unsafe';
   durationMs: number;
   resultPreview: string;
+  diffStat?: { additions: number; deletions: number };
 }
 
 export type CodemodePresetId = 'sku_unit_price_compare' | 'vscreen_scroll_anchor' | 'typo_proxy_guard';
