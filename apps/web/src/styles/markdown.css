@@ -166,7 +166,7 @@ dialog.osmat-dialog:has(.session-link-detail) {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: #ffffff;
+  color: var(--cds-on-clay);
 }
 
 .md-task-box.checked {

@@ -149,7 +149,7 @@ export const ACCENT_PALETTES: Record<
 > = {
   osmanthus: {
     swatch: '#c96a2b',
-    lightFill: '#b8591e', lightInk: '#9e4812', lightHover: '#9f4a16', lightSoft: 'rgba(184, 89, 30, 0.12)', lightBubble: '#f7ece0', lightBubbleBorder: '#e8d1b8',
+    lightFill: '#9e4812', lightInk: '#9e4812', lightHover: '#9f4a16', lightSoft: 'rgba(184, 89, 30, 0.12)', lightBubble: '#f7ece0', lightBubbleBorder: '#e8d1b8',
     darkFill: '#e08b52', darkInk: '#f2ae72', darkHover: '#ea9d64', darkSoft: 'rgba(224, 139, 82, 0.17)', darkBubble: '#2e231a', darkBubbleBorder: '#4d3928',
   },
   forest: {

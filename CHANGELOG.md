@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复浅/深色主题语义对比度令牌并替换组件样式中的硬编码白色前景：`cds-tokens.css` 新增 `--cds-on-danger`（浅色 `#ffffff` / 深色 `#1a080a`），将浅色强调与状态色收敛至 WCAG 2.2 AA 达标色值（`--cds-clay`/`--remote-accent`/`--accent-primary`/`--remote-terracotta`/`--remote-blue` 为 `#9e4812`，`--remote-red` 为 `#b82e37`，`--remote-amber`/`--warn-ink` 为 `#9a4506`，`--effort-blue` 为 `light-dark(#006cb5, #38b6ff)` 并附带显式浅/深色主题覆盖），将浅/深色边框令牌替换为实色石板灰（`#7e8b9e`/`#64748b`/`#78869a` 与 `#69788e`/`#8494ac`/`#7888a0`），同步对齐 `uiPreferences.ts` 与玻璃材质覆写，并将 `dovet-stage.css`、`ux-v269.css`、`legacy-bridge.css`、`markdown.css`、`agenthub-v263.css`、`dovet-overlays.css`、`agenthub-stage.css` 中的硬编码 `#ffffff`/`#fff` 替换为 `var(--cds-on-clay)` 与 `var(--cds-on-danger)`。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

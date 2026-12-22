@@ -97,7 +97,7 @@ input[type="checkbox"][role="switch"]:focus-visible { outline: 2px solid var(--c
 .workspace-file-btn.is-active { border-color: var(--cds-clay); background: var(--cds-clay-soft); }
 .phone-bezel { max-width: 332px; margin: 0 auto; padding: 12px; border-radius: 28px; background: #121815; color: #eff5f2; border: 1px solid #2c3d35; display: flex; flex-direction: column; gap: 10px; }
 .phone-screen-surface, .trace-canvas { position: relative; min-height: 320px; padding: 14px; border-radius: 20px; background: #17211c; border: 1px solid rgba(255, 255, 255, 0.1); display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
-.trace-dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: var(--cds-clay); color: #fff; font-size: 11px; display: grid; place-items: center; pointer-events: none; }
+.trace-dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: var(--cds-clay); color: var(--cds-on-clay); font-size: 11px; display: grid; place-items: center; pointer-events: none; }
 
 @media (max-width: 900px) {
   .grid-2, .grid-3, .m4-drift-grid, .m4-stage-grid, .workspace-grid { grid-template-columns: 1fr; }

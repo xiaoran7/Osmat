@@ -208,6 +208,7 @@
   --step-surface-2: rgba(24, 30, 44, 0.90);
   --remote-red: #ff8c91;
   --danger-ink: #ff8c91;
+  --cds-on-danger: #1a080a;
   --danger-tint: rgba(255, 118, 124, 0.16);
   --danger-border: rgba(255, 138, 143, 0.36);
   --remote-green: #6ee7a8;
@@ -493,11 +494,11 @@
 
 /* Crisp subtle borders when Glass material is paired with the Clean Blank canvas */
 :root[data-glass-active="true"][data-has-backdrop="false"]:not([data-theme="dark"]) {
-  --glass-border: rgba(148, 163, 184, 0.34);
+  --glass-border: var(--cds-border);
   --glass-panel-bg: rgba(255, 255, 255, max(0.84, var(--acrylic-alpha, 0.72)));
 }
 :root[data-glass-active="true"][data-has-backdrop="false"][data-theme="dark"] {
-  --glass-border: rgba(148, 163, 184, 0.20);
+  --glass-border: var(--cds-border);
   --glass-panel-bg: rgba(22, 28, 41, max(0.84, var(--acrylic-alpha, 0.72)));
 }
 

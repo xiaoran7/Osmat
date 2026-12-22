@@ -493,13 +493,13 @@
 .ah-sb-batch-link { border: 0; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500; padding: 2px 4px; cursor: pointer; }
 .ah-sb-batch-link:hover { color: var(--remote-ink); }
 .ah-sb-batch-apply {
-  height: 26px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--cds-clay); color: #ffffff;
+  height: 26px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--cds-clay); color: var(--cds-on-clay);
   font-size: 11.5px; font-weight: 600; cursor: pointer;
 }
 .ah-sb-batch-apply:disabled { opacity: 0.45; cursor: not-allowed; }
 .ah-tree-check {
   width: 17px; height: 17px; margin-top: 2px; border-radius: 5px; border: 1.5px solid var(--remote-line-strong);
-  background: var(--remote-surface); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: #ffffff;
+  background: var(--remote-surface); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--cds-on-clay);
 }
 .ah-tree-check.is-checked { background: var(--cds-clay); border-color: var(--cds-clay); }
 .ah-tree-row.is-batch-checked, .session-row.is-batch-checked { background: color-mix(in oklab, var(--cds-clay-soft) 65%, transparent); }

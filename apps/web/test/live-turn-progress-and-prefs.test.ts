@@ -228,7 +228,7 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(Number(cssVars.get('--osmat-font-scale'))).toBeCloseTo(0.875, 3);
     applyUiPrefsToDom({ ...DEFAULT_UI_PREFS, textSize: 'largest' });
     expect(Number(cssVars.get('--osmat-font-scale'))).toBeCloseTo(1.25, 3);
-    expect(cssVars.get('--cds-clay')).toBe('#b8591e');
+    expect(cssVars.get('--cds-clay')).toBe('#9e4812');
 
     applyUiPrefsToDom({
       ...DEFAULT_UI_PREFS,

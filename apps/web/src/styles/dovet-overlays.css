@@ -209,7 +209,7 @@ dialog.dovet-native-dialog::backdrop {
 
 .dovet-btn-danger {
   background: var(--danger-ink);
-  color: #ffffff;
+  color: var(--cds-on-danger);
   border-color: transparent;
 }
 

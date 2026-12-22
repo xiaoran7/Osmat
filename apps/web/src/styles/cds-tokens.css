@@ -38,7 +38,7 @@
   --radius-control: 12px;
   --radius-pill: 999px;
   --control-h: 42px;
-  --effort-blue: #009bf5;
+  --effort-blue: light-dark(#006cb5, #38b6ff);
   --effort-violet: #663ca1;
   --effort-track: light-dark(#e7ebf1, #414550);
   --effort-tick: light-dark(#8791a3, #b4bdcd);
@@ -65,10 +65,11 @@
   --cds-surface-3: #ffffff;
   --cds-surface-popover: #ffffff;
 
-  --cds-clay: #b8591e;
+  --cds-clay: #9e4812;
   --cds-clay-ink: #9e4812;
   --cds-clay-hover: #9f4a16;
   --cds-on-clay: #ffffff;
+  --cds-on-danger: #ffffff;
   --cds-clay-light: #faefe3;
   --cds-clay-soft: rgba(184, 89, 30, 0.12);
 
@@ -76,8 +77,8 @@
   --cds-alpha-1: rgba(18, 24, 33, 0.048);
   --cds-alpha-2: rgba(18, 24, 33, 0.095);
   --cds-alpha-3: rgba(18, 24, 33, 0.18);
-  --cds-border: rgba(148, 163, 184, 0.30);
-  --cds-border-strong: rgba(100, 116, 139, 0.42);
+  --cds-border: #7e8b9e;
+  --cds-border-strong: #64748b;
 
   --cds-text-primary: #121821;
   --cds-text-secondary: #333e4f;
@@ -88,31 +89,31 @@
   --remote-surface: #ffffff;
   --remote-card: #ffffff;
   --remote-chip: #e8edf5;
-  --remote-accent: #b8591e;
-  --accent-primary: #b8591e;
+  --remote-accent: #9e4812;
+  --accent-primary: #9e4812;
   --remote-surface-strong: #e8edf5;
   --remote-raised: #ffffff;
   --remote-hover: rgba(18, 24, 33, 0.048);
   --remote-selected: rgba(184, 89, 30, 0.12);
-  --remote-line: rgba(148, 163, 184, 0.30);
-  --remote-line-strong: rgba(100, 116, 139, 0.42);
+  --remote-line: #7e8b9e;
+  --remote-line-strong: #64748b;
   --remote-ink: #121821;
   --remote-secondary: #333e4f;
   --remote-muted: #556275;
-  --remote-terracotta: #b8591e;
+  --remote-terracotta: #9e4812;
   --remote-terracotta-hover: #9f4a16;
   --remote-terracotta-soft: rgba(184, 89, 30, 0.12);
   --remote-user-msg-bg: #f9efe5;
   --remote-user-msg-border: #ead2ba;
   --remote-code-bg: #f1f5f9;
   --remote-composer-bg: rgba(255, 255, 255, 0.98);
-  --remote-composer-border: rgba(148, 163, 184, 0.36);
+  --remote-composer-border: #78869a;
 
-  --remote-blue: #b8591e;
+  --remote-blue: #9e4812;
   --remote-green: #227a52;
-  --remote-amber: #b45309;
-  --remote-red: #c93b44;
-  --warn-ink: #b45309;
+  --remote-amber: #9a4506;
+  --remote-red: #b82e37;
+  --warn-ink: #9a4506;
   --warn-tint: rgba(217, 119, 6, 0.13);
 
   --cds-shadow-sm: 0 2px 10px -2px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.03);
@@ -161,12 +162,14 @@
 :root[data-theme="light"],
 :root:has(> head > meta[name="color-scheme"][content="light"]) {
   color-scheme: light;
+  --effort-blue: #006cb5;
 }
 
 /* Dark Theme: Deep Slate Night & Golden Osmanthus (Unified across Solid, Pure Blank & Glass) */
 :root[data-theme="dark"],
 [data-theme="dark"] {
   color-scheme: dark;
+  --effort-blue: #38b6ff;
   --cds-surface-0: #0a0d15;
   --cds-surface-1: #0e121b;
   --cds-surface-2: #161c29;
@@ -177,6 +180,7 @@
   --cds-clay-ink: #f2ae72;
   --cds-clay-hover: #ea9d64;
   --cds-on-clay: #0b1410;
+  --cds-on-danger: #1a080a;
   --cds-clay-light: #2b2016;
   --cds-clay-soft: rgba(224, 139, 82, 0.17);
 
@@ -184,8 +188,8 @@
   --cds-alpha-1: rgba(248, 250, 252, 0.055);
   --cds-alpha-2: rgba(248, 250, 252, 0.11);
   --cds-alpha-3: rgba(248, 250, 252, 0.19);
-  --cds-border: rgba(148, 163, 184, 0.18);
-  --cds-border-strong: rgba(148, 163, 184, 0.30);
+  --cds-border: #69788e;
+  --cds-border-strong: #8494ac;
 
   --cds-text-primary: #f8fafc;
   --cds-text-secondary: #d5dfee;
@@ -202,8 +206,8 @@
   --remote-raised: #1c2434;
   --remote-hover: rgba(248, 250, 252, 0.06);
   --remote-selected: rgba(224, 139, 82, 0.17);
-  --remote-line: rgba(148, 163, 184, 0.18);
-  --remote-line-strong: rgba(148, 163, 184, 0.30);
+  --remote-line: #69788e;
+  --remote-line-strong: #8494ac;
   --remote-ink: #f8fafc;
   --remote-secondary: #d5dfee;
   --remote-muted: #94a3b8;
@@ -214,7 +218,7 @@
   --remote-user-msg-border: #4a3726;
   --remote-code-bg: #0c1018;
   --remote-composer-bg: #151b28;
-  --remote-composer-border: rgba(148, 163, 184, 0.24);
+  --remote-composer-border: #7888a0;
 
   --remote-blue: #e08b52;
   --remote-green: #6ee7a8;
