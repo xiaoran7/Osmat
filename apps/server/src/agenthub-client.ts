@@ -239,6 +239,11 @@ export class AgentHubGatewayClient {
           ...request, url: route + path, headers, direct: true,
           signal: AbortSignal.any([request.signal, connect.signal]),
         });
+        if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
+          void response.body?.cancel().catch(() => undefined);
+          this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+          continue;
+        }
         this.retryAt.delete(route);
         return response;
       } catch (err) {
@@ -250,6 +255,11 @@ export class AgentHubGatewayClient {
               ...request, url: route + path, headers, direct: true, forceFreshSocket: true,
               signal: AbortSignal.any([request.signal, connect.signal]),
             });
+            if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(retried.status)) {
+              void retried.body?.cancel().catch(() => undefined);
+              this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+              continue;
+            }
             this.retryAt.delete(route);
             return retried;
           } catch (retryErr) {
