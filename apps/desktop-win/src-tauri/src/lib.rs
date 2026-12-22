@@ -8,6 +8,7 @@ pub mod hub_auth;
 pub mod runner_runtime;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
+pub mod window_state;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
@@ -79,6 +80,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     }
     let handle = app.clone();
     thread::spawn(move || {
+        let _ = release_main_webview(&handle);
         stop_managed_runner();
         stop_managed_hub_child();
         handle.exit(0);
@@ -159,18 +161,21 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     } else {
         Color(247, 250, 248, 255)
     };
+    let saved_placement = window_state::load_saved_window_placement();
     let build_once = || {
-        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("Osmat")
             .disable_drag_drop_handler()
             .decorations(false)
-            .inner_size(1280.0, 820.0)
-            .min_inner_size(920.0, 620.0)
-            .center()
+            .inner_size(window_state::DEFAULT_INNER_WIDTH, window_state::DEFAULT_INNER_HEIGHT)
+            .min_inner_size(window_state::MIN_INNER_WIDTH, window_state::MIN_INNER_HEIGHT)
             .visible(false)
             .focused(activate_focus)
-            .background_color(initial_bg)
-            .build()
+            .background_color(initial_bg);
+        if saved_placement.is_none() {
+            builder = builder.center();
+        }
+        builder.build()
     };
 
     let win = match build_once() {
@@ -220,6 +225,12 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
         }
     };
 
+    if let Some(ref saved) = saved_placement {
+        if !window_state::apply_saved_window_placement(&win, saved) {
+            let _ = win.center();
+        }
+    }
+
     if UNCLOAKED_READY.load(Ordering::SeqCst) {
         let _ = uncloak_and_reveal_main(app, activate_focus);
     }
@@ -242,6 +253,8 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
+        window_state::capture_and_persist_window_placement(&win);
+        let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         win.destroy().is_ok()
     } else {
         true
@@ -564,15 +577,23 @@ pub fn run_desktop_host() {
     let app = tauri::Builder::default()
         .manage(dictation::Dictation::default())
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
-                window.state::<dictation::Dictation>().cancel();
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        window_state::record_window_event(window);
+                    }
+                    WindowEvent::Destroyed => {
+                        window.state::<dictation::Dictation>().cancel();
+                    }
+                    _ => {}
+                }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if QUIT_REQUESTED.load(Ordering::SeqCst) {
                     return;
                 }
+                api.prevent_close();
                 if CLOSE_TO_TRAY_ENABLED.load(Ordering::SeqCst) {
-                    api.prevent_close();
                     let h = window.app_handle().clone();
                     thread::spawn(move || {
                         let _ = release_main_webview(&h);
@@ -585,6 +606,7 @@ pub fn run_desktop_host() {
         .invoke_handler(tauri::generate_handler![
             dictation::osmat_start_dictation,
             dictation::osmat_finish_dictation,
+            window_state::osmat_flush_complete,
             osmat_first_frame_ready,
             osmat_set_close_to_tray,
             osmat_update_caption_hit_rects,

@@ -8,6 +8,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { CssRect } from '@osmat/protocol';
+import { flushPreReleaseSync, runPreReleaseFlush } from './experienceContinuity';
 
 interface TauriInternalsBridge {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -141,6 +142,7 @@ export function resolveActiveCaptionPayload(
 
 export async function releaseDesktopWebViewToTray(): Promise<boolean> {
   if (!isTauriDesktopHost()) return false;
+  flushPreReleaseSync();
   try {
     await invokeTauriCommand('osmat_release_webview');
     return true;
@@ -360,6 +362,7 @@ export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<boolean
 
 export async function closeDesktopWindow(): Promise<boolean> {
   if (!isTauriDesktopHost()) return false;
+  flushPreReleaseSync();
   try {
     return await invokeTauriCommand<boolean>('osmat_window_close');
   } catch {
@@ -469,6 +472,26 @@ export function handleDesktopDragMouseDown(event: { button: number; detail?: num
   void startDesktopWindowDragging();
 }
 
+export function bindTauriPrepareReleaseListener(): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => undefined;
+  }
+  const onPrepareRelease = (event: Event) => {
+    const detail = (event as CustomEvent<{ token?: unknown }>).detail;
+    const token =
+      typeof detail?.token === 'number' && Number.isFinite(detail.token) ? detail.token : null;
+    void runPreReleaseFlush(180).finally(() => {
+      if (token !== null && isTauriDesktopHost()) {
+        void invokeTauriCommand('osmat_flush_complete', { token }).catch(() => undefined);
+      }
+    });
+  };
+  window.addEventListener('osmat:prepare-release', onPrepareRelease);
+  return () => {
+    window.removeEventListener('osmat:prepare-release', onPrepareRelease);
+  };
+}
+
 export function useTauriDesktopLifecycle(layoutKey?: string): void {
   useEffect(() => {
     if (!isTauriDesktopHost()) return;
@@ -476,6 +499,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     let cancelled = false;
     let rafOuter = 0;
     let rafInner = 0;
+    const unbindPrepareRelease = bindTauriPrepareReleaseListener();
 
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.desktopHost = 'true';
@@ -496,6 +520,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
 
     return () => {
       cancelled = true;
+      unbindPrepareRelease();
       window.cancelAnimationFrame(rafOuter);
       window.cancelAnimationFrame(rafInner);
     };
