@@ -54,8 +54,13 @@ const PHONE_CN_OR_E164_PATTERN =
 const CN_DELIVERY_ADDRESS_PATTERN =
   /(?:[\u4e00-\u9fa5]{2,8}(?:省|自治区|特别行政区))?[\u4e00-\u9fa5]{2,8}(?:市|州|盟)[\u4e00-\u9fa5]{1,8}(?:区|县|旗)[\u4e00-\u9fa5A-Za-z0-9\-]{2,24}(?:路|街|道|巷|弄|胡同|镇|乡|村|花园|小区|大厦|广场|号楼|栋|单元|室|号)[A-Za-z0-9\u4e00-\u9fa5\-#号栋单元室]{0,16}/g;
 
-const HIGH_RISK_CREDENTIAL_PATTERN =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:助记词|支付密码|银行卡密码|\bmnemonic\b|\bseed\s+phrase\b)\s*[：:=]\s*\S+/gi;
+const HIGH_RISK_CREDENTIAL_DETECT_PATTERN =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:支付密码|银行卡密码)\s*[：:=]\s*\S+|(?:助记词|\bmnemonic\b|\bseed[ \t]+phrase\b)[ \t]*[：:=][ \t]*[^\s.,;!?。，；！？][^\r\n.,;!?。，；！？]*/i;
+
+const HIGH_RISK_CREDENTIAL_PATTERN = new RegExp(
+  HIGH_RISK_CREDENTIAL_DETECT_PATTERN.source,
+  'gi',
+);
 
 function hasAsciiDigit(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -240,14 +245,11 @@ function scrubFreeText(
   if (input.length === 0) return input;
   let current = input;
 
-  if (current.includes('-----BEGIN ') || HIGH_RISK_CREDENTIAL_PATTERN.test(current)) {
-    HIGH_RISK_CREDENTIAL_PATTERN.lastIndex = 0;
-    current = current.replace(HIGH_RISK_CREDENTIAL_PATTERN, (fullMatch: string) => {
-      const replacement = '[BLOCKED_HIGH_RISK_CREDENTIAL]';
-      findings.push({ field, category: 'url_secret_token', originalSnippet: fullMatch, replacement });
-      return replacement;
-    });
-  }
+  current = current.replace(HIGH_RISK_CREDENTIAL_PATTERN, (fullMatch: string) => {
+    const replacement = '[BLOCKED_HIGH_RISK_CREDENTIAL]';
+    findings.push({ field, category: 'url_secret_token', originalSnippet: fullMatch, replacement });
+    return replacement;
+  });
 
   if (current.includes('://') && current.includes('@')) {
     current = current.replace(BASIC_AUTH_URL_PATTERN, (fullMatch: string, proto: string) => {
@@ -337,10 +339,7 @@ export function scrubSkillForSharing(
   params: ScrubSkillForSharingParams,
 ): SkillShareBundle {
   const findings: PiiFinding[] = [];
-  const testHighRisk = (text: string): boolean => {
-    HIGH_RISK_CREDENTIAL_PATTERN.lastIndex = 0;
-    return HIGH_RISK_CREDENTIAL_PATTERN.test(text);
-  };
+  const testHighRisk = (text: string): boolean => HIGH_RISK_CREDENTIAL_DETECT_PATTERN.test(text);
   const blockedHighRisk =
     testHighRisk(params.rawNotes) ||
     testHighRisk(params.skillName) ||

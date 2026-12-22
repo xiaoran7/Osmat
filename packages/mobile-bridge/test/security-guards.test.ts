@@ -133,6 +133,110 @@ describe('@osmat/mobile-bridge — Deterministic SkillPiiScrubber & NIP-44 Seale
     expect(linearRes.sanitizedNotes).toContain('a@.com');
   });
 
+  it('statelessly redacts high-risk credentials in skillName, empty-skillName rawNotes, and full 12/24-word seed phrases', () => {
+    // 1) Credential in skillName (previously skipped when testHighRisk left lastIndex non-zero)
+    const inSkillName = scrubSkillForSharing({
+      skillName: '钱包备份 支付密码：952700',
+      appPackage: 'com.demo.wallet',
+      entryTexts: ['首页'],
+      rawNotes: '常规流程备注',
+    });
+    expect(inSkillName.blockedHighRisk).toBe(true);
+    expect(inSkillName.skillName).toBe('钱包备份 [BLOCKED_HIGH_RISK_CREDENTIAL]');
+    expect(inSkillName.skillName).not.toContain('952700');
+    expect(inSkillName.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          field: 'skillName',
+          category: 'url_secret_token',
+          replacement: '[BLOCKED_HIGH_RISK_CREDENTIAL]',
+        }),
+      ]),
+    );
+
+    // 2) Credential in rawNotes when skillName is empty (previously skipped due to early return on empty skillName)
+    const emptySkillName = scrubSkillForSharing({
+      skillName: '',
+      appPackage: 'com.demo.bank',
+      entryTexts: ['确认'],
+      rawNotes: '银行卡密码=884422 仅本地调试',
+    });
+    expect(emptySkillName.blockedHighRisk).toBe(true);
+    expect(emptySkillName.sanitizedNotes).toBe('[BLOCKED_HIGH_RISK_CREDENTIAL] 仅本地调试');
+    expect(emptySkillName.sanitizedNotes).not.toContain('884422');
+    expect(emptySkillName.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          field: 'rawNotes',
+          category: 'url_secret_token',
+          replacement: '[BLOCKED_HIGH_RISK_CREDENTIAL]',
+        }),
+      ]),
+    );
+
+    // 3) 12-word BIP-39 seed phrase with trailing benign sentence after period
+    const words12 = [
+      'abandon', 'ability', 'able', 'about', 'above', 'absent',
+      'absorb', 'abstract', 'absurd', 'abuse', 'access', 'accident',
+    ];
+    const seed12 = scrubSkillForSharing({
+      skillName: '',
+      appPackage: 'com.demo.wallet',
+      entryTexts: ['首页'],
+      rawNotes: `seed phrase: ${words12.join(' ')}. Keep offline backup safe.`,
+    });
+    expect(seed12.blockedHighRisk).toBe(true);
+    expect(seed12.sanitizedNotes).toBe('[BLOCKED_HIGH_RISK_CREDENTIAL]. Keep offline backup safe.');
+    for (const word of words12) {
+      expect(seed12.sanitizedNotes).not.toContain(word);
+    }
+    expect(seed12.findings).toHaveLength(1);
+    expect(seed12.findings[0]).toMatchObject({
+      field: 'rawNotes',
+      category: 'url_secret_token',
+      replacement: '[BLOCKED_HIGH_RISK_CREDENTIAL]',
+    });
+
+    // 4) 24-word seed phrase with Chinese label and trailing Chinese punctuation, plus multiple credentials & repeated calls
+    const words24 = [
+      'account', 'accuse', 'achieve', 'acid', 'acoustic', 'acquire',
+      'across', 'act', 'action', 'actor', 'actress', 'actual',
+      'adapt', 'add', 'addict', 'address', 'adjust', 'admit',
+      'adult', 'advance', 'advice', 'aerobic', 'affair', 'afford',
+    ];
+    const multiInput = {
+      skillName: `mnemonic: ${words12.slice(0, 4).join(' ')}`,
+      appPackage: 'com.demo.wallet',
+      entryTexts: ['首页'],
+      rawNotes: `助记词：${words24.join(' ')}。请勿外传\n支付密码：112233`,
+    };
+    for (let i = 0; i < 2; i += 1) {
+      const res = scrubSkillForSharing(multiInput);
+      expect(res.blockedHighRisk).toBe(true);
+      expect(res.skillName).toBe('[BLOCKED_HIGH_RISK_CREDENTIAL]');
+      expect(res.sanitizedNotes).toBe('[BLOCKED_HIGH_RISK_CREDENTIAL]。请勿外传\n[BLOCKED_HIGH_RISK_CREDENTIAL]');
+      for (const word of [...words12.slice(0, 4), ...words24]) {
+        expect(res.skillName).not.toContain(word);
+        expect(res.sanitizedNotes).not.toContain(word);
+      }
+      expect(res.sanitizedNotes).not.toContain('112233');
+      const highRiskFindings = res.findings.filter((f) => f.replacement === '[BLOCKED_HIGH_RISK_CREDENTIAL]');
+      expect(highRiskFindings).toHaveLength(3);
+    }
+
+    // 5) Linear-time anti-ReDoS check on adversarial repeated seed phrase labels and spaces
+    const adversarial = `${'seed phrase:'.repeat(500)}${' '.repeat(20000)}\nnormal note`;
+    const t0 = performance.now();
+    const advRes = scrubSkillForSharing({
+      skillName: 'ReDoS Guard',
+      appPackage: 'com.demo.wallet',
+      entryTexts: ['首页'],
+      rawNotes: adversarial,
+    });
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(advRes.sanitizedNotes).toContain('normal note');
+  });
+
   it('seals deterministic HMAC-SHA256 NIP-44 envelope and rejects wrong salt, MAC tamper, or runnable mutation', () => {
     const closedLoop = runEndToEndSkillClosedLoop({ maskPrivatePackage: true });
     const { exportEnvelope } = closedLoop;
