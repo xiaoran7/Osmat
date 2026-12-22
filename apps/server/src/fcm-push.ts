@@ -359,6 +359,8 @@ export class FcmPushService {
     body: string;
     type?: 'reply' | 'approval' | 'test' | 'alert';
     sessionId?: string;
+    runnerId?: string;
+    url?: string;
     approvalId?: string;
     deviceId?: string;
     suppressWhenPcActive?: boolean;
@@ -446,6 +448,27 @@ export class FcmPushService {
     let pruned = 0;
     let lastErr = '';
 
+    const cleanSessionId = input.sessionId?.trim() || '';
+    const cleanRunnerId = input.runnerId?.trim() || '';
+    const rawUrl = input.url?.trim() || '';
+    const safeUrl = (() => {
+      if (rawUrl && rawUrl.startsWith('/') && !rawUrl.startsWith('//')) {
+        try {
+          const parsed = new URL(rawUrl, 'https://osmat.local');
+          if (parsed.origin === 'https://osmat.local') {
+            const normalized = `${parsed.pathname || '/'}${parsed.search}${parsed.hash}`;
+            if (normalized !== '/') return normalized;
+          }
+        } catch {
+          // ignore malformed relative url
+        }
+      }
+      if (cleanSessionId && cleanRunnerId) {
+        return `/?${new URLSearchParams({ runner: cleanRunnerId, session: cleanSessionId }).toString()}`;
+      }
+      return '';
+    })();
+
     for (const dev of targets) {
       const payload = {
         message: {
@@ -455,7 +478,9 @@ export class FcmPushService {
             body: cleanBody,
             type: input.type ?? 'alert',
             channelId: OSMAT_FCM_CHANNEL_ID,
-            ...(input.sessionId?.trim() ? { sessionId: input.sessionId.trim() } : {}),
+            ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+            ...(cleanRunnerId ? { runnerId: cleanRunnerId } : {}),
+            ...(safeUrl ? { url: safeUrl } : {}),
             ...(input.approvalId?.trim() ? { approvalId: input.approvalId.trim() } : {}),
           },
           android: {

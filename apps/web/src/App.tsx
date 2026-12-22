@@ -23,6 +23,7 @@ import { I18nProvider, type OsmatLocale } from './i18n/messages';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
 import { applyUiPrefsToDom, dispatchOsmatNotification, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
+import { hasInitialRemoteDeepLink, useWebPushDeepLink } from './state/useWebPushDeepLink';
 import { useAppNotifications } from './state/useAppNotifications';
 import { useAgentHubStore } from './state/useAgentHubStore';
 import { useDovetPluginStore } from './state/useDovetPluginStore';
@@ -113,7 +114,7 @@ export function App() {
     agentHubBaseUrl: store.settings.agentHubBaseUrl,
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
     agentHubTokenMasked: store.settings.agentHubTokenMasked,
-    initialTarget: initialStage.lastRemoteTarget,
+    initialTarget: hasInitialRemoteDeepLink() ? null : initialStage.lastRemoteTarget,
     onToast: store.pushToast,
   });
   const magpiePlugin = useMagpiePluginStore({
@@ -524,17 +525,17 @@ export function App() {
     !store.checkpointsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
   useAndroidPushAndDeepLink({
-    floatingSessionKey: !chatVisible ? '' : agentHub.activeSession
-      ? 'ah:' + agentHub.activeSession.runnerId + '::' + agentHub.activeSession.hubSessionId
-      : localChatId ?? '',
-    connectionMode: store.connectionMode,
-    agentHubConfigured: agentHub.configured,
-    agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
-    agentHubSessions: agentHub.sessions,
-    onOpenRemoteSession: openRemoteSessionWithTransition,
-    onOpenAgentHubLobby: openAgentHubSidebar,
+    floatingSessionKey: !chatVisible ? '' : agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '',
+    connectionMode: store.connectionMode, agentHubConfigured: agentHub.configured,
+    agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled), agentHubSessions: agentHub.sessions,
+    onOpenRemoteSession: openRemoteSessionWithTransition, onOpenAgentHubLobby: openAgentHubSidebar,
     onOpenLocalSession: (sid) => { switchStageRef.current('local', { clearRemote: true }); storeRef.current.selectSession(sid); },
     onCloseSettings: () => storeRef.current.setSettingsOpen(false),
+  });
+  useWebPushDeepLink({
+    primaryStage, activeTarget: agentHub.activeTarget, configured: agentHub.configured, fromCache: agentHub.fromCache,
+    lastSyncedAt: agentHub.lastSyncedAt, sessions: agentHub.sessions, onOpenRemoteSession: openRemoteSessionWithTransition,
+    onClearRemoteTarget: agentHub.clearRemoteTarget, onCloseSettings: () => storeRef.current.setSettingsOpen(false),
   });
 
   const agentHubRef = useRef(agentHub);

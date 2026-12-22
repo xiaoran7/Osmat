@@ -294,6 +294,8 @@ export async function handleOsmatProductRoute(
       body: msgBody,
       type,
       sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+      runnerId: typeof body.runnerId === 'string' ? body.runnerId : undefined,
+      url: typeof body.url === 'string' ? body.url : undefined,
       approvalId: typeof body.approvalId === 'string' ? body.approvalId : undefined,
       deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
       suppressWhenPcActive: !isTest && body.suppressWhenPcActive === true,

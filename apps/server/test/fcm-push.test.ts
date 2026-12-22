@@ -341,4 +341,90 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     expect(sendNetErr.error).toContain('ECONNREFUSED');
     expect(sendNetErr.message).not.toContain('fetch failed');
   });
+
+  it('includes normalized deep-link runnerId/sessionId/url metadata and rejects cross-origin push urls', async () => {
+    const dataDir = makeTemp('osmat-fcm-dl-data-');
+    const wsDir = makeTemp('osmat-fcm-dl-ws-');
+    const secDir = makeTemp('osmat-fcm-dl-sec-');
+
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const saPath = join(secDir, 'fcm-service-account.json');
+    writeFileSync(
+      saPath,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: 'osmat-demo-proj',
+        private_key_id: 'key-id-dl',
+        private_key: privateKey,
+        client_email: 'firebase-adminsdk@osmat-demo-proj.iam.gserviceaccount.com',
+        token_uri: 'https://oauth2.googleapis.com/token',
+      }),
+      'utf8',
+    );
+
+    const sentData: Array<Record<string, string>> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.dl-tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { message?: { data?: Record<string, string> } };
+      if (body.message?.data) sentData.push(body.message.data);
+      return new Response(JSON.stringify({ name: 'projects/osmat-demo-proj/messages/dl-1' }), { status: 200 });
+    };
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      fcmServiceAccountPath: saPath,
+      fetchImpl: mockFetch,
+      skipAdbProbe: true,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    await fetch(`${url}/v1/notifications/fcm/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'valid-android-fcm-device-token-dl-1234567890' }),
+    });
+
+    // 1. Synthesizes /?runner=...&session=... when runnerId + sessionId are provided without url
+    const res1 = await fetch(`${url}/v1/notifications/fcm/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Approval needed',
+        body: 'Confirm command',
+        runnerId: 'runner-alpha-1',
+        sessionId: 'sess-alpha-001',
+      }),
+    });
+    expect(res1.status).toBe(200);
+    expect(sentData[0]?.runnerId).toBe('runner-alpha-1');
+    expect(sentData[0]?.sessionId).toBe('sess-alpha-001');
+    expect(sentData[0]?.url).toBe('/?runner=runner-alpha-1&session=sess-alpha-001');
+
+    // 2. Rejects cross-origin url and falls back to synthesized relative deep link
+    const res2 = await fetch(`${url}/v1/notifications/fcm/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Reply ready',
+        body: 'Done',
+        runnerId: 'runner-alpha-1',
+        sessionId: 'sess-alpha-002',
+        url: 'https://evil.example/phish',
+      }),
+    });
+    expect(res2.status).toBe(200);
+    expect(sentData[1]?.url).toBe('/?runner=runner-alpha-1&session=sess-alpha-002');
+  });
 });

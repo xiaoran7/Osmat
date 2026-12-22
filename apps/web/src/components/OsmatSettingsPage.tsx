@@ -371,7 +371,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           return (
             <PlatformAccountPanel
               store={store}
-              onWorkspaceSwitched={() => void agentHub?.refreshSnapshot({ forceHello: true })}
+              onWorkspaceSwitched={() => {
+                agentHub?.clearRemoteTarget();
+                void agentHub?.refreshSnapshot({ forceHello: true });
+              }}
             />
           );
         case 'plugins':
