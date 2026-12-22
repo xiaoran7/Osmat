@@ -11,6 +11,7 @@ import {
   validateAcpPluginManifest,
   validateAcpSessionUpdateNotification,
 } from '@xiaoran7/agenthub-remote-core/acp';
+import { pcSessionNotes } from '@osmat/harness';
 import { getUnconnectedAgentHubFleet } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
 
@@ -81,5 +82,40 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'agenthub/discover', params: {} }),
     );
     expect(validateAcpJsonRpcResponse(JSON.parse(discoverLines[0]!)).ok).toBe(true);
+  });
+
+  it('scopes pcSessionNotes to active account while preserving legacy unscoped notes', () => {
+    const now = '2026-12-22T09:00:00Z';
+    const branch = [
+      {
+        id: 'e-legacy',
+        kind: 'tool_result' as const,
+        toolName: 'pc_control',
+        createdAt: now,
+        content: JSON.stringify({ data: { runnerId: 'pc-legacy', hubSessionId: 'hub-legacy', cursor: 3, state: 'idle' } }),
+      },
+      {
+        id: 'e-acct-a',
+        kind: 'tool_result' as const,
+        toolName: 'pc_control',
+        createdAt: now,
+        content: JSON.stringify({ data: { runnerId: 'pc-a', hubSessionId: 'hub-a', cursor: 5, state: 'idle', accountScope: 'usr-a' } }),
+      },
+      {
+        id: 'e-acct-b',
+        kind: 'tool_result' as const,
+        toolName: 'pc_control',
+        createdAt: now,
+        content: JSON.stringify({ data: { runnerId: 'pc-b', hubSessionId: 'hub-b', cursor: 9, state: 'idle', accountScope: 'usr-b' } }),
+      },
+    ];
+
+    const notesForB = pcSessionNotes(branch, 'usr-b');
+    expect(notesForB.some((n) => n.includes('hub-b'))).toBe(true);
+    expect(notesForB.some((n) => n.includes('hub-a'))).toBe(false);
+    expect(notesForB.some((n) => n.includes('hub-legacy'))).toBe(true);
+
+    const notesUnscoped = pcSessionNotes(branch);
+    expect(notesUnscoped).toHaveLength(3);
   });
 });

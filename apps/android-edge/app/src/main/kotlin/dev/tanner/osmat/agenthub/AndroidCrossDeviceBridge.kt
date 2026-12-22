@@ -314,6 +314,10 @@ class AndroidCrossDeviceBridge(
 
     fun wakeRelay() = relayWorker.wake()
 
+    fun resetRelayForAccountChange() = relayWorker.resetForAccountChange()
+
+    internal fun relayResetGeneration(): Long = relayWorker.currentResetGeneration()
+
     fun setNetworkAvailable(available: Boolean) = relayWorker.setNetworkAvailable(available)
 
     internal fun handlePollBody(

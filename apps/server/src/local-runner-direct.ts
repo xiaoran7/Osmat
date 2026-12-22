@@ -89,6 +89,13 @@ export class LocalOsmatRunnerDirectClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
+  public invalidateAccountCaches(): void {
+    this.snapGeneration += 1;
+    this.cachedLiveSnap = null;
+    this.cachedLightSnap = null;
+    this.cachedPathToWsId.clear();
+  }
+
   private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {
     if (labels) {
       for (const [wsId, labelPath] of Object.entries(labels)) {

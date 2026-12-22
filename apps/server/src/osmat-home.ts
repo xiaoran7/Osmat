@@ -229,19 +229,38 @@ export function migrateLegacyRunnerConfig(
  * Persists strictly non-secret gateway endpoint alignment into `~/.Osmat/runner/gateway-sync.json`
  * after Osmat signs in so `osmat-runner` stays aware of the active cloud relay without double login.
  */
-export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string): void {
+export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string, accountId?: string): void {
   const cleanUrl = gatewayUrl.trim().replace(/\/+$/, '');
   if (!cleanUrl) return;
+  const cleanAccount = accountId?.trim().toLowerCase() ?? '';
   try {
     const runnerDir = join(resolve(osmatHomeDir), 'runner');
     mkdirSync(runnerDir, { recursive: true });
     writeAtomicUtf8Sync(
       join(runnerDir, 'gateway-sync.json'),
-      `${JSON.stringify({ gatewayUrl: cleanUrl, source: 'osmat-login', syncedAt: new Date().toISOString() }, null, 2)}\n`,
+      `${JSON.stringify({
+        gatewayUrl: cleanUrl,
+        ...(cleanAccount ? { accountId: cleanAccount } : {}),
+        source: 'osmat-login',
+        syncedAt: new Date().toISOString(),
+      }, null, 2)}\n`,
       false,
     );
   } catch {
     /* non-fatal best-effort metadata sync */
+  }
+}
+
+export function clearRunnerAccountHint(osmatHomeDir: string): void {
+  try {
+    const syncPath = join(resolve(osmatHomeDir), 'runner', 'gateway-sync.json');
+    if (!existsSync(syncPath)) return;
+    const raw = JSON.parse(readFileSync(syncPath, 'utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    delete raw.accountId;
+    writeAtomicUtf8Sync(syncPath, `${JSON.stringify({ ...raw, syncedAt: new Date().toISOString() }, null, 2)}\n`, false);
+  } catch {
+    /* non-fatal best-effort metadata cleanup */
   }
 }
 

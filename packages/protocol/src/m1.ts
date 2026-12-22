@@ -330,6 +330,7 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   agentsMdContent?: string;
   startInstruction?: string;
   coordinationContext?: string;
+  agentHubAccountScope?: string;
   conversationDate?: string;
   promptCache?: PromptCachePort;
   memoryStore?: DeclarativeMemoryStorePort;

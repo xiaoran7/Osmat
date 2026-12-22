@@ -148,6 +148,32 @@ function safeHostLabel(rawUrl: string): string {
   try { return new URL(rawUrl).host || rawUrl; } catch { return rawUrl; }
 }
 
+export function normalizeAgentHubAccountId(accountObj: unknown, fallbackEmail?: string): string {
+  const readStr = (obj: Record<string, unknown> | null, keys: readonly string[]): string => {
+    if (!obj) return '';
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim().toLowerCase();
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+    }
+    return '';
+  };
+  const root = accountObj && typeof accountObj === 'object' && !Array.isArray(accountObj)
+    ? (accountObj as Record<string, unknown>)
+    : null;
+  const nested = (root?.user && typeof root.user === 'object' && !Array.isArray(root.user)
+    ? root.user
+    : root?.account && typeof root.account === 'object' && !Array.isArray(root.account)
+      ? root.account
+      : root) as Record<string, unknown> | null;
+  const id = readStr(nested, ['id', 'user_id', 'userId', 'account_id', 'accountId', 'sub'])
+    || readStr(root, ['user_id', 'userId', 'account_id', 'accountId'])
+    || readStr(nested, ['email'])
+    || readStr(root, ['email']);
+  if (id) return id.replace(/[\r\n]+/g, '').trim().toLowerCase();
+  return (fallbackEmail ?? '').replace(/[\r\n]+/g, '').trim().toLowerCase();
+}
+
 function writeSseJsonError(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
   const buf = Buffer.from(JSON.stringify(payload), 'utf8');
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(buf.length) });
@@ -269,7 +295,7 @@ export class AgentHubGatewayClient {
     return this.sendUpstream({ ...request, url: base + path });
   }
 
-  public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean } {
+  public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean; accountId: string } {
     const s = this.productStore.getSettings();
     const raw = s.agentHubBaseUrl.trim();
     const validated = raw ? validateAgentHubBaseUrl(raw) : null;
@@ -277,7 +303,12 @@ export class AgentHubGatewayClient {
       configured: raw.length > 0,
       baseUrl: validated?.ok ? validated.baseUrl : raw,
       hasAuth: s.agentHubToken.trim().length > 0 || s.agentHubCookie.trim().length > 0,
+      accountId: (s.agentHubAccountId ?? '').trim().toLowerCase(),
     };
+  }
+
+  public getActiveAccountScope(): string {
+    return (this.productStore.getSettings().agentHubAccountId ?? '').trim().toLowerCase();
   }
 
   public async login(params: {
@@ -331,14 +362,17 @@ export class AgentHubGatewayClient {
       const bodyToken = (typeof parsed.token === 'string' && parsed.token.trim()) || (typeof parsed.accessToken === 'string' && parsed.accessToken.trim()) || '';
       if (!cookie && !bodyToken) return this.fail(502, 'MISSING_SESSION_COOKIE', 'AgentHub login succeeded without a session cookie or token.');
 
+      const accountId = normalizeAgentHubAccountId(parsed, cleanEmail);
+      this.inFlightGets.clear();
       this.productStore.updateSettings({
         agentHubBaseUrl: validated.baseUrl,
-        ...(cookie ? { agentHubCookie: cookie } : {}),
-        ...(bodyToken ? { agentHubToken: bodyToken } : {}),
+        agentHubCookie: cookie ?? '',
+        agentHubToken: bodyToken || '',
+        agentHubAccountId: accountId,
         ...(cfId ? { agentHubCfClientId: cfId } : {}),
         ...(cfSecret ? { agentHubCfClientSecret: cfSecret } : {}),
       });
-      return { ok: true, status: 200, body: { ok: true, authenticated: true, baseUrl: validated.baseUrl, account: parsed.user ?? parsed.account ?? { email: cleanEmail } } };
+      return { ok: true, status: 200, body: { ok: true, authenticated: true, baseUrl: validated.baseUrl, accountId, account: parsed.user ?? parsed.account ?? { email: cleanEmail } } };
     } catch (err) {
       const info = describeGatewayFetchError(err, REQUEST_TIMEOUT_MS);
       const host = safeHostLabel(validated.baseUrl);
@@ -347,7 +381,8 @@ export class AgentHubGatewayClient {
   }
 
   public logout(): void {
-    this.productStore.updateSettings({ agentHubToken: '', agentHubCookie: '' });
+    this.inFlightGets.clear();
+    this.productStore.updateSettings({ agentHubToken: '', agentHubCookie: '', agentHubAccountId: '' });
   }
 
   /**

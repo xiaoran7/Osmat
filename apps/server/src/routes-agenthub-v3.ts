@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
+import { handleAgentHubLoginLifecycle, handleAgentHubLogoutLifecycle } from './agenthub-account-lifecycle.js';
 import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayClient } from './agenthub-client.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
@@ -408,52 +409,13 @@ export async function handleEmbeddedAgentHubRoute(
       cfClientId: typeof body.cfClientId === 'string' ? body.cfClientId : undefined,
       cfClientSecret: typeof body.cfClientSecret === 'string' ? body.cfClientSecret : undefined,
     });
-    if (outcome.status >= 200 && outcome.status < 300) {
-      const boundBaseUrl = ctx.productStore.getSettings().agentHubBaseUrl;
-      if (boundBaseUrl) {
-        // Best-effort single-sign-on auto-bind of local osmat-runner when installed on desktop
-        try {
-          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl);
-          if (confirmed.bound) {
-            outcome.body.runnerBinding = { attempted: false, bound: true, alreadyBound: true, deviceId: confirmed.deviceId };
-            runnerSidecar.syncGatewayHint(boundBaseUrl);
-            if (confirmed.deviceId) {
-              await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
-            }
-          } else {
-            const st = await runnerSidecar.getStatus(false);
-            if (st.running || st.binaryFound) {
-              const codeRes = await agentHubClient.createDeviceBindingCode(300);
-              if (codeRes.ok && codeRes.bindingCode) {
-                const targetGateway = codeRes.baseUrl || boundBaseUrl;
-                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode);
-                outcome.body.runnerBinding = {
-                  attempted: true,
-                  bound: bindRes.ok,
-                  alreadyBound: Boolean(bindRes.alreadyBound),
-                  deviceId: bindRes.deviceId ?? null,
-                  ...(bindRes.error ? { reason: bindRes.error } : {}),
-                };
-                if (bindRes.ok) {
-                  runnerSidecar.syncGatewayHint(targetGateway);
-                  if (bindRes.deviceId) {
-                    await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
-                  }
-                }
-              }
-            }
-          }
-        } catch {
-          /* best-effort single-sign-on runner sync never fails login */
-        }
-      }
-    }
+    await handleAgentHubLoginLifecycle(ctx, outcome);
     sendJson(res, outcome.status, outcome.body);
     return true;
   }
 
   if (method === 'POST' && pathname === '/v1/agenthub/logout') {
-    agentHubClient.logout();
+    handleAgentHubLogoutLifecycle(ctx);
     sendJson(res, 200, { ok: true, authenticated: false });
     return true;
   }

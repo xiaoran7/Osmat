@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  clearRunnerAccountHint,
   isFileStrictlyNewer,
   liveCodexEndpoint,
   migrateLegacyRunnerConfig,
@@ -20,6 +21,7 @@ import {
   syncRunnerGatewayHint,
   type LegacyRunnerMigrationResult,
 } from './osmat-home.js';
+import { resolveConfirmedRunnerBinding } from './agenthub-account-lifecycle.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
 
@@ -296,30 +298,27 @@ export class AgentHubRunnerSidecarManager {
     return migrateLegacyRunnerConfig(osmatHomeDir, this.agentHubHomeDir);
   }
 
-  public syncGatewayHint(gatewayUrl: string): void {
+  public syncGatewayHint(gatewayUrl: string, accountId?: string): void {
     const clean = gatewayUrl.trim();
     if (!clean) return;
-    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean);
+    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean, accountId);
     this.cachedStatus = null;
   }
 
-  /** Checks strictly persisted binding.json + identity.json (by mtime; never gateway-sync.json hints). */
-  public hasConfirmedBindingFor(gatewayUrl: string) {
-    const target = gatewayUrl.trim().replace(/\/+$/, '').toLowerCase();
-    if (!target) return { bound: false, deviceId: null, boundGateway: null, routes: [] };
-    const identity = this.readFreshestRunnerJson('identity.json');
-    const binding = this.readFreshestRunnerJson('binding.json');
-    const deviceId = typeof identity?.device_id === 'string' && identity.device_id.trim() ? identity.device_id.trim() : null;
-    const boundGateway = this.extractBoundGatewayFromBinding(binding);
-    const matched = Boolean(
-      deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
-      (!binding?.device_id || binding.device_id === deviceId),
-    );
-    const routes = matched && binding?.registered === true && binding.device_id === deviceId ? [
-      ...(Array.isArray(binding?.preferred_gateways) ? binding.preferred_gateways : []),
-      ...(Array.isArray(binding?.fallback_gateways) ? binding.fallback_gateways : []),
-    ].filter((value): value is string => typeof value === 'string') : [];
-    return { bound: matched, deviceId, boundGateway, routes };
+  public clearAccountBindingHint(): void {
+    clearRunnerAccountHint(dirname(this.osmatRunnerDir));
+    this.cachedStatus = null;
+  }
+
+  /** Checks strictly persisted binding.json + identity.json (and account hint when expectedAccountId is set). */
+  public hasConfirmedBindingFor(gatewayUrl: string, expectedAccountId?: string) {
+    return resolveConfirmedRunnerBinding({
+      gatewayUrl,
+      expectedAccountId,
+      identity: this.readFreshestRunnerJson('identity.json'),
+      binding: this.readFreshestRunnerJson('binding.json'),
+      gatewaySync: safeReadJson(join(this.osmatRunnerDir, 'gateway-sync.json')),
+    });
   }
 
   private async probeLocalStatusDetailed(timeoutMs = 4_000): Promise<LocalStatusProbe> {

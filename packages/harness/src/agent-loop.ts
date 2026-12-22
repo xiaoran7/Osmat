@@ -289,6 +289,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
       keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
       modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],
+      activeAccountScope: options.agentHubAccountScope,
     });
     const { trigger, tokensBefore, tokensAfter } = compaction;
     const automatic = trigger === 'threshold' || trigger === 'overflow-recovery';

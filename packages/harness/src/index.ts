@@ -149,3 +149,8 @@ export {
   seedPriorMessages,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+
+export {
+  pcSessionNotes,
+  prepareCheckpoint,
+} from './agent-context.js';

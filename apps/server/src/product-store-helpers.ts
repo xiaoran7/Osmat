@@ -28,6 +28,7 @@ export interface ProductSettings {
   agentHubBaseUrl: string;
   agentHubToken: string;
   agentHubCookie: string;
+  agentHubAccountId: string;
   agentHubCfClientId: string;
   agentHubCfClientSecret: string;
   sidebarPages: string[];
@@ -286,6 +287,7 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     agentHubBaseUrl: typeof patch.agentHubBaseUrl === 'string' ? stripCredentialCrLf(patch.agentHubBaseUrl) : base.agentHubBaseUrl,
     agentHubToken: typeof patch.agentHubToken === 'string' ? stripCredentialCrLf(patch.agentHubToken) : base.agentHubToken,
     agentHubCookie: typeof patch.agentHubCookie === 'string' ? stripCredentialCrLf(patch.agentHubCookie) : base.agentHubCookie,
+    agentHubAccountId: typeof patch.agentHubAccountId === 'string' ? stripCredentialCrLf(patch.agentHubAccountId).toLowerCase() : (base.agentHubAccountId ?? ''),
     agentHubCfClientId: typeof patch.agentHubCfClientId === 'string' ? stripCredentialCrLf(patch.agentHubCfClientId) : base.agentHubCfClientId,
     agentHubCfClientSecret: typeof patch.agentHubCfClientSecret === 'string' ? stripCredentialCrLf(patch.agentHubCfClientSecret) : base.agentHubCfClientSecret,
     sidebarPages: pages,
@@ -316,6 +318,7 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
       agentHubBaseUrl: defaultAgentHubBaseUrl,
       agentHubToken: stripCredentialCrLf(process.env.OSMAT_AGENTHUB_TOKEN || process.env.AGENTHUB_TOKEN || ''),
       agentHubCookie: '',
+      agentHubAccountId: '',
       agentHubCfClientId: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_ID || ''),
       agentHubCfClientSecret: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_SECRET || ''),
       sidebarPages: [...DEFAULT_SIDEBAR_PAGES],
@@ -357,21 +360,43 @@ export function applyOriginSafeSettingsPatch(
     }
   }
 
+  const nextToken = typeof patch.agentHubToken === 'string' ? stripCredentialCrLf(patch.agentHubToken) : null;
+  const nextCookie = typeof patch.agentHubCookie === 'string' ? stripCredentialCrLf(patch.agentHubCookie) : null;
+  const hasExplicitAccountId = typeof patch.agentHubAccountId === 'string';
+
   if (typeof patch.agentHubBaseUrl === 'string') {
     const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl || defaults.defaultAgentHubBaseUrl);
     const nextHubUrl = stripCredentialCrLf(patch.agentHubBaseUrl);
     const nextHubOrigin = extractNormalizedOrigin(nextHubUrl || defaults.defaultAgentHubBaseUrl);
     if (prevHubOrigin !== nextHubOrigin) {
-      if (!(typeof patch.agentHubToken === 'string' && stripCredentialCrLf(patch.agentHubToken).length > 0)) {
+      if (!(nextToken && nextToken.length > 0)) {
         sanitizedPatch.agentHubToken = '';
       }
-      if (!(typeof patch.agentHubCookie === 'string' && stripCredentialCrLf(patch.agentHubCookie).length > 0)) {
+      if (!(nextCookie && nextCookie.length > 0)) {
         sanitizedPatch.agentHubCookie = '';
+      }
+      if (!hasExplicitAccountId) {
+        sanitizedPatch.agentHubAccountId = '';
       }
       if (!(typeof patch.agentHubCfClientSecret === 'string' && stripCredentialCrLf(patch.agentHubCfClientSecret).length > 0)) {
         sanitizedPatch.agentHubCfClientSecret = '';
       }
     }
+  }
+
+  // Enforce atomic credential replacement regardless of whether agentHubBaseUrl origin changed.
+  if (nextToken && nextToken.length > 0 && !(nextCookie && nextCookie.length > 0)) {
+    sanitizedPatch.agentHubCookie = '';
+    if (!hasExplicitAccountId && nextToken !== current.agentHubToken) {
+      sanitizedPatch.agentHubAccountId = '';
+    }
+  } else if (nextCookie && nextCookie.length > 0 && !(nextToken && nextToken.length > 0)) {
+    sanitizedPatch.agentHubToken = '';
+    if (!hasExplicitAccountId && nextCookie !== current.agentHubCookie) {
+      sanitizedPatch.agentHubAccountId = '';
+    }
+  } else if (!hasExplicitAccountId && nextToken === '' && nextCookie === '') {
+    sanitizedPatch.agentHubAccountId = '';
   }
 
   return normalizeProductSettings(current, sanitizedPatch);

@@ -85,12 +85,14 @@ class SecureConfigStore private constructor(
         val cookie: String = "",
         val cfClientId: String = "",
         val cfClientSecret: String = "",
+        val accountId: String = "",
     ) {
         fun toPublicJson(): JsonObject = buildJsonObject {
             put("agentHubBaseUrl", baseUrl)
             put("hasAgentHubAuth", token.isNotBlank() || cookie.isNotBlank())
             put("agentHubTokenMasked", maskApiKey(token.ifBlank { cookie }))
             put("hasAgentHubCfSecret", cfClientSecret.isNotBlank())
+            if (accountId.isNotBlank()) put("agentHubAccountId", accountId)
         }
     }
 
@@ -255,6 +257,7 @@ class SecureConfigStore private constructor(
         cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
         cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
         cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
+        accountId = getSecret(KEY_AGENTHUB_ACCOUNT_ID)?.trim().orEmpty(),
     )
 
     fun saveAgentHubConfig(
@@ -265,15 +268,29 @@ class SecureConfigStore private constructor(
         cfClientSecret: String? = null,
         clearAuth: Boolean = false,
         clearCfSecret: Boolean = false,
+        replaceAuth: Boolean = false,
+        accountId: String? = null,
     ): AgentHubGatewayConfig {
+        val prev = getAgentHubConfig()
         val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
-        val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
+        val effToken = unmaskedSecret(token)?.trim(); val effCookie = unmaskedSecret(cookie)?.trim(); val effCf = unmaskedSecret(cfClientSecret)
+        val normAccount = accountId?.trim()?.lowercase()
         baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
         if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
-            removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
+            removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE); removeSecret(KEY_AGENTHUB_ACCOUNT_ID)
+        } else if (replaceAuth) {
+            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, effToken.isNullOrBlank())
+            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, effCookie.isNullOrBlank())
+            updateSecretField(KEY_AGENTHUB_ACCOUNT_ID, normAccount, normAccount.isNullOrBlank())
         } else {
-            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, originChanged && effToken.isNullOrBlank())
-            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, originChanged && effCookie.isNullOrBlank())
+            val hasNewToken = !effToken.isNullOrBlank(); val hasNewCookie = !effCookie.isNullOrBlank()
+            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, (originChanged && !hasNewToken) || (hasNewCookie && !hasNewToken))
+            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, (originChanged && !hasNewCookie) || (hasNewToken && !hasNewCookie))
+            if (normAccount != null) {
+                updateSecretField(KEY_AGENTHUB_ACCOUNT_ID, normAccount, normAccount.isBlank())
+            } else if (originChanged || (hasNewToken && effToken != prev.token) || (hasNewCookie && effCookie != prev.cookie)) {
+                removeSecret(KEY_AGENTHUB_ACCOUNT_ID)
+            }
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
         updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
@@ -480,6 +497,47 @@ class SecureConfigStore private constructor(
         true
     }
 
+    fun prunePcSessionsForAccountChange(activeAccountId: String? = null): Int = synchronized(fileLock) {
+        val scope = activeAccountId?.trim()?.lowercase().orEmpty()
+        val existing = listSessions()
+        var pruned = 0
+        var changed = false
+        val updated = existing.map { session ->
+            var sessionChanged = false
+            val nextMsgs = session.messages.map { msg ->
+                val ctx = msg.checkpointContext
+                if (ctx == null || ctx.pcSessions.isEmpty()) {
+                    msg
+                } else {
+                    val kept = if (scope.isEmpty()) {
+                        emptyList()
+                    } else {
+                        ctx.pcSessions.filter { item ->
+                            val itemScope = ((item["accountScope"] ?: item["accountId"]) as? JsonPrimitive)
+                                ?.content?.trim()?.lowercase().orEmpty()
+                            itemScope.isNotEmpty() && itemScope == scope
+                        }
+                    }
+                    if (kept.size != ctx.pcSessions.size) {
+                        pruned += ctx.pcSessions.size - kept.size
+                        sessionChanged = true
+                        msg.copy(checkpointContext = ctx.copy(pcSessions = kept))
+                    } else {
+                        msg
+                    }
+                }
+            }
+            if (sessionChanged) {
+                changed = true
+                session.copy(messages = nextMsgs)
+            } else {
+                session
+            }
+        }
+        if (changed) persistSessions(updated)
+        pruned
+    }
+
     private fun persistSessions(records: List<StoredSessionRecord>) {
         storageDir.mkdirs()
         val f = File(storageDir, FILE_SESSIONS_JSON)
@@ -522,6 +580,7 @@ class SecureConfigStore private constructor(
         private const val KEY_AGENTHUB_BASE_URL = "agenthub_base_url"
         private const val KEY_AGENTHUB_TOKEN = "agenthub_token"
         private const val KEY_AGENTHUB_COOKIE = "agenthub_cookie"
+        private const val KEY_AGENTHUB_ACCOUNT_ID = "agenthub_account_id"
         private const val KEY_AGENTHUB_CF_ID = "agenthub_cf_id"
         private const val KEY_AGENTHUB_CF_SECRET = "agenthub_cf_secret"
         private const val KEY_MAGPIE_ENABLED = "magpie_plugin_enabled"

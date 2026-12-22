@@ -506,7 +506,8 @@ export class CrossDeviceBridge {
         if (commandId && (page.body.commandId !== commandId || !page.body.status)) {
           return { ok: false, code: 'COMMAND_STATUS_UNAVAILABLE', message: 'Gateway did not return the requested command status.' };
         }
-        return { ok: true, data: page.body };
+        const accountScope = this.agentHubClient.getActiveAccountScope();
+        return { ok: true, data: accountScope ? { ...page.body, accountScope } : page.body };
       }
       if (action === 'system_status') {
         const res = await this.agentHubClient.proxyJson('GET', `/v3/remote/runners/${encodeURIComponent(runnerId)}/system`);
@@ -550,7 +551,11 @@ export class CrossDeviceBridge {
           const payload = {
             client_cmd_id: clientCmdId, hub_session_id: hubSessionId, host_generation: target.hostGeneration, command,
           };
-          const session = { runnerId, hubSessionId, workspaceId, cursor, commandId: clientCmdId };
+          const accountScope = this.agentHubClient.getActiveAccountScope();
+          const session = {
+            runnerId, hubSessionId, workspaceId, cursor, commandId: clientCmdId,
+            ...(accountScope ? { accountScope } : {}),
+          };
           if (this.localRunnerDirect) {
             const direct = await this.localRunnerDirect.executeCommandDirect(runnerId, payload);
             if (direct.handled) {

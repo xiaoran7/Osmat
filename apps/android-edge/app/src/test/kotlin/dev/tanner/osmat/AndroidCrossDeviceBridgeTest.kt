@@ -2,6 +2,10 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.keepalive.LoopbackHttpCodec
+import dev.tanner.osmat.keepalive.LoopbackV2Routes
+import dev.tanner.osmat.keepalive.RemoteWork
+import dev.tanner.osmat.keepalive.RemoteWorkMonitor
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
@@ -567,6 +571,158 @@ class AndroidCrossDeviceBridgeTest {
             assertEquals("wss://rc.example.com/relay", plan["publicRelayUrl"]?.jsonPrimitive?.contentOrNull)
         } finally {
             stopServer()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sameOriginLoginReplacesCredentialsAtomicallyAndTearsDownAccountScopedState() {
+        val observedAuth = CopyOnWriteArrayList<Pair<String?, String?>>()
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val alive = AtomicBoolean(true)
+        val thread = Thread {
+            while (alive.get() && !server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    sock.use { s ->
+                        val ins = s.getInputStream()
+                        val headerBuf = StringBuilder()
+                        while (true) {
+                            val b = ins.read()
+                            if (b < 0) break
+                            headerBuf.append(b.toChar())
+                            if (headerBuf.length >= 4 && headerBuf.endsWith("\r\n\r\n")) break
+                        }
+                        val lines = headerBuf.toString().split("\r\n")
+                        val parts = lines.firstOrNull().orEmpty().split(' ')
+                        val method = parts.getOrNull(0).orEmpty()
+                        val target = parts.getOrNull(1).orEmpty()
+                        val headers = lines.drop(1).mapNotNull { line ->
+                            val idx = line.indexOf(':')
+                            if (idx <= 0) null else line.substring(0, idx).trim().lowercase() to line.substring(idx + 1).trim()
+                        }.toMap()
+                        val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                        val bodyBytes = ByteArray(contentLen)
+                        var off = 0
+                        while (off < contentLen) {
+                            val n = ins.read(bodyBytes, off, contentLen - off)
+                            if (n <= 0) break
+                            off += n
+                        }
+                        val body = String(bodyBytes, StandardCharsets.UTF_8)
+                        val (status, extraHdr, respBody) = when {
+                            method == "POST" && target == "/v1/auth/login" && body.contains("acct-a@example.test") ->
+                                Triple(200, "", """{"ok":true,"token":"tok-account-A","user":{"id":"usr-a","email":"acct-a@example.test"}}""")
+                            method == "POST" && target == "/v1/auth/login" ->
+                                Triple(200, "Set-Cookie: agent_pulse_session=cookie-account-B; Path=/; HttpOnly\r\n", """{"ok":true,"user":{"id":"usr-b","email":"acct-b@example.test"}}""")
+                            method == "GET" && target == "/v3/remote/sessions" -> {
+                                observedAuth.add(headers["authorization"] to headers["cookie"])
+                                Triple(200, "", """{"ok":true,"runners":[],"sessions":[]}""")
+                            }
+                            else -> Triple(404, "", """{"ok":false}""")
+                        }
+                        val bytes = respBody.toByteArray(StandardCharsets.UTF_8)
+                        val hdr = "HTTP/1.1 $status OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                            extraHdr + "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().apply { write(hdr.toByteArray(StandardCharsets.UTF_8)); write(bytes); flush() }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val tempDir = Files.createTempDirectory("osmat-android-acct-iso-").toFile()
+        try {
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x37 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            val ahClient = AgentHubGatewayClient(configStore = configStore)
+            val shell = EmbeddedPosixShell(workspaceRoot = tempDir)
+            val shizukuManager = ShizukuBinderManager(context = null)
+            val noopBackend = object : ShizukuStepExecutor.StepBackend {
+                override fun refreshStatus() = shizukuManager.refreshState()
+                override suspend fun dumpUiXml(displayId: Int) = ShizukuBinderManager.ShizukuXmlDumpResult(xml = "<hierarchy/>")
+                override suspend fun captureScreenshotBytes(displayId: Int) = ByteArray(0)
+                override suspend fun exec(argv: List<String>, timeoutMs: Long, idempotent: Boolean) =
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "")
+                override suspend fun setClipboardText(text: String) = true
+                override fun resolveLaunchComponent(query: String) = null
+                override fun displaySize(displayId: Int) = 1080 to 2400
+            }
+            val shizukuExecutor = ShizukuStepExecutor(context = null, backend = noopBackend, controller = shizukuManager.controller, settleDelayMs = 0L)
+            val bridge = AndroidCrossDeviceBridge(null, configStore, ahClient, shell, shizukuExecutor, null)
+            val monitor = RemoteWorkMonitor(onChange = {}, onFinish = {})
+            val routes = LoopbackV2Routes(
+                context = null, json = json, configStore = configStore, posixShell = shell,
+                shizukuManager = shizukuManager, shizukuExecutor = shizukuExecutor,
+                nowPlayingController = null, agentHubClient = ahClient,
+                crossDeviceBridge = bridge, onAccountStateReset = { monitor.clearWatching() },
+            )
+            val gwUrl = "http://127.0.0.1:${server.localPort}"
+
+            fun invokeRoute(method: String, path: String, body: String): String {
+                val out = java.io.ByteArrayOutputStream()
+                val req = LoopbackHttpCodec.ParsedHttpRequest(method, path, emptyMap(), emptyMap(), body)
+                val handled = routes.tryHandle(java.net.Socket(), req, emptyMap(), out, "127.0.0.1", 4391, false)
+                assertTrue("Expected route $method $path to be handled", handled)
+                return out.toString(StandardCharsets.UTF_8.name())
+            }
+
+            // 1. Login as Account A (Bearer token)
+            invokeRoute("POST", "/v1/agenthub/login", """{"baseUrl":"$gwUrl","email":"acct-a@example.test","password":"pw-a"}""")
+            assertEquals("tok-account-A", configStore.getAgentHubConfig().token)
+            assertEquals("", configStore.getAgentHubConfig().cookie)
+            assertEquals("usr-a", configStore.getAgentHubConfig().accountId)
+
+            // Seed Account A remote work watch + StoredContext.pcSessions
+            monitor.update(RemoteWork(runnerId = "pc-a", hubSessionId = "hub-a", startedAtMs = 1_000L, state = "running", start = true))
+            assertTrue(monitor.visibleWork().isNotEmpty())
+            configStore.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "s-1", title = "Delegation",
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "compaction", content = "summary",
+                            checkpointContext = SecureConfigStore.StoredContext(
+                                initialRequest = "check",
+                                pcSessions = listOf(
+                                    buildJsonObject { put("runnerId", "pc-a"); put("hubSessionId", "hub-a"); put("after", 4); put("accountScope", "usr-a") },
+                                    buildJsonObject { put("runnerId", "pc-b"); put("hubSessionId", "hub-b"); put("after", 2); put("accountScope", "usr-b") },
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val genBeforeSwitch = bridge.relayResetGeneration()
+
+            // 2. Same-origin login as Account B (Cookie) -> replaces token atomically, clears watch, prunes Account A pcSessions, resets relay
+            invokeRoute("POST", "/v1/agenthub/login", """{"baseUrl":"$gwUrl","email":"acct-b@example.test","password":"pw-b"}""")
+            val cfgB = configStore.getAgentHubConfig()
+            assertEquals("", cfgB.token)
+            assertEquals("agent_pulse_session=cookie-account-B", cfgB.cookie)
+            assertEquals("usr-b", cfgB.accountId)
+            assertTrue("RemoteWorkMonitor.watching must clear on account switch", monitor.visibleWork().isEmpty())
+            assertTrue("MobileNodeRelayWorker generation must advance on account switch", bridge.relayResetGeneration() > genBeforeSwitch)
+            val remainingPc = configStore.getSession("s-1")!!.messages.first().checkpointContext!!.pcSessions
+            assertEquals(1, remainingPc.size)
+            assertEquals("hub-b", remainingPc.first()["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+
+            // Subsequent request sends ONLY Cookie, zero leaked Bearer token
+            assertTrue(ahClient.proxyJson("GET", "/v3/remote/sessions", null).ok)
+            assertEquals(null to "agent_pulse_session=cookie-account-B", observedAuth.last())
+
+            // 3. Logout clears credentials, remaining pcSessions, and advances relay reset generation
+            val genBeforeLogout = bridge.relayResetGeneration()
+            invokeRoute("POST", "/v1/agenthub/logout", "")
+            val cfgAfterLogout = configStore.getAgentHubConfig()
+            assertEquals("", cfgAfterLogout.token)
+            assertEquals("", cfgAfterLogout.cookie)
+            assertEquals("", cfgAfterLogout.accountId)
+            assertTrue(configStore.getSession("s-1")!!.messages.first().checkpointContext!!.pcSessions.isEmpty())
+            assertTrue(bridge.relayResetGeneration() > genBeforeLogout)
+        } finally {
+            alive.set(false)
+            runCatching { server.close() }
+            thread.join(1_000)
             tempDir.deleteRecursively()
         }
     }

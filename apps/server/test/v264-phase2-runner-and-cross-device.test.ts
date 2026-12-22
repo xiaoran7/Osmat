@@ -484,4 +484,125 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
     expect(timeout).toMatchObject({ ok: false, data: { status: 'indeterminate', commandId: dispatched[2]?.client_cmd_id } });
     expect(dispatched).toHaveLength(3);
   });
+
+  it('replaces credentials atomically on same-origin login, re-binds runner on account switch, and tears down state on logout', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'osmat-acct-iso-'));
+    cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
+
+    const runnerDir = join(tempDir, 'runner');
+    mkdirSync(runnerDir, { recursive: true });
+    const LOCAL_WEB_TOKEN = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
+    const CSRF_TOKEN = 'aabbccddeeff00112233445566778899';
+    writeFileSync(join(runnerDir, 'local-web.token'), `${LOCAL_WEB_TOKEN}\n`, 'utf8');
+
+    const bindCalls: Array<{ binding_code: string; gateway: string }> = [];
+    const seenSessionAuth: Array<{ auth: string | null; cookie: string | null }> = [];
+    let activeDeviceId = 'dev-acct-a';
+
+    const fakeRunner = await startJsonServer((method, url, body, headers) => {
+      if (method === 'GET' && url === '/api/status') {
+        return { status: 200, body: { ok: true, device_id: activeDeviceId, host_generation: 'gen-iso-1' } };
+      }
+      if (method === 'GET' && url === '/') {
+        if (headers.authorization !== `Bearer ${LOCAL_WEB_TOKEN}`) return { status: 401, body: { error: 'unauthorized' } };
+        return { status: 200, body: {}, rawText: `<script>window.AppLayout = { csrfToken: "${CSRF_TOKEN}" };</script>` };
+      }
+      if (method === 'POST' && url === '/api/device/bind') {
+        if (headers.authorization !== `Bearer ${LOCAL_WEB_TOKEN}` || headers['x-agenthub-csrf'] !== CSRF_TOKEN) {
+          return { status: 403, body: { error: 'forbidden' } };
+        }
+        bindCalls.push({ binding_code: String(body.binding_code ?? ''), gateway: String(body.gateway ?? '') });
+        activeDeviceId = body.binding_code === 'CODE-B' ? 'dev-acct-b' : 'dev-acct-a';
+        writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: activeDeviceId }), 'utf8');
+        writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({
+          device_id: activeDeviceId, gateway: String(body.gateway ?? ''), registered: true,
+        }), 'utf8');
+        return { status: 200, body: { ok: true, binding: { device_id: activeDeviceId, registered: true } } };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+    cleanups.push(fakeRunner.close);
+
+    const fakeGateway = await startJsonServer((method, url, body, headers) => {
+      if (method === 'POST' && url === '/v1/auth/login') {
+        if (body.email === 'acct-a@example.test') {
+          return { status: 200, body: { ok: true, token: 'tok-account-A', user: { id: 'usr-a', email: 'acct-a@example.test' } } };
+        }
+        return {
+          status: 200,
+          headers: { 'Set-Cookie': ['agent_pulse_session=cookie-account-B; Path=/; HttpOnly'] },
+          body: { ok: true, user: { id: 'usr-b', email: 'acct-b@example.test' } },
+        };
+      }
+      if (method === 'POST' && url === '/v1/device-bindings') {
+        const isB = String(headers.cookie ?? '').includes('cookie-account-B');
+        return { status: 201, body: { binding_code: isB ? 'CODE-B' : 'CODE-A', expires_at: '2026-12-22T12:00:00Z' } };
+      }
+      if (method === 'GET' && url === '/v3/remote/sessions') {
+        seenSessionAuth.push({
+          auth: typeof headers.authorization === 'string' ? headers.authorization : null,
+          cookie: typeof headers.cookie === 'string' ? headers.cookie : null,
+        });
+        return { status: 200, body: { runners: [], sessions: [] } };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+    cleanups.push(fakeGateway.close);
+
+    const hub = createOsmatServer({
+      workspaceDir: tempDir,
+      dataDir: tempDir,
+      agentHubHomeDir: join(tempDir, 'legacy-agenthub'),
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      agentHubRunnerPort: fakeRunner.port,
+    });
+    const started = await hub.start(0, '127.0.0.1');
+    cleanups.push(() => hub.shutdown());
+    const base = started.url;
+    const gwUrl = `http://127.0.0.1:${fakeGateway.port}`;
+
+    // Login as Account A (Bearer token) -> binds runner for Account A
+    const loginA = await fetch(`${base}/v1/agenthub/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl: gwUrl, email: 'acct-a@example.test', password: 'pw-a' }),
+    });
+    expect(loginA.status).toBe(200);
+    expect(bindCalls.map((b) => b.binding_code)).toEqual(['CODE-A']);
+
+    // Same-origin login as Account B (Cookie) -> clears prior Bearer token & forces runner re-bind
+    const loginB = await fetch(`${base}/v1/agenthub/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl: gwUrl, email: 'acct-b@example.test', password: 'pw-b' }),
+    });
+    expect(loginB.status).toBe(200);
+    const loginBJson = (await loginB.json()) as { accountId?: string; runnerBinding?: { attempted?: boolean; deviceId?: string } };
+    expect(loginBJson.accountId).toBe('usr-b');
+    expect(loginBJson.runnerBinding?.attempted).toBe(true);
+    expect(loginBJson.runnerBinding?.deviceId).toBe('dev-acct-b');
+    expect(bindCalls.map((b) => b.binding_code)).toEqual(['CODE-A', 'CODE-B']);
+
+    // Subsequent gateway request sends ONLY Cookie, never Account A's Bearer token
+    const statusResp = await fetch(`${base}/v1/agenthub/status`);
+    expect(statusResp.status).toBe(200);
+    expect(seenSessionAuth.at(-1)).toEqual({ auth: null, cookie: 'agent_pulse_session=cookie-account-B' });
+
+    // Same-origin settings patch replacing cookie with token clears cookie atomically
+    const patchResp = await fetch(`${base}/v1/product/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentHubBaseUrl: gwUrl, agentHubToken: 'tok-manual-C' }),
+    });
+    expect(patchResp.status).toBe(200);
+    await fetch(`${base}/v1/agenthub/status`);
+    expect(seenSessionAuth.at(-1)).toEqual({ auth: 'Bearer tok-manual-C', cookie: null });
+
+    // Logout clears both credentials and accountId
+    const logoutResp = await fetch(`${base}/v1/agenthub/logout`, { method: 'POST' });
+    expect(logoutResp.status).toBe(200);
+    await fetch(`${base}/v1/agenthub/status`);
+    expect(seenSessionAuth.at(-1)).toEqual({ auth: null, cookie: null });
+  });
 });

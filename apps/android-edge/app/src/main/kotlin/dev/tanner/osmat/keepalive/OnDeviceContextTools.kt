@@ -36,7 +36,7 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
             put("runnerId", runner)
             put("hubSessionId", hub)
             put("after", cursor)
-            for (key in listOf("commandId", "status", "state", "code")) page[key]?.let { put(key, it) }
+            for (key in listOf("commandId", "status", "state", "code", "accountScope", "accountId")) page[key]?.let { put(key, it) }
         })
     }
     return StoredContext(first, tools.toList(), sessions.takeLast(3))

@@ -172,12 +172,16 @@ class AgentHubGatewayClient(
                 )
             }
 
+            val accountId = extractNormalizedAccountId(parsedLogin, cleanEmail)
+            inFlightGets.clear()
             configStore.saveAgentHubConfig(
                 baseUrl = validated.baseUrl,
                 token = bodyToken,
                 cookie = cookie,
                 cfClientId = effCfId.ifBlank { null },
                 cfClientSecret = effCfSecret.ifBlank { null },
+                replaceAuth = true,
+                accountId = accountId,
             )
             GatewayCallResult(
                 ok = true,
@@ -187,6 +191,7 @@ class AgentHubGatewayClient(
                     put("authenticated", true)
                     put("baseUrl", validated.baseUrl)
                     put("email", cleanEmail)
+                    if (accountId.isNotBlank()) put("accountId", accountId)
                 }.toString(),
             )
         } catch (e: Exception) {
@@ -207,7 +212,21 @@ class AgentHubGatewayClient(
         }
     }
 
+    private fun extractNormalizedAccountId(parsedLogin: JsonObject?, fallbackEmail: String): String {
+        val nested = (parsedLogin?.get("user") as? JsonObject)
+            ?: (parsedLogin?.get("account") as? JsonObject)
+            ?: parsedLogin
+        val keys = listOf("id", "user_id", "userId", "account_id", "accountId", "sub", "email")
+        for (k in keys) {
+            val v = nested?.get(k).strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedLogin?.get(k).strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            if (v != null) return v.lowercase()
+        }
+        return fallbackEmail.trim().lowercase()
+    }
+
     fun logout() {
+        inFlightGets.clear()
         configStore.saveAgentHubConfig(clearAuth = true)
     }
 

@@ -164,6 +164,10 @@ object OsmatWorkOverlayManager {
         closeSessionWindow()
     }
 
+    internal fun clearRemoteWorkWatching() {
+        remote.clearWatching()
+    }
+
     fun onAppForegroundChanged(context: Context, inForeground: Boolean) {
         appContext = context.applicationContext
         if (inForeground) closeSessionWindow() else openSessionWindow()

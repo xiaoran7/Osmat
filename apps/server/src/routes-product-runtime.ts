@@ -701,7 +701,9 @@ export async function handleProductRuntimeRoute(
         endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
         priorEntries: session.entries, initialTodos: session.todos,
         promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: productStore.skillsRegistry,
-        startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
+        startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}),
+        ...(settings.agentHubAccountId ? { agentHubAccountScope: settings.agentHubAccountId } : {}),
+        agentsMdContent, hostCapabilities, hostHandlers,
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {
           if (isRunStillAuthoritative()) {

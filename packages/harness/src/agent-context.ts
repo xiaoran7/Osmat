@@ -45,7 +45,8 @@ export function contextMeter(system: string[], tools: WireToolSchema[], messages
 }
 
 // Rebuild from original results so a later page replaces the previous cursor, even across repeated folds.
-function pcSessionNotes(branch: SessionTreeEntry[]) {
+export function pcSessionNotes(branch: SessionTreeEntry[], activeAccountScope?: string) {
+  const scope = activeAccountScope?.trim().toLowerCase() ?? '';
   const notes: string[] = [];
   const sessions = new Set<string>();
   for (let i = branch.length - 1; i >= 0 && sessions.size < 3; i--) {
@@ -54,6 +55,13 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     let data;
     try { data = JSON.parse(entry.content)?.data; } catch { continue; }
     if (!data?.runnerId || !data.hubSessionId || !Number.isSafeInteger(data.cursor)) continue;
+    const entryScope =
+      typeof data.accountScope === 'string' && data.accountScope.trim()
+        ? data.accountScope.trim().toLowerCase()
+        : typeof data.accountId === 'string' && data.accountId.trim()
+          ? data.accountId.trim().toLowerCase()
+          : '';
+    if (scope && entryScope && entryScope !== scope) continue;
     const { runnerId, hubSessionId, cursor, status, state, code } = data;
     const key = JSON.stringify([runnerId, hubSessionId]);
     if (sessions.has(key)) continue;
@@ -79,6 +87,7 @@ export function prepareCheckpoint(params: {
   modifiedFiles: string[];
   todos: TodoChecklistItem[];
   constraints: string[];
+  activeAccountScope?: string;
 }) {
   const { request, entries, leaf, messages, system, protocol } = params;
   const branch = sessionBranch(entries, leaf);
@@ -96,7 +105,7 @@ export function prepareCheckpoint(params: {
     .slice(-6).map(entry => `${entry.kind}: ${entry.content!.slice(0, 180)}`);
   const prior = previous?.compaction?.done.join('\n') ?? previous?.content;
   const details = [...new Set([prior?.slice(-1200), ...notes, request.summary, ...request.nextSteps ?? []].filter(Boolean))];
-  const resume = pcSessionNotes(branch);
+  const resume = pcSessionNotes(branch, params.activeAccountScope);
   if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${first.content.slice(0, 220)}`);
   const summary = buildStructuredCompactionSummary({
     goal: request.goal, customSummary: [...resume, ...details].join('\n'),
