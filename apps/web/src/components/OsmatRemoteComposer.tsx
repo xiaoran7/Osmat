@@ -85,8 +85,15 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const isWelcomeComposer = store.activeSession === null;
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const desktop = !isPlatformGateway && !isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
+  const canReconcileRemoteTarget =
+    isWelcomeComposer &&
+    stageVisible &&
+    Boolean(agentHub?.configured) &&
+    !agentHub?.loading &&
+    !agentHub?.fromCache &&
+    (agentHub?.lastSyncedAt != null || (agentHub?.runners.length ?? 0) > 0);
   const [remoteLaunchTarget, setRemoteLaunchTarget] = useRemoteLaunchTarget(
-    initialRemoteLaunchTarget, agentHub?.runners, isWelcomeComposer && stageVisible && Boolean(agentHub?.configured), desktop, isPlatformGateway,
+    initialRemoteLaunchTarget, agentHub?.runners, canReconcileRemoteTarget, desktop, isPlatformGateway,
   );
   const activeRemoteLaunch = isWelcomeComposer ? remoteLaunchTarget : null;
   const activeRemoteRunner = useMemo(
@@ -376,7 +383,15 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       if (launchingRemoteRef.current) return;
       const runner = agentHub?.runners.find((r) => r.id === activeRemoteLaunch.runnerId);
       if (!agentHub?.configured || !runner?.online) {
-        store.pushToast(isEn ? 'Target workstation is offline; pick another or switch to local.' : '目标工作站当前离线，请切换其他工作站或切回本机创建');
+        store.pushToast(
+          isPlatformGateway
+            ? (isEn
+                ? 'Target workstation is offline; pick another online workstation or pair a computer in Settings.'
+                : '目标工作站当前离线，请切换其他在线工作站或在设置中绑定电脑设备')
+            : (isEn
+                ? 'Target workstation is offline; pick another or switch to local.'
+                : '目标工作站当前离线，请切换其他工作站或切回本机创建'),
+        );
         return;
       }
       if (!resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect }).some(choice => choice.id === activeRemoteAgentId)) {
@@ -558,6 +573,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                   hideLocalAgents={isPlatformGateway}
                   currentRunnerId={activeRemoteLaunch?.runnerId} currentAgentId={activeRemoteAgentId || store.selectedAgentId}
                   isEn={isEn} isMobile={isMobile} anchorRef={agentWrapRef}
+                  onOpenWorkstationSettings={() => {
+                    setOpenMenu(null);
+                    if (onOpenGatewaySettings) onOpenGatewaySettings();
+                    else store.setSettingsOpen(true);
+                  }}
                   onSelectLocal={id => {
                     setRemoteLaunchTarget(null);
                     handleAgentSelect(id);

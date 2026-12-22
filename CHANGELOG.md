@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 平台网关前端模式（`VITE_OSMAT_PLATFORM_MODE=gateway`）在 `canReadLocalRunner()` 中跳过本机 Runner 探测，消除 localhost 冷启动时无效的 `/v3/remote/sessions?osmat_local=1` 请求；`useRemoteLaunchTarget` 在实时工作站快照到达时自动校验并清理已撤销或离线目标（无在线工作站时置空并同步清理 `localStorage`，有效在线目标保持不变）；首页空工作站横幅、目标选择器与远端 Agent 弹层空态均提供一键绑定按钮并直达设置页「工作站与设备」（`plugins`）标签；网关模式提交离线工作站时改为提示切换在线工作站或前往设置绑定设备，不再提示切回本机模式。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

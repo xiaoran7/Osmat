@@ -2,6 +2,10 @@
  * Unit & Contract Tests for Osmat Cloud Platform Gateway Mode (`platform-gateway.test.ts`).
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
   PlatformAccountError,
@@ -9,10 +13,22 @@ import {
   platformAccountErrorMessage,
   publicAssetUrl,
 } from '../src/lib/platformGateway';
-import { pickDefaultRemoteTarget } from '../src/state/useRemoteComposerPreferences';
+import { canReadLocalRunner } from '../src/state/agentHubSnapshot';
+import {
+  pickDefaultRemoteTarget,
+  reconcileRemoteTarget,
+} from '../src/state/useRemoteComposerPreferences';
+import {
+  ComposerRemoteAgentPopover,
+  ComposerRemoteTargetPicker,
+  type RemoteLaunchTarget,
+} from '../src/components/ComposerRemoteTargetPicker';
+import { OsmatWelcome } from '../src/components/OsmatWelcome';
 import { formatLocalizedConnectionLabel } from '../src/utils/copyLabels';
-import { MESSAGES } from '../src/i18n/messages';
+import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
+import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
+import type { OsmatProductStore } from '../src/types/product';
 
 describe('Osmat platform-gateway helpers', () => {
   afterEach(() => {
@@ -104,5 +120,154 @@ describe('Osmat platform-gateway helpers', () => {
         MESSAGES.en,
       ),
     ).toBe('Cloud gateway connected');
+  });
+
+  it('disables local-runner probe in platform-gateway builds even on localhost', () => {
+    vi.stubGlobal('window', {
+      location: {
+        href: 'http://127.0.0.1:4388/',
+        hostname: '127.0.0.1',
+        origin: 'http://127.0.0.1:4388',
+        protocol: 'http:',
+        port: '4388',
+        pathname: '/',
+      },
+    });
+    try {
+      vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', '');
+      expect(canReadLocalRunner()).toBe(true);
+
+      vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
+      expect(canReadLocalRunner()).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reconciles revoked and offline persisted targets while preserving valid online selections', () => {
+    const makeRunner = (id: string, online: boolean, ws = 'ws-1'): RemoteRunnerInfo => ({
+      id,
+      online,
+      hostGeneration: 'g1',
+      deviceName: `PC-${id}`,
+      workspaces: [ws],
+      workspaceLabels: { [ws]: `D:/Work/${id}` },
+      remoteFsSupported: true,
+      codexTurnSteer: true,
+      availableAgents: [
+        { id: 'codex', label: 'Codex', available: true, launchable: true },
+        { id: 'claude_code', label: 'Claude Code', available: true, launchable: true },
+      ],
+      candidates: [],
+      hasFullDiscovery: true,
+    });
+
+    const validTarget: RemoteLaunchTarget = {
+      runnerId: 'r_on',
+      runnerName: 'PC-r_on',
+      workspacePath: 'ws-1',
+      displayPath: 'D:/Work/r_on',
+      label: 'r_on',
+      agentType: 'codex',
+    };
+
+    // Valid online selection is preserved without reset
+    expect(reconcileRemoteTarget(validTarget, [makeRunner('r_on', true)], false, true)).toBeNull();
+
+    // Missing/revoked runner clears to null when no other online runner exists
+    expect(reconcileRemoteTarget(validTarget, [], false, true)).toEqual({ next: null, persist: true });
+
+    // Offline runner under requireRemote falls back to another online workstation
+    const fallback = reconcileRemoteTarget(
+      validTarget,
+      [makeRunner('r_on', false), makeRunner('r_backup', true, 'ws-2')],
+      false,
+      true,
+    );
+    expect(fallback?.persist).toBe(true);
+    expect(fallback?.next?.runnerId).toBe('r_backup');
+    expect(fallback?.next?.workspacePath).toBe('ws-2');
+
+    // Offline runner under requireRemote clears to null when all runners are offline
+    expect(reconcileRemoteTarget(validTarget, [makeRunner('r_on', false)], false, true)).toEqual({
+      next: null,
+      persist: true,
+    });
+  });
+
+  it('renders pairing CTAs in empty gateway picker/popover and routes empty CTAs to plugins tab', () => {
+    const fakeStore = {
+      connectionMode: 'platform-gateway',
+      hostCapabilities: { platform: 'web' },
+      agents: [],
+      settings: { upstreamBaseUrl: '', upstreamApiKey: '', hasUpstreamApiKey: false },
+      setSettingsOpen: vi.fn(),
+    } as unknown as OsmatProductStore;
+    const emptyAgentHub = {
+      configured: true,
+      loading: false,
+      runners: [],
+      onlineRunners: [],
+      allPendingApprovals: [],
+    } as unknown as AgentHubGlobalStore;
+
+    const welcomeHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'zh' },
+        createElement(OsmatWelcome, {
+          store: fakeStore,
+          agentHub: emptyAgentHub,
+          isMobile: false,
+          onOpenWorkstationSettings: vi.fn(),
+        }),
+      ),
+    );
+    expect(welcomeHtml).toContain('welcome-gateway-banner');
+    expect(welcomeHtml).toContain('前往设置绑定电脑设备');
+
+    const pickerHtml = renderToStaticMarkup(
+      createElement(ComposerRemoteTargetPicker, {
+        store: fakeStore,
+        agentHub: emptyAgentHub,
+        currentTarget: null,
+        isEn: false,
+        onSelectTarget: vi.fn(),
+        onBrowseRemoteFolder: vi.fn(),
+        onOpenGatewaySettings: vi.fn(),
+        onClose: vi.fn(),
+      }),
+    );
+    expect(pickerHtml).toContain('btn btn-compact btn-primary');
+    expect(pickerHtml).toContain('前往绑定电脑设备');
+
+    const popoverHtml = renderToStaticMarkup(
+      createElement(ComposerRemoteAgentPopover, {
+        runners: [],
+        localAgents: [],
+        hideLocalAgents: true,
+        currentAgentId: 'codex',
+        desktop: false,
+        isEn: false,
+        isMobile: false,
+        anchorRef: { current: null },
+        onSelectRemote: vi.fn(),
+        onSelectLocal: vi.fn(),
+        onOpenWorkstationSettings: vi.fn(),
+      }),
+    );
+    expect(popoverHtml).toContain('btn btn-compact btn-primary');
+    expect(popoverHtml).toContain('前往绑定电脑设备');
+
+    const appSrc = readFileSync(resolve(import.meta.dirname, '../src/App.tsx'), 'utf8');
+    expect(appSrc).toContain("onOpenWorkstationSettings={() => openSettingsAt('plugins')}");
+    expect(appSrc).toContain("store.connectionMode === 'platform-gateway' ? openSettingsAt('plugins') : openSettingsAt('connection', 'agenthub')");
+  });
+
+  it('uses remote-only offline toast copy in platform-gateway mode', () => {
+    const composerSrc = readFileSync(resolve(import.meta.dirname, '../src/components/OsmatRemoteComposer.tsx'), 'utf8');
+    expect(composerSrc).toContain('Target workstation is offline; pick another online workstation or pair a computer in Settings.');
+    expect(composerSrc).toContain('目标工作站当前离线，请切换其他在线工作站或在设置中绑定电脑设备');
   });
 });

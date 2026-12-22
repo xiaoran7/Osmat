@@ -1,4 +1,5 @@
 import { fetchRemoteSessionsSnapshot, retainMissingSessions, type RemoteSessionsSnapshot } from '../lib/agenthubRemoteClient';
+import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { localPageUrl } from '../utils/externalLinks';
 import { isAndroidLoopbackHostRuntime } from './productAndroidBridge';
 import { resolveHubApiUrl } from './productApiClient';
@@ -7,7 +8,7 @@ type Snapshot = Awaited<ReturnType<typeof fetchRemoteSessionsSnapshot>>;
 type SessionList = Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>;
 
 export function canReadLocalRunner() {
-  return typeof window !== 'undefined' && !isAndroidLoopbackHostRuntime() &&
+  return typeof window !== 'undefined' && !isPlatformGatewayBuild() && !isAndroidLoopbackHostRuntime() &&
     Boolean(localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href));
 }
 

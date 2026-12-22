@@ -17,6 +17,7 @@ export interface OsmatWelcomeProps {
   agentHub?: AgentHubGlobalStore;
   isMobile: boolean;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
+  onOpenWorkstationSettings?: () => void;
   composerSlot?: ReactNode;
 }
 
@@ -24,6 +25,7 @@ export const OsmatWelcome = memo(function OsmatWelcome({
   store,
   agentHub,
   onOpenRemoteSession,
+  onOpenWorkstationSettings,
   composerSlot,
 }: OsmatWelcomeProps) {
   const { locale, t } = useI18n();
@@ -63,7 +65,7 @@ export const OsmatWelcome = memo(function OsmatWelcome({
           type="button"
           className="welcome-gateway-banner"
           {...intentPreloadHandlers(preloadSettingsPage)}
-          onClick={() => store.setSettingsOpen(true)}
+          onClick={() => (needsWorkstationSetup && onOpenWorkstationSettings ? onOpenWorkstationSettings() : store.setSettingsOpen(true))}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <IconShieldKey size={16} />

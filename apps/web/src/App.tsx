@@ -672,10 +672,9 @@ export function App() {
                   <div className={`remote-scroll-area${store.activeSession === null ? ' is-welcome-centered' : ''}`} onScroll={handleChatScroll}>
                     {store.activeSession === null ? (
                       <OsmatWelcome
-                        store={store}
-                        agentHub={agentHub}
-                        isMobile={isMobile}
+                        store={store} agentHub={agentHub} isMobile={isMobile}
                         onOpenRemoteSession={openRemoteSessionWithTransition}
+                        onOpenWorkstationSettings={() => openSettingsAt('plugins')}
                         composerSlot={
                           <OsmatRemoteComposer
                             store={store}
@@ -683,7 +682,7 @@ export function App() {
                             magpiePlugin={magpiePlugin}
                             dovetPlugin={dovetPlugin}
                             onOpenDovetStage={() => switchPrimaryStage('dovet')}
-                            onOpenGatewaySettings={() => openSettingsAt('connection', 'agenthub')}
+                            onOpenGatewaySettings={() => (store.connectionMode === 'platform-gateway' ? openSettingsAt('plugins') : openSettingsAt('connection', 'agenthub'))}
                             onOpenRemoteSession={openRemoteSessionWithTransition}
                             isMobile={isMobile}
                             stageVisible={isLocalStageVisible}
@@ -706,7 +705,7 @@ export function App() {
                       magpiePlugin={magpiePlugin}
                       dovetPlugin={dovetPlugin}
                       onOpenDovetStage={() => switchPrimaryStage('dovet')}
-                      onOpenGatewaySettings={() => openSettingsAt('connection', 'agenthub')}
+                      onOpenGatewaySettings={() => (store.connectionMode === 'platform-gateway' ? openSettingsAt('plugins') : openSettingsAt('connection', 'agenthub'))}
                       onOpenRemoteSession={openRemoteSessionWithTransition}
                       isMobile={isMobile}
                       stageVisible={isLocalStageVisible}

@@ -62,21 +62,48 @@ export function pickDefaultRemoteTarget(runners: readonly RemoteRunnerInfo[], de
   return null;
 }
 
+export function reconcileRemoteTarget(
+  target: RemoteLaunchTarget | null | undefined,
+  runners: readonly RemoteRunnerInfo[],
+  desktop: boolean,
+  requireRemote: boolean,
+): { next: RemoteLaunchTarget | null; persist: boolean } | null {
+  if (target === undefined) {
+    const restored = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
+    return restored ? { next: restored, persist: false } : null;
+  }
+  if (target === null) {
+    if (!requireRemote) return null;
+    const fallback = restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
+    return fallback ? { next: fallback, persist: false } : null;
+  }
+  const runner = runners.find(item => item.id === target.runnerId);
+  if (!runner || (requireRemote && !runner.online)) {
+    return { next: requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null, persist: true };
+  }
+  if (!runner.online) return null;
+  const workspaceValid = !target.workspacePath || buildCleanRunnerWorkspaces(runner).some(item =>
+    item.wireWorkspaceId === target.workspacePath || item.displayPath === target.workspacePath);
+  const options = { excludeOsmat: desktop && runner.localDirect };
+  const agentValid = resolveRunnerRemoteAgents(runner, { ...options, includeUnavailable: true })
+    .some(agent => agent.id === target.agentType);
+  if (workspaceValid && agentValid) return null;
+  return { next: requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null, persist: true };
+}
+
 export function useRemoteLaunchTarget(
   initial: RemoteLaunchTarget | null, runners: readonly RemoteRunnerInfo[] | undefined,
   canRestore: boolean, desktop: boolean, requireRemote = false,
 ) {
   const [target, setTarget] = useState<RemoteLaunchTarget | null | undefined>(() => initial ?? readWelcomeTarget());
   useLayoutEffect(() => {
-    if (!canRestore || !runners?.length) return;
-    if (target === undefined) {
-      const restored = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
-      if (restored) setTarget(restored);
-      return;
-    }
-    if (requireRemote && target === null) {
-      const fallback = restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
-      if (fallback) setTarget(fallback);
+    if (!canRestore || !runners) return;
+    const reconciled = reconcileRemoteTarget(target, runners, desktop, requireRemote);
+    if (!reconciled) return;
+    setTarget(reconciled.next);
+    if (reconciled.persist) {
+      if (reconciled.next) writeRememberedRemoteAgent(reconciled.next.runnerId, reconciled.next.agentType);
+      writeLocalJson(targetKey, reconciled.next);
     }
   }, [canRestore, desktop, requireRemote, runners, target]);
 
