@@ -126,6 +126,53 @@ export function decodeBlob(val: unknown, compressed: number): string {
   return String(val);
 }
 
+export function encodeActiveLeafId(val: string | null | undefined): string | null {
+  if (val === null) return '';
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed ? trimmed : null;
+  }
+  return null;
+}
+
+export function decodeActiveLeafId(val: unknown): string | null | undefined {
+  if (val === null || val === undefined) return undefined;
+  if (typeof val === 'string') return val === '' ? null : val;
+  return undefined;
+}
+
+export function encodeAllowedTools(tools: readonly unknown[] | undefined): string {
+  if (!Array.isArray(tools) || tools.length === 0) return '[]';
+  const cleaned = Array.from(
+    new Set(
+      tools
+        .filter((t): t is string => typeof t === 'string')
+        .map((t) => t.trim())
+        .filter(Boolean),
+    ),
+  );
+  return cleaned.length > 0 ? JSON.stringify(cleaned) : '[]';
+}
+
+export function decodeAllowedTools(raw: unknown): string[] | undefined {
+  if (typeof raw !== 'string' || raw.length <= 2) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const cleaned = Array.from(
+      new Set(
+        parsed
+          .filter((t): t is string => typeof t === 'string')
+          .map((t) => t.trim())
+          .filter(Boolean),
+      ),
+    );
+    return cleaned.length > 0 ? cleaned : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRow {
   let todos: TodoChecklistItem[] = [];
   if (typeof row.todos_json === 'string' && row.todos_json.length > 2) {
@@ -134,6 +181,8 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
       if (Array.isArray(parsed)) todos = parsed as TodoChecklistItem[];
     } catch { /* ignore */ }
   }
+  const activeLeafId = decodeActiveLeafId(row.active_leaf_id);
+  const allowedTools = decodeAllowedTools(row.allowed_tools_json);
   return {
     sessionId: String(row.session_id),
     title: String(row.title ?? '新建对话'),
@@ -151,6 +200,8 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     updatedAt: String(row.updated_at ?? ''),
     ...(typeof row.parent_session_id === 'string' && row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
     ...(typeof row.branched_from_entry_id === 'string' && row.branched_from_entry_id ? { branchedFromEntryId: row.branched_from_entry_id } : {}),
+    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
+    ...(allowedTools ? { allowedTools } : {}),
     todos,
     entryCount: Number(row.entry_count ?? 0),
     lastPreview: String(row.last_preview ?? ''),
@@ -204,6 +255,8 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     updated_at TEXT NOT NULL,
     parent_session_id TEXT,
     branched_from_entry_id TEXT,
+    active_leaf_id TEXT,
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
     todos_json TEXT NOT NULL DEFAULT '[]',
     entry_count INTEGER NOT NULL DEFAULT 0,
     last_preview TEXT NOT NULL DEFAULT ''
@@ -272,7 +325,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer >= 5) {
+  if (userVer >= 6) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
@@ -281,8 +334,55 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   }
 
   db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
-  if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'effort')) {
+  const sessionColumns = new Set(
+    db.prepare('PRAGMA table_info(sessions)').all().map((column) => String(column.name)),
+  );
+  if (!sessionColumns.has('effort')) {
     db.exec("ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''");
+  }
+  if (!sessionColumns.has('active_leaf_id')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN active_leaf_id TEXT');
+  }
+  if (!sessionColumns.has('allowed_tools_json')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN allowed_tools_json TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  // Backfill active_leaf_id and allowed_tools_json from legacy kv_store['session_ext_map'] in one transaction.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const extRow = db.prepare("SELECT v FROM kv_store WHERE k = 'session_ext_map'").get();
+    if (extRow && typeof extRow.v === 'string') {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(extRow.v);
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const stBackfill = db.prepare(
+          'UPDATE sessions SET active_leaf_id = ?, allowed_tools_json = ? WHERE session_id = ?',
+        );
+        for (const [sessionId, rawExt] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!rawExt || typeof rawExt !== 'object' || Array.isArray(rawExt)) continue;
+          const rec = rawExt as { activeLeafId?: unknown; allowedTools?: unknown };
+          const activeLeafVal =
+            rec.activeLeafId === null
+              ? ''
+              : typeof rec.activeLeafId === 'string' && rec.activeLeafId.trim()
+                ? rec.activeLeafId.trim()
+                : null;
+          const allowedToolsJson = Array.isArray(rec.allowedTools)
+            ? encodeAllowedTools(rec.allowedTools)
+            : '[]';
+          stBackfill.run(activeLeafVal, allowedToolsJson, sessionId);
+        }
+      }
+      db.prepare("DELETE FROM kv_store WHERE k = 'session_ext_map'").run();
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
   }
 
   let ftsMode: 'unicode61' | 'none' = 'none';
@@ -292,7 +392,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   } catch {
     ftsMode = 'none';
   }
-  db.exec('PRAGMA user_version = 5;');
+  db.exec('PRAGMA user_version = 6;');
   return ftsMode;
 }
 

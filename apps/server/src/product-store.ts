@@ -33,12 +33,12 @@ import {
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildDefaultProductSettings, buildNewSessionRecord,
-  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown, hydrateSessionExtFromRecord,
+  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, sessionToSummaryRow,
-  sliceEntriesUpToBranch, stripCheckpointBlobs, summaryRowToSession, syncSessionExtMapEntry, toPublicProductSettings,
+  sliceEntriesUpToBranch, stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
-  type PublicProductSettings, type SessionExtRecord, type UpdateSessionPatch,
+  type PublicProductSettings, type UpdateSessionPatch,
 } from './product-store-helpers.js';
 import {
   ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
@@ -72,7 +72,6 @@ export class ProductStore {
   private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
   private readonly sessionEpochs = new Map<string, number>();
   private readonly sessionRevisions = new Map<string, number>();
-  private readonly sessionExtMap = new Map<string, SessionExtRecord>();
   private checkpointsMeta: FileCheckpointRecord[] = [];
   private readonly checkpointsMetaById = new Map<string, FileCheckpointRecord>();
   private readonly memoryCheckpointBlobs = new Map<string, { beforeContent: string; afterContent: string }>();
@@ -106,9 +105,7 @@ export class ProductStore {
     if (this.sqlite) {
       loadedSettings = this.sqlite.getKvJson<Partial<ProductSettings>>('settings');
       loadedSkills = this.sqlite.getKvJson<SkillDocument[]>('skills');
-      const extRecord = this.sqlite.getKvJson<Record<string, SessionExtRecord>>('session_ext_map');
       const metas = this.sqlite.listSessionMeta(true);
-      hydrateSessionExtFromRecord(extRecord, this.sessionExtMap, metas);
       for (const meta of metas) this.sessionMeta.set(meta.sessionId, meta);
       // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
       const cps = this.sqlite.listCheckpointsMeta();
@@ -207,11 +204,6 @@ export class ProductStore {
     return next;
   }
 
-  private syncSessionExt(sessionId: string, meta: SessionSummaryRow): void {
-    const serialized = syncSessionExtMapEntry(this.sessionExtMap, sessionId, meta);
-    if (this.sqlite) this.sqlite.setKvJson('session_ext_map', serialized);
-  }
-
   allowToolInSession(sessionId: string, toolName: string): string[] {
     const cleanId = sessionId.trim();
     const cleanTool = toolName.trim();
@@ -223,8 +215,8 @@ export class ProductStore {
       meta.allowedTools = Array.from(current);
       const hot = this.hotSessions.get(cleanId);
       if (hot) hot.allowedTools = [...meta.allowedTools];
-      this.syncSessionExt(cleanId, meta);
-      if (!this.sqlite) this.writer?.markSessionDirty(cleanId);
+      if (this.sqlite) this.sqlite.scheduleUpdateAllowedTools(cleanId, meta.allowedTools);
+      else this.writer?.markSessionDirty(cleanId);
       this.bumpSessionRevision(cleanId);
     }
     return [...(meta.allowedTools ?? [])];
@@ -409,9 +401,6 @@ export class ProductStore {
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
-      if (patch.activeLeafId !== undefined || patch.allowedTools !== undefined) {
-        this.syncSessionExt(cleanId, meta);
-      }
       this.bumpSessionRevision(cleanId);
       if (this.sqlite) this.sqlite.scheduleUpdateSessionMeta(meta);
       else this.writer?.markSessionDirty(cleanId);
@@ -473,7 +462,6 @@ export class ProductStore {
       const lastAppendedId = incomingEntries[incomingEntries.length - 1]!.id;
       existing.activeLeafId = lastAppendedId;
       meta.activeLeafId = lastAppendedId;
-      this.syncSessionExt(cleanId, meta);
     }
     if (Array.isArray(todos)) {
       const clonedTodos = todos.map((t) => ({ ...t }));
@@ -493,6 +481,7 @@ export class ProductStore {
         entryCount: meta.entryCount,
         lastPreview: meta.lastPreview,
         todos: meta.todos,
+        activeLeafId: meta.activeLeafId,
       });
     } else {
       this.writer?.markSessionDirty(cleanId);
@@ -555,7 +544,6 @@ export class ProductStore {
     const nextTip = existing.entries.at(-1)?.id;
     existing.activeLeafId = nextTip;
     meta.activeLeafId = nextTip;
-    this.syncSessionExt(cleanId, meta);
     this.buildEntryIndex(cleanId, existing.entries);
     const now = new Date().toISOString();
     existing.updatedAt = now;
@@ -579,10 +567,6 @@ export class ProductStore {
       this.sessionEntryIndex.delete(cleanId);
       this.sessionEpochs.delete(cleanId);
       this.sessionRevisions.delete(cleanId);
-      this.sessionExtMap.delete(cleanId);
-      if (this.sqlite) {
-        this.sqlite.setKvJson('session_ext_map', Object.fromEntries(this.sessionExtMap.entries()));
-      }
       this.promptCache.invalidate(cleanId);
       this.bumpRevision();
       if (this.sqlite) this.sqlite.scheduleDeleteSession(cleanId);

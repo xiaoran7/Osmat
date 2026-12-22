@@ -497,41 +497,6 @@ export function applySessionMetaPatch(
   return { changed, invalidateCache };
 }
 
-export interface SessionExtRecord {
-  activeLeafId?: string | null;
-  allowedTools?: string[];
-}
-
-export function hydrateSessionExtFromRecord(
-  extRecord: Record<string, SessionExtRecord> | null,
-  extMap: Map<string, SessionExtRecord>,
-  metas: readonly SessionSummaryRow[],
-): void {
-  if (extRecord) {
-    for (const [sid, ext] of Object.entries(extRecord)) {
-      if (ext && typeof ext === 'object') extMap.set(sid, ext);
-    }
-  }
-  for (const meta of metas) {
-    const ext = extMap.get(meta.sessionId);
-    if (ext && ext.activeLeafId !== undefined) meta.activeLeafId = ext.activeLeafId;
-    if (Array.isArray(ext?.allowedTools) && ext.allowedTools.length > 0) meta.allowedTools = [...ext.allowedTools];
-  }
-}
-
-export function syncSessionExtMapEntry(
-  extMap: Map<string, SessionExtRecord>,
-  sessionId: string,
-  meta: SessionSummaryRow,
-): Record<string, SessionExtRecord> {
-  const next: SessionExtRecord = {};
-  if (meta.activeLeafId !== undefined) next.activeLeafId = meta.activeLeafId;
-  if (meta.allowedTools && meta.allowedTools.length > 0) next.allowedTools = [...meta.allowedTools];
-  if (next.activeLeafId !== undefined || next.allowedTools) extMap.set(sessionId, next);
-  else extMap.delete(sessionId);
-  return Object.fromEntries(extMap.entries());
-}
-
 export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {
   const lines: string[] = [
     `# ${session.title}`, '',

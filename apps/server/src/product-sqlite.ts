@@ -16,6 +16,8 @@ import {
   cleanupLegacySessionsFile,
   decodeBlob,
   derivePreview,
+  encodeActiveLeafId,
+  encodeAllowedTools,
   encodeBlob,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
@@ -52,6 +54,7 @@ export class ProductSqliteEngine {
   private stDeleteSessionEntries!: SqliteStatementLike;
   private stUpdateSessionStats!: SqliteStatementLike;
   private stUpdateSessionTodos!: SqliteStatementLike;
+  private stUpdateSessionAllowedTools!: SqliteStatementLike;
   private stDeleteFtsByRowId!: SqliteStatementLike;
   private stInsertFtsWithRowId!: SqliteStatementLike;
   private stInsertFtsTitle!: SqliteStatementLike;
@@ -107,14 +110,16 @@ export class ProductSqliteEngine {
         session_id, title, pinned, archived, workspace_label, workspace_path,
         agent_id, strength_profile, effort, model_id, harness_mode, execution_plane,
         created_at, updated_at, parent_session_id, branched_from_entry_id,
+        active_leaf_id, allowed_tools_json,
         todos_json, entry_count, last_preview
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
         workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
         agent_id=excluded.agent_id, strength_profile=excluded.strength_profile, effort=excluded.effort,
         model_id=excluded.model_id, harness_mode=excluded.harness_mode,
         execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
+        active_leaf_id=excluded.active_leaf_id, allowed_tools_json=excluded.allowed_tools_json,
         todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview
     `);
     this.stDeleteSession = this.db.prepare(`DELETE FROM sessions WHERE session_id = ?`);
@@ -132,8 +137,9 @@ export class ProductSqliteEngine {
     this.stSelectEntryRowId = this.db.prepare(`SELECT row_id FROM session_entries WHERE session_id = ? AND entry_id = ?`);
     this.stSelectSessionEntryRowIds = this.db.prepare(`SELECT row_id FROM session_entries WHERE session_id = ?`);
     this.stDeleteSessionEntries = this.db.prepare(`DELETE FROM session_entries WHERE session_id = ?`);
-    this.stUpdateSessionStats = this.db.prepare(`UPDATE sessions SET updated_at = ?, entry_count = ?, last_preview = ?, todos_json = ? WHERE session_id = ?`);
+    this.stUpdateSessionStats = this.db.prepare(`UPDATE sessions SET updated_at = ?, entry_count = ?, last_preview = ?, todos_json = ?, active_leaf_id = ? WHERE session_id = ?`);
     this.stUpdateSessionTodos = this.db.prepare(`UPDATE sessions SET updated_at = ?, todos_json = ? WHERE session_id = ?`);
+    this.stUpdateSessionAllowedTools = this.db.prepare(`UPDATE sessions SET allowed_tools_json = ? WHERE session_id = ?`);
 
     if (this.ftsMode !== 'none') {
       this.stDeleteFtsByRowId = this.db.prepare(`DELETE FROM session_fts WHERE rowid = ?`);
@@ -197,18 +203,10 @@ export class ProductSqliteEngine {
     this.runInTransaction(() => {
       if (legacy.settings) this.stSetKv.run('settings', JSON.stringify(legacy.settings));
       if (Array.isArray(legacy.skills)) this.stSetKv.run('skills', JSON.stringify(legacy.skills));
-      const extMap: Record<string, { activeLeafId?: string | null; allowedTools?: string[] }> = {};
       for (const s of legacy.sessions) {
         const entries = Array.isArray(s.entries) ? s.entries : [];
         const todos = Array.isArray(s.todos) ? s.todos : [];
         this.writeSessionFullSync({ ...s, entries, todos });
-        const ext: { activeLeafId?: string | null; allowedTools?: string[] } = {};
-        if (s.activeLeafId !== undefined) ext.activeLeafId = s.activeLeafId;
-        if (Array.isArray(s.allowedTools) && s.allowedTools.length > 0) ext.allowedTools = [...s.allowedTools];
-        if (ext.activeLeafId !== undefined || ext.allowedTools) extMap[s.sessionId] = ext;
-      }
-      if (Object.keys(extMap).length > 0) {
-        this.stSetKv.run('session_ext_map', JSON.stringify(extMap));
       }
       for (const cp of legacy.checkpoints) {
         this.writeCheckpointSync(cp, maxCheckpoints);
@@ -308,6 +306,7 @@ export class ProductSqliteEngine {
       s.modelId, s.harnessMode, s.executionPlane,
       s.createdAt, s.updatedAt,
       s.parentSessionId ?? null, s.branchedFromEntryId ?? null,
+      encodeActiveLeafId(s.activeLeafId), encodeAllowedTools(s.allowedTools),
       JSON.stringify(s.todos), s.entries.length, preview,
     );
     this.stDeleteSessionEntries.run(s.sessionId);
@@ -387,12 +386,17 @@ export class ProductSqliteEngine {
       ...session,
       entries: [...session.entries],
       todos: [...session.todos],
+      ...(session.allowedTools ? { allowedTools: [...session.allowedTools] } : {}),
     };
     this.enqueue(() => this.writeSessionFullSync(snapshot));
   }
 
   scheduleUpdateSessionMeta(meta: SessionSummaryRow): void {
-    const snap = { ...meta, todos: [...meta.todos] };
+    const snap: SessionSummaryRow = {
+      ...meta,
+      todos: [...meta.todos],
+      ...(meta.allowedTools ? { allowedTools: [...meta.allowedTools] } : {}),
+    };
     this.enqueue(() => {
       this.stUpsertSession.run(
         snap.sessionId, snap.title, snap.pinned ? 1 : 0, snap.archived ? 1 : 0,
@@ -401,6 +405,7 @@ export class ProductSqliteEngine {
         snap.modelId, snap.harnessMode, snap.executionPlane,
         snap.createdAt, snap.updatedAt,
         snap.parentSessionId ?? null, snap.branchedFromEntryId ?? null,
+        encodeActiveLeafId(snap.activeLeafId), encodeAllowedTools(snap.allowedTools),
         JSON.stringify(snap.todos), snap.entryCount, snap.lastPreview,
       );
       if (this.ftsMode !== 'none') {
@@ -413,7 +418,7 @@ export class ProductSqliteEngine {
   scheduleAppendEntries(
     sessionId: string,
     deltaEntries: Array<{ seq: number; entry: SessionTreeEntry }>,
-    stats: { updatedAt: string; entryCount: number; lastPreview: string; todos: TodoChecklistItem[] },
+    stats: { updatedAt: string; entryCount: number; lastPreview: string; todos: TodoChecklistItem[]; activeLeafId?: string | null },
   ): void {
     const rows = deltaEntries.map(({ seq, entry }) => ({
       seq,
@@ -423,6 +428,7 @@ export class ProductSqliteEngine {
       json: JSON.stringify(entry),
     }));
     const todosJson = JSON.stringify(stats.todos);
+    const encodedActiveLeafId = encodeActiveLeafId(stats.activeLeafId);
     this.enqueue(() => {
       for (let i = 0; i < rows.length; i += 1) {
         const r = rows[i]!;
@@ -437,7 +443,7 @@ export class ProductSqliteEngine {
           }
         }
       }
-      this.stUpdateSessionStats.run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, sessionId);
+      this.stUpdateSessionStats.run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, encodedActiveLeafId, sessionId);
     });
   }
 
@@ -445,6 +451,13 @@ export class ProductSqliteEngine {
     const todosJson = JSON.stringify(todos);
     this.enqueue(() => {
       this.stUpdateSessionTodos.run(updatedAt, todosJson, sessionId);
+    });
+  }
+
+  scheduleUpdateAllowedTools(sessionId: string, allowedTools: readonly string[] | undefined): void {
+    const allowedToolsJson = encodeAllowedTools(allowedTools);
+    this.enqueue(() => {
+      this.stUpdateSessionAllowedTools.run(allowedToolsJson, sessionId);
     });
   }
 
