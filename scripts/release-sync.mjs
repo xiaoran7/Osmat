@@ -179,20 +179,26 @@ function archiveDeliverables() {
   if (existsSync(zipPath)) rmSync(zipPath, { force: true });
   const archiveFiles = [
     'osmat-desktop.exe', 'osmat-runner-native.exe', 'osmat-win-driver.exe',
-    'hub/osmat-hub.mjs', 'hub/quickjs.wasm', 'hub/node.exe', 'hub/NODE-LICENSE.txt',
+    'hub/osmat-hub.mjs', 'hub/osmat-control.mjs', 'hub/quickjs.wasm', 'hub/node.exe', 'hub/NODE-LICENSE.txt',
     'runner/osmat-runner.exe', 'runner/AGENTHUB-LICENSE.txt',
   ].map(name => {
     const path = join(winDir, 'target/release', name).replaceAll("'", "''");
     return `@('${path}','${name}')`;
   });
   const psZip = [
+    "$ErrorActionPreference = 'Stop';",
+    `$release = '${join(winDir, 'target/release').replaceAll("'", "''")}';`,
     'Add-Type -AssemblyName System.IO.Compression;',
     'Add-Type -AssemblyName System.IO.Compression.FileSystem;',
     `$z = [System.IO.Compression.ZipFile]::Open('${zipPath.replaceAll("'", "''")}', [System.IO.Compression.ZipArchiveMode]::Create);`,
     'try {',
     `  @(${archiveFiles.join(',')}) | ForEach-Object { [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $_[0], $_[1], [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null }`,
+    "  Get-ChildItem -LiteralPath (Join-Path $release 'hub/node_modules/playwright-core') -File -Recurse | ForEach-Object {",
+    "    $name = $_.FullName.Substring($release.Length + 1).Replace('\\', '/');",
+    "    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $_.FullName, $name) | Out-Null",
+    "  }",
     '} finally { $z.Dispose() }',
-  ].join(' ');
+  ].join('\n');
   const enc = Buffer.from(psZip, 'utf16le').toString('base64');
   const zipRes = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', enc], {
     cwd: ROOT,

@@ -401,6 +401,84 @@ export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHa
   fetchImpl?: typeof fetch;
 }
 
+export function createDesktopHandlers(desktopBridge?: DesktopNativeBridge): ExtendedHostToolHandlers {
+  return {
+    async desktopInspect({ action, hwnd }: { action: DesktopInspectAction; hwnd?: string }) {
+      if (!desktopBridge) {
+        return { ok: false, action, driverAvailable: false, error: 'DesktopNativeBridge is not attached.' };
+      }
+      if (action === 'list_windows') {
+        return { ...(await desktopBridge.listWindows()), action };
+      }
+      const hwndNum = Number(hwnd);
+      if (!Number.isInteger(hwndNum) || hwndNum <= 0) {
+        return { ok: false, action, error: 'Valid positive integer hwnd is required.' };
+      }
+      if (action === 'inspect_uia') {
+        return { ...(await desktopBridge.inspectUia(hwndNum)), action };
+      }
+      // Store transient window screenshots outside user workspace so we never pollute or prune user `captures/` files!
+      const capturesDir = join(tmpdir(), 'osmat-captures');
+      mkdirSync(capturesDir, { recursive: true });
+      const absBmp = join(capturesDir, `osmat-win-capture-${hwndNum}.bmp`);
+      const cap = await desktopBridge.captureWindow(hwndNum, absBmp);
+      let pngInfo: ConvertedPngCapture | null = null;
+      let capturePath = absBmp;
+      let windowRect: { left: number; top: number; right: number; bottom: number } | undefined;
+      if (cap.ok && existsSync(absBmp)) {
+        try {
+          pngInfo = convertBmpBufferToPngInfo(readFileSync(absBmp));
+          if (pngInfo) {
+            const absPng = join(capturesDir, `osmat-win-capture-${hwndNum}.png`);
+            writeFileSync(absPng, Buffer.from(pngInfo.base64, 'base64'));
+            capturePath = absPng;
+          }
+        } catch { /* keep BMP fallback */ }
+        try {
+          const listed = await desktopBridge.listWindows();
+          const matched = listed.windows?.find((w) => w.hwnd === hwndNum);
+          if (matched?.rect) windowRect = matched.rect;
+        } catch { /* optional coordinate metadata */ }
+        pruneCapturesDir(capturesDir, 16);
+      }
+      const scaleFactor = pngInfo?.scaleFactor ?? 1;
+      const coordinateHint = windowRect
+        ? `Screen physical coordinates: x = ${windowRect.left} + imgX * ${scaleFactor}, y = ${windowRect.top} + imgY * ${scaleFactor}`
+        : `Screenshot scaleFactor=${scaleFactor} (multiply image coordinates by ${scaleFactor} and add window left/top offset).`;
+      return {
+        ...cap,
+        action,
+        capturePath,
+        ...(windowRect ? { windowRect } : {}),
+        ...(pngInfo
+          ? {
+              screenshotPngBase64: pngInfo.base64,
+              sourceWidth: pngInfo.sourceWidth,
+              sourceHeight: pngInfo.sourceHeight,
+              imageWidth: pngInfo.imageWidth,
+              imageHeight: pngInfo.imageHeight,
+              scaleFactor: pngInfo.scaleFactor,
+              coordinateHint,
+            }
+          : {}),
+      };
+    },
+
+    async desktopAct(params) {
+      if (!desktopBridge) {
+        return { ok: false, action: params.action, driverAvailable: false, error: 'DesktopNativeBridge is not attached.' };
+      }
+      const hwndNum = Number(params.hwnd);
+      if (!Number.isSafeInteger(hwndNum) || hwndNum <= 0) {
+        return { ok: false, action: params.action, error: 'Valid positive integer hwnd is required.' };
+      }
+      const session = await desktopBridge.desktopSession();
+      if (!session.ok) return session;
+      return desktopBridge.actuateWindow({ ...params, hwnd: hwndNum });
+    },
+  };
+}
+
 export function createServerHostToolHandlers(options: ServerHostToolHandlerOptions): ExtendedHostToolHandlers {
   const sessionCwds = options.sessionCwds ?? new Map<string, string>();
   const adbHandlers = createAdbPhoneHandlers({
@@ -568,77 +646,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
     phoneScreenAct: options.phoneScreenAct ?? adbHandlers.phoneScreenAct,
     androidMediaControl: options.androidMediaControl ?? adbHandlers.androidMediaControl,
 
-    async desktopInspect({ action, hwnd }: { action: DesktopInspectAction; hwnd?: string }) {
-      if (!options.desktopBridge) {
-        return { ok: false, action, driverAvailable: false, error: 'DesktopNativeBridge is not attached.' };
-      }
-      if (action === 'list_windows') {
-        return { ...(await options.desktopBridge.listWindows()), action };
-      }
-      const hwndNum = Number(hwnd);
-      if (!Number.isInteger(hwndNum) || hwndNum <= 0) {
-        return { ok: false, action, error: 'Valid positive integer hwnd is required.' };
-      }
-      if (action === 'inspect_uia') {
-        return { ...(await options.desktopBridge.inspectUia(hwndNum)), action };
-      }
-      // Store transient window screenshots outside user workspace so we never pollute or prune user `captures/` files!
-      const capturesDir = join(tmpdir(), 'osmat-captures');
-      mkdirSync(capturesDir, { recursive: true });
-      const absBmp = join(capturesDir, `osmat-win-capture-${hwndNum}.bmp`);
-      const cap = await options.desktopBridge.captureWindow(hwndNum, absBmp);
-      let pngInfo: ConvertedPngCapture | null = null;
-      let capturePath = absBmp;
-      let windowRect: { left: number; top: number; right: number; bottom: number } | undefined;
-      if (cap.ok && existsSync(absBmp)) {
-        try {
-          pngInfo = convertBmpBufferToPngInfo(readFileSync(absBmp));
-          if (pngInfo) {
-            const absPng = join(capturesDir, `osmat-win-capture-${hwndNum}.png`);
-            writeFileSync(absPng, Buffer.from(pngInfo.base64, 'base64'));
-            capturePath = absPng;
-          }
-        } catch { /* keep BMP fallback */ }
-        try {
-          const listed = await options.desktopBridge.listWindows();
-          const matched = listed.windows?.find((w) => w.hwnd === hwndNum);
-          if (matched?.rect) windowRect = matched.rect;
-        } catch { /* optional coordinate metadata */ }
-        pruneCapturesDir(capturesDir, 16);
-      }
-      const scaleFactor = pngInfo?.scaleFactor ?? 1;
-      const coordinateHint = windowRect
-        ? `Screen physical coordinates: x = ${windowRect.left} + imgX * ${scaleFactor}, y = ${windowRect.top} + imgY * ${scaleFactor}`
-        : `Screenshot scaleFactor=${scaleFactor} (multiply image coordinates by ${scaleFactor} and add window left/top offset).`;
-      return {
-        ...cap,
-        action,
-        capturePath,
-        ...(windowRect ? { windowRect } : {}),
-        ...(pngInfo
-          ? {
-              screenshotPngBase64: pngInfo.base64,
-              sourceWidth: pngInfo.sourceWidth,
-              sourceHeight: pngInfo.sourceHeight,
-              imageWidth: pngInfo.imageWidth,
-              imageHeight: pngInfo.imageHeight,
-              scaleFactor: pngInfo.scaleFactor,
-              coordinateHint,
-            }
-          : {}),
-      };
-    },
-
-    async desktopAct(params) {
-      if (!options.desktopBridge) {
-        return { ok: false, action: params.action, driverAvailable: false, error: 'DesktopNativeBridge is not attached.' };
-      }
-      const hwndNum = Number(params.hwnd);
-      if (!Number.isInteger(hwndNum) || hwndNum <= 0) {
-        return { ok: false, action: params.action, error: 'Valid positive integer hwnd is required.' };
-      }
-      return options.desktopBridge.actuateWindow({ ...params, hwnd: hwndNum });
-    },
+    ...createDesktopHandlers(options.desktopBridge),
 
     async webFetch({ url, maxChars }) {
       return executeSafeWebFetch({

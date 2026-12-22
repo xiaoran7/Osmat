@@ -17,7 +17,7 @@
     "active": true,
     "targets": "all",
     "resources": {
-      "resources/hub/*": "hub/",
+      "resources/hub/": "hub/",
       "resources/runner/*": "runner/"
     },
     "icon": [

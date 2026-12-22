@@ -1,4 +1,4 @@
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { stat as fsStat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -50,7 +50,7 @@ import { handleOsmatM3Route } from './routes-m3.js';
 import { handleOsmatM4Route } from './routes-m4.js';
 import { handleOsmatProductRoute } from './routes-product.js';
 import { CollabRuntime, handleCollabRoute } from './routes-collab.js';
-import { HttpPayloadError, enforceCookieFreeOriginSafety, handleOsmatV2Route, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
+import { HttpPayloadError, SERVER_VERSION, enforceCookieFreeOriginSafety, handleOsmatV2Route, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
 import { OsmatHubStore, computeCanonicalSha256, normalizeCreateRunInput, type OsmatHubEvent, type StoredRunRecord } from './store.js';
 import { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -127,18 +127,7 @@ const MIME_TYPES: Record<string, string> = {
   '.map': 'application/json; charset=utf-8',
 };
 
-declare const __OSMAT_BUNDLED_VERSION__: string | undefined;
-
-const SERVER_PKG_PATH = resolve(fileURLToPath(new URL('.', import.meta.url)), '../package.json');
-export const SERVER_VERSION: string = (() => {
-  try {
-    const parsed = JSON.parse(readFileSync(SERVER_PKG_PATH, 'utf8')) as { version?: string };
-    if (parsed.version?.trim()) return parsed.version.trim();
-  } catch { /* bundled desktop hub has no sibling package.json */ }
-  return typeof __OSMAT_BUNDLED_VERSION__ === 'string' && __OSMAT_BUNDLED_VERSION__.trim()
-    ? __OSMAT_BUNDLED_VERSION__.trim()
-    : '0.0.0';
-})();
+export { SERVER_VERSION };
 
 function applyCommonHeaders(req: IncomingMessage, res: ServerResponse, boundPort?: number): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -390,7 +379,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     streamTurnOverride: options.streamTurnOverride,
     fetchImpl: options.fetchImpl,
   };
-  const m2Options = { desktopBridge, workspace };
+  const m2Options = { desktopBridge, workspace, localRunnerDirect };
   const m3Options = { apkSearchDir: options.apkSearchDir, skipAdbProbe: options.skipAdbProbe };
   const configuredPort = options.port ?? (Number(process.env.PORT) || 4390);
   const defaultStaticDir = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../web/dist');

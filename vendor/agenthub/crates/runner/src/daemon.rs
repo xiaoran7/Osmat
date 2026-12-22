@@ -113,6 +113,11 @@ impl DaemonRequestHandler for LocalHandler {
                     },
                 )
                 .unwrap_or_else(error_response),
+            DaemonRequest::GetCodexControl { hub_session_id } => self
+                .client
+                .codex_control(hub_session_id)
+                .map(DaemonResponse::CodexControl)
+                .unwrap_or_else(error_response),
             DaemonRequest::GetModels => self
                 .client
                 .query_models()

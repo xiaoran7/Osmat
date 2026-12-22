@@ -48,6 +48,19 @@ pub fn verify_local_hub_token_accepted(port: u16, api_token: &str, timeout_ms: u
     http_status_is_200(&buf)
 }
 
+pub fn resolve_control_mcp(dir: &Path) -> Option<PathBuf> {
+    let bundled = [r"hub\osmat-control.mjs", r"resources\hub\osmat-control.mjs"]
+        .iter()
+        .map(|rel| dir.join(rel))
+        .find(|path| path.is_file());
+    if cfg!(debug_assertions) && bundled.is_none() {
+        return crate::host_runtime::discover_dev_hub_entry(dir)
+            .map(|(entry, _)| entry.with_file_name("control-mcp.js"))
+            .filter(|path| path.is_file());
+    }
+    bundled
+}
+
 pub fn resolve_win_driver_binary(exe_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(env_bin) = std::env::var_os("OSMAT_WIN_DRIVER_BIN") {
         let p = PathBuf::from(env_bin);

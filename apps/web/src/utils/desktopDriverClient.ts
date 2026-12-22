@@ -10,7 +10,7 @@ import type {
   FloorJobVerificationResult,
   LiveDesktopWindowInfo,
 } from '@osmat/protocol';
-import { resolveHubApiUrl } from '../state/productApiClient';
+import { LOCAL_HUB_ORIGIN, resolveHubApiUrl } from '../state/productApiClient';
 import { withAndroidLoopbackAuth } from '../state/productAndroidBridge';
 import { invokeTauriCommand, isTauriDesktopHost } from './tauriHostBridge';
 
@@ -42,6 +42,24 @@ export interface DesktopSnapshotBundle {
   source: DesktopTelemetrySource;
   hostStatus: DesktopHostDoctorReport | null;
   windows: LiveDesktopWindowInfo[];
+}
+
+interface ControlProbe {
+  ok: boolean;
+  error?: string;
+  desktop?: { ok: boolean; error?: string };
+  browser?: { ok: boolean; error?: string };
+  session?: { state: string; shared?: boolean; tools?: string[] };
+}
+
+export async function probeDesktopControl(target?: { runnerId: string; hubSessionId: string } | null): Promise<ControlProbe> {
+  const base = isTauriDesktopHost() ? LOCAL_HUB_ORIGIN : '';
+  const query = target ? '?' + new URLSearchParams({ runnerId: target.runnerId, hubSessionId: target.hubSessionId }) : '';
+  const report = await fetchDesktopJson(base + '/v1/desktop/control-status' + query, { method: 'POST' }, 22_000);
+  if (report && !Array.isArray(report) && typeof report.ok === 'boolean') {
+    return { ...report, ok: report.ok };
+  }
+  return { ok: false, error: '无法连接本机控制组件，请重试。' };
 }
 
 async function tryTauriCandidates<T>(

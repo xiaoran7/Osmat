@@ -123,6 +123,24 @@ export class LocalOsmatRunnerDirectClient {
     return Boolean(localId && localId === clean);
   }
 
+  public async codexControlStatus(runnerId: string | null, hubSessionId: string | null) {
+    const status = await this.getVerifiedLocalRunnerStatus();
+    if (!status) return { state: 'offline' };
+    if (runnerId && runnerId !== (status.deviceId || LOCAL_UNBOUND_RUNNER_ID)) return { state: 'remote' };
+    const query = hubSessionId ? '?hub_session_id=' + encodeURIComponent(hubSessionId) : '';
+    const reply = await this.requestLocalApi(status.port, 'GET', '/api/codex-control' + query, undefined, 7_000);
+    const envelope = asObj(reply.json);
+    const report = asObj(envelope?.result);
+    if (!reply.ok || envelope?.type !== 'codex_control' || typeof report?.state !== 'string') {
+      return { state: 'unavailable' };
+    }
+    return {
+      state: report.state, shared: report.shared === true,
+      tools: Array.isArray(report.tools) ? report.tools.filter(name =>
+        ['control_status', 'browser', 'desktop_act', 'desktop_inspect'].includes(name)) : [],
+    };
+  }
+
   private async fetchCsrfToken(port: number, localWebToken: string | null, force = false): Promise<string | null> {
     if (!force && this.cachedCsrf && this.cachedCsrf.port === port && Date.now() - this.cachedCsrf.at < 30_000) {
       return this.cachedCsrf.token;

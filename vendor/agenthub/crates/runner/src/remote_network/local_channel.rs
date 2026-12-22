@@ -53,6 +53,10 @@ pub enum LocalHostCommand {
     QueryModels {
         respond_to: SyncSender<Result<Value, String>>,
     },
+    QueryCodexControl {
+        hub_session_id: Option<String>,
+        respond_to: SyncSender<Value>,
+    },
     Discover {
         respond_to: SyncSender<Result<Value, String>>,
     },
@@ -169,6 +173,19 @@ impl LocalHostClient {
             LocalHostCommand::QueryGeneration { respond_to: tx },
         )?;
         rx.recv_timeout(LOCAL_HOST_QUERY_TIMEOUT)
+            .map_err(|_| "query_timeout".to_string())
+    }
+
+    pub fn codex_control(&self, hub_session_id: Option<String>) -> Result<Value, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        send_local_command(
+            &self.sender,
+            LocalHostCommand::QueryCodexControl {
+                hub_session_id,
+                respond_to: tx,
+            },
+        )?;
+        rx.recv_timeout(Duration::from_secs(6))
             .map_err(|_| "query_timeout".to_string())
     }
 

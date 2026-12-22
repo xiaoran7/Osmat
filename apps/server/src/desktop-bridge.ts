@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { desktopActError } from '@osmat/harness';
 import type {
   DesktopActAction,
   DesktopHostDoctorReport,
@@ -202,6 +203,18 @@ export class DesktopNativeBridge {
         },
       );
     });
+  }
+
+  async desktopSession() {
+    this.cachedDriverPath = null;
+    const bin = this.resolveDriverBinaryPath();
+    if (!bin) return { ok: false, state: 'missing', error: '未找到 Osmat Windows 驱动，请修复安装后重试。' };
+    const { json } = await this.runDriverSubcommand(bin, 'desktop-session');
+    if (json?.ok === true && json.state === 'ready') return { ok: true, state: 'ready' };
+    if (json?.state === 'locked' || json?.state === 'disconnected' || json?.state === 'unknown') {
+      return { ok: false, state: json.state, error: optStr(json.error) ?? '请重新检测 Windows 桌面。' };
+    }
+    return { ok: false, state: 'unavailable', error: '桌面驱动无响应或版本过旧，请检查驱动后重试。' };
   }
 
   async doctor(): Promise<DesktopHostDoctorReport> {
@@ -489,6 +502,8 @@ export class DesktopNativeBridge {
     keys?: string;
     mode?: 'text' | 'hotkey';
   }): Promise<Record<string, unknown>> {
+    const error = desktopActError(params);
+    if (error) return { ok: false, action: params.action, hwnd: params.hwnd, error };
     const bin = this.resolveDriverBinaryPath();
     if (!bin) {
       return { ok: false, action: params.action, hwnd: params.hwnd, driverAvailable: false, code: DRIVER_NOT_FOUND_CODE, error: DRIVER_NOT_FOUND_MSG };
@@ -497,17 +512,12 @@ export class DesktopNativeBridge {
     const args: string[] = ['--hwnd', String(params.hwnd)];
     if (params.action === 'focus_window') {
       subcmd = 'focus-window';
-    } else if (params.action === 'invoke_uia') {
-      subcmd = 'invoke-uia';
+    } else if (params.action === 'invoke_uia' || params.action === 'set_value_uia') {
+      subcmd = params.action === 'invoke_uia' ? 'invoke-uia' : 'set-value-uia';
       if (params.refId) args.push('--ref', params.refId);
       if (params.automationId) args.push('--automation-id', params.automationId);
       if (params.name) args.push('--name', params.name);
-    } else if (params.action === 'set_value_uia') {
-      subcmd = 'set-value-uia';
-      if (params.refId) args.push('--ref', params.refId);
-      if (params.automationId) args.push('--automation-id', params.automationId);
-      if (params.name) args.push('--name', params.name);
-      args.push('--value', params.value ?? '');
+      if (params.action === 'set_value_uia') args.push('--value', params.value!);
     } else if (params.action === 'click_point') {
       subcmd = 'click-point';
       if (typeof params.x !== 'number' || typeof params.y !== 'number') {
@@ -536,9 +546,11 @@ export class DesktopNativeBridge {
         '--to-x', String(Math.round(params.toX)),
         '--to-y', String(Math.round(params.toY)),
       );
-    } else {
+    } else if (params.action === 'send_keys') {
       subcmd = 'send-keys';
-      args.push('--keys', params.keys ?? '', '--mode', params.mode === 'hotkey' ? 'hotkey' : 'text');
+      args.push('--keys', params.keys!, '--mode', params.mode ?? 'text');
+    } else {
+      return { ok: false, error: 'Unsupported desktop action.' };
     }
     const { json, errorMessage } = await this.runDriverSubcommand(bin, subcmd, args);
     if (json) return { ...json, driverAvailable: true };

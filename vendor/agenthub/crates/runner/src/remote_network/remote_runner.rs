@@ -173,9 +173,7 @@ pub fn run_with_local_control_and_endpoints(
             }
         }
     }
-    // Start the interactive Codex child and initial catalog/session discovery
-    // asynchronously so the remote WebSocket connects within ~1 s of launch
-    // instead of blocking up to ~10-30 s on cold provider/disk probes.
+    // Boot the interactive child asynchronously so disk probes don't delay the gateway.
     let native = crate::remote_host::MultiProviderTransport::with_async_codex(
         binary.clone(),
         PROVIDER_RESPONSE_TIMEOUT,
@@ -191,9 +189,7 @@ pub fn run_with_local_control_and_endpoints(
     let mut catalog = CatalogWorker::new(Some(binary.clone()), durable.host.workspaces().to_vec());
     let mut cached_models: Option<CompressedJsonCache> = None;
     let mut cached_discovery: Option<CompressedJsonCache> = None;
-    // The last discovery actually published to the Gateway. Starting at `None`
-    // guarantees the first background `CatalogWorker` result immediately
-    // publishes the full models + discovery + workspace_labels snapshot.
+    // Publish the first complete catalog snapshot immediately.
     let mut published_discovery: Option<[u8; 32]> = None;
     let mut published_structural: Option<[u8; 32]> = None;
     let mut published_models: Option<[u8; 32]> = None;
@@ -357,6 +353,13 @@ pub fn run_with_local_control_and_endpoints(
                     }
                     Ok(LocalHostCommand::QuerySessions { respond_to }) => {
                         let _ = respond_to.send(durable.host.sessions());
+                    }
+                    Ok(LocalHostCommand::QueryCodexControl {
+                        hub_session_id,
+                        respond_to,
+                    }) => {
+                        let report = durable.host.codex_control_status(hub_session_id.as_deref());
+                        let _ = respond_to.send(report);
                     }
                     Ok(LocalHostCommand::QuerySnapshot { respond_to }) => {
                         let _ =
@@ -664,12 +667,8 @@ pub fn run_with_local_control_and_endpoints(
                 sent_plugin_any = true;
             }
         }
-        // Re-read the provider's session list and republish it. The `ready`
-        // frame is the only channel that carries discovered sessions, so a
-        // startup discovery that failed — or a session created since the last
-        // refresh — otherwise stayed invisible in the web console for the life
-        // of the process. The republish is skipped when nothing changed, so
-        // the outbox does not grow on every tick.
+        // Only `ready` carries discovered sessions. Republish changed snapshots
+        // after failed startup scans and new sessions without growing the outbox.
         // A scan pass that found a new session asks for the republish right
         // away, instead of leaving it to the 60 s floor. A store that changes
         // on every pass (a live transcript) is still bounded by the shorter

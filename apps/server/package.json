@@ -13,6 +13,7 @@
     "@osmat/mobile-bridge": "*",
     "@osmat/plugins": "*",
     "@osmat/protocol": "*",
+    "playwright-core": "1.66.1",
     "quickjs-wasi": "^3.6.2"
   },
   "devDependencies": {

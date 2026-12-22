@@ -65,6 +65,10 @@ Windows 桌面版在仓库根目录运行 `npm --workspace @osmat/desktop-win ru
 
 Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.79 源码](vendor/agenthub)，上游为 [xiaoran7/agenthub](https://github.com/xiaoran7/agenthub)，遵循 [MIT 许可](vendor/agenthub/LICENSE)。[源码锁](agenthub-compat.json) 记录上游提交和集成后的内容摘要。
 
+Windows 的内置 Runner 可为本机 Codex 会话加载桌面和隔离浏览器工具。在"设置 → 插件与工作站 → 本机执行器"点击"检测连接"，可查看本机组件和选中会话的工具状态。点击"为 CLI 启用"后，新开的普通 Codex CLI 也会加载这组工具。组件随 Windows 端升级，可在同一处修复或移除注册。手机接入该工作站后可让 Codex 调用 `control_status`。锁屏时隔离浏览器可继续工作，桌面操作需先解锁。浏览器由 [Microsoft Playwright](https://github.com/microsoft/playwright) 的 `playwright-core`（Apache-2.0）驱动本机 Chrome 或 Edge，每个控制进程使用独立的临时配置。
+
+CLI 配置编辑使用 [toml_edit](https://github.com/toml-rs/toml)，组件安装使用 [tempfile](https://github.com/Stebalien/tempfile) 和 [semver](https://github.com/dtolnay/semver) 管理临时文件和版本。
+
 常用校验命令与环境变量：
 
 | 命令 / 环境变量 | 说明 |

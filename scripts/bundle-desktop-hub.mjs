@@ -5,7 +5,7 @@
  * without needing repo `node_modules` on disk.
  * Author: Tanner
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,14 +26,18 @@ if (!serverVersion) throw new Error(`Missing version in ${SERVER_PKG}`);
 mkdirSync(OUT_DIR, { recursive: true });
 
 await esbuild.build({
-  entryPoints: [SERVER_ENTRY],
-  outfile: OUT_FILE,
+  entryPoints: {
+    'osmat-hub': SERVER_ENTRY,
+    'osmat-control': join(dirname(SERVER_ENTRY), 'control-mcp.ts'),
+  },
+  outdir: OUT_DIR,
+  outExtension: { '.js': '.mjs' },
   bundle: true,
   platform: 'node',
   format: 'esm',
   target: ['node22'],
   packages: 'bundle',
-  external: ['node:*'],
+  external: ['node:*', 'playwright-core'],
   sourcemap: false,
   minify: true,
   legalComments: 'none',
@@ -49,6 +53,10 @@ await esbuild.build({
   },
 });
 
+// Playwright locates browsers.json and runtime resources relative to its installed package.
+const playwright = dirname(createRequire(SERVER_PKG).resolve('playwright-core/package.json'));
+const playwrightDir = 'node_modules/playwright-core';
+cpSync(playwright, join(OUT_DIR, playwrightDir), { recursive: true });
 const wasmSrc = require.resolve('quickjs-wasi/quickjs.wasm');
 const wasmDest = join(OUT_DIR, 'quickjs.wasm');
 copyFileSync(wasmSrc, wasmDest);
@@ -83,7 +91,8 @@ if (process.platform === 'win32') {
 }
 if (existsSync(dirname(releaseTargetHubDir))) {
   mkdirSync(releaseTargetHubDir, { recursive: true });
-  const files = ['osmat-hub.mjs', 'quickjs.wasm'];
+  cpSync(playwright, join(releaseTargetHubDir, playwrightDir), { recursive: true });
+  const files = ['osmat-hub.mjs', 'osmat-control.mjs', 'quickjs.wasm'];
   if (driverSrc) files.push('osmat-win-driver.exe');
   if (process.platform === 'win32') files.push('node.exe', 'NODE-LICENSE.txt');
   for (const file of files) copyFileSync(join(OUT_DIR, file), join(releaseTargetHubDir, file));

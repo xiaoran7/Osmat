@@ -92,8 +92,22 @@ pub fn focus_desktop_window(hwnd_val: usize) -> DesktopActuationResult {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let focused = SetForegroundWindow(hwnd).as_bool();
-        if !focused || !is_hwnd_or_descendant_foreground(hwnd) {
+        let _ = SetForegroundWindow(hwnd);
+        // Restoring a minimized window and switching input queues can finish asynchronously.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while IsIconic(hwnd).as_bool() || !is_hwnd_or_descendant_foreground(hwnd) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if let Err(reason) = crate::desktop_session::DesktopSession::current().require_ready() {
+            return fail_act("focus_window", hwnd_val, reason);
+        }
+        if IsIconic(hwnd).as_bool() {
+            return fail_act("focus_window", hwnd_val, "WINDOW_MINIMIZED: 请恢复窗口后重试。");
+        }
+        if !is_hwnd_or_descendant_foreground(hwnd) {
             return fail_act(
                 "focus_window",
                 hwnd_val,
@@ -367,6 +381,9 @@ pub fn click_window_point(
     y: i32,
     button: &str,
 ) -> DesktopActuationResult {
+    if !matches!(button, "left" | "right" | "double") {
+        return fail_act("click_point", hwnd_val, "Expected left, right or double button.");
+    }
     let hwnd = HWND(hwnd_val as *mut c_void);
     if let Err(reason) = check_hwnd_safety_gate_with_snapshot(hwnd) {
         return fail_act("click_point", hwnd_val, reason);
@@ -580,6 +597,9 @@ pub fn parse_hotkey_chord(chord: &str) -> Result<Vec<VIRTUAL_KEY>, String> {
 }
 
 pub fn send_window_keys(hwnd_val: usize, keys: &str, mode: &str) -> DesktopActuationResult {
+    if !matches!(mode, "hotkey" | "text") || keys.is_empty() {
+        return fail_act("send_keys", hwnd_val, "Expected non-empty keys and text or hotkey mode.");
+    }
     if keys.chars().count() > MAX_SEND_KEYS_CHARS {
         return fail_act(
             "send_keys",

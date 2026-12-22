@@ -21,6 +21,7 @@ import {
   type LegacyRunnerMigrationResult,
 } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
+import { controlMcpEntry } from './control-entry.js';
 
 export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
 
@@ -509,6 +510,7 @@ export class AgentHubRunnerSidecarManager {
       ...process.env,
       OSMAT_RUNNER_HOME: this.osmatRunnerDir,
       OSMAT_EMBEDDED_RUNNER: '1',
+      ...(process.platform === 'win32' ? { OSMAT_CONTROL_MCP: controlMcpEntry(), NODE_BINARY: process.execPath } : {}),
       AGENTHUB_NO_TRAY: 'true',
       ...(existsSync(osmatIdentityPath) ? { AGENT_PLATFORM_IDENTITY: osmatIdentityPath } : {}),
     };

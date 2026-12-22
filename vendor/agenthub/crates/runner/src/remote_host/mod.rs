@@ -39,6 +39,7 @@ pub mod multi_request_claude;
 pub mod multi_request_plugin;
 pub mod multi_transport;
 pub use multi_transport::*;
+pub(crate) mod osmat_control;
 pub mod session_host;
 pub use session_host::*;
 mod native_slash;

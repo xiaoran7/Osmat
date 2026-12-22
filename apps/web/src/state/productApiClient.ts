@@ -43,7 +43,7 @@ export {
   type ProductBootstrapPayload,
 };
 export const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
-const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';
+export const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';
 
 export const DEFAULT_HOST_CAPABILITIES: ProductHostCapabilities = { platform: 'browser', workspaceRoot: '' };
 

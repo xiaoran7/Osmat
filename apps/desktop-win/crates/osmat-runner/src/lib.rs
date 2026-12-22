@@ -3,6 +3,7 @@
 // Upstream protocol attribution: xiaoran7/agenthub (MIT)
 
 pub mod config;
+pub mod control_cli;
 pub mod discovery;
 pub mod process_probe;
 pub mod remote_control;
