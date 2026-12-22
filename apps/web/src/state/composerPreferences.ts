@@ -1,6 +1,6 @@
 import {
   isHarnessMode, isModelStrengthProfile, isReasoningEffort, supportedReasoningEffort,
-  type HarnessMode, type ModelStrengthProfile,
+  type HarnessMode, type ModelDescriptor, type ModelStrengthProfile,
 } from '@osmat/protocol';
 import type { OsmatProductStore, ProductEffortLevel } from '../types/product';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
@@ -26,6 +26,67 @@ export function readLocalMode(agent: string, workspace: string, defaultMode: Har
   return { harnessMode, strengthProfile };
 }
 
+export function resolveSelectedModelEffort(
+  models: readonly ModelDescriptor[],
+  modelId: string,
+  effortLevel: ProductEffortLevel,
+): ProductEffortLevel {
+  return supportedReasoningEffort(
+    isReasoningEffort(effortLevel) ? effortLevel : '',
+    models.find((item) => item.id === modelId)?.supportedEfforts,
+  );
+}
+
+export function reconcileModelAndEffort(params: {
+  models: readonly ModelDescriptor[];
+  selectedModelId: string;
+  effortLevel: ProductEffortLevel;
+  fallbackModelId: string;
+}): { modelId: string; effort: ProductEffortLevel; modelChanged: boolean; effortChanged: boolean } {
+  const matched = params.models.find((item) => item.id === params.selectedModelId);
+  const resolvedModel =
+    matched ??
+    params.models.find((item) => item.id === params.fallbackModelId) ??
+    params.models[0];
+  const modelId = resolvedModel?.id ?? params.fallbackModelId;
+  const fellBackFromMissingModel = Boolean(params.selectedModelId && !matched && modelId !== params.selectedModelId);
+  const effort = fellBackFromMissingModel
+    ? ''
+    : supportedReasoningEffort(
+        isReasoningEffort(params.effortLevel) ? params.effortLevel : '',
+        resolvedModel?.supportedEfforts,
+      );
+  return {
+    modelId,
+    effort,
+    modelChanged: modelId !== params.selectedModelId,
+    effortChanged: effort !== params.effortLevel,
+  };
+}
+
+export function applyBootstrapModelReconciliation(params: {
+  models: readonly ModelDescriptor[];
+  fallbackModelId: string;
+  composerRef: { current: { agentId: string; modelId: string; effort: ProductEffortLevel } };
+  activeSessionId: string;
+  lastUsageBySession: Map<string, unknown>;
+  setSelectedModelIdState: (modelId: string) => void;
+  setEffortLevelState: (effort: ProductEffortLevel) => void;
+}): void {
+  const rec = reconcileModelAndEffort({
+    models: params.models,
+    selectedModelId: params.composerRef.current.modelId,
+    effortLevel: params.composerRef.current.effort,
+    fallbackModelId: params.fallbackModelId,
+  });
+  if (!rec.modelChanged && !rec.effortChanged) return;
+  if (rec.modelChanged && params.activeSessionId) params.lastUsageBySession.delete(params.activeSessionId);
+  Object.assign(params.composerRef.current, { modelId: rec.modelId, effort: rec.effort });
+  params.setSelectedModelIdState(rec.modelId);
+  params.setEffortLevelState(rec.effort);
+  rememberLocalModel(params.composerRef.current.agentId, rec.modelId, rec.effort);
+}
+
 type LocalCatalog = Pick<OsmatProductStore, 'models' | 'agents' | 'settings' | 'workspaces' | 'hostCapabilities'>;
 
 export function localComposerDefaults(catalog: LocalCatalog, preferredAgent?: string, workspace?: string) {
@@ -36,13 +97,16 @@ export function localComposerDefaults(catalog: LocalCatalog, preferredAgent?: st
       ?? workspaces.find(item => item.exists !== false)?.path ?? hostCapabilities.workspaceRoot ?? '';
   const savedAgent = preferredAgent ?? safeGetStorage('local', composerKey('agent'));
   const agentId = agents.find(agent => agent.id === savedAgent && agent.available)?.id ?? 'osmat';
-  const savedModel = safeGetStorage('local', composerKey('model', agentId));
-  const model = models.find(item => item.id === savedModel);
-  const effort = safeGetStorage('local', composerKey('effort', agentId));
+  const savedModel = safeGetStorage('local', composerKey('model', agentId)) ?? '';
+  const savedEffort = safeGetStorage('local', composerKey('effort', agentId));
+  const { modelId, effort } = reconcileModelAndEffort({
+    models,
+    selectedModelId: savedModel,
+    effortLevel: isReasoningEffort(savedEffort) ? savedEffort : '',
+    fallbackModelId: settings.defaultModelId,
+  });
   return {
-    agentId, workspacePath,
-    modelId: model?.id ?? models.find(item => item.id === settings.defaultModelId)?.id ?? models[0]?.id ?? settings.defaultModelId,
-    effort: supportedReasoningEffort(isReasoningEffort(effort) ? effort : '', model?.supportedEfforts),
+    agentId, workspacePath, modelId, effort,
     ...readLocalMode(agentId, workspacePath, settings.defaultHarnessMode),
   };
 }

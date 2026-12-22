@@ -3,9 +3,20 @@
  * Author: Tanner
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ModelDescriptor } from '@osmat/protocol';
+import {
+  applyBootstrapModelReconciliation,
+  composerKey,
+  localComposerDefaults,
+  reconcileModelAndEffort,
+  rememberLocalModel,
+  resolveSelectedModelEffort,
+} from '../src/state/composerPreferences';
+import { lastUsageBySession } from '../src/state/ephemeralStores';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
 import {
   createDeduplicatedToastPusher,
+  createModelProbeGuard,
   extractModelsFromProbePayload,
   isMaskedApiKeyPlaceholder,
   normalizeModelEndpointBase,
@@ -284,5 +295,154 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(timeoutRes.ok).toBe(false);
     expect(timeoutRes.message).toContain('超时');
     expect(timeoutRes.message).not.toContain('无法连接本机 Osmat 登录代理');
+  });
+
+  it('aborts in-flight probeEndpointModels via caller AbortSignal and rejects stale out-of-order probes', async () => {
+    mockWindow({ androidBridge: true });
+    let capturedSignal: AbortSignal | null | undefined;
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/android/status')) {
+        return new Response(
+          JSON.stringify({ ok: true, version: '2.10.5', config: { apiBaseUrl: '', hasApiKey: false }, terminal: { workspaceRoot: '/ws' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/sessions')) {
+        return new Response(JSON.stringify({ ok: true, sessions: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/v1/memory')) {
+        return new Response(JSON.stringify({ ok: true, memoryMd: '', userMd: '' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/v1/models/probe')) {
+        capturedSignal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted.');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    const guard = createModelProbeGuard();
+    const first = guard.start();
+    const firstProbe = probeEndpointModels({ baseUrl: 'https://provider-a.example.com', signal: first.signal });
+    await Promise.resolve();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Editing URL/key or starting a newer probe invalidates and aborts the previous probe
+    const second = guard.start();
+    expect(first.signal.aborted).toBe(true);
+    expect(guard.isCurrent(first.seq, first.signal)).toBe(false);
+    expect(guard.finish(first.seq)).toBe(false);
+    expect(guard.isCurrent(second.seq, second.signal)).toBe(true);
+
+    const firstOutcome = await firstProbe;
+    expect(firstOutcome.ok).toBe(false);
+    expect(firstOutcome.aborted).toBe(true);
+
+    // Closing settings / editing inputs calls invalidate() and aborts active probe
+    guard.invalidate();
+    expect(second.signal.aborted).toBe(true);
+    expect(guard.isCurrent(second.seq, second.signal)).toBe(false);
+    expect(guard.finish(second.seq)).toBe(false);
+  });
+
+  it('reconciles model and effort against fallback models and clears lastUsageBySession on model change', () => {
+    mockWindow({ androidBridge: false });
+    const makeModel = (id: string, supportedEfforts: ModelDescriptor['supportedEfforts']): ModelDescriptor => ({
+      id,
+      displayName: id,
+      provider: 'openai',
+      tier: 'frontier',
+      tierScore: 90,
+      tierReasons: [],
+      contextWindow: 128_000,
+      maxOutputTokens: 8_192,
+      reasoning: supportedEfforts.length > 0,
+      supportedEfforts,
+      modalities: { input: ['text'], output: ['text'] },
+      preferredWireApi: 'openai-responses',
+    });
+
+    const fallbackWithHigh = makeModel('openai/gpt-5.4', ['low', 'high']);
+    const noReasoningModel = makeModel('openai/gpt-4.1-mini', []);
+
+    // 1. localComposerDefaults validates saved effort against resolved fallback model when no model was saved,
+    //    and clears stale effort when a previously saved model is removed from the catalog
+    rememberLocalModel('osmat', '', 'high');
+    const defaultsWithHigh = localComposerDefaults({
+      models: [fallbackWithHigh],
+      agents: [{ id: 'osmat', name: 'Osmat', available: true, kind: 'builtin', description: '' }],
+      settings: { defaultModelId: 'openai/gpt-5.4', defaultHarnessMode: 'auto' } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    });
+    expect(defaultsWithHigh.modelId).toBe('openai/gpt-5.4');
+    expect(defaultsWithHigh.effort).toBe('high');
+
+    rememberLocalModel('osmat', 'openai/removed-model', 'high');
+    const defaultsFromRemoved = localComposerDefaults({
+      models: [fallbackWithHigh],
+      agents: [{ id: 'osmat', name: 'Osmat', available: true, kind: 'builtin', description: '' }],
+      settings: { defaultModelId: 'openai/gpt-5.4', defaultHarnessMode: 'auto' } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    });
+    expect(defaultsFromRemoved.modelId).toBe('openai/gpt-5.4');
+    expect(defaultsFromRemoved.effort).toBe('');
+
+    rememberLocalModel('osmat', '', 'high');
+    const defaultsWithoutHigh = localComposerDefaults({
+      models: [noReasoningModel],
+      agents: [{ id: 'osmat', name: 'Osmat', available: true, kind: 'builtin', description: '' }],
+      settings: { defaultModelId: 'openai/gpt-4.1-mini', defaultHarnessMode: 'auto' } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    });
+    expect(defaultsWithoutHigh.modelId).toBe('openai/gpt-4.1-mini');
+    expect(defaultsWithoutHigh.effort).toBe('');
+
+    // 2. reconcileModelAndEffort & resolveSelectedModelEffort drop unsupported effort after catalog refresh
+    expect(
+      reconcileModelAndEffort({
+        models: [noReasoningModel],
+        selectedModelId: 'openai/gpt-5.4',
+        effortLevel: 'high',
+        fallbackModelId: 'openai/gpt-4.1-mini',
+      }),
+    ).toEqual({
+      modelId: 'openai/gpt-4.1-mini',
+      effort: '',
+      modelChanged: true,
+      effortChanged: true,
+    });
+    expect(resolveSelectedModelEffort([fallbackWithHigh, noReasoningModel], 'openai/gpt-5.4', 'high')).toBe('high');
+    expect(resolveSelectedModelEffort([fallbackWithHigh, noReasoningModel], 'openai/gpt-4.1-mini', 'high')).toBe('');
+
+    // 3. applyBootstrapModelReconciliation persists updated model/effort and clears stale session usage
+    lastUsageBySession.set('sess_1', { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 800, cacheWriteTokens: 0, cacheInputTokens: 1000 });
+    const composerRef = { current: { agentId: 'osmat', modelId: 'openai/gpt-5.4', effort: 'high' as const } };
+    let nextModel = 'openai/gpt-5.4';
+    let nextEffort = 'high';
+    applyBootstrapModelReconciliation({
+      models: [noReasoningModel],
+      fallbackModelId: 'openai/gpt-4.1-mini',
+      composerRef,
+      activeSessionId: 'sess_1',
+      lastUsageBySession,
+      setSelectedModelIdState: (m) => { nextModel = m; },
+      setEffortLevelState: (e) => { nextEffort = e; },
+    });
+    expect(nextModel).toBe('openai/gpt-4.1-mini');
+    expect(nextEffort).toBe('');
+    expect(lastUsageBySession.has('sess_1')).toBe(false);
+    expect(window.localStorage.getItem(composerKey('model', 'osmat'))).toBe('openai/gpt-4.1-mini');
+    expect(window.localStorage.getItem(composerKey('effort', 'osmat'))).toBe('');
   });
 });

@@ -11,6 +11,7 @@ import { useI18n } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import {
   createDeduplicatedToastPusher,
+  createModelProbeGuard,
   isMaskedApiKeyPlaceholder,
   probeEndpointModels,
   signInAgentHubGateway,
@@ -89,7 +90,8 @@ export function SettingsConnectionPanel({
   const [busy, setBusy] = useState<boolean>(false);
   const [checkingConn, setCheckingConn] = useState<boolean>(false);
   const prevOpenRef = useRef<boolean>(settingsOpen);
-  const probingModelsRef = useRef<boolean>(false);
+  const probeGuardRef = useRef<ReturnType<typeof createModelProbeGuard> | null>(null);
+  if (!probeGuardRef.current) probeGuardRef.current = createModelProbeGuard();
   const busyRef = useRef<boolean>(false);
   const checkingConnRef = useRef<boolean>(false);
   const storeRef = useRef<OsmatProductStore>(store);
@@ -103,11 +105,19 @@ export function SettingsConnectionPanel({
     );
   }
 
+  const invalidateProbe = () => {
+    probeGuardRef.current?.invalidate();
+    setProbingModels(false);
+    setProbedModels(null);
+  };
+  useEffect(() => () => probeGuardRef.current?.invalidate(), []);
+
   useEffect(() => {
     const justOpened = settingsOpen && !prevOpenRef.current;
     const justClosed = !settingsOpen && prevOpenRef.current;
     prevOpenRef.current = settingsOpen;
     if (justClosed) {
+      invalidateProbe();
       setAgentHubPasswordDraft('');
       setSubView('root');
       return;
@@ -185,8 +195,8 @@ export function SettingsConnectionPanel({
   };
 
   const handleFetchModels = async () => {
-    if (probingModelsRef.current) return;
-    probingModelsRef.current = true;
+    const guard = probeGuardRef.current!;
+    const { seq, signal } = guard.start();
     setProbingModels(true);
     try {
       const outcome = await probeEndpointModels({
@@ -194,7 +204,9 @@ export function SettingsConnectionPanel({
         apiKey: clearStoredKey ? '' : upstreamKeyDraft.trim(),
         clearApiKey: clearStoredKey,
         savedMaskedKey: store.settings.upstreamApiKeyMasked,
+        signal,
       });
+      if (!guard.isCurrent(seq, signal) || outcome.aborted) return;
       if (outcome.ok && outcome.models.length > 0) {
         setProbedModels(outcome.models);
         setManualModelEntry(false);
@@ -212,8 +224,7 @@ export function SettingsConnectionPanel({
         pushUniqueToast(outcome.error ?? (isEn ? 'Unable to fetch models from endpoint' : '未能拉取到模型列表'));
       }
     } finally {
-      probingModelsRef.current = false;
-      setProbingModels(false);
+      if (guard.finish(seq)) setProbingModels(false);
     }
   };
 
@@ -240,9 +251,10 @@ export function SettingsConnectionPanel({
       setApiKeyDirty(false);
       setClearStoredKey(false);
       setDefaultModelDirty(false);
-      setProbedModels(null);
-      if (defaultModelDraft.trim()) store.setSelectedModelId(defaultModelDraft.trim());
+      const nextModelId = defaultModelDraft.trim();
+      invalidateProbe();
       await store.refreshBootstrap();
+      if (nextModelId) storeRef.current.setSelectedModelId(nextModelId);
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -382,6 +394,7 @@ export function SettingsConnectionPanel({
                   spellCheck={false}
                   value={upstreamUrlDraft}
                   onChange={(e) => {
+                    invalidateProbe();
                     setUpstreamUrlDraft(e.target.value);
                     setUpstreamUrlDirty(true);
                   }}
@@ -397,6 +410,7 @@ export function SettingsConnectionPanel({
                     type="button"
                     className="remote-card-mini-copy"
                     onClick={() => {
+                      invalidateProbe();
                       setClearStoredKey(true);
                       setUpstreamKeyDraft('');
                       setApiKeyDirty(false);
@@ -421,6 +435,7 @@ export function SettingsConnectionPanel({
                   autoComplete="off"
                   value={upstreamKeyDraft}
                   onChange={(e) => {
+                    invalidateProbe();
                     setUpstreamKeyDraft(e.target.value);
                     setApiKeyDirty(true);
                     if (e.target.value.trim()) setClearStoredKey(false);

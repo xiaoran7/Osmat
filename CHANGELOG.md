@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复模型切换与探测时的状态残留与凭据脱敏：`probeEndpointModels` 与 `fetchJsonWithTimeout` 支持组合外部 `AbortSignal` 与超时控制；`SettingsConnectionPanel` 改用单调序列号与 `AbortController` 守卫，在接口地址/密钥变更、清除已存密钥、关闭面板或组件卸载时中止在途探测并清空旧模型列表，保存默认模型前先完成 `refreshBootstrap`；新增 `reconcileModelAndEffort` 统一校验回退模型的 `effortLevel` 并在切换模型或分支叶子时清理 `lastUsageBySession`；服务端 `routes-v2.ts` 对 `MAGPIE_CREDENTIALS_IN_URL`、上游 HTTP 与网络错误中的 URL 凭据、查询密钥及 `Bearer` 令牌统一脱敏，并引入 `magpieDiscoveryEpoch` 防止缓存失效后在途探测将旧数据回填缓存。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

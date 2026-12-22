@@ -7,7 +7,6 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { firstPromptTitle } from '../lib/codexTranscript';
-import { supportedReasoningEffort } from '@osmat/protocol';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile,
@@ -36,7 +35,8 @@ import { abortActiveProductRun, fetchActiveProductRuns, setDesktopHubToken } fro
 import { useProductRunActions } from './productRunActions';
 import { safeSetStorage } from '../utils/experienceContinuity';
 import {
-  composerKey, localComposerDefaults, readLocalMode, rememberLocalMode, rememberLocalModel,
+  applyBootstrapModelReconciliation, composerKey, localComposerDefaults, readLocalMode,
+  rememberLocalMode, rememberLocalModel, resolveSelectedModelEffort,
 } from './composerPreferences';
 import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
@@ -166,13 +166,11 @@ export function useProductStore(): OsmatProductStore {
   >(async () => {});
   const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
 
-  sessionsRef.current = sessions;
-  settingsRef.current = settings;
-  toastsRef.current = toasts;
-  sidebarCollapsedRef.current = sidebarCollapsed;
-  quotesByScopeRef.current = quotesByScope;
-  imagesByScopeRef.current = imagesByScope;
-  queuedBySessionRef.current = queuedBySession;
+  const composerRef = useRef({ agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models });
+  composerRef.current = { agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models };
+  sessionsRef.current = sessions; settingsRef.current = settings; toastsRef.current = toasts;
+  sidebarCollapsedRef.current = sidebarCollapsed; quotesByScopeRef.current = quotesByScope;
+  imagesByScopeRef.current = imagesByScope; queuedBySessionRef.current = queuedBySession;
   const setActiveSessionId = useCallback((id: string) => { activeSessionIdRef.current = id; setActiveSessionIdState(id); }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -307,14 +305,15 @@ export function useProductStore(): OsmatProductStore {
     setMemory(boot.memory); setSkills(boot.skills);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
+    composerRef.current.models = boot.models;
     setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
     const defaults = localComposerDefaults(boot);
     const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
-    setSelectedModelIdState(prev => boot.models.some(model => model.id === prev) ? prev : defaults.modelId);
     if (!bootstrappedOnceRef.current) {
       bootstrappedOnceRef.current = true;
+      composerRef.current = { ...composerRef.current, agentId: defaults.agentId, modelId: defaults.modelId, effort: defaults.effort };
       restoreComposer(defaults);
       setExecutionPlaneState(boot.settings.defaultExecutionPlane);
       setSelectedWorkspacePathState(defaultWs);
@@ -369,8 +368,9 @@ export function useProductStore(): OsmatProductStore {
           });
         }
       } catch { /* ignore */ }
-    } else if (defaultWs && !workspaceExplicitlyClearedRef.current) {
-      setSelectedWorkspacePathState((prev) => prev || defaultWs);
+    } else {
+      applyBootstrapModelReconciliation({ models: boot.models, fallbackModelId: defaults.modelId, composerRef, activeSessionId: activeSessionIdRef.current, lastUsageBySession, setSelectedModelIdState, setEffortLevelState });
+      if (defaultWs && !workspaceExplicitlyClearedRef.current) setSelectedWorkspacePathState((prev) => prev || defaultWs);
     }
   }, [loadHistory, restoreComposer, setActiveSessionId]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
@@ -469,12 +469,12 @@ export function useProductStore(): OsmatProductStore {
     syncActiveSessionConfig({ effort });
   }, [selectedAgentId, selectedModelId, syncActiveSessionConfig]);
   const setSelectedModelId = useCallback((modelId: string) => {
-    const effort = supportedReasoningEffort(effortLevel, models.find(model => model.id === modelId)?.supportedEfforts);
-    rememberLocalModel(selectedAgentId, modelId, effort);
-    setEffortLevelState(effort);
-    setSelectedModelIdState(modelId);
-    syncActiveSessionConfig({ modelId, effort });
-  }, [selectedAgentId, models, effortLevel, syncActiveSessionConfig]);
+    const { modelId: prevModelId, effort: prevEffort, models: curModels, agentId } = composerRef.current;
+    const effort = resolveSelectedModelEffort(curModels, modelId, prevEffort);
+    if (modelId !== prevModelId && activeSessionIdRef.current) lastUsageBySession.delete(activeSessionIdRef.current);
+    Object.assign(composerRef.current, { modelId, effort }); rememberLocalModel(agentId, modelId, effort);
+    setEffortLevelState(effort); setSelectedModelIdState(modelId); syncActiveSessionConfig({ modelId, effort });
+  }, [syncActiveSessionConfig]);
   const setSelectedAgentId = useCallback((agentId: string) => {
     const next = localComposerDefaults({ agents, models, workspaces, hostCapabilities, settings }, agentId, selectedWorkspacePath);
     safeSetStorage('local', composerKey('agent'), next.agentId);
@@ -709,9 +709,9 @@ export function useProductStore(): OsmatProductStore {
     setActiveSessionId(branched.sessionId); setActivePageState('chat'); pushToast('已创建分支对话');
   }, [pushToast, setActiveSessionId]);
   const switchSessionBranchLeaf = useCallback(async (sessionId: string, leafId: string) => {
-    const cleanSid = sessionId.trim();
-    const cleanLeaf = leafId.trim();
+    const cleanSid = sessionId.trim(); const cleanLeaf = leafId.trim();
     if (!cleanSid || !cleanLeaf) return;
+    lastUsageBySession.delete(cleanSid);
     setSessions((prev) => prev.map((s) => (s.sessionId === cleanSid ? { ...s, activeLeafId: cleanLeaf } : s)));
     await updateProductSession(cleanSid, { activeLeafId: cleanLeaf }).catch(() => null);
   }, []);
