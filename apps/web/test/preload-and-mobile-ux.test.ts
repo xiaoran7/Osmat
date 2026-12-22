@@ -13,8 +13,9 @@ import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
 import { MagpieStage } from '../src/components/MagpieStage';
 import { ModelVendorIcon, resolveModelVendorIcon } from '../src/components/ModelVendorIcon';
 import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
-import { SegmentedControl } from '../src/components/Primitives';
+import { SegmentedControl, registerOverlayBackHandler } from '../src/components/Primitives';
 import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
+import { SettingsAppearanceSection } from '../src/components/SettingsAppearanceSection';
 import { SettingsNotificationsPanel } from '../src/components/SettingsNotificationsPanel';
 import { I18nProvider } from '../src/i18n/messages';
 import {
@@ -33,6 +34,7 @@ import {
 import type { OsmatProductStore } from '../src/types/product';
 import { isMobilePlatformContext } from '../src/utils/tauriHostBridge';
 import { isInteractiveDragExemptTarget } from '../src/utils/useBottomSheetPhysics';
+import { attachMobileEdgeSwipeListeners } from '../src/utils/useMobileGesturesAndViewport';
 import {
   intentPreloadHandlers,
   isSettingsChunkReady,
@@ -43,6 +45,8 @@ import {
 describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', () => {
   const originalFetch = globalThis.fetch;
   const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalElement = (globalThis as { Element?: unknown }).Element;
 
   afterEach(() => {
     clearAgentHubInsightsCache();
@@ -50,6 +54,10 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     globalThis.fetch = originalFetch;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else (globalThis as { window?: unknown }).window = originalWindow;
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+    if (originalElement === undefined) delete (globalThis as { Element?: unknown }).Element;
+    else (globalThis as { Element?: unknown }).Element = originalElement;
     vi.restoreAllMocks();
   });
 
@@ -516,5 +524,176 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     const monoHtml = renderToStaticMarkup(createElement(ModelVendorIcon, { modelId: 'openai/gpt-5.4', size: 15 }));
     expect(monoHtml).toContain('is-mono');
     expect(monoHtml).toContain('./icons/models/openai.svg');
+  });
+
+  it('supports symmetric left-drawer and right-sidebar mobile swipe open/close with scroller, gesture, and overlay guards', () => {
+    class FakeElement {
+      scrollWidth = 0;
+      clientWidth = 0;
+      parentElement: FakeElement | null = null;
+      constructor(private readonly matchesScroller = false) {}
+      closest(_selector: string): FakeElement | null {
+        return this.matchesScroller ? this : null;
+      }
+    }
+    (globalThis as { Element?: unknown }).Element = FakeElement;
+    (globalThis as { document?: unknown }).document = { body: null, documentElement: null };
+
+    const haptics: string[] = [];
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockWin = {
+      innerWidth: 390,
+      OsmatAndroidBridge: { performHaptic: (kind: string) => haptics.push(kind) },
+      addEventListener: (type: string, fn: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    (globalThis as { window?: unknown }).window = mockWin;
+
+    const state = {
+      drawerOpen: false,
+      rightSidebarOpen: false,
+      rightSidebarTab: 'overview' as 'overview',
+      settingsOpen: false,
+      commandPaletteOpen: false,
+      checkpointsModalOpen: false,
+    };
+    const store = {
+      get drawerOpen() { return state.drawerOpen; },
+      get rightSidebarOpen() { return state.rightSidebarOpen; },
+      get rightSidebarTab() { return state.rightSidebarTab; },
+      get settingsOpen() { return state.settingsOpen; },
+      get commandPaletteOpen() { return state.commandPaletteOpen; },
+      get checkpointsModalOpen() { return state.checkpointsModalOpen; },
+      setDrawerOpen: (open: boolean) => { state.drawerOpen = open; },
+      setRightSidebarOpen: (open: boolean) => { state.rightSidebarOpen = open; },
+      openContextSidebar: () => { state.rightSidebarOpen = true; },
+    } as unknown as OsmatProductStore;
+
+    const emit = (type: string, event: Record<string, unknown>) => {
+      for (const fn of listeners.get(type) ?? []) {
+        (fn as (e: unknown) => void)(event);
+      }
+    };
+    const swipe = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      target: EventTarget | null = new FakeElement(false) as unknown as EventTarget,
+    ) => {
+      emit('touchstart', { touches: [{ clientX: x1, clientY: y1 }], timeStamp: 100, target });
+      emit('touchmove', { touches: [{ clientX: (x1 + x2) / 2, clientY: (y1 + y2) / 2 }], timeStamp: 120, target });
+      emit('touchend', { changedTouches: [{ clientX: x2, clientY: y2 }], timeStamp: 140, target });
+    };
+
+    const detach = attachMobileEdgeSwipeListeners(
+      () => store,
+      mockWin as unknown as Pick<Window, 'innerWidth' | 'addEventListener' | 'removeEventListener'>,
+    );
+    try {
+      // 1. Left drawer symmetric swipe open -> close
+      swipe(12, 320, 140, 324);
+      expect(state.drawerOpen).toBe(true);
+      swipe(220, 320, 80, 324);
+      expect(state.drawerOpen).toBe(false);
+
+      // 2. Right sidebar symmetric swipe open -> close
+      swipe(378, 320, 240, 324);
+      expect(state.rightSidebarOpen).toBe(true);
+      swipe(140, 320, 280, 324);
+      expect(state.rightSidebarOpen).toBe(false);
+      expect(state.drawerOpen).toBe(false);
+      expect(haptics).toEqual(['light', 'light', 'light', 'light']);
+
+      // 3. Closing right sidebar from near left edge (startX <= 30) must not open left drawer
+      state.rightSidebarOpen = true;
+      swipe(12, 320, 160, 324);
+      expect(state.rightSidebarOpen).toBe(false);
+      expect(state.drawerOpen).toBe(false);
+
+      // 4. Horizontal scroller inside right sidebar stays exempt from swipe close
+      state.rightSidebarOpen = true;
+      const scrollerTarget = new FakeElement(true) as unknown as EventTarget;
+      swipe(120, 320, 280, 324, scrollerTarget);
+      expect(state.rightSidebarOpen).toBe(true);
+
+      // 5. Vertical scroll disambiguation drops swipe
+      swipe(140, 300, 210, 440);
+      expect(state.rightSidebarOpen).toBe(true);
+
+      // 6. Multi-touch and touchcancel abort swipe
+      emit('touchstart', { touches: [{ clientX: 140, clientY: 320 }, { clientX: 180, clientY: 320 }], timeStamp: 200, target: new FakeElement(false) });
+      emit('touchend', { changedTouches: [{ clientX: 280, clientY: 320 }], timeStamp: 240, target: new FakeElement(false) });
+      expect(state.rightSidebarOpen).toBe(true);
+
+      emit('touchstart', { touches: [{ clientX: 140, clientY: 320 }], timeStamp: 300, target: new FakeElement(false) });
+      emit('touchcancel', {});
+      emit('touchend', { changedTouches: [{ clientX: 280, clientY: 320 }], timeStamp: 340, target: new FakeElement(false) });
+      expect(state.rightSidebarOpen).toBe(true);
+
+      // 7. Active modal / overlay guards block swipe close
+      for (const flag of ['settingsOpen', 'commandPaletteOpen', 'checkpointsModalOpen'] as const) {
+        state[flag] = true;
+        swipe(140, 320, 280, 324);
+        expect(state.rightSidebarOpen).toBe(true);
+        state[flag] = false;
+      }
+      const unregisterOverlay = registerOverlayBackHandler(() => {});
+      try {
+        swipe(140, 320, 280, 324);
+        expect(state.rightSidebarOpen).toBe(true);
+      } finally {
+        unregisterOverlay();
+      }
+    } finally {
+      detach();
+    }
+  });
+
+  it('renders mobile vs desktop pure-black copy in SettingsAppearanceSection according to isMobile', () => {
+    const baseProps = {
+      themeMode: 'dark' as const,
+      onThemeModeChange: () => {},
+      prefs: DEFAULT_UI_PREFS,
+      updateUiPrefs: () => {},
+      customMediaObjectUrl: '',
+      setCustomMediaObjectUrl: () => {},
+      onToast: () => {},
+      settingsOpen: true,
+    };
+
+    const mobileZh = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SettingsAppearanceSection, { ...baseProps, isMobile: true }),
+      ),
+    );
+    expect(mobileZh).toContain('纯黑深色底板');
+    expect(mobileZh).not.toContain('纯黑深色背景 (OLED)');
+
+    const desktopZh = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SettingsAppearanceSection, { ...baseProps, isMobile: false }),
+      ),
+    );
+    expect(desktopZh).toContain('纯黑深色背景 (OLED)');
+
+    const mobileEn = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(SettingsAppearanceSection, { ...baseProps, isMobile: true }),
+      ),
+    );
+    expect(mobileEn).toContain('Pure Black Dark Mode');
+    expect(mobileEn).not.toContain('Pure Black Dark Mode (OLED)');
   });
 });

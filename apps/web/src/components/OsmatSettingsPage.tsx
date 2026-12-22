@@ -399,7 +399,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               setCustomMediaObjectUrl={setCustomMediaObjectUrl}
               onToast={store.pushToast}
               settingsOpen={isOpen}
-              isMobile={false}
+              isMobile={isMobile}
             />
           );
         case 'system':
