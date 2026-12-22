@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 修复 `RepoArbiter` 与 `ArbiterWorkspaceOps` 同路径并发写入的 Intent-CAS 竞态：在 `RepoArbiter` 增加按 `(repoKey, relPath)` 归一化的异步串行队列 `withRepoPathLock`，将 `writeFile`、`editFile` 与 `deleteFile` 的磁盘哈希读取、冲突校验、落盘写入与变更台账记录纳入同一路径级临界区，并覆盖并发新建文件及删除/写入竞态，消除静默覆盖并保留同级意图反馈，同时保持非重叠文件并行执行。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

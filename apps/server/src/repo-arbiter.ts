@@ -302,6 +302,7 @@ function rowToResourceLock(row: Record<string, unknown>): ResourceLockLease {
 export class RepoArbiter {
   readonly dbPath: string;
   private readonly db: SqliteDatabaseLike;
+  private readonly pathLocks = new Map<string, Promise<void>>();
   private closed = false;
 
   constructor(dataDir?: string | null) {
@@ -324,6 +325,28 @@ export class RepoArbiter {
     if (this.closed) return;
     this.closed = true;
     try { this.db.close(); } catch { /* ignore */ }
+  }
+
+  async withRepoPathLock<T>(repoKey: string, relPath: string, fn: () => Promise<T>): Promise<T> {
+    const norm = normalizeCollabRelPath(relPath);
+    const pathKey = process.platform === 'win32' ? norm.toLowerCase() : norm;
+    const lockKey = `${repoKey}::${pathKey}`;
+    const prior = this.pathLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolveLock) => {
+      release = resolveLock;
+    });
+    const tail = prior.then(() => gate);
+    this.pathLocks.set(lockKey, tail);
+    await prior;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.pathLocks.get(lockKey) === tail) {
+        this.pathLocks.delete(lockKey);
+      }
+    }
   }
 
   pruneExpired(nowIso = new Date().toISOString()): void {
@@ -515,22 +538,23 @@ export class RepoArbiter {
     }
 
     // Intent-CAS stale-read detection (works across both shared runs and sequential edits on same repo!)
-    if (params.fileExists !== false && params.currentDiskHash) {
+    const effectiveDiskHash = params.fileExists === false ? 'DELETED' : params.currentDiskHash;
+    if (effectiveDiskHash) {
       const recordedHash = params.expectedReadHash ?? this.getReadSnapshot(params.runId, params.repoKey, normPath);
       const siblingChanges = this.listRecentChanges(params.repoKey, normPath, 8).filter(
         (e) => e.authorRunId !== params.runId,
       );
-      const isStaleRead = Boolean(recordedHash && recordedHash !== params.currentDiskHash);
+      const isStaleRead = Boolean(recordedHash && recordedHash !== effectiveDiskHash);
       const unreadSiblingEdited = !recordedHash && siblingChanges.length > 0;
       if (isStaleRead || unreadSiblingEdited) {
-        const feedback = formatStaleConflictFeedback(normPath, siblingChanges, params.currentDiskHash);
+        const feedback = formatStaleConflictFeedback(normPath, siblingChanges, effectiveDiskHash);
         return {
           allowed: false,
           code: 'STALE_READ_CONFLICT',
           reason: feedback,
           recoveryInstruction: feedback,
           conflictingEntries: siblingChanges.slice(0, 3),
-          currentDiskHash: params.currentDiskHash,
+          currentDiskHash: effectiveDiskHash,
         };
       }
     }
