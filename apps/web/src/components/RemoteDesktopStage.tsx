@@ -93,6 +93,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const [errorText, setErrorText] = useState('');
   const [inputError, setInputError] = useState('');
   const inputQueue = useRef(Promise.resolve(true));
+  const inputEpochRef = useRef(0);
+  const inputAbortRef = useRef<AbortController | null>(null);
   const latestMove = useRef<RunnerDesktopInputPayload | null>(null);
   const [windows, setWindows] = useState<RunnerDesktopWindow[]>([]);
   const [activeHwnd, setActiveHwnd] = useState<number | null>(null);
@@ -174,6 +176,28 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     resolve?.();
   }, []);
 
+  const cancelPendingInputs = useCallback(() => {
+    inputEpochRef.current += 1;
+    latestMove.current = null;
+    inputAbortRef.current?.abort();
+    inputAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const onBlur = () => cancelPendingInputs();
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        cancelPendingInputs();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [cancelPendingInputs]);
+
   const refreshWindows = useCallback(async () => {
     if (!runnerId) return;
     const res = await fetchRunnerDesktopWindows(runnerId);
@@ -200,10 +224,11 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         setPanel(null);
         return;
       }
+      cancelPendingInputs();
       surfaceControlRef.current?.releaseAllInputs();
       onClose();
     });
-  }, [onClose, panel, windowsDrawerOpen]);
+  }, [cancelPendingInputs, onClose, panel, windowsDrawerOpen]);
 
   // Zero-config auto-connect + adaptive capture loop over authenticated Runner WS tunnel.
   useEffect(() => {
@@ -351,24 +376,46 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       cancelled = true;
       ctrl.abort();
       wakeCaptureLoop();
+      cancelPendingInputs();
       surfaceControlRef.current?.releaseAllInputs();
     };
-  }, [isEn, mobileControls, runnerId, sessionNonce, wakeCaptureLoop]);
+  }, [cancelPendingInputs, isEn, mobileControls, runnerId, sessionNonce, wakeCaptureLoop]);
 
   const handleSendInput = useCallback(
     (input: RunnerDesktopInputPayload) => {
       const hwnd = activeHwndRef.current;
+      const isRelease = input.kind === 'mouseup';
+      const epoch = inputEpochRef.current;
       if (input.kind === 'move') latestMove.current = input;
       inputQueue.current = inputQueue.current.then(async () => {
-        if (!runnerId || hwnd !== activeHwndRef.current || (!overlayRef.current && input.kind !== 'mouseup')) return false;
-        if (input.kind === 'move' && input !== latestMove.current) return false;
-        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...input, hwnd } : input);
-        if (!result.ok || !result.data?.applied) {
-          setInputError(result.error || (isEn ? 'Remote input failed' : '远端输入失败'));
+        if (!runnerId || hwnd !== activeHwndRef.current || (!overlayRef.current && !isRelease)) return false;
+        if (!isRelease && (epoch !== inputEpochRef.current || (typeof document !== 'undefined' && document.hidden))) {
           return false;
         }
-        if (input.kind !== 'move') setInputError('');
-        wakeCaptureLoop();
+        if (input.kind === 'move' && input !== latestMove.current) return false;
+        let signal: AbortSignal | undefined;
+        if (!isRelease) {
+          let controller = inputAbortRef.current;
+          if (!controller || controller.signal.aborted) {
+            controller = new AbortController();
+            inputAbortRef.current = controller;
+          }
+          signal = controller.signal;
+        }
+        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...input, hwnd } : input, signal);
+        if (!isRelease && (result.error === 'aborted' || epoch !== inputEpochRef.current)) {
+          return false;
+        }
+        if (!result.ok || !result.data?.applied) {
+          if (overlayRef.current) {
+            setInputError(result.error || (isEn ? 'Remote input failed' : '远端输入失败'));
+          }
+          return false;
+        }
+        if (overlayRef.current) {
+          if (input.kind !== 'move') setInputError('');
+          wakeCaptureLoop();
+        }
         return true;
       });
       return inputQueue.current;
@@ -456,6 +503,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         onSendShortcut={shortcut => handleSendInput({ kind: 'key', key: shortcut === 'esc' ? 'Escape' : 'Meta', state: 'press' })}
         onSyncClipboard={() => void handleSyncClipboard()}
         onClose={() => {
+          cancelPendingInputs();
           surfaceControlRef.current?.releaseAllInputs();
           onClose();
         }}
@@ -470,7 +518,10 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
             errorText={errorText}
             isEn={isEn}
             onRetry={() => setSessionNonce((n) => n + 1)}
-            onClose={onClose}
+            onClose={() => {
+              cancelPendingInputs();
+              onClose();
+            }}
           />
         ) : (
           <>

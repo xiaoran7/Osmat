@@ -2,6 +2,8 @@
  * Unit Regression Suite for Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet (`device-detail-and-remote-desktop.test.ts`).
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -14,10 +16,13 @@ import {
 } from '../src/lib/remoteDesktopClient';
 import {
   advanceTouchMove,
+  buildCanvasKeyInputPayload,
   clampTrackpadNorm,
   createTouchGestureState,
   finishTouchGesture,
   formatRunnerRemoteBadge,
+  isBareModifierKey,
+  isImeComposingEnterEvent,
   mapDomButtonToRunner,
 } from '../src/lib/remoteDesktopInput';
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
@@ -243,5 +248,181 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('aborts in-flight sendRunnerDesktopInput immediately when AbortSignal fires and keeps fresh mouseup requests non-aborted', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      const dispatched: Array<{ kind: string; aborted: boolean }> = [];
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const req = JSON.parse(String(init?.body ?? '{}')) as { kind?: string };
+        const sig = init?.signal;
+        if (req.kind === 'wheel') {
+          return new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => {
+              dispatched.push({ kind: 'wheel', aborted: true });
+              const err = new Error('The operation was aborted.');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            if (sig?.aborted) {
+              onAbort();
+              return;
+            }
+            sig?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        dispatched.push({ kind: req.kind ?? 'unknown', aborted: Boolean(sig?.aborted) });
+        return new Response(JSON.stringify({ ok: true, dispatched: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const controller = new AbortController();
+      const wheelPromise = sendRunnerDesktopInput(
+        'dev_1',
+        { kind: 'wheel', x: 0.5, y: 0.5, delta_x: 0, delta_y: -120 },
+        controller.signal,
+      );
+      controller.abort();
+      const wheelRes = await wheelPromise;
+      expect(wheelRes.ok).toBe(false);
+      expect(wheelRes.error).toBe('aborted');
+
+      // Fresh non-aborted mouseup release succeeds immediately after aborting non-release inputs.
+      const releaseRes = await sendRunnerDesktopInput('dev_1', {
+        kind: 'mouseup',
+        x: 0.5,
+        y: 0.5,
+        button: 'left',
+      });
+      expect(releaseRes.ok).toBe(true);
+      expect(releaseRes.data?.applied).toBe(true);
+      expect(dispatched).toEqual([
+        { kind: 'wheel', aborted: true },
+        { kind: 'mouseup', aborted: false },
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('filters bare modifier keydowns while forwarding combo keys and printable text cleanly', () => {
+    for (const mod of ['Control', 'Shift', 'Alt', 'Meta']) {
+      expect(isBareModifierKey(mod)).toBe(true);
+      expect(
+        buildCanvasKeyInputPayload({
+          key: mod,
+          code: `${mod}Left`,
+          ctrlKey: mod === 'Control',
+          altKey: mod === 'Alt',
+          shiftKey: mod === 'Shift',
+          metaKey: mod === 'Meta',
+        }),
+      ).toBeNull();
+    }
+
+    // Composing and Unidentified keydowns are ignored
+    expect(
+      buildCanvasKeyInputPayload({
+        key: 'a',
+        code: 'KeyA',
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+        isComposing: true,
+      }),
+    ).toBeNull();
+    expect(
+      buildCanvasKeyInputPayload({
+        key: 'Unidentified',
+        code: '',
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      }),
+    ).toBeNull();
+
+    // Combo keys preserve modifier flags
+    expect(
+      buildCanvasKeyInputPayload({
+        key: 'c',
+        code: 'KeyC',
+        ctrlKey: true,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({
+      kind: 'key',
+      key: 'c',
+      code: 'KeyC',
+      state: 'press',
+      ctrl: true,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(
+      buildCanvasKeyInputPayload({
+        key: 'Tab',
+        code: 'Tab',
+        ctrlKey: false,
+        altKey: true,
+        shiftKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({
+      kind: 'key',
+      key: 'Tab',
+      code: 'Tab',
+      state: 'press',
+      ctrl: false,
+      alt: true,
+      shift: false,
+      meta: false,
+    });
+
+    // Printable character without Ctrl/Alt/Meta maps to text
+    expect(
+      buildCanvasKeyInputPayload({
+        key: 'A',
+        code: 'KeyA',
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: true,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: 'text', text: 'A' });
+  });
+
+  it('guards rd-text-form Enter during CJK IME composition while allowing post-composition submit', () => {
+    expect(isImeComposingEnterEvent({ key: 'Enter', isComposing: true }, false, null)).toBe(true);
+    expect(isImeComposingEnterEvent({ key: 'Enter', isComposing: false }, true, null)).toBe(true);
+    expect(isImeComposingEnterEvent({ key: 'Enter', isComposing: false, keyCode: 229 }, false, null)).toBe(true);
+    expect(isImeComposingEnterEvent({ key: 'Enter', isComposing: false, timeStamp: 1020 }, false, 1000)).toBe(true);
+    expect(isImeComposingEnterEvent({ key: 'Enter', isComposing: false, timeStamp: 1120 }, false, 1000)).toBe(false);
+    expect(isImeComposingEnterEvent({ key: 'a', isComposing: true }, true, null)).toBe(false);
+  });
+
+  it('wires inputEpochRef/inputAbortRef blur cancellation, child unmount release, and IME guard in remote desktop components', () => {
+    const stageSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/RemoteDesktopStage.tsx'), 'utf8');
+    expect(stageSrc).toContain('inputEpochRef');
+    expect(stageSrc).toContain('inputAbortRef');
+    expect(stageSrc).toContain("window.addEventListener('blur'");
+    expect(stageSrc).toContain("document.addEventListener('visibilitychange'");
+    expect(stageSrc).toContain("input.kind === 'mouseup'");
+
+    const surfaceSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/RemoteDesktopCanvasSurface.tsx'), 'utf8');
+    expect(surfaceSrc).toContain('buildCanvasKeyInputPayload');
+    expect(surfaceSrc).toContain('releaseAllInputsRef.current()');
+
+    const chromeSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/RemoteDesktopStageChrome.tsx'), 'utf8');
+    expect(chromeSrc).toContain('onCompositionStart');
+    expect(chromeSrc).toContain('onCompositionEnd');
+    expect(chromeSrc).toContain('isImeComposingEnterEvent');
   });
 });

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 远程操控增加可中止输入代次（`inputEpochRef` / `inputAbortRef`）与 `sendRunnerDesktopInput` 的 `AbortSignal` 支持：窗口失焦、页面隐藏或退出浮层时立即中止在途非释放请求并丢弃排队输入，仅使用全新非中止请求发送 `mouseup` 释放；画布按键过滤单独修饰键（`Control`/`Shift`/`Alt`/`Meta`）按下与连发，保留组合键修饰位与工具栏 `Win` 按钮；画布组件在自身卸载清理中直接释放按住状态；移动端远端文本表单补齐 `compositionstart`/`compositionend`/`isComposing` 守卫防止中文输入法回车误提交。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

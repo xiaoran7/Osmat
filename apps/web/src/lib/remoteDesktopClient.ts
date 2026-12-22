@@ -234,11 +234,16 @@ export async function captureRunnerDesktopFrame(
 export async function sendRunnerDesktopInput(
   runnerId: string,
   input: RunnerDesktopInputPayload,
+  signal?: AbortSignal,
 ): Promise<RunnerDesktopRpcResult<{ applied: boolean }>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, {
-    action: 'input',
-    ...input,
-  });
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(
+    runnerId,
+    {
+      action: 'input',
+      ...input,
+    },
+    signal,
+  );
   if (!res.ok) return { ...res, data: undefined };
   if ((res.data?.dispatched ?? res.data?.applied) !== true) {
     return { ok: false, status: res.status, error: '工作站未确认输入，请核对电脑上的内容' };

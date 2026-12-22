@@ -8,6 +8,7 @@ import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref
 import type { RunnerDesktopInputPayload } from '../lib/remoteDesktopClient';
 import {
   advanceTouchMove,
+  buildCanvasKeyInputPayload,
   createTouchGestureState,
   finishTouchGesture,
   mapDomButtonToRunner,
@@ -87,7 +88,7 @@ export function RemoteDesktopCanvasSurface({
             button: act.button,
           });
         } else {
-          const pt = mapClientToNorm(act.clientX, act.clientY);
+          const pt = mapClientToNorm(act.clientX, act.clientY) ?? (act.phase === 'up' ? lastNormPtRef.current : null);
           if (!pt) continue;
           lastNormPtRef.current = pt;
           if (act.phase === 'down') {
@@ -132,6 +133,15 @@ export function RemoteDesktopCanvasSurface({
     }
     flushDirectTouchDrag();
   }, [flushDirectTouchDrag, onSendInput]);
+
+  const releaseAllInputsRef = useRef(releaseAllInputs);
+  releaseAllInputsRef.current = releaseAllInputs;
+
+  useEffect(() => {
+    return () => {
+      releaseAllInputsRef.current();
+    };
+  }, []);
 
   useEffect(() => {
     flushDirectTouchDrag();
@@ -232,23 +242,18 @@ export function RemoteDesktopCanvasSurface({
           });
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Unidentified' || e.nativeEvent.isComposing) return;
-          e.preventDefault();
-          const isPrintable = e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
-          if (isPrintable) {
-            onSendInput({ kind: 'text', text: e.key });
-            return;
-          }
-          onSendInput({
-            kind: 'key',
+          const payload = buildCanvasKeyInputPayload({
             key: e.key,
             code: e.code,
-            state: 'press',
-            ctrl: e.ctrlKey,
-            alt: e.altKey,
-            shift: e.shiftKey,
-            meta: e.metaKey,
+            ctrlKey: e.ctrlKey,
+            altKey: e.altKey,
+            shiftKey: e.shiftKey,
+            metaKey: e.metaKey,
+            isComposing: e.nativeEvent.isComposing,
           });
+          if (!payload) return;
+          e.preventDefault();
+          onSendInput(payload);
         }}
         onTouchStart={(e) => {
           multiTouchRef.current = e.touches.length > 1;
