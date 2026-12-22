@@ -15,7 +15,7 @@ export function asObj(v: unknown): Record<string, unknown> {
 }
 
 export function asNum(v: unknown, fallback = 0): number {
-  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : Number.NaN;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : Number.NaN;
   return Number.isFinite(n) ? n : fallback;
 }
 
@@ -44,11 +44,10 @@ export function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
   const explicitRemPct = asOptNum(o.remaining_pct ?? o.remainingPct ?? o.percent_remaining);
   const usedPct =
     explicitUsedPct ??
-    (rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100 &&
-      (amount !== undefined || limit === undefined || display !== undefined || resetsAt !== undefined || resetInSec !== undefined)
-      ? rawUsed
-      : rawUsed !== undefined && limit !== undefined && limit > 0
-        ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
+    (rawUsed !== undefined && limit !== undefined && limit > 0 && amount === undefined
+      ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
+      : rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
+        ? rawUsed
         : undefined);
   const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
   return {
@@ -229,7 +228,6 @@ export function summarizeUsageWindowFromSeries(
     if (!Number.isFinite(ts)) return false;
     return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
   });
-  const pool = selected.length > 0 ? selected : series.slice(-daysBack);
 
   let requests = 0;
   let inputTokens = 0;
@@ -263,7 +261,7 @@ export function summarizeUsageWindowFromSeries(
     map.set(key, prev);
   };
 
-  for (const item of pool) {
+  for (const item of selected) {
     const eo = asObj(item);
     requests += asNum(eo.calls ?? eo.requests);
     inputTokens += asNum(eo.input ?? eo.input_tokens);

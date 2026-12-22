@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 加固 `@osmat/plugins` Magpie 只读客户端、归一化器与插件注册校验：`requestRaw` 拦截 `opaqueredirect` 并返回 `MAGPIE_REDIRECT_BLOCKED`，强制 JSON 端点校验（仅 `getStatusline` 允许非 HTML 纯文本）、校验 MCP JSON-RPC 信封并遵循 `timeoutMs`、将 `res.text()` 纳入重试与错误边界并透传 `AbortSignal`；修复 `asNum` 空串归零、`normalizeQuotaWindow` 原始计数误判为百分比、`summarizeUsageWindowFromSeries` 与 `getUsage` 在空闲 `24h`/`7d` 窗口回填历史桶或 30 天账号总量、`normalizePrice` 空对象误转 `$0`、非正 `context_window`/`max_output_tokens` 透传；为 `getDefaultPluginManifests` 补充 `hermes` 别名，并在 `parseAndPruneDiyJsonc` 裁剪含凭据或 `:3430` 控制面端口的 URL。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

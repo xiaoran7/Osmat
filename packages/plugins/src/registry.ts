@@ -73,7 +73,7 @@ export function getDefaultPluginManifests(enabledIds?: string[]): OsmatPluginMan
     createMagpiePluginManifest(isEnabled('magpie') || isEnabled('magpie-gateway')),
     createAgentHubPluginManifest(isEnabled('agenthub') || isEnabled('agenthub-remote-v3')),
     createDovetPluginManifest(activeSet ? activeSet.has('dovet') : false),
-    createHermesPluginManifest(isEnabled('hermes-cloud')),
+    createHermesPluginManifest(isEnabled('hermes-cloud') || isEnabled('hermes')),
     createMobileEdgePluginManifest(isEnabled('mobile-edge')),
     createMcpMemoryArtifactsPluginManifest(isEnabled('mcp-memory-artifacts')),
   ];
@@ -175,7 +175,11 @@ function isHttpUrl(value: string): boolean {
   if (!trimmed || /\s|[<>"'`]/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (!parsed.hostname) return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port === '3430') return false;
+    return true;
   } catch {
     return false;
   }

@@ -171,4 +171,33 @@ describe('@osmat/plugins', () => {
     expect(protoPruned.profile.tierOverrides['model-a']).toBe('workhorse');
     expect(Object.prototype.hasOwnProperty.call(protoPruned.profile.tierOverrides, '__proto__')).toBe(false);
   });
+
+  it('omits empty magpie_price, guards non-positive context/output limits, supports hermes alias, and prunes userinfo/:3430 URLs', () => {
+    const emptyPrice = classifyMagpieModel({
+      id: 'openai/unknown-meta',
+      magpie_price: {},
+      context_window: 0,
+      max_output_tokens: -1,
+    });
+    expect(emptyPrice.price).toBeUndefined();
+    expect(emptyPrice.contextWindow).toBe(128_000);
+    expect(emptyPrice.maxOutputTokens).toBe(8_192);
+
+    const freeModel = classifyMagpieModel({
+      id: 'local/free-model',
+      magpie_price: { input: 0, output: 0 },
+    });
+    expect(freeModel.price).toEqual({ input: 0, output: 0 });
+
+    const hermesAlias = getDefaultPluginManifests(['hermes']);
+    expect(hermesAlias.find((m) => m.id === 'hermes-cloud')?.enabled).toBe(true);
+
+    const credPruned = parseAndPruneDiyJsonc('{"liveApiEndpoint": "https://user:pass@api.example.com/v1"}');
+    expect(credPruned.profile.liveApiEndpoint).toBe('');
+    expect(credPruned.diagnostics.some((d) => d.path === 'liveApiEndpoint')).toBe(true);
+
+    const controlPortPruned = parseAndPruneDiyJsonc('{"liveApiEndpoint": "http://127.0.0.1:3430"}');
+    expect(controlPortPruned.profile.liveApiEndpoint).toBe('');
+    expect(controlPortPruned.diagnostics.some((d) => d.path === 'liveApiEndpoint')).toBe(true);
+  });
 });
