@@ -295,6 +295,10 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .ht-row-title { font-size: 0.9375rem; font-weight: 500; color: var(--remote-ink); line-height: 1.35; }
 .ht-row-detail { font-size: 0.78125rem; color: var(--remote-muted); line-height: 1.42; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ht-row-end { display: inline-flex; align-items: center; gap: 6px; color: var(--remote-muted); flex-shrink: 0; max-width: 46%; }
+.ht-row-wrap { flex-wrap: wrap; }
+.ht-row-wrap .ht-row-main { flex: 1 1 180px; }
+.ht-row-wrap .ht-row-detail { white-space: normal; }
+.ht-row-wrap .ht-row-end { max-width: none; margin-left: auto; }
 .ht-row-value { font-size: 0.8125rem; color: var(--remote-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ht-row-value.tone-ok { color: var(--remote-green); font-weight: 500; }
 .ht-row-value.tone-warn { color: var(--remote-amber); font-weight: 500; }
