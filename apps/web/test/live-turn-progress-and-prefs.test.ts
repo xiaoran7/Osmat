@@ -12,12 +12,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeUnconnectedFingerprint } from '../src/components/LocalIntegrationPromptDialog';
 import { foldRemoteEvents, type RemoteEventEnvelope } from '../src/lib/agenthubRemoteClient';
 import {
+  MAX_REMOTE_TURN_ANCHORS,
+  REMOTE_TURN_IDLE_FLICKER_GRACE_MS,
   extractLivePlanSteps,
   extractRunningBackgroundTasks,
   formatElapsedCompact,
   formatToolActionPhrase,
+  getRemoteTurnAnchorCountForTest,
   looksLikeBackgroundTaskOutput,
   parsePlanStepsFromTool,
+  resetRemoteTurnStartAnchorsForTest,
+  resolveAnchoredRemoteTurnStart,
   resolveLiveActivityLabel,
 } from '../src/lib/liveTurnProgress';
 import {
@@ -515,5 +520,46 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(bg?.background).toBe(true);
     expect(bg?.description).toBe('Local server');
     expect(fg?.status).toBe('completed');
+  });
+
+  it('preserves remote turn anchors across single-frame idle flickers, converges immediately on real completion, and caps map size', () => {
+    resetRemoteTurnStartAnchorsForTest();
+    const scope = 'ws-a::hub-1';
+
+    // 1) Initial running anchor at 10_000
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 10_000, 10_000)).toBe(10_000);
+
+    // 2) Single-frame idle flicker (even with empty turnKey) returns null immediately
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 10_000, 25_000)).toBeNull();
+
+    // 3) Same non-empty turnKey resuming within grace window restores 10_000 (0ms drift)
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 10_000, 26_000)).toBe(10_000);
+
+    // 4) Genuine turn completion returns null immediately; a new turnKey anchors to nowMs
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 10_000, 27_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 10_000, 28_000)).toBe(28_000);
+
+    // 5) Repeated idle frames do not extend idleSinceMs; resuming after grace window anchors to nowMs
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 28_000, 30_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 28_000, 33_000)).toBeNull();
+    expect(
+      resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 28_000, 30_000 + REMOTE_TURN_IDLE_FLICKER_GRACE_MS + 1),
+    ).toBe(30_000 + REMOTE_TURN_IDLE_FLICKER_GRACE_MS + 1);
+
+    // 6) Empty turnKey on resume does not reuse prior startedAtMs
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 28_000, 40_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, 28_000, 41_000)).toBe(41_000);
+
+    // 7) REMOTE_TURN_ANCHORS is capped at MAX_REMOTE_TURN_ANCHORS (256), evicting oldest keys
+    resetRemoteTurnStartAnchorsForTest();
+    for (let i = 0; i < MAX_REMOTE_TURN_ANCHORS + 5; i += 1) {
+      resolveAnchoredRemoteTurnStart(`scope-${i}`, `t-${i}`, true, 100_000 + i, 100_000 + i);
+    }
+    expect(getRemoteTurnAnchorCountForTest()).toBe(MAX_REMOTE_TURN_ANCHORS);
+    // Oldest key (scope-0) was evicted so it re-anchors from fallback/now instead of prior 100_000
+    expect(resolveAnchoredRemoteTurnStart('scope-0', 't-0', true, null, 200_000)).toBe(200_000);
+    // Newest key (scope-260) is still retained
+    expect(resolveAnchoredRemoteTurnStart(`scope-${MAX_REMOTE_TURN_ANCHORS + 4}`, `t-${MAX_REMOTE_TURN_ANCHORS + 4}`, true, null, 200_000))
+      .toBe(100_000 + MAX_REMOTE_TURN_ANCHORS + 4);
   });
 });

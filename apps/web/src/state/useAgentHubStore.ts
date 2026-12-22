@@ -13,7 +13,7 @@ import {
   mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
   finalAnswerTurn, hasTranscriptContent, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
   shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeEvents, stabilizeRecordMap,
-  stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems,
+  stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems, resolveEffectiveBindingStateAtMs,
   type AgentHubGlobalStore,
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
@@ -397,7 +397,7 @@ export function useAgentHubStore(params: {
       if (!merged) return;
       if (isBackground && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
       const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
-      if (detail?.binding && (current?.bindingStateAtMs ?? 0) <= detailRequestedAt) {
+      if (detail?.binding && resolveEffectiveBindingStateAtMs(current) <= detailRequestedAt) {
         applyBindings([{ runnerId: target.runnerId, binding: detail.binding, provider: detail.provider }], detailRequestedAt);
       }
 

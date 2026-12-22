@@ -16,6 +16,7 @@ import {
   stabilizeTranscriptItems,
 } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
+import { resolveEffectiveBindingStateAtMs, stampActiveSessionTimestamp } from '../src/state/sessionStateFence';
 import { remoteWorkState, syncAndroidWork } from '../src/state/useAppNotifications';
 import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 
@@ -425,6 +426,99 @@ describe('Live turn anti-flicker stability', () => {
     expect(enrichSessionsWithRunners([{ ...live, executionState: 'cancelled' }], [runner])[0]?.executionState).toBe('cancelled');
     expect(enrichSessionsWithRunners([{ ...session, executionState: 'running', bindingStateAtMs: 200 }], [runner])[0]?.executionState).toBe('running');
     expect(enrichSessionsWithRunners([{ ...session, executionState: 'running' }], [runner])[0]?.executionState).toBe('idle');
+  });
+
+  it('fences stale idle snapshots against active sessions and preserves A-to-B-to-A switching convergence', () => {
+    const prevRunning: RemoteSessionInfo = {
+      hubSessionId: 'hub-a',
+      providerSessionId: 'prov-a',
+      runnerId: 'ws-a',
+      title: 'Workstation A',
+      agent: 'codex',
+      executionState: 'running',
+      controlConnected: true,
+      online: true,
+      hostGeneration: 'gen-a',
+      workspacePath: '/ws/demo',
+      currentTurnId: 'turn-1',
+      lastActivityAtMs: 2_000,
+    };
+    const staleIdle: RemoteSessionInfo = {
+      ...prevRunning,
+      executionState: 'idle',
+      currentTurnId: null,
+      lastActivityAtMs: 900,
+    };
+    const passiveIdle: RemoteSessionInfo = {
+      ...staleIdle,
+      hubSessionId: 'hub-b',
+      runnerId: 'ws-b',
+      hostGeneration: 'gen-b',
+      providerSessionId: 'prov-b',
+      controlConnected: false,
+      lastActivityAtMs: 2_500,
+    };
+
+    // resolveEffectiveBindingStateAtMs falls back to lastActivityAtMs only for active sessions
+    expect(resolveEffectiveBindingStateAtMs(prevRunning)).toBe(2_000);
+    expect(resolveEffectiveBindingStateAtMs({ ...prevRunning, executionState: 'awaiting_permission', currentTurnId: null })).toBe(2_000);
+    expect(resolveEffectiveBindingStateAtMs({ ...passiveIdle, currentTurnId: 'turn-x' })).toBe(2_500);
+    expect(resolveEffectiveBindingStateAtMs(passiveIdle)).toBe(0);
+    expect(resolveEffectiveBindingStateAtMs({ ...passiveIdle, bindingStateAtMs: 1_800 })).toBe(1_800);
+
+    // stampActiveSessionTimestamp stamps active sessions while leaving passive idle sessions unstamped
+    expect(stampActiveSessionTimestamp(prevRunning, 1_500).bindingStateAtMs).toBe(1_500);
+    expect(stampActiveSessionTimestamp(passiveIdle, 1_500).bindingStateAtMs).toBeUndefined();
+
+    // Unstamped active session with lastActivityAtMs=2000 fences out delayed idle snapshot at 1000
+    const prevList = [prevRunning];
+    const fenced = stabilizeSessions(prevList, [staleIdle], 1_000);
+    expect(fenced).toBe(prevList);
+    expect(fenced[0]?.executionState).toBe('running');
+    expect(fenced[0]?.currentTurnId).toBe('turn-1');
+
+    // A -> B -> A switching: newly discovered active A is stamped, resists delayed idle from before switch,
+    // and converges immediately on a genuinely newer idle snapshot after completion.
+    const afterDiscoverA = stabilizeSessions([passiveIdle], [prevRunning, passiveIdle], 2_000);
+    expect(afterDiscoverA[0]?.bindingStateAtMs).toBe(2_000);
+    expect(afterDiscoverA[1]?.bindingStateAtMs).toBeUndefined();
+
+    // Delayed idle snapshot started at 1_000 arrives after switching A -> B -> A
+    const afterDelayedIdle = stabilizeSessions(afterDiscoverA, [staleIdle, passiveIdle], 1_000);
+    expect(afterDelayedIdle).toBe(afterDiscoverA);
+    expect(afterDelayedIdle[0]?.executionState).toBe('running');
+
+    // Delayed detail.binding guard (refreshActiveHistory): detailRequestedAt=1_500 < effective 2_000 -> rejected
+    expect(resolveEffectiveBindingStateAtMs(afterDelayedIdle[0]) <= 1_500).toBe(false);
+
+    // Genuine completion snapshot started at 3_000 converges immediately to idle
+    const completedA: RemoteSessionInfo = { ...prevRunning, executionState: 'idle', currentTurnId: null, lastActivityAtMs: 3_000 };
+    const afterGenuineDone = stabilizeSessions(afterDelayedIdle, [completedA, passiveIdle], 3_000);
+    expect(afterGenuineDone[0]?.executionState).toBe('idle');
+    expect(afterGenuineDone[0]?.bindingStateAtMs).toBe(3_000);
+
+    // applyBindingUpdatesToSessions defaults observedAtMs to Date.now() on active state updates
+    const runnerA: RemoteRunnerInfo = {
+      id: 'ws-a', online: true, hostGeneration: 'gen-a', workspaces: ['/ws/demo'], workspaceLabels: {}, remoteFsSupported: true, candidates: [],
+    };
+    const runningBinding = {
+      runnerId: 'ws-a',
+      provider: 'codex',
+      binding: {
+        hub_session_id: 'hub-a',
+        provider_session_id: 'prov-a',
+        workspace_path: '/ws/demo',
+        host_generation: 'gen-a',
+        execution_state: 'running',
+        control_connected: true,
+        current_turn_id: 'turn-2',
+      } as Parameters<typeof applyBindingUpdatesToSessions>[1][number]['binding'],
+    };
+    const beforeNow = Date.now();
+    const updatedActive = applyBindingUpdatesToSessions([staleIdle], [runningBinding], [runnerA]);
+    expect(updatedActive[0]?.executionState).toBe('running');
+    expect(updatedActive[0]?.bindingStateAtMs).toBeGreaterThanOrEqual(beforeNow);
+    expect(stabilizeSessions(updatedActive, [staleIdle], beforeNow - 1_000)).toBe(updatedActive);
   });
 
   it('refreshes a replaced image even when the attachment count stays the same', () => {

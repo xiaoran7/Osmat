@@ -10,6 +10,7 @@ import type { RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import { promptWithFiles, restorePromptImages, sentImages } from './remotePromptImages';
 import { codexDisplayItem } from '../lib/codexTranscript';
 import { isTerminalExecutionState, preserveFinishedCodexTurn, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
+import { isActiveSessionState } from './sessionStateFence';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import {
   formatRemoteErrorCode,
@@ -601,6 +602,8 @@ export function applyBindingUpdatesToSessions(
         nextWs.split(/[/\\]/).filter(Boolean).pop() ||
         '';
       const title = incomingTitle || (wsLabel ? `${wsLabel} · ${hubSid.slice(-6)}` : hubSid);
+      const isActiveNew = nextCtrl || Boolean(nextTurnId?.trim()) || (nextExec !== 'idle' && nextExec !== 'unknown');
+      const newBindingStateAtMs = isActiveNew ? (observedAtMs ?? Date.now()) : undefined;
       ensureMutable().unshift({
         hubSessionId: hubSid,
         runnerId: upd.runnerId,
@@ -614,8 +617,7 @@ export function applyBindingUpdatesToSessions(
         online: runner ? runner.online : true,
         ...(nextProviderSid ? { providerSessionId: nextProviderSid } : {}),
         currentTurnId: nextTurnId,
-        ...(observedAtMs !== undefined && (nextCtrl || nextTurnId || (nextExec !== 'idle' && nextExec !== 'unknown'))
-          ? { bindingStateAtMs: observedAtMs } : {}),
+        ...(newBindingStateAtMs !== undefined ? { bindingStateAtMs: newBindingStateAtMs } : {}),
       });
       continue;
     }
@@ -631,8 +633,13 @@ export function applyBindingUpdatesToSessions(
       || cur.controlConnected !== nextCtrl || cur.hostGeneration !== nextHostGen;
     // A completed release is reported as unknown. Fence out older reads even though the execution state is empty.
     const controlChanged = cur.controlConnected !== nextCtrl || cur.executionState === 'releasing_control';
-    const bindingStateAtMs = observedAtMs !== undefined && stateChanged && (nextExec !== 'unknown' || controlChanged)
-      ? observedAtMs : cur.bindingStateAtMs;
+    const isActiveUpdate = isActiveSessionState({ executionState: resolvedExec, currentTurnId: nextTurnId });
+    const effectiveObservedAtMs = observedAtMs ?? (isActiveUpdate || isActiveSessionState(cur) || controlChanged ? Date.now() : undefined);
+    const shouldStamp = effectiveObservedAtMs !== undefined && (
+      (stateChanged && (nextExec !== 'unknown' || controlChanged)) ||
+      (cur.bindingStateAtMs === undefined && isActiveUpdate && nextExec !== 'unknown')
+    );
+    const bindingStateAtMs = shouldStamp ? effectiveObservedAtMs : cur.bindingStateAtMs;
     if (
       cur.executionState !== resolvedExec ||
       cur.controlConnected !== nextCtrl ||
