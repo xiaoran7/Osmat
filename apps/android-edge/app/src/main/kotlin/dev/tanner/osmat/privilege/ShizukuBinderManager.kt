@@ -41,13 +41,79 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.GZIPInputStream
 
 /**
+ * Injectable runtime probe abstracting static [rikka.shizuku.Shizuku] and [PackageManager]
+ * calls so [ShizukuBinderManager] can be deterministically verified on JVM.
+ */
+interface ShizukuRuntimeProbe {
+    fun isPackageInstalled(): Boolean
+    fun pingBinder(): Boolean
+    fun getVersion(): Int
+    fun getUid(): Int
+    fun isPreV11(): Boolean
+    fun checkSelfPermission(): Int
+    fun requestPermission(requestCode: Int)
+    fun unbindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection, remove: Boolean)
+    fun bindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection): Boolean {
+        if (args == null) return false
+        Shizuku.bindUserService(args, connection)
+        return true
+    }
+    fun registerListeners(
+        onBinderReceived: Shizuku.OnBinderReceivedListener,
+        onBinderDead: Shizuku.OnBinderDeadListener,
+        onPermissionResult: Shizuku.OnRequestPermissionResultListener,
+    ) {
+        Shizuku.addBinderReceivedListenerSticky(onBinderReceived)
+        Shizuku.addBinderDeadListener(onBinderDead)
+        Shizuku.addRequestPermissionResultListener(onPermissionResult)
+    }
+}
+
+class DefaultShizukuRuntimeProbe(
+    private val context: Context?,
+) : ShizukuRuntimeProbe {
+    override fun isPackageInstalled(): Boolean = runCatching {
+        val pm = context?.packageManager ?: return@runCatching false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(ShizukuBinderManager.SHIZUKU_PACKAGE, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(ShizukuBinderManager.SHIZUKU_PACKAGE, 0)
+        }
+        true
+    }.getOrDefault(false)
+
+    override fun pingBinder(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    override fun getVersion(): Int = runCatching { Shizuku.getVersion() }.getOrDefault(0)
+    override fun getUid(): Int = runCatching { Shizuku.getUid() }.getOrDefault(-1)
+    override fun isPreV11(): Boolean = runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+    override fun checkSelfPermission(): Int = runCatching {
+        Shizuku.checkSelfPermission()
+    }.getOrDefault(PackageManager.PERMISSION_DENIED)
+
+    override fun requestPermission(requestCode: Int) {
+        Shizuku.requestPermission(requestCode)
+    }
+
+    override fun unbindUserService(
+        args: Shizuku.UserServiceArgs?,
+        connection: ServiceConnection,
+        remove: Boolean,
+    ) {
+        if (args != null) {
+            Shizuku.unbindUserService(args, connection, remove)
+        }
+    }
+}
+
+/**
  * Real Rikka Shizuku SDK Binder manager for Osmat Android Edge v2.0.0.
  *
  * Author: Tanner
  *
  * Manages passive binder inspection, runtime permission requests, mutex-guarded
- * `Shizuku.bindUserService(...)` with `IBinder.DeathRecipient`, idempotency-aware
- * command retries, 1-tap Shizuku / Wireless Debugging launchers, and the atomic
+ * `Shizuku.bindUserService(...)` with `IBinder.DeathRecipient`, fail-closed disarm on
+ * privilege loss, 1-tap Shizuku / Wireless Debugging launchers, and the atomic
  * emergency kill switch (`disarmAndKillSwitch`).
  */
 class ShizukuBinderManager(
@@ -72,6 +138,7 @@ class ShizukuBinderManager(
             null
         },
     ),
+    private val probe: ShizukuRuntimeProbe = DefaultShizukuRuntimeProbe(context),
 ) {
 
     data class ShizukuStatusSnapshot(
@@ -135,6 +202,8 @@ class ShizukuBinderManager(
     @Volatile private var activeStepJob: Job? = null
     @Volatile var virtualDisplayId: Int? = null
     @Volatile private var lastErrorText: String? = null
+    @Volatile private var wasBinderAlive: Boolean = false
+    @Volatile private var wasPermissionGranted: Boolean = false
 
     @Volatile
     private var cachedSnapshot: ShizukuStatusSnapshot = ShizukuStatusSnapshot(
@@ -146,21 +215,26 @@ class ShizukuBinderManager(
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener { refreshState() }
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        clearBoundState("Shizuku binder disconnected.")
-        refreshState()
+        disarmOnPrivilegeLoss("Shizuku binder disconnected.", unbind = true)
     }
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { reqCode, grantResult ->
         if (reqCode == REQ_CODE_SHIZUKU) {
-            lastErrorText = if (grantResult != PackageManager.PERMISSION_GRANTED) "Shizuku permission denied by user." else null
-            refreshState()
+            if (grantResult != PackageManager.PERMISSION_GRANTED) {
+                disarmOnPrivilegeLoss("Shizuku permission denied by user.", unbind = true)
+            } else {
+                lastErrorText = null
+                refreshState()
+            }
         }
     }
 
     init {
         runCatching {
-            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-            Shizuku.addBinderDeadListener(binderDeadListener)
-            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+            probe.registerListeners(
+                onBinderReceived = binderReceivedListener,
+                onBinderDead = binderDeadListener,
+                onPermissionResult = permissionResultListener,
+            )
         }
         refreshState()
     }
@@ -179,13 +253,33 @@ class ShizukuBinderManager(
 
     /**
      * Passive status check: reads PackageManager & Shizuku static binder state WITHOUT
-     * spawning `:shizuku_shell` while idle.
+     * spawning `:shizuku_shell` while idle. Disarms fail-closed when observed binder or
+     * permission privilege is lost.
      */
-    fun refreshState(): ShizukuStatusSnapshot {
-        val installed = isShizukuPackageInstalled()
-        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    fun refreshState(): ShizukuStatusSnapshot = refreshStateInternal(allowPrivilegeLossCheck = true)
+
+    private fun refreshStateInternal(allowPrivilegeLossCheck: Boolean): ShizukuStatusSnapshot {
+        val installed = runCatching { probe.isPackageInstalled() }.getOrDefault(false)
+        val binderAlive = runCatching { probe.pingBinder() }.getOrDefault(false)
+        val prevBinderAlive: Boolean
+        val prevPermissionGranted: Boolean
+        val hasBoundService: Boolean
+        synchronized(stateLock) {
+            prevBinderAlive = wasBinderAlive
+            prevPermissionGranted = wasPermissionGranted
+            hasBoundService = boundService != null || activeConnection != null || pendingConnection != null
+        }
         if (!binderAlive) {
-            clearBoundState(null)
+            synchronized(stateLock) {
+                wasBinderAlive = false
+                wasPermissionGranted = false
+            }
+            if (allowPrivilegeLossCheck && (prevBinderAlive || prevPermissionGranted)) {
+                val reason = if (prevBinderAlive) "Shizuku binder disconnected." else "Shizuku permission revoked."
+                disarmOnPrivilegeLossInternal(reason, unbind = true, refresh = false)
+            } else {
+                clearBoundState(null)
+            }
             val snap = ShizukuStatusSnapshot(
                 installed = installed,
                 binderAlive = false,
@@ -208,18 +302,30 @@ class ShizukuBinderManager(
             return snap
         }
 
-        val version = runCatching { Shizuku.getVersion() }.getOrDefault(0)
-        val uid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
-        val preV11 = runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+        val version = runCatching { probe.getVersion() }.getOrDefault(0)
+        val uid = runCatching { probe.getUid() }.getOrDefault(-1)
+        val preV11 = runCatching { probe.isPreV11() }.getOrDefault(false)
         val granted = !preV11 && runCatching {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            probe.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
+        synchronized(stateLock) {
+            wasBinderAlive = true
+            wasPermissionGranted = granted
+        }
+        if (allowPrivilegeLossCheck && !granted && (prevPermissionGranted || controller.isArmed || hasBoundService)) {
+            val reason = when {
+                preV11 -> "Shizuku v11+ is required."
+                prevPermissionGranted -> "Shizuku permission revoked."
+                else -> "Shizuku runtime permission not granted."
+            }
+            disarmOnPrivilegeLossInternal(reason, unbind = true, refresh = false)
+        }
         val serviceAlive = synchronized(stateLock) {
             boundService?.asBinder()?.isBinderAlive == true
         }
         val err = when {
             preV11 -> "Shizuku v11+ is required."
-            !granted -> "Shizuku runtime permission not granted."
+            !granted -> lastErrorText ?: "Shizuku runtime permission not granted."
             else -> lastErrorText
         }
         val snap = ShizukuStatusSnapshot(
@@ -248,9 +354,9 @@ class ShizukuBinderManager(
         val snap = refreshState()
         if (!snap.binderAlive) return false
         if (snap.permissionGranted) return true
-        if (runCatching { Shizuku.isPreV11() }.getOrDefault(false)) return false
+        if (runCatching { probe.isPreV11() }.getOrDefault(false)) return false
         return runCatching {
-            Shizuku.requestPermission(REQ_CODE_SHIZUKU)
+            probe.requestPermission(REQ_CODE_SHIZUKU)
             true
         }.onFailure { err ->
             lastErrorText = "requestPermission failed: ${err.message ?: err::class.java.simpleName}"
@@ -267,7 +373,7 @@ class ShizukuBinderManager(
             }
             val snap = refreshState()
             if (!snap.binderAlive || !snap.permissionGranted) return@withLock null
-            val serviceArgs = buildUserServiceArgs() ?: return@withLock null
+            val serviceArgs = buildUserServiceArgs()
             val deferred = CompletableDeferred<IShizukuShellService?>()
 
             val connection = object : ServiceConnection {
@@ -279,8 +385,7 @@ class ShizukuBinderManager(
                         return
                     }
                     val deathRecipient = IBinder.DeathRecipient {
-                        clearBoundState("Shizuku UserService binder died.")
-                        refreshState()
+                        disarmOnPrivilegeLoss("Shizuku UserService binder died.", unbind = true)
                     }
                     val linked = runCatching {
                         service.linkToDeath(deathRecipient, 0)
@@ -315,7 +420,7 @@ class ShizukuBinderManager(
                     }
                     if (stale) {
                         runCatching { service.unlinkToDeath(deathRecipient, 0) }
-                        runCatching { Shizuku.unbindUserService(serviceArgs, this, false) }
+                        runCatching { probe.unbindUserService(serviceArgs, this, false) }
                         deferred.complete(null)
                         return
                     }
@@ -325,7 +430,7 @@ class ShizukuBinderManager(
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    clearBoundState("Shizuku UserService disconnected.")
+                    disarmOnPrivilegeLoss("Shizuku UserService disconnected.", unbind = true)
                     deferred.complete(null)
                 }
             }
@@ -336,24 +441,26 @@ class ShizukuBinderManager(
             }
 
             val started = runCatching {
-                Shizuku.bindUserService(serviceArgs, connection)
-                true
+                probe.bindUserService(serviceArgs, connection)
             }.onFailure { err ->
                 clearIfPending(deferred)
                 lastErrorText = "bindUserService failed: ${err.message ?: err::class.java.simpleName}"
             }.getOrDefault(false)
-            if (!started) return@withLock null
+            if (!started) {
+                clearIfPending(deferred)
+                return@withLock null
+            }
 
             val resolved = try {
                 withTimeoutOrNull(timeoutMs) { deferred.await() }
             } catch (e: CancellationException) {
                 clearIfPending(deferred)
-                runCatching { Shizuku.unbindUserService(serviceArgs, connection, true) }
+                runCatching { probe.unbindUserService(serviceArgs, connection, true) }
                 throw e
             }
             if (resolved == null) {
                 clearIfPending(deferred)
-                runCatching { Shizuku.unbindUserService(serviceArgs, connection, true) }
+                runCatching { probe.unbindUserService(serviceArgs, connection, true) }
                 lastErrorText = "Timed out binding Shizuku UserService (${timeoutMs}ms)."
                 refreshState()
             }
@@ -363,79 +470,73 @@ class ShizukuBinderManager(
 
     /**
      * Executes allowlisted `argv` via `:shizuku_shell`.
-     * Retries once on [DeadObjectException] ONLY when `idempotent == true`
-     * (never re-fires `tap`, `swipe`, `text`, `keyevent`, or `am start`).
+     * Fails closed via [disarmOnPrivilegeLoss] on [DeadObjectException] or [RemoteException]
+     * without retrying so no silent re-actuation occurs after privilege loss.
      */
     suspend fun execAllowlisted(
         argv: List<String>,
         timeoutMs: Long = DEFAULT_EXEC_TIMEOUT_MS,
-        idempotent: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") idempotent: Boolean = false,
     ): ShizukuExecResult = withContext(Dispatchers.IO) {
         if (argv.isEmpty()) {
             return@withContext ShizukuExecResult(-2, stderr = "Empty argv", binderError = "EMPTY_ARGV")
         }
         val array = argv.toTypedArray()
-        val maxAttempts = if (idempotent) 2 else 1
-        for (attempt in 0 until maxAttempts) {
-            val svc = bindServiceSuspend()
-                ?: return@withContext ShizukuExecResult(
-                    exitCode = -1,
-                    stderr = cachedSnapshot.lastError ?: "Shizuku UserService unavailable.",
-                    binderError = if (!cachedSnapshot.binderAlive) "SHIZUKU_NOT_RUNNING" else "SHIZUKU_PERMISSION_NEEDED",
-                )
-            try {
-                return@withContext parseExecJson(svc.exec(array, timeoutMs))
-            } catch (_: TransactionTooLargeException) {
-                return@withContext ShizukuExecResult(-1, stderr = "Binder payload too large", binderError = "TRANSACTION_TOO_LARGE")
-            } catch (e: DeadObjectException) {
-                clearBoundState("Shizuku UserService died: ${e.message}")
-                if (attempt + 1 >= maxAttempts) {
-                    return@withContext ShizukuExecResult(-1, stderr = "Shizuku binder died", binderError = "BINDER_DEAD")
-                }
-            } catch (e: RemoteException) {
-                clearBoundState("Shizuku RemoteException: ${e.message}")
-                if (attempt + 1 >= maxAttempts) {
-                    return@withContext ShizukuExecResult(-1, stderr = e.message ?: "RemoteException", binderError = "REMOTE_ERROR")
-                }
-            } catch (e: Exception) {
-                return@withContext ShizukuExecResult(-1, stderr = e.message ?: "Exec error", binderError = "EXEC_ERROR")
-            }
+        val svc = bindServiceSuspend()
+            ?: return@withContext ShizukuExecResult(
+                exitCode = -1,
+                stderr = cachedSnapshot.lastError ?: "Shizuku UserService unavailable.",
+                binderError = if (!cachedSnapshot.binderAlive) "SHIZUKU_NOT_RUNNING" else "SHIZUKU_PERMISSION_NEEDED",
+            )
+        try {
+            parseExecJson(svc.exec(array, timeoutMs))
+        } catch (_: TransactionTooLargeException) {
+            ShizukuExecResult(-1, stderr = "Binder payload too large", binderError = "TRANSACTION_TOO_LARGE")
+        } catch (e: DeadObjectException) {
+            disarmOnPrivilegeLoss("Shizuku UserService died: ${e.message}", unbind = true)
+            ShizukuExecResult(-1, stderr = "Shizuku binder died", binderError = "BINDER_DEAD")
+        } catch (e: RemoteException) {
+            disarmOnPrivilegeLoss("Shizuku RemoteException: ${e.message}", unbind = true)
+            ShizukuExecResult(-1, stderr = e.message ?: "RemoteException", binderError = "REMOTE_ERROR")
+        } catch (e: Exception) {
+            ShizukuExecResult(-1, stderr = e.message ?: "Exec error", binderError = "EXEC_ERROR")
         }
-        ShizukuExecResult(-1, stderr = "Shizuku exec failed", binderError = "EXEC_ERROR")
     }
 
     suspend fun screencap(displayId: Int = 0): ByteArray = withContext(Dispatchers.IO) {
         if (displayId != 0) return@withContext ByteArray(0)
-        for (attempt in 0..1) {
-            val svc = bindServiceSuspend() ?: return@withContext ByteArray(0)
-            try {
-                return@withContext svc.screencap(displayId) ?: ByteArray(0)
-            } catch (_: DeadObjectException) {
-                clearBoundState("Shizuku binder died during screencap.")
-            } catch (_: Exception) {
-                return@withContext ByteArray(0)
-            }
+        val svc = bindServiceSuspend() ?: return@withContext ByteArray(0)
+        try {
+            svc.screencap(displayId) ?: ByteArray(0)
+        } catch (e: DeadObjectException) {
+            disarmOnPrivilegeLoss("Shizuku binder died during screencap: ${e.message}", unbind = true)
+            ByteArray(0)
+        } catch (e: RemoteException) {
+            disarmOnPrivilegeLoss("Shizuku RemoteException during screencap: ${e.message}", unbind = true)
+            ByteArray(0)
+        } catch (_: Exception) {
+            ByteArray(0)
         }
-        ByteArray(0)
     }
 
     suspend fun dumpCompactUiXml(displayId: Int = 0): ShizukuXmlDumpResult = withContext(Dispatchers.IO) {
         if (displayId != 0) return@withContext ShizukuXmlDumpResult(error = "UNSUPPORTED_DISPLAY")
-        for (attempt in 0..1) {
-            val svc = bindServiceSuspend()
-                ?: return@withContext ShizukuXmlDumpResult(
-                    error = if (!cachedSnapshot.binderAlive) "SHIZUKU_NOT_RUNNING" else "SHIZUKU_PERMISSION_NEEDED",
-                )
-            try {
-                val gzBytes = svc.dumpCompactUiXmlGzip(displayId) ?: ByteArray(0)
-                return@withContext gunzipUiXml(gzBytes)
-            } catch (_: DeadObjectException) {
-                clearBoundState("Shizuku binder died during dumpCompactUiXml.")
-            } catch (e: Exception) {
-                return@withContext ShizukuXmlDumpResult(error = e.message ?: "UI_DUMP_FAILED")
-            }
+        val svc = bindServiceSuspend()
+            ?: return@withContext ShizukuXmlDumpResult(
+                error = if (!cachedSnapshot.binderAlive) "SHIZUKU_NOT_RUNNING" else "SHIZUKU_PERMISSION_NEEDED",
+            )
+        try {
+            val gzBytes = svc.dumpCompactUiXmlGzip(displayId) ?: ByteArray(0)
+            gunzipUiXml(gzBytes)
+        } catch (e: DeadObjectException) {
+            disarmOnPrivilegeLoss("Shizuku binder died during dumpCompactUiXml: ${e.message}", unbind = true)
+            ShizukuXmlDumpResult(error = "BINDER_DEAD")
+        } catch (e: RemoteException) {
+            disarmOnPrivilegeLoss("Shizuku RemoteException during dumpCompactUiXml: ${e.message}", unbind = true)
+            ShizukuXmlDumpResult(error = "REMOTE_ERROR")
+        } catch (e: Exception) {
+            ShizukuXmlDumpResult(error = e.message ?: "UI_DUMP_FAILED")
         }
-        ShizukuXmlDumpResult(error = "BINDER_DEAD")
     }
 
     suspend fun setClipboardText(text: String): Boolean = withContext(Dispatchers.IO) {
@@ -502,18 +603,43 @@ class ShizukuBinderManager(
     }
 
     /**
+     * Unified fail-closed privilege-loss teardown: disarms [ShizukuController], cancels any
+     * active step job, invokes registered cache/display kill callbacks, clears bound service
+     * references, unbinds `:shizuku_shell` when [unbind] is true, stores [lastErrorText], and
+     * refreshes [cachedSnapshot].
+     */
+    fun disarmOnPrivilegeLoss(reason: String, unbind: Boolean = true) {
+        disarmOnPrivilegeLossInternal(reason, unbind = unbind, refresh = true)
+    }
+
+    private fun disarmOnPrivilegeLossInternal(reason: String, unbind: Boolean, refresh: Boolean) {
+        controller.disarm()
+        val jobToCancel = synchronized(stateLock) {
+            val current = activeStepJob
+            activeStepJob = null
+            current
+        }
+        runCatching { jobToCancel?.cancel(CancellationException(reason)) }
+        for (cb in killCallbacks) {
+            runCatching { cb() }
+        }
+        if (unbind) {
+            unbindService(remove = true)
+        } else {
+            clearBoundState(null)
+        }
+        lastErrorText = reason
+        if (refresh) {
+            refreshStateInternal(allowPrivilegeLossCheck = false)
+        }
+    }
+
+    /**
      * Atomic emergency kill switch: disarms [ShizukuController], cancels any active step job,
      * invokes registered display/cache teardown callbacks, and forcibly unbinds `:shizuku_shell`.
      */
     fun disarmAndKillSwitch() {
-        controller.disarm()
-        runCatching { activeStepJob?.cancel(CancellationException("Emergency Shizuku kill switch activated")) }
-        activeStepJob = null
-        for (cb in killCallbacks) {
-            runCatching { cb() }
-        }
-        unbindService(remove = true)
-        refreshState()
+        disarmOnPrivilegeLoss("Emergency Shizuku kill switch activated", unbind = true)
         safeLogInfo("Shizuku disarmAndKillSwitch executed.")
     }
 
@@ -526,12 +652,10 @@ class ShizukuBinderManager(
             pendingConn = pendingConnection
         }
         clearBoundState(null)
-        if (serviceArgs != null) {
-            conn?.let { runCatching { Shizuku.unbindUserService(serviceArgs, it, remove) } }
-            val pConn = pendingConn
-            if (pConn != null && pConn !== conn) {
-                runCatching { Shizuku.unbindUserService(serviceArgs, pConn, remove) }
-            }
+        conn?.let { runCatching { probe.unbindUserService(serviceArgs, it, remove) } }
+        val pConn = pendingConn
+        if (pConn != null && pConn !== conn) {
+            runCatching { probe.unbindUserService(serviceArgs, pConn, remove) }
         }
     }
 
@@ -604,17 +728,6 @@ class ShizukuBinderManager(
         val text = payload.toString(Charsets.UTF_8)
         return ShizukuXmlDumpResult(error = text.removePrefix("ERR:").ifBlank { "INVALID_UI_DUMP" })
     }
-
-    private fun isShizukuPackageInstalled(): Boolean = runCatching {
-        val pm = context?.packageManager ?: return@runCatching false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(SHIZUKU_PACKAGE, PackageManager.PackageInfoFlags.of(0))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(SHIZUKU_PACKAGE, 0)
-        }
-        true
-    }.getOrDefault(false)
 
     private fun safeLogInfo(msg: String) {
         runCatching { Log.i(TAG, msg) }
