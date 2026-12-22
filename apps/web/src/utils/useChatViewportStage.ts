@@ -1,6 +1,13 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
-  computeAwayFromBottomState, prefersReducedMotion, resolveReadingTop, scrollToAsync,
+  computeAwayFromBottomState,
+  DETAIL_CLICK_SELECTOR,
+  DETAIL_SCROLL_SELECTOR,
+  prefersReducedMotion,
+  resolveBottomEpsilon,
+  resolveReadingTop,
+  scrollToAsync,
+  shouldPauseFollowForInnerScroll,
 } from './chatViewportStage';
 import { getActiveCssZoom } from './tauriHostBridge';
 import { readMessageAnchor, readScrollPosition, saveScrollPosition } from './experienceContinuity';
@@ -53,7 +60,8 @@ export function useOsmatChatViewportStage({
     // Layout and stream callbacks can run before the pending native scroll event.
     const top = host.scrollTop;
     const maxTop = host.scrollHeight - host.clientHeight;
-    let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop);
+    const epsilon = resolveBottomEpsilon(getActiveCssZoom());
+    let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop, epsilon);
     // A snapshot or a width change can move a row even when scrollTop stays put.
     if (saved !== null && top === lastTop.current) {
       const anchor = readMessageAnchor(sessionScopeKey);
@@ -64,7 +72,7 @@ export function useOsmatChatViewportStage({
       }
     }
     const target = saved === null ? maxTop : Math.min(saved, maxTop);
-    if (Math.abs(top - target) > 1) host.scrollTop = target;
+    if (Math.abs(top - target) > epsilon) host.scrollTop = target;
     remember(saved);
     lastTop.current = host.scrollTop;
     const distFromBottom = maxTop - lastTop.current;
@@ -96,26 +104,33 @@ export function useOsmatChatViewportStage({
       remember(lastTop.current);
       notifyStreamingFrame();
     };
-    const readDetails = (event: Event) => {
-      const target = event.target;
-      if (target === host || !(target instanceof Element) || !target.closest(
-        'summary, button[aria-expanded], .ah-activity-unified, .cds-thinking, .md-code-card, .remote-bg-tasks-block',
-      )) return;
-      // Reading a disclosure or scrolling its output pauses follow even at the live edge.
+    const pauseAtCurrentTop = (event: Event) => {
       interrupt(event);
       lastTop.current = host.scrollTop;
       remember(host.scrollTop);
     };
-    host.addEventListener('click', readDetails, true);
-    host.addEventListener('scroll', readDetails, true);
+    const readDetailsClick = (event: Event) => {
+      const target = event.target;
+      if (target === host || !(target instanceof Element) || !target.closest(DETAIL_CLICK_SELECTOR)) return;
+      // Clicking a disclosure pauses follow even at the live edge.
+      pauseAtCurrentTop(event);
+    };
+    const readDetailsScroll = (event: Event) => {
+      const target = event.target;
+      if (target === host || !(target instanceof Element) || !target.closest(DETAIL_SCROLL_SELECTOR)) return;
+      if (!shouldPauseFollowForInnerScroll(host, target, resolveBottomEpsilon(getActiveCssZoom()))) return;
+      pauseAtCurrentTop(event);
+    };
+    host.addEventListener('click', readDetailsClick, true);
+    host.addEventListener('scroll', readDetailsScroll, true);
     host.addEventListener('scroll', notifyStreamingFrame, { passive: true });
     host.addEventListener('wheel', interrupt, { passive: true });
     host.addEventListener('pointerdown', interrupt, { passive: true });
     return () => {
       host.style.overflowAnchor = '';
       observer?.disconnect();
-      host.removeEventListener('click', readDetails, true);
-      host.removeEventListener('scroll', readDetails, true);
+      host.removeEventListener('click', readDetailsClick, true);
+      host.removeEventListener('scroll', readDetailsScroll, true);
       host.removeEventListener('scroll', notifyStreamingFrame);
       host.removeEventListener('wheel', interrupt);
       host.removeEventListener('pointerdown', interrupt);
