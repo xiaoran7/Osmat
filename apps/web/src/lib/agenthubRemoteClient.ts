@@ -115,17 +115,22 @@ export async function requestRemoteV3Json<T>(
   timeoutMs?: number,
   _userId?: string,
   signal?: AbortSignal,
+  options?: { keepalive?: boolean },
 ): Promise<T> {
   const fullPath = path.startsWith('/v3/remote') ? path : `/v3/remote${path.startsWith('/') ? path : `/${path}`}`;
   const reqSignal = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
     ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs))
     : signal;
-  const init: RequestInit = body !== undefined
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: reqSignal }
-    : { method: 'GET', signal: reqSignal };
-  if (typeof init.body === 'string' && fullPath.endsWith('/queue') && exceedsUtf8Bytes(init.body)) {
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  if (payload !== undefined && fullPath.endsWith('/queue') && exceedsUtf8Bytes(payload)) {
     throw new Error('payload_too_large');
   }
+  const useKeepalive = payload !== undefined
+    && (options?.keepalive ?? (fullPath.endsWith('/queue') && (!body || typeof body !== 'object' || (body as { action?: unknown }).action !== 'list')))
+    && shouldUseKeepalive(payload);
+  const init: RequestInit = payload !== undefined
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: reqSignal, ...(useKeepalive ? { keepalive: true } : {}) }
+    : { method: 'GET', signal: reqSignal };
   const res = await fetchRemoteJson<T>(fullPath, init);
   if (!res.ok || res.data === null) {
     if (res.status === 401 || res.status === 403) {
@@ -393,8 +398,14 @@ export async function runRemotePluginAction(runnerId: string, payload: Record<st
   });
 }
 
+export const MAX_KEEPALIVE_BYTES = 60 * 1024;
+
 function exceedsUtf8Bytes(payload: string, maxBytes = MAX_REMOTE_COMMAND_BYTES) {
   return payload.length > maxBytes || (payload.length > maxBytes / 3 && new Blob([payload]).size > maxBytes);
+}
+
+export function shouldUseKeepalive(payload: string): boolean {
+  return !exceedsUtf8Bytes(payload, MAX_KEEPALIVE_BYTES);
 }
 
 export async function dispatchRemoteCommand(
@@ -424,7 +435,7 @@ export async function dispatchRemoteCommand(
     headers: { 'Content-Type': 'application/json' },
     body: payload,
     signal,
-    ...(!exceedsUtf8Bytes(payload, 60 * 1024) ? { keepalive: true } : {}),
+    ...(shouldUseKeepalive(payload) ? { keepalive: true } : {}),
   }).catch(() => null);
   if (!result || (!result.ok && (result.status >= 500 || result.status === 408 || result.status < 400))) {
     return { ok: false, status: result?.status ?? 0, data: null, errorCode: 'command_outcome_unknown',
