@@ -685,7 +685,7 @@ export function buildAgentHubSidebarModel(params: {
     const actDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
     if (actDiff !== 0) return actDiff;
     if (a.kind !== b.kind) return a.kind === 'bound' ? -1 : 1;
-    return a.title.localeCompare(b.title);
+    return (a.title ?? '').localeCompare(b.title ?? '') || a.key.localeCompare(b.key);
   });
 
   // Build available Agent dropdown options with counts

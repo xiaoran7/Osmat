@@ -7,7 +7,9 @@ import {
   extractSessionDiffsFromItems,
 } from '../src/lib/universalDiffParser';
 import { computeStatusLabelTransitionDelayMs } from '../src/components/LiveTurnProgress';
-import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import type { PersistentChatSession } from '@osmat/protocol';
+import { buildAgentHubSidebarModel, enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { combineConversations } from '../src/lib/conversationList';
 import {
   buildConnectingSessionPlaceholder,
   shouldRejectRegressiveBackgroundSnapshot,
@@ -497,5 +499,183 @@ describe('UI layout & CSS invariants for Images 1-4', () => {
     expect(earlyReturnIdx).toBeGreaterThan(0);
     const afterEarlyReturn = sidebarSrc.slice(earlyReturnIdx);
     expect(afterEarlyReturn).not.toMatch(/\buse(?:Memo|State|Effect|Callback|Ref)\s*\(/);
+  });
+});
+
+describe('Deterministic session list sorting tie-breakers', () => {
+  const makeRunner = (
+    id: string,
+    candidates: RemoteRunnerInfo['candidates'] = [],
+  ): RemoteRunnerInfo => ({
+    id,
+    deviceName: `Host ${id}`,
+    online: true,
+    hostGeneration: 'g1',
+    workspaces: ['/work/project'],
+    workspaceLabels: { '/work/project': 'project' },
+    remoteFsSupported: true,
+    candidates,
+  });
+
+  const makeBoundSession = (overrides: Partial<RemoteSessionInfo> & { hubSessionId: string }): RemoteSessionInfo => ({
+    runnerId: 'runner-A',
+    title: 'Same Title',
+    agent: 'codex',
+    workspacePath: '/work/project',
+    executionState: 'idle',
+    controlConnected: false,
+    online: true,
+    hostGeneration: 'g1',
+    lastActivityAtMs: 1_700_000_000_000,
+    ...overrides,
+  });
+
+  it('keeps identical-title equal-timestamp bound sessions deterministic in buildAgentHubSidebarModel and combineConversations', () => {
+    const runner = makeRunner('runner-A');
+    const s1 = makeBoundSession({ hubSessionId: 'hub-1', providerSessionId: 'p-1' });
+    const s2 = makeBoundSession({ hubSessionId: 'hub-2', providerSessionId: 'p-2' });
+
+    const buildKeys = (sessions: RemoteSessionInfo[]) =>
+      buildAgentHubSidebarModel({
+        runners: [runner],
+        sessions,
+        selectedRunnerId: 'all',
+        selectedAgentId: 'all',
+        searchQuery: '',
+        pendingCountForSession: () => 0,
+        activeTarget: null,
+        isEn: true,
+      });
+
+    const fwdTree = buildKeys([s1, s2]);
+    const revTree = buildKeys([s2, s1]);
+    expect(fwdTree.items.map(item => item.key)).toEqual(['bound:runner-A:hub-1', 'bound:runner-A:hub-2']);
+    expect(revTree.items.map(item => item.key)).toEqual(fwdTree.items.map(item => item.key));
+
+    const fwdCombined = combineConversations([], fwdTree.items, undefined, undefined, undefined, true);
+    const revCombined = combineConversations([], [...fwdTree.items].reverse(), undefined, undefined, undefined, true);
+    expect(fwdCombined.map(item => item.key)).toEqual(['bound:runner-A:hub-1', 'bound:runner-A:hub-2']);
+    expect(revCombined.map(item => item.key)).toEqual(fwdCombined.map(item => item.key));
+  });
+
+  it('sorts mixed local, bound, and candidate sessions deterministically with equal or missing timestamps and empty titles', () => {
+    const ts = 1_700_000_000_000;
+    const isoTs = new Date(ts).toISOString();
+
+    const candA = {
+      provider: 'codex',
+      providerSessionId: 'cand-1',
+      workspacePath: '/work/project',
+      title: 'Same Title',
+      executionState: 'idle' as const,
+      resumable: true,
+      lastActivityAtMs: ts,
+    };
+    const candB = {
+      ...candA,
+      providerSessionId: 'cand-2',
+    };
+    const candNoTs1 = {
+      ...candA,
+      providerSessionId: 'cand-nots-1',
+      lastActivityAtMs: undefined,
+    };
+    const candNoTs2 = {
+      ...candA,
+      providerSessionId: 'cand-nots-2',
+      lastActivityAtMs: undefined,
+    };
+
+    const runnerFwd = makeRunner('runner-A', [candA, candB, candNoTs1, candNoTs2]);
+    const runnerRev = makeRunner('runner-A', [candNoTs2, candNoTs1, candB, candA]);
+
+    const boundSessions: RemoteSessionInfo[] = [
+      makeBoundSession({ hubSessionId: 'hub-1', providerSessionId: 'pb-1', lastActivityAtMs: ts }),
+      makeBoundSession({ hubSessionId: 'hub-2', providerSessionId: 'pb-2', lastActivityAtMs: ts }),
+      makeBoundSession({ hubSessionId: 'hub-nots-1', providerSessionId: 'pb-3', lastActivityAtMs: undefined }),
+      makeBoundSession({ hubSessionId: 'hub-nots-2', providerSessionId: 'pb-4', lastActivityAtMs: undefined }),
+    ];
+
+    const treeFwd = buildAgentHubSidebarModel({
+      runners: [runnerFwd],
+      sessions: boundSessions,
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      activeTarget: null,
+      isEn: true,
+    });
+    const treeRev = buildAgentHubSidebarModel({
+      runners: [runnerRev],
+      sessions: [...boundSessions].reverse(),
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      activeTarget: null,
+      isEn: true,
+    });
+    expect(treeRev.items.map(item => item.key)).toEqual(treeFwd.items.map(item => item.key));
+    expect(treeFwd.items.map(item => item.key)).toEqual([
+      'bound:runner-A:hub-1',
+      'bound:runner-A:hub-2',
+      'cand:runner-A:cand-1',
+      'cand:runner-A:cand-2',
+      'bound:runner-A:hub-nots-1',
+      'bound:runner-A:hub-nots-2',
+      'cand:runner-A:cand-nots-1',
+      'cand:runner-A:cand-nots-2',
+    ]);
+
+    const makeLocal = (sessionId: string, title: string, updatedAt: string): PersistentChatSession => ({
+      sessionId,
+      title,
+      agentId: 'osmat',
+      modelId: 'gpt-5',
+      workspacePath: '/work/project',
+      workspaceLabel: 'project',
+      createdAt: updatedAt,
+      updatedAt,
+      messages: [],
+    } as PersistentChatSession);
+
+    const localSessions: PersistentChatSession[] = [
+      makeLocal('loc-1', 'Same Title', isoTs),
+      makeLocal('loc-2', 'Same Title', isoTs),
+      makeLocal('loc-empty-1', '', ''),
+      makeLocal('loc-empty-2', undefined as unknown as string, ''),
+    ];
+
+    const combinedFwd = combineConversations(localSessions, treeFwd.items, undefined, undefined, undefined, true);
+    const combinedRev = combineConversations(
+      [...localSessions].reverse(),
+      [...treeRev.items].reverse(),
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+
+    expect(combinedRev.map(item => item.key)).toEqual(combinedFwd.map(item => item.key));
+    expect(new Set(combinedFwd.map(item => item.key)).size).toBe(combinedFwd.length);
+    // Equal timestamp group (ts) sorts by title then key across bound/cand/local
+    expect(combinedFwd.slice(0, 6).map(item => item.key)).toEqual([
+      'bound:runner-A:hub-1',
+      'bound:runner-A:hub-2',
+      'cand:runner-A:cand-1',
+      'cand:runner-A:cand-2',
+      'local:loc-1',
+      'local:loc-2',
+    ]);
+    // Missing timestamp group (0) sorts empty/undefined titles first, then 'Same Title' by key
+    expect(combinedFwd.slice(6).map(item => item.key)).toEqual([
+      'local:loc-empty-1',
+      'local:loc-empty-2',
+      'bound:runner-A:hub-nots-1',
+      'bound:runner-A:hub-nots-2',
+      'cand:runner-A:cand-nots-1',
+      'cand:runner-A:cand-nots-2',
+    ]);
   });
 });

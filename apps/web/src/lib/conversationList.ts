@@ -67,8 +67,13 @@ export function combineConversations(
     match.pendingCount = Math.max(match.pendingCount, item.pendingCount);
     match.lastActivityAtMs = Math.max(match.lastActivityAtMs ?? 0, item.lastActivityAtMs ?? 0);
   }
-  return items.sort((left, right) => priority(right) - priority(left) ||
-    (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0));
+  return items.sort(
+    (left, right) =>
+      priority(right) - priority(left) ||
+      (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0) ||
+      (left.title ?? '').localeCompare(right.title ?? '') ||
+      left.key.localeCompare(right.key),
+  );
 }
 
 export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {
