@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-22 Welcome 首页发送新增事务化预检与失败回滚：拆分 `composerSubmitPreflight.ts`，在发起远端会话前校验单图 6 MiB 与整包 10 MiB 限制并在 `launchWorkspaceSession` 拦截超限 `connect` 指令，避免产生空壳远端会话；本机 `sendPrompt` 改为返回 `Promise<boolean>`，推迟清空草稿/引用/图片至 `createProductSession` 成功之后并比对草稿快照，会话创建失败或另一条对话流式回复中时完整保留用户输入。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

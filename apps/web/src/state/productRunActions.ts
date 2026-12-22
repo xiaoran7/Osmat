@@ -5,6 +5,7 @@
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { supportedReasoningEffort } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
+import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
   ModelStrengthProfile, PermissionPolicy, PersistentChatSession, ProductHostCapabilities,
@@ -33,16 +34,10 @@ import { summarizeToolArgs } from './useProductStoreAux';
 
 const mapHarnessToPermissionPolicy = (mode: HarnessMode): PermissionPolicy =>
   mode === 'omo-guarded' ? 'strict' : mode === 'pi-sovereign' ? 'full' : 'auto';
-
 const toResolvedMode = (mode: HarnessMode, profile?: ModelStrengthProfile): ResolvedHarnessMode =>
-  mode === 'omo-guarded' || mode === 'omo-dag' || mode === 'pi-sovereign'
-    ? mode
-    : profile === 'weak-omo' ? 'omo-guarded' : 'pi-sovereign';
-
-function extractLastOutputLine(raw: string): string {
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return (lines.at(-1) ?? '').slice(0, 120);
-}
+  mode === 'omo-guarded' || mode === 'omo-dag' || mode === 'pi-sovereign' ? mode : profile === 'weak-omo' ? 'omo-guarded' : 'pi-sovereign';
+const extractLastOutputLine = (raw: string): string =>
+  (raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1) ?? '').slice(0, 120);
 
 export interface ProductRunActionsDeps {
   connectionMode: ConnectionRuntimeMode;
@@ -86,7 +81,7 @@ export interface ProductRunActionsDeps {
   activeRunSettledRef: MutableRefObject<Promise<void> | null>;
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   sendPromptRef: MutableRefObject<
-    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
+    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<boolean>
   >;
 }
 
@@ -354,7 +349,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     overrideText?: string,
     targetSessionId?: string,
     opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
-  ) => {
+  ): Promise<boolean> => {
     const initialSid = targetSessionId ?? activeSessionIdRef.current;
     const attachScope = resolveAttachmentScopeKey(initialSid);
     const scopedQuotes = !targetSessionId ? (quotesByScopeRef.current[attachScope] ?? []) : [];
@@ -362,39 +357,34 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const useImages: WireImageAttachment[] = opts?.images
       ? opts.images
       : scopedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }));
-    const rawBody = (overrideText ?? getComposerText()).trim();
-    if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0) return;
-    const quotePrefix = scopedQuotes.length > 0
-      ? `${scopedQuotes.map((q) => `> **[${q.label}]**\n> ${q.text.replace(/\n/g, '\n> ')}`).join('\n\n')}\n\n`
-      : '';
-    const fullPrompt = `${quotePrefix}${rawBody}`.trim() || (useImages.length > 0 ? '请分析附带的图片。' : '');
-    if (!fullPrompt || startingRunRef.current) return;
-
-    if (initialSid && deletedSessionIdsRef.current.has(initialSid)) return;
+    const submittedDraft = overrideText === undefined ? getComposerText() : '';
+    const rawBody = (overrideText ?? submittedDraft).trim();
+    if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0) return false;
+    const fullPrompt = formatQuotedPrompt(rawBody, scopedQuotes) || (useImages.length > 0 ? '请分析附带的图片。' : '');
+    if (!fullPrompt || startingRunRef.current) return false;
+    if (initialSid && deletedSessionIdsRef.current.has(initialSid)) return false;
     if (streamingRunRef.current && !initialSid) {
       pushToast('另一条对话正在回复中，请先停止或等待完成后再发起新对话');
-      return;
+      return false;
     }
-    if (overrideText === undefined) setComposerTextValue('');
-    if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
-    if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
+    const clearSubmittedInputs = () => {
+      if (overrideText === undefined && shouldClearSubmittedDraft(getComposerText(), submittedDraft)) setComposerTextValue('');
+      if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
+      if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
+    };
     if (streamingRunRef.current) {
+      clearSubmittedInputs();
       enqueuePrompt(fullPrompt, initialSid, useImages);
       pushToast('当前正在回复，已排入下一条自动发送');
-      return;
+      return true;
     }
 
     const autoTitle = firstPromptTitle(rawBody || fullPrompt) || '新建对话';
     startingRunRef.current = true;
-    let sid = initialSid;
-    let myEpoch = 0;
-    let runId = '';
-    let backendAlreadyTruncated = false;
+    let sid = initialSid, myEpoch = 0, runId = '', backendAlreadyTruncated = false;
     let fallbackMode: ResolvedHarnessMode = 'pi-sovereign';
-    let userEntry!: SessionTreeEntry;
-    let abortCtrl!: AbortController;
-    let resolveRunSettled!: () => void;
-    let runSettledPromise!: Promise<void>;
+    let userEntry!: SessionTreeEntry, abortCtrl!: AbortController;
+    let resolveRunSettled!: () => void, runSettledPromise!: Promise<void>;
 
     try {
       if (!sid) {
@@ -408,12 +398,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         setActiveSessionId(sid);
       }
-      if (deletedSessionIdsRef.current.has(sid)) return;
+      if (deletedSessionIdsRef.current.has(sid)) return false;
+      clearSubmittedInputs();
       if (!targetSessionId) setActivePageState('chat');
       if (streamingRunRef.current) {
         enqueuePrompt(fullPrompt, sid, useImages.length > 0 ? useImages : undefined);
         pushToast('当前正在回复，已排入下一条自动发送');
-        return;
+        return true;
       }
 
       if (opts?.truncateBeforeEntryId) {
@@ -484,6 +475,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       streamingRunRef.current = initRun;
       setStreamingDeltaSnapshot({ runId, sessionId: sid, thinkingText: '', assistantText: '' });
       setStreamingRun(initRun);
+    } catch (err) {
+      pushToast(err instanceof Error && err.message ? `新建对话失败：${err.message}` : '新建对话失败，请稍后重试');
+      return false;
     } finally {
       startingRunRef.current = false;
     }
@@ -573,6 +567,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
       await dequeueAndSendNext(sid, paused, myEpoch);
     }
+    return true;
   }, [
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath,
     selectedAgentId, strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,

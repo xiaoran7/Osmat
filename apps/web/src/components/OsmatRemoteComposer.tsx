@@ -5,6 +5,7 @@ import {
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { localComposerPermission } from '../lib/composerPermissions';
+import { formatQuotedPrompt, preflightRemoteLaunch, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
   buildCleanRunnerWorkspaces,
@@ -21,11 +22,10 @@ import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
-import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
+import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import {
   attachFilesToComposerQuotes, ComposerApprovalBanner, ComposerDelegateFolderModal,
   ComposerFoldedPill, ComposerImageTray, ComposerQueuedBar, ComposerQuotesTray,
-  prepareRemoteFirstMessage,
   resetComposerDraftScopeForTest, syncComposerDraftScope,
 } from './ComposerAuxiliaryBars';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
@@ -344,10 +344,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     const text = rawText.trim();
     if (!canSendIdle || !checkLocalImages()) return;
     const activeSid = store.activeSession?.sessionId;
-    const quotePrefix = store.quotes.length > 0
-      ? `${store.quotes.map((q) => `> **[${q.label}]**\n> ${q.text.replace(/\n/g, '\n> ')}`).join('\n\n')}\n\n`
-      : '';
-    const fullText = `${quotePrefix}${text}`.trim();
+    const fullText = formatQuotedPrompt(text, store.quotes);
     const queuedImgs = attachedImages.length > 0
       ? attachedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }))
       : undefined;
@@ -388,20 +385,35 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         setOpenMenu('workspace');
         return;
       }
+      const preflight = preflightRemoteLaunch({
+        runner, workspacePath: activeRemoteLaunch.workspacePath, agentType: activeRemoteAgentId,
+        text: composerText, quotes: store.quotes, images: attachedImages,
+        model: remoteModelId || undefined, effort: effectiveRemoteEffort || undefined,
+        permissionMode: remotePermissionMode, isEn,
+      });
+      if (!preflight.ok) {
+        store.pushToast(preflight.errorMessage);
+        return;
+      }
+      const submittedDraft = composerTextRef.current;
+      const submittedScopeKey = draftScopeKey;
       launchingRemoteRef.current = true;
       setLaunchingRemote(true);
       void Promise.resolve().then(() =>
         agentHub.launchWorkspaceSession(runner, activeRemoteLaunch.workspacePath, activeRemoteLaunch.label, {
           agentType: activeRemoteAgentId,
           onOpen: (runnerId, hubId) => {
-            composerTextRef.current = '';
-            writeSessionDraft(draftScopeKey, '');
-            store.setComposerText('');
+            if (shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
+              composerTextRef.current = '';
+              writeSessionDraft(submittedScopeKey, '');
+              store.setComposerText('');
+            }
             if (store.quotes.length > 0) store.clearQuotes();
             for (const image of attachedImages) store.removeImageAttachment?.(image.id);
             (onOpenRemoteSession ?? agentHub.selectRemoteSession)(runnerId, hubId);
           },
-          ...prepareRemoteFirstMessage(composerText, store.quotes, attachedImages, Boolean(runner.codexGoal && activeRemoteAgentId === 'codex'), isEn),
+          initialPrompt: preflight.initialPrompt,
+          attachments: preflight.attachments,
           ...(remoteModelId ? { model: remoteModelId } : {}),
           ...(effectiveRemoteEffort ? { effort: effectiveRemoteEffort } : {}),
           permissionMode: remotePermissionMode,
@@ -419,10 +431,18 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       return;
     }
     if (!checkLocalImages()) return;
-    composerTextRef.current = '';
-    writeSessionDraft(draftScopeKey, '');
-    triggerOsmatHaptic('confirm');
-    void store.sendPrompt();
+    const submittedDraft = composerTextRef.current;
+    const submittedScopeKey = draftScopeKey;
+    void Promise.resolve(store.sendPrompt()).then((accepted) => {
+      if (!accepted) return;
+      triggerOsmatHaptic('confirm');
+      if (shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
+        composerTextRef.current = '';
+        writeSessionDraft(submittedScopeKey, '');
+      } else if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
+        writeSessionDraft(submittedScopeKey, '');
+      }
+    });
   };
 
   const handleTextareaKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {

@@ -162,8 +162,8 @@ export function useProductStore(): OsmatProductStore {
   const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
-    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
-  >(async () => {});
+    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<boolean>
+  >(async () => false);
   const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
 
   sessionsRef.current = sessions;

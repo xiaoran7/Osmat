@@ -430,7 +430,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       setComposerText: () => {},
       clearQuotes: () => {},
       pushToast: () => {},
-      sendPrompt: async () => {},
+      sendPrompt: async () => true,
     } as unknown as OsmatProductStore;
 
     const mockAgentHub = {

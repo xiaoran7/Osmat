@@ -355,7 +355,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
       streamingRunRef: { current: null }, queuedBySessionRef: { current: {} }, runAbortRef: { current: null },
       manualAbortedRef: { current: false }, startingRunRef: { current: false }, runEpochRef: { current: 0 },
       activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
-      sendPromptRef: { current: async () => {} },
+      sendPromptRef: { current: async () => false },
     };
 
     let capturedReattach: ((sid: string) => Promise<void>) | null = null;
@@ -512,7 +512,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
       streamingRunRef: { current: null }, queuedBySessionRef: { current: {} }, runAbortRef: { current: null },
       manualAbortedRef: { current: false }, startingRunRef: { current: false }, runEpochRef: { current: 0 },
       activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
-      sendPromptRef: { current: async () => {} },
+      sendPromptRef: { current: async () => false },
     };
 
     let capturedSend: ProductRunActionsDeps['sendPromptRef']['current'] | null = null;

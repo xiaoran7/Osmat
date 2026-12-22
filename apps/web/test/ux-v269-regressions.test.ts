@@ -42,7 +42,7 @@ function createMinimalLocalStore(entries: SessionTreeEntry[]): OsmatProductStore
     addQuote: () => {},
     branchFromEntry: async () => {},
     pushToast: () => {},
-    sendPrompt: async () => {},
+    sendPrompt: async () => true,
     setFindInChatOpen: () => {},
     setFindInChatQuery: () => {},
   } as unknown as OsmatProductStore;

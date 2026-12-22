@@ -32,6 +32,7 @@ import {
   type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission } from '../lib/composerPermissions';
+import { isRemoteCommandOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
 
 function retainUnreconciled(prompts: OptimisticRemotePrompt[]) {
@@ -174,6 +175,15 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         };
         const hostGeneration = runner.hostGeneration;
         const firstId = supportsAtomicInitialPrompt ? launchCmdId : makeClientCmdId();
+        if (
+          isRemoteCommandOversized(launchCmdId, newHubId, hostGeneration, command) ||
+          (!supportsAtomicInitialPrompt && firstPrompt &&
+            isRemoteCommandOversized(firstId, newHubId, hostGeneration, { action: 'send_prompt', acquire_control: true, ...firstPrompt }))
+        ) {
+          triggerTactileFeedback('reject');
+          onToastRef.current(REMOTE_PAYLOAD_TOO_LARGE_ZH);
+          return null;
+        }
         const open = () => {
           if (navEpoch !== navigationEpochRef.current) return;
           const custom = Boolean(cleanModel && explicitAgent &&
