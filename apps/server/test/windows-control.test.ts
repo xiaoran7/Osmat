@@ -339,6 +339,168 @@ it('releases the profile on disconnect but reports unrelated close failures', as
   await expect(browser.close()).rejects.toThrow('other failure');
 });
 
+it('keeps tabs and sequential nextId intact when probe() runs on a live context', async () => {
+  const browser = new ControlBrowser();
+  const state = browser as unknown as {
+    context: unknown;
+    tabs: Map<number, unknown>;
+    register: (page: unknown) => void;
+  };
+  const makePage = (url: string, opts?: { closeThrows?: boolean }) => ({
+    isClosed: () => false,
+    url: () => url,
+    title: async () => url,
+    once: () => undefined,
+    on: () => undefined,
+    goto: async () => undefined,
+    ariaSnapshot: async () => '- text "ok"',
+    close: async () => {
+      if (opts?.closeThrows) throw new Error('Target page, context or browser has been closed');
+    },
+  });
+  const firstPage = makePage('http://127.0.0.1/first');
+  const pages: unknown[] = [firstPage];
+  let newPageCalls = 0;
+  state.context = {
+    browser: () => ({ isConnected: () => true }),
+    pages: () => pages,
+    newPage: async () => {
+      newPageCalls++;
+      const next = newPageCalls === 1
+        ? makePage('about:blank', { closeThrows: true })
+        : makePage('about:blank');
+      pages.push(next);
+      state.register(next);
+      return next;
+    },
+  };
+  state.register(firstPage);
+  expect(Array.from(state.tabs.keys())).toEqual([1]);
+
+  expect(await browser.probe()).toEqual({ ok: true, state: 'ready' });
+  expect(Array.from(state.tabs.keys())).toEqual([1]);
+
+  const opened = await browser.run({ action: 'open', url: 'http://127.0.0.1/second' });
+  expect(opened.tabId).toBe(2);
+  expect(Array.from(state.tabs.keys())).toEqual([1, 2]);
+});
+
+it('isolates per-tab close and navigation errors in tabs while still throwing BROWSER_DISCONNECTED', async () => {
+  const browser = new ControlBrowser();
+  const state = browser as unknown as {
+    context: unknown;
+    tabs: Map<number, unknown>;
+  };
+  let connected = true;
+  let closingTabClosed = false;
+  const healthy = {
+    isClosed: () => false,
+    url: () => 'http://127.0.0.1/healthy',
+    title: async () => 'Healthy',
+  };
+  const alreadyClosed = {
+    isClosed: () => true,
+    url: () => 'http://127.0.0.1/gone',
+    title: async () => 'Gone',
+  };
+  const closingMidFlight = {
+    isClosed: () => closingTabClosed,
+    url: () => 'http://127.0.0.1/closing',
+    title: async () => {
+      closingTabClosed = true;
+      throw new Error('Target page, context or browser has been closed');
+    },
+  };
+  const navigating = {
+    isClosed: () => false,
+    url: () => 'http://127.0.0.1/nav',
+    title: async () => {
+      throw new Error('Execution context was destroyed, most likely because of a navigation');
+    },
+  };
+  state.context = { browser: () => ({ isConnected: () => connected }) };
+  state.tabs.set(1, healthy);
+  state.tabs.set(2, alreadyClosed);
+  state.tabs.set(3, closingMidFlight);
+  state.tabs.set(4, navigating);
+
+  expect(await browser.run({ action: 'tabs' })).toEqual({
+    ok: true,
+    tabs: [
+      { tabId: 1, title: 'Healthy', url: 'http://127.0.0.1/healthy' },
+      { tabId: 4, title: '', url: 'http://127.0.0.1/nav' },
+    ],
+  });
+  expect(Array.from(state.tabs.keys())).toEqual([1, 4]);
+
+  healthy.title = async () => {
+    connected = false;
+    throw new Error('Browser disconnected');
+  };
+  await expect(browser.run({ action: 'tabs' })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'BROWSER_DISCONNECTED',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'control_status',
+  });
+});
+
+it('classifies screenshot timeout, scroll(deltaY) tab close, and close disconnect into structured ControlBrowserError', async () => {
+  let connected = true;
+  let closed = false;
+  const page = {
+    isClosed: () => closed,
+    url: () => 'http://127.0.0.1/work',
+    screenshot: async () => {
+      throw Object.assign(new Error('page.screenshot: Timeout 5000ms exceeded.'), { name: 'TimeoutError' });
+    },
+    evaluate: async () => {
+      closed = true;
+      throw new Error('Target page, context or browser has been closed');
+    },
+    close: async () => {
+      connected = false;
+      throw new Error('Browser has been closed');
+    },
+  };
+  const browser = attachMockPage(page);
+  const state = browser as unknown as { context: unknown };
+  state.context = { browser: () => ({ isConnected: () => connected }), pages: () => [page] };
+
+  const screenshotErr = await browser.run({ action: 'screenshot', tabId: 1 }).catch(e => e);
+  expect(screenshotErr).toBeInstanceOf(ControlBrowserError);
+  expect(formatControlError(screenshotErr)).toMatchObject({
+    ok: false,
+    code: 'ACTION_TIMEOUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'snapshot',
+  });
+
+  const scrollErr = await browser.run({ action: 'scroll', tabId: 1, deltaY: 300 }).catch(e => e);
+  expect(scrollErr).toBeInstanceOf(ControlBrowserError);
+  expect(formatControlError(scrollErr)).toMatchObject({
+    ok: false,
+    code: 'TAB_UNAVAILABLE',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'tabs',
+  });
+
+  closed = false;
+  const closeErr = await browser.run({ action: 'close', tabId: 1 }).catch(e => e);
+  expect(closeErr).toBeInstanceOf(ControlBrowserError);
+  expect(formatControlError(closeErr)).toMatchObject({
+    ok: false,
+    code: 'BROWSER_DISCONNECTED',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'control_status',
+    retry: 'control_status',
+  });
+});
+
 it.runIf(process.platform === 'win32' && findControlBrowser())(
   'keeps tabs isolated, exercises a real form and reconnects without reusing old tab IDs',
   async () => {

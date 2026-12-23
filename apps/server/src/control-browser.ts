@@ -201,8 +201,10 @@ export class ControlBrowser {
   private nextId = 1;
   private snapshots = new WeakMap<Page, { id: number; text: string }>();
   private nextSnapshotId = 1;
+  private pendingProbePages = 0;
 
   private register(page: Page) {
+    if (this.pendingProbePages > 0) return;
     const id = this.nextId++;
     this.tabs.set(id, page);
     page.once('close', () => {
@@ -255,11 +257,17 @@ export class ControlBrowser {
     const owner = this.context?.browser()?.isConnected() ? this : new ControlBrowser();
     try {
       const context = await owner.connect();
-      const page = await context.newPage();
+      owner.pendingProbePages++;
+      let page: Page;
+      try {
+        page = await context.newPage();
+      } finally {
+        owner.pendingProbePages--;
+      }
       try {
         await page.ariaSnapshot({ mode: 'ai' });
       } finally {
-        await page.close();
+        await page.close().catch(() => undefined);
       }
       return { ok: true, state: 'ready' };
     } catch (error) {
@@ -310,6 +318,20 @@ export class ControlBrowser {
     throw error;
   }
 
+  private rethrowActionError(action: string, page: Page, error: unknown): never {
+    if (error instanceof ControlBrowserError) throw error;
+    if (isTimeoutError(error)) {
+      throw new ControlBrowserError(`ACTION_TIMEOUT: ${action} 超时，请重新获取快照后重试。`, {
+        code: 'ACTION_TIMEOUT',
+        actionDispatched: false,
+        doNotReplay: false,
+        retryAction: 'snapshot',
+        cause: error,
+      });
+    }
+    this.rethrowSessionError(page, error);
+  }
+
   async run(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const { action, ref, text } = input;
     if (typeof action !== 'string' || !browserTool.inputSchema.properties.action.enum.includes(action)) {
@@ -332,9 +354,37 @@ export class ControlBrowser {
       });
     }
     if (action === 'tabs') {
-      const tabs = await Promise.all(Array.from(this.tabs, async ([tabId, page]) =>
-        ({ tabId, title: await page.title(), url: page.url() })));
-      return { ok: true, tabs };
+      const results = await Promise.all(Array.from(this.tabs, async ([tabId, page]) => {
+        if (page.isClosed()) {
+          this.tabs.delete(tabId);
+          this.snapshots.delete(page);
+          return null;
+        }
+        let title = '';
+        try {
+          title = await page.title();
+        } catch (error) {
+          if (!this.context?.browser()?.isConnected()) {
+            throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+              code: 'BROWSER_DISCONNECTED',
+              retryAction: 'control_status',
+              cause: error,
+            });
+          }
+          if (isPageClosedOrUnavailable(page, error)) {
+            this.tabs.delete(tabId);
+            this.snapshots.delete(page);
+            return null;
+          }
+        }
+        if (page.isClosed()) {
+          this.tabs.delete(tabId);
+          this.snapshots.delete(page);
+          return null;
+        }
+        return { tabId, title, url: page.url() };
+      }));
+      return { ok: true, tabs: results.filter((tab): tab is NonNullable<typeof tab> => tab !== null) };
     }
 
     let tabId = input.tabId;
@@ -351,7 +401,11 @@ export class ControlBrowser {
       });
     }
     if (action === 'close') {
-      await page.close();
+      try {
+        await page.close();
+      } catch (error) {
+        this.rethrowActionError('close', page, error);
+      }
       if (!this.tabs.size) await this.close();
       return { ok: true, tabId };
     }
@@ -384,7 +438,11 @@ export class ControlBrowser {
         throw invalidInput('scroll 需要 ref 或非零整数 deltaY。');
       }
       this.snapshots.delete(page);
-      await page.evaluate(delta => window.scrollBy({ top: delta, behavior: 'instant' }), input.deltaY);
+      try {
+        await page.evaluate(delta => window.scrollBy({ top: delta, behavior: 'instant' }), input.deltaY);
+      } catch (error) {
+        this.rethrowActionError('scroll', page, error);
+      }
     } else if (action === 'click' || action === 'fill' || action === 'press' || action === 'scroll') {
       if (typeof ref !== 'string' || !/^(f\d+)?e\d+$/.test(ref)) throw invalidInput('请提供最近一次快照中的 ref。');
       if (action === 'press' && (typeof text !== 'string' || !text)) throw invalidInput('请提供按键名称 text。');
@@ -423,8 +481,12 @@ export class ControlBrowser {
         this.rethrowSessionError(page, error);
       }
     } else if (action === 'screenshot') {
-      const image = await page.screenshot({ type: 'png' });
-      return { ok: true, tabId, screenshotPngBase64: image.toString('base64') };
+      try {
+        const image = await page.screenshot({ type: 'png' });
+        return { ok: true, tabId, screenshotPngBase64: image.toString('base64') };
+      } catch (error) {
+        this.rethrowActionError('screenshot', page, error);
+      }
     }
     if (page.isClosed()) return { ok: true, tabId, closed: true };
     let record = this.snapshots.get(page);
