@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 会话存储与回环摘要对齐：新增 `SessionStoreSupport.retainSessions` 分级保留（置顶会话永不因 50 条上限淘汰，未置顶归档会话先于未置顶活跃会话淘汰），接入全部 5 条写入路径；归档会话保留原 `updatedAt` 不再抢占排序；`GET /v1/sessions` 支持 `includeArchived`、置顶优先排序及摘要模式 `entryCount`/`lastPreview`/`summaryOnly`，并同步更新 Web Android 独立启动请求与桥接映射。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

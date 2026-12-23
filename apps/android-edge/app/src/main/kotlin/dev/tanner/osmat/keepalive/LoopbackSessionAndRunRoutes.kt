@@ -55,7 +55,11 @@ internal class LoopbackSessionAndRunRoutes(
         when {
             method == "GET" && path == "/v1/sessions" -> {
                 val summary = req.query["summary"] == "1" || req.query["summary"].equals("true", ignoreCase = true)
+                val includeArchived = req.query["includeArchived"] == "1" ||
+                    req.query["includeArchived"].equals("true", ignoreCase = true)
                 val list = configStore.listSessions()
+                    .let { records -> if (includeArchived) records else records.filterNot { it.archived } }
+                    .sortedWith(compareByDescending<SecureConfigStore.StoredSessionRecord> { it.pinned }.thenByDescending { it.updatedAt })
                 respond(
                     200,
                     buildJsonObject {

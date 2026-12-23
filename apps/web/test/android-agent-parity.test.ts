@@ -87,7 +87,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith('/v1/android/status')) return makeJsonResponse({ ok: true, config: {} });
-      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?summary=1')) {
+      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?includeArchived=1&summary=1')) {
         if (init?.method === 'POST') return makeJsonResponse({ ok: true, session });
         return list;
       }
@@ -200,6 +200,24 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     );
     expect(mappedNoOverlay.modelId).toBe('google/gemini-2.5-pro');
 
+    // Summary payload forwards entryCount, lastPreview, and summaryOnly while keeping entries empty
+    const mappedSummary = mapAndroidRecordToSession(
+      {
+        id: 'sess_sum_1',
+        title: 'Summary Check',
+        summary: true,
+        summaryOnly: true,
+        entryCount: 7,
+        lastPreview: 'Latest assistant reply',
+        entries: [{ id: 'e_ignored', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'x' }],
+      },
+      { sess_sum_1: { entries: [{ id: 'e_overlay', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'y' }] } },
+    );
+    expect(mappedSummary.entries).toEqual([]);
+    expect(mappedSummary.entryCount).toBe(7);
+    expect(mappedSummary.lastPreview).toBe('Latest assistant reply');
+    expect(mappedSummary.summaryOnly).toBe(true);
+
     // CASHIER_HARD_FENCE_BLOCKED must stay a blocked tool_end and NOT emit a synthetic approval_needed
     const events: NormalizedRunStreamEvent[] = [];
     normalizeIncomingFrame(
@@ -238,7 +256,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
           config: { apiBaseUrl: 'http://127.0.0.1:3425', defaultModel: 'cloud/group/codex-business-fast' },
         });
       }
-      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?summary=1')) return makeJsonResponse({ ok: true, sessions: [] });
+      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?includeArchived=1&summary=1')) return makeJsonResponse({ ok: true, sessions: [] });
       if (url.endsWith('/v1/memory')) return makeJsonResponse({ ok: true, memoryMd: '', userMd: '' });
       if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [{ id: 'cloud/group/codex-business-fast' }] });
       if (url.endsWith('/v1/sessions/s1/truncate')) {
