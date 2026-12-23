@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远程操控输入生命周期加固：`RemoteDesktopMobileDock` 在关闭键盘面板、输入框失焦或卸载时重置 `composingRef`/`lastCompEndRef`，避免组合态中断后卡住后续 Enter/发送；`RemoteDesktopCanvasSurface` 暴露 `cancelPendingInputs` 清理 `trailingFlushTimerRef` 与待发触控缓冲，`RemoteDesktopStage` 切回整屏或成功切窗前主动取消待发输入，防止旧窗口触控滚轮泄漏到新目标。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
