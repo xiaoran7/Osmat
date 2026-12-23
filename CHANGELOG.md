@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Harness Claim-Receipt 全分支扫描与子代理 diffStat 聚合
+
+- 修复 `claim-receipt-verifier` 三个盲区：`evaluatePostTurnCompletionGuards` 改用 `sessionBranch` 扫描当前活动分支全历史（保留压缩前的编辑与通过的验证回执，且不串扰兄弟分支）；`runIsolatedDelegatedSubagent` 在子代理修改工作区文件时汇总子 `tool_result` 的 `diffStat` 并透传至父 `delegate_subagent` 结果（含写入后中途失败场景，只读子代理不附带 `diffStat`）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
