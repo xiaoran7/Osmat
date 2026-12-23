@@ -675,10 +675,13 @@ pub fn run_desktop_host() {
                     listener,
                     token,
                     move || {
-                        // Show/focus window immediately (<10ms) and ensure hub health off-thread to prevent 2.7s wake stalls.
+                        // Show/focus window immediately (<10ms) and ensure hub & runner health off-thread to prevent 2.7s wake stalls.
                         let _ = open_or_focus_main_window(&show_app, true);
                         thread::spawn(|| {
                             let _ = ensure_local_hub_online();
+                        });
+                        thread::spawn(|| {
+                            let _ = ensure_osmat_runner_online_if_enabled();
                         });
                     },
                     move || {

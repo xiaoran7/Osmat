@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面宿主 `osmat-runner` 看门狗在冷启动瞬态失败后未启用、拒绝停止外部 Runner（`EXTERNAL_RUNNER_PROTECTED`）时误清看门狗与停止标记的问题；将 `runner_runtime.rs` 看门狗接入既有 `power_wake::global_wake()` 唤醒信号，并在托盘恢复与单实例 `SHOW` 时异步复查 `osmat-runner` 在线状态（无窗口/托盘模式下的系统电源恢复广播依赖上游任务 `06cff9d6`）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
