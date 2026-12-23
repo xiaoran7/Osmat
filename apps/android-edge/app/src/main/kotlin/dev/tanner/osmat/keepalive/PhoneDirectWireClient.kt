@@ -92,6 +92,7 @@ open class PhoneDirectWireClient(
         val cacheReadTokens: Int? = null,
         val cacheWriteTokens: Int? = null,
         val cacheInputTokens: Int? = null,
+        val totalInputTokens: Int? = null,
     )
 
     data class AgentToolSpec(
@@ -485,13 +486,19 @@ open class PhoneDirectWireClient(
                         }
                     }
                     val u = payload["usage"].objOrNull()
-                    u?.get("prompt_tokens").intOrNull()?.let { st.inTokens = it }
-                    u?.get("completion_tokens").intOrNull()?.let { st.outTokens = it }
-                    val hits = u?.get("prompt_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()
-                        ?: u?.get("prompt_cache_hit_tokens").intOrNull()
-                    if (hits != null) {
-                        st.cacheReadTokens = hits
-                        if ((st.inTokens ?: 0) == 0) u?.get("prompt_cache_miss_tokens").intOrNull()?.let { st.inTokens = hits + it }
+                    if (u != null) {
+                        val hits = u["prompt_tokens_details"].objOrNull()?.get("cached_tokens").intOrNull()
+                            ?: u["prompt_cache_hit_tokens"].intOrNull()
+                        val miss = u["prompt_cache_miss_tokens"].intOrNull()
+                        val resolvedPrompt = u["prompt_tokens"].intOrNull() ?: when {
+                            hits != null && miss != null -> hits + miss
+                            miss != null -> miss
+                            hits != null -> hits
+                            else -> null
+                        }
+                        resolvedPrompt?.let { st.inTokens = it }
+                        u["completion_tokens"].intOrNull()?.let { st.outTokens = it }
+                        hits?.let { st.cacheReadTokens = it }
                     }
                 }
 
@@ -564,12 +571,13 @@ open class PhoneDirectWireClient(
             .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
         remainingResponses.forEach { finalizeCall(it.id, it.name, it.args.toString().ifEmpty { it.initialArgs }, it.fallbackObj) }
 
-        val cacheInput = when {
-            !st.cacheReported -> null
-            protocol == WireProtocol.MESSAGES -> (st.inTokens ?: 0) + (st.cacheReadTokens ?: 0) + (st.cacheWriteTokens ?: 0)
+        val totalInput = when {
+            protocol == WireProtocol.MESSAGES && (st.inTokens != null || st.cacheReadTokens != null || st.cacheWriteTokens != null) ->
+                (st.inTokens ?: 0) + (st.cacheReadTokens ?: 0) + (st.cacheWriteTokens ?: 0)
             else -> st.inTokens
         }
-        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens, cacheInput)
+        val cacheInput = if (!st.cacheReported) null else totalInput
+        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens, cacheInput, totalInput)
         return if (st.streamError != null) {
             AgentWireOutcome(false, statusCode, protocol, st.thinkingBuf.toString(), st.textBuf.toString(), st.emittedCalls, "error", st.streamError, st.thinkingBlocks, st.reasoningBuf.toString(), usage)
         } else {

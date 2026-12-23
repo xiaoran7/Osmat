@@ -226,7 +226,8 @@ class OnDeviceAgentRunner(
         var endedOnToolExecution = false
         var totalInputTokens: Int? = null; var totalOutputTokens: Int? = null
         var totalCacheReadTokens: Int? = null; var totalCacheWriteTokens: Int? = null
-        var totalCacheInputTokens: Int? = null
+        var totalCacheInputTokens: Int? = null; var totalInputPromptTokens: Int? = null
+        var lastTurnUsage: PhoneDirectWireClient.AgentTokenUsage? = null
         var lastCallSig: String? = null
         var consecutiveRepeats = 0
         var boulderNudgeSent = false
@@ -240,7 +241,9 @@ class OnDeviceAgentRunner(
             else -> acc + delta
         }
 
-        fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens, totalCacheInputTokens)
+        fun totalUsage() = PhoneDirectWireClient.AgentTokenUsage(
+            totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens, totalCacheInputTokens, totalInputPromptTokens,
+        )
 
         fun applySteerMessages(turn: Int, msgs: List<PhoneDirectWireClient.AgentMessage.User>) {
             for (message in msgs) {
@@ -312,6 +315,8 @@ class OnDeviceAgentRunner(
                 totalCacheInputTokens = addOpt(totalCacheInputTokens, turnOutcome.usage.cacheInputTokens)
                 totalCacheReadTokens = addOpt(totalCacheReadTokens, turnOutcome.usage.cacheReadTokens)
                 totalCacheWriteTokens = addOpt(totalCacheWriteTokens, turnOutcome.usage.cacheWriteTokens)
+                totalInputPromptTokens = addOpt(totalInputPromptTokens, turnOutcome.usage.totalInputTokens)
+                if (hasUsageMetrics(turnOutcome.usage)) lastTurnUsage = turnOutcome.usage
 
                 if (!turnOutcome.ok) {
                     val errText = turnOutcome.errorMessage ?: "Model wire turn failed."
@@ -477,13 +482,10 @@ class OnDeviceAgentRunner(
                 put("modelId", resolvedModel); put("resolvedModel", resolvedModel)
                 put("turns", completedTurns); put("turnsExecuted", completedTurns)
                 put("text", lastTurnText); put("todos", currentTodos)
-                put("usage", buildJsonObject {
-                    usageObj.inputTokens?.let { put("inputTokens", it) }
-                    usageObj.outputTokens?.let { put("outputTokens", it) }
-                    usageObj.cacheInputTokens?.let { put("cacheInputTokens", it) }
-                    usageObj.cacheReadTokens?.let { put("cacheReadTokens", it) }
-                    usageObj.cacheWriteTokens?.let { put("cacheWriteTokens", it) }
-                })
+                put("usage", usageToJson(usageObj))
+                if (completedTurns > 0) {
+                    lastTurnUsage?.let { put("lastTurnUsage", usageToJson(it)) }
+                }
             })
             AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, usage = usageObj)
         } finally {
@@ -548,6 +550,23 @@ class OnDeviceAgentRunner(
             }
         }
         return mpCfg.enabledMcpServers
+    }
+
+    private fun hasUsageMetrics(usage: PhoneDirectWireClient.AgentTokenUsage): Boolean =
+        usage.inputTokens != null ||
+            usage.outputTokens != null ||
+            usage.cacheReadTokens != null ||
+            usage.cacheWriteTokens != null ||
+            usage.cacheInputTokens != null ||
+            usage.totalInputTokens != null
+
+    private fun usageToJson(usage: PhoneDirectWireClient.AgentTokenUsage): JsonObject = buildJsonObject {
+        usage.inputTokens?.let { put("inputTokens", it) }
+        usage.outputTokens?.let { put("outputTokens", it) }
+        usage.totalInputTokens?.let { put("totalInputTokens", it) }
+        usage.cacheInputTokens?.let { put("cacheInputTokens", it) }
+        usage.cacheReadTokens?.let { put("cacheReadTokens", it) }
+        usage.cacheWriteTokens?.let { put("cacheWriteTokens", it) }
     }
 
     private fun emitCompaction(emit: (String, JsonObject) -> Unit, runId: String, sessionId: String, trigger: String, comp: OnDeviceAgentHelpers.CompactionOutcome) {
