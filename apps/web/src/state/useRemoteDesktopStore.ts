@@ -8,6 +8,7 @@ import { useCallback, useState } from 'react';
 export interface ActiveDeviceDetailTarget {
   deviceKey: string;
   deviceName: string;
+  disambiguator?: string;
   runnerId?: string;
   isLocalHost?: boolean;
   online: boolean;

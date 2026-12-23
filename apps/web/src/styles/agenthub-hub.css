@@ -362,6 +362,7 @@
   grid-area: 1 / 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
 .ah-activity-panels > [aria-hidden="true"] { visibility: hidden; }
@@ -507,6 +508,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   max-height: min(36dvh, 260px);
   tab-size: 2;

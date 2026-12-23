@@ -10,20 +10,23 @@ import {
   asObj,
   buildLiveOsmatCandidates,
   buildWorkspacePathToIdMap,
-  canonicalWorkspacePathKey,
   inferProviderFromBinding,
   isRemoteWorkspaceId,
   mergeDedupedRemoteSessions,
   mergeDiscoveryCandidates,
   mergeModelCatalogs,
   normalizeModelsPayload,
-  normalizePathSlashes,
-  resolvePreferredWorkspacePath,
+  localWorkspaces,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
+import {
+  mapLocalFallbackEventFrames,
+  translateLocalExecuteResponse,
+  type LocalDirectHttpResult,
+} from './local-runner-protocol.js';
 import type { ProductStore } from './product-store.js';
 
-export { isRemoteWorkspaceId };
+export { isRemoteWorkspaceId, type LocalDirectHttpResult };
 
 export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
 
@@ -31,12 +34,6 @@ export interface LocalRunnerDirectOptions {
   runnerSidecar: AgentHubRunnerSidecarManager;
   productStore: ProductStore;
   fetchImpl?: typeof fetch;
-}
-
-export interface LocalDirectHttpResult {
-  handled: boolean;
-  status: number;
-  body: Record<string, unknown>;
 }
 
 export interface LocalRunnerLiveSnapshot {
@@ -82,6 +79,7 @@ export class LocalOsmatRunnerDirectClient {
   private cachedLightSnap: { at: number; snap: LocalRunnerLightSnapshot } | null = null;
   private snapGeneration = 0;
   private inFlightLightSnap: Promise<LocalRunnerLightSnapshot | null> | null = null;
+  private forceStatusRefresh = false;
 
   constructor(options: LocalRunnerDirectOptions) {
     this.runnerSidecar = options.runnerSidecar;
@@ -89,21 +87,50 @@ export class LocalOsmatRunnerDirectClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
+  private invalidateSnapshotCaches(): void {
+    this.snapGeneration += 1;
+    this.cachedLightSnap = null;
+    this.cachedLiveSnap = null;
+  }
+
+  public invalidateAccountCaches(): void {
+    this.invalidateSnapshotCaches();
+    this.inFlightLiveSnap = null;
+    this.inFlightLightSnap = null;
+    this.cachedPathToWsId.clear();
+  }
+
+  private invalidateRunnerStatusCache(): void {
+    this.forceStatusRefresh = true;
+    (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
+    this.invalidateSnapshotCaches();
+  }
+
   private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {
-    if (labels) {
-      for (const [wsId, labelPath] of Object.entries(labels)) {
-        if (!isRemoteWorkspaceId(wsId)) continue;
-        const cleanId = wsId.trim();
-        if (typeof labelPath === 'string') {
-          const key = canonicalWorkspacePathKey(labelPath);
-          if (key) this.cachedPathToWsId.set(key, cleanId);
-        }
-      }
+    for (const [path, id] of buildWorkspacePathToIdMap(labels)) this.cachedPathToWsId.set(path, id);
+  }
+
+  public async authorizeWorkspaceDirect(runnerId: string, workspace: string) {
+    const status = await this.getVerifiedLocalRunnerStatus();
+    if (!status || runnerId !== (status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID)) {
+      return { error: 'runner_offline' };
     }
+    const reply = await this.requestLocalApi(status.port, 'POST', '/api/authorize-workspace', { workspace }, 10_000);
+    const envelope = asObj(reply.json);
+    if (!reply.ok || envelope?.type !== 'workspace' || typeof envelope.result !== 'string' || !envelope.result.trim()) {
+      const code = asObj(envelope?.result)?.code;
+      return { error: typeof code === 'string' ? code : 'authorize_workspace_failed' };
+    }
+    this.snapGeneration++;
+    this.cachedLiveSnap = null;
+    this.inFlightLiveSnap = null;
+    return { workspace: envelope.result };
   }
 
   private async getVerifiedLocalRunnerStatus(): Promise<(DesktopRunnerStatus & { hostGeneration: string }) | null> {
-    const status = await this.runnerSidecar.getStatus(false);
+    const force = this.forceStatusRefresh;
+    this.forceStatusRefresh = false;
+    const status = await this.runnerSidecar.getStatus(force);
     if (!status.running || !status.hostGeneration || !status.hostGeneration.trim()) {
       return null;
     }
@@ -269,10 +296,12 @@ export class LocalOsmatRunnerDirectClient {
     return null;
   }
 
-  private async fetchLocalSnapshotLight(): Promise<LocalRunnerLightSnapshot | null> {
-    const cached = this.getFreshCachedLight(Date.now());
-    if (cached) return cached;
-    if (this.inFlightLightSnap) return this.inFlightLightSnap;
+  private async fetchLocalSnapshotLight(bypassCache = false): Promise<LocalRunnerLightSnapshot | null> {
+    if (!bypassCache) {
+      const cached = this.getFreshCachedLight(Date.now());
+      if (cached) return cached;
+      if (this.inFlightLightSnap) return this.inFlightLightSnap;
+    }
     const gen = this.snapGeneration;
     const run = (async (): Promise<LocalRunnerLightSnapshot | null> => {
       const status = await this.getVerifiedLocalRunnerStatus();
@@ -296,7 +325,7 @@ export class LocalOsmatRunnerDirectClient {
       if (gen === this.snapGeneration) this.cachedLightSnap = { at: Date.now(), snap };
       return snap;
     })().finally(() => { if (this.inFlightLightSnap === run) this.inFlightLightSnap = null; });
-    this.inFlightLightSnap = run;
+    if (!bypassCache) this.inFlightLightSnap = run;
     return run;
   }
 
@@ -339,13 +368,7 @@ export class LocalOsmatRunnerDirectClient {
       typeof statusObj.host_generation === 'string' && statusObj.host_generation.trim()
         ? statusObj.host_generation.trim()
         : status.hostGeneration;
-    const rawWorkspaces = Array.isArray(statusObj.workspaces)
-      ? statusObj.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
-      : [];
-    const workspaceLabels: Record<string, string> = {};
-    for (const ws of rawWorkspaces) {
-      workspaceLabels[ws] = normalizePathSlashes(ws);
-    }
+    const { workspaces, workspaceLabels } = localWorkspaces(statusObj.workspaces);
 
     if (!Array.isArray(snapObj.sessions)) return null;
     const rawSessions = snapObj.sessions.map(asObj).filter((s): s is Record<string, unknown> => Boolean(s));
@@ -372,7 +395,7 @@ export class LocalOsmatRunnerDirectClient {
       hostGeneration,
       remoteEnabled: statusObj.remote_enabled === true,
       remoteConnected: statusObj.remote_connected === true,
-      workspaces: rawWorkspaces,
+      workspaces,
       workspaceLabels,
       sessions: rawSessions,
       pendingApprovals,
@@ -402,69 +425,34 @@ export class LocalOsmatRunnerDirectClient {
     }
 
     const res = await this.requestLocalApi(status.port, 'POST', '/api/execute', cmdPayload, 30_000);
-    const envelope = asObj(res.json);
-    if (envelope?.type === 'error') {
-      const errObj = asObj(envelope.result);
-      const code = typeof errObj?.code === 'string' ? errObj.code : 'local_runner_error';
-      return {
-        handled: true,
-        status: code === 'stale_host_generation' ? 409 : 400,
-        body: { ok: false, local_direct: true, error: code, message: code },
-      };
+    const translated = translateLocalExecuteResponse(
+      res,
+      localId,
+      cmdPayload.hub_session_id,
+      cmdPayload.client_cmd_id,
+    );
+    if (translated.invalidateRunnerStatus) {
+      this.invalidateRunnerStatusCache();
+    } else if (translated.invalidateSnapshots) {
+      this.invalidateSnapshotCaches();
     }
-    const receipt = unwrapDaemonResult(res.json);
-    if (!res.ok || !receipt || typeof receipt.status !== 'string') {
-      if (res.status >= 400 && res.status < 500) {
-        return { handled: true, status: res.status, body: { ok: false, local_direct: true, error: 'local_runner_rejected' } };
-      }
-      return {
-        handled: true, status: 502,
-        body: { ok: false, local_direct: true, error: 'command_outcome_unknown', message: '工作站回执未收到，正在核对会话' },
-      };
-    }
-    if (receipt.status === 'accepted') {
-      this.snapGeneration += 1;
-      this.cachedLightSnap = null;
-      this.cachedLiveSnap = null;
-      return {
-        handled: true,
-        status: 200,
-        body: {
-          ok: true,
-          local_direct: true,
-          runner_id: localId,
-          hub_session_id: typeof receipt.hub_session_id === 'string' ? receipt.hub_session_id : cmdPayload.hub_session_id,
-          receipt,
-        },
-      };
-    }
-    const code = typeof receipt.code === 'string' ? receipt.code : 'command_rejected';
-    return {
-      handled: true,
-      status: code === 'stale_host_generation' ? 409 : 400,
-      body: {
-        ok: false,
-        local_direct: true,
-        error: code,
-        message: code,
-        receipt,
-      },
-    };
+    return translated.result;
   }
 
   public async enrichRemoteSessionsResponse(
     cloudStatus: number,
     cloudBody: Record<string, unknown>,
-    localOnly: boolean | 'live' = false,
+    mode: boolean | 'live' | 'catalog' = false,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     const cloudOk = cloudStatus >= 200 && cloudStatus < 300;
     const baseRunners = cloudOk && Array.isArray(cloudBody.runners)
       ? (cloudBody.runners as Array<Record<string, unknown>>).map((r) => ({ ...r }))
       : [];
     // A takeover needs bindings, pending requests and discovery from the same uncached read.
-    const fresh = localOnly === 'live' ? await this.fetchLiveSnapshotUncached() : undefined;
+    const fresh = mode === 'live' ? await this.fetchLiveSnapshotUncached() : undefined;
     if (fresh === null) return { status: cloudStatus, body: cloudBody };
-    const live = fresh ?? await (localOnly || baseRunners.length ? this.fetchLocalSnapshotLight() : this.fetchLiveSnapshot());
+    const needsCatalog = mode === 'catalog' || (!mode && !baseRunners.length);
+    const live = fresh ?? await (needsCatalog ? this.fetchLiveSnapshot() : this.fetchLocalSnapshotLight());
     if (!live) return { status: cloudStatus, body: cloudBody };
     const catalog = fresh ?? this.cachedLiveSnap?.snap;
     const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
@@ -475,22 +463,26 @@ export class LocalOsmatRunnerDirectClient {
       : [];
 
     const existingRunnerIdx = baseRunners.findIndex((r) => String(r.runner_id ?? r.id ?? '') === live.runnerId);
-    let pathToWsId: Map<string, string> = new Map(this.cachedPathToWsId);
     if (existingRunnerIdx >= 0) {
       const prev = baseRunners[existingRunnerIdx]!;
       const prevHello = asObj(prev.hello);
       const prevLabels = asObj(prevHello?.workspace_labels) as Record<string, string> | null;
       this.rememberCloudWorkspaceLabels(prevLabels);
-      pathToWsId = new Map([...this.cachedPathToWsId, ...buildWorkspacePathToIdMap(prevLabels)]);
       baseRunners[existingRunnerIdx] = {
         ...prev,
         online: true,
         local_direct: true,
+        remote_fs: true,
         host_generation: live.hostGeneration,
         device_name: prev.device_name ?? live.deviceName,
         ...(local ? { codex_turn_steer: local.codexTurnSteer } : {}),
         hello: {
-          ...prevHello, host_generation: live.hostGeneration,
+          ...prevHello,
+          host_generation: live.hostGeneration,
+          pending_approvals: live.pendingApprovals,
+          pending_questions: live.pendingQuestions,
+          ...(local && !(Array.isArray(prevHello?.workspaces) && prevHello.workspaces.length)
+            ? { workspaces: local.workspaces, workspace_labels: local.workspaceLabels } : {}),
           ...(local?.availableAgents.length ? { available_agents: local.availableAgents } : {}),
         },
       };
@@ -521,6 +513,7 @@ export class LocalOsmatRunnerDirectClient {
       });
     }
 
+    const pathToWsId = new Map([...buildWorkspacePathToIdMap(local?.workspaceLabels), ...this.cachedPathToWsId]);
     // Sidebar deduplication can hide a busy binding behind an idle preview of the same thread.
     const sessions = fresh
       ? fresh.sessions.map(binding => ({
@@ -528,6 +521,11 @@ export class LocalOsmatRunnerDirectClient {
         }))
       : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId);
 
+    const localOnly = mode === true || mode === 'live';
+    const gatewayUnavailable = !localOnly && !cloudOk && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED';
+    const gatewayMessage = typeof cloudBody.message === 'string' && cloudBody.message.trim()
+      ? cloudBody.message.trim()
+      : undefined;
     const cloudCursor = cloudOk && typeof cloudBody.cursor === 'number' ? cloudBody.cursor : 0;
     return {
       status: 200,
@@ -535,8 +533,15 @@ export class LocalOsmatRunnerDirectClient {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
-        ...(cloudStatus >= 500 && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED' ? { gateway_unavailable: true } : {}),
-        cursor: cloudCursor,
+        ...(gatewayUnavailable
+          ? {
+              gateway_unavailable: true,
+              gateway_status: cloudStatus,
+              gateway_error: String(cloudBody.error ?? ''),
+              ...(gatewayMessage ? { gateway_message: gatewayMessage } : {}),
+              gateway_auth_error: cloudStatus === 401 || cloudStatus === 403,
+            }
+          : { cursor: cloudCursor }),
         runners: baseRunners,
         sessions,
       },
@@ -569,6 +574,7 @@ export class LocalOsmatRunnerDirectClient {
     const mergedLabels = cloudLabels && Object.keys(cloudLabels).length > 0 ? cloudLabels : live.workspaceLabels;
     this.rememberCloudWorkspaceLabels(cloudLabels);
     const pathToWsId = new Map([
+      ...buildWorkspacePathToIdMap(live.workspaceLabels),
       ...this.cachedPathToWsId,
       ...buildWorkspacePathToIdMap(cloudLabels, cloudCandidates),
     ]);
@@ -656,16 +662,7 @@ export class LocalOsmatRunnerDirectClient {
     const unwrapped = unwrapDaemonResult(res.json);
     const rawEvents = Array.isArray(unwrapped?.events) ? unwrapped.events : [];
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
-    const cleanHub = hubSessionId?.trim() || '';
-    const mapped = rawEvents.flatMap((raw) => {
-      const item = asObj(raw);
-      const payload = asObj(item?.payload);
-      const event = asObj(payload?.event);
-      if (!item || typeof item.cursor !== 'number' || payload?.type !== 'event' || !event) return [];
-      const hub = asObj(event.binding)?.hub_session_id || event.hub_session_id;
-      if (cleanHub && hub !== cleanHub) return [];
-      return [{ cursor: item.cursor, runner_id: localId, payload }];
-    });
+    const mapped = mapLocalFallbackEventFrames(rawEvents, localId, hubSessionId);
     const cursor = typeof unwrapped?.cursor === 'number' ? unwrapped.cursor : afterCursor;
     return {
       handled: true,
@@ -761,7 +758,7 @@ export class LocalOsmatRunnerDirectClient {
     if (!(await this.matchesLocalRunnerId(runnerId))) {
       return { handled: false, status: 404, body: {} };
     }
-    const light = await this.fetchLocalSnapshotLight();
+    const light = await this.fetchLocalSnapshotLight(true);
     if (!light) return { handled: false, status: 503, body: {} };
     const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
     if (!binding) return { handled: false, status: 404, body: {} };

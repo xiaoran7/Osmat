@@ -145,12 +145,13 @@ export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef 
   buttonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const item = composerPermission(mode);
-  const label = isEn ? item.en : item.zh;
+  const label = isEn ? item.shortEn : item.zh;
   return (
     <button ref={buttonRef} type="button" className="composer-tool-btn is-permission" aria-expanded={open}
-      aria-label={MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} aria-description={label} title={label} onClick={onClick}>
+      aria-label={`${MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} · ${label}`}
+      title={isEn ? item.descEn : item.descZh} onClick={onClick}>
       {mode === 'auto' ? <IconShieldKey size={17} /> : <ShieldOff size={17} strokeWidth={1.85} aria-hidden="true" />}
-      <span className="composer-tool-label">{isEn ? item.shortEn : item.zh}</span>
+      <span className="composer-tool-label">{label}</span>
       <IconChevronDown size={12} className="composer-tool-caret" />
     </button>
   );

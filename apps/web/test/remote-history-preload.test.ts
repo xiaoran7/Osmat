@@ -11,6 +11,7 @@ import { mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from
 import { readSessionSnapshots } from '../src/state/agentHubSnapshot';
 import { changedEndpoint } from '../src/state/useAgentHubEndpoint';
 import { clearCachedRemoteSessionEvents, createRemotePreloader, peekRemoteSession } from '../src/state/agentHubPreload';
+import { createAgentHubWakeController } from '../src/state/agentHubWake';
 
 const workspace = 'ws-test-aaaaaaaaaaaaaaaa';
 const runner: RemoteRunnerInfo = {
@@ -190,13 +191,124 @@ describe('Remote session history on slow connections', () => {
     expect(shared?.cursorMeta.cursor).toBe(20);
   });
 
-  it('rejects a partially written local snapshot without rejecting a replacement conversation', () => {
+  it('rejects a partially written snapshot on both local and gateway paths without rejecting a replacement conversation', () => {
     const first = snapshot('live', 1);
     const full = structuredClone(first);
     full.payload.event.raw.params.items.push({ kind: 'message', role: 'assistant', id: 'answer', text: 'more' });
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], true)).toBe(true);
-    expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], false)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot([full], [first], false)).toBe(true);
     expect(shouldRejectRegressiveBackgroundSnapshot([full], [snapshot('replacement', 5)], true)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot([full], [snapshot('replacement', 5)], false)).toBe(false);
+  });
+
+  it('preserves active streaming deltas and tool outputs across stale snapshots while accepting confirming snapshots', () => {
+    const base = {
+      cursor: 10, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'history/snapshot', hub_session_id: 'live', raw: { params: { items: [
+          { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Question 1' },
+          { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Answer 1' },
+        ] } },
+      } },
+    };
+    const delta = {
+      cursor: 11, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'item/agentMessage/delta', hub_session_id: 'live', raw: { params: {
+          turnId: 't2', itemId: 'a2', delta: 'Streaming part 1',
+        } },
+      } },
+    };
+    const cached = { events: [base], direct: false, cursor: 10, commands: [], fetchedAt: 1,
+      cursorMeta: { cursor: 10, lastPolledGlobalCursor: 10 } };
+    const live = mergeStreamFrames(cached, cached.events, [delta]);
+    const staleSame = { ...base, cursor: 12 };
+    const staleTrimmed = {
+      ...base, cursor: 13, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Question 1' },
+        { kind: 'tool', role: 'assistant', text: 'trimmed' },
+        { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Answer 1' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(cached, live, [staleSame])).toEqual(live);
+    expect(mergeStreamFrames(cached, live, [staleTrimmed])).toEqual(live);
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: [staleSame], truncatedReset: false, direct: false, commands: [],
+        cursorMeta: { cursor: 12, lastPolledGlobalCursor: 12 } },
+      cached, live,
+    )).toBeNull();
+    const confirmed = {
+      ...base, cursor: 14, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        ...base.payload.event.raw.params.items,
+        { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Streaming part 1 complete' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(cached, live, [confirmed]).at(-1)).toEqual(confirmed);
+    const advanced = {
+      ...base, cursor: 16, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        { kind: 'message', role: 'user', id: 'u3', turn_id: 't3', text: 'Next prompt' },
+        { kind: 'message', role: 'assistant', id: 'a3', turn_id: 't3', text: 'Next reply' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(cached, live, [advanced]).at(-1)).toEqual(advanced);
+
+    // Tool-only outputDelta must also accept a snapshot that updates the tool output field
+    const toolBase = {
+      cursor: 20, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'history/snapshot', hub_session_id: 'live', raw: { params: { items: [
+          { kind: 'tool', id: 'tool-1', turn_id: 't4', output: 'line 1' },
+        ] } },
+      } },
+    };
+    const toolDelta = {
+      cursor: 21, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'item/commandExecution/outputDelta', hub_session_id: 'live', raw: { params: {
+          turnId: 't4', itemId: 'tool-1', delta: '\nline 2',
+        } },
+      } },
+    };
+    const toolCached = { events: [toolBase], direct: false, cursor: 20, commands: [], fetchedAt: 1,
+      cursorMeta: { cursor: 20, lastPolledGlobalCursor: 20 } };
+    const toolLive = mergeStreamFrames(toolCached, toolCached.events, [toolDelta]);
+    const toolUpdated = {
+      ...toolBase, cursor: 22, payload: { ...toolBase.payload, event: { ...toolBase.payload.event, raw: { params: { items: [
+        { kind: 'tool', id: 'tool-1', turn_id: 't4', output: 'line 1\nline 2' },
+      ] } } } },
+    };
+    expect(mergeStreamFrames(toolCached, toolLive, [toolUpdated]).at(-1)).toEqual(toolUpdated);
+  });
+
+  it('preserves cold-session live completed turns when a delayed snapshot omits them', () => {
+    const liveCompleted = {
+      cursor: 40, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'item/completed', hub_session_id: 'cold', raw: { params: {
+          turnId: 't2', item: { type: 'agentMessage', id: 'a2', text: 'Cold live answer' },
+        } },
+      } },
+    };
+    const delayedOlder = {
+      cursor: 45, runner_id: runner.id, payload: { type: 'event', event: {
+        kind: 'history/snapshot', hub_session_id: 'cold', raw: { params: { items: [
+          { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Earlier prompt' },
+          { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Earlier answer' },
+        ] } },
+      } },
+    };
+    expect(mergeStreamFrames(null, [liveCompleted], [delayedOlder])).toEqual([liveCompleted]);
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: [delayedOlder], truncatedReset: false, direct: false, commands: [],
+        cursorMeta: { cursor: 45, lastPolledGlobalCursor: 45 } },
+      null, [liveCompleted],
+    )).toBeNull();
+    const confirming = {
+      ...delayedOlder, cursor: 46, payload: { ...delayedOlder.payload, event: { ...delayedOlder.payload.event, raw: { params: { items: [
+        ...delayedOlder.payload.event.raw.params.items,
+        { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Cold live answer' },
+      ] } } } },
+    };
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: [confirming], truncatedReset: false, direct: false, commands: [],
+        cursorMeta: { cursor: 46, lastPolledGlobalCursor: 46 } },
+      null, [liveCompleted],
+    )).toEqual([confirming]);
   });
 
   it('keeps a completed window through equal-size replays ending in an untagged tool and accepts the next turn', () => {
@@ -319,6 +431,21 @@ describe('Remote session history on slow connections', () => {
     expect((await fetchRemoteSessionsSnapshot(partial)).sessions).toEqual([]);
   });
 
+  it('accepts a stopped first turn as loaded history without reconnecting for a preview', async () => {
+    const item = session('stopped');
+    const aborted = snapshot('stopped', 1);
+    const marker = '<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>';
+    Object.assign(aborted.payload.event.raw.params.items[0]!, { role: 'user', turn_id: 'first', text: marker });
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ local_direct: true, events: [aborted] }));
+    vi.stubGlobal('fetch', fetch);
+    const result = await readRemoteHistory(item, null, new AbortController().signal, () => ({
+      ...historySource([item])(), runners: [{ ...runner, localDirect: true }],
+    }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result?.direct).toBe(true);
+    expect(foldRemoteEvents(result!.events, 'stopped').items).toEqual([]);
+  });
+
   it('restores a missing snapshot before paging through tool deltas, preserving control', async () => {
     vi.useFakeTimers();
     const item = { ...session('old'), executionState: 'running' };
@@ -417,7 +544,9 @@ describe('Recent remote sessions', () => {
       const hub = url.searchParams.get('hub');
       if (!hub) return Response.json(detail(sessions.find(item => path.endsWith('/' + item.hubSessionId))!, cursor));
       requests.push(hub);
-      return Response.json({ events: [snapshot(hub, cursor)] });
+      const snap = snapshot(hub, cursor);
+      if (hub === 'live' && cursor === 13) snap.payload.event.raw.params.items[0]!.text = 'live continued';
+      return Response.json({ events: [snap] });
     });
     loader.update(sessions, active);
     await vi.advanceTimersByTimeAsync(5);
@@ -439,5 +568,188 @@ describe('Recent remote sessions', () => {
     loader.clear();
     await vi.runAllTimersAsync();
     expect(peekRemoteSession(active)).toBeUndefined();
+  });
+
+  it('bypasses the equal-cursor cache shortcut on gap reconciliation and zero-cursor SSE frames', async () => {
+    vi.useFakeTimers();
+    const item = { ...session('gap', 7, true), agent: 'claude' };
+    const base = snapshot('gap', 100);
+    const missed = {
+      cursor: 101, runner_id: runner.id,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/completed', hub_session_id: 'gap',
+          raw: { params: { turnId: 'turn', item: { type: 'agentMessage', id: 'recovered', text: 'Recovered message' } } },
+        },
+      },
+    };
+    const cached = {
+      events: [base], cursor: 100, commands: [], fetchedAt: Date.now(), direct: false,
+      cursorMeta: { cursor: 100, lastPolledGlobalCursor: 500, replayEpoch: 'epoch' },
+    };
+    let eventCalls = 0;
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.includes('/sessions/')) return Response.json(detail(item, 100));
+      eventCalls += 1;
+      return Response.json({ events: [missed], has_more: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const signal = new AbortController().signal;
+    const skipped = await readRemoteHistory(item, cached, signal, historySource([item]));
+    expect(eventCalls).toBe(0);
+    expect(skipped?.events).toEqual([base]);
+
+    const reconciled = await readRemoteHistory(item, cached, signal, historySource([item]), undefined, false, false, true);
+    expect(eventCalls).toBe(1);
+    expect(reconciled?.events.map(ev => ev.cursor)).toEqual([100, 101]);
+    expect(foldRemoteEvents(reconciled!.events, 'gap').items.filter(m => m.text === 'Recovered message')).toHaveLength(1);
+
+    // Preloaded live target receiving a zero-cursor SSE frame with unchanged detail.cursor (500)
+    const active = session('shown', 8, true);
+    const loader = createRemotePreloader(historySource([active, item]));
+    let preloadEventCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.includes('/sessions/')) return Response.json(detail(item, 100));
+      preloadEventCalls += 1;
+      return Response.json({ events: preloadEventCalls === 1 ? [base] : [missed], has_more: false });
+    }));
+    loader.update([active, item], active);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(preloadEventCalls).toBe(1);
+    expect(peekRemoteSession(item)?.cursorMeta).toMatchObject({ cursor: 100, lastPolledGlobalCursor: 500 });
+
+    loader.accept([frame('gap', 0, 'item/agentMessage/delta')]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(preloadEventCalls).toBe(2);
+    expect(peekRemoteSession(item)?.events.map(ev => ev.cursor)).toEqual([100, 101]);
+    loader.clear();
+    await vi.runAllTimersAsync();
+  });
+
+  it('rejects regressive gateway snapshots for Claude/ACP/Osmat and keeps completed turns settled across all agents', () => {
+    const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
+      cursor, runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub', raw: { params: { items } } } },
+    });
+    const twoTurns = [snap(20, [
+      { kind: 'message', role: 'user', id: 'u1', text: '第一问' }, { kind: 'message', role: 'assistant', id: 'a1', text: '第一答' },
+      { kind: 'message', role: 'user', id: 'u2', text: '第二问' }, { kind: 'message', role: 'assistant', id: 'a2', text: '第二答' },
+    ])];
+    const shorter = [snap(25, [
+      { kind: 'message', role: 'user', id: 'u1', text: '第一问' }, { kind: 'message', role: 'assistant', id: 'a1', text: '第一答' },
+    ])];
+    const sameLenOlder = [snap(26, [
+      { kind: 'message', role: 'user', id: 'u0', text: '第零问' }, { kind: 'message', role: 'assistant', id: 'a0', text: '第零答' },
+      { kind: 'message', role: 'user', id: 'u1', text: '第一问' }, { kind: 'message', role: 'assistant', id: 'a1', text: '第一答' },
+    ])];
+    const forward = [snap(30, [
+      { kind: 'message', role: 'user', id: 'u2', text: '第二问' }, { kind: 'message', role: 'assistant', id: 'a2', text: '第二答' },
+      { kind: 'message', role: 'user', id: 'u3', text: '第三问' }, { kind: 'message', role: 'assistant', id: 'a3', text: '第三答' },
+    ])];
+    expect(shouldRejectRegressiveBackgroundSnapshot(twoTurns, shorter, false)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot(twoTurns, sameLenOlder, false)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot(twoTurns, forward, false)).toBe(false);
+    expect(mergeHistoryWithLiveEvents(
+      { detail: null, events: shorter, truncatedReset: true, direct: false, commands: [],
+        cursorMeta: { cursor: 25, lastPolledGlobalCursor: 25 } },
+      null, twoTurns,
+    )).toEqual(shorter);
+
+    const liveStates = ['running', 'working', 'streaming', 'active', 'executing', 'thinking', 'busy', 'in_progress'];
+    for (const agent of ['codex', 'claude', 'acp', 'osmat']) {
+      const base: RemoteSessionInfo = {
+        ...session(`hub-${agent}`, 1, true), agent, controlConnected: true, hostGeneration: 'gen',
+        executionState: 'running', currentTurnId: 'turn-1',
+      };
+      const done: RemoteSessionInfo = { ...base, executionState: 'completed', currentTurnId: null };
+      const toBinding = (s: RemoteSessionInfo) => ({
+        runnerId: s.runnerId, provider: s.agent,
+        binding: {
+          hub_session_id: s.hubSessionId, provider_session_id: s.providerSessionId,
+          execution_state: s.executionState, control_connected: s.controlConnected,
+          current_turn_id: s.currentTurnId, workspace_path: s.workspacePath, host_generation: s.hostGeneration,
+        },
+      });
+      const settled = applyBindingUpdatesToSessions([base], [toBinding(done)], [{ ...runner, hostGeneration: 'gen' }], 10);
+      for (const lateState of liveStates) {
+        const late: RemoteSessionInfo = { ...done, executionState: lateState };
+        const afterFsm = applyBindingUpdatesToSessions(settled, [toBinding(late)], [{ ...runner, hostGeneration: 'gen' }], 20);
+        expect(afterFsm[0]?.executionState).toBe('completed');
+        expect(isRemoteSessionRunning(afterFsm[0])).toBe(false);
+        const afterPoll = stabilizeSessions(settled, [{ ...late, bindingStateAtMs: 25 }]);
+        expect(afterPoll[0]).toMatchObject({ executionState: 'completed', bindingStateAtMs: 10 });
+      }
+      const nextTurn = applyBindingUpdatesToSessions(settled, [toBinding({ ...base, currentTurnId: 'turn-2', executionState: 'working' })], [{ ...runner, hostGeneration: 'gen' }], 30);
+      expect(isRemoteSessionRunning(nextTurn[0])).toBe(true);
+    }
+  });
+
+  it('resyncs preloader, snapshot and active history on >=3s foreground return and trailing online wake without dropping deltas', async () => {
+    vi.useFakeTimers();
+    const active = session('shown', 8, true);
+    const live = session('live', 7, true);
+    const sessions = [active, live];
+    const loader = createRemotePreloader(historySource(sessions));
+    let cursor = 10;
+    const fetchMock = vi.fn(async (path: string) => {
+      const url = new URL(path, 'https://test.invalid');
+      const hub = url.searchParams.get('hub');
+      if (!hub) return Response.json(detail(sessions.find(item => path.endsWith('/' + item.hubSessionId))!, cursor));
+      return Response.json({ events: [snapshot(hub, cursor)] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    loader.update(sessions, active);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(peekRemoteSession(live)?.cursorMeta.cursor).toBe(10);
+
+    let hidden = false;
+    let backoffAttempt = 3;
+    const revivedThresholds: number[] = [];
+    const snapshotCalls: Array<{ silent: boolean; forceHello: boolean }> = [];
+    const activeHistoryCursors: number[] = [];
+
+    const wake = createAgentHubWakeController({
+      isHidden: () => hidden,
+      onWake: ({ staleThresholdMs }) => {
+        backoffAttempt = 0;
+        revivedThresholds.push(staleThresholdMs);
+        loader.resync();
+        snapshotCalls.push({ silent: true, forceHello: true });
+        void readRemoteHistory(active, null, new AbortController().signal, historySource(sessions)).then((res) => {
+          if (res) activeHistoryCursors.push(res.cursorMeta.cursor);
+        });
+      },
+    });
+
+    try {
+      hidden = true;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(10_000);
+      cursor = 14;
+      hidden = false;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(backoffAttempt).toBe(0);
+      expect(revivedThresholds).toEqual([0]);
+      expect(snapshotCalls).toEqual([{ silent: true, forceHello: true }]);
+      expect(activeHistoryCursors).toEqual([14]);
+      expect(peekRemoteSession(live)?.cursorMeta.cursor).toBe(14);
+
+      cursor = 18;
+      wake.handleOnline();
+      expect(wake.hasPendingTrailingWake()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(revivedThresholds).toEqual([0, 0]);
+      expect(snapshotCalls).toHaveLength(2);
+      expect(activeHistoryCursors).toEqual([14, 18]);
+      expect(peekRemoteSession(live)?.cursorMeta.cursor).toBe(18);
+    } finally {
+      wake.dispose();
+      loader.clear();
+    }
   });
 });

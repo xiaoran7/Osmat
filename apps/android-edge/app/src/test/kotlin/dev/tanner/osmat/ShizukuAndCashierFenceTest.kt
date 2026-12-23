@@ -445,6 +445,7 @@ class ShizukuAndCashierFenceTest {
         """.trimIndent()
         val wechatXml = """<hierarchy><node text="转账给朋友" class="android.widget.TextView" package="com.tencent.mm" clickable="true" enabled="true" bounds="[100,200][400,300]" /></hierarchy>"""
 
+        val inputCalls = ArrayList<List<String>>()
         val backend = fakeBackend(
             controller = controller,
             activeDisplay = { activeDisplay },
@@ -455,22 +456,26 @@ class ShizukuAndCashierFenceTest {
             launchComponent = "com.tencent.mm" to "com.tencent.mm/.ui.LauncherUI",
             onExec = { argv ->
                 if (argv.firstOrNull() == "dumpsys") ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysTop)
-                else ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
             },
         )
         val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
         assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
 
-        // 1. Display 0 WeChat LauncherUI -> RemittanceUI caught via topResumedActivity refresh
+        // 1. Display 0 WeChat LauncherUI -> RemittanceUI caught without manual resetCachedState()
         dumpsysTop = """
             Display #0 (type BUILT_IN):
               topResumedActivity=ActivityRecord{22b u0 com.tencent.mm/.plugin.remittance.ui.RemittanceUI t10}
         """.trimIndent()
-        executor.resetCachedState()
         val remitRes = executor.executeActions(listOf("tap 200 250"))
         assertEquals(false, remitRes["ok"]?.jsonPrimitive?.booleanOrNull)
         assertEquals("CASHIER_HARD_FENCE_BLOCKED", remitRes["code"]?.jsonPrimitive?.contentOrNull)
         assertEquals("WECHAT_PAY_ACTIVITY_BLOCKED", remitRes["reasonCode"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, remitRes["requiresMainScreenHandoff"]?.jsonPrimitive?.booleanOrNull)
+        assertTrue("No input command may execute on RemittanceUI", inputCalls.isEmpty())
 
         // 2. Display 0 UI dump failure -> Fail-Closed UNVERIFIED_MAIN_DISPLAY_SURFACE (recoverable = true)
         dumpsysTop = """
@@ -478,15 +483,14 @@ class ShizukuAndCashierFenceTest {
               topResumedActivity=ActivityRecord{33c u0 com.taobao.taobao/.MainActivity t11}
         """.trimIndent()
         dumpOk = false
-        executor.resetCachedState()
         val dumpFailRes = executor.executeActions(listOf("tap 500 500"))
         assertEquals(false, dumpFailRes["ok"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(true, dumpFailRes["recoverable"]?.jsonPrimitive?.booleanOrNull)
         assertEquals("UNVERIFIED_MAIN_DISPLAY_SURFACE", dumpFailRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue("No input command may execute when Display 0 dump fails", inputCalls.isEmpty())
 
         // 3. VirtualDisplay (displayId = 2) fails closed when top activity is unknown or financial
         dumpOk = true
-        executor.resetCachedState()
         activeDisplay = 2
         dumpsysTop = ""
         val vdUnknown = executor.executeActions(listOf("tap 0.5 0.5"))
@@ -500,6 +504,103 @@ class ShizukuAndCashierFenceTest {
         val vdAlipay = executor.executeActions(listOf("tap 0.5 0.5"))
         assertEquals("CASHIER_HARD_FENCE_BLOCKED", vdAlipay["code"]?.jsonPrimitive?.contentOrNull)
         assertEquals("FINANCIAL_PACKAGE_BLOCKED", vdAlipay["reasonCode"]?.jsonPrimitive?.contentOrNull)
+        assertTrue("No input command may execute on fenced/unverified VirtualDisplay", inputCalls.isEmpty())
+    }
+
+    @Test
+    fun shizukuStepExecutor_verifiesFallbackTextTapWaitTransitionAndStaleElementForegroundChange() = runTest {
+        val kp = generateEcKeyPair()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val ch = controller.issueArmChallenge()
+        assertTrue(controller.armWithSignature(signHex(kp, ch.challengeBytes)))
+
+        val safeXml = """<hierarchy><node text="加入购物车" class="android.widget.Button" package="com.taobao.taobao" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        val payXml = """<hierarchy><node text="立即支付" class="android.widget.Button" package="com.taobao.taobao" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        val pwdXml = """<hierarchy><node text="Confirm" password="true" class="android.widget.EditText" package="com.taobao.taobao" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+
+        var dumpsysTop = """
+            Display #0 (type BUILT_IN):
+              topResumedActivity=ActivityRecord{11a u0 com.taobao.taobao/.MainActivity t10}
+        """.trimIndent()
+        var xmlQueue = ArrayDeque<ShizukuBinderManager.ShizukuXmlDumpResult>()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            xmlProvider = { xmlQueue.removeFirstOrNull() ?: ShizukuBinderManager.ShizukuXmlDumpResult(xml = safeXml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysTop)
+                else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        // 1. tap "立即支付" fallback capture onto payment screen -> CASHIER_HARD_FENCE_BLOCKED
+        xmlQueue = ArrayDeque(listOf(
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = safeXml),
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = payXml),
+        ))
+        val payFallbackRes = executor.executeActions(listOf("tap \"立即支付\""))
+        assertEquals(false, payFallbackRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("CASHIER_HARD_FENCE_BLOCKED", payFallbackRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("PAYMENT_EXECUTION_TEXT_DETECTED", payFallbackRes["reasonCode"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 2. tap "Confirm" fallback capture onto password screen -> PASSWORD_NODE_DETECTED
+        xmlQueue = ArrayDeque(listOf(
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = safeXml),
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = pwdXml),
+        ))
+        val pwdFallbackRes = executor.executeActions(listOf("tap \"Confirm\""))
+        assertEquals(false, pwdFallbackRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("CASHIER_HARD_FENCE_BLOCKED", pwdFallbackRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("PASSWORD_NODE_DETECTED", pwdFallbackRes["reasonCode"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 3. tap "Confirm" fallback Display 0 XML dump failure -> UNVERIFIED_MAIN_DISPLAY_SURFACE (recoverable = true)
+        xmlQueue = ArrayDeque(listOf(
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = safeXml),
+            ShizukuBinderManager.ShizukuXmlDumpResult(error = "UI_DUMP_TIMEOUT"),
+        ))
+        val dumpFallbackRes = executor.executeActions(listOf("tap \"Confirm\""))
+        assertEquals(false, dumpFallbackRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(true, dumpFallbackRes["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("UNVERIFIED_MAIN_DISPLAY_SURFACE", dumpFallbackRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 4. wait 50 then tap across transition to password screen -> blocked before dispatching tap
+        xmlQueue = ArrayDeque(listOf(
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = safeXml),
+            ShizukuBinderManager.ShizukuXmlDumpResult(xml = pwdXml),
+        ))
+        val waitRes = executor.executeActions(listOf("wait 50", "tap 200 250"))
+        assertEquals(false, waitRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("CASHIER_HARD_FENCE_BLOCKED", waitRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("PASSWORD_NODE_DETECTED", waitRes["reasonCode"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // The same foreground activity may reorder its buttons between observe and act.
+        executor.observeScreen()
+        xmlQueue.add(ShizukuBinderManager.ShizukuXmlDumpResult(xml = safeXml.replace("加入购物车", "立即收藏")))
+        repeat(2) {
+            assertEquals("STALE_ELEMENT", executor.executeActions(listOf("tap #1"))["code"]?.jsonPrimitive?.contentOrNull)
+        }
+        assertTrue(inputCalls.isEmpty())
+
+        // A new observation is also required after an activity change.
+        xmlQueue.clear()
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        dumpsysTop = """
+            Display #0 (type BUILT_IN):
+              topResumedActivity=ActivityRecord{22b u0 com.taobao.taobao/.DetailActivity t10}
+        """.trimIndent()
+        val staleForegroundRes = executor.executeActions(listOf("tap #1"))
+        assertEquals(false, staleForegroundRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(true, staleForegroundRes["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", staleForegroundRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
     }
 
     @Test

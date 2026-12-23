@@ -185,7 +185,7 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
         hub_session_id: 'hub-codex-1',
         host_generation: 'gen-42',
         command: {
-          action: 'connect', mode: 'create', workspace_path: 'ws-project-00c635a8e14d1949', agent_type: 'codex',
+          action: 'connect', mode: 'create', workspace_path: 'ws-project-0123456789abcdef', agent_type: 'codex',
           initial_prompt: { text: '', attachments: [{ name: 'test.png', media_type: 'image/png', encoding: 'base64', data: imageData }] },
         },
       }),
@@ -219,7 +219,7 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
     const fakeRunner = createServer((req, res) => {
       if (req.url === '/api/status') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: 'gen-v21', remote_connected: true } }));
         return;
       }
       res.writeHead(404).end();

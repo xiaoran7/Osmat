@@ -7,6 +7,7 @@ import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -147,14 +148,13 @@ internal object OnDeviceAgentHelpers {
 
     fun rehydrateConversation(
         storedMessages: List<SecureConfigStore.StoredSessionMessage>,
-        maxSeedMessages: Int = 160,
+        maxSeedMessages: Int = SessionStoreSupport.MAX_STRUCTURED_MESSAGES_PER_SESSION,
     ): RehydratedHistory {
         val out = ArrayList<PhoneDirectWireClient.AgentMessage>(minOf(storedMessages.size, maxSeedMessages) + 8)
         val usedIds = HashSet<String>()
         if (storedMessages.isEmpty()) return RehydratedHistory(out, usedIds)
 
-        var startIdx = (storedMessages.size - maxSeedMessages).coerceAtLeast(0)
-        while (startIdx < storedMessages.size && isToolRole(storedMessages[startIdx].role)) startIdx += 1
+        val history = SessionStoreSupport.trimMessagesAtTurnBoundary(storedMessages, maxSeedMessages)
         val pendingCalls = LinkedHashMap<String, String>()
 
         fun flushDanglingCalls() {
@@ -164,11 +164,10 @@ internal object OnDeviceAgentHelpers {
             pendingCalls.clear()
         }
 
-        for (i in startIdx until storedMessages.size) {
-            val m = storedMessages[i]
+        for ((i, m) in history.withIndex()) {
             val role = m.role.trim().lowercase(Locale.US)
             when {
-                isToolRole(role) -> {
+                SessionStoreSupport.isToolRole(role) -> {
                     val cid = m.toolCallId.trim()
                     if (cid.isNotEmpty() && pendingCalls.containsKey(cid)) {
                         val expectedName = pendingCalls.remove(cid).orEmpty()
@@ -206,11 +205,6 @@ internal object OnDeviceAgentHelpers {
         }
         flushDanglingCalls()
         return RehydratedHistory(out, usedIds)
-    }
-
-    private fun isToolRole(role: String): Boolean {
-        val norm = role.trim().lowercase(Locale.US)
-        return norm == "tool" || norm == "tool_result"
     }
 
     fun normalizeUniqueToolCallId(rawId: String, turn: Int, index: Int, usedIds: MutableSet<String>): String {
@@ -290,7 +284,14 @@ internal object OnDeviceAgentHelpers {
         val assistants = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.Assistant }
         val latest = assistants.lastOrNull()
         val lastBatch = latest?.let { history[it] as PhoneDirectWireClient.AgentMessage.Assistant }
-        val requestedCut = if (aggressive) users.getOrNull(users.size - preserveRecentTurns) ?: 0 else 0
+        val protectedStart = assistants.getOrNull(assistants.size - preserveRecentTurns) ?: 0
+        val userCut = users.getOrNull(users.size - preserveRecentTurns)
+        val requestedCut = when {
+            !aggressive -> 0
+            userCut != null && (userCut > 0 || users.size > 1) -> userCut
+            assistants.size > preserveRecentTurns -> protectedStart
+            else -> 0
+        }
         // A steer can follow tool results that have not reached the model yet.
         val cut = if (latest != null && latest < requestedCut && !lastBatch?.toolCalls.isNullOrEmpty()) {
             users.lastOrNull { it < latest } ?: 0
@@ -305,8 +306,7 @@ internal object OnDeviceAgentHelpers {
                 }
             }.takeLast(6).forEach { appendLine(it) }
             append(focus)
-        }.trim()
-        val protectedStart = assistants.getOrNull(assistants.size - preserveRecentTurns) ?: 0
+        }.trim().ifBlank { if (cut > 0) "Earlier turns compacted." else "" }
         val projected = ArrayList<PhoneDirectWireClient.AgentMessage>()
         if (summary.isNotBlank()) {
             val content = buildString {

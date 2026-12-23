@@ -133,6 +133,23 @@ describe('@osmat/mobile-bridge — Deterministic SkillPiiScrubber & NIP-44 Seale
     expect(linearRes.sanitizedNotes).toContain('a@.com');
   });
 
+  it('keeps redacted text out of the entire serialized bundle across fields and calls', () => {
+    for (const count of [12, 24]) {
+      const words = Array.from({ length: count }, (_, i) => 'privateword' + i);
+      const bundle = scrubSkillForSharing({
+        skillName: count === 12 ? '' : '支付密码：test-pin',
+        appPackage: 'cn.corp.privateapp',
+        entryTexts: ['首页', 'privatecontact'],
+        rawNotes: 'seed phrase:\n' + words.join(',\n') + '。保留备注\n' +
+          '-----BEGIN EC PRIVATE KEY-----\nprivatebody\n-----END EC PRIVATE KEY-----\nuser@example.org',
+      });
+      expect(bundle.blockedHighRisk).toBe(true);
+      expect(bundle.sanitizedNotes).toContain('。保留备注');
+      expect(JSON.stringify(bundle)).not.toMatch(/privateword|test-pin|privatebody|privatecontact|privateapp|user@example/);
+      expect(bundle.findings.every(f => f.originalSnippet === '')).toBe(true);
+    }
+  });
+
   it('seals deterministic HMAC-SHA256 NIP-44 envelope and rejects wrong salt, MAC tamper, or runnable mutation', () => {
     const closedLoop = runEndToEndSkillClosedLoop({ maskPrivatePackage: true });
     const { exportEnvelope } = closedLoop;

@@ -30,6 +30,24 @@ import java.util.Base64
  * Author: Tanner
  */
 class OnDeviceRuntimeAndSecurityTest {
+    @Test fun mixedToolIndicesKeepArgumentsWithTheirCall() {
+        val stream = """
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{\"x\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"b","index":2,"function":{"name":"other","arguments":"{\"x\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"2}"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"get","arguments":"{\"x\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"a","index":7,"function":{"name":"read_file"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"index":7,"function":{"arguments":"1}"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"_status"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"3}"}}]}}]}
+            data: [DONE]
+        """.trimIndent()
+        val calls = PhoneDirectWireClient().parseSsePayloadForTest(stream).toolCalls
+        assertEquals(listOf("a", "b", "c"), calls.map { it.id })
+        assertEquals(listOf("read_file", "other", "get_status"), calls.map { it.name })
+        assertEquals(listOf("1", "2", "3"), calls.map { it.arguments["x"]?.jsonPrimitive?.contentOrNull })
+    }
+
 
     @Test
     fun keepAliveStateLatch_defersStopUntilForegroundAndRecoversStuckStartTimeout() {

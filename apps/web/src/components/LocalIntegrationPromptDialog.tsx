@@ -279,9 +279,9 @@ export function LocalIntegrationPromptDialog({
       onClose={handleClose}
     >
       <div className="local-int-dialog-head">
-        <h1 id={titleId} className="local-int-dialog-title">
+        <h2 id={titleId} className="local-int-dialog-title">
           {isEn ? 'Local AI Gateways Detected' : '发现本机已安装 AI 网关工具'}
-        </h1>
+        </h2>
         <button
           type="button"
           className="remote-search-clear"

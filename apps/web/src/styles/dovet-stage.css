@@ -187,7 +187,7 @@
   font-size: 11px;
   font-weight: 600;
   background: var(--remote-accent);
-  color: #ffffff;
+  color: var(--cds-on-clay);
   flex-shrink: 0;
 }
 
@@ -310,7 +310,14 @@
 .dovet-load-more {
   display: flex;
   justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   padding-bottom: 4px;
+}
+
+.dovet-retry-bar {
+  padding: 6px 12px 2px;
 }
 
 .dovet-msg-card {
@@ -599,7 +606,7 @@
 
 .dovet-send-btn {
   background: var(--remote-accent);
-  color: #ffffff;
+  color: var(--cds-on-clay);
 }
 
 .dovet-send-btn:disabled {

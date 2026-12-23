@@ -3,11 +3,15 @@
 
 mod dictation;
 mod desktop_actions;
+mod file_links;
 pub mod host_runtime;
 pub mod hub_auth;
+pub mod power_wake;
 pub mod runner_runtime;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
+mod window_events;
+pub mod window_state;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
@@ -31,7 +35,7 @@ use osmat_win_driver::{
 use std::env;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
@@ -40,17 +44,37 @@ use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
-    install_window_shell_hooks_raw, is_dark_theme_enabled, set_caption_hit_rects,
-    set_theme_preference_only, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    init_theme_preference, initial_window_bg_rgba, install_window_shell_hooks_raw,
+    is_dark_theme_enabled, set_and_persist_theme_preference, set_caption_hit_rects,
+    set_system_resume_callback, set_window_dark_theme_raw, set_zoom_factor, CssRect,
 };
+use window_events::{
+    emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
+    reset_emitted_maximized_state, resolve_toggled_maximized_state,
+};
+
+const FALLBACK_UNCLOAK_TIMEOUT_MS: u64 = 1200;
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY_ENABLED: AtomicBool = AtomicBool::new(true);
 static UNCLOAKED_READY: AtomicBool = AtomicBool::new(false);
+static PENDING_ACTIVATE_FOCUS: AtomicBool = AtomicBool::new(false);
 static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
 static FIRST_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECOVERY_RETRIES_USED: AtomicU32 = AtomicU32::new(0);
+
+fn reset_pending_activate_focus(activate_focus: bool) {
+    PENDING_ACTIVATE_FOCUS.store(activate_focus, Ordering::SeqCst);
+}
+
+fn merge_pending_activate_focus(activate_focus: bool) {
+    PENDING_ACTIVATE_FOCUS.fetch_or(activate_focus, Ordering::SeqCst);
+}
+
+fn take_pending_activate_focus() -> bool {
+    PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
+}
 
 fn window_create_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -79,8 +103,10 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     }
     let handle = app.clone();
     thread::spawn(move || {
+        let _ = release_main_webview(&handle);
         stop_managed_runner();
         stop_managed_hub_child();
+        power_wake::notify_watchdog_wake();
         handle.exit(0);
     });
 }
@@ -129,7 +155,12 @@ fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
         return false;
     };
     let _ = win.unminimize();
-    let _ = win.show();
+    let should_maximize = window_state::take_pending_restore_maximized();
+    if should_maximize && activate_focus {
+        let _ = win.maximize();
+    } else {
+        let _ = win.show();
+    }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(live_win) = handle.get_webview_window("main") {
@@ -147,30 +178,37 @@ fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
 
 pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Result<bool, String> {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = init_theme_preference();
     if app.get_webview_window("main").is_some() {
+        if !UNCLOAKED_READY.load(Ordering::SeqCst) {
+            merge_pending_activate_focus(activate_focus);
+            return Ok(true);
+        }
         let _ = uncloak_and_reveal_main(app, activate_focus);
         return Ok(true);
     }
 
     let gen = WINDOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
-    let initial_bg = if is_dark_theme_enabled() {
-        Color(15, 17, 16, 255)
-    } else {
-        Color(247, 250, 248, 255)
-    };
+    reset_pending_activate_focus(activate_focus);
+    window_state::set_pending_restore_maximized(false);
+    let (bg_r, bg_g, bg_b, bg_a) = initial_window_bg_rgba(is_dark_theme_enabled());
+    let initial_bg = Color(bg_r, bg_g, bg_b, bg_a);
+    let saved_placement = window_state::load_saved_window_placement();
     let build_once = || {
-        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("Osmat")
             .disable_drag_drop_handler()
             .decorations(false)
-            .inner_size(1280.0, 820.0)
-            .min_inner_size(920.0, 620.0)
-            .center()
+            .inner_size(window_state::DEFAULT_INNER_WIDTH, window_state::DEFAULT_INNER_HEIGHT)
+            .min_inner_size(window_state::MIN_INNER_WIDTH, window_state::MIN_INNER_HEIGHT)
             .visible(false)
             .focused(activate_focus)
-            .background_color(initial_bg)
-            .build()
+            .background_color(initial_bg);
+        if saved_placement.is_none() {
+            builder = builder.center();
+        }
+        builder.build()
     };
 
     let win = match build_once() {
@@ -220,16 +258,24 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
         }
     };
 
+    if let Some(ref saved) = saved_placement {
+        if !window_state::apply_saved_window_placement(&win, saved) {
+            let _ = win.center();
+        }
+    }
+
     if UNCLOAKED_READY.load(Ordering::SeqCst) {
-        let _ = uncloak_and_reveal_main(app, activate_focus);
+        let should_focus = take_pending_activate_focus() || activate_focus;
+        let _ = uncloak_and_reveal_main(app, should_focus);
     }
 
     let fallback_handle = app.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(240));
+        thread::sleep(Duration::from_millis(FALLBACK_UNCLOAK_TIMEOUT_MS));
         let _g = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
         if WINDOW_GEN.load(Ordering::SeqCst) == gen && !UNCLOAKED_READY.load(Ordering::SeqCst) {
-            let _ = uncloak_and_reveal_main(&fallback_handle, activate_focus);
+            let should_focus = take_pending_activate_focus();
+            let _ = uncloak_and_reveal_main(&fallback_handle, should_focus);
         }
     });
 
@@ -240,8 +286,13 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
     WINDOW_GEN.fetch_add(1, Ordering::SeqCst);
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
+    reset_pending_activate_focus(false);
+    window_state::set_pending_restore_maximized(false);
+    reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
+        window_state::capture_and_persist_window_placement(&win);
+        let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         win.destroy().is_ok()
     } else {
         true
@@ -254,7 +305,8 @@ async fn osmat_first_frame_ready(app: AppHandle, seq: Option<u64>) -> Result<u64
         let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
         let next = seq.unwrap_or_else(|| FIRST_FRAME_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         FIRST_FRAME_SEQ.store(next, Ordering::SeqCst);
-        let _ = uncloak_and_reveal_main(&app, false);
+        let activate_focus = take_pending_activate_focus();
+        let _ = uncloak_and_reveal_main(&app, activate_focus);
         next
     })
     .await
@@ -281,7 +333,7 @@ fn osmat_update_caption_rects(bar_height: f64, interactive_rects: Vec<CssRect>) 
 
 #[tauri::command]
 fn osmat_set_window_theme(app: AppHandle, dark: bool) -> bool {
-    set_theme_preference_only(dark);
+    let _ = set_and_persist_theme_preference(dark);
     if app.get_webview_window("main").is_some() {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -323,12 +375,10 @@ fn osmat_window_is_maximized(app: AppHandle) -> bool {
 fn osmat_window_toggle_maximize(app: AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("main") {
         let maximized = win.is_maximized().unwrap_or(false);
-        if maximized {
-            let _ = win.unmaximize();
-            return false;
-        }
-        let _ = win.maximize();
-        return true;
+        let toggle_res = if maximized { win.unmaximize() } else { win.maximize() };
+        let actual = resolve_toggled_maximized_state(maximized, toggle_res, win.is_maximized());
+        notify_maximized_state_if_changed(&win, actual);
+        return actual;
     }
     false
 }
@@ -357,7 +407,11 @@ fn osmat_window_close(app: AppHandle) -> bool {
 fn osmat_window_set_zoom(app: AppHandle, factor: f64) -> bool {
     let safe_factor = set_zoom_factor(factor);
     if let Some(win) = app.get_webview_window("main") {
-        return win.set_zoom(safe_factor).is_ok();
+        let ok = win.set_zoom(safe_factor).is_ok();
+        if ok {
+            emit_window_zoom_event(&win, safe_factor);
+        }
+        return ok;
     }
     false
 }
@@ -388,42 +442,6 @@ async fn osmat_inspect_uia(
         .map_err(|e| format!("spawn_blocking failed: {e}"))
 }
 
-const MAX_RECENT_BMP_CAPTURES: usize = 16;
-
-fn prune_recent_bmp_captures(captures_dir: &Path, keep_path: Option<&Path>, max_files: usize) {
-    let Ok(entries) = fs::read_dir(captures_dir) else {
-        return;
-    };
-    let mut bmp_files: Vec<(PathBuf, SystemTime, bool)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_bmp = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("bmp"))
-            .unwrap_or(false);
-        if !is_bmp {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        let pinned = keep_path.map(|kp| kp == path.as_path()).unwrap_or(false);
-        bmp_files.push((path, mtime, pinned));
-    }
-    if bmp_files.len() <= max_files {
-        return;
-    }
-    bmp_files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-    for (stale_path, _, _) in bmp_files.into_iter().skip(max_files) {
-        let _ = fs::remove_file(stale_path);
-    }
-}
-
 #[tauri::command]
 async fn osmat_capture_window(
     hwnd: usize,
@@ -439,7 +457,11 @@ async fn osmat_capture_window(
             .map_err(|e| format!("Failed to create jailed captures directory: {e}"))?;
         let jailed_path = captures_dir.join(format!("window-{hwnd}.bmp"));
         let result = capture_window_printwindow(hwnd, &jailed_path);
-        prune_recent_bmp_captures(&captures_dir, Some(&jailed_path), MAX_RECENT_BMP_CAPTURES);
+        desktop_actions::prune_recent_bmp_captures(
+            &captures_dir,
+            Some(&jailed_path),
+            desktop_actions::MAX_RECENT_BMP_CAPTURES,
+        );
         Ok(result)
     })
     .await
@@ -535,6 +557,7 @@ fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
 
 pub fn run_desktop_host() {
     let _ = init_per_monitor_dpi_v2();
+    let _ = init_theme_preference();
     let opts = parse_launch_options();
     let is_self_test = opts.self_test_out.is_some() || opts.self_test_stdout;
 
@@ -564,15 +587,30 @@ pub fn run_desktop_host() {
     let app = tauri::Builder::default()
         .manage(dictation::Dictation::default())
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
-                window.state::<dictation::Dictation>().cancel();
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::Moved(_) => {
+                        window_state::record_window_event(window);
+                    }
+                    WindowEvent::Resized(_) => {
+                        window_state::record_window_event(window);
+                        handle_main_window_metric_event(window, event);
+                    }
+                    WindowEvent::Destroyed => {
+                        reset_emitted_maximized_state();
+                        window.state::<dictation::Dictation>().cancel();
+                    }
+                    _ => {
+                        handle_main_window_metric_event(window, event);
+                    }
+                }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if QUIT_REQUESTED.load(Ordering::SeqCst) {
                     return;
                 }
+                api.prevent_close();
                 if CLOSE_TO_TRAY_ENABLED.load(Ordering::SeqCst) {
-                    api.prevent_close();
                     let h = window.app_handle().clone();
                     thread::spawn(move || {
                         let _ = release_main_webview(&h);
@@ -585,6 +623,7 @@ pub fn run_desktop_host() {
         .invoke_handler(tauri::generate_handler![
             dictation::osmat_start_dictation,
             dictation::osmat_finish_dictation,
+            window_state::osmat_flush_complete,
             osmat_first_frame_ready,
             osmat_set_close_to_tray,
             osmat_update_caption_hit_rects,
@@ -606,6 +645,7 @@ pub fn run_desktop_host() {
             osmat_get_local_hub_token,
             osmat_notify_desktop,
             desktop_actions::osmat_open_external,
+            file_links::osmat_file_link,
             osmat_runner_status,
             osmat_codex_control,
             osmat_runner_start,
@@ -619,6 +659,15 @@ pub fn run_desktop_host() {
         .setup(move |app| {
             let handle = app.handle().clone();
             setup_tray_icon(&handle)?;
+            let resume_handle = handle.clone();
+            set_system_resume_callback(move || {
+                let eval_handle = resume_handle.clone();
+                thread::spawn(move || {
+                    if let Some(win) = eval_handle.get_webview_window("main") {
+                        let _ = win.eval("window.dispatchEvent(new Event('online'))");
+                    }
+                });
+            });
             if let Some((listener, token)) = instance_listener {
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
@@ -641,12 +690,14 @@ pub fn run_desktop_host() {
             if is_self_test {
                 spawn_self_test_runner(handle, opts.self_test_out.clone(), opts.self_test_stdout);
             } else {
-                // Start `osmat-runner` automatically with Osmat (including headless tray login mode)
+                // Start `osmat-runner` immediately without waiting for Codex CLI update latency
+                thread::spawn(|| {
+                    let _ = ensure_osmat_runner_online_if_enabled();
+                });
                 thread::spawn(|| {
                     if let Err(err) = osmat_runner::control_cli::manage("update") {
                         eprintln!("Osmat Codex CLI update: {err}");
                     }
-                    let _ = ensure_osmat_runner_online_if_enabled();
                 });
                 thread::spawn(|| {
                     let _ = ensure_local_hub_online();
@@ -669,12 +720,14 @@ pub fn run_desktop_host() {
             } else if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();
                 stop_managed_hub_child();
+                power_wake::notify_watchdog_wake();
             }
         }
         RunEvent::Exit => {
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();
                 stop_managed_hub_child();
+                power_wake::notify_watchdog_wake();
             }
         }
         _ => {}
@@ -686,31 +739,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prune_recent_bmp_captures_retains_at_most_16_bmp_files_and_preserves_pinned() {
-        let dir = env::temp_dir().join(format!("osmat-captures-prune-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp captures dir");
+    fn pending_activate_focus_consumes_once_and_merges_with_logical_or() {
+        reset_pending_activate_focus(true);
+        assert!(take_pending_activate_focus());
+        assert!(!take_pending_activate_focus());
 
-        for idx in 0..22 {
-            let file_path = dir.join(format!("window-{idx}.bmp"));
-            fs::write(&file_path, b"BM").expect("write dummy bmp");
-        }
-        let non_bmp = dir.join("note.txt");
-        fs::write(&non_bmp, b"keep").expect("write non-bmp");
+        // Background open followed by foreground wake while still cloaked preserves focus.
+        reset_pending_activate_focus(false);
+        merge_pending_activate_focus(true);
+        merge_pending_activate_focus(false);
+        assert!(take_pending_activate_focus());
+        assert!(!take_pending_activate_focus());
 
-        let pinned = dir.join("window-0.bmp");
-        prune_recent_bmp_captures(&dir, Some(&pinned), MAX_RECENT_BMP_CAPTURES);
+        // Self-test unfocused open stays unfocused.
+        reset_pending_activate_focus(false);
+        assert!(!take_pending_activate_focus());
 
-        let remaining_bmps: Vec<PathBuf> = fs::read_dir(&dir)
-            .expect("read_dir")
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bmp"))
-            .collect();
-        assert_eq!(remaining_bmps.len(), MAX_RECENT_BMP_CAPTURES);
-        assert!(pinned.is_file(), "Pinned newest capture must be preserved");
-        assert!(non_bmp.is_file(), "Non-bmp file must not be deleted");
+        assert_eq!(FALLBACK_UNCLOAK_TIMEOUT_MS, 1200);
+        assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500);
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn initial_bg_color_matches_win32_shell_theme_palette() {
+        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
+        let light = Color(lr, lg, lb, la);
+        assert_eq!((light.0, light.1, light.2, light.3), (247, 249, 252, 255));
+        let (dr, dg, db, da) = initial_window_bg_rgba(true);
+        let dark = Color(dr, dg, db, da);
+        assert_eq!((dark.0, dark.1, dark.2, dark.3), (14, 18, 27, 255));
     }
 }

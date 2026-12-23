@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { computeRetryDelayMs, delayWithAbort, describeFetchError, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
 import { OSMAT_REUSED_SOCKET_ERROR_SYMBOL, requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
 import type { ProductStore } from './product-store.js';
+import { computeAgentHubAuthFingerprint } from './product-store-helpers.js';
 import { hasSameUrlOrigin } from './routes-v2.js';
 
 export { resolveEnvProxyUrl as resolveAgentHubProxyUrl };
@@ -194,7 +195,7 @@ export class AgentHubGatewayClient {
   ): Record<string, string> {
     const headers: Record<string, string> = { Accept: 'application/json', ...extra };
     if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
-    if (cfg.cookie && (!cfg.cookie.startsWith('__Host-') || cfg.isHttps)) headers.Cookie = cfg.cookie;
+    else if (cfg.cookie && (!cfg.cookie.startsWith('__Host-') || cfg.isHttps)) headers.Cookie = cfg.cookie;
     if (cfg.isHttps && cfg.cfClientId && cfg.cfClientSecret) {
       headers['CF-Access-Client-Id'] = cfg.cfClientId;
       headers['CF-Access-Client-Secret'] = cfg.cfClientSecret;
@@ -239,6 +240,11 @@ export class AgentHubGatewayClient {
           ...request, url: route + path, headers, direct: true,
           signal: AbortSignal.any([request.signal, connect.signal]),
         });
+        if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
+          void response.body?.cancel().catch(() => undefined);
+          this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+          continue;
+        }
         this.retryAt.delete(route);
         return response;
       } catch (err) {
@@ -250,6 +256,11 @@ export class AgentHubGatewayClient {
               ...request, url: route + path, headers, direct: true, forceFreshSocket: true,
               signal: AbortSignal.any([request.signal, connect.signal]),
             });
+            if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(retried.status)) {
+              void retried.body?.cancel().catch(() => undefined);
+              this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+              continue;
+            }
             this.retryAt.delete(route);
             return retried;
           } catch (retryErr) {
@@ -269,14 +280,18 @@ export class AgentHubGatewayClient {
     return this.sendUpstream({ ...request, url: base + path });
   }
 
-  public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean } {
+  public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean; authFingerprint: string } {
     const s = this.productStore.getSettings();
     const raw = s.agentHubBaseUrl.trim();
     const validated = raw ? validateAgentHubBaseUrl(raw) : null;
+    const baseUrl = validated?.ok ? validated.baseUrl : raw;
+    const token = s.agentHubToken.replace(/[\r\n]+/g, '').trim();
+    const cookie = s.agentHubCookie.replace(/[\r\n]+/g, '').trim();
     return {
       configured: raw.length > 0,
-      baseUrl: validated?.ok ? validated.baseUrl : raw,
-      hasAuth: s.agentHubToken.trim().length > 0 || s.agentHubCookie.trim().length > 0,
+      baseUrl,
+      hasAuth: token.length > 0 || cookie.length > 0,
+      authFingerprint: computeAgentHubAuthFingerprint(token, cookie),
     };
   }
 
@@ -331,10 +346,11 @@ export class AgentHubGatewayClient {
       const bodyToken = (typeof parsed.token === 'string' && parsed.token.trim()) || (typeof parsed.accessToken === 'string' && parsed.accessToken.trim()) || '';
       if (!cookie && !bodyToken) return this.fail(502, 'MISSING_SESSION_COOKIE', 'AgentHub login succeeded without a session cookie or token.');
 
+      this.inFlightGets.clear();
       this.productStore.updateSettings({
         agentHubBaseUrl: validated.baseUrl,
-        ...(cookie ? { agentHubCookie: cookie } : {}),
-        ...(bodyToken ? { agentHubToken: bodyToken } : {}),
+        agentHubCookie: cookie ?? '',
+        agentHubToken: cookie ? '' : bodyToken,
         ...(cfId ? { agentHubCfClientId: cfId } : {}),
         ...(cfSecret ? { agentHubCfClientSecret: cfSecret } : {}),
       });
@@ -347,6 +363,7 @@ export class AgentHubGatewayClient {
   }
 
   public logout(): void {
+    this.inFlightGets.clear();
     this.productStore.updateSettings({ agentHubToken: '', agentHubCookie: '' });
   }
 

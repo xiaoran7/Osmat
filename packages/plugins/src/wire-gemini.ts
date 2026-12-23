@@ -76,18 +76,32 @@ export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record
       idx += 1;
     } else if (msg.role === 'assistant') {
       const parts: Array<Record<string, unknown>> = [];
+      const trailingTextSigs: string[] = [];
       if (Array.isArray(msg.thinkingBlocks)) {
         for (const tb of msg.thinkingBlocks) {
           if (tb.type === 'thinking' && tb.thoughtSignature) {
-            parts.push({
-              thought: true,
-              text: tb.thinking,
-              thoughtSignature: tb.thoughtSignature,
-            });
+            if (tb.thinking.length > 0) {
+              parts.push({
+                thought: true,
+                text: tb.thinking,
+                thoughtSignature: tb.thoughtSignature,
+              });
+            } else {
+              trailingTextSigs.push(tb.thoughtSignature);
+            }
           }
         }
       }
-      if (msg.content.length > 0) parts.push({ text: msg.content });
+      if (msg.content.length > 0) {
+        const textSig = trailingTextSigs.shift();
+        parts.push({
+          text: msg.content,
+          ...(textSig ? { thoughtSignature: textSig } : {}),
+        });
+      }
+      for (const sig of trailingTextSigs) {
+        parts.push({ text: '', thoughtSignature: sig });
+      }
       for (const tc of msg.toolCalls ?? []) {
         parts.push({
           functionCall: {
@@ -167,8 +181,11 @@ export async function parseGeminiGenerateContentSse(
   };
   const thinkingBlocks: WireThinkingBlock[] = [];
   let pendingThoughtText = '';
+  let sawAnyFrame = false;
   let sawAnyCandidate = false;
   let explicitStop = false;
+  let latestCandidatesTokens: number | undefined;
+  let latestThoughtsTokens: number | undefined;
 
   await consumeSseStream(
     stream,
@@ -182,12 +199,26 @@ export async function parseGeminiGenerateContentSse(
         return;
       }
       if (!payload) return;
+      sawAnyFrame = true;
 
       const errObj = asRecord(payload.error);
       if (errObj) {
         outcome.streamError =
           typeof errObj.message === 'string' && errObj.message ? errObj.message : 'Gemini SSE stream error';
+        outcome.stopReason = 'error';
+        explicitStop = true;
         return;
+      }
+
+      const promptFeedback = asRecord(payload.promptFeedback);
+      const blockReason = typeof promptFeedback?.blockReason === 'string' ? promptFeedback.blockReason.trim() : '';
+      if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+        const blockMsg = typeof promptFeedback?.blockReasonMessage === 'string' ? promptFeedback.blockReasonMessage.trim() : '';
+        outcome.streamError = blockMsg
+          ? `Gemini prompt blocked (${blockReason}): ${blockMsg}`
+          : `Gemini prompt blocked (${blockReason})`;
+        outcome.stopReason = 'error';
+        explicitStop = true;
       }
 
       if (typeof payload.modelVersion === 'string' && payload.modelVersion) {
@@ -209,6 +240,8 @@ export async function parseGeminiGenerateContentSse(
             : typeof part.thought_signature === 'string' && part.thought_signature
               ? part.thought_signature
               : undefined;
+        const fc = asRecord(part.functionCall);
+        const hasFnCall = Boolean(fc && typeof fc.name === 'string' && fc.name.length > 0);
         if (part.thought === true) {
           if (typeof part.text === 'string' && part.text.length > 0) {
             ctx.markFirstDelta();
@@ -224,13 +257,22 @@ export async function parseGeminiGenerateContentSse(
             });
             pendingThoughtText = '';
           }
-        } else if (typeof part.text === 'string' && part.text.length > 0) {
-          ctx.markFirstDelta();
-          outcome.text += part.text;
-          ctx.onEvent?.({ type: 'text_delta', delta: part.text });
+        } else {
+          if (typeof part.text === 'string' && part.text.length > 0) {
+            ctx.markFirstDelta();
+            outcome.text += part.text;
+            ctx.onEvent?.({ type: 'text_delta', delta: part.text });
+          }
+          if (!hasFnCall && partThoughtSig) {
+            thinkingBlocks.push({
+              type: 'thinking',
+              thinking: pendingThoughtText,
+              thoughtSignature: partThoughtSig,
+            });
+            pendingThoughtText = '';
+          }
         }
-        const fc = asRecord(part.functionCall);
-        if (fc && typeof fc.name === 'string' && fc.name.length > 0) {
+        if (hasFnCall && fc) {
           ctx.markFirstDelta();
           globalGeminiCallSeq += 1;
           const callId =
@@ -238,32 +280,59 @@ export async function parseGeminiGenerateContentSse(
               ? fc.id
               : `gemini_call_${globalGeminiCallSeq}_${Date.now().toString(36)}`;
           const argsObj = asRecord(fc.args) ?? {};
-          const call = finalizeWireToolCall(callId, fc.name, JSON.stringify(argsObj), argsObj, partThoughtSig);
+          const call = finalizeWireToolCall(callId, String(fc.name), JSON.stringify(argsObj), argsObj, partThoughtSig);
           outcome.toolCalls.push(call);
           ctx.onEvent?.({ type: 'tool_call_ready', call });
         }
       }
 
-      const finishReason = typeof cand?.finishReason === 'string' ? cand.finishReason : '';
-      if (finishReason) {
+      const finishReason = typeof cand?.finishReason === 'string' ? cand.finishReason.trim() : '';
+      if (finishReason && finishReason !== 'FINISH_REASON_UNSPECIFIED') {
         explicitStop = true;
-        outcome.stopReason =
-          finishReason === 'MAX_TOKENS'
-            ? 'length'
-            : outcome.toolCalls.length > 0
-              ? 'tool_use'
-              : 'end_turn';
+        if (finishReason === 'STOP') {
+          if (!outcome.streamError) {
+            outcome.stopReason = outcome.toolCalls.length > 0 ? 'tool_use' : 'end_turn';
+          }
+        } else if (finishReason === 'MAX_TOKENS') {
+          if (!outcome.streamError) {
+            outcome.stopReason = 'length';
+          }
+        } else {
+          outcome.streamError = `Gemini stream terminated abnormally (${finishReason})`;
+          outcome.stopReason = 'error';
+        }
       }
 
       const usage = asRecord(payload.usageMetadata);
       if (usage) {
-        if (typeof usage.promptTokenCount === 'number') outcome.usage.inputTokens = usage.promptTokenCount;
-        if (typeof usage.candidatesTokenCount === 'number') outcome.usage.outputTokens = usage.candidatesTokenCount;
+        let hasNumericUsage = false;
+        if (typeof usage.promptTokenCount === 'number') {
+          outcome.usage.inputTokens = usage.promptTokenCount;
+          outcome.usage.totalInputTokens = usage.promptTokenCount;
+          hasNumericUsage = true;
+        }
+        if (typeof usage.candidatesTokenCount === 'number') {
+          latestCandidatesTokens = usage.candidatesTokenCount;
+          hasNumericUsage = true;
+        }
+        if (typeof usage.thoughtsTokenCount === 'number') {
+          latestThoughtsTokens = usage.thoughtsTokenCount;
+          hasNumericUsage = true;
+        }
+        if (latestCandidatesTokens !== undefined || latestThoughtsTokens !== undefined) {
+          outcome.usage.outputTokens = (latestCandidatesTokens ?? 0) + (latestThoughtsTokens ?? 0);
+        }
         if (typeof usage.cachedContentTokenCount === 'number') {
           outcome.usage.cacheReadTokens = usage.cachedContentTokenCount;
           outcome.usage.cacheInputTokens = outcome.usage.inputTokens;
+          hasNumericUsage = true;
+        } else if (outcome.usage.cacheInputTokens !== undefined) {
+          outcome.usage.cacheInputTokens = outcome.usage.inputTokens;
         }
-        ctx.onEvent?.({ type: 'usage', usage: { ...outcome.usage } });
+        if (hasNumericUsage) {
+          outcome.usage.reported = true;
+          ctx.onEvent?.({ type: 'usage', usage: { ...outcome.usage } });
+        }
       }
     },
     signal,
@@ -273,7 +342,9 @@ export async function parseGeminiGenerateContentSse(
   if (thinkingBlocks.length > 0) {
     outcome.thinkingBlocks = thinkingBlocks;
   }
-  if (!outcome.streamError && sawAnyCandidate && !explicitStop) {
+  if (!outcome.streamError && !sawAnyFrame) {
+    outcome.streamError = 'Unexpected EOF: Gemini SSE stream closed with no events';
+  } else if (!outcome.streamError && sawAnyCandidate && !explicitStop) {
     outcome.streamError = 'Unexpected EOF: Gemini SSE stream closed before finishReason';
   }
   if (!explicitStop) {

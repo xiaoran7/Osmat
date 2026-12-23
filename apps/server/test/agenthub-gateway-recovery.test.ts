@@ -152,4 +152,228 @@ describe('AgentHub multi-route reads', () => {
     expect(send).toHaveBeenCalledTimes(4);
     expect(send.mock.calls.every(([url]) => url.startsWith(tailnet))).toBe(true);
   });
+
+  it('fails over JSON GET and SSE from Tailnet on 502/503/429 in one pass, cools down, and recovers after cooldown', async () => {
+    for (const status of [502, 503, 429] as const) {
+      const calls: Array<{ origin: string; pathname: string; headers: Headers }> = [];
+      const cancelledBodies: number[] = [];
+      let tailnetStatus: number = status;
+      const base = await start(async (input, init) => {
+        const { origin, pathname } = new URL(String(input));
+        if (!pathname.startsWith('/v3/remote/')) return new Response(null, { status: 404 });
+        calls.push({ origin, pathname, headers: new Headers(init?.headers) });
+        if (origin === tailnet && tailnetStatus !== 200) {
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() { cancelledBodies.push(tailnetStatus); },
+          });
+          return new Response(stream, { status: tailnetStatus });
+        }
+        if (pathname.endsWith('/stream')) {
+          return new Response('id: 42\ndata: {"ok":true}\n\n', {
+            status: 200,
+            headers: { 'x-agenthub-replay-epoch': `epoch-${status}`, 'Content-Type': 'text/event-stream' },
+          });
+        }
+        return Response.json({ cursor: 42, origin, runners: [], sessions: [] });
+      });
+
+      // 1. JSON GET fails over in a single pass (1 Tailnet hit + 1 public hit) and cancels discarded error body
+      const jsonResp = await (await fetch(base + '/sessions')).json();
+      expect(jsonResp).toMatchObject({ cursor: 42, origin: gateway });
+      expect(calls.map(c => c.origin)).toEqual([tailnet, gateway]);
+      expect(calls[0]?.headers.has('CF-Access-Client-Secret')).toBe(false);
+      expect(calls[1]?.headers.get('CF-Access-Client-Id')).toBe('public-only');
+      await vi.waitFor(() => expect(cancelledBodies).toEqual([status]));
+
+      // 2. Subsequent JSON GET and SSE stay on public gateway during 60s cooldown (0 extra Tailnet hits)
+      const followUp = await (await fetch(base + '/sessions/desk/chat')).json();
+      expect(followUp).toMatchObject({ origin: gateway });
+      expect(calls.at(-1)?.origin).toBe(gateway);
+      const sseWhileCooled = await fetch(base + '/stream?after=41', { headers: { 'Last-Event-ID': '41' } });
+      expect(sseWhileCooled.status).toBe(200);
+      expect(sseWhileCooled.headers.get('x-agenthub-replay-epoch')).toBe(`epoch-${status}`);
+      expect(await sseWhileCooled.text()).toContain('id: 42');
+      expect(calls.at(-1)?.origin).toBe(gateway);
+
+      // 3. After cooldown expires, Tailnet is probed again and recovers on HTTP 200
+      tailnetStatus = 200;
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+      try {
+        const recovered = await (await fetch(base + '/sessions')).json();
+        expect(recovered).toMatchObject({ cursor: 42, origin: tailnet });
+        expect(calls.at(-1)?.origin).toBe(tailnet);
+      } finally {
+        nowSpy.mockRestore();
+      }
+      await server!.shutdown();
+      server = undefined;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails over SSE immediately on Tailnet 502 and never bypasses 401/403 or replays POST writes', async () => {
+    const sseCalls: string[] = [];
+    const sseBase = await start(async (input) => {
+      const { origin, pathname } = new URL(String(input));
+      if (!pathname.startsWith('/v3/remote/')) return new Response(null, { status: 404 });
+      sseCalls.push(origin);
+      if (origin === tailnet) return new Response('bad gateway', { status: 502 });
+      return new Response('id: 77\ndata: {}\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream', 'x-agenthub-replay-epoch': 'sse-ok' },
+      });
+    });
+    const sseResp = await fetch(sseBase + '/stream?after=76', { headers: { 'Last-Event-ID': '76' } });
+    expect(sseResp.status).toBe(200);
+    expect(sseResp.headers.get('x-agenthub-replay-epoch')).toBe('sse-ok');
+    expect(await sseResp.text()).toContain('id: 77');
+    expect(sseCalls).toEqual([tailnet, gateway]);
+
+    // 401/403 non-bypass & POST single-send safety on Tailnet 502/503/429
+    const send = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'bad_gateway' }), { status: 502 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'rate_limited' }), { status: 429 }));
+    const client = new AgentHubGatewayClient(server!.productStore, send, () => [tailnet]);
+    expect((await client.proxyJson('GET', '/v3/remote/sessions')).status).toBe(401);
+    expect((await client.proxyJson('GET', '/v3/remote/sessions')).status).toBe(403);
+    expect((await client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 1 })).status).toBe(502);
+    expect((await client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 2 })).status).toBe(503);
+    expect((await client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 3 })).status).toBe(429);
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(send.mock.calls.every(([url]) => String(url).startsWith(tailnet))).toBe(true);
+  });
+
+  it('serves local sessions immediately when only Osmat runs locally without a configured cloud gateway', async () => {
+    const binding = { hub_session_id: 'local-only-chat', provider_session_id: 'native-local', workspace_path: 'ws' };
+    let cloudCalls = 0;
+    const base = await start(async input => {
+      const url = new URL(String(input));
+      if (url.pathname.startsWith('/v3/remote/')) {
+        cloudCalls += 1;
+        return new Response(null, { status: 500 });
+      }
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-local' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [binding] });
+      return Response.json({});
+    });
+    server!.productStore.updateSettings({ agentHubBaseUrl: '', agentHubToken: '', agentHubCookie: '' });
+    const res = await fetch(base + '/sessions');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({
+      ok: true,
+      local_direct: true,
+      cursor: 0,
+      sessions: [{ hub_session_id: 'local-only-chat' }],
+    });
+    expect(body.gateway_unavailable).toBeUndefined();
+    expect(cloudCalls).toBe(0);
+  });
+
+  it('emits structured gateway auth metadata on cloud 401/403 without rerouting or emitting cursor 0', async () => {
+    const binding = { hub_session_id: 'local-chat', provider_session_id: 'native-1', workspace_path: 'ws' };
+    const cloudRequests: string[] = [];
+    let cloudStatus = 401;
+    const base = await start(async input => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-auth' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [binding] });
+      if (url.pathname === '/v3/remote/sessions') {
+        cloudRequests.push(url.origin);
+        return Response.json(
+          { ok: false, error: cloudStatus === 401 ? 'unauthorized' : 'forbidden', message: 'Token expired' },
+          { status: cloudStatus },
+        );
+      }
+      return Response.json({});
+    });
+
+    const res401 = await fetch(base + '/sessions');
+    expect(res401.status).toBe(200);
+    const body401 = await res401.json();
+    expect(body401).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 401,
+      gateway_error: 'unauthorized',
+      gateway_message: 'Token expired',
+      gateway_auth_error: true,
+      sessions: [{ hub_session_id: 'local-chat' }],
+    });
+    expect(body401.cursor).toBeUndefined();
+
+    cloudStatus = 403;
+    const res403 = await fetch(base + '/sessions');
+    expect(res403.status).toBe(200);
+    const body403 = await res403.json();
+    expect(body403).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 403,
+      gateway_error: 'forbidden',
+      gateway_message: 'Token expired',
+      gateway_auth_error: true,
+      sessions: [{ hub_session_id: 'local-chat' }],
+    });
+    expect(body403.cursor).toBeUndefined();
+    expect(cloudRequests).toEqual([tailnet, tailnet]);
+  });
+
+  it('emits structured rate-limit metadata on cloud 429 and restores remote cursor on recovery', async () => {
+    const binding = { hub_session_id: 'local-chat', provider_session_id: 'native-2', workspace_path: 'ws' };
+    let rateLimited = false;
+    const base = await start(async input => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-429' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [binding] });
+      if (url.pathname === '/v3/remote/sessions') {
+        if (rateLimited) {
+          return Response.json(
+            { ok: false, error: 'rate_limited', message: 'Slow down' },
+            { status: 429, headers: { 'Retry-After': '0' } },
+          );
+        }
+        return Response.json({
+          ok: true,
+          cursor: 88,
+          runners: [{ runner_id: 'desk', online: true }, { runner_id: 'remote-mac', online: true }],
+          sessions: [{ runner_id: 'remote-mac', hub_session_id: 'mac-chat', online: true }],
+        });
+      }
+      return Response.json({});
+    });
+
+    const healthy = await (await fetch(base + '/sessions')).json();
+    expect(healthy.cursor).toBe(88);
+    expect(healthy.gateway_unavailable).toBeUndefined();
+
+    rateLimited = true;
+    const limitedRes = await fetch(base + '/sessions');
+    expect(limitedRes.status).toBe(200);
+    const limited = await limitedRes.json();
+    expect(limited).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 429,
+      gateway_error: 'rate_limited',
+      gateway_message: 'Slow down',
+      gateway_auth_error: false,
+      sessions: [{ hub_session_id: 'local-chat' }],
+    });
+    expect(limited.cursor).toBeUndefined();
+
+    rateLimited = false;
+    const recovered = await (await fetch(base + '/sessions')).json();
+    expect(recovered.cursor).toBe(88);
+    expect(recovered.gateway_unavailable).toBeUndefined();
+    expect(recovered.sessions.map((s: { hub_session_id?: string }) => s.hub_session_id)).toEqual(
+      expect.arrayContaining(['local-chat', 'mac-chat']),
+    );
+  });
 });

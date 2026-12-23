@@ -9,7 +9,6 @@ import type {
   GrepSearchMatch,
   HarnessDecision,
   MemoryTargetFile,
-  SkillCategory,
   SkillsRegistryPort,
   SymbolSearchHit,
   TerminalEngineKind,
@@ -21,6 +20,7 @@ import type {
 } from '@osmat/protocol';
 import { checkNoSleepPollingCommand } from './omo-guards.js';
 import { globToRegExp } from './production-tool-schemas.js';
+import { dispatchSkillTool } from './skill-tools.js';
 
 export {
   PRODUCTION_CODEMODE_DTS,
@@ -324,7 +324,7 @@ export async function dispatchExtendedProductionTool(params: {
     const pattern = String(input.pattern ?? '**/*').trim() || '**/*';
     const subPath = typeof input.subPath === 'string' && input.subPath.trim() ? input.subPath.trim() : undefined;
     if (hostHandlers?.globFiles) {
-      const hostRes = await hostHandlers.globFiles({ pattern, subPath });
+      const hostRes = await hostHandlers.globFiles({ pattern, subPath, signal });
       const files = Array.isArray(hostRes) ? hostRes : hostRes.files;
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, pattern, count: files.length, files }) };
     }
@@ -352,7 +352,7 @@ export async function dispatchExtendedProductionTool(params: {
     const maxResults = Math.max(1, Math.min(500, typeof input.maxResults === 'number' ? input.maxResults : 50));
 
     if (hostHandlers?.grepSearch) {
-      const hostRes = await hostHandlers.grepSearch({ query, isRegex, subPath, maxResults });
+      const hostRes = await hostHandlers.grepSearch({ query, isRegex, subPath, maxResults, signal });
       const matches = Array.isArray(hostRes) ? hostRes : hostRes.matches;
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, query, count: matches.length, matches }) };
     }
@@ -676,65 +676,15 @@ export async function dispatchExtendedProductionTool(params: {
     return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(result) };
   }
 
-  if (call.name === 'skill_view') {
-    const skillId = String(input.skillId ?? input.id ?? '').trim();
-    const skill = skillsRegistry.view(skillId);
-    if (!skill) {
-      return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, error: `Skill "${skillId}" not found.`, available: skillsRegistry.list().map((s) => s.id) }) };
-    }
-    return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, skill }) };
-  }
-
-  if (call.name === 'skill_manage') {
-    const action = String(input.action ?? 'list');
-    if (action === 'list') {
-      const skills = skillsRegistry.list();
-      return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, count: skills.length, skills }) };
-    }
-    if (action === 'create') {
-      const res = skillsRegistry.create({
-        id: typeof input.id === 'string' ? input.id : undefined,
-        name: String(input.name ?? input.id ?? 'Custom Skill'),
-        category: typeof input.category === 'string' ? (input.category as SkillCategory) : 'custom',
-        summary: String(input.summary ?? input.name ?? ''),
-        content: String(input.content ?? ''),
-      });
-      if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
-    }
-    if (action === 'patch') {
-      const res = skillsRegistry.patch(String(input.id ?? ''), {
-        ...(typeof input.name === 'string' ? { name: input.name } : {}),
-        ...(typeof input.category === 'string' ? { category: input.category as SkillCategory } : {}),
-        ...(typeof input.summary === 'string' ? { summary: input.summary } : {}),
-        ...(typeof input.content === 'string' ? { content: input.content } : {}),
-        ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
-        ...(typeof input.autoLoad === 'boolean' ? { autoLoad: input.autoLoad } : {}),
-      });
-      if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
-    }
-    if (action === 'toggle') {
-      const skillId = String(input.id ?? '').trim();
-      const existing = skillsRegistry.view(skillId);
-      const nextEnabled = typeof input.enabled === 'boolean' ? input.enabled : !(existing?.enabled ?? true);
-      const res = skillsRegistry.toggle(skillId, nextEnabled);
-      if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
-    }
-    if (action === 'delete') {
-      const res = skillsRegistry.delete(String(input.id ?? ''));
-      if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
-    }
-    return { toolStatus: 'failed', isError: true, content: `Unsupported skill_manage action "${action}".` };
+  if (call.name === 'skill_view' || call.name === 'skill_manage') {
+    return dispatchSkillTool({ call, skillsRegistry, hostHandlers });
   }
 
   if (call.name === 'web_fetch') {
     const url = String(input.url ?? '').trim();
     const maxChars = Math.max(500, Math.min(100_000, typeof input.maxChars === 'number' ? input.maxChars : 16_000));
     if (hostHandlers?.webFetch) {
-      const res = await hostHandlers.webFetch({ url, maxChars });
+      const res = await hostHandlers.webFetch({ url, maxChars, signal });
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
     }
     if (!isSafeIsomorphicPublicUrl(url)) {

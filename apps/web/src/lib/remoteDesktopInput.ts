@@ -4,10 +4,62 @@
  * Author: Tanner
  */
 
+import type { RunnerDesktopInputPayload } from './remoteDesktopClient';
+
 export type RunnerMouseButton = 'left' | 'right' | 'middle';
 export type VirtualMouseAction = 'left' | 'right' | 'double' | 'up' | 'down';
 export type TouchGestureMode = 'scroll' | 'direct' | 'trackpad';
 export type RemoteQualityPreset = 'smooth' | 'hd';
+
+const BARE_MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
+
+export function isBareModifierKey(key: string): boolean {
+  return BARE_MODIFIER_KEYS.has(key);
+}
+
+export interface CanvasKeyEventLike {
+  key: string;
+  code: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+  isComposing?: boolean;
+}
+
+export function buildCanvasKeyInputPayload(event: CanvasKeyEventLike): RunnerDesktopInputPayload | null {
+  if (!event.key || event.key === 'Unidentified' || event.isComposing || isBareModifierKey(event.key)) {
+    return null;
+  }
+  const isPrintable = event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey;
+  if (isPrintable) {
+    return { kind: 'text', text: event.key };
+  }
+  return {
+    kind: 'key',
+    key: event.key,
+    code: event.code,
+    state: 'press',
+    ctrl: event.ctrlKey,
+    alt: event.altKey,
+    shift: event.shiftKey,
+    meta: event.metaKey,
+  };
+}
+
+export function isImeComposingEnterEvent(
+  event: { key: string; isComposing?: boolean; keyCode?: number; timeStamp?: number },
+  composing: boolean,
+  lastCompositionEndTs: number | null,
+): boolean {
+  if (event.key !== 'Enter') return false;
+  if (event.isComposing || composing || event.keyCode === 229) return true;
+  return (
+    lastCompositionEndTs !== null &&
+    typeof event.timeStamp === 'number' &&
+    Math.abs(event.timeStamp - lastCompositionEndTs) < 50
+  );
+}
 
 export function mapDomButtonToRunner(domButton: number): RunnerMouseButton {
   if (domButton === 2) return 'right';
@@ -164,6 +216,143 @@ export function finishTouchGesture(
   ];
 }
 
+export const IDLE_BACKOFF_STEPS_MS = [340, 600, 1200, 2000] as const;
+
+export function computeIdleBackoffMs(idleStreak: number): number {
+  const idx = Math.max(0, Math.min(IDLE_BACKOFF_STEPS_MS.length - 1, Math.floor(idleStreak) - 1));
+  return IDLE_BACKOFF_STEPS_MS[idx]!;
+}
+
+export function pruneAndComputeHudFps(
+  timestamps: readonly number[],
+  now: number,
+  didDraw: boolean,
+  windowMs = 2000,
+): { timestamps: number[]; fps: number } {
+  const next = timestamps.filter((t) => now - t <= windowMs);
+  if (didDraw) next.push(now);
+  const fps = Math.round(next.length / (windowMs / 1000));
+  return { timestamps: next, fps };
+}
+
+export interface ContainRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface PendingTouchDispatch {
+  wheelDeltaX: number;
+  wheelDeltaY: number;
+  wheelClient: { clientX: number; clientY: number } | null;
+  moveNorm: { x: number; y: number } | null;
+}
+
+export function computeContainContentRect(
+  box: ContainRect,
+  contentWidth: number,
+  contentHeight: number,
+): ContainRect | null {
+  if (box.width <= 0 || box.height <= 0) return null;
+  if (contentWidth <= 0 || contentHeight <= 0) {
+    return { left: box.left, top: box.top, width: box.width, height: box.height };
+  }
+  const boxAspect = box.width / box.height;
+  const contentAspect = contentWidth / contentHeight;
+  if (contentAspect > boxAspect) {
+    const height = box.width / contentAspect;
+    return {
+      left: box.left,
+      top: box.top + (box.height - height) / 2,
+      width: box.width,
+      height,
+    };
+  }
+  const width = box.height * contentAspect;
+  return {
+    left: box.left + (box.width - width) / 2,
+    top: box.top,
+    width,
+    height: box.height,
+  };
+}
+
+export function mapClientToContainNorm(
+  clientX: number,
+  clientY: number,
+  box: ContainRect,
+  contentWidth: number,
+  contentHeight: number,
+): { x: number; y: number } | null {
+  const rect = computeContainContentRect(box, contentWidth, contentHeight);
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  return {
+    x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+    y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+  };
+}
+
+export function createPendingTouchDispatch(): PendingTouchDispatch {
+  return {
+    wheelDeltaX: 0,
+    wheelDeltaY: 0,
+    wheelClient: null,
+    moveNorm: null,
+  };
+}
+
+export function coalesceTouchActions(
+  pending: PendingTouchDispatch,
+  actions: TouchGestureAction[],
+): TouchGestureAction[] {
+  const passthrough: TouchGestureAction[] = [];
+  for (const act of actions) {
+    if (act.kind === 'scroll') {
+      pending.wheelDeltaX += act.deltaX;
+      pending.wheelDeltaY += act.deltaY;
+      pending.wheelClient = { clientX: act.clientX, clientY: act.clientY };
+    } else if (act.kind === 'mouse_norm' && act.phase === 'move') {
+      pending.moveNorm = { x: act.x, y: act.y };
+    } else {
+      passthrough.push(act);
+    }
+  }
+  return passthrough;
+}
+
+export function drainPendingTouchActions(
+  pending: PendingTouchDispatch,
+  fallbackClient: { clientX: number; clientY: number },
+): TouchGestureAction[] {
+  const actions: TouchGestureAction[] = [];
+  if (pending.wheelDeltaX !== 0 || pending.wheelDeltaY !== 0) {
+    const pt = pending.wheelClient ?? fallbackClient;
+    actions.push({
+      kind: 'scroll',
+      clientX: pt.clientX,
+      clientY: pt.clientY,
+      deltaX: pending.wheelDeltaX,
+      deltaY: pending.wheelDeltaY,
+    });
+  }
+  pending.wheelDeltaX = 0;
+  pending.wheelDeltaY = 0;
+  pending.wheelClient = null;
+
+  if (pending.moveNorm) {
+    actions.push({
+      kind: 'mouse_norm',
+      x: pending.moveNorm.x,
+      y: pending.moveNorm.y,
+      phase: 'move',
+      button: 'left',
+    });
+    pending.moveNorm = null;
+  }
+  return actions;
+}
+
 export function formatRunnerRemoteBadge(
   rttMs: number,
   hudFps: number,
@@ -173,6 +362,6 @@ export function formatRunnerRemoteBadge(
   const base = isEn ? 'Public · Runner Tunnel' : '公网 · 复用 Runner';
   const qual = quality === 'hd' ? (isEn ? 'HD' : '高清') : (isEn ? 'Smooth' : '流畅');
   const rttPart = rttMs > 0 ? ` · ${rttMs}ms` : '';
-  const fpsPart = hudFps > 0 ? ` · ${hudFps}fps` : '';
+  const fpsPart = rttMs > 0 || hudFps > 0 ? ` · ${Math.max(0, hudFps)}fps` : '';
   return `${base} · ${qual}${rttPart}${fpsPart}`;
 }

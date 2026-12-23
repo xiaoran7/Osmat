@@ -4,22 +4,29 @@
  * never re-renders the `AgentHubMainStage` transcript timeline or message cards.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ComponentProps, type MutableRefObject } from 'react';
 import { isCodexGoalCommand } from '../lib/agentSlashCommands';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { useSharedDraft } from '../state/useSharedDraft';
+import { readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
 import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
 
 type ComposerProps = ComponentProps<typeof AgentHubComposer>;
 
+export interface ComposerDraftHandoff {
+  flush: () => void;
+  markMigrated: () => void;
+}
+
 export interface AgentHubComposerDockProps {
   agentHub: AgentHubGlobalStore;
   session: RemoteSessionInfo;
   sessionScopeKey: string;
+  draftScope?: DraftScopeIdentity;
+  draftHandoffRef?: MutableRefObject<ComposerDraftHandoff | null>;
   stageVisible?: boolean;
   runnerLabel: string;
   contextUsage?: ComposerProps['contextUsage'];
@@ -44,6 +51,8 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   agentHub,
   session,
   sessionScopeKey,
+  draftScope,
+  draftHandoffRef,
   stageVisible,
   runnerLabel,
   contextUsage,
@@ -63,7 +72,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   syncDrafts,
   onDispatchPayload,
 }: AgentHubComposerDockProps) {
-  const [promptDraft, setPromptDraft] = useState<string>(() => readSessionDraft(sessionScopeKey));
+  const [promptDraft, setPromptDraft] = useState<string>(() => readScopedSessionDraft(session, draftScope));
   const draftRef = useRef(promptDraft);
   draftRef.current = promptDraft;
 
@@ -71,10 +80,30 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const [queueIndex, setQueueIndex] = useState(0);
   const selectedIndex = Math.max(0, Math.min(queueIndex, queued.length - 1));
   const bufferedPayload = queued[selectedIndex];
+  const starting = agentHub.startingTurn || (!cmdBusy && session.executionState === 'connecting' &&
+    agentHub.activeItems.at(-1)?.optimisticStatus === 'sent');
+  const turnTransition = agentHub.controlPhase === 'interrupting' ? 'stopping' : starting ? 'starting' : undefined;
 
-  const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft);
+  const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
-  useEffect(() => () => writeSessionDraft(sessionScopeKey, draftRef.current), [sessionScopeKey]);
+  const migratedRef = useRef(false);
+  useEffect(() => {
+    migratedRef.current = false;
+    if (!draftHandoffRef) return;
+    draftHandoffRef.current = {
+      flush: () => writeSessionDraft(sessionScopeKey, draftRef.current),
+      markMigrated: () => {
+        if (!readSessionDraft(sessionScopeKey)) {
+          migratedRef.current = true;
+          draftRef.current = '';
+        }
+      },
+    };
+    return () => { draftHandoffRef.current = null; };
+  }, [draftHandoffRef, sessionScopeKey]);
+  useEffect(() => () => {
+    if (!migratedRef.current) writeSessionDraft(sessionScopeKey, draftRef.current);
+  }, [sessionScopeKey]);
 
   const handleComposerSubmit = useCallback(
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
@@ -95,10 +124,11 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     [agentHub.queue, canDeliverNow, canSendGoalNow, canSteer, onDispatchPayload, sessionScopeKey, sharedDraft],
   );
 
-  const handleInterrupt = useCallback(
-    () => void agentHub.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次'),
-    [agentHub],
-  );
+  const handleInterrupt = useCallback(() => {
+    if (controlPending || session.executionState === 'releasing_control' || turnTransition === 'stopping') return;
+    if (!session.controlConnected && turnTransition !== 'starting') return;
+    void agentHub.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次');
+  }, [agentHub, controlPending, session.controlConnected, session.executionState, turnTransition]);
   const handleFlushQueuedNow = useCallback(() => {
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
   }, [agentHub.queue, bufferedPayload, canSteer, session.currentTurnId]);
@@ -126,6 +156,15 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
           </div>
         </div>
       )}
+      {!sharedDraft.conflict && syncDrafts && sharedDraft.status === 'unsupported' && (
+        <div className="ah-queued-banner" role="status" data-draft-capability="unsupported">
+          <span className="ah-queued-text">
+            {isEn
+              ? 'Gateway does not support shared drafts · Local only'
+              : '当前网关不支持草稿同步，草稿仅保存在本机'}
+          </span>
+        </div>
+      )}
       <AgentHubComposer
         session={session}
         stageVisible={stageVisible}
@@ -138,6 +177,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         isMobile={isMobile}
         isEn={isEn}
         isRemoteRunning={isRemoteRunning}
+        turnTransition={turnTransition}
         cmdBusy={cmdBusy}
         controlPending={controlPending}
         browserOnline={browserOnline}

@@ -61,6 +61,112 @@ export function isInsideHorizontalScroller(target: EventTarget | null): boolean 
   return false;
 }
 
+export function attachMobileEdgeSwipeListeners(
+  getStore: () => OsmatProductStore,
+  win: Pick<Window, 'innerWidth' | 'addEventListener' | 'removeEventListener'> = window,
+): () => void {
+  const disambiguator = new GestureDisambiguator({ slopPx: 12, biasRatio: 1.4 });
+  const velocity = new VelocityTracker(100);
+  let startX = 0;
+  let tracking = false;
+
+  const resetGesture = () => {
+    tracking = false;
+    disambiguator.reset();
+    velocity.reset();
+  };
+
+  const onTouchStart = (e: TouchEvent) => {
+    if (e.touches.length !== 1) {
+      resetGesture();
+      return;
+    }
+    const s = getStore();
+    if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) {
+      resetGesture();
+      return;
+    }
+    if (!s.drawerOpen && isInsideHorizontalScroller(e.target)) {
+      resetGesture();
+      return;
+    }
+    const t = e.touches[0]!;
+    startX = t.clientX;
+    const nearLeftEdge = startX <= 30;
+    const nearRightEdge = startX >= win.innerWidth - 30;
+    tracking = s.drawerOpen || s.rightSidebarOpen || nearLeftEdge || nearRightEdge;
+    if (tracking) {
+      disambiguator.begin(t.clientX, t.clientY);
+      velocity.reset(t.clientX, e.timeStamp);
+    }
+  };
+
+  const onTouchMove = (e: TouchEvent) => {
+    if (!tracking || e.touches.length !== 1) return;
+    const t = e.touches[0]!;
+    const sample = disambiguator.move(t.clientX, t.clientY);
+    if (sample.axis === 'vertical') {
+      // Vertical scroll won disambiguation: drop horizontal swipe immediately
+      resetGesture();
+      return;
+    }
+    velocity.add(t.clientX, e.timeStamp);
+  };
+
+  const onTouchEnd = (e: TouchEvent) => {
+    if (!tracking || e.changedTouches.length === 0) {
+      resetGesture();
+      return;
+    }
+    const t = e.changedTouches[0]!;
+    const sample = disambiguator.move(t.clientX, t.clientY);
+    const vx = velocity.velocity(e.timeStamp);
+    const axis = sample.axis;
+    const dx = sample.dx;
+    resetGesture();
+
+    if (axis !== 'horizontal') return;
+    const fastFling = Math.abs(vx) >= 0.42 && Math.abs(dx) >= 28;
+    if (Math.abs(dx) < 52 && !fastFling) return;
+
+    const s = getStore();
+    if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) return;
+    if (dx > 0) {
+      if (s.rightSidebarOpen) {
+        s.setRightSidebarOpen(false);
+        triggerTactileFeedback('light');
+      } else if (!s.drawerOpen && startX <= 30) {
+        s.setDrawerOpen(true);
+        triggerTactileFeedback('light');
+      }
+    } else {
+      if (s.drawerOpen) {
+        s.setDrawerOpen(false);
+        triggerTactileFeedback('light');
+      } else if (!s.rightSidebarOpen && startX >= win.innerWidth - 30) {
+        s.openContextSidebar('overview');
+        triggerTactileFeedback('light');
+      }
+    }
+  };
+
+  const onTouchCancel = () => {
+    disambiguator.cancel();
+    resetGesture();
+  };
+
+  win.addEventListener('touchstart', onTouchStart, { passive: true });
+  win.addEventListener('touchmove', onTouchMove, { passive: true });
+  win.addEventListener('touchend', onTouchEnd, { passive: true });
+  win.addEventListener('touchcancel', onTouchCancel, { passive: true });
+  return () => {
+    win.removeEventListener('touchstart', onTouchStart);
+    win.removeEventListener('touchmove', onTouchMove);
+    win.removeEventListener('touchend', onTouchEnd);
+    win.removeEventListener('touchcancel', onTouchCancel);
+  };
+}
+
 export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile: boolean, backStage?: () => boolean): void {
   const stageBack = useRef(backStage);
   stageBack.current = backStage;
@@ -124,102 +230,6 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
   // 3. Disambiguated, velocity-aware edge-swipe drawers with `touchcancel` safety
   useEffect(() => {
     if (!isMobile) return;
-    const disambiguator = new GestureDisambiguator({ slopPx: 12, biasRatio: 1.4 });
-    const velocity = new VelocityTracker(100);
-    let startX = 0;
-    let tracking = false;
-
-    const resetGesture = () => {
-      tracking = false;
-      disambiguator.reset();
-      velocity.reset();
-    };
-
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1) {
-        resetGesture();
-        return;
-      }
-      const s = storeRef.current;
-      if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) {
-        resetGesture();
-        return;
-      }
-      if (!s.drawerOpen && isInsideHorizontalScroller(e.target)) {
-        resetGesture();
-        return;
-      }
-      const t = e.touches[0]!;
-      startX = t.clientX;
-      const nearLeftEdge = startX <= 30;
-      const nearRightEdge = startX >= window.innerWidth - 30;
-      tracking = (!s.rightSidebarOpen && (nearLeftEdge || nearRightEdge)) || s.drawerOpen;
-      if (tracking) {
-        disambiguator.begin(t.clientX, t.clientY);
-        velocity.reset(t.clientX, e.timeStamp);
-      }
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (!tracking || e.touches.length !== 1) return;
-      const t = e.touches[0]!;
-      const sample = disambiguator.move(t.clientX, t.clientY);
-      if (sample.axis === 'vertical') {
-        // Vertical scroll won disambiguation: drop horizontal swipe immediately
-        resetGesture();
-        return;
-      }
-      velocity.add(t.clientX, e.timeStamp);
-    };
-
-    const onTouchEnd = (e: TouchEvent) => {
-      if (!tracking || e.changedTouches.length === 0) {
-        resetGesture();
-        return;
-      }
-      const t = e.changedTouches[0]!;
-      const sample = disambiguator.move(t.clientX, t.clientY);
-      const vx = velocity.velocity(e.timeStamp);
-      const axis = sample.axis;
-      const dx = sample.dx;
-      resetGesture();
-
-      if (axis !== 'horizontal') return;
-      const fastFling = Math.abs(vx) >= 0.42 && Math.abs(dx) >= 28;
-      if (Math.abs(dx) < 52 && !fastFling) return;
-
-      const s = storeRef.current;
-      if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) return;
-      if (dx > 0) {
-        if (!s.drawerOpen && !s.rightSidebarOpen && startX <= 30) {
-          s.setDrawerOpen(true);
-          triggerTactileFeedback('light');
-        }
-      } else {
-        if (s.drawerOpen) {
-          s.setDrawerOpen(false);
-          triggerTactileFeedback('light');
-        } else if (!s.rightSidebarOpen && startX >= window.innerWidth - 30) {
-          s.openContextSidebar('overview');
-          triggerTactileFeedback('light');
-        }
-      }
-    };
-
-    const onTouchCancel = () => {
-      disambiguator.cancel();
-      resetGesture();
-    };
-
-    window.addEventListener('touchstart', onTouchStart, { passive: true });
-    window.addEventListener('touchmove', onTouchMove, { passive: true });
-    window.addEventListener('touchend', onTouchEnd, { passive: true });
-    window.addEventListener('touchcancel', onTouchCancel, { passive: true });
-    return () => {
-      window.removeEventListener('touchstart', onTouchStart);
-      window.removeEventListener('touchmove', onTouchMove);
-      window.removeEventListener('touchend', onTouchEnd);
-      window.removeEventListener('touchcancel', onTouchCancel);
-    };
+    return attachMobileEdgeSwipeListeners(() => storeRef.current);
   }, [isMobile]);
 }

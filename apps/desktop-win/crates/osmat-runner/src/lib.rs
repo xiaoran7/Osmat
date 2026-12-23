@@ -7,6 +7,7 @@ pub mod control_cli;
 pub mod discovery;
 pub mod process_probe;
 pub mod remote_control;
+pub mod watchdog;
 
 pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
@@ -27,12 +28,16 @@ pub use osmat_win_driver::{
 };
 pub use process_probe::{
     backup_and_disable_legacy_startup_files, classify_runner_executable,
-    default_windows_startup_dir, list_running_runner_processes, probe_local_runner_live,
-    probe_runner_http_api_status, scan_legacy_autostart_entries_in,
+    default_windows_startup_dir, format_port_conflict_message, list_running_runner_processes,
+    probe_local_runner_live, probe_runner_http_api_status, scan_legacy_autostart_entries_in,
     terminate_verified_legacy_runner, DetectedRunnerProcess, LocalRunnerLiveProbe,
     RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
+pub use watchdog::{
+    format_cooldown_last_error, sleep_interruptible, RunnerWatchdogState, WatchdogRestartDecision,
+    COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS,
+};
 
 use serde::Serialize;
 
@@ -113,7 +118,7 @@ mod tests {
         );
 
         fs::write(legacy_dir.join("identity.json"), r#"{"device_id":"dev-123"}"#).unwrap();
-        fs::write(legacy_dir.join("device.json"), r#"{"device_name":"Demo-PC"}"#).unwrap();
+        fs::write(legacy_dir.join("device.json"), r#"{"device_name":"Tanner-PC"}"#).unwrap();
         fs::write(
             legacy_dir.join("binding.json"),
             r#"{"gateway":"https://hub.example.test","preferred_gateways":["https://tailnet.example.test:3443"]}"#,
@@ -146,7 +151,7 @@ mod tests {
         // Transitional upstream runner updates ~/.agenthub/device.json with a newer mtime:
         let legacy_dev = legacy_dir.join("device.json");
         let newer_time = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        fs::write(&legacy_dev, r#"{"device_name":"Demo-PC-Renamed"}"#).unwrap();
+        fs::write(&legacy_dev, r#"{"device_name":"Tanner-PC-Renamed"}"#).unwrap();
         fs::File::options()
             .write(true)
             .open(&legacy_dev)
@@ -155,7 +160,7 @@ mod tests {
             .unwrap();
 
         let drifted = inspect_runner_meta(&osmat_dir, &legacy_dir);
-        assert_eq!(drifted.device_name.as_deref(), Some("Demo-PC-Renamed"));
+        assert_eq!(drifted.device_name.as_deref(), Some("Tanner-PC-Renamed"));
         assert!(drifted.legacy_migration_available);
 
         let (refreshed, kept) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
@@ -163,7 +168,7 @@ mod tests {
         assert_eq!(kept.len(), 2);
 
         let synced = inspect_runner_meta(&osmat_dir, &legacy_dir);
-        assert_eq!(synced.device_name.as_deref(), Some("Demo-PC-Renamed"));
+        assert_eq!(synced.device_name.as_deref(), Some("Tanner-PC-Renamed"));
         assert!(!synced.legacy_migration_available);
 
         let _ = fs::remove_dir_all(&base);
@@ -174,7 +179,7 @@ mod tests {
         let base = env::temp_dir().join(format!("osmat-runner-spec-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let osmat_dir = base.join(".Osmat").join("runner");
-        let clean_ws = base.join("Example-App");
+        let clean_ws = base.join("Agent-Nexus");
         let tmp_ws = base.join(".tmpFakeWorkspace");
         let startup_dir = base.join("Startup");
         let backup_dir = osmat_dir.join("legacy-startup-backup");
@@ -185,15 +190,18 @@ mod tests {
         fs::write(osmat_dir.join("identity.json"), r#"{"device_id":"dev-unified-1"}"#).unwrap();
         fs::write(
             startup_dir.join("AgentHub Runner.vbs"),
-            r#"sh.Run """C:\Users\demo\Desktop\agenthub-runner.exe"" web --port 4200", 0, False"#,
+            r#"sh.Run """C:\Users\tanner\Desktop\agenthub-runner.exe"" web --port 4200", 0, False"#,
         )
         .unwrap();
 
         let bin = osmat_dir.join("osmat-runner.exe");
-        let real_ws = env::current_dir().unwrap();
+        let real_ws = env::current_dir()
+            .ok()
+            .filter(|p| !is_ephemeral_workspace_path(p))
+            .unwrap_or_else(default_user_home_dir);
         assert!(!is_ephemeral_workspace_path(&real_ws));
         assert!(is_ephemeral_workspace_path(&tmp_ws));
-        assert!(is_ephemeral_workspace_path(Path::new("C:\\Users\\demo\\AppData\\Local\\Temp\\foo")));
+        assert!(is_ephemeral_workspace_path(Path::new("C:\\Users\\tanner\\AppData\\Local\\Temp\\foo")));
         let spec = build_unified_runner_launch_spec(&bin, &osmat_dir, 4200, &[tmp_ws.clone(), real_ws.clone()]);
         assert_eq!(spec.args[0], "--identity");
         assert!(spec.args[1].ends_with("identity.json"));
@@ -204,7 +212,7 @@ mod tests {
         assert_eq!(spec.workspaces, vec![real_ws]);
 
         assert_eq!(classify_runner_executable(Path::new("C:\\Osmat\\runner\\osmat-runner.exe")), "osmat-runner");
-        assert_eq!(classify_runner_executable(Path::new("C:\\Users\\demo\\Desktop\\agenthub-runner.exe")), "legacy-agenthub-runner");
+        assert_eq!(classify_runner_executable(Path::new("C:\\Users\\tanner\\Desktop\\agenthub-runner.exe")), "legacy-agenthub-runner");
         assert_eq!(classify_runner_executable(Path::new("C:\\Osmat\\osmat-runner-native.exe")), "diagnostic-cli");
 
         let found_startup = scan_legacy_autostart_entries_in(Some(&startup_dir));
@@ -263,12 +271,86 @@ mod tests {
         let snap = collect_system_snapshot();
         assert!(snap.ok);
         assert!(!snap.hostname.is_empty());
-        assert!(snap.memory.total_bytes > 0);
+        assert!(snap.memory.total_bytes.is_some_and(|v| v > 0));
 
         let rc = collect_remote_control_status();
         assert!(rc.ok);
         assert!(!rc.hostname.is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_non_runner_http_responses_and_marks_port_occupied_by_other() {
+        let serve_once = |raw_resp: &'static str| -> RunnerHttpStatusProbe {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(raw_resp.as_bytes());
+                }
+            });
+            let probe = probe_runner_http_api_status(port, None, 500);
+            let _ = srv.join();
+            probe
+        };
+
+        let html_200 = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\n\r\n<html>decoy</html>",
+        );
+        assert!(!html_200.reachable);
+        assert!(html_200.port_occupied_by_other);
+
+        let non_runner_json = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"service\":\"other-app\"}",
+        );
+        assert!(!non_runner_json.reachable);
+        assert!(non_runner_json.port_occupied_by_other);
+
+        // Generic {"ok":true} health check must NOT pass as a runner
+        let generic_ok_json = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        );
+        assert!(!generic_ok_json.reachable);
+        assert!(generic_ok_json.port_occupied_by_other);
+
+        let html_401 = serve_once(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: 21\r\n\r\n<h1>Unauthorized</h1>",
+        );
+        assert!(!html_401.reachable);
+        assert!(html_401.port_occupied_by_other);
+
+        let not_found_404 = serve_once(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nNot Found",
+        );
+        assert!(!not_found_404.reachable);
+        assert!(not_found_404.port_occupied_by_other);
+
+        let err_500 = serve_once(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nerror",
+        );
+        assert!(!err_500.reachable);
+        assert!(err_500.port_occupied_by_other);
+
+        let runner_401 = serve_once(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"unauthorized\"}",
+        );
+        assert!(runner_401.reachable);
+        assert!(!runner_401.port_occupied_by_other);
+
+        let runner_403 = serve_once(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"csrf_required\"}",
+        );
+        assert!(runner_403.reachable);
+        assert!(!runner_403.port_occupied_by_other);
+
+        let runner_200 = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\n\r\n{\"type\":\"status\",\"result\":{\"host_generation\":\"gen-1\"}}",
+        );
+        assert!(runner_200.reachable);
+        assert!(!runner_200.port_occupied_by_other);
+        assert_eq!(runner_200.host_generation.as_deref(), Some("gen-1"));
     }
 }

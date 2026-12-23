@@ -3,7 +3,7 @@
  * Extracted from `useProductStore.ts` / `productRunActions.ts` to keep every file clean and <= 800 lines.
  * Author: Tanner
  */
-import type { SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
+import type { PersistentChatSession, SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
 
 export interface QueuedFollowUpItem {
   paused?: boolean;
@@ -42,7 +42,7 @@ export function getSessionActiveBranchEntries(
   entries: ReadonlyArray<SessionTreeEntry>,
   activeLeafId?: string | null,
 ): SessionTreeEntry[] {
-  if (entries.length === 0) return [];
+  if (entries.length === 0 || activeLeafId === null) return [];
   const hasAnyParentLink = entries.some((e) => e.parentId !== null && e.parentId !== undefined && e.parentId !== '');
   if (!hasAnyParentLink && !activeLeafId) {
     return [...entries];
@@ -122,10 +122,41 @@ export function buildSiblingBranchIndex(
   return index;
 }
 
-/**
- * Merges a freshly fetched server session with any newer live-streaming local entries
- * so `selectSession` never wipes in-flight streaming entries.
- */
+function activeLeaf(session: PersistentChatSession): string | null {
+  const { entries, activeLeafId } = session;
+  if (activeLeafId === null) return null;
+  if (activeLeafId && entries.some(e => e.id === activeLeafId)) return activeLeafId;
+  return entries.at(-1)?.id ?? null;
+}
+
+export function appendLiveEntry(session: PersistentChatSession, entry: SessionTreeEntry): PersistentChatSession {
+  if (session.entries.some(e => e.id === entry.id)) return session;
+  const fallback = entry.kind === 'tool_result' ? entry.toolCallId ?? null : null;
+  const parentId = entry.kind === 'user' ? entry.parentId : entry.parentId ?? activeLeaf(session) ?? fallback;
+  const linked = parentId === entry.parentId ? entry : { ...entry, parentId };
+  return { ...session, activeLeafId: entry.id, entries: [...session.entries, linked], updatedAt: entry.timestamp };
+}
+
+// Only advance the server leaf along the current run. Cached siblings are not live output.
+export function mergeStreamingSessionHistory(
+  fresh: PersistentChatSession, existing: PersistentChatSession, liveEntries: readonly SessionTreeEntry[],
+): PersistentChatSession {
+  if (!fresh.entries.length) return { ...fresh, entries: existing.entries, activeLeafId: existing.activeLeafId };
+  const liveIds = new Set(liveEntries.map(entry => entry.id));
+  const first = liveEntries[0];
+  const entries = mergeSessionEntriesPreservingLive(fresh.entries, existing.entries);
+  let leaf = activeLeaf(fresh);
+  for (let i = fresh.entries.length; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (!liveIds.has(entry.id)) continue;
+    const missingCall = entry.id === first?.id && entry.kind === 'tool_result' && entry.parentId === entry.toolCallId &&
+      !entries.some(e => e.id === entry.toolCallId);
+    if (entry.kind !== 'user' && (!entry.parentId || missingCall)) entries[i] = { ...entry, parentId: leaf };
+    if (entries[i]!.parentId === leaf) leaf = entry.id;
+  }
+  return { ...fresh, entries, activeLeafId: leaf };
+}
+
 export function mergeSessionEntriesPreservingLive(
   freshEntries: readonly SessionTreeEntry[],
   existingEntries: readonly SessionTreeEntry[],
