@@ -12,6 +12,7 @@ import { acceptedTurnPrompt, commandPrompt, commandsForTranscript, interruptedTu
 export { sameTranscriptImages } from './remoteFollowUps';
 import { codexDisplayItem, isCodexInterruptContext } from './codexTranscript';
 import { collectTurnRetries, transientFailure, type TurnRetries, type TurnRetry } from './remoteTurnRetry';
+import { parseDiscoverySubagents, parseParentProviderSessionId } from './agenthubSubagentTree';
 import {
   conversationItems,
   extractEventTurnId,
@@ -168,8 +169,14 @@ export interface RemoteRunnerInfo {
 }
 
 export interface RemoteSubagentInfo {
+  id?: string;
   providerSessionId: string;
   title?: string;
+  description?: string;
+  kind?: string;
+  parent?: string;
+  depth?: number;
+  executionState?: string;
   model?: string;
   totalTokens?: number;
   lastActivityAtMs?: number;
@@ -177,6 +184,7 @@ export interface RemoteSubagentInfo {
 
 export interface RemoteDiscoveryCandidate {
   providerSessionId: string;
+  parentProviderSessionId?: string;
   workspacePath: string;
   title: string;
   provider: string;
@@ -205,6 +213,7 @@ export interface RemoteSessionInfo {
   hostGeneration: string;
   online: boolean;
   providerSessionId?: string;
+  parentProviderSessionId?: string;
   currentTurnId?: string | null;
   bindingStateAtMs?: number;
   model?: string;
@@ -514,21 +523,16 @@ export function parseRunnerHelloData(hello: Record<string, unknown> | null): {
     candidates: rawCandidates
       .filter((c) => typeof c.provider_session_id === 'string')
       .map((c) => {
-        const rawSubs = Array.isArray(c.subagents) ? (c.subagents as Array<Record<string, unknown>>) : [];
-        const subagents: RemoteSubagentInfo[] = rawSubs
-          .filter((sub) => typeof sub.provider_session_id === 'string')
-          .map((sub) => ({
-            providerSessionId: String(sub.provider_session_id),
-            title: typeof sub.title === 'string' ? sub.title : undefined,
-            model: typeof sub.model === 'string' ? sub.model : undefined,
-            totalTokens: typeof sub.total_tokens === 'number' ? sub.total_tokens : undefined,
-            lastActivityAtMs: typeof sub.last_activity_at_ms === 'number' ? sub.last_activity_at_ms : undefined,
-          }));
+        const providerSessionId = String(c.provider_session_id);
+        const provider = String(c.provider ?? 'codex');
+        const subagents = parseDiscoverySubagents(c.subagents, providerSessionId, provider);
+        const parentProviderSessionId = parseParentProviderSessionId(c);
         return {
-          providerSessionId: String(c.provider_session_id),
+          providerSessionId,
+          ...(parentProviderSessionId ? { parentProviderSessionId } : {}),
           workspacePath: String(c.workspace_path ?? ''),
           title: String(c.title || c.provider_session_id),
-          provider: String(c.provider ?? 'codex'),
+          provider,
           model: typeof c.model === 'string' ? c.model : undefined,
           totalTokens: typeof c.total_tokens === 'number' ? c.total_tokens : undefined,
           contextUsed: typeof c.context_used_tokens === 'number' ? c.context_used_tokens : undefined,

@@ -5,6 +5,7 @@ import type { useRemotePromptQueue } from './useRemotePromptQueue';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import { sameEventValue } from './agentHubEventCompare';
 import { sameTranscriptImages } from '../lib/agenthubRemoteFold';
+import { subagentsEqual } from '../lib/agenthubSubagentTree';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, shouldRejectRegressiveBackgroundSnapshot,
@@ -154,7 +155,8 @@ function candidatesEqual(
       ca.resumable !== cb.resumable ||
       ca.desktopActive !== cb.desktopActive ||
       ca.archived !== cb.archived ||
-      (ca.subagents?.length ?? 0) !== (cb.subagents?.length ?? 0)
+      ca.parentProviderSessionId !== cb.parentProviderSessionId ||
+      !subagentsEqual(ca.subagents, cb.subagents)
     ) {
       return false;
     }
@@ -334,7 +336,8 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
     a.lastActivityAtMs === b.lastActivityAtMs &&
     a.hasExplicitTitle === b.hasExplicitTitle &&
     a.desktopActive === b.desktopActive &&
-    (a.subagents?.length ?? 0) === (b.subagents?.length ?? 0)
+    a.parentProviderSessionId === b.parentProviderSessionId &&
+    subagentsEqual(a.subagents, b.subagents)
   );
 }
 
