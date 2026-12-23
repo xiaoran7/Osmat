@@ -62,11 +62,17 @@ function authHeaderSignature(headers?: HeadersInit): string {
   return `${h.get('authorization') ?? ''}\0${h.get('x-osmat-token') ?? ''}`;
 }
 
-export function createGuardedStreamFetch(baseFetch: typeof fetch = (...args) => globalThis.fetch(...args)): typeof fetch {
+export type GuardedStreamFetch = typeof fetch & {
+  resetAuthBlock: () => void;
+};
+
+export function createGuardedStreamFetch(
+  baseFetch: typeof fetch = (...args) => globalThis.fetch(...args),
+): GuardedStreamFetch {
   let blockedAuthSig: string | null = null;
   let lastAttemptAt = 0;
 
-  return async (input, init) => {
+  const guardedFetch = (async (input, init) => {
     const sig = authHeaderSignature(init?.headers);
     if (blockedAuthSig !== null && blockedAuthSig === sig) {
       const outcome = await waitForAuthChangeOrAbort(init?.signal);
@@ -111,5 +117,12 @@ export function createGuardedStreamFetch(baseFetch: typeof fetch = (...args) => 
     } finally {
       clearTimeout(connectTimer);
     }
+  }) as GuardedStreamFetch;
+
+  guardedFetch.resetAuthBlock = () => {
+    blockedAuthSig = null;
+    lastAttemptAt = 0;
   };
+
+  return guardedFetch;
 }

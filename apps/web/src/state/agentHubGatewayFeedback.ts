@@ -130,6 +130,7 @@ export interface GatewaySnapshotFeedbackInput {
 export interface GatewaySnapshotFeedbackResult {
   pending: boolean;
   offline: boolean;
+  authError: boolean;
   nextBackoffAttempt: number;
   nextError: string | null;
   nextGlobalCursor: number;
@@ -147,6 +148,7 @@ export function resolveGatewaySnapshotFeedback(
     return {
       pending: true,
       offline: false,
+      authError: false,
       nextBackoffAttempt: currentBackoffAttempt,
       nextError: null,
       nextGlobalCursor: currentGlobalCursor,
@@ -158,6 +160,7 @@ export function resolveGatewaySnapshotFeedback(
     return {
       pending: false,
       offline: true,
+      authError: isGatewayAuthError(gateway),
       nextBackoffAttempt: currentBackoffAttempt + 1,
       nextError: formatGatewayFeedbackMessage(gateway, error),
       nextGlobalCursor: currentGlobalCursor,
@@ -169,6 +172,7 @@ export function resolveGatewaySnapshotFeedback(
     return {
       pending: false,
       offline: false,
+      authError: false,
       nextBackoffAttempt: 0,
       nextError: '',
       nextGlobalCursor: currentGlobalCursor,
@@ -179,10 +183,21 @@ export function resolveGatewaySnapshotFeedback(
   return {
     pending: false,
     offline: false,
+    authError: false,
     nextBackoffAttempt: 0,
     nextError: '',
     nextGlobalCursor: incomingCursor,
     nextSnapshotCursor: incomingCursor,
     cacheCursor: incomingCursor,
+  };
+}
+
+export function subscribeHubTokenReady(onReady: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {};
+  }
+  window.addEventListener('osmat:hub-token-ready', onReady);
+  return () => {
+    window.removeEventListener('osmat:hub-token-ready', onReady);
   };
 }

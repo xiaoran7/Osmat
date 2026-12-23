@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 会话遇 HTTP 401/403 鉴权失效后 `useAgentHubStore` 仍持续后台轮询 `/v3/remote/sessions` 与定时 `preloader.resync()` 的问题，收到 `osmat:hub-token-ready` 或手动刷新后立即恢复同步（429/5xx 保持原有退避重试）；同时修复同源 Cookie 鉴权模式下重新登录触发 `osmat:hub-token-ready` 时 `remoteStreamGuard` 未先清空 `blockedAuthSig` 导致 SSE 重连卡顿 45 秒的问题。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
