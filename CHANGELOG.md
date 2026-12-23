@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远程桌面单窗口生命周期加固：在 `RunnerDesktopRpcResult` 中保留原始 `errorCode` 并为 `focusRunnerDesktopWindow` 透传 `AbortSignal`；单窗口抓帧遇 `window_not_found` 时即时释放按住输入、回退整屏抓取、刷新窗口列表并提示非致命 Toast，避免 6 次退避后断连；为窗口切换与窗口列表刷新补齐单调序号、请求中止及卸载守卫，切换前统一释放拖拽并取消待发输入。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
