@@ -737,17 +737,18 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           answer,
         });
         if (epoch !== activeConnectionEpochRef.current) return false;
-        if (res.ok || res.errorCode === 'question_unconfirmed' || res.errorCode === 'command_outcome_unknown') {
+        const staleRace = !res.ok && res.errorCode === 'question_not_pending';
+        if (res.ok || staleRace || res.errorCode === 'question_unconfirmed' || res.errorCode === 'command_outcome_unknown') {
           timersRef.current.schedule(`question:${rid}`, () => {
             void refreshSnapshot({ silent: true, forceHello: true });
             void refreshActiveHistory(false, { background: true });
           }, 500);
         }
-        if (res.ok) {
+        if (res.ok || staleRace) {
           succeeded = true;
-          triggerTactileFeedback('confirm');
+          triggerTactileFeedback(staleRace ? 'light' : 'confirm');
           setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
-          onToastRef.current('已回复远端提问');
+          onToastRef.current(staleRace ? '该提问已在其他端处理或已失效' : '已回复远端提问');
           return true;
         }
         triggerTactileFeedback('reject');

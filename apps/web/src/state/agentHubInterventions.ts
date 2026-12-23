@@ -430,10 +430,12 @@ export function mergeGlobalPendingQuestions(
   if (activeTarget) {
     for (const q of activePendingQuestions) {
       if (q.hubSessionId !== activeTarget.hubSessionId) continue;
-      const session = sessions.find(item => item.runnerId === activeTarget.runnerId && item.hubSessionId === q.hubSessionId);
-      if (isStaleIntervention(session, q.turnId, q.hostGeneration)) continue;
       const key = questionKey(activeTarget.runnerId, q);
-      if (!merged.has(key)) merged.set(key, { ...q, runnerId: activeTarget.runnerId });
+      const live = merged.get(key);
+      if (live && live.runnerId === activeTarget.runnerId && live.hubSessionId === q.hubSessionId &&
+          live.turnId === q.turnId && live.hostGeneration === q.hostGeneration) {
+        merged.set(key, { ...q, ...live });
+      }
     }
     for (const { command, receipt } of commands) {
       const action = command.command;
