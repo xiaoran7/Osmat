@@ -511,7 +511,20 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
                   id: 'raw-count',
                   provider: 'openai',
                   label: 'Raw Count Card',
-                  windows: [{ label: 'Daily', used: 100, limit: 500, resets_at: '2026-12-23T00:00:00Z' }],
+                  windows: [
+                    { label: 'Daily', used: 100, limit: 500, resets_at: '2026-12-23T00:00:00Z' },
+                    { label: 'Explicit Amount', used: 100, amount: 100, limit: 500 },
+                  ],
+                },
+                {
+                  id: '',
+                  key: 'card-key-2',
+                  provider: '',
+                  kind: 'subscription',
+                  label: '',
+                  name: 'Card Fallback Name',
+                  used_pct: 80,
+                  windows: [{ used: 20 }],
                 },
               ],
             },
@@ -537,6 +550,15 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
       expect(dash?.quotas?.ok).toBe(false);
       expect(dash?.quotas?.cards[0]?.windows[0]?.usedPct).toBe(20);
       expect(dash?.quotas?.cards[0]?.windows[0]?.remainingPct).toBe(80);
+      expect(dash?.quotas?.cards[0]?.windows[1]?.usedPct).toBe(20);
+      expect(dash?.quotas?.cards[0]?.windows[1]?.remainingPct).toBe(80);
+      expect(dash?.quotas?.cards[1]).toMatchObject({
+        id: 'card-key-2',
+        provider: 'subscription',
+        label: 'Card Fallback Name',
+        usedPct: 80,
+        remainingPct: 20,
+      });
       expect(dash?.usage?.ok).toBe(false);
       expect(dash?.usage?.totalTokens).toBe(1200);
       expect(dash?.degradedEndpoints).toEqual(['quotas', 'usage', 'trace']);

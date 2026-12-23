@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/plugins` Magpie 归一化与云端客户端缺陷，并在 `@osmat/web` 复用共享 `normalizeQuotaWindow`：修正同时含 `amount` 与 `limit` 时的配额比例计算、卡片级 `used_pct` 对应 `remainingPct` 优先级与空字符串回退链、多行 MCP SSE `data:` 分块拼接与 `expectedId` 校验、部分接口降级时将 `accounts`/`concurrency`/`trace` 纳入 `fetchDashboardSnapshot` 可达性判定，以及结构化 `getStatusline` JSON 不再泄漏原始 JSON 字符串。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
