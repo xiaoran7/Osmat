@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 欢迎页远端发起清理与未知回执重试围栏修复
+
+- 欢迎页远端发起草稿清理与导航解耦：`LaunchWorkspaceOptions` 新增 `onPromptDispatched` 回调，将 `submitRemoteWorkspaceLaunch` 的草稿、引用与图片清理抽离为单次幂等 helper 并在派发 `send_prompt` 或原子 `connect` 成功后触发（`onOpen` 仅负责会话跳转），修复 `connect` 期间切换会话导致欢迎页输入残留且保持 `connect` 失败时输入不丢失。
+- 未知回执重试代次与目标围栏：`executeUnknownOutcomeRetry` 新增 `isConnectionCurrent` 与 `canRefreshActiveHistory` 围栏回调，并在 `retryOptimisticPrompt` 中校验 `activeConnectionEpochRef`、`navigationEpochRef` 与 `activeTargetRef`，防止重试期间切换会话误刷目标会话历史或在连接重置后写入过期状态。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

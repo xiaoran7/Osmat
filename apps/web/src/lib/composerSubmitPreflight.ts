@@ -426,6 +426,7 @@ export function submitRemoteWorkspaceLaunch(params: {
   composerText: string;
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
+  draftScopeKeyRef?: MutableRefObject<string>;
   attachedImages: ReadonlyArray<ComposerImageAttachment>;
   remoteModelId: string;
   effectiveRemoteEffort: string;
@@ -437,7 +438,7 @@ export function submitRemoteWorkspaceLaunch(params: {
 }): void {
   const {
     activeRemoteLaunch, activeRemoteAgentId, agentHub, desktop, isPlatformGateway = false, isEn, store, composerText,
-    composerTextRef, draftScopeKey, attachedImages, remoteModelId, effectiveRemoteEffort,
+    composerTextRef, draftScopeKey, draftScopeKeyRef, attachedImages, remoteModelId, effectiveRemoteEffort,
     remotePermissionMode, launchingRemoteRef, setLaunchingRemote, setOpenMenu, onOpenRemoteSession,
   } = params;
   if (launchingRemoteRef.current) return;
@@ -481,6 +482,23 @@ export function submitRemoteWorkspaceLaunch(params: {
   }
   const submittedDraft = composerTextRef.current;
   const submittedScopeKey = draftScopeKey;
+  let cleared = false;
+  const clearSubmittedInputs = () => {
+    if (cleared) return;
+    cleared = true;
+    const currentScopeKey = draftScopeKeyRef?.current ?? submittedScopeKey;
+    if (currentScopeKey === submittedScopeKey) {
+      if (shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
+        composerTextRef.current = '';
+        writeSessionDraft(submittedScopeKey, '');
+        store.setComposerText('');
+      }
+    } else if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
+      writeSessionDraft(submittedScopeKey, '');
+    }
+    if (store.quotes.length > 0) store.clearQuotes();
+    for (const image of attachedImages) store.removeImageAttachment?.(image.id);
+  };
   launchingRemoteRef.current = true;
   setLaunchingRemote(true);
   void Promise.resolve()
@@ -488,15 +506,9 @@ export function submitRemoteWorkspaceLaunch(params: {
       agentHub.launchWorkspaceSession(runner, activeRemoteLaunch.workspacePath, activeRemoteLaunch.label, {
         agentType: activeRemoteAgentId,
         onOpen: (runnerId, hubId) => {
-          if (shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
-            composerTextRef.current = '';
-            writeSessionDraft(submittedScopeKey, '');
-            store.setComposerText('');
-          }
-          if (store.quotes.length > 0) store.clearQuotes();
-          for (const image of attachedImages) store.removeImageAttachment?.(image.id);
           (onOpenRemoteSession ?? agentHub.selectRemoteSession)(runnerId, hubId);
         },
+        onPromptDispatched: clearSubmittedInputs,
         initialPrompt: preflight.initialPrompt,
         attachments: preflight.attachments,
         ...(remoteModelId ? { model: remoteModelId } : {}),

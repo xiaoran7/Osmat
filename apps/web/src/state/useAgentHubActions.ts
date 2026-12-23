@@ -24,6 +24,7 @@ import {
   buildSendPromptCommand,
   canApplyTurnStart,
   createOptimisticCandidateSession,
+  createUnknownOutcomeRetryFences,
   executeUnknownOutcomeRetry,
   isUnknownOutcomeError,
   retainUnreconciled,
@@ -64,6 +65,7 @@ export interface LaunchWorkspaceOptions {
   agentType?: string;
   initialPrompt?: string;
   onOpen?: (runnerId: string, hubSessionId: string) => void;
+  onPromptDispatched?: () => void;
   attachments?: SendRemotePromptOptions['attachments'];
   model?: string;
   effort?: string;
@@ -89,6 +91,7 @@ export interface UseAgentHubActionsParams {
   sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
   navigationEpochRef: MutableRefObject<number>;
   connectionEpochRef?: MutableRefObject<number>;
+  activeTargetRef?: MutableRefObject<ActiveRemoteTarget | null>;
   activeSession: RemoteSessionInfo | null;
   activeRunner: RemoteRunnerInfo | null;
   canonicalItems: readonly RemoteTranscriptItem[];
@@ -110,27 +113,10 @@ export interface UseAgentHubActionsParams {
 
 export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const {
-    runners,
-    sessionsRef,
-    navigationEpochRef,
-    connectionEpochRef,
-    activeSession,
-    activeRunner,
-    canonicalItems,
-    optimisticPrompts,
-    setOptimisticPrompts,
-    setSessions,
-    setActiveTarget,
-    setControlPhase,
-    setGlobalApprovals,
-    setGlobalQuestions,
-    refreshSnapshot,
-    refreshActiveHistory,
-    idempotencyRef,
-    timersRef,
-    onToastRef,
-    migrateAttachments,
-    draftScope,
+    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner,
+    canonicalItems, optimisticPrompts, setOptimisticPrompts, setSessions, setActiveTarget, setControlPhase,
+    setGlobalApprovals, setGlobalQuestions, refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef,
+    onToastRef, migrateAttachments, draftScope,
   } = params;
 
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
@@ -139,6 +125,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
+  const fallbackActiveTargetRef = useRef<ActiveRemoteTarget | null>(null);
+  fallbackActiveTargetRef.current = activeSession ? { runnerId: activeSession.runnerId, hubSessionId: activeSession.hubSessionId } : null;
+  const currentTargetRef = activeTargetRef ?? fallbackActiveTargetRef;
   const activeCommands = commands.filter(item =>
     item.runnerId === activeSession?.runnerId && item.hubSessionId === activeSession.hubSessionId);
   const start = activeCommands.find(item => item.startId);
@@ -252,6 +241,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (firstPrompt) {
           const separate = !supportsAtomicInitialPrompt && created.ok;
           const promptCommand = separate ? initialPromptCommand : command;
+          if (separate || (supportsAtomicInitialPrompt && succeeded)) opts?.onPromptDispatched?.();
           const result = separate
             ? await dispatch(runner.id, newHubId, hostGeneration, promptCommand, firstId) : created;
           if (connEpoch !== activeConnectionEpochRef.current) return null;
@@ -597,7 +587,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!found || found.status !== 'failed' || found.hubSessionId !== activeSession?.hubSessionId ||
           found.runnerId !== activeSession.runnerId) return false;
       if (isUnknownOutcomeError(found.errorCode) && found.clientCmdId) {
-        const epoch = navigationEpochRef.current;
+        const { isConnectionCurrent, canRefreshActiveHistory } = createUnknownOutcomeRetryFences({
+          connectionEpochRef: activeConnectionEpochRef,
+          navigationEpochRef,
+          activeTargetRef: currentTargetRef,
+          target: found,
+        });
         const startedAt = Date.now();
         const hostGen = found.retryCommand?.hostGeneration ?? activeSession.hostGeneration;
         const outcome = await executeUnknownOutcomeRetry({
@@ -605,12 +600,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           inFlightIds: retryingPromptIdsRef.current,
           setOptimisticPrompts,
           refreshActiveHistory,
+          isConnectionCurrent,
+          canRefreshActiveHistory,
           dispatchCommand: dispatch,
           onHaptic: triggerTactileFeedback,
           onToast: (message) => onToastRef.current(message),
           onResentAccepted: (turnId) => {
             if (found.acquireControl) {
-              if (epoch === navigationEpochRef.current) {
+              if (canRefreshActiveHistory()) {
                 setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
               }
               setSessions(prev => applyAcceptedTurnStartToSessions(prev, found.runnerId, found.hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
@@ -650,9 +647,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
-    [activeSession, dispatch, dismissOptimisticPrompt, launchWorkspaceSession, navigationEpochRef, onToastRef,
-      optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt, setControlPhase,
-      setOptimisticPrompts, setSessions, timersRef],
+    [activeConnectionEpochRef, activeSession, currentTargetRef, dispatch, dismissOptimisticPrompt, launchWorkspaceSession,
+      navigationEpochRef, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt,
+      setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const resolveApproval = useCallback(

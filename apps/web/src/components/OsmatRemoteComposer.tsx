@@ -363,7 +363,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     if (activeRemoteLaunch) {
       submitRemoteWorkspaceLaunch({
         activeRemoteLaunch, activeRemoteAgentId, agentHub, desktop, isPlatformGateway, isEn, store, composerText,
-        composerTextRef, draftScopeKey, attachedImages, remoteModelId, effectiveRemoteEffort,
+        composerTextRef, draftScopeKey, draftScopeKeyRef, attachedImages, remoteModelId, effectiveRemoteEffort,
         remotePermissionMode, launchingRemoteRef, setLaunchingRemote, setOpenMenu, onOpenRemoteSession,
       });
       return;
