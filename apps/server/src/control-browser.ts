@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process';
-import { statSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { BrowserContext, Page } from 'playwright-core';
@@ -32,7 +32,7 @@ export const browserTool = {
   },
 };
 
-function registeredBrowsers(): string[] {
+async function registeredBrowsers(): Promise<string[]> {
   const root = process.env.SystemRoot;
   if (process.platform !== 'win32' || !root || !isAbsolute(root)) return [];
   // Read the Unicode registry values without parsing localized reg.exe output.
@@ -45,30 +45,53 @@ function registeredBrowsers(): string[] {
     '}',
   ].join('\n');
   try {
-    return execFileSync(join(root, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, timeout: 2_500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-      .split(/\r?\n/).map(path => path.trim().replace(/^"|"$/g, ''));
+    const stdout = await new Promise<string>((resolve, reject) => {
+      execFile(
+        join(root, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, timeout: 2_500, encoding: 'utf8' },
+        (error, output) => (error ? reject(error) : resolve(output)),
+      );
+    });
+    return stdout.split(/\r?\n/).map(path => path.trim().replace(/^"|"$/g, '')).filter(Boolean);
   } catch {
     return [];
   }
 }
 
-function executable(path: string) {
-  return isAbsolute(path) && /\.exe$/i.test(path) && statSync(path, { throwIfNoEntry: false })?.isFile();
+async function executable(path: string): Promise<boolean> {
+  if (!isAbsolute(path) || !/\.exe$/i.test(path)) return false;
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
 }
 
-export function findControlBrowser() {
+let cachedControlBrowser: string | undefined;
+
+export async function findControlBrowser(): Promise<string | undefined> {
   const configured = process.env.OSMAT_CONTROL_BROWSER?.trim();
-  if (configured) return executable(configured) ? configured : undefined;
-  const registered = registeredBrowsers().find(executable);
-  if (registered) return registered;
+  if (configured) return (await executable(configured)) ? configured : undefined;
+  if (cachedControlBrowser) {
+    if (await executable(cachedControlBrowser)) return cachedControlBrowser;
+    cachedControlBrowser = undefined;
+  }
   const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA];
   for (const root of roots) {
     if (!root) continue;
     for (const rel of ['Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe']) {
       const path = join(root, rel);
-      if (executable(path)) return path;
+      if (await executable(path)) {
+        cachedControlBrowser = path;
+        return path;
+      }
+    }
+  }
+  for (const path of await registeredBrowsers()) {
+    if (await executable(path)) {
+      cachedControlBrowser = path;
+      return path;
     }
   }
   return undefined;
@@ -217,7 +240,7 @@ export class ControlBrowser {
   private async connect() {
     if (this.context?.browser()?.isConnected()) return this.context;
     await this.close();
-    const executablePath = findControlBrowser();
+    const executablePath = await findControlBrowser();
     if (!executablePath) {
       throw new ControlBrowserError(process.env.OSMAT_CONTROL_BROWSER?.trim()
         ? 'BROWSER_MISSING: OSMAT_CONTROL_BROWSER 必须指向可用的浏览器 exe 绝对路径。'
