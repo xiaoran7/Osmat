@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 轮询审批提醒、FCM 驱逐门控与 SupervisorJob 作用域
+
+- Android 后台远端审批提醒与稳定性加固：`RemoteWorkMonitor` 新增按 `approval.id` 去重的 `onApproval` 回调（切账号或 `bind(null)` 清空），在 `OsmatWorkOverlayManager` 中经审批权限、`cancel_approval` 墓碑与共享 `duplicateApproval` 去重后，通过 `osmat_alerts_v3`（与 FCM 共用确定性 `approvalNotificationId` 及活跃干预追踪，前台同会话仅提示音）发送横幅提醒；`AgentHubFcmPayloadHandler.handleIncoming` 将 `onRemotePushFinished` 移至权限与事件/完成去重门控之后，避免重复或被禁推送误驱逐监控项；`RemoteWorkMonitor.sync()` 改用可复用的 `SupervisorJob` + `CoroutineExceptionHandler` 作用域并仅取消子轮询协程。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

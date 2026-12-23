@@ -83,7 +83,51 @@ object OsmatWorkOverlayManager {
         isFcmActive = ::isAgentHubFcmActiveNow,
         isPersistentKeepAlive = ::isPersistentKeepAliveNow,
         isOverlayVisible = { hasSessionWindow },
+        onApproval = { work, approval ->
+            appContext?.let { ctx ->
+                handlePolledApproval(ctx, work, approval)
+            }
+        },
     )
+
+    internal fun handlePolledApproval(
+        ctx: Context,
+        work: RemoteWork,
+        approval: WorkApproval,
+        shouldNotify: (Context) -> Boolean = { OsmatNotificationHelper.shouldNotifyTask(it, approval = true) },
+        isForeground: (String?) -> Boolean = OsmatNotificationHelper::isSessionInForeground,
+        playSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
+        postNotification: (Context, Int, String, String, String?) -> Boolean = { context, notifId, title, body, sessionKey ->
+            AgentHubFcmPayloadHandler.postNotification(
+                context = context,
+                notifId = notifId,
+                title = title,
+                body = body,
+                sessionKey = sessionKey,
+                isIntervention = true,
+            )
+        },
+    ): Boolean {
+        val approvalId = approval.id.trim()
+        if (approvalId.isEmpty()) return false
+        if (!shouldNotify(ctx)) return false
+        if (AgentHubFcmPayloadHandler.isCanceledTombstone("approval", approvalId)) return false
+        if (AgentHubFcmPayloadHandler.duplicateApproval(approvalId)) return false
+        if (isForeground(work.key)) return playSound(ctx)
+        val title = work.title.ifBlank {
+            runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待审批放行" }
+        }
+        val detail = listOfNotNull(
+            approval.tool.takeIf { it.isNotBlank() }?.let(::humanizeOverlayTool),
+            approval.target.takeIf { it.isNotBlank() },
+            approval.reason.takeIf { it.isNotBlank() },
+        ).joinToString(" · ").take(160)
+        val body = detail.ifBlank {
+            runCatching { ctx.getString(R.string.work_waiting) }.getOrNull().orEmpty().ifBlank { "等待你确认" }
+        }
+        val notifId = AgentHubFcmPayloadHandler.approvalNotificationId(approvalId)
+        return postNotification(ctx, notifId, title, body, work.key)
+    }
 
     private fun isScreenInteractiveNow(): Boolean {
         val ctx = appContext ?: return true

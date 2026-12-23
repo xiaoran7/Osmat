@@ -3,9 +3,12 @@ package dev.tanner.osmat.keepalive
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.MobileNodeRelayWorker
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -63,8 +66,14 @@ internal class RemoteWorkMonitor(
     private val isFcmActive: () -> Boolean = { false },
     private val isPersistentKeepAlive: () -> Boolean = { OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE },
     private val isOverlayVisible: () -> Boolean = { false },
+    private val onApproval: (RemoteWork, WorkApproval) -> Unit = { _, _ -> },
+    scope: CoroutineScope? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val pollGateway: (AgentHubGatewayClient, Map<String, RemoteWork>) -> Pair<Int, List<RemoteWork>> = ::defaultPollGateway,
 ) {
+    private val monitorScope: CoroutineScope by lazy { scope ?: defaultScope() }
     private val watching = linkedMapOf<String, RemoteWork>()
+    private val notifiedApprovalIds = linkedSetOf<String>()
     private var checkJob: Job? = null
     private var client: AgentHubGatewayClient? = null
     private var background = false
@@ -114,12 +123,16 @@ internal class RemoteWorkMonitor(
     fun bind(gateway: AgentHubGatewayClient?) {
         client = gateway
         networkAvailable = true
-        if (gateway == null) watching.clear()
+        if (gateway == null) {
+            watching.clear()
+            notifiedApprovalIds.clear()
+        }
         sync()
     }
 
     fun resetForAccountSwitch() {
         watching.clear()
+        notifiedApprovalIds.clear()
         checkJob?.cancel()
         checkJob = null
         slowCheck = false
@@ -153,13 +166,14 @@ internal class RemoteWorkMonitor(
             if (work.start && work.active && work.startedAtMs > 0 && !sameTurn) {
                 watching.remove(work.key)
                 watching[work.key] = work
+                notifyApprovalIfNeeded(work)
             } else {
                 if (previous == null || !sameTurn) return
                 if (work.completed || work.failed || work.stopped) {
                     watching.remove(work.key)
                     if (previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
                 } else {
-                    watching[work.key] = work.copy(
+                    val next = work.copy(
                         turnId = work.turnId.ifBlank { previous.turnId },
                         startedAtMs = previous.startedAtMs,
                         pausedMs = maxOf(previous.pausedMs, work.pausedMs),
@@ -168,6 +182,8 @@ internal class RemoteWorkMonitor(
                         agent = work.agent.ifBlank { previous.agent },
                         state = if (!fromSnapshot && background && work.running && !previous.active) previous.state else work.state,
                     )
+                    watching[work.key] = next
+                    notifyApprovalIfNeeded(next)
                 }
             }
         }
@@ -230,6 +246,14 @@ internal class RemoteWorkMonitor(
         }
     }
 
+    private fun notifyApprovalIfNeeded(work: RemoteWork) {
+        if (!work.waiting) return
+        val approval = work.approval ?: return
+        val approvalId = approval.id.trim()
+        if (approvalId.isEmpty() || !notifiedApprovalIds.add(approvalId)) return
+        onApproval(work, approval)
+    }
+
     private fun sync() {
         val gateway = client
         if (!background || !networkAvailable || watching.isEmpty() || gateway == null) {
@@ -242,7 +266,7 @@ internal class RemoteWorkMonitor(
         }
         publish()
         if (checkJob?.isActive == true) return
-        checkJob = CoroutineScope(Dispatchers.Main).launch {
+        checkJob = monitorScope.launch {
             resetBackoff()
             lastScreenInteractive = isScreenInteractive()
             while (isActive && watching.isNotEmpty()) {
@@ -252,14 +276,13 @@ internal class RemoteWorkMonitor(
                     slowCheck = true
                     publish()
                 }
-                val (status, updates) = withContext(Dispatchers.IO) {
-                    val response = gateway.proxyJson("GET", "/v3/remote/sessions", null, STATUS_CHECK_MS.toInt())
-                    response.status to reconcile(requested, if (response.ok) response.bodyJson else null) { runner ->
-                        val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runner)}/hello"
-                        gateway.proxyJson("GET", path, null, STATUS_CHECK_MS.toInt()).takeIf { it.ok }?.bodyJson
+                val (status, updates) = try {
+                    withContext(ioDispatcher) {
+                        pollGateway(gateway, requested)
                     }
+                } finally {
+                    watchdog.cancel()
                 }
-                watchdog.cancel()
                 val slow = slowCheck
                 slowCheck = false
                 if (status == 401 || status == 403) {
@@ -281,6 +304,29 @@ internal class RemoteWorkMonitor(
         internal const val OVERLAY_VISIBLE_MAX_MS = 15_000L
         internal const val MAX_RETRY_MS = 60_000L
         internal const val SCREEN_OFF_MAX_MS = 120_000L
+
+        internal fun defaultScope(
+            dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+            onUnhandledError: (Throwable) -> Unit = { error ->
+                runCatching { android.util.Log.w("RemoteWorkMonitor", "Polling coroutine failed", error) }
+            },
+        ): CoroutineScope = CoroutineScope(
+            SupervisorJob() + dispatcher + CoroutineExceptionHandler { _, throwable ->
+                onUnhandledError(throwable)
+            },
+        )
+
+        private fun defaultPollGateway(
+            gateway: AgentHubGatewayClient,
+            requested: Map<String, RemoteWork>,
+        ): Pair<Int, List<RemoteWork>> {
+            val response = gateway.proxyJson("GET", "/v3/remote/sessions", null, STATUS_CHECK_MS.toInt())
+            val updates = reconcile(requested, if (response.ok) response.bodyJson else null) { runner ->
+                val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runner)}/hello"
+                gateway.proxyJson("GET", path, null, STATUS_CHECK_MS.toInt()).takeIf { it.ok }?.bodyJson
+            }
+            return response.status to updates
+        }
 
         internal fun nextPollIntervalMs(
             currentIntervalMs: Long,
