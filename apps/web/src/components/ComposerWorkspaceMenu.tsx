@@ -355,6 +355,7 @@ export function ComposerWorkspaceMenu({
         </>
       ) : dirMode === 'dovet' && dovetPlugin ? (
         <DovetComposerPicker
+          key={dovetPlugin.serviceRevision}
           store={store}
           dovetPlugin={dovetPlugin}
           onBack={() => setDirMode('menu')}

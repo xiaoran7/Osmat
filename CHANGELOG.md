@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Dovet 跨端多中继隔离与默认房间撤回修复
+
+- 修复 Dovet 空默认房间撤回误删 `osmat` 房间同 ID 消息的问题：`revokeDovetMessageRemote` 始终显式携带 `?room=` 参数。
+- 补齐多中继隔离与凭据边界：服务端按 `DovetPluginStore` 追踪活跃 SSE 桥接并在配置切换有效连接或停用插件时立即断开旧中继流；收紧服务端 `resolveEffectiveConnection` 与 Android `saveConfig` 同源凭据解析（清空 `serverUrl` 回默认中继时同步清除旧 `authCode`）；Web 端为 `DovetComposerPicker` 挂载补充 `key={dovetPlugin.serviceRevision}`，并在 `DovetComposerPicker` / `DovetStage` 中以 `serviceRevision:room:id` 复合键隔离拉取/复制态与列表项。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
