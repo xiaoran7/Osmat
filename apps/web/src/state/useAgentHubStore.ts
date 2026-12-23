@@ -247,7 +247,6 @@ export function useAgentHubStore(params: {
     const hasData = runnersRef.current.length > 0 || sessionsRef.current.length > 0;
     if (!(opts?.silent ?? hasData)) setLoading(true);
     const snapshotStartedAt = Date.now();
-    const cursorAtStart = globalCursorRef.current;
     const localFirst = (!hasData || opts?.forceHello === true) && canReadLocalRunner();
     const current = () => ({
       cursor: globalCursorRef.current, runners: runnersRef.current, sessions: sessionsRef.current,
@@ -259,7 +258,6 @@ export function useAgentHubStore(params: {
           resetConnection();
           return;
         }
-        if (snap.gateway?.state !== 'unavailable' && globalCursorRef.current > cursorAtStart && snap.cursor < globalCursorRef.current) return;
         setConfigured(true);
         setLoading(false);
         setSnapshotPartial(Boolean(snap.gateway));

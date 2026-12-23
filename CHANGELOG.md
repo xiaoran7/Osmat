@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端快照在 SSE 流式增量推进全局游标时被整包丢弃的问题：移除 `useAgentHubStore.ts` 中 `refreshSnapshot` 的整包早退，并在 `resolveGatewaySnapshotFeedback` 健康分支按 `Math.max` 单调钳制 `nextGlobalCursor`、`nextSnapshotCursor` 与 `cacheCursor`，确保跨工作站 Runner 更新、`/hello` 水合与错误清理不再饥饿，同时保持既有 `stabilizeSessions` 与 `snapshotStale` 围栏不变。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
