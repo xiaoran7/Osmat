@@ -117,8 +117,9 @@ class AndroidCrossDeviceBridge(
         name: String,
         args: JsonObject,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String>? =
-        pcClient.executePcTool(name, args, isCancelled)
+        pcClient.executePcTool(name, args, isCancelled, onAbortableConnection)
 
     fun resolveRemoteControlSession(runnerId: String, deviceName: String): JsonObject =
         pcClient.resolveRemoteControlSession(runnerId, deviceName)

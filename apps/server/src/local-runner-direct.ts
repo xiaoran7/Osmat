@@ -21,9 +21,17 @@ import {
 } from './local-runner-merge.js';
 import {
   mapLocalFallbackEventFrames,
-  translateLocalExecuteResponse,
   type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
+import {
+  clientAbortedHttpResult,
+  fetchLocalCsrfToken,
+  finalizeLocalExecuteResult,
+  LocalCommandReceiptBuffer,
+  readSessionDirect as readLocalSessionDirect,
+  requestLocalApiWithTokens,
+  systemStatusDirect as readLocalSystemStatusDirect,
+} from './local-runner-readback.js';
 import type { ProductStore } from './product-store.js';
 
 export { isRemoteWorkspaceId, type LocalDirectHttpResult };
@@ -80,6 +88,7 @@ export class LocalOsmatRunnerDirectClient {
   private snapGeneration = 0;
   private inFlightLightSnap: Promise<LocalRunnerLightSnapshot | null> | null = null;
   private forceStatusRefresh = false;
+  private readonly receiptBuffer = new LocalCommandReceiptBuffer();
 
   constructor(options: LocalRunnerDirectOptions) {
     this.runnerSidecar = options.runnerSidecar;
@@ -98,6 +107,7 @@ export class LocalOsmatRunnerDirectClient {
     this.inFlightLiveSnap = null;
     this.inFlightLightSnap = null;
     this.cachedPathToWsId.clear();
+    this.receiptBuffer.clear();
   }
 
   private invalidateRunnerStatusCache(): void {
@@ -168,54 +178,18 @@ export class LocalOsmatRunnerDirectClient {
     };
   }
 
-  private async fetchCsrfToken(port: number, localWebToken: string | null, force = false): Promise<string | null> {
+  private async fetchCsrfToken(
+    port: number,
+    localWebToken: string | null,
+    force = false,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     if (!force && this.cachedCsrf && this.cachedCsrf.port === port && Date.now() - this.cachedCsrf.at < 30_000) {
       return this.cachedCsrf.token;
     }
-    try {
-      const headers: Record<string, string> = { Accept: 'text/html' };
-      if (localWebToken) headers.Authorization = `Bearer ${localWebToken}`;
-      const resp = await this.fetchImpl(`http://127.0.0.1:${port}/`, {
-        method: 'GET',
-        headers,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(2_500),
-      });
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => undefined);
-        return null;
-      }
-      const hdrToken = resp.headers.get('x-agenthub-csrf')?.trim();
-      if (hdrToken && /^[a-fA-F0-9_-]{16,128}$/.test(hdrToken)) {
-        this.cachedCsrf = { port, token: hdrToken, at: Date.now() };
-        return hdrToken;
-      }
-      const html = await resp.text();
-      let token = '';
-      const layoutMatch = /<script[^>]*id=["']app-layout-data["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
-      if (layoutMatch?.[1]) {
-        try {
-          const parsed = JSON.parse(layoutMatch[1]) as { csrfToken?: unknown };
-          if (typeof parsed?.csrfToken === 'string' && parsed.csrfToken.trim()) {
-            token = parsed.csrfToken.trim();
-          }
-        } catch {
-          /* fall through to regex */
-        }
-      }
-      if (!token) {
-        const match =
-          /["']?csrfToken["']?\s*[:=]\s*["']([^"']+)["']|name=["']csrf-token["']\s+content=["']([^"']+)["']/i.exec(html);
-        token = (match?.[1] ?? match?.[2] ?? '').trim();
-      }
-      if (token) {
-        this.cachedCsrf = { port, token, at: Date.now() };
-        return token;
-      }
-      return null;
-    } catch {
-      return null;
-    }
+    const token = await fetchLocalCsrfToken({ fetchImpl: this.fetchImpl, port, localWebToken, signal });
+    if (token) this.cachedCsrf = { port, token, at: Date.now() };
+    return token;
   }
 
   private async requestLocalApi(
@@ -224,57 +198,19 @@ export class LocalOsmatRunnerDirectClient {
     path: string,
     body?: Record<string, unknown>,
     timeoutMs = 3_000,
+    signal?: AbortSignal,
   ): Promise<{ ok: boolean; status: number; json: unknown | null }> {
-    const candidateTokens = this.runnerSidecar.getCandidateLocalWebTokens();
-    const attempts = candidateTokens.length > 0 ? candidateTokens : [null];
-    for (let i = 0; i < attempts.length; i += 1) {
-      const tok = attempts[i] ?? null;
-      const runAttempt = async (forceCsrf: boolean): Promise<Response | null> => {
-        const headers: Record<string, string> = { Accept: 'application/json' };
-        if (tok) headers.Authorization = `Bearer ${tok}`;
-        if (method === 'POST') {
-          headers['Content-Type'] = 'application/json';
-          headers.Origin = `http://127.0.0.1:${port}`;
-          const csrf = await this.fetchCsrfToken(port, tok, forceCsrf);
-          if (csrf) headers['X-AgentHub-Csrf'] = csrf;
-        }
-        try {
-          return await this.fetchImpl(`http://127.0.0.1:${port}${path}`, {
-            method,
-            headers,
-            ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-            redirect: 'manual',
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-        } catch {
-          return null;
-        }
-      };
-
-      let resp = await runAttempt(false);
-      if (resp && method === 'POST' && resp.status === 403) {
-        await resp.body?.cancel().catch(() => undefined);
-        resp = await runAttempt(true);
-      }
-      if (!resp) return { ok: false, status: 0, json: null };
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => undefined);
-        return { ok: false, status: resp.status, json: null };
-      }
-      if ((resp.status === 401 || resp.status === 403) && i < attempts.length - 1) {
-        await resp.body?.cancel().catch(() => undefined);
-        continue;
-      }
-      const text = await resp.text().catch(() => '');
-      let parsed: unknown = null;
-      try {
-        parsed = text ? (JSON.parse(text) as unknown) : null;
-      } catch {
-        parsed = null;
-      }
-      return { ok: resp.ok, status: resp.status, json: parsed };
-    }
-    return { ok: false, status: 0, json: null };
+    return requestLocalApiWithTokens({
+      fetchImpl: this.fetchImpl,
+      candidateTokens: this.runnerSidecar.getCandidateLocalWebTokens(),
+      fetchCsrf: this.fetchCsrfToken.bind(this),
+      port,
+      method,
+      path,
+      body,
+      timeoutMs,
+      signal,
+    });
   }
 
   public prefetchLightSnapshot(): void {
@@ -413,30 +349,73 @@ export class LocalOsmatRunnerDirectClient {
   public async executeCommandDirect(
     runnerId: string,
     payload: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<LocalDirectHttpResult> {
+    if (signal?.aborted) return clientAbortedHttpResult(true);
     const status = await this.getVerifiedLocalRunnerStatus();
     if (!status) return { handled: false, status: 503, body: {} };
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
     if (runnerId.trim() !== localId) return { handled: false, status: 404, body: {} };
+    if (signal?.aborted) return clientAbortedHttpResult(true);
 
     const cmdPayload: Record<string, unknown> = { ...payload };
     if (typeof cmdPayload.host_generation !== 'string' || !cmdPayload.host_generation.trim()) {
       cmdPayload.host_generation = status.hostGeneration;
     }
 
-    const res = await this.requestLocalApi(status.port, 'POST', '/api/execute', cmdPayload, 30_000);
-    const translated = translateLocalExecuteResponse(
+    const res = await this.requestLocalApi(status.port, 'POST', '/api/execute', cmdPayload, 30_000, signal);
+    const translated = finalizeLocalExecuteResult({
       res,
       localId,
-      cmdPayload.hub_session_id,
-      cmdPayload.client_cmd_id,
-    );
+      hubSessionId: cmdPayload.hub_session_id,
+      clientCmdId: cmdPayload.client_cmd_id,
+      buffer: this.receiptBuffer,
+    });
     if (translated.invalidateRunnerStatus) {
       this.invalidateRunnerStatusCache();
     } else if (translated.invalidateSnapshots) {
       this.invalidateSnapshotCaches();
     }
     return translated.result;
+  }
+
+  public async readSessionDirect(
+    runnerId: string,
+    hubSessionId: string,
+    after: number,
+    commandId?: string,
+    signal?: AbortSignal,
+  ): Promise<LocalDirectHttpResult> {
+    if (signal?.aborted) return clientAbortedHttpResult(true);
+    const status = await this.getVerifiedLocalRunnerStatus();
+    if (!status) return { handled: false, status: 503, body: {} };
+    const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+    if (runnerId.trim() !== localId) return { handled: false, status: 404, body: {} };
+    return readLocalSessionDirect({
+      requestLocalApi: this.requestLocalApi.bind(this),
+      receiptBuffer: this.receiptBuffer,
+      port: status.port,
+      runnerId: localId,
+      hubSessionId,
+      after,
+      commandId,
+      signal,
+    });
+  }
+
+  public async systemStatusDirect(runnerId: string, signal?: AbortSignal): Promise<LocalDirectHttpResult> {
+    if (signal?.aborted) return clientAbortedHttpResult(true);
+    const status = await this.getVerifiedLocalRunnerStatus();
+    if (!status) return { handled: false, status: 503, body: {} };
+    const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+    if (runnerId.trim() !== localId) return { handled: false, status: 404, body: {} };
+    return readLocalSystemStatusDirect({
+      requestLocalApi: this.requestLocalApi.bind(this),
+      port: status.port,
+      runnerId: localId,
+      deviceName: status.deviceName?.trim() || '本机 osmat-runner',
+      signal,
+    });
   }
 
   public async enrichRemoteSessionsResponse(
@@ -651,10 +630,11 @@ export class LocalOsmatRunnerDirectClient {
     }
     const status = await this.getVerifiedLocalRunnerStatus();
     if (!status) return { handled: false, status: 503, body: {} };
+    const effectiveLimit = Math.max(1, Math.min(500, limit));
     const res = await this.requestLocalApi(
       status.port,
       'GET',
-      `/api/events?after=${Math.max(0, Math.trunc(afterCursor))}&limit=${Math.max(1, Math.min(500, limit))}`,
+      `/api/events?after=${Math.max(0, Math.trunc(afterCursor))}&limit=${effectiveLimit}`,
       undefined,
       3_000,
     );
@@ -664,10 +644,11 @@ export class LocalOsmatRunnerDirectClient {
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
     const mapped = mapLocalFallbackEventFrames(rawEvents, localId, hubSessionId);
     const cursor = typeof unwrapped?.cursor === 'number' ? unwrapped.cursor : afterCursor;
+    const hasMore = unwrapped?.has_more === true || rawEvents.length >= effectiveLimit;
     return {
       handled: true,
       status: 200,
-      body: { ok: true, local_direct: true, events: mapped, cursor, server_cursor: cursor, has_more: false },
+      body: { ok: true, local_direct: true, events: mapped, cursor, server_cursor: cursor, has_more: hasMore },
     };
   }
 
@@ -774,7 +755,7 @@ export class LocalOsmatRunnerDirectClient {
         online: true,
         cursor: light.cursor,
         binding,
-        commands: [],
+        commands: this.receiptBuffer.listForSession(light.runnerId, hubSessionId),
       },
     };
   }

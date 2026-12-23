@@ -26,6 +26,7 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLKeyException
 import javax.net.ssl.SSLPeerUnverifiedException
@@ -232,8 +233,9 @@ class AgentHubGatewayClient(
         requestBody: String?,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): GatewayCallResult {
-        if (isRequestCancelled(isCancelled)) return clientAbortedResult()
+        if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult()
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
             ?: return GatewayCallResult(
@@ -273,9 +275,12 @@ class AgentHubGatewayClient(
         }
         val isLongPoll = querySuffix.contains("wait_ms=", ignoreCase = true)
         val allowRetry = upperMethod == "GET" && !isLongPoll
-        val coalesce = allowRetry && isCancelled == null && isCoalesceableReadPath(normalizedPath)
+        val coalesce = allowRetry && isCancelled == null && onAbortableConnection == null && isCoalesceableReadPath(normalizedPath)
         if (!coalesce) {
-            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
+            return executeProxyJson(
+                upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg,
+                effectiveReadTimeout, allowRetry, isCancelled, onAbortableConnection,
+            )
         }
 
         val flightKey = buildFlightKey(targetUrl, cfg)
@@ -283,11 +288,17 @@ class AgentHubGatewayClient(
         val existing = inFlightGets.putIfAbsent(flightKey, created)
         if (existing != null) {
             return runCatching { existing.get() }.getOrElse {
-                executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
+                executeProxyJson(
+                    upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg,
+                    effectiveReadTimeout, allowRetry, isCancelled, onAbortableConnection,
+                )
             }
         }
         return try {
-            val result = executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
+            val result = executeProxyJson(
+                upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg,
+                effectiveReadTimeout, allowRetry, isCancelled, onAbortableConnection,
+            )
             created.complete(result)
             result
         } catch (t: Throwable) {
@@ -296,31 +307,6 @@ class AgentHubGatewayClient(
         } finally {
             inFlightGets.remove(flightKey, created)
         }
-    }
-
-    private fun isRequestCancelled(isCancelled: (() -> Boolean)?): Boolean =
-        isCancelled?.invoke() == true || Thread.currentThread().isInterrupted
-
-    private fun clientAbortedResult(): GatewayCallResult = GatewayCallResult(
-        ok = false,
-        status = 499,
-        bodyJson = """{"ok":false,"error":"CLIENT_ABORTED","code":"CLIENT_ABORTED","message":"Request cancelled by caller."}""",
-    )
-
-    private fun sleepWithCancel(delayMs: Long, isCancelled: (() -> Boolean)?): Boolean {
-        var remaining = delayMs
-        while (remaining > 0L) {
-            if (isRequestCancelled(isCancelled)) return false
-            val step = minOf(remaining, 50L)
-            try {
-                Thread.sleep(step)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
-            remaining -= step
-        }
-        return !isRequestCancelled(isCancelled)
     }
 
     private fun executeProxyJson(
@@ -333,6 +319,7 @@ class AgentHubGatewayClient(
         effectiveReadTimeout: Int,
         allowRetry: Boolean,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): GatewayCallResult {
         val maxAttempts = if (allowRetry) MAX_IDEMPOTENT_GET_ATTEMPTS else 1
         var lastResult: GatewayCallResult? = null
@@ -340,13 +327,16 @@ class AgentHubGatewayClient(
         var nextRetryDelayMs = 0L
 
         for (attempt in 0 until maxAttempts) {
-            if (isRequestCancelled(isCancelled)) return clientAbortedResult()
+            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult()
             if (attempt > 0 && nextRetryDelayMs > 0L) {
-                if (!sleepWithCancel(nextRetryDelayMs, isCancelled)) return clientAbortedResult()
+                if (!AgentHubHttpCancelSupport.sleepWithCancel(nextRetryDelayMs, isCancelled)) {
+                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                }
                 nextRetryDelayMs = 0L
             }
             var conn: HttpURLConnection? = null
             var shouldDisconnect = false
+            val abortedByHook = AtomicBoolean(false)
             try {
                 conn = openConnection(targetUrl).apply {
                     requestMethod = upperMethod
@@ -360,6 +350,10 @@ class AgentHubGatewayClient(
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
+                }
+                if (!AgentHubHttpCancelSupport.registerAbortableConnection(conn, isCancelled, onAbortableConnection, abortedByHook)) {
+                    shouldDisconnect = true
+                    return AgentHubHttpCancelSupport.clientAbortedResult()
                 }
                 if (conn.doOutput && requestBody != null) {
                     conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
@@ -398,7 +392,9 @@ class AgentHubGatewayClient(
                 return res
             } catch (e: IOException) {
                 shouldDisconnect = true
-                if (isRequestCancelled(isCancelled)) return clientAbortedResult()
+                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                }
                 lastError = e
                 if (!allowRetry || attempt + 1 >= maxAttempts) break
                 if (isNonRecoverableSslException(e)) break
@@ -406,10 +402,13 @@ class AgentHubGatewayClient(
                 nextRetryDelayMs = computeRetryDelayMs(attempt)
             } catch (e: Exception) {
                 shouldDisconnect = true
-                if (isRequestCancelled(isCancelled)) return clientAbortedResult()
+                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                }
                 lastError = e
                 break
             } finally {
+                AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
                 if (shouldDisconnect) runCatching { conn?.disconnect() }
             }
         }

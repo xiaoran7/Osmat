@@ -55,13 +55,18 @@ internal class AndroidCrossDevicePcClient(
         name: String,
         args: JsonObject,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String>? {
         if (name != "pc_list_devices" && name != "pc_control") return null
         if (!getConfig().enablePcControlTools) {
             return false to """{"ok":false,"code":"CROSS_DEVICE_TOOL_DISABLED","message":"PC control tools are disabled in Settings."}"""
         }
         if (name == "pc_list_devices") {
-            val res = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null, isCancelled = isCancelled)
+            val res = agentHubClient.proxyJson(
+                "GET", "/v3/remote/sessions", null,
+                isCancelled = isCancelled,
+                onAbortableConnection = onAbortableConnection,
+            )
             if (!res.ok) return false to res.bodyJson.take(12_000)
             val runners = json.parseToJsonElement(res.bodyJson).asJsonObjectOrNull()?.get("runners").asJsonArrayOrNull()
                 ?: return false to """{"ok":false,"code":"INVALID_SESSIONS_SNAPSHOT"}"""
@@ -99,7 +104,11 @@ internal class AndroidCrossDevicePcClient(
                 val commandId = args["commandId"].asStringOrNull()?.trim().orEmpty()
                 val path = "/v3/remote/sessions/$encoded/${MobileNodeRelayWorker.encodeSegment(hub)}/replies?after=$after"
                 val query = if (commandId.isEmpty()) "" else "&commandId=${MobileNodeRelayWorker.encodeSegment(commandId)}"
-                val page = agentHubClient.proxyJson("GET", path + query, null, isCancelled = isCancelled)
+                val page = agentHubClient.proxyJson(
+                    "GET", path + query, null,
+                    isCancelled = isCancelled,
+                    onAbortableConnection = onAbortableConnection,
+                )
                 if (!page.ok) return false to page.bodyJson
                 val receipt = json.parseObjectOrNull(page.bodyJson)
                     ?: return false to """{"ok":false,"code":"GATEWAY_INVALID_CURSOR","message":"Gateway returned malformed read_session payload."}"""
@@ -123,13 +132,13 @@ internal class AndroidCrossDevicePcClient(
                 }
                 true to enriched.toString()
             }
-            "system_status" -> executeSystemStatus(encoded, isCancelled)
+            "system_status" -> executeSystemStatus(encoded, isCancelled, onAbortableConnection)
             "remote_control_info" -> {
-                val plan = resolveRemoteControlSession(runnerId, runnerId, isCancelled)
+                val plan = resolveRemoteControlSession(runnerId, runnerId, isCancelled, onAbortableConnection)
                 (plan["ok"].asBooleanOrNull() == true) to plan.toString()
             }
-            "dispatch_session" -> executeDispatchSession(runnerId, encoded, args, isCancelled)
-            "cancel_session", "interrupt" -> executeCancelSession(runnerId, encoded, args, isCancelled)
+            "dispatch_session" -> executeDispatchSession(runnerId, encoded, args, isCancelled, onAbortableConnection)
+            "cancel_session", "interrupt" -> executeCancelSession(runnerId, encoded, args, isCancelled, onAbortableConnection)
             else -> false to """{"ok":false,"code":"UNSUPPORTED_ACTION","message":"Unsupported pc_control action: $action"}"""
         }
     }
@@ -137,8 +146,13 @@ internal class AndroidCrossDevicePcClient(
     private fun executeSystemStatus(
         encodedRunnerId: String,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String> {
-        val res = agentHubClient.proxyJson("GET", "/v3/remote/runners/$encodedRunnerId/system", null, isCancelled = isCancelled)
+        val res = agentHubClient.proxyJson(
+            "GET", "/v3/remote/runners/$encodedRunnerId/system", null,
+            isCancelled = isCancelled,
+            onAbortableConnection = onAbortableConnection,
+        )
         if (res.status == 404 || res.status == 501) {
             return false to """{"ok":false,"code":"UNSUPPORTED_GATEWAY_FEATURE","message":"Target runner or gateway does not support /v3/remote/runners/:id/system telemetry."}"""
         }
@@ -165,8 +179,13 @@ internal class AndroidCrossDevicePcClient(
         runnerId: String,
         existingHubId: String,
         isCancelled: (() -> Boolean)?,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<ResolvedRunnerTarget?, String?> {
-        val snapRes = agentHubClient.proxyJson("GET", "/v3/remote/sessions", null, isCancelled = isCancelled)
+        val snapRes = agentHubClient.proxyJson(
+            "GET", "/v3/remote/sessions", null,
+            isCancelled = isCancelled,
+            onAbortableConnection = onAbortableConnection,
+        )
         if (!snapRes.ok) return null to snapRes.bodyJson.take(12_000)
         val snapRoot = runCatching { json.parseToJsonElement(snapRes.bodyJson).asJsonObjectOrNull() }.getOrNull()
             ?: return null to """{"ok":false,"code":"INVALID_SESSIONS_SNAPSHOT","message":"Malformed /v3/remote/sessions response."}"""
@@ -219,8 +238,13 @@ internal class AndroidCrossDevicePcClient(
         cursor: Long,
         cmdBody: String,
         isCancelled: (() -> Boolean)?,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String> {
-        val res = agentHubClient.proxyJson("POST", "/v3/remote/runners/$encodedRunnerId/commands", cmdBody, isCancelled = isCancelled)
+        val res = agentHubClient.proxyJson(
+            "POST", "/v3/remote/runners/$encodedRunnerId/commands", cmdBody,
+            isCancelled = isCancelled,
+            onAbortableConnection = onAbortableConnection,
+        )
         if (!res.ok && !isIndeterminateStatus(res.status)) return false to res.bodyJson.take(12_000)
         val ack = if (res.ok) json.parseObjectOrNull(res.bodyJson) else null
         val reportedStatus = ack?.get("status").asStringOrNull()?.trim().orEmpty()
@@ -246,12 +270,13 @@ internal class AndroidCrossDevicePcClient(
         encodedRunnerId: String,
         args: JsonObject,
         isCancelled: (() -> Boolean)?,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String> {
         val hubId = (args["hubSessionId"] ?: args["hub_session_id"]).asStringOrNull()?.trim().orEmpty()
         if (hubId.isEmpty()) {
             return false to """{"ok":false,"code":"HUB_SESSION_ID_REQUIRED","message":"hubSessionId is required for cancel_session."}"""
         }
-        val (resolved, err) = resolveOnlineRunnerTarget(runnerId, hubId, isCancelled)
+        val (resolved, err) = resolveOnlineRunnerTarget(runnerId, hubId, isCancelled, onAbortableConnection)
         if (resolved == null) return false to (err ?: """{"ok":false,"code":"RUNNER_OFFLINE"}""")
         val cmdId = "mob-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(6)}"
         val cmdBody = buildJsonObject {
@@ -260,7 +285,7 @@ internal class AndroidCrossDevicePcClient(
             put("host_generation", resolved.hostGen)
             put("command", buildJsonObject { put("action", "interrupt") })
         }.toString()
-        return submitRunnerCommand(runnerId, encodedRunnerId, hubId, cmdId, resolved.cursor, cmdBody, isCancelled)
+        return submitRunnerCommand(runnerId, encodedRunnerId, hubId, cmdId, resolved.cursor, cmdBody, isCancelled, onAbortableConnection)
     }
 
     private fun executeDispatchSession(
@@ -268,6 +293,7 @@ internal class AndroidCrossDevicePcClient(
         encodedRunnerId: String,
         args: JsonObject,
         isCancelled: (() -> Boolean)?,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String> {
         val prompt = args["prompt"].asStringOrNull()?.trim().orEmpty()
         if (prompt.isEmpty()) {
@@ -278,7 +304,7 @@ internal class AndroidCrossDevicePcClient(
         val requestedAgent = (args["agent"] ?: args["agentType"] ?: args["agent_type"])
             .asStringOrNull()?.trim().orEmpty()
 
-        val (resolved, err) = resolveOnlineRunnerTarget(runnerId, existingHubId, isCancelled)
+        val (resolved, err) = resolveOnlineRunnerTarget(runnerId, existingHubId, isCancelled, onAbortableConnection)
         if (resolved == null) return false to (err ?: """{"ok":false,"code":"RUNNER_OFFLINE"}""")
         val targetRunner = resolved.targetRunner
         val hello = resolved.hello
@@ -354,13 +380,14 @@ internal class AndroidCrossDevicePcClient(
             }.toString()
         }
 
-        return submitRunnerCommand(runnerId, encodedRunnerId, hubId, cmdId, resolved.cursor, cmdBody, isCancelled)
+        return submitRunnerCommand(runnerId, encodedRunnerId, hubId, cmdId, resolved.cursor, cmdBody, isCancelled, onAbortableConnection)
     }
 
     fun resolveRemoteControlSession(
         runnerId: String,
         deviceName: String,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): JsonObject {
         val cleanId = runnerId.trim()
         val displayName = deviceName.ifBlank { cleanId }
@@ -402,7 +429,11 @@ internal class AndroidCrossDevicePcClient(
 
         if (cleanId.isNotEmpty()) {
             val encoded = MobileNodeRelayWorker.encodeSegment(cleanId)
-            val rcRes = agentHubClient.proxyJson("POST", "/v3/remote/runners/$encoded/remote-control/session", "{}", isCancelled = isCancelled)
+            val rcRes = agentHubClient.proxyJson(
+                "POST", "/v3/remote/runners/$encoded/remote-control/session", "{}",
+                isCancelled = isCancelled,
+                onAbortableConnection = onAbortableConnection,
+            )
             if (rcRes.ok) {
                 source = "osmat-runner"
                 runCatching {
@@ -418,7 +449,11 @@ internal class AndroidCrossDevicePcClient(
                     hostRunning = obj["host_running"].asBooleanOrNull() != false
                 }
             } else {
-                val sysRes = agentHubClient.proxyJson("GET", "/v3/remote/runners/$encoded/system", null, isCancelled = isCancelled)
+                val sysRes = agentHubClient.proxyJson(
+                    "GET", "/v3/remote/runners/$encoded/system", null,
+                    isCancelled = isCancelled,
+                    onAbortableConnection = onAbortableConnection,
+                )
                 if (sysRes.ok) {
                     runCatching {
                         val root = json.parseToJsonElement(sysRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching

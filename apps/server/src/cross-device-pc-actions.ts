@@ -135,6 +135,12 @@ async function resolveOnlineRunnerTarget(params: {
   const sessionsSnap = localRunnerDirect
     ? await localRunnerDirect.enrichRemoteSessionsResponse(sessionsProxy.status, sessionsProxy.body, 'catalog')
     : sessionsProxy;
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      result: { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' },
+    };
+  }
   const runners = Array.isArray(sessionsSnap.body.runners) ? (sessionsSnap.body.runners as Array<Record<string, unknown>>) : [];
   const targetRaw = runners.find((r) => String(r.runner_id ?? r.id ?? '') === runnerId);
   const target = targetRaw ? extractRunnerMeta(targetRaw) : null;
@@ -186,8 +192,16 @@ async function submitRunnerCommand(params: {
   };
 
   if (localRunnerDirect) {
-    const direct = await localRunnerDirect.executeCommandDirect(runnerId, payload);
+    const direct = await localRunnerDirect.executeCommandDirect(runnerId, payload, signal);
     if (direct.handled) {
+      if (direct.status === 499 && direct.body.pre_send_abort === true) {
+        return {
+          ok: false,
+          code: String(direct.body.code ?? 'CLIENT_ABORTED'),
+          status: 499,
+          message: String(direct.body.message ?? 'Client disconnected.'),
+        };
+      }
       if (direct.body.ok !== true) {
         if (
           isIndeterminateCommandStatus(direct.status) ||
@@ -198,6 +212,7 @@ async function submitRunnerCommand(params: {
           return {
             ok: false,
             code: 'COMMAND_OUTCOME_UNKNOWN',
+            ...(direct.status >= 400 ? { status: direct.status } : {}),
             data: { ...session, status: 'indeterminate' },
             message: 'Use read_session with this commandId before retrying.',
           };
@@ -205,6 +220,7 @@ async function submitRunnerCommand(params: {
         return {
           ok: false,
           code: String(direct.body.error ?? 'command_rejected'),
+          ...(direct.status >= 400 ? { status: direct.status } : {}),
           message: String(direct.body.message ?? 'Local command rejected.'),
         };
       }
@@ -270,8 +286,43 @@ export async function executePcControlAction(params: {
     if (!hub || after === null) {
       return { ok: false, code: 'INVALID_SESSION_CURSOR', message: 'Provide hubSessionId and a non-negative cursor.' };
     }
-    const path = `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hub)}`;
+    if (signal?.aborted) {
+      return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+    }
     const commandId = String(input.commandId ?? '').trim();
+    if (
+      localRunnerDirect &&
+      typeof localRunnerDirect.matchesLocalRunnerId === 'function' &&
+      typeof localRunnerDirect.readSessionDirect === 'function' &&
+      (await localRunnerDirect.matchesLocalRunnerId(runnerId))
+    ) {
+      const localPage = await localRunnerDirect.readSessionDirect(runnerId, hub, after, commandId || undefined, signal);
+      if (localPage.handled) {
+        if (localPage.status < 200 || localPage.status >= 300) {
+          const code = typeof localPage.body.code === 'string' && localPage.body.code.trim()
+            ? localPage.body.code.trim()
+            : typeof localPage.body.error === 'string' && localPage.body.error.trim()
+              ? localPage.body.error.trim()
+              : `HTTP_${localPage.status}`;
+          const error = typeof localPage.body.error === 'string' && localPage.body.error.trim()
+            ? localPage.body.error.trim()
+            : code;
+          const message = typeof localPage.body.message === 'string' && localPage.body.message.trim()
+            ? localPage.body.message.trim()
+            : 'Cannot read the delegated local session.';
+          return {
+            ok: false,
+            code,
+            error,
+            status: localPage.status,
+            message,
+            data: { status: localPage.status, code, error, message },
+          };
+        }
+        return validateAndEnrichReadSessionPage({ runnerId, hubSessionId: hub, after, commandId, body: localPage.body });
+      }
+    }
+    const path = `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hub)}`;
     const query = new URLSearchParams({ after: String(after) });
     if (commandId) query.set('commandId', commandId);
     const page = await agentHubClient.proxyJson('GET', `${path}/replies?${query}`, undefined, signal ? { signal } : {});
@@ -300,6 +351,44 @@ export async function executePcControlAction(params: {
   }
 
   if (action === 'system_status') {
+    if (signal?.aborted) {
+      return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+    }
+    if (
+      localRunnerDirect &&
+      typeof localRunnerDirect.matchesLocalRunnerId === 'function' &&
+      typeof localRunnerDirect.systemStatusDirect === 'function' &&
+      (await localRunnerDirect.matchesLocalRunnerId(runnerId))
+    ) {
+      const localSys = await localRunnerDirect.systemStatusDirect(runnerId, signal);
+      if (localSys.handled) {
+        if (localSys.status >= 200 && localSys.status < 300) {
+          return { ok: true, data: localSys.body.system ?? localSys.body };
+        }
+        if (localSys.status === 499) {
+          return {
+            ok: false,
+            code: String(localSys.body.code ?? 'CLIENT_ABORTED'),
+            status: 499,
+            message: String(localSys.body.message ?? 'Client disconnected.'),
+          };
+        }
+        if (localSys.status === 404 || localSys.status === 501) {
+          return {
+            ok: false,
+            code: 'UNSUPPORTED_GATEWAY_FEATURE',
+            status: 501,
+            message: String(localSys.body.message ?? 'Local osmat-runner does not expose system telemetry.'),
+          };
+        }
+        return {
+          ok: false,
+          code: String(localSys.body.code ?? localSys.body.error ?? `HTTP_${localSys.status}`),
+          status: localSys.status,
+          message: String(localSys.body.message ?? 'Unable to read local runner telemetry.'),
+        };
+      }
+    }
     const res = await agentHubClient.proxyJson(
       'GET',
       `/v3/remote/runners/${encodeURIComponent(runnerId)}/system`,

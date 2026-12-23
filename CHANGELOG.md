@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 本机直连回读、AbortSignal 穿透与 Android Socket 即时中止
+
+- Desktop 服务端抽离 `local-runner-readback.ts`，为离线本机 `osmat-runner` 补齐 `pc_control(read_session)`（经 `GET /api/events` + `GET /api/snapshot` 构建并经 `validateAndEnrichReadSessionPage` 校验）与 `pc_control(system_status)`（经 `GET /api/status`，缺遥测诚实返回 `501 UNSUPPORTED_GATEWAY_FEATURE`）；新增有界本地指令回执环形缓冲用于 `commandId` 对账及 `fetchLocalSessionDetailFallback` `commands` 填充，修正 `fetchLocalEventsFallback` 真实 `has_more` 计算；全链路透传 `AbortSignal` 至 `requestLocalApi`（发送前快速失败 `499 CLIENT_ABORTED`，POST 在途取消保留 `COMMAND_OUTCOME_UNKNOWN` 与 `commandId`）。
+- Android 端抽离 `AgentHubHttpCancelSupport.kt`，将 `onAbortableConnection` 从 `OnDeviceAgentRunner.runGuardedToolCall` 经 `AndroidCrossDeviceBridge` 与 `AndroidCrossDevicePcClient` 透传至 `AgentHubGatewayClient.proxyJson`，在 `openConnection` 后立即注册 `conn.disconnect()` 并在 `finally` 清理，且在携带 `onAbortableConnection` 时跳过 `inFlightGets` 合并以避免误伤共享 GET。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
