@@ -230,10 +230,16 @@ open class PhoneDirectWireClient(
                         if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, request.isCancelled)) continue
                         return cancelledOutcome(request.protocol)
                     }
-                    return errorOutcome(request.protocol, code, "HTTP $code: ${errBody.take(280)}")
+                    val safeErrBody = redactErrorText(errBody, request.apiKey).take(280)
+                    return errorOutcome(request.protocol, code, "HTTP $code: $safeErrBody")
                 }
-                return BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
+                val parsed = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
                     parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta, request.tools)
+                }
+                return if (parsed.errorMessage != null) {
+                    parsed.copy(errorMessage = redactErrorText(parsed.errorMessage, request.apiKey))
+                } else {
+                    parsed
                 }
             } catch (e: CancellationException) {
                 abortHook()
@@ -245,7 +251,8 @@ open class PhoneDirectWireClient(
                     if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], request.isCancelled)) continue
                     return cancelledOutcome(request.protocol)
                 }
-                return errorOutcome(request.protocol, 0, e.message ?: e::class.java.simpleName)
+                val safeMsg = redactErrorText(e.message ?: e::class.java.simpleName, request.apiKey)
+                return errorOutcome(request.protocol, 0, safeMsg)
             } finally {
                 request.onAbortableConnection?.invoke(null)
             }
@@ -672,5 +679,23 @@ open class PhoneDirectWireClient(
             if (!txt.isNullOrEmpty()) return txt
         }
         return obj["choices"].arrOrNull()?.firstOrNull().objOrNull()?.get("delta").objOrNull()?.get("content").strOrNull().orEmpty()
+    }
+
+    internal fun redactErrorText(rawMessage: String, secretToRedact: String?): String {
+        var redacted = rawMessage
+            .replace(URL_QUERY_SECRET_REGEX, "$1***")
+            .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
+        val trimmedSecret = secretToRedact?.trim().orEmpty()
+        if (trimmedSecret.length >= 6) {
+            redacted = redacted.replace(trimmedSecret, "***")
+        }
+        return redacted
+    }
+
+    companion object {
+        private val URL_QUERY_SECRET_REGEX =
+            Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
+        private val URL_USERINFO_SECRET_REGEX =
+            Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
     }
 }
