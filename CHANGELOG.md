@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复移动端轨迹编译器（`packages/mobile-bridge/src/trace-compiler.ts`）支付围栏截断与软键盘识别：命中首个支付标签事件后立即中止后续轨迹编译，确保 `checkout_handoff_fence` 始终为终态步骤且零支付后动作泄漏；收紧软键盘判定（校验显式 IME 标签、`isSoftKeyboard` 标记与输入框聚焦态，并将键盘区扩展至 `0.60 <= yNorm <= 1.00`），保留低位具名按钮为常规锚点，并将单次、慢速及底行软键盘敲击全部折叠为 `replay_allowed: false` 的 `type_parameter` 步骤。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

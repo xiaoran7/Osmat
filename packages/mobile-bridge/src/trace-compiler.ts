@@ -13,6 +13,7 @@ export interface RawTraceEvent {
   y: number;
   timestampMs: number;
   uiLabel?: string;
+  isSoftKeyboard?: boolean;
 }
 
 export interface InduceSkillFromTraceParams {
@@ -25,11 +26,12 @@ export interface InduceSkillFromTraceParams {
 }
 
 const SOFT_KEYBOARD_Y_MIN = 0.6;
-const SOFT_KEYBOARD_Y_MAX = 0.9;
-const MAX_KEYSTROKE_INTERVAL_MS = 2_500;
+const SOFT_KEYBOARD_Y_MAX = 1.0;
 
 const PAYMENT_LABEL_REGEX =
   /pay|payment|cashier|checkout|password|biometric|fingerprint|支付|付款|收银台|结算|免密|指纹|密码|确认交易|立即购买/i;
+const IME_LABEL_REGEX = /^(?:ime_|keyboard|soft_key)/i;
+const IME_SUBMIT_LABEL_REGEX = /^(?:ime_|keyboard_|soft_key_)?(?:done|enter|search|go|send|submit)$/i;
 const SEARCH_LABEL_REGEX = /search|query|find|搜索|查找|搜歌|搜商品/i;
 const INPUT_LABEL_REGEX = /input|edit|field|text|输入|编辑框|文本框/i;
 const SUBMIT_LABEL_REGEX = /submit|confirm|next|send|cart|加购|加入购物车|下一节|确定|发送|提交/i;
@@ -62,10 +64,30 @@ function isPaymentLabel(label?: string): boolean {
   return Boolean(label && PAYMENT_LABEL_REGEX.test(label));
 }
 
-function isSoftKeyboardCandidate(event: RawTraceEvent, yNorm: number): boolean {
+function isImeLabel(label?: string): boolean {
+  const trimmed = label?.trim();
+  return Boolean(trimmed && IME_LABEL_REGEX.test(trimmed));
+}
+
+function isImeSubmitLabel(label?: string): boolean {
+  const trimmed = label?.trim();
+  return Boolean(trimmed && IME_SUBMIT_LABEL_REGEX.test(trimmed));
+}
+
+function isSoftKeyboardCandidate(
+  event: RawTraceEvent,
+  yNorm: number,
+  inputFocused: boolean,
+): boolean {
   if (event.kind !== 'tap') return false;
   if (isPaymentLabel(event.uiLabel)) return false;
-  return yNorm >= SOFT_KEYBOARD_Y_MIN && yNorm <= SOFT_KEYBOARD_Y_MAX;
+  if (event.isSoftKeyboard === false) return false;
+  if (event.isSoftKeyboard === true) return true;
+  const trimmedLabel = event.uiLabel?.trim() ?? '';
+  if (trimmedLabel.length > 0) {
+    return isImeLabel(trimmedLabel);
+  }
+  return inputFocused && yNorm >= SOFT_KEYBOARD_Y_MIN && yNorm <= SOFT_KEYBOARD_Y_MAX;
 }
 
 function inferAnchorRole(label: string | undefined, yNorm: number): MobileScreenAnchor['role'] {
@@ -97,10 +119,11 @@ function inferMinimumStage(
 /**
  * Clean-room Trace Induction compiler:
  * 1. Normalizes raw pixel (x, y) into resolution-independent [0, 1] (xNorm, yNorm).
- * 2. Collapses consecutive soft-keyboard taps (0.60 <= yNorm <= 0.90) into a parameterized
- *    `type_parameter` step with `replay_allowed: false` for raw keyboard coordinates.
- * 3. Prepends `assert_app_state` entry guard and appends `checkout_handoff_fence` if any
- *    event label touches payment/cashier keywords.
+ * 2. Collapses soft-keyboard taps (explicit IME labels, `isSoftKeyboard: true`, or unlabeled
+ *    taps in 0.60 <= yNorm <= 1.00 while an input is focused) into parameterized `type_parameter`
+ *    steps with `replay_allowed: false` for raw keyboard coordinates.
+ * 3. Prepends `assert_app_state` entry guard and halts compilation immediately at the first
+ *    payment-labeled event so `checkout_handoff_fence` is always terminal.
  */
 export function induceSkillFromTrace(params: InduceSkillFromTraceParams): InducedMobileSkill {
   const { scenarioId, name, targetPackage, recordedWidth, recordedHeight, rawEvents } = params;
@@ -123,47 +146,49 @@ export function induceSkillFromTrace(params: InduceSkillFromTraceParams): Induce
   });
 
   let idx = 0;
+  let inputFocused = false;
   while (idx < rawEvents.length) {
     const current = rawEvents[idx]!;
     const currentNorm = normalizeEventCoords(current, recordedWidth, recordedHeight);
 
-    if (isSoftKeyboardCandidate(current, currentNorm.yNorm)) {
+    if (isSoftKeyboardCandidate(current, currentNorm.yNorm, inputFocused)) {
       const keyboardRun: RawTraceEvent[] = [current];
       let cursor = idx + 1;
-      while (cursor < rawEvents.length) {
+      let endedBySubmit = isImeSubmitLabel(current.uiLabel);
+      while (!endedBySubmit && cursor < rawEvents.length) {
         const prev = keyboardRun[keyboardRun.length - 1]!;
         const next = rawEvents[cursor]!;
         const nextNorm = normalizeEventCoords(next, recordedWidth, recordedHeight);
         const deltaMs = next.timestampMs - prev.timestampMs;
-        if (
-          !isSoftKeyboardCandidate(next, nextNorm.yNorm) ||
-          deltaMs < 0 ||
-          deltaMs > MAX_KEYSTROKE_INTERVAL_MS
-        ) {
+        if (!isSoftKeyboardCandidate(next, nextNorm.yNorm, inputFocused) || deltaMs < 0) {
           break;
         }
         keyboardRun.push(next);
         cursor += 1;
+        if (isImeSubmitLabel(next.uiLabel)) {
+          endedBySubmit = true;
+        }
       }
 
-      if (keyboardRun.length >= 2) {
-        const paramName = parameters.length === 0 ? 'query' : `input_${parameters.length + 1}`;
-        parameters.push(paramName);
-        steps.push({
-          index: steps.length,
-          op: 'type_parameter',
-          target: `ime.param.${paramName}`,
-          params: {
-            parameter: paramName,
-            collapsedKeystrokes: keyboardRun.length,
-            replay_allowed: false,
-          },
-          postcondition: `parameter_${paramName}_entered`,
-          risk: 'low',
-        });
-        idx = cursor;
-        continue;
+      const paramName = parameters.length === 0 ? 'query' : `input_${parameters.length + 1}`;
+      parameters.push(paramName);
+      steps.push({
+        index: steps.length,
+        op: 'type_parameter',
+        target: `ime.param.${paramName}`,
+        params: {
+          parameter: paramName,
+          collapsedKeystrokes: keyboardRun.length,
+          replay_allowed: false,
+        },
+        postcondition: `parameter_${paramName}_entered`,
+        risk: 'low',
+      });
+      if (endedBySubmit) {
+        inputFocused = false;
       }
+      idx = cursor;
+      continue;
     }
 
     const label = current.uiLabel?.trim() || `${current.kind}_${idx + 1}`;
@@ -179,11 +204,11 @@ export function induceSkillFromTrace(params: InduceSkillFromTraceParams): Induce
 
     if (isPaymentLabel(current.uiLabel)) {
       matchedPaymentLabels.push(label);
-      idx += 1;
-      continue;
+      break;
     }
 
     if (current.kind === 'swipe') {
+      inputFocused = false;
       steps.push({
         index: steps.length,
         op: 'ui_compact_query',
@@ -198,6 +223,7 @@ export function induceSkillFromTrace(params: InduceSkillFromTraceParams): Induce
         risk: 'low',
       });
     } else {
+      inputFocused = role === 'search_trigger' || role === 'text_input';
       steps.push({
         index: steps.length,
         op: 'tap_norm_anchor',
