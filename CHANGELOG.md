@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 125% CSS 缩放下移动端 `--vvh` 与远程桌面 `.rd-overlay` 纵向溢出：`syncDesktopWindowZoom` 同步写入/清理 `--osmat-css-zoom` 并派发 `osmat-window-zoom-changed`，`useMobileGesturesAndViewport` 按 `getActiveCssZoom()` 缩放 `--vvh` 并监听缩放与窗口尺寸变化，`.rd-overlay` 改用 `var(--vvh, calc(100dvh / var(--osmat-css-zoom, 1)))`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
