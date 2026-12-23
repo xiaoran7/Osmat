@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端输入框附件稳健性：`AgentHubComposer` 改为通过 `WeakMap` 分配稳定客户端 ID 并同步更新 `attachmentsRef.current`，修复连点移除附件误删相邻项及移除后立即重传触发误报 10 MiB 超限的问题；共用 `composerAttachmentIntake.ts` 的 `inferImageMediaType`，使 Android SAF 与桌面拖入的空 MIME 光栅图片（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`）正常识别并渲染缩略图预览。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
