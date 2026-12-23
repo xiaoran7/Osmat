@@ -58,11 +58,12 @@ export {
 export type { CustomCodemodeOptions } from './codemode-custom.js';
 
 export {
+  DurableParkError,
   parkRunOnSignal,
   resumeParkedRunWithSignal,
   sliceTranscriptWithGap,
 } from './durable-park.js';
-export type { ParkRunParams } from './durable-park.js';
+export type { DurableParkErrorCode, ParkRunParams } from './durable-park.js';
 
 export {
   AGENTS_MD_MAX_CHARS,

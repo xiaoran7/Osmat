@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Durable Park 唤醒与终态票据校验：`POST /v1/parks/:parkId/signal` 强制校验非空且匹配的 `wakeSignalKey`（缺失返 `400 missing_signal_key`、不匹配返 `409 signal_key_mismatch`）；`POST /v1/runs/:runId/park` 按现有票据拦截终态覆盖（`409 park_already_terminal`）与参数冲突（`409 park_conflict`），并对活跃同参重试幂等返回 `idempotentReplay: true`；`@osmat/harness` 新增同构 `DurableParkError` 并映射重复/过期唤醒为 `409 already_resumed` / `410 park_expired`；`store.saveParkedRun` 将 `expired` 票据显式归因为 `run.status = 'failed'` 与 `'run.expired'` 事件。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
