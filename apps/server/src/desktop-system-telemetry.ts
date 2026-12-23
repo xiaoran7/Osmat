@@ -150,7 +150,7 @@ const BLOCKED_OPENUU_RELAY_HOSTS = [
   'stun.cloudflare.com',
 ];
 
-function normalizeHttpUrl(raw: unknown): string | null {
+export function normalizeHttpUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 256) return null;
@@ -215,7 +215,7 @@ export function probeOpenUuConfigMetadata(candidatePaths?: string[]): DeviceRemo
     deviceCode,
     coordUrl,
     relayUrl,
-    binaryPath,
+    binaryPath: null,
   };
 }
 
