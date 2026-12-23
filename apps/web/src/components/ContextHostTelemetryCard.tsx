@@ -233,29 +233,32 @@ export function ContextHostTelemetryCard({
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const prevTargetKeyRef = useRef('');
+  const snapshotDeviceKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [localRunnerOnline, setLocalRunnerOnline] = useState<boolean | null>(null);
   const [isStale, setIsStale] = useState(false);
+  const activeSnapshot = snapshot && snapshotDeviceKeyRef.current === targetDeviceKey ? snapshot : null;
 
   useEffect(() => {
     return () => {
       seqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
+      snapshotDeviceKeyRef.current = '';
     };
   }, []);
 
   useEffect(() => {
-    if (!snapshot) { setIsStale(false); return; }
-    const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(snapshot);
+    if (!activeSnapshot) { setIsStale(false); return; }
+    const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(activeSnapshot);
     if (alreadyStale) { setIsStale(true); return; }
     setIsStale(false);
     if (ageMs === null) return;
     const timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
     return () => window.clearTimeout(timer);
-  }, [snapshot]);
+  }, [activeSnapshot]);
 
   useEffect(() => {
     if (!canQueryLocalHost) return;
@@ -294,6 +297,7 @@ export function ContextHostTelemetryCard({
       if (!targetDeviceKey) {
         seqRef.current += 1;
         prevTargetKeyRef.current = '';
+        snapshotDeviceKeyRef.current = '';
         setLoading(false);
         setSnapshot(null);
         setErrorMsg('');
@@ -301,11 +305,13 @@ export function ContextHostTelemetryCard({
       }
       if (prevTargetKeyRef.current !== targetDeviceKey) {
         prevTargetKeyRef.current = targetDeviceKey;
+        snapshotDeviceKeyRef.current = '';
         setSnapshot(null);
       }
       if (!targetIsLocalHost && !targetRunnerId) {
         seqRef.current += 1;
         setLoading(false);
+        snapshotDeviceKeyRef.current = '';
         setSnapshot(null);
         setErrorMsg(
           isEn
@@ -317,7 +323,6 @@ export function ContextHostTelemetryCard({
       if (!force && !targetIsLocalHost && !targetOnline) {
         seqRef.current += 1;
         setLoading(false);
-        setSnapshot(null);
         setErrorMsg(
           isEn
             ? 'Workstation is offline. Confirm Osmat is running on the computer, then retry.'
@@ -336,10 +341,10 @@ export function ContextHostTelemetryCard({
           const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
+            snapshotDeviceKeyRef.current = targetDeviceKey;
             setSnapshot(res.snapshot);
             if (res.snapshot.hostname?.trim()) setLocalHostname(res.snapshot.hostname.trim());
           } else {
-            setSnapshot(null);
             setErrorMsg(
               res.timedOut
                 ? (isEn ? 'Host telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
@@ -352,10 +357,10 @@ export function ContextHostTelemetryCard({
           const res = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
+            snapshotDeviceKeyRef.current = targetDeviceKey;
             setSnapshot(res.snapshot);
             return;
           }
-          setSnapshot(null);
           setErrorMsg(
             res.timedOut
               ? (isEn ? 'Workstation telemetry timed out after 10s. Check connection and retry.' : '读取工作站硬件状态超时（10s），请检查连接后重试。')
@@ -398,7 +403,7 @@ export function ContextHostTelemetryCard({
     remoteDesktop.openRemoteDesktop({
       ...effectiveTarget,
       deviceName:
-        effectiveTarget.isLocalHost && snapshot?.hostname ? snapshot.hostname : effectiveTarget.deviceName,
+        effectiveTarget.isLocalHost && activeSnapshot?.hostname ? activeSnapshot.hostname : effectiveTarget.deviceName,
     });
   };
 
@@ -408,21 +413,22 @@ export function ContextHostTelemetryCard({
     remoteDesktop.openDeviceDetail({
       ...effectiveTarget,
       deviceName:
-        effectiveTarget.isLocalHost && snapshot?.hostname ? snapshot.hostname : effectiveTarget.deviceName,
+        effectiveTarget.isLocalHost && activeSnapshot?.hostname ? activeSnapshot.hostname : effectiveTarget.deviceName,
     });
   };
 
   const isViewingSelfLocalPc = Boolean(effectiveTarget?.isLocalHost && canQueryLocalHost);
   const displayName =
-    effectiveTarget?.isLocalHost && !effectiveTarget.runnerId && snapshot?.hostname
-      ? snapshot.hostname
+    effectiveTarget?.isLocalHost && !effectiveTarget.runnerId && activeSnapshot?.hostname
+      ? activeSnapshot.hostname
       : (effectiveTarget?.deviceName ?? (isEn ? 'Workstation' : '电脑工作站'));
-  const powerLabel = formatCompactPower(snapshot, isEn);
-  const activityLabel = formatCompactActivity(snapshot, Boolean(effectiveTarget?.online), isEn);
-  const cpuPct = toNullablePct(snapshot?.cpu.usagePct);
-  const memPct = toNullablePct(snapshot?.memory.usedPct);
-  const diskPct = toNullablePct(snapshot?.disk.usedPct);
-  const sampledAtText = snapshot ? formatSampledAtLabel(snapshot.sampledAt) : '--';
+  const powerLabel = formatCompactPower(activeSnapshot, isEn);
+  const activityLabel = formatCompactActivity(activeSnapshot, Boolean(effectiveTarget?.online), isEn);
+  const cpuPct = toNullablePct(activeSnapshot?.cpu.usagePct);
+  const memPct = toNullablePct(activeSnapshot?.memory.usedPct);
+  const diskPct = toNullablePct(activeSnapshot?.disk.usedPct);
+  const sampledAtText = activeSnapshot ? formatSampledAtLabel(activeSnapshot.sampledAt) : '--';
+  const showStale = Boolean(activeSnapshot) && (isStale || Boolean(errorMsg) || (!targetIsLocalHost && !targetOnline));
   const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const canRetryProbe = targetIsLocalHost || Boolean(targetRunnerId);
   const sectionHeading =
@@ -526,15 +532,32 @@ export function ContextHostTelemetryCard({
             </div>
           </div>
 
-          {snapshot ? (
+          {activeSnapshot ? (
             <>
               <div className="ctx-host-os-line">
-                <span>{snapshot.osName}{snapshot.osVersion ? ` · ${snapshot.osVersion}` : ''}</span>
-                <span className="mono">{snapshot.arch}</span>
+                <span>{activeSnapshot.osName}{activeSnapshot.osVersion ? ` · ${activeSnapshot.osVersion}` : ''}</span>
+                <span className="mono">{activeSnapshot.arch}</span>
               </div>
-              {snapshot.cpu.model || snapshot.cpu.logicalCores > 0 ? (
-                <div className="ctx-host-cpu-model" title={snapshot.cpu.model}>
-                  {shortCpuLabel(snapshot.cpu.model, snapshot.cpu.logicalCores, isEn)}
+              {activeSnapshot.cpu.model || activeSnapshot.cpu.logicalCores > 0 ? (
+                <div className="ctx-host-cpu-model" title={activeSnapshot.cpu.model}>
+                  {shortCpuLabel(activeSnapshot.cpu.model, activeSnapshot.cpu.logicalCores, isEn)}
+                </div>
+              ) : null}
+
+              {errorMsg ? (
+                <div className="ctx-host-error" role="alert" style={{ borderColor: 'var(--danger-border)' }}>
+                  <p className="ctx-section-caption ctx-host-error-msg">{errorMsg}</p>
+                  {canRetryProbe ? (
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-subtle ctx-host-retry-btn"
+                      disabled={loading}
+                      onClick={() => void loadSnapshot(true)}
+                    >
+                      <IconRefresh size={12} className={loading ? 'is-spinning' : undefined} />
+                      <span>{isEn ? 'Retry' : '重试'}</span>
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -553,8 +576,8 @@ export function ContextHostTelemetryCard({
                   <div className="ctx-host-meter-head">
                     <span className="ctx-host-meter-label"><IconMemory size={12} /><span>{isEn ? 'RAM' : '内存'}</span></span>
                     <span className="ctx-host-meter-val tabular">
-                      {snapshot.memory.totalBytes !== null
-                        ? `${formatStorageBytes(snapshot.memory.usedBytes)} / ${formatStorageBytes(snapshot.memory.totalBytes)}${memPct !== null ? ` (${memPct}%)` : ''}`
+                      {activeSnapshot.memory.totalBytes !== null
+                        ? `${formatStorageBytes(activeSnapshot.memory.usedBytes)} / ${formatStorageBytes(activeSnapshot.memory.totalBytes)}${memPct !== null ? ` (${memPct}%)` : ''}`
                         : unavailableText}
                     </span>
                   </div>
@@ -567,11 +590,11 @@ export function ContextHostTelemetryCard({
                   <div className="ctx-host-meter-head">
                     <span className="ctx-host-meter-label">
                       <IconHardDrive size={12} />
-                      <span>{isEn ? 'Disk' : '磁盘'}{snapshot.disk.mount ? ` ${snapshot.disk.mount}` : ''}</span>
+                      <span>{isEn ? 'Disk' : '磁盘'}{activeSnapshot.disk.mount ? ` ${activeSnapshot.disk.mount}` : ''}</span>
                     </span>
                     <span className="ctx-host-meter-val tabular">
-                      {snapshot.disk.totalBytes !== null
-                        ? `${isEn ? `${formatStorageBytes(snapshot.disk.freeBytes)} free` : `余 ${formatStorageBytes(snapshot.disk.freeBytes)}`}${diskPct !== null ? ` (${diskPct}%)` : ''}`
+                      {activeSnapshot.disk.totalBytes !== null
+                        ? `${isEn ? `${formatStorageBytes(activeSnapshot.disk.freeBytes)} free` : `余 ${formatStorageBytes(activeSnapshot.disk.freeBytes)}`}${diskPct !== null ? ` (${diskPct}%)` : ''}`
                         : unavailableText}
                     </span>
                   </div>
@@ -581,14 +604,14 @@ export function ContextHostTelemetryCard({
                 </div>
               </div>
 
-              {snapshot.sampledAt || snapshot.cached || isStale ? (
+              {activeSnapshot.sampledAt || activeSnapshot.cached || showStale ? (
                 <div className="ctx-host-freshness" role="status">
-                  <time className="tabular" dateTime={snapshot.sampledAt || undefined} title={snapshot.sampledAt || undefined}>
+                  <time className="tabular" dateTime={activeSnapshot.sampledAt || undefined} title={activeSnapshot.sampledAt || undefined}>
                     {isEn ? `Sampled ${sampledAtText}` : `采样 ${sampledAtText}`}
                   </time>
                   <span className="ctx-host-freshness-meta">
-                    {snapshot.cached ? <span className="ctx-host-fresh-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
-                    {isStale ? (
+                    {activeSnapshot.cached ? <span className="ctx-host-fresh-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
+                    {showStale ? (
                       <button
                         type="button"
                         className="ctx-host-fresh-pill is-stale"

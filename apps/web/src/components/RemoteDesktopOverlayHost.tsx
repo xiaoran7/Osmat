@@ -16,7 +16,8 @@ const RemoteDesktopStage = lazy(() =>
   import('./RemoteDesktopStage').then((m) => ({ default: m.RemoteDesktopStage })),
 );
 
-export type LiveTelemetryAgentHubSource = Pick<AgentHubGlobalStore, 'runners' | 'sessions'>;
+export type LiveTelemetryAgentHubSource = Pick<AgentHubGlobalStore, 'runners' | 'sessions'> &
+  Partial<Pick<AgentHubGlobalStore, 'lastSyncedAt' | 'loading'>>;
 
 export function resolveLiveDeviceDetailTarget(
   detailTarget: ActiveDeviceDetailTarget | null,
@@ -38,7 +39,13 @@ export function resolveLiveDeviceDetailTarget(
       if (runningTaskCount === detailTarget.runningTaskCount) return detailTarget;
       return { ...detailTarget, runningTaskCount };
     }
-    return detailTarget;
+    const hasLastSyncedAt = 'lastSyncedAt' in agentHub && agentHub.lastSyncedAt !== undefined;
+    const inventoryLoaded =
+      runners.length > 0 || (hasLastSyncedAt ? agentHub.lastSyncedAt !== null : !agentHub.loading);
+    if (!inventoryLoaded || (!detailTarget.online && detailTarget.runningTaskCount === 0)) {
+      return detailTarget;
+    }
+    return { ...detailTarget, online: false, runningTaskCount: 0 };
   }
   const runningTaskCount = sessions.filter(
     (s) => s.runnerId === matchedRunner.id && isRemoteSessionRunning(s),
@@ -82,7 +89,7 @@ export function RemoteDesktopOverlayHost({
   const isEn = locale === 'en';
   const resolvedTarget = useMemo(
     () => resolveLiveDeviceDetailTarget(remoteDesktop.detailTarget, agentHub),
-    [agentHub?.runners, agentHub?.sessions, remoteDesktop.detailTarget],
+    [agentHub?.lastSyncedAt, agentHub?.loading, agentHub?.runners, agentHub?.sessions, remoteDesktop.detailTarget],
   );
 
   return (

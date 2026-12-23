@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 硬件遥测快照保留与离线执行器对账
+
+- 修复 `DeviceDetailSheet` 与 `ContextHostTelemetryCard` 在同设备手动刷新失败/超时或在线转离线时清空已采样 CPU/内存/磁盘与 `sampledAt` 的问题：引入 `snapshotDeviceKeyRef` 绑定快照归属，同设备失败或离线时保留最后有效读数、标记 `已过期` 并展示带手动重试按钮的行内 `role="alert"` 诊断提示条；切换 `targetDeviceKey` 或解绑/关闭时立即清空快照，零跨设备串台。
+- 修复 `RemoteDesktopOverlayHost` 的 `resolveLiveDeviceDetailTarget` 在远端 Runner 从已加载列表移除后仍停留在在线态与旧运行任务数的问题，同时在首次同步完成前避免误翻离线。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

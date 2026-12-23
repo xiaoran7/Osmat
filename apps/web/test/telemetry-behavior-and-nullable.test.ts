@@ -118,6 +118,24 @@ function findButtonByText(node: ReactNode, label: string): { onClick?: () => voi
   return findButtonByText(props.children, label);
 }
 
+function findElement(
+  node: ReactNode,
+  predicate: (el: { type: unknown; props: Record<string, unknown> }) => boolean,
+): { type: unknown; props: Record<string, unknown> } | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findElement(child, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (!isValidElement(node)) return null;
+  const props = node.props as Record<string, unknown>;
+  if (predicate({ type: node.type, props })) return { type: node.type, props };
+  return findElement(props.children as ReactNode, predicate);
+}
+
 function collectText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(collectText).join('');
@@ -245,5 +263,159 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     expect(text).toContain('37%');
     expect(text).toContain('磁盘指标暂不可用');
     expect(text).not.toContain('0 B');
+  });
+
+  it('DeviceDetailSheet retains keyed snapshot as stale with inline alert on 504 refresh failure, offline transition, and clears on cross-device switch', async () => {
+    let mode: 'ok' | 'fail504' | 'recovered' = 'ok';
+    const recoveredSnap: DeviceSystemSnapshot = {
+      ...partialSnap,
+      cpu: { ...partialSnap.cpu, usagePct: 52 },
+      sampledAt: '2026-12-22T08:05:00Z',
+    };
+    const fetchMock = vi.fn(async () => {
+      if (mode === 'fail504') return new Response('Gateway Timeout', { status: 504 });
+      return Response.json({ system: mode === 'recovered' ? recoveredSnap : partialSnap });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('window', { setTimeout, clearTimeout, location: new URL('http://localhost/') });
+
+    const h = createHarness();
+    harnessBox.current = h;
+    const renderSheet = (target: { deviceKey: string; deviceName: string; runnerId: string; online: boolean; runningTaskCount: number }) => {
+      resetCursors(h);
+      return DeviceDetailSheet({
+        target,
+        remoteDesktop: stubStore,
+        isEn: false,
+        onClose: () => {},
+        onViewTasks: () => {},
+        onToast: () => {},
+      });
+    };
+
+    const devA = { deviceKey: 'r-a', deviceName: 'Alpha-PC', runnerId: 'r-a', online: true, runningTaskCount: 1 };
+    renderSheet(devA);
+    await new Promise((r) => setTimeout(r, 0));
+    const loadedTree = renderSheet(devA);
+    expect(collectText(loadedTree)).toContain('37%');
+    expect(collectText(loadedTree)).toContain('16.0 GB');
+
+    // 1. Same-device 504 manual refresh failure: retain snapshot, mark stale, show inline role="alert" with Retry
+    mode = 'fail504';
+    const refreshBtn = findButtonByText(loadedTree, '刷新');
+    expect(refreshBtn?.onClick).toBeTypeOf('function');
+    refreshBtn?.onClick?.();
+    await new Promise((r) => setTimeout(r, 0));
+    const failedTree = renderSheet(devA);
+    const failedText = collectText(failedTree);
+    expect(failedText).toContain('37%');
+    expect(failedText).toContain('16.0 GB');
+    expect(failedText).toContain('已过期');
+    expect(findElement(failedTree, (el) => el.props.className === 'dev-telemetry-pill is-stale')).not.toBeNull();
+    const alertBox = findElement(failedTree, (el) => el.props.role === 'alert');
+    expect(alertBox).not.toBeNull();
+
+    // Retry from inline alert recovers and clears alert
+    mode = 'recovered';
+    const retryBtn = findButtonByText(alertBox?.props.children as ReactNode, '重试');
+    expect(retryBtn?.onClick).toBeTypeOf('function');
+    retryBtn?.onClick?.();
+    await new Promise((r) => setTimeout(r, 0));
+    const recoveredTree = renderSheet(devA);
+    expect(collectText(recoveredTree)).toContain('52%');
+    expect(findElement(recoveredTree, (el) => el.props.role === 'alert')).toBeNull();
+
+    // 2. Same-device online: true -> false transition retains snapshot as stale with inline offline alert
+    const devAOffline = { ...devA, online: false, runningTaskCount: 0 };
+    renderSheet(devAOffline);
+    await Promise.resolve();
+    const offlineTree = renderSheet(devAOffline);
+    const offlineText = collectText(offlineTree);
+    expect(offlineText).toContain('52%');
+    expect(offlineText).toContain('已过期');
+    expect(findElement(offlineTree, (el) => el.props.role === 'alert')).not.toBeNull();
+    const remoteBtn = findButtonByText(offlineTree, '远程操控') as { disabled?: boolean } | null;
+    expect(remoteBtn?.disabled).toBe(true);
+
+    // 3. Switching to a different device clears prior snapshot immediately with zero cross-device bleed
+    const devB = { deviceKey: 'r-b', deviceName: 'Beta-PC', runnerId: 'r-b', online: false, runningTaskCount: 0 };
+    const switchedTree = renderSheet(devB);
+    const switchedText = collectText(switchedTree);
+    expect(switchedText).not.toContain('52%');
+    expect(switchedText).not.toContain('Ryzen 9');
+    expect(switchedText).toContain('工作站当前离线');
+  });
+
+  it('ContextHostTelemetryCard retains keyed snapshot as stale with inline alert on 504 failure and offline transition, and clears on device switch', async () => {
+    let fail504 = false;
+    const fetchMock = vi.fn(async () => {
+      if (fail504) return new Response('Gateway Timeout', { status: 504 });
+      return Response.json({ system: partialSnap });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('window', { setTimeout, clearTimeout, location: new URL('http://localhost/') });
+
+    const h = createHarness();
+    harnessBox.current = h;
+    const productStore = {
+      connectionMode: 'platform-gateway',
+      hostCapabilities: { platform: 'browser' },
+      pushToast: () => {}, setSettingsOpen: () => {}, openContextSidebar: () => {},
+    } as unknown as OsmatProductStore;
+
+    const renderCard = (
+      runners: Array<{ id: string; deviceName: string; online: boolean }>,
+      activeRunner: { id: string; deviceName: string; online: boolean },
+    ) => {
+      resetCursors(h);
+      return ContextHostTelemetryCard({
+        store: productStore,
+        agentHub: { runners, sessions: [], activeRunner } as unknown as AgentHubGlobalStore,
+        remoteDesktop: stubStore,
+      });
+    };
+
+    const rA = { id: 'r-a', deviceName: 'Alpha-PC', online: true };
+    const rB = { id: 'r-b', deviceName: 'Beta-PC', online: false };
+    renderCard([rA, rB], rA);
+    await new Promise((r) => setTimeout(r, 0));
+    const loadedTree = renderCard([rA, rB], rA);
+    expect(collectText(loadedTree)).toContain('37%');
+    expect(collectText(loadedTree)).toContain('16.0 GB / 32.0 GB (50%)');
+
+    // 1. Same-device 504 manual refresh failure: retain snapshot, show stale pill and inline alert with Retry
+    fail504 = true;
+    const refreshBtn = findElement(
+      loadedTree,
+      (el) => el.type === 'button' && el.props['aria-label'] === '刷新电脑硬件信息',
+    );
+    expect(refreshBtn?.props.onClick).toBeTypeOf('function');
+    (refreshBtn?.props.onClick as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    const failedTree = renderCard([rA, rB], rA);
+    expect(collectText(failedTree)).toContain('37%');
+    expect(collectText(failedTree)).toContain('16.0 GB / 32.0 GB (50%)');
+    expect(findElement(failedTree, (el) => el.props.className === 'ctx-host-fresh-pill is-stale')).not.toBeNull();
+    const alertEl = findElement(failedTree, (el) => el.props.role === 'alert');
+    expect(alertEl).not.toBeNull();
+    expect(findButtonByText(alertEl?.props.children as ReactNode, '重试')).not.toBeNull();
+
+    // 2. Same-device online -> offline transition retains snapshot as stale with inline offline banner
+    fail504 = false;
+    const rAOffline = { ...rA, online: false };
+    renderCard([rAOffline, rB], rAOffline);
+    await Promise.resolve();
+    const offlineTree = renderCard([rAOffline, rB], rAOffline);
+    expect(collectText(offlineTree)).toContain('37%');
+    expect(findElement(offlineTree, (el) => el.props.className === 'ctx-host-fresh-pill is-stale')).not.toBeNull();
+    expect(findElement(offlineTree, (el) => el.props.role === 'alert')).not.toBeNull();
+
+    // 3. Cross-device switch to Beta-PC clears Alpha-PC snapshot immediately
+    renderCard([rAOffline, rB], rB);
+    await Promise.resolve();
+    const switchedTree = renderCard([rAOffline, rB], rB);
+    const switchedText = collectText(switchedTree);
+    expect(switchedText).not.toContain('37%');
+    expect(switchedText).not.toContain('Ryzen 9');
   });
 });

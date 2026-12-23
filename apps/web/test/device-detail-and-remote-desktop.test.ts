@@ -347,6 +347,17 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
       { runners: [], sessions: [{ runnerId: 'other', online: true, executionState: 'running' } as never] },
     );
     expect(unboundLocal?.runningTaskCount).toBe(0);
+    expect(resolveLiveDeviceDetailTarget(baseTarget, {
+      runners: [{ id: 'dev-other', deviceName: 'Other-PC', online: true } as never],
+      sessions: [],
+    })).toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], lastSyncedAt: 1_700_000_000_000, loading: false }))
+      .toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], lastSyncedAt: null, loading: false })).toBe(baseTarget);
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], loading: true })).toBe(baseTarget);
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], loading: false }))
+      .toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+    expect(resolveLiveDeviceDetailTarget(offline!, { runners: [], sessions: [], lastSyncedAt: 1_700_000_000_000 })).toBe(offline);
 
     const stubStore: RemoteDesktopStore = {
       detailTarget: null, activeDesktopTarget: null,
