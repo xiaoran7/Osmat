@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 服务端桌面窗口截图（`desktopInspect` `capture_window`）：将临时目录创建、BMP 读取、PNG 写入与 `pruneCapturesDir` 清理改为 `node:fs/promises` 异步 I/O，将 PNG 压缩由 `deflateSync` 改为 `promisify(deflate)` 并直接写入 `pngBuffer`（消除冗余 base64 解码），降低高分辨率截屏对 Node.js 事件循环的阻塞。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
