@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地 MCP 连接池跨项目串台与清理残留：项目级 `.Osmat/mcp.json` stdio 服务默认按 `workspaceRoot` 归一化 `cwd`（相对路径基于工作区解析），配置重载按作用域签名即时淘汰禁用/移除的 stdio 进程与 HTTP 会话（不误伤其他仍引用的作用域），Streamable HTTP 初始化接入连接池单调代次守卫防止 `disposeLocalMcpPool` 竞态回填，stdio 统一独立进程组并复用 `killProcessTreeSafe` 清理子进程树。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
