@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 跨设备委派重置游标与 Android 裁剪折叠：Desktop（`validateAndEnrichReadSessionPage`）与 Android（`AndroidCrossDevicePcClient`）在网关返回严格布尔 `reset: true` 时接受 `cursor < after` 并保留 `reset: true`，非重置回退仍返回 `CURSOR_REGRESSION`；双端上下文检查点（`pcSessionNotes` / `sessionContext`）按 `reset: true` 重置游标并将并发会话保留上限由 3 扩至 8（优先保留未决 `commandId` 与 `running` 会话）；Android 160 条裁剪将丢弃的 `pc_control` 游标折叠进 `checkpointContext.pcSessions`（抽离 `PcSessionContextSupport.kt`），16 KiB 持久化压缩保留 `reset` 并在首条回复超限时截断预览附加 `replyTruncated: true`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

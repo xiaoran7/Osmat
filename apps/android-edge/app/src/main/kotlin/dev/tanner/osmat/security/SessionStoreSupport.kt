@@ -99,6 +99,26 @@ internal object SessionStoreSupport {
             if (anchor >= 0) start++
         }
         while (start < messages.size && isToolRole(messages[start].role)) start++
+        if (checkpoint in 0 until start) {
+            val tail = messages.drop(start)
+            val anchorMsg = if (PcSessionContextSupport.hasFoldablePcControl(messages, checkpoint + 1, start)) {
+                PcSessionContextSupport.foldDroppedPcControlAnchor(messages[checkpoint], messages, checkpoint + 1, start)
+            } else {
+                messages[checkpoint]
+            }
+            return listOf(anchorMsg) + tail
+        }
+        if (checkpoint < 0 && maxMessages > 1 && PcSessionContextSupport.hasFoldablePcControl(messages, 0, start)) {
+            if (messages.size - start >= maxMessages) {
+                var nextStart = (messages.size - maxMessages + 1).coerceAtLeast(start + 1)
+                val nextUser = (nextStart until messages.lastIndex).firstOrNull { messages[it].role == "user" }
+                if (nextUser != null) nextStart = nextUser
+                while (nextStart < messages.size && isToolRole(messages[nextStart].role)) nextStart++
+                start = nextStart
+            }
+            val compactAnchor = PcSessionContextSupport.foldDroppedPcControlAnchor(null, messages, 0, start)
+            return listOf(compactAnchor) + messages.drop(start)
+        }
         val tail = messages.drop(start)
         return if (anchor in 0 until start) listOf(messages[anchor]) + tail else tail
     }

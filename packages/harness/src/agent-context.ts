@@ -82,6 +82,7 @@ export function contextMeter(system: string[], tools: WireToolSchema[], messages
 }
 
 const UNRESOLVED_COMMAND_STATUSES = new Set(['queued', 'indeterminate', 'pending']);
+const MAX_RETAINED_PC_SESSIONS = 8;
 
 function isUnresolvedCommandStatus(status?: string): boolean {
   return !status || UNRESOLVED_COMMAND_STATUSES.has(status.toLowerCase());
@@ -97,7 +98,30 @@ interface PcSessionState {
   code?: string;
 }
 
-// Rebuild chronologically per (runnerId, hubSessionId) with monotonic max(cursor) and unresolved commandId retention.
+function isPriorityPcSession(session: PcSessionState): boolean {
+  return (Boolean(session.commandId) && isUnresolvedCommandStatus(session.status)) ||
+    session.state?.toLowerCase() === 'running';
+}
+
+function selectRetainedPcSessions(all: PcSessionState[], cap = MAX_RETAINED_PC_SESSIONS): PcSessionState[] {
+  if (all.length <= cap) return all;
+  const kept = new Set<number>();
+  const priority: number[] = [];
+  const other: number[] = [];
+  all.forEach((session, idx) => {
+    if (isPriorityPcSession(session)) priority.push(idx);
+    else other.push(idx);
+  });
+  if (priority.length >= cap) {
+    for (const idx of priority.slice(-cap)) kept.add(idx);
+  } else {
+    for (const idx of priority) kept.add(idx);
+    for (const idx of other.slice(-(cap - priority.length))) kept.add(idx);
+  }
+  return all.filter((_, idx) => kept.has(idx));
+}
+
+// Rebuild chronologically per (runnerId, hubSessionId) with reset-aware cursor tracking and unresolved commandId retention.
 function pcSessionNotes(branch: SessionTreeEntry[]) {
   const sessions = new Map<string, PcSessionState>();
   for (const entry of branch) {
@@ -113,7 +137,8 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     ) continue;
     const key = JSON.stringify([runnerId, hubSessionId]);
     const prev = sessions.get(key);
-    const cursor = prev ? Math.max(prev.cursor, data.cursor) : data.cursor;
+    const isReset = data.reset === true;
+    const cursor = prev && !isReset ? Math.max(prev.cursor, data.cursor) : data.cursor;
     const isLocal = data.local === true;
     const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
     const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
@@ -157,7 +182,7 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
       code,
     });
   }
-  return Array.from(sessions.values()).slice(-3).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
+  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
     `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
   );
 }

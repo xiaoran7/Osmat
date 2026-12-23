@@ -17,6 +17,7 @@ import {
   routeTaskAndModel,
   runAdaptiveAgentLoop,
 } from '../src/index.js';
+import { prepareCheckpoint } from '../src/agent-context.js';
 
 const FRONTIER_MODEL: ModelDescriptor = {
   id: 'anthropic/claude-opus-4-6',
@@ -460,5 +461,54 @@ describe('@osmat/harness — Bounded Prefetch Drain (#43), Usage Separation (#82
     expect(capRes.ok).toBe(false);
     expect(capCalls).toBe(7); // T1 fail+retry(1), T2 ok, T3 fail+retry(2), T4 ok, T5 fail (cap=2 reached, no 3rd retry)
     expect(capRes.compactionsTriggered).toBe(2);
+  });
+
+  it('prepareCheckpoint honors pc_control reset: true cursor and retains up to 8 prioritized concurrent sessions', () => {
+    const mkEntry = (id: string, parentId: string | null, kind: SessionTreeEntry['kind'], content: string, toolName?: string): SessionTreeEntry => ({
+      id, parentId, timestamp: '2026-12-23T00:00:00Z', kind, harnessMode: 'pi-sovereign', content, ...(toolName ? { toolName } : {}),
+    });
+    const resetEntries: SessionTreeEntry[] = [
+      mkEntry('u1', null, 'user', 'delegate pc task'),
+      mkEntry('t1', 'u1', 'tool_result', JSON.stringify({ ok: true, data: { runnerId: 'pc-1', hubSessionId: 'hub-r', cursor: 20, state: 'running' } }), 'pc_control'),
+      mkEntry('t2', 't1', 'tool_result', JSON.stringify({ ok: true, data: { runnerId: 'pc-1', hubSessionId: 'hub-r', cursor: 3, reset: true, state: 'running' } }), 'pc_control'),
+    ];
+    const cpReset = prepareCheckpoint({
+      request: { trigger: 'manual', summary: 'post-reset', goal: 'delegate pc task', keepRecentTurns: 1 },
+      entries: resetEntries, leaf: 't2', messages: [{ role: 'user', content: 'delegate pc task' }],
+      system: ['sys'], protocol: 'openai-chat', currentPromptId: 'u1', currentPrompt: 'delegate pc task',
+      readFiles: new Set(), modifiedFiles: [], todos: [], constraints: [],
+    });
+    expect(cpReset.summary).toContain('"hubSessionId":"hub-r"');
+    expect(cpReset.summary).toContain('"after":3');
+    expect(cpReset.summary).not.toContain('"after":20');
+
+    // 10 concurrent sessions: 2 older active (1 unresolved commandId, 1 running) + 8 newer idle -> retain both active + 6 newest idle (cap 8)
+    const multiEntries: SessionTreeEntry[] = [mkEntry('u0', null, 'user', 'track many sessions')];
+    let prevId = 'u0';
+    for (let i = 1; i <= 10; i++) {
+      const data = i === 1
+        ? { runnerId: 'pc-1', hubSessionId: 'hub-1', cursor: 10, commandId: 'cmd-pending', status: 'queued', state: 'idle' }
+        : i === 2
+          ? { runnerId: 'pc-1', hubSessionId: 'hub-2', cursor: 12, state: 'running' }
+          : { runnerId: 'pc-1', hubSessionId: `hub-${i}`, cursor: 10 + i, state: 'idle' };
+      const id = `m${i}`;
+      multiEntries.push(mkEntry(id, prevId, 'tool_result', JSON.stringify({ ok: true, data }), 'pc_control'));
+      prevId = id;
+    }
+    const cpMulti = prepareCheckpoint({
+      request: { trigger: 'manual', summary: 'multi', goal: 'track many sessions', keepRecentTurns: 1 },
+      entries: multiEntries, leaf: prevId, messages: [{ role: 'user', content: 'track many sessions' }],
+      system: ['sys'], protocol: 'openai-chat', currentPromptId: 'u0', currentPrompt: 'track many sessions',
+      readFiles: new Set(), modifiedFiles: [], todos: [], constraints: [],
+    });
+    const noteLines = cpMulti.summary.split('\n').filter((line) => line.startsWith('pc_control read_session: '));
+    expect(noteLines).toHaveLength(8);
+    const hubs = noteLines.map((line) => JSON.parse(line.slice('pc_control read_session: '.length)).hubSessionId);
+    expect(hubs).toContain('hub-1');
+    expect(hubs).toContain('hub-2');
+    expect(hubs).toContain('hub-10');
+    expect(hubs).toContain('hub-5');
+    expect(hubs).not.toContain('hub-3');
+    expect(hubs).not.toContain('hub-4');
   });
 });
