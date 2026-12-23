@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 云端网关冷启动资源与预加载瘦身
+
+- 合并 `index.html`、`BrandLogo` 与 `agenthubSessionTree` 品牌图标为单一 `icons/osma-icon-128.png`，消除冷启动重复拉取 `osma-icon-192.png`/`osma-icon-64.png`/`favicon.ico`；网关构建默认改用系统字体栈（`VITE_OSMAT_REMOTE_FONTS=true` 可显式开启远程字体）；`scheduleIdlePreloads` 在网关模式下延后至首次用户交互后启动（保留悬停/聚焦 `intentPreloadHandlers`）；将 `context-sidebar.css`、`magpie-plugin.css`、`magpie-stage.css` 与 `settings-page.css` 拆分至对应懒加载组件，显著缩减首屏传输体积。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

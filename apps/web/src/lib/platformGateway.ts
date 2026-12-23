@@ -120,6 +120,17 @@ export function isPlatformGatewayBuild(): boolean {
   return import.meta.env.VITE_OSMAT_PLATFORM_MODE === 'gateway';
 }
 
+export function shouldLoadRemoteWebFonts(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  if (!window.location?.protocol?.startsWith('http')) return false;
+  if ((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge) return false;
+  if (isPlatformGatewayBuild()) {
+    return import.meta.env.VITE_OSMAT_REMOTE_FONTS === 'true';
+  }
+  return true;
+}
+
 export function publicAssetUrl(relPath: string): string {
   const clean = relPath.replace(/^\.?\//, '');
   return isPlatformGatewayBuild() ? `/${clean}` : `./${clean}`;

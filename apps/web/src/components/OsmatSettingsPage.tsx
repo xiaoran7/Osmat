@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { memo, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
+import '../styles/settings-page.css';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
 import { usePlatformGateway } from '../lib/platformGateway';

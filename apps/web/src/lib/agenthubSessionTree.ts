@@ -267,7 +267,7 @@ export function getAgentBrandMeta(rawAgent: string | undefined): AgentBrandMeta 
     case 'grok':
       return { id: 'grok', label: 'Grok', iconSrc: publicAssetUrl('icons/models/grok.svg'), mono: true };
     case 'osmat':
-      return { id: 'osmat', label: 'Osmat', iconSrc: publicAssetUrl('icons/osma-icon-64.png'), mono: false };
+      return { id: 'osmat', label: 'Osmat', iconSrc: publicAssetUrl('icons/osma-icon-128.png'), mono: false };
     case 'opencode':
       return { id: 'opencode', label: 'OpenCode', iconSrc: null, mono: true };
     default:
