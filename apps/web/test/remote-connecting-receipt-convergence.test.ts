@@ -192,6 +192,8 @@ describe('Remote connecting stall & workstation receipt convergence', () => {
     const receiptMismatchRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '回执ID不匹配' }, 'cmd-orig-1');
     expect(receiptMismatchRes).toMatchObject({
       ok: false,
+      status: 200,
+      data: null,
       errorCode: 'command_outcome_unknown',
       outcome: 'indeterminate',
       clientCmdId: 'cmd-orig-1',
@@ -201,6 +203,8 @@ describe('Remote connecting stall & workstation receipt convergence', () => {
     const queuedMismatchRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '队列ID不匹配' }, 'cmd-orig-2');
     expect(queuedMismatchRes).toMatchObject({
       ok: false,
+      status: 202,
+      data: null,
       errorCode: 'command_outcome_unknown',
       outcome: 'indeterminate',
       clientCmdId: 'cmd-orig-2',

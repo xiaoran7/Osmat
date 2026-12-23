@@ -102,8 +102,9 @@ export function classifyRemoteCommandResult<TData extends {
   if ((receipt?.client_cmd_id && receipt.client_cmd_id !== clientCmdId) ||
       (result.data?.client_cmd_id && result.data.client_cmd_id !== clientCmdId)) {
     return {
-      ...result,
       ok: false,
+      status: result.status,
+      data: null,
       errorCode: 'command_outcome_unknown',
       errorMessage: UNKNOWN_OUTCOME_MESSAGE,
       outcome: 'indeterminate',
