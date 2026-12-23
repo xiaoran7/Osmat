@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Harness 结构化确定性检查点提取与行边界结转
+
+- 抽离 `packages/harness/src/checkpoint-extractor.ts` 并在 `prepareCheckpoint` 中确定性提取陈旧 `delegate_subagent`（含 `filesModified` 合并）、`mode_handoff` 升级决策及 `exec_shell`/`bash`/`termux_exec`/失败 `tool_result` 摘要，保持同步、零模型调用且同构无 `node:*`/DOM 依赖。
+- 填充 `CompactionPayload.inProgress`（来自 `status === "in_progress"` 待办）与 `keyDecisions`（来自 `mode_handoff`、手动 `/compact` focus、`context_checkpoint` 可选 `keyDecisions` 与前序结转）；将 `done` 升级为离散去重行条目并按字符/条数预算整条结转（优先保留子代理、验证、报错等固定条目，兼容旧版单字符串换行拆分），同步增强 `buildStructuredCompactionSummary` 结构化分区渲染。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
