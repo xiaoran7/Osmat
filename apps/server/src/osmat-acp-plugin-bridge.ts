@@ -140,31 +140,54 @@ function bumpCancelGeneration(sid) {
   return next;
 }
 
+function sameOrigin(a, b) {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function readHubEndpoint() {
   const envUrl = (process.env.OSMAT_LOCAL_HUB_URL || '').trim().replace(/\\/+$/, '');
   const envToken = (process.env.OSMAT_LOCAL_HUB_TOKEN || '').trim();
+  if (envUrl && envToken) return { url: envUrl, token: envToken };
   const osmatDataDir = (process.env.OSMAT_DATA_DIR || '').trim();
   const osmatHome = (process.env.OSMAT_HOME || '').trim();
-  const candidates = [
-    osmatDataDir ? join(osmatDataDir, 'local-hub-runtime.json') : '',
-    osmatHome ? join(osmatHome, 'local-hub-runtime.json') : '',
-    DEFAULT_DATA_DIR ? join(DEFAULT_DATA_DIR, 'local-hub-runtime.json') : '',
-    join(homedir(), '.Osmat', 'local-hub-runtime.json'),
-  ].filter(Boolean);
+  const hasExplicitHome = Boolean(osmatDataDir || osmatHome);
+  const candidates = (hasExplicitHome
+    ? [
+        osmatDataDir ? join(osmatDataDir, 'local-hub-runtime.json') : '',
+        osmatHome ? join(osmatHome, 'local-hub-runtime.json') : '',
+      ]
+    : [
+        DEFAULT_DATA_DIR ? join(DEFAULT_DATA_DIR, 'local-hub-runtime.json') : '',
+        join(homedir(), '.Osmat', 'local-hub-runtime.json'),
+      ]
+  ).filter(Boolean);
   for (const file of candidates) {
     try {
       if (!existsSync(file)) continue;
       const parsed = JSON.parse(readFileSync(file, 'utf8'));
       const url = typeof parsed?.url === 'string' && parsed.url.trim() ? parsed.url.trim().replace(/\\/+$/, '') : '';
       const token = typeof parsed?.token === 'string' ? parsed.token.trim() : '';
-      if (url) return { url: envUrl || url, token: envToken || token };
+      if (!url) continue;
+      if (envUrl) {
+        if (sameOrigin(envUrl, url)) return { url: envUrl, token: envToken || token };
+        continue;
+      }
+      return { url, token: envToken || token };
     } catch { /* ignore */ }
   }
-  return { url: envUrl || 'http://127.0.0.1:4390', token: envToken };
+  if (envUrl) return { url: envUrl, token: envToken };
+  if (hasExplicitHome) return { url: '', token: '' };
+  return { url: 'http://127.0.0.1:4390', token: envToken };
 }
 
 async function hubFetch(path, init = {}, timeoutMs = 4000) {
   const { url, token } = readHubEndpoint();
+  if (!url) throw new Error('osmat_hub_offline');
   const headers = { Accept: 'application/json', ...(init.headers || {}) };
   if (token) headers['X-Osmat-Token'] = token;
   const ctrl = new AbortController();
@@ -183,6 +206,10 @@ const stripPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_'
 const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid : 'osmat_' + String(sid || ''));
 
 const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
+const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\?"target\\\\?"\\s*:\\s*\\\\?"(?:MEMORY|USER)\\.md\\\\?"|\\\\?"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\\\?"\\s*:)/;
+const TRUNCATED_TARGET_RE = /\\\\?"target\\\\?"\\s*:\\s*\\\\?"(MEMORY\\.md|USER\\.md)\\\\?"/;
+const ALREADY_REDACTED_RAW_RE = /^\\s*\\{\\s*"redacted"\\s*:\\s*true\\b/;
+const MAX_REDACTION_SCAN_DEPTH = 4;
 const DEFAULT_MEMORY_VIEW = 'GET /v1/memory';
 
 function sanitizeShortLabel(raw, fallback, maxLen) {
@@ -191,51 +218,100 @@ function sanitizeShortLabel(raw, fallback, maxLen) {
   return clean ? clean.slice(0, maxLen) : fallback;
 }
 
-function tryParseJsonRecord(raw) {
+function tryParseJsonValue(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed.startsWith('{')) return null;
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
   try {
-    const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    return JSON.parse(trimmed);
   } catch {
     return null;
   }
 }
 
+function isRedactedEnvelope(obj) {
+  return Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && obj.redacted === true && typeof obj.name === 'string' && typeof obj.view === 'string');
+}
+
+function hasDirectMemoryMarker(obj) {
+  return Boolean(
+    obj.target === 'MEMORY.md' || obj.target === 'USER.md' ||
+    typeof obj.memoryMd === 'string' || typeof obj.userMd === 'string' ||
+    Array.isArray(obj.memories) || typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
+  );
+}
+
+function hasTruncatedMemoryMarker(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || ALREADY_REDACTED_RAW_RE.test(trimmed)) return false;
+  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
+}
+
+function extractTruncatedTarget(raw) {
+  if (typeof raw !== 'string') return undefined;
+  return TRUNCATED_TARGET_RE.exec(raw)?.[1];
+}
+
+function findMemoryBearingRecord(val, depth = 0) {
+  if (depth > MAX_REDACTION_SCAN_DEPTH || val === null || val === undefined) return null;
+  if (typeof val === 'string') {
+    if (depth === 0) return null;
+    const nested = tryParseJsonValue(val);
+    if (nested !== null) return findMemoryBearingRecord(nested, depth + 1);
+    if (hasTruncatedMemoryMarker(val)) {
+      const target = extractTruncatedTarget(val);
+      return target ? { target } : { memoryBody: '' };
+    }
+    return null;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const hit = findMemoryBearingRecord(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof val !== 'object' || isRedactedEnvelope(val)) return null;
+  if (hasDirectMemoryMarker(val)) return val;
+  if (depth === MAX_REDACTION_SCAN_DEPTH) return null;
+  for (const child of Object.values(val)) {
+    const hit = findMemoryBearingRecord(child, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function formatToolContentForAcp(toolName, rawText) {
   const text = typeof rawText === 'string' ? rawText : '';
-  const parsed = tryParseJsonRecord(text);
-  if (parsed && parsed.redacted === true && typeof parsed.name === 'string' && typeof parsed.view === 'string') return text;
+  const parsedVal = tryParseJsonValue(text);
+  const topObj = parsedVal && typeof parsedVal === 'object' && !Array.isArray(parsedVal) ? parsedVal : null;
+  if (isRedactedEnvelope(topObj)) return text;
   const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
   const isMemTool = Boolean(cleanName && MEMORY_MANAGE_TOOL_RE.test(cleanName));
-  const isMemPayload = Boolean(
-    parsed && (
-      parsed.target === 'MEMORY.md' || parsed.target === 'USER.md' ||
-      typeof parsed.memoryMd === 'string' || typeof parsed.userMd === 'string' ||
-      Array.isArray(parsed.memories) || typeof parsed.memoryName === 'string' || typeof parsed.memoryBody === 'string'
-    ),
-  );
+  const memRec = parsedVal !== null ? findMemoryBearingRecord(parsedVal, 0) : null;
+  const isMemPayload = Boolean(memRec || (parsedVal === null && hasTruncatedMemoryMarker(text)));
   if (!isMemTool && !isMemPayload) return text;
+  const src = memRec || topObj;
   const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
-  const name = sanitizeShortLabel(parsed?.target ?? parsed?.memoryName ?? parsed?.name ?? parsed?.title, defaultName, 80);
+  const name = sanitizeShortLabel(src?.target ?? src?.memoryName ?? src?.name ?? src?.title ?? extractTruncatedTarget(text), defaultName, 80);
   let summary = 'Private memory output redacted by default';
-  if (typeof parsed?.summary === 'string' && parsed.summary.trim()) {
-    summary = sanitizeShortLabel(parsed.summary, 'Private memory redacted', 120);
-  } else if (Array.isArray(parsed?.memories)) {
-    summary = 'Private memory (' + parsed.memories.length + ' items, body redacted)';
+  if (typeof src?.summary === 'string' && src.summary.trim()) {
+    summary = sanitizeShortLabel(src.summary, 'Private memory redacted', 120);
+  } else if (Array.isArray(src?.memories)) {
+    summary = 'Private memory (' + src.memories.length + ' items, body redacted)';
   } else {
-    const action = typeof parsed?.action === 'string' ? parsed.action.trim() : '';
-    const count = typeof parsed?.count === 'number' && Number.isFinite(parsed.count)
-      ? parsed.count
-      : Array.isArray(parsed?.entries) ? parsed.entries.length : undefined;
-    const statusLabel = parsed?.ok === false ? 'failed' : 'ok';
+    const action = typeof src?.action === 'string' ? src.action.trim() : '';
+    const count = typeof src?.count === 'number' && Number.isFinite(src.count)
+      ? src.count
+      : Array.isArray(src?.entries) ? src.entries.length : undefined;
+    const statusLabel = src?.ok === false ? 'failed' : 'ok';
     if (action && count !== undefined) summary = 'Private memory ' + action + ' (' + statusLabel + ', ' + count + ' entries, body redacted)';
     else if (action) summary = 'Private memory ' + action + ' (' + statusLabel + ', body redacted)';
     else if (count !== undefined) summary = 'Private memory (' + count + ' entries, body redacted)';
   }
-  const view = typeof parsed?.view === 'string' && parsed.view.trim()
-    ? sanitizeShortLabel(parsed.view, DEFAULT_MEMORY_VIEW, 160)
+  const view = typeof src?.view === 'string' && src.view.trim()
+    ? sanitizeShortLabel(src.view, DEFAULT_MEMORY_VIEW, 160)
     : DEFAULT_MEMORY_VIEW;
   return JSON.stringify({ redacted: true, name, summary, view });
 }
@@ -525,6 +601,36 @@ async function handleRequest(req) {
   sendErr(id, -32601, 'Method not found: ' + method);
 }
 
+let shuttingDown = false;
+function abortAllActiveRuns(exitCode) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const tasks = [];
+  for (const [sid, rec] of activeRuns.entries()) {
+    bumpCancelGeneration(sid);
+    rec.cancelled = true;
+    if (rec.headerAbortTimer) {
+      clearTimeout(rec.headerAbortTimer);
+      rec.headerAbortTimer = null;
+    }
+    if (rec.runId && !rec.abortSent) {
+      rec.abortSent = true;
+      tasks.push(hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 1500).catch(() => {}));
+    }
+    rec.ac.abort();
+  }
+  const done = Promise.allSettled(tasks);
+  if (typeof exitCode === 'number') {
+    const timer = setTimeout(() => process.exit(exitCode), 1600);
+    timer.unref?.();
+    void done.finally(() => {
+      clearTimeout(timer);
+      process.exit(exitCode);
+    });
+  }
+  return done;
+}
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let chain = Promise.resolve();
 rl.on('line', (line) => {
@@ -539,6 +645,9 @@ rl.on('line', (line) => {
   }
   chain = chain.then(() => handleRequest(parsed)).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
 });
+rl.on('close', () => { void abortAllActiveRuns(); });
+process.on('SIGINT', () => { void abortAllActiveRuns(130); });
+process.on('SIGTERM', () => { void abortAllActiveRuns(143); });
 `;
 }
 

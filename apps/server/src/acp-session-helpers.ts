@@ -3,9 +3,10 @@
  * Extracted from `acp-server.ts` for strict single-file hygiene (<= 800 lines).
  * Author: Tanner
  */
+import { createInterface } from 'node:readline';
 import type { ResolvedHarnessMode, SessionTreeEntry } from '@osmat/protocol';
 import { formatToolContentForAcp } from './acp-memory-redaction.js';
-import type { AcpHistoryItem } from './acp-server.js';
+import { isCancelRpcLine, type AcpHistoryItem } from './acp-server.js';
 
 export const OSMAT_SESSION_PREFIX = 'osmat_';
 
@@ -89,4 +90,95 @@ export function appendLoopEntriesToAcpHistory(params: {
       });
     }
   }
+}
+
+export interface AcpStdioCliServer {
+  handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]>;
+  dispose(): void;
+}
+
+export interface AcpStdioCliOptions {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  registerSignals?: boolean;
+  onExit?: (code: number) => void;
+}
+
+export function runAcpStdioCli(acp: AcpStdioCliServer, options: AcpStdioCliOptions = {}): { close: () => void } {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const rl = createInterface({ input, crlfDelay: Infinity });
+  let chain = Promise.resolve();
+  let disposed = false;
+
+  const formatInternalError = (err: unknown): string =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32603, message: err instanceof Error ? err.message : 'ACP internal error' },
+    });
+
+  const cleanupSignals = (): void => {
+    if (options.registerSignals === false) return;
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+  };
+
+  const shutdown = (exitCode?: number): void => {
+    if (disposed) return;
+    disposed = true;
+    cleanupSignals();
+    rl.close();
+    acp.dispose();
+    if (typeof exitCode === 'number') {
+      if (options.onExit) options.onExit(exitCode);
+      else process.exit(exitCode);
+    }
+  };
+
+  const onSigInt = (): void => {
+    shutdown(130);
+  };
+  const onSigTerm = (): void => {
+    shutdown(143);
+  };
+
+  rl.on('line', (line) => {
+    // Fast-path bypass: `session/cancel` must abort an active streaming prompt immediately instead of waiting behind it in `chain`!
+    if (isCancelRpcLine(line)) {
+      void acp
+        .handleRpcLine(line, (outLine) => {
+          output.write(`${outLine}\n`);
+        })
+        .catch((err: unknown) => {
+          output.write(`${formatInternalError(err)}\n`);
+        });
+      return;
+    }
+    chain = chain
+      .then(async () => {
+        await acp.handleRpcLine(line, (outLine) => {
+          output.write(`${outLine}\n`);
+        });
+      })
+      .catch((err: unknown) => {
+        output.write(`${formatInternalError(err)}\n`);
+      });
+  });
+
+  rl.on('close', () => {
+    shutdown();
+  });
+
+  if (options.registerSignals !== false) {
+    process.on('SIGINT', onSigInt);
+    process.on('SIGTERM', onSigTerm);
+  }
+
+  return {
+    close: () => {
+      rl.close();
+      shutdown();
+    },
+  };
 }

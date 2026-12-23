@@ -1,15 +1,24 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ModelDescriptor, WireTurnRequest, WireTurnResult } from '@osmat/protocol';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
+import { formatToolContentForAcp, isMemoryBearingPayload } from '../src/acp-memory-redaction.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
+import { runAcpStdioCli } from '../src/acp-session-helpers.js';
+import { ArbiterWorkspaceOps } from '../src/arbiter-workspace-ops.js';
+import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { disposeLocalMcpPool } from '../src/mcp-client.js';
 import { buildOsmatAcpBridgeScript, writeLocalHubRuntimeFile } from '../src/osmat-acp-plugin-bridge.js';
+import { createServerHostToolHandlers } from '../src/production-executors.js';
+import { RepoArbiter } from '../src/repo-arbiter.js';
+import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
 const TEST_MODEL: ModelDescriptor = {
   id: 'gpt-5.4',
@@ -357,5 +366,311 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
 
     expect(readFileSync(join(home1, 'memory', 'MEMORY.md'), 'utf8')).toContain('PersistedInHome1');
     expect(readFileSync(join(home2, 'memory', 'MEMORY.md'), 'utf8')).not.toContain('PersistedInHome1');
+  });
+
+  it('redacts nested codemode memory payloads and >600-char truncated JSON memory previews without false positives', () => {
+    const secret = 'TOP_SECRET_MEMORY_TOKEN_7744';
+
+    // 1. Nested codemode object payload ({ ok: true, result: { target: 'MEMORY.md', ... } })
+    const nestedCodemode = JSON.stringify({
+      ok: true,
+      result: { ok: true, action: 'read', target: 'MEMORY.md', entries: [secret] },
+    });
+    const nestedOut = formatToolContentForAcp('codemode', nestedCodemode);
+    expect(nestedOut).not.toContain(secret);
+    const nestedParsed = JSON.parse(nestedOut) as { redacted?: boolean; name?: string; view?: string };
+    expect(nestedParsed.redacted).toBe(true);
+    expect(nestedParsed.name).toBe('MEMORY.md');
+    expect(nestedParsed.view).toBe('GET /v1/memory');
+
+    // 2. Real QuickJS codemode wrapper ({ ok: true, finalOutput: "{\"target\":\"USER.md\",...}" })
+    const stringifiedCodemode = JSON.stringify({
+      ok: true,
+      engine: 'quickjs-wasi',
+      finalOutput: JSON.stringify({ ok: true, action: 'read', target: 'USER.md', entries: [secret] }),
+      consoleLogs: [],
+      journalCount: 1,
+    });
+    const stringifiedOut = formatToolContentForAcp('codemode', stringifiedCodemode);
+    expect(stringifiedOut).not.toContain(secret);
+    expect((JSON.parse(stringifiedOut) as { name?: string; redacted?: boolean }).name).toBe('USER.md');
+
+    // 3. >600-char truncated JSON preview (agent-loop.ts outputPreview.slice(0, 600))
+    const truncated600 = JSON.stringify({
+      ok: true,
+      action: 'read',
+      target: 'MEMORY.md',
+      entries: [`${secret}_${'x'.repeat(700)}`],
+    }).slice(0, 600);
+    expect(truncated600.length).toBe(600);
+    expect(isMemoryBearingPayload(truncated600)).toBe(true);
+    const truncOut = formatToolContentForAcp('codemode', truncated600);
+    expect(truncOut).not.toContain(secret);
+    const truncParsed = JSON.parse(truncOut) as { redacted?: boolean; name?: string; view?: string };
+    expect(truncParsed.redacted).toBe(true);
+    expect(truncParsed.name).toBe('MEMORY.md');
+    expect(truncParsed.view).toBe('GET /v1/memory');
+
+    // 4. Already-redacted envelopes and normal non-memory tool outputs pass through unchanged
+    expect(formatToolContentForAcp('codemode', truncOut)).toBe(truncOut);
+    const normalJson = JSON.stringify({ ok: true, files: ['README.md'], note: 'See MEMORY.md docs for details.' });
+    expect(isMemoryBearingPayload(normalJson)).toBe(false);
+    expect(formatToolContentForAcp('read_file', normalJson)).toBe(normalJson);
+  });
+
+  it('enforces strict OSMAT_HOME fail-fast isolation, same-origin token binding, and stdin-close run abort in ACP bridge', async () => {
+    const defaultHome = makeTempDir('osmat-default-home-');
+    const offlineHome = makeTempDir('osmat-offline-home-');
+    const tokenHome = makeTempDir('osmat-token-home-');
+    const bridgeDir = makeTempDir('osmat-iso-bridge-');
+
+    const seenHeaders: Array<string | undefined> = [];
+    const abortedRunIds: string[] = [];
+    const bridgeSecret = 'BRIDGE_CODEMODE_SECRET_5522';
+    const nestedToolPreview = JSON.stringify({
+      ok: true,
+      result: { ok: true, action: 'read', target: 'MEMORY.md', entries: [bridgeSecret] },
+    });
+    const truncatedToolPreview = JSON.stringify({
+      ok: true,
+      action: 'read',
+      target: 'USER.md',
+      entries: [`${bridgeSecret}_${'z'.repeat(700)}`],
+    }).slice(0, 600);
+    const mockServer = createServer((req, res) => {
+      seenHeaders.push(typeof req.headers['x-osmat-token'] === 'string' ? req.headers['x-osmat-token'] : undefined);
+      if (req.url === '/v1/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, version: '2.10.7' }));
+        return;
+      }
+      if (req.url === '/v1/runs/stream' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-osmat-run-id': 'run_bridge_abort_1' });
+        res.write(`event: tool_end\ndata: ${JSON.stringify({ toolCallId: 'tc_cm', toolName: 'codemode', outputPreview: nestedToolPreview })}\n\n`);
+        res.write(`event: tool_end\ndata: ${JSON.stringify({ toolCallId: 'tc_tr', toolName: 'codemode', outputPreview: truncatedToolPreview })}\n\n`);
+        res.write('event: text_delta\ndata: {"delta":"working"}\n\n');
+        return;
+      }
+      if (req.url === '/v1/runs/run_bridge_abort_1/abort' && req.method === 'POST') {
+        abortedRunIds.push('run_bridge_abort_1');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as { port: number }).port;
+    const mockUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // defaultHome has a live hub, but offlineHome does NOT
+      writeLocalHubRuntimeFile(defaultHome, { url: mockUrl, pid: process.pid, version: '2.10.7', token: 'default-tok' });
+      const scriptPath = join(bridgeDir, 'index.mjs');
+      writeFileSync(scriptPath, buildOsmatAcpBridgeScript('2.10.7', defaultHome), 'utf8');
+
+      const spawnBridge = (env: Record<string, string>) => {
+        const child = spawn(process.execPath, [scriptPath], {
+          env: { ...process.env, OSMAT_HOME: '', OSMAT_DATA_DIR: '', OSMAT_LOCAL_HUB_URL: '', OSMAT_LOCAL_HUB_TOKEN: '', ...env },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const rl = createInterface({ input: child.stdout! });
+        const lines: Array<Record<string, unknown>> = [];
+        const waiters: Array<() => void> = [];
+        rl.on('line', (line) => {
+          try {
+            lines.push(JSON.parse(line) as Record<string, unknown>);
+            while (waiters.length > 0) waiters.shift()!();
+          } catch { /* ignore */ }
+        });
+        const waitForLine = async (pred: (m: Record<string, unknown>) => boolean, label: string) => {
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            const hit = lines.find(pred);
+            if (hit) return hit;
+            await new Promise<void>((resolveWait) => {
+              const t = setTimeout(resolveWait, 30);
+              waiters.push(() => { clearTimeout(t); resolveWait(); });
+            });
+          }
+          throw new Error(`Timed out waiting for bridge message: ${label}`);
+        };
+        const sendRpc = async (id: number, method: string, params: Record<string, unknown> = {}) => {
+          child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+          return waitForLine((m) => m.id === id, `id=${id} (${method})`);
+        };
+        return { child, rl, lines, waitForLine, sendRpc };
+      };
+
+      // 1. Explicit offline OSMAT_HOME must fail fast with osmat_hub_offline (zero fallback to defaultHome)
+      const offlineBridge = spawnBridge({ OSMAT_HOME: offlineHome });
+      try {
+        const probe = await offlineBridge.sendRpc(1, 'agenthub/probe');
+        expect(probe.result).toMatchObject({ available: false, error: 'osmat_hub_offline' });
+        expect(seenHeaders.length).toBe(0);
+      } finally {
+        offlineBridge.rl.close();
+        offlineBridge.child.kill();
+      }
+
+      // 2. OSMAT_LOCAL_HUB_URL without token must NOT attach token from a different-origin runtime file
+      writeLocalHubRuntimeFile(tokenHome, { url: 'http://127.0.0.1:1', pid: process.pid, version: '2.10.7', token: 'wrong-origin-tok' });
+      const diffOriginBridge = spawnBridge({ OSMAT_HOME: tokenHome, OSMAT_LOCAL_HUB_URL: mockUrl });
+      try {
+        const probe = await diffOriginBridge.sendRpc(1, 'agenthub/probe');
+        expect((probe.result as { available?: boolean })?.available).toBe(true);
+        expect(seenHeaders.at(-1)).toBeUndefined();
+      } finally {
+        diffOriginBridge.rl.close();
+        diffOriginBridge.child.kill();
+      }
+
+      // 3. Same-origin runtime file token IS attached when OSMAT_LOCAL_HUB_URL matches origin
+      writeLocalHubRuntimeFile(tokenHome, { url: mockUrl, pid: process.pid, version: '2.10.7', token: 'same-origin-tok' });
+      const sameOriginBridge = spawnBridge({ OSMAT_HOME: tokenHome, OSMAT_LOCAL_HUB_URL: mockUrl });
+      try {
+        const probe = await sameOriginBridge.sendRpc(1, 'agenthub/probe');
+        expect((probe.result as { available?: boolean })?.available).toBe(true);
+        expect(seenHeaders.at(-1)).toBe('same-origin-tok');
+
+        // 4. Verify bridge redacts nested codemode & >600-char truncated JSON, and closing stdin aborts the active run
+        sameOriginBridge.child.stdin!.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'osmat_s1', prompt: 'run long' } })}\n`,
+        );
+        await sameOriginBridge.waitForLine(
+          (m) => m.method === 'session/update' && (m.params as { update?: { sessionUpdate?: string } })?.update?.sessionUpdate === 'agent_message_chunk',
+          'agent_message_chunk',
+        );
+        const toolUpdates = sameOriginBridge.lines.filter(
+          (m) => m.method === 'session/update' && (m.params as { update?: { sessionUpdate?: string } })?.update?.sessionUpdate === 'tool_call_update',
+        );
+        expect(toolUpdates.length).toBe(2);
+        for (const u of toolUpdates) {
+          expect(JSON.stringify(u)).not.toContain(bridgeSecret);
+          const text = ((u.params as { update?: { content?: Array<{ content?: { text?: string } }> } }).update?.content?.[0]?.content?.text) ?? '';
+          const parsed = JSON.parse(text) as { redacted?: boolean; view?: string };
+          expect(parsed.redacted).toBe(true);
+          expect(parsed.view).toBe('GET /v1/memory');
+        }
+        sameOriginBridge.child.stdin!.end();
+        const deadline = Date.now() + 4_000;
+        while (Date.now() < deadline && abortedRunIds.length === 0) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        expect(abortedRunIds).toEqual(['run_bridge_abort_1']);
+      } finally {
+        sameOriginBridge.rl.close();
+        sameOriginBridge.child.kill();
+      }
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it('layers project .Osmat/skills in bootstrapScopedAgentContext without persisting them to global home', () => {
+    const homeA = makeTempDir('osmat-skill-home-');
+    const projA = makeTempDir('osmat-skill-proj-');
+    mkdirSync(join(homeA, 'skills'), { recursive: true });
+    mkdirSync(join(projA, '.Osmat', 'skills'), { recursive: true });
+    writeFileSync(
+      join(homeA, 'skills', 'global-only.md'),
+      '---\nid: global-only\nname: Global Only\nsummary: Global skill\n---\nGlobal body\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(projA, '.Osmat', 'skills', 'proj-a-skill.md'),
+      '---\nid: proj-a-skill\nname: Proj A Skill\nsummary: Project A skill\n---\nProject A body\n',
+      'utf8',
+    );
+
+    const ctx = bootstrapScopedAgentContext({ osmatHomeDir: homeA, workspaceDir: projA });
+    const listed = ctx.skillsRegistry.list();
+    const projSkill = listed.find((s) => s.id === 'proj-a-skill');
+    expect(projSkill?.source).toBe('project');
+    expect(ctx.skillsRegistry.view('proj-a-skill')?.content).toContain('Project A body');
+    expect(listed.some((s) => s.id === 'global-only' && s.source === 'global')).toBe(true);
+
+    // Project-scoped skills are read-only via global skill_manage mutations
+    expect(ctx.skillsRegistry.create({ id: 'proj-a-skill', name: 'Proj A Skill', summary: 'x', content: 'y' }).ok).toBe(false);
+    expect(ctx.skillsRegistry.patch('proj-a-skill', { summary: 'hack' }).ok).toBe(false);
+    expect(ctx.skillsRegistry.toggle('proj-a-skill', false).ok).toBe(false);
+    expect(ctx.skillsRegistry.delete('proj-a-skill').ok).toBe(false);
+
+    // persistSkills() must never write project skills into global homeA/skills/
+    ctx.persistSkills();
+    expect(existsSync(join(homeA, 'skills', 'proj-a-skill.md'))).toBe(false);
+    expect(existsSync(join(homeA, 'skills', 'global-only.md'))).toBe(true);
+
+    // refreshDiskSkills() picks up newly added project skills
+    writeFileSync(
+      join(projA, '.Osmat', 'skills', 'proj-a-dynamic.md'),
+      '---\nid: proj-a-dynamic\nname: Proj A Dynamic\nsummary: Dynamic project skill\n---\nDynamic body\n',
+      'utf8',
+    );
+    ctx.refreshDiskSkills();
+    expect(ctx.skillsRegistry.view('proj-a-dynamic')?.source).toBe('project');
+  });
+
+  it('binds ArbiterWorkspaceOps to createServerHostToolHandlers and disposes active runs & MCP pool on CLI close', async () => {
+    const homeDir = makeTempDir('osmat-arbiter-home-');
+    const projDir = makeTempDir('osmat-arbiter-proj-');
+    writeFileSync(join(projDir, 'sample.ts'), 'export function helloWorld() { return 1; }\n', 'utf8');
+
+    const baseWs = new NodeWorkspaceOperations(projDir, { dataDir: homeDir });
+    const arbiter = new RepoArbiter();
+    const arbiterWs = new ArbiterWorkspaceOps(baseWs, { arbiter, runId: 'run-1', repoKey: projDir });
+    const handlers = createServerHostToolHandlers({ workspace: arbiterWs });
+    const globRes = await handlers.globFiles!({ pattern: '**/*.ts' });
+    expect(globRes.files).toContain('sample.ts');
+    const outlineRes = await handlers.codeOutline!({ path: 'sample.ts' });
+    expect(outlineRes.ok).toBe(true);
+
+    // Verify runAcpStdioCli disposes server (aborting active runs & disposing MCP pool) on stdin close
+    let aborted = false;
+    let promptStartedResolve: (() => void) | null = null;
+    const promptStarted = new Promise<void>((resolve) => { promptStartedResolve = resolve; });
+    const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+      dataDir: homeDir,
+      streamTurn: async (req) => {
+        promptStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          if (req.signal?.aborted) { aborted = true; resolve(); return; }
+          req.signal?.addEventListener('abort', () => { aborted = true; resolve(); }, { once: true });
+        });
+        return {
+          ok: false, protocolUsed: 'openai-responses', stopReason: 'error', text: '', thinking: '', toolCalls: [],
+          resolvedModel: TEST_MODEL.id, resolvedProvider: 'openai', ttftMs: 1, errorMessage: 'aborted',
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const outChunks: string[] = [];
+    output.on('data', (c: Buffer) => outChunks.push(c.toString('utf8')));
+    const cli = runAcpStdioCli(acp, { input, output, registerSignals: false });
+    try {
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: projDir } })}\n`);
+      const deadline = Date.now() + 3_000;
+      let sid = '';
+      while (Date.now() < deadline && !sid) {
+        const joined = outChunks.join('');
+        const firstLine = joined.split('\n').find((l) => l.trim());
+        if (firstLine) sid = (JSON.parse(firstLine) as { result?: { sessionId?: string } }).result?.sessionId ?? '';
+        if (!sid) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(sid).toBeTruthy();
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'hang' } })}\n`);
+      await promptStarted;
+      input.end();
+      const abortDeadline = Date.now() + 3_000;
+      while (Date.now() < abortDeadline && !aborted) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(aborted).toBe(true);
+    } finally {
+      cli.close();
+    }
   });
 });

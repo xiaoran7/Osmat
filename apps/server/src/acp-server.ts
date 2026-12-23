@@ -1,17 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import type {
   HarnessMode,
   OsmatDiyProfile,
   ResolvedHarnessMode,
   SessionTreeEntry,
+  SkillsRegistryPort,
   WireStreamFn,
 } from '@osmat/protocol';
 import { parseContextPolicy } from '@osmat/protocol';
-import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
+import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, DeclarativeMemoryStore, SessionPromptCache } from '@osmat/harness';
 import {
   DEFAULT_DIY_PROFILE,
   classifyMagpieModel,
@@ -24,12 +24,13 @@ import {
   normalizeAcpSessionId,
   redactAcpHistoryItems,
   resolveAcpSession,
+  runAcpStdioCli,
 } from './acp-session-helpers.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { bootstrapScopedAgentContext, type ScopedAgentContext } from './context-bootstrap.js';
 import { DesktopNativeBridge } from './desktop-bridge.js';
 import { composeExtraToolRuntimes } from './dovet-agent-tools.js';
-import { buildLocalMcpToolsRuntime } from './mcp-client.js';
+import { buildLocalMcpToolsRuntime, disposeLocalMcpPool } from './mcp-client.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers } from './production-executors.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
@@ -76,7 +77,7 @@ export interface AcpSessionState {
   history: AcpHistoryItem[];
   entries: SessionTreeEntry[];
   memoryStore: DeclarativeMemoryStore;
-  skillsRegistry: SkillsRegistry;
+  skillsRegistry: SkillsRegistryPort;
   context: ScopedAgentContext;
 }
 
@@ -220,6 +221,17 @@ export class OsmatAcpServer {
 
   getSession(sessionId: string): AcpSessionState | undefined {
     return resolveAcpSession(this.sessions, sessionId)?.session;
+  }
+
+  dispose(): void {
+    for (const [sid, ctrl] of this.activeAborts.entries()) {
+      this.cancelGenerations.set(sid, (this.cancelGenerations.get(sid) ?? 0) + 1);
+      const session = this.sessions.get(sid);
+      if (session) session.cancelled = true;
+      ctrl.abort();
+    }
+    this.activeAborts.clear();
+    disposeLocalMcpPool();
   }
 
   async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {
@@ -539,7 +551,7 @@ export class OsmatAcpServer {
       const refreshed = session.context.refreshWorkspaceContext();
       const hostHandlers = createServerHostToolHandlers({
         shellError: prep.shellError,
-        workspace,
+        workspace: prep.workspace,
         desktopBridge: this.desktopBridge,
         sessionId: session.sessionId,
         sessionCwds: this.sessionCwds,
@@ -552,11 +564,11 @@ export class OsmatAcpServer {
       const acpExtras = composeExtraToolRuntimes([
         buildLocalMcpToolsRuntime({
           osmatHomeDir: session.context.osmatHomeDir,
-          workspaceRoot: workspace.rootDir,
+          workspaceRoot: prep.effectiveRoot,
           signal: abort.signal,
         }),
         buildBgProcessToolsRuntime({
-          workspaceRoot: workspace.rootDir, shellError: prep.shellError, readonly: prep.mode === 'readonly',
+          workspaceRoot: prep.effectiveRoot, shellError: prep.shellError, readonly: prep.mode === 'readonly',
         }),
       ]);
       const loopRes = await runAdaptiveAgentLoop({
@@ -745,28 +757,5 @@ const isAcpMain =
 
 if (isAcpMain) {
   const acp = new OsmatAcpServer(undefined, { dataDir: process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir() });
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let chain = Promise.resolve();
-  rl.on('line', (line) => {
-    // Fast-path bypass: `session/cancel` must abort an active streaming prompt immediately instead of waiting behind it in `chain`!
-    if (isCancelRpcLine(line)) {
-      void acp.handleRpcLine(line, (outLine) => {
-        process.stdout.write(`${outLine}\n`);
-      }).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        process.stdout.write(`${formatRpcError(null, -32603, msg)}\n`);
-      });
-      return;
-    }
-    chain = chain
-      .then(async () => {
-        await acp.handleRpcLine(line, (outLine) => {
-          process.stdout.write(`${outLine}\n`);
-        });
-      })
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        process.stdout.write(`${formatRpcError(null, -32603, msg)}\n`);
-      });
-  });
+  runAcpStdioCli(acp);
 }
