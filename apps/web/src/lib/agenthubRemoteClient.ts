@@ -419,6 +419,12 @@ export async function dispatchRemoteCommand(
     const errorCode = receipt.code || 'command_rejected';
     return { ...result, ok: false, errorCode, errorMessage: formatRemoteErrorCode(errorCode) };
   }
+  if (result.ok && command.action === 'resolve_approval' &&
+      ((result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||
+       (receipt?.client_cmd_id && receipt.client_cmd_id !== clientCmdId) ||
+       (receipt?.status === 'accepted' && (!command.approval_id || receipt.result?.approval_id !== command.approval_id)))) {
+    return { ...result, ok: false, errorCode: 'approval_unconfirmed', errorMessage: '工作站尚未确认审批送达' };
+  }
   if (result.ok && command.action === 'answer_question' &&
       (!command.question_id || deliveredQuestionId(receipt?.status, receipt?.result) !== command.question_id ||
        (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||

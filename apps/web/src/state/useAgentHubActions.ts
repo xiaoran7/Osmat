@@ -25,8 +25,10 @@ import {
   canApplyTurnStart,
   createOptimisticCandidateSession,
   executeUnknownOutcomeRetry,
+  getOrCreateApprovalCmdId,
   isUnknownOutcomeError,
   retainUnreconciled,
+  settleApprovalDispatch,
   upsertCandidateSession,
 } from '../lib/remoteCommandRetry';
 import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
@@ -137,6 +139,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [commands, setCommands] = useState<PendingCommand[]>([]);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
+  const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
   const activeCommands = commands.filter(item =>
@@ -147,6 +150,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setResolvingIds((prev) => (prev.size === 0 ? prev : new Set()));
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
+    approvalCmdIdsRef.current.clear();
   }, []);
   const dispatch = useCallback((...args: Parameters<typeof dispatchRemoteCommand>) => {
     const [runnerId, hubSessionId, , command, id] = args;
@@ -668,6 +672,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
+      const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -676,32 +681,20 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           action: 'resolve_approval',
           approval_id: approval.approvalId,
           approved,
-        });
+        }, clientCmdId);
         if (epoch !== activeConnectionEpochRef.current) return false;
         timersRef.current.schedule(`approval:${rid}`, () => {
           void refreshSnapshot({ silent: true, forceHello: true });
           void refreshActiveHistory(false, { background: true });
         }, 500);
-        if (res.ok || res.errorCode === 'approval_not_pending' || res.errorCode === 'command_outcome_unknown') {
-          succeeded = true;
-          const removeApproval = () => setGlobalApprovals((prev) =>
-            removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
-          if (res.errorCode === 'approval_not_pending') {
-            triggerTactileFeedback('light');
-            removeApproval();
-            onToastRef.current('该审批已在其他端处理或已失效');
-            return 'already_resolved';
-          }
-          if (res.data?.receipt?.status !== 'accepted') {
-            triggerTactileFeedback('tick');
-            return 'pending';
-          }
-          triggerTactileFeedback(approved ? 'confirm' : 'light');
-          removeApproval();
-          return 'confirmed';
+        const settled = settleApprovalDispatch(approvalCmdIdsRef.current, key, approved, res);
+        succeeded = settled.succeeded;
+        triggerTactileFeedback(settled.tactile);
+        if (settled.removeApproval) {
+          setGlobalApprovals((prev) => removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
         }
-        triggerTactileFeedback('reject');
-        return false;
+        if (settled.toast) onToastRef.current(settled.toast);
+        return settled.outcome;
       } finally {
         if (epoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);

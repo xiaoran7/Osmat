@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端审批 `resolve_approval` 不确定回执（`indeterminate`）对账与幂等重放：在 `dispatchRemoteCommand` 中校验 `hub_session_id`、`receipt.client_cmd_id` 及 `accepted` 回执的 `receipt.result.approval_id`（不匹配返回 `approval_unconfirmed`，保留 HTTP 202 入队响应进入轮询）；`resolveApproval` 复用 `isUnknownOutcomeError` 使 `indeterminate` 与 `command_outcome_unknown` 统一进入 `pending` 3s/15s 轮询对账，并按审批决策键复用稳定 `client_cmd_id`；`mergeGlobalPendingApprovals` 将 `indeterminate` 回执保持为 `pending` 态避免快照水合误翻为失败。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

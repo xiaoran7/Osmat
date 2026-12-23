@@ -188,6 +188,74 @@ export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
 }
 
+type ApprovalDispatchOutcome = 'confirmed' | 'pending' | 'already_resolved' | false;
+
+function approvalDecisionKey(key: string, approved: boolean): string {
+  return `${key}:${approved ? 'allow' : 'decline'}`;
+}
+
+export function getOrCreateApprovalCmdId(
+  cmdIds: Map<string, string>,
+  key: string,
+  approved: boolean,
+  createId: () => string,
+): string {
+  const decisionKey = approvalDecisionKey(key, approved);
+  const existing = cmdIds.get(decisionKey);
+  if (existing) return existing;
+  const created = createId();
+  cmdIds.set(decisionKey, created);
+  return created;
+}
+
+function clearApprovalCmdIds(cmdIds: Map<string, string>, key: string, approved?: boolean): void {
+  if (approved === undefined) {
+    cmdIds.delete(approvalDecisionKey(key, true));
+    cmdIds.delete(approvalDecisionKey(key, false));
+    return;
+  }
+  cmdIds.delete(approvalDecisionKey(key, approved));
+}
+
+interface ApprovalSettlement {
+  outcome: ApprovalDispatchOutcome;
+  succeeded: boolean;
+  tactile: 'tick' | 'light' | 'confirm' | 'reject';
+  removeApproval: boolean;
+  toast?: string;
+}
+
+function classifyApprovalDispatchResult(
+  res: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'data' | 'errorCode'>,
+): ApprovalDispatchOutcome {
+  if (res.errorCode === 'approval_not_pending') return 'already_resolved';
+  if (res.ok) return res.data?.receipt?.status === 'accepted' ? 'confirmed' : 'pending';
+  if (isUnknownOutcomeError(res.errorCode)) return 'pending';
+  return false;
+}
+
+export function settleApprovalDispatch(
+  cmdIds: Map<string, string>,
+  key: string,
+  approved: boolean,
+  res: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'data' | 'errorCode'>,
+): ApprovalSettlement {
+  const outcome = classifyApprovalDispatchResult(res);
+  if (outcome === 'pending') {
+    return { outcome, succeeded: true, tactile: 'tick', removeApproval: false };
+  }
+  if (outcome === 'already_resolved') {
+    clearApprovalCmdIds(cmdIds, key);
+    return { outcome, succeeded: true, tactile: 'light', removeApproval: true, toast: '该审批已在其他端处理或已失效' };
+  }
+  if (outcome === 'confirmed') {
+    clearApprovalCmdIds(cmdIds, key);
+    return { outcome, succeeded: true, tactile: approved ? 'confirm' : 'light', removeApproval: true };
+  }
+  clearApprovalCmdIds(cmdIds, key, approved);
+  return { outcome: false, succeeded: false, tactile: 'reject', removeApproval: false };
+}
+
 export function promptWithReceipt(
   item: OptimisticRemotePrompt,
   receipt: NonNullable<RemoteCommandRecord['receipt']>,

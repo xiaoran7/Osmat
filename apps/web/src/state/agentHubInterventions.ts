@@ -406,7 +406,10 @@ export function mergeGlobalPendingApprovals(
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
         merged.delete(key);
       } else {
-        app.decision = { approved: action.approved, status: receipt ? 'failed' : 'pending' };
+        app.decision = {
+          approved: action.approved,
+          status: !receipt || receipt.status === 'indeterminate' ? 'pending' : 'failed',
+        };
       }
     }
   }
