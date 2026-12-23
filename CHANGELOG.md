@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Osmat ACP 插件桥与独立 ACP stdio 服务的三项并发/生命周期故障：在保持 `capabilities.approvals: false` 与不放宽审批护栏的前提下，桥接流收到 `approval_needed` 时通过 `POST /v1/approvals/:approvalId` 自动拒绝（容忍良性 404/409）以避免 `auto`/`strict` 策略死锁；将全局串行 `chain` 替换为按会话串行 `session/prompt` 与并发派发探活/跨会话请求；补充 `rl.on('close')`（含 `OsmatAcpServer.abortAllActiveRuns()`）在 stdin 关闭时中止全部活跃运行并清理待审批，避免孤儿运行残留。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
