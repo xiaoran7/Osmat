@@ -28,6 +28,7 @@
 
 - Magpie 插件只读门禁与诚实遥测（`#44`、`#66`、`#96`、`#98`、`#121` 拆）：禁止 `:3430` 控制面配置、支持全裁剪回退与外部 `AbortSignal` 区分；凭据绑定 `credentialOrigin` 同源校验、服务端改用 `WeakMap` 代次缓存并在 `/local-integrations/connect` 与设置变更时失效；Web 端补齐代次取消守卫、0% 真实进度条、`--` 缺省态与 `resolveUsageTotalTokens` 防重复计入缓存读取，拆分 `MagpieStageTabs.tsx` 保持 `<= 800` 行。
 - 多协议 Wire 重试/用量与模型切换探测（`#131`、`#133`）：保留 `2.10.7` PR `#10` 混合索引工具归并，修复 Responses `callId` 去重、Gemini 思考签名/错误阻断/思考 token 统计、零帧空流 EOF、跨轮 `totalInputTokens` 首轮累加及 Android 空用量 `reported: false` 推断；服务端模型探测错误脱敏并加发现代次防旧响应回填，前端拆分 `SettingsModelConfigSubView.tsx` 与 `useProductStoreAux.ts` 并在切模型/切 Agent/分支 PATCH 确认后清理用量缓存。
+- Android 本机直连 Wire 对齐 TypeScript Wave-3.2 SSE 与重试语义：拆离 `PhoneWireSseProcessors.kt` 保持单文件 `<= 800` 行，补齐 HTTP 200 `Content-Type` 校验、零帧空流/注释流 EOF 报错、`520`/`522`/`524` 重试与 `retry-after-ms` 60s 上限、OpenAI Responses `function_call_arguments.done`/`response.cancelled`/`"{}"` 保护/`callIdByItemId` 去重，以及 Gemini `promptFeedback.blockReason`、异常 `finishReason`、非 thought 文本签名回放与分帧思考用量累计。
 
 ### 2026-12-23 · Wave-3.3 通知、审批、欢迎页发送与流合并加固
 
