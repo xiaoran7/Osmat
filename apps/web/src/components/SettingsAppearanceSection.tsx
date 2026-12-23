@@ -10,6 +10,7 @@ import {
   type AccentPresetId,
   type OsmatUiPreferences,
   type TextScaleStop,
+  type UpdateUiPrefsFn,
 } from '../state/uiPreferences';
 import { IconArrowLeft, IconMonitor, IconMoon, IconSpark, IconSun } from './Icons';
 import {
@@ -50,7 +51,7 @@ export function SettingsAppearanceSection({
   themeMode: OsmatThemeMode;
   onThemeModeChange: (mode: OsmatThemeMode) => void;
   prefs: OsmatUiPreferences;
-  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+  updateUiPrefs: UpdateUiPrefsFn;
   customMediaObjectUrl: string;
   setCustomMediaObjectUrl: (url: string) => void;
   onToast: (msg: string) => void;

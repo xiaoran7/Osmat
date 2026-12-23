@@ -45,6 +45,26 @@ function roomKey(config: PublicDovetPluginConfig, room: string) {
   return `dovet:${JSON.stringify([config.effectiveServerUrl, config.senderId, room])}`;
 }
 
+export function createDovetClientMessageId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `dovet-${globalThis.crypto.randomUUID()}`;
+  }
+  return `dovet-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function fileIntentFingerprint(room: string, file: File): string {
+  return `${room}\0${file.name}\0${file.size}\0${file.lastModified}`;
+}
+
+export interface DovetUploadBatchResult {
+  ok: boolean;
+  deliveredCount: number;
+  failedCount: number;
+  totalCount: number;
+  succeeded: Array<{ file: File; fileName: string; clientMessageId: string }>;
+  failed: Array<{ file: File; fileName: string; clientMessageId: string; message: string }>;
+}
+
 export interface DovetPluginStore {
   config: PublicDovetPluginConfig;
   channels: DovetChannelRecord[];
@@ -58,6 +78,8 @@ export interface DovetPluginStore {
   streamState: 'idle' | 'live' | 'poll' | 'reconnecting' | 'error';
   loadingRoom: boolean;
   sending: boolean;
+  sendingText: boolean;
+  uploadingFiles: boolean;
   savingConfig: boolean;
   selectRoom: (room: string) => void;
   reloadConfig: () => Promise<void>;
@@ -66,9 +88,9 @@ export interface DovetPluginStore {
   refreshRoom: (room?: string, opts?: { silent?: boolean }) => Promise<void>;
   refreshChannels: () => Promise<void>;
   loadOlderMessages: (room?: string) => Promise<void>;
-  sendText: (text: string, opts?: { room?: string; summary?: string; sessionId?: string }) => Promise<boolean>;
-  deliverFile: (path: string, opts?: { workspacePath?: string; room?: string; summary?: string }) => Promise<boolean>;
-  uploadFiles: (files: File[], opts?: { room?: string; summary?: string; allowSidecar?: boolean }) => Promise<boolean>;
+  sendText: (text: string, opts?: { room?: string; summary?: string; sessionId?: string; clientMessageId?: string }) => Promise<boolean>;
+  deliverFile: (path: string, opts?: { workspacePath?: string; room?: string; summary?: string; clientMessageId?: string }) => Promise<boolean>;
+  uploadFiles: (files: File[], opts?: { room?: string; summary?: string; allowSidecar?: boolean }) => Promise<DovetUploadBatchResult>;
   pullMessageToWorkspace: (params: {
     messageId: number;
     room: string;
@@ -135,8 +157,15 @@ export function useDovetPluginStore(params: {
   const [unreadByRoom, setUnreadByRoom] = useState(() => new Map<string, number>());
   const [streamState, setStreamState] = useState<'idle' | 'live' | 'poll' | 'reconnecting' | 'error'>('idle');
   const [loadingRoom, setLoadingRoom] = useState<boolean>(false);
-  const [sending, setSending] = useState<boolean>(false);
+  const [textSendingCount, setTextSendingCount] = useState<number>(0);
+  const [fileSendingCount, setFileSendingCount] = useState<number>(0);
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
+  const textIntentKeysRef = useRef(new Map<string, { text: string; key: string }>());
+  const fileIntentKeysRef = useRef(new Map<string, string>());
+  const deliverIntentKeysRef = useRef(new Map<string, string>());
+  const sendingText = textSendingCount > 0;
+  const uploadingFiles = fileSendingCount > 0;
+  const sending = sendingText || uploadingFiles;
 
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
@@ -160,7 +189,11 @@ export function useDovetPluginStore(params: {
       setChannels([...BUILTIN_CHANNELS_FALLBACK]);
       setActiveRoom(next.defaultRoom);
       setLoadingRoom(false);
-      setSending(false);
+      setTextSendingCount(0);
+      setFileSendingCount(0);
+      textIntentKeysRef.current.clear();
+      fileIntentKeysRef.current.clear();
+      deliverIntentKeysRef.current.clear();
       clearScrollPositions('dovet:');
     }
     configRef.current = next;
@@ -414,77 +447,129 @@ export function useDovetPluginStore(params: {
     [],
   );
 
-  const sendText = useCallback(async (text: string, opts?: { room?: string; summary?: string; sessionId?: string }): Promise<boolean> => {
+  const sendText = useCallback(async (
+    text: string,
+    opts?: { room?: string; summary?: string; sessionId?: string; clientMessageId?: string },
+  ): Promise<boolean> => {
     const room = opts?.room ?? activeRoomRef.current;
-    setSending(true);
+    let clientMessageId = opts?.clientMessageId?.trim();
+    if (!clientMessageId) {
+      const existing = textIntentKeysRef.current.get(room);
+      if (existing && existing.text === text) {
+        clientMessageId = existing.key;
+      } else {
+        clientMessageId = createDovetClientMessageId();
+        textIntentKeysRef.current.set(room, { text, key: clientMessageId });
+      }
+    }
+    setTextSendingCount((c) => c + 1);
     try {
-      const res = await sendDovetTextRemote({ text, room, summary: opts?.summary, sessionId: opts?.sessionId });
+      const res = await sendDovetTextRemote({
+        text,
+        room,
+        summary: opts?.summary,
+        sessionId: opts?.sessionId,
+        clientMessageId,
+      });
       if (revision !== serviceRevision.current) return false;
       if (!res.ok) {
         onToastRef.current(res.message ?? '发送文本到 Dovet 失败');
         return false;
       }
+      if (textIntentKeysRef.current.get(room)?.key === clientMessageId) {
+        textIntentKeysRef.current.delete(room);
+      }
       void refreshRoom(room, { silent: true });
       return true;
     } finally {
-      if (revision === serviceRevision.current) setSending(false);
+      if (revision === serviceRevision.current) setTextSendingCount((c) => Math.max(0, c - 1));
     }
   }, [refreshRoom, revision]);
 
   const deliverFile = useCallback(async (
     path: string,
-    opts?: { workspacePath?: string; room?: string; summary?: string },
+    opts?: { workspacePath?: string; room?: string; summary?: string; clientMessageId?: string },
   ): Promise<boolean> => {
     const room = opts?.room ?? configRef.current.defaultRoom ?? 'osmat';
-    setSending(true);
+    const intentKey = `${room}\0${opts?.workspacePath ?? ''}\0${path}`;
+    const clientMessageId = opts?.clientMessageId?.trim() || deliverIntentKeysRef.current.get(intentKey) || createDovetClientMessageId();
+    if (!opts?.clientMessageId?.trim()) deliverIntentKeysRef.current.set(intentKey, clientMessageId);
+    setFileSendingCount((c) => c + 1);
     try {
       const res = await deliverWorkspaceFileRemote({
         path,
         room,
         workspacePath: opts?.workspacePath,
         summary: opts?.summary,
+        clientMessageId,
       });
       if (revision !== serviceRevision.current) return false;
       if (!res.ok) {
         onToastRef.current(res.message ?? '交付文件到 Dovet 失败');
         return false;
       }
+      deliverIntentKeysRef.current.delete(intentKey);
       onToastRef.current(`已发送到 Dovet（${room || '设备互传'}）`);
       void refreshRoom(room, { silent: true });
       return true;
     } finally {
-      if (revision === serviceRevision.current) setSending(false);
+      if (revision === serviceRevision.current) setFileSendingCount((c) => Math.max(0, c - 1));
     }
   }, [refreshRoom, revision]);
 
   const uploadFiles = useCallback(async (
     files: File[],
     opts?: { room?: string; summary?: string; allowSidecar?: boolean },
-  ): Promise<boolean> => {
-    if (files.length === 0) return false;
+  ): Promise<DovetUploadBatchResult> => {
+    if (files.length === 0) {
+      return { ok: false, deliveredCount: 0, failedCount: 0, totalCount: 0, succeeded: [], failed: [] };
+    }
     const room = opts?.room ?? activeRoomRef.current;
-    setSending(true);
-    let anyOk = false;
+    setFileSendingCount((c) => c + 1);
+    const succeeded: DovetUploadBatchResult['succeeded'] = [];
+    const failed: DovetUploadBatchResult['failed'] = [];
     try {
       for (const file of files) {
+        const fileName = file.name || `paste-${Date.now()}.png`;
+        const fp = fileIntentFingerprint(room, file);
+        const clientMessageId = fileIntentKeysRef.current.get(fp) ?? createDovetClientMessageId();
+        fileIntentKeysRef.current.set(fp, clientMessageId);
         const res = await uploadDovetFileRemote({
           file,
-          fileName: file.name || `paste-${Date.now()}.png`,
+          fileName,
           room,
           summary: opts?.summary,
           allowSidecar: opts?.allowSidecar,
+          clientMessageId,
         });
-        if (revision !== serviceRevision.current) return false;
+        if (revision !== serviceRevision.current) {
+          return {
+            ok: false,
+            deliveredCount: succeeded.length,
+            failedCount: files.length - succeeded.length,
+            totalCount: files.length,
+            succeeded,
+            failed,
+          };
+        }
         if (res.ok) {
-          anyOk = true;
+          fileIntentKeysRef.current.delete(fp);
+          succeeded.push({ file, fileName, clientMessageId });
         } else {
-          onToastRef.current(res.message ?? `上传 ${file.name} 失败`);
+          failed.push({ file, fileName, clientMessageId, message: res.message ?? `上传 ${fileName} 失败` });
         }
       }
-      if (anyOk) void refreshRoom(room, { silent: true });
-      return anyOk;
+      if (succeeded.length > 0) void refreshRoom(room, { silent: true });
+      return {
+        ok: failed.length === 0 && succeeded.length > 0,
+        deliveredCount: succeeded.length,
+        failedCount: failed.length,
+        totalCount: files.length,
+        succeeded,
+        failed,
+      };
     } finally {
-      if (revision === serviceRevision.current) setSending(false);
+      if (revision === serviceRevision.current) setFileSendingCount((c) => Math.max(0, c - 1));
     }
   }, [refreshRoom, revision]);
 
@@ -570,6 +655,8 @@ export function useDovetPluginStore(params: {
     streamState,
     loadingRoom,
     sending,
+    sendingText,
+    uploadingFiles,
     savingConfig,
     selectRoom,
     reloadConfig,
@@ -588,7 +675,7 @@ export function useDovetPluginStore(params: {
     markRoomRead,
   }), [
     config, revision, roomScopeKey, channels, activeRoom, roomPages, unreadByRoom,
-    totalUnread, osmatUnread, streamState, loadingRoom, sending, savingConfig,
+    totalUnread, osmatUnread, streamState, loadingRoom, sending, sendingText, uploadingFiles, savingConfig,
     selectRoom, reloadConfig, saveConfig, probeConnection, refreshRoom, refreshChannels,
     loadOlderMessages, sendText, deliverFile, uploadFiles, pullMessageToWorkspace,
     createChannel, deleteChannel, revokeMessage, markRoomRead,

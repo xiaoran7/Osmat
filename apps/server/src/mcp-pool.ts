@@ -2,7 +2,7 @@
  * Managed Persistent MCP Connection Pool & HTTP Session Cache (`mcp-pool.ts`):
  * Keeps initialized stdio MCP child processes and Streamable HTTP `mcp-session-id`
  * entries warm with bounded LRU capacity, unreferenced idle TTL timers, crash/timeout
- * eviction, and custom `fetchImpl` isolation.
+ * eviction, bounded HTTP DELETE teardown on eviction/disposal, and `fetchImpl` isolation.
  *
  * Author: Tanner
  */
@@ -23,6 +23,7 @@ export interface McpPoolServerConfig {
 export type McpInvokeResult = { ok: boolean; result?: unknown; error?: string };
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
+const DEFAULT_INIT_TIMEOUT_MS = 25_000;
 const DEFAULT_POOL_IDLE_TTL_MS = 120_000;
 const DEFAULT_MAX_STDIO_POOL_ENTRIES = 16;
 const DEFAULT_MAX_HTTP_SESSION_ENTRIES = 64;
@@ -151,19 +152,29 @@ export class PooledStdioConnection {
       this.failAndEvict(`MCP stdio server "${this.serverName}" exited early (code=${code ?? -1})${detail}`);
     });
 
-    this.initPromise = this.runInitialize();
+    this.initPromise = this.runInitialize(cfg.timeoutMs ?? DEFAULT_INIT_TIMEOUT_MS);
     // Prevent unhandled rejection when all callers aborted before init failed.
     this.initPromise.catch(() => undefined);
   }
 
   isAlive(): boolean {
-    return (
-      !this.closed &&
-      this.child.exitCode === null &&
-      this.child.signalCode === null &&
-      !this.child.killed &&
-      Boolean(this.child.stdin && !this.child.stdin.destroyed && this.child.stdin.writable)
-    );
+    if (
+      this.closed ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null ||
+      this.child.killed ||
+      !(this.child.stdin && !this.child.stdin.destroyed && this.child.stdin.writable)
+    ) {
+      return false;
+    }
+    if (typeof this.child.pid === 'number') {
+      try {
+        process.kill(this.child.pid, 0);
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   isIdle(): boolean {
@@ -215,25 +226,33 @@ export class PooledStdioConnection {
     return { id, promise };
   }
 
-  private async runInitialize(): Promise<void> {
-    const { promise } = this.sendRpcRaw('initialize', {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'osmat', version: '2.6.8' },
-    });
-    const initRes = await promise;
-    if (isPlainRecord(initRes.error)) {
-      const msg = String(initRes.error.message ?? 'MCP initialize failed');
-      this.failAndEvict(msg);
-      throw new Error(msg);
+  private async runInitialize(initTimeoutMs: number): Promise<void> {
+    const initTimer = setTimeout(() => {
+      this.failAndEvict(`MCP stdio server "${this.serverName}" initialize timed out after ${initTimeoutMs}ms.`);
+    }, initTimeoutMs);
+    initTimer.unref?.();
+    try {
+      const { promise } = this.sendRpcRaw('initialize', {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'osmat', version: '2.6.8' },
+      });
+      const initRes = await promise;
+      if (isPlainRecord(initRes.error)) {
+        const msg = String(initRes.error.message ?? 'MCP initialize failed');
+        this.failAndEvict(msg);
+        throw new Error(msg);
+      }
+      if (!this.sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) {
+        const msg = `Failed to send initialized notification to "${this.serverName}".`;
+        this.failAndEvict(msg);
+        throw new Error(msg);
+      }
+      this.initialized = true;
+      if (!this.closed && this.inFlight === 0) this.armIdleTimer();
+    } finally {
+      clearTimeout(initTimer);
     }
-    if (!this.sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) {
-      const msg = `Failed to send initialized notification to "${this.serverName}".`;
-      this.failAndEvict(msg);
-      throw new Error(msg);
-    }
-    this.initialized = true;
-    if (!this.closed && this.inFlight === 0) this.armIdleTimer();
   }
 
   async call(
@@ -369,6 +388,7 @@ export interface CachedHttpSession {
   sessionId?: string;
   nextId: number;
   timer: ReturnType<typeof setTimeout> | null;
+  teardown?: (sessionId: string) => void;
 }
 
 export interface HttpSessionPool {
@@ -382,6 +402,7 @@ function createHttpSessionPool(): HttpSessionPool {
 
 const defaultHttpSessionPool = createHttpSessionPool();
 let customHttpSessionPools = new WeakMap<typeof fetch, HttpSessionPool>();
+const activeCustomPoolRefs = new Set<WeakRef<HttpSessionPool>>();
 
 export function getHttpSessionPool(fetchImpl?: typeof fetch): HttpSessionPool {
   if (!fetchImpl) return defaultHttpSessionPool;
@@ -389,46 +410,75 @@ export function getHttpSessionPool(fetchImpl?: typeof fetch): HttpSessionPool {
   if (!pool) {
     pool = createHttpSessionPool();
     customHttpSessionPools.set(fetchImpl, pool);
+    activeCustomPoolRefs.add(new WeakRef(pool));
   }
   return pool;
 }
 
-export function deleteHttpSessionEntry(cache: Map<string, CachedHttpSession>, key: string): void {
+export function deleteHttpSessionEntry(
+  cache: Map<string, CachedHttpSession>,
+  key: string,
+  sendDelete = true,
+): void {
   const entry = cache.get(key);
-  if (entry?.timer) clearTimeout(entry.timer);
+  if (!entry) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
   cache.delete(key);
+  if (sendDelete && entry.sessionId && entry.teardown) {
+    try { entry.teardown(entry.sessionId); } catch { /* best-effort teardown */ }
+  }
 }
 
-export function armHttpSessionIdleTimer(cache: Map<string, CachedHttpSession>, key: string, entry: CachedHttpSession): void {
+export function armHttpSessionIdleTimer(
+  cache: Map<string, CachedHttpSession>,
+  key: string,
+  entry: CachedHttpSession,
+): void {
   if (entry.timer) clearTimeout(entry.timer);
   entry.timer = setTimeout(() => {
     entry.timer = null;
-    if (cache.get(key) === entry) cache.delete(key);
+    if (cache.get(key) === entry) deleteHttpSessionEntry(cache, key, true);
   }, poolIdleTtlMs);
   entry.timer.unref?.();
 }
 
-export function setHttpSessionEntry(cache: Map<string, CachedHttpSession>, key: string, sessionId?: string): CachedHttpSession {
-  deleteHttpSessionEntry(cache, key);
+export function setHttpSessionEntry(
+  cache: Map<string, CachedHttpSession>,
+  key: string,
+  sessionId?: string,
+  teardown?: (sessionId: string) => void,
+): CachedHttpSession {
+  deleteHttpSessionEntry(cache, key, true);
   while (cache.size >= maxHttpSessionEntries) {
     const oldestKey = cache.keys().next().value;
     if (oldestKey === undefined) break;
-    deleteHttpSessionEntry(cache, oldestKey);
+    deleteHttpSessionEntry(cache, oldestKey, true);
   }
-  const entry: CachedHttpSession = { sessionId, nextId: 2, timer: null };
+  const entry: CachedHttpSession = { sessionId, nextId: 2, timer: null, teardown };
   cache.set(key, entry);
   armHttpSessionIdleTimer(cache, key, entry);
   return entry;
 }
 
+function clearHttpPool(pool: HttpSessionPool): void {
+  for (const key of [...pool.sessions.keys()]) {
+    deleteHttpSessionEntry(pool.sessions, key, true);
+  }
+  pool.inFlightInit.clear();
+}
+
 export function disposeLocalMcpPool(): void {
   for (const conn of [...stdioPool.values()]) conn.dispose();
   stdioPool.clear();
-  for (const entry of defaultHttpSessionPool.sessions.values()) {
-    if (entry.timer) clearTimeout(entry.timer);
+  clearHttpPool(defaultHttpSessionPool);
+  for (const ref of [...activeCustomPoolRefs]) {
+    const pool = ref.deref();
+    if (pool) clearHttpPool(pool);
   }
-  defaultHttpSessionPool.sessions.clear();
-  defaultHttpSessionPool.inFlightInit.clear();
+  activeCustomPoolRefs.clear();
   customHttpSessionPools = new WeakMap<typeof fetch, HttpSessionPool>();
 }
 

@@ -1,8 +1,10 @@
 package dev.tanner.osmat
 
+import android.app.Activity
+import android.app.NotificationManager
+import android.content.SharedPreferences
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
 import dev.tanner.osmat.keepalive.ManualNotificationPermissionAction
-import android.app.NotificationManager
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.OsmatProactivePermissionStep
 import dev.tanner.osmat.keepalive.evaluateOsmatAlertChannelReady
@@ -482,11 +484,160 @@ class OsmatNotificationAndPushTest {
     }
 
     @Test
+    fun `proactive coordinator targetSdk 33+ routes permanent denial to sheet and recovers on rationale reset`() {
+        // Fresh launch on Android 13+ / targetSdk 33+ requests runtime permission
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = false,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        // Permanently denied with rationale false routes directly to settings sheet
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_ENABLE_NOTIFICATIONS,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = true,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        // If Android resets rationale to true, coordinator permits runtime permission retry again
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = true,
+                shouldShowRationale = true, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `prepareRuntimePermissionLaunch tracks attempts into onPermissionResult permanent denial and settings recovery`() {
+        val prefs = InMemorySharedPreferences()
+        val activity = TestPrefsActivity(prefs)
+
+        assertFalse(OsmatNotificationHelper.isPermanentlyDenied(activity))
+
+        // First launch: not prompted before, denial does not mark permanently denied
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false,
+                permanentlyDenied = OsmatNotificationHelper.isPermanentlyDenied(activity),
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        OsmatNotificationHelper.prepareRuntimePermissionLaunch(activity, userInitiated = false)
+        assertTrue(
+            OsmatNotificationHelper.onPermissionResult(
+                activity = activity,
+                granted = false,
+                sdkInt = 36,
+                canAskAgainProvider = { true },
+            ),
+        )
+        assertFalse(OsmatNotificationHelper.isPermanentlyDenied(activity))
+
+        // Second launch: prompted before is now true; denial with canAskAgain=false marks permanently denied
+        OsmatNotificationHelper.prepareRuntimePermissionLaunch(activity, userInitiated = false)
+        assertTrue(
+            OsmatNotificationHelper.onPermissionResult(
+                activity = activity,
+                granted = false,
+                sdkInt = 36,
+                canAskAgainProvider = { false },
+            ),
+        )
+        assertTrue(OsmatNotificationHelper.isPermanentlyDenied(activity))
+
+        // Subsequent launch reads persisted permanent denial and opens notification settings sheet
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_ENABLE_NOTIFICATIONS,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false,
+                permanentlyDenied = OsmatNotificationHelper.isPermanentlyDenied(activity),
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+
+        // Enabling notifications in System Settings clears permanent denial state
+        OsmatNotificationHelper.onPermissionGrantedInSettings(activity)
+        assertFalse(OsmatNotificationHelper.isPermanentlyDenied(activity))
+    }
+
+    @Test
     fun `product invariants lock non-persistent WeChat-style alerts as default`() {
         assertFalse(
             OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE,
             "Persistent foreground keepalive notification must default to false (WeChat-style transient heads-up alerts).",
         )
         assertEquals("osmat_alerts_v3", OsmatNotificationHelper.ALERT_CHANNEL_ID)
+    }
+
+    private class TestPrefsActivity(
+        private val prefs: SharedPreferences,
+    ) : Activity() {
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = data[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = data[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = data[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+            override fun clear() = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                pending.forEach { (k, v) -> if (v == null) data.remove(k) else data[k] = v }
+            }
+        }
     }
 }

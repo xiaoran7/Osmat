@@ -16,6 +16,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -38,6 +39,7 @@ internal class MobileNodeRelayWorker(
     private val relayRunning = AtomicBoolean(false)
     private val authPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
+    private val resetGeneration = AtomicLong(0L)
     private val wakeLock = ReentrantLock()
     private val wakeCondition = wakeLock.newCondition()
     private var wakeSeq: Long = 0L
@@ -81,6 +83,17 @@ internal class MobileNodeRelayWorker(
         signalWake()
     }
 
+    fun resetForAccountChange() {
+        resetGeneration.incrementAndGet()
+        authPaused.set(false)
+        signalWake()
+        if (relayRunning.get()) {
+            relayThread?.interrupt()
+        }
+    }
+
+    fun currentResetGeneration(): Long = resetGeneration.get()
+
     fun setNetworkAvailable(available: Boolean) {
         val prev = networkAvailable.getAndSet(available)
         if (!available || !prev) {
@@ -105,10 +118,19 @@ internal class MobileNodeRelayWorker(
         var errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
         var unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
         var lastHeartbeatAtMs = 0L
+        var seenGeneration = resetGeneration.get()
         val deviceName = "${Build.MANUFACTURER ?: "Android"} ${Build.MODEL ?: "Phone"}".trim()
         val encodedNode = encodeSegment(nodeId)
 
         while (relayRunning.get()) {
+            val currentGen = resetGeneration.get()
+            if (currentGen != seenGeneration) {
+                Thread.interrupted()
+                seenGeneration = currentGen
+                lastHeartbeatAtMs = 0L
+                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+            }
             val seqBefore = currentWakeSeq()
             if (!networkAvailable.get() || authPaused.get()) {
                 waitInterruptibly(0L, seqBefore)
@@ -138,7 +160,15 @@ internal class MobileNodeRelayWorker(
                         add(JsonPrimitive("media"))
                     })
                 }.toString()
+                val hbGen = resetGeneration.get()
                 val hbRes = agentHubClient.proxyJson("POST", "/v3/remote/mobile-nodes/heartbeat", hbPayload)
+                if (resetGeneration.get() != hbGen) {
+                    Thread.interrupted()
+                    lastHeartbeatAtMs = 0L
+                    errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                    unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+                    continue
+                }
                 if (hbRes.status == 401 || hbRes.status == 403) {
                     authPaused.set(true)
                     continue
@@ -158,6 +188,7 @@ internal class MobileNodeRelayWorker(
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
             }
 
+            val pollGen = resetGeneration.get()
             val pollStart = System.currentTimeMillis()
             val pollRes = agentHubClient.proxyJson(
                 method = "GET",
@@ -165,6 +196,13 @@ internal class MobileNodeRelayWorker(
                 requestBody = null,
                 readTimeoutMs = LONG_POLL_READ_TIMEOUT_MS,
             )
+            if (resetGeneration.get() != pollGen) {
+                Thread.interrupted()
+                lastHeartbeatAtMs = 0L
+                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+                continue
+            }
             if (pollRes.status == 401 || pollRes.status == 403) {
                 authPaused.set(true)
                 continue

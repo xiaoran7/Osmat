@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { MobileScenarioId, WireStreamFn } from '@osmat/protocol';
 import { analyzeTaskPrompt, routeTaskAndModel, streamLiveOrSimulatedTurn } from '@osmat/harness';
 import {
-  getDefaultMobileCapabilities, induceSkillFromTrace, signHardwareApproval,
+  getDefaultMobileCapabilities, induceSkillFromTrace,
   type InduceSkillFromTraceParams,
 } from '@osmat/mobile-bridge';
 import {
@@ -24,6 +24,7 @@ import { AgentHubGatewayClient } from './agenthub-client.js';
 import { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { CrossDeviceBridge } from './cross-device-bridge.js';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
+import { DesktopActivityTracker, createDesktopPcActivityProvider } from './desktop-activity-tracker.js';
 import { DesktopNativeBridge, type DesktopNativeBridgeOptions, type DriverExecInvocation } from './desktop-bridge.js';
 import { DesktopSystemTelemetryService, probeOpenUuConfigMetadata } from './desktop-system-telemetry.js';
 import { StaticAssetCache } from './http-perf.js';
@@ -152,7 +153,7 @@ function applyCommonHeaders(req: IncomingMessage, res: ServerResponse, boundPort
     res.setHeader('Access-Control-Allow-Origin', 'http://127.0.0.1:4390');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar, X-Dovet-Idempotency-Key');
   res.setHeader('Access-Control-Expose-Headers', 'x-agenthub-replay-epoch, X-Osmat-Run-Id, X-Osmat-Session-Id, ETag');
 }
 
@@ -260,14 +261,12 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     desktopBridge,
     serverVersion: SERVER_VERSION,
   });
+  const desktopActivity = new DesktopActivityTracker();
   const fcmPush = new FcmPushService({
     dataDir: options.dataDir,
     serviceAccountPath: options.fcmServiceAccountPath,
     fetchImpl: options.fetchImpl,
-    pcActivityProvider: async () => {
-      const snap = await systemTelemetry.getSnapshot(false);
-      return snap.activityState;
-    },
+    pcActivityProvider: createDesktopPcActivityProvider(systemTelemetry, desktopActivity),
   });
   const runnerSidecar = new AgentHubRunnerSidecarManager({
     runnerBinPath: options.agentHubRunnerBin,
@@ -368,7 +367,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     adbRunner: options.adbRunner,
     streamTurnOverride: options.streamTurnOverride,
     fetchImpl: options.fetchImpl,
-    ...(options.onShutdownRequested || process.env.OSMAT_HOST_SHUTDOWN_TOKEN?.trim() ? { onShutdownRequested: () => { options.onShutdownRequested?.(); void shutdownHubFn?.().finally(() => { if (isMainModule) process.exit(0); }); } } : {}),
+    ...(options.onShutdownRequested || process.env.OSMAT_HOST_SHUTDOWN_TOKEN?.trim() ? { onShutdownRequested: () => { options.onShutdownRequested?.(); if (shutdownHubFn) shutdownAndExit(shutdownHubFn); } } : {}),
   };
   const m1Options = {
     workspace,
@@ -500,7 +499,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
       if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
       if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl })) return;
-      if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
+      if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
       if (await handleOsmatProductRoute(req, res, reqUrl, store, productOptions)) return;
       if (await handleOsmatM4Route(req, res, reqUrl, store, { workspaceRoot: workspace.rootDir })) return;
       if (await handleOsmatM3Route(req, res, reqUrl, store, m3Options)) return;
@@ -638,21 +637,6 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
         return;
       }
 
-      if (req.method === 'POST' && pathname.startsWith('/v1/approvals/')) {
-        const approvalId = decodeURIComponent(pathname.slice('/v1/approvals/'.length));
-        const body = await readJsonBody(req);
-        const existing = store.getApproval(approvalId);
-        if (!existing) {
-          sendJson(res, 404, { ok: false, error: 'not_found', message: `Approval ${approvalId} not found.` });
-          return;
-        }
-        const approved = typeof body.approved === 'boolean' ? body.approved : body.decision === 'approved';
-        const signed = signHardwareApproval(existing, approved);
-        store.upsertApproval(signed);
-        sendJson(res, 200, { ok: true, approval: signed });
-        return;
-      }
-
       if (req.method === 'POST' && pathname === '/v1/diy/validate') {
         const body = await readJsonBody(req);
         const rawJsonc = typeof body.rawJsonc === 'string' ? body.rawJsonc : typeof body.jsonc === 'string' ? body.jsonc : '';
@@ -700,7 +684,6 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     stopRemoteControlAnnounce?.();
     stopRemoteControlAnnounce = null;
     productStore.abortAllActiveRuns();
-    runnerSidecar.shutdown();
     removeLocalHubRuntimeFile(options.dataDir);
     for (const cleanup of [...sseCleanups]) cleanup();
     server.closeAllConnections?.();
@@ -710,10 +693,11 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
       });
     }
     productStore.abortAllActiveRuns();
-    await stopAllBackgroundProcesses();
+    const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses()]);
     await Promise.all([store.flush(), productStore.flush()]);
     productStore.close();
     collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
+    for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
   };
   shutdownHubFn = shutdown;
 
@@ -758,6 +742,15 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   });
 }
 
+function shutdownAndExit(shutdown: () => Promise<void>): void {
+  void shutdown().then(() => {
+    if (isMainModule) process.exit(0);
+  }, (err) => {
+    console.error('[osmat-hub] Shutdown failed', err);
+    if (isMainModule) process.exit(1);
+  });
+}
+
 const isMainModule =
   process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
@@ -781,7 +774,7 @@ if (isMainModule) {
     process.stdout.write(`[osmat-hub] Self-hosted hub listening on ${url} (dataDir=${dataDir}, auth=${apiToken ? 'token' : 'origin-only'})\n`);
   });
   const stop = (): void => {
-    void hub.shutdown().finally(() => process.exit(0));
+    shutdownAndExit(hub.shutdown);
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);

@@ -88,13 +88,19 @@ internal object SessionStoreSupport {
         if (messages.size <= maxMessages) return messages
         val checkpoint = messages.indexOfLast { it.role == "compaction" }
         var start = messages.size - maxMessages
-        // Reserve room for an older checkpoint before choosing a complete recent turn.
+        // Keep the last checkpoint even when snapping forward to a newer user turn.
         if (checkpoint in 0 until start) start++
-        val user = (start until messages.size).firstOrNull { messages[it].role == "user" }
-        if (user != null && user < messages.lastIndex) start = user
-        else while (start < messages.size && isToolRole(messages[start].role)) start++
+        val user = (start until messages.lastIndex).firstOrNull { messages[it].role == "user" }
+        var anchor = checkpoint
+        if (user != null) start = user
+        else if (checkpoint < 0) {
+            // No full user turn fits. Pin the request that owns the retained assistant batches.
+            anchor = (start - 1 downTo 0).firstOrNull { messages[it].role == "user" } ?: -1
+            if (anchor >= 0) start++
+        }
+        while (start < messages.size && isToolRole(messages[start].role)) start++
         val tail = messages.drop(start)
-        return if (checkpoint in 0 until start) listOf(messages[checkpoint]) + tail else tail
+        return if (anchor in 0 until start) listOf(messages[anchor]) + tail else tail
     }
 
     fun appendStructuredMessagesToList(

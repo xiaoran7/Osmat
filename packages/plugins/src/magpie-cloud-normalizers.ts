@@ -15,7 +15,7 @@ export function asObj(v: unknown): Record<string, unknown> {
 }
 
 export function asNum(v: unknown, fallback = 0): number {
-  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : Number.NaN;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : Number.NaN;
   return Number.isFinite(n) ? n : fallback;
 }
 
@@ -44,11 +44,10 @@ export function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
   const explicitRemPct = asOptNum(o.remaining_pct ?? o.remainingPct ?? o.percent_remaining);
   const usedPct =
     explicitUsedPct ??
-    (rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100 &&
-      (amount !== undefined || limit === undefined || display !== undefined || resetsAt !== undefined || resetInSec !== undefined)
-      ? rawUsed
-      : rawUsed !== undefined && limit !== undefined && limit > 0
-        ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
+    (rawUsed !== undefined && limit !== undefined && limit > 0 && amount === undefined
+      ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
+      : rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
+        ? rawUsed
         : undefined);
   const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
   return {
@@ -106,11 +105,27 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
   };
 }
 
+export function resolveUsageTotalTokens(
+  raw: Record<string, unknown>,
+  input: number,
+  output: number,
+  cacheRead: number,
+  cacheWrite = 0,
+): number {
+  const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
+  if (explicit !== undefined) return explicit;
+  if (raw.separate_cache === true || raw.separateCache === true || cacheWrite > 0 || cacheRead > input) {
+    return input + output + cacheRead + cacheWrite;
+  }
+  return input + output;
+}
+
 function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
   const o = asObj(val);
   const input = asNum(o.input_tokens ?? o.inputTokens ?? o.input);
   const output = asNum(o.output_tokens ?? o.outputTokens ?? o.output);
   const cacheRead = asNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read);
+  const cacheWrite = asNum(o.cache_write_tokens ?? o.cacheWriteTokens ?? o.cache_write);
   return {
     key,
     label: asStr(o.label ?? o.name, key),
@@ -118,7 +133,7 @@ function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
-    totalTokens: asNum(o.total_tokens ?? o.totalTokens ?? o.tokens, input + output + cacheRead),
+    totalTokens: resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite),
     costUsd: asNum(o.cost_usd ?? o.costUsd ?? o.cost),
     errors: asOptNum(o.errors),
   };
@@ -229,13 +244,13 @@ export function summarizeUsageWindowFromSeries(
     if (!Number.isFinite(ts)) return false;
     return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
   });
-  const pool = selected.length > 0 ? selected : series.slice(-daysBack);
 
   let requests = 0;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
+  let totalTokens = 0;
   let costUsd = 0;
   let errors = 0;
   const modelMap = new Map<string, MagpieUsageBucket>();
@@ -263,13 +278,18 @@ export function summarizeUsageWindowFromSeries(
     map.set(key, prev);
   };
 
-  for (const item of pool) {
+  for (const item of selected) {
     const eo = asObj(item);
+    const bInput = asNum(eo.input ?? eo.input_tokens ?? eo.inputTokens);
+    const bOutput = asNum(eo.output ?? eo.output_tokens ?? eo.outputTokens);
+    const bCacheRead = asNum(eo.cache_read ?? eo.cache_read_tokens ?? eo.cacheReadTokens);
+    const bCacheWrite = asNum(eo.cache_write ?? eo.cache_write_tokens ?? eo.cacheWriteTokens);
     requests += asNum(eo.calls ?? eo.requests);
-    inputTokens += asNum(eo.input ?? eo.input_tokens);
-    outputTokens += asNum(eo.output ?? eo.output_tokens);
-    cacheReadTokens += asNum(eo.cache_read ?? eo.cache_read_tokens);
-    cacheWriteTokens += asNum(eo.cache_write ?? eo.cache_write_tokens);
+    inputTokens += bInput;
+    outputTokens += bOutput;
+    cacheReadTokens += bCacheRead;
+    cacheWriteTokens += bCacheWrite;
+    totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite);
     costUsd += asNum(eo.cost ?? eo.cost_usd);
     errors += asNum(eo.errors);
     const by = asObj(eo.by);
@@ -285,7 +305,7 @@ export function summarizeUsageWindowFromSeries(
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+    totalTokens,
     costUsd,
     errors,
     byModel: Array.from(modelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),

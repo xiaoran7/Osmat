@@ -48,26 +48,22 @@ function leadingIndentPrefix(line: string): string {
   return m ? m[0] : '';
 }
 
-function dedentLines(lines: string[]): { dedented: string[]; minIndent: number } {
-  let minIndent = Number.POSITIVE_INFINITY;
-  for (const line of lines) {
-    if (line.trim().length === 0) continue;
-    minIndent = Math.min(minIndent, leadingIndentWidth(line));
-  }
-  if (!Number.isFinite(minIndent)) minIndent = 0;
-  const dedented = lines.map((line) => {
-    if (line.trim().length === 0) return '';
-    let removed = 0;
-    let idx = 0;
-    while (idx < line.length && removed < minIndent) {
-      const ch = line.charCodeAt(idx);
-      if (ch === 32) { removed += 1; idx += 1; }
-      else if (ch === 9) { removed += 2; idx += 1; }
-      else break;
+// A tab is two columns here. Preserve the remaining column when a cut splits a tab.
+function reindentLine(line: string, oldWidth: number, targetPrefix: string): string {
+  if (!line.trim()) return '';
+  const width = leadingIndentWidth(line);
+  if (width < oldWidth) {
+    let remove = oldWidth - width;
+    let end = targetPrefix.length;
+    while (end > 0 && remove > 0) {
+      remove -= targetPrefix[--end] === '\t' ? 2 : 1;
     }
-    return line.slice(idx).trimEnd();
-  });
-  return { dedented, minIndent };
+    return targetPrefix.slice(0, end) + (remove < 0 ? ' ' : '') + line.trimStart();
+  }
+  let start = 0;
+  let remove = oldWidth;
+  while (remove > 0) remove -= line[start++] === '\t' ? 2 : 1;
+  return targetPrefix + (remove < 0 ? ' ' : '') + line.slice(start);
 }
 
 function findClosestSnippet(fileLines: string[], needleRaw: string): string {
@@ -142,72 +138,57 @@ function applySingleSmartHunk(
   const newLines = oldEndsNl && newLf === '' ? [] : newForLines.split('\n');
   const winLen = oldLines.length;
 
-  // Tier 2: Line-wise trailing-whitespace-insensitive match
-  if (winLen > 0 && winLen <= fileLines.length) {
-    const trimmedOld = oldLines.map((l) => l.trimEnd());
+  if (winLen <= fileLines.length) {
+    const trimmedOld = oldLines.map((line) => line.trimEnd());
     const hits: number[] = [];
+    let matchMode: 'trim-ws' | 'indent-fuzzy' = 'trim-ws';
     for (let i = 0; i <= fileLines.length - winLen; i += 1) {
-      let ok = true;
-      for (let j = 0; j < winLen; j += 1) {
-        if (fileLines[i + j]!.trimEnd() !== trimmedOld[j]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) hits.push(i);
-    }
-    if (hits.length === 1) {
-      const at = hits[0]!;
-      const merged = [...fileLines.slice(0, at), ...newLines, ...fileLines.slice(at + winLen)];
-      return { ok: true, nextLf: merged.join('\n'), matchMode: 'trim-ws' };
-    }
-    if (hits.length > 1) {
-      return {
-        ok: false,
-        error: `oldText matched ${hits.length} locations (trailing-whitespace match) in "${relPath}". Include more unique context lines.`,
-      };
+      if (trimmedOld.every((line, j) => fileLines[i + j]!.trimEnd() === line)) hits.push(i);
     }
 
-    // Tier 3: Relative-indentation-normalized match (re-indents newText to match target file indentation)
-    const { dedented: dedOld } = dedentLines(oldLines);
-    if (dedOld.some((l) => l.length > 0)) {
-      const indentHits: number[] = [];
-      for (let i = 0; i <= fileLines.length - winLen; i += 1) {
-        const slice = fileLines.slice(i, i + winLen);
-        const { dedented: dedCand } = dedentLines(slice);
-        let ok = true;
-        for (let j = 0; j < winLen; j += 1) {
-          if (dedCand[j] !== dedOld[j]) {
-            ok = false;
-            break;
-          }
+    // Tier 3 requires the same column shift on every nonblank line.
+    let base = -1;
+    let oldWidth = Infinity;
+    if (!hits.length) {
+      matchMode = 'indent-fuzzy';
+      const widths = trimmedOld.map(leadingIndentWidth);
+      const bodies = trimmedOld.map((line, j) => {
+        if (line && widths[j]! < oldWidth) {
+          base = j;
+          oldWidth = widths[j]!;
         }
-        if (ok) indentHits.push(i);
-      }
-      if (indentHits.length === 1) {
-        const at = indentHits[0]!;
-        const targetSlice = fileLines.slice(at, at + winLen);
-        let basePrefix = '';
-        let minTargetIndent = Number.POSITIVE_INFINITY;
-        for (const line of targetSlice) {
-          if (line.trim().length === 0) continue;
-          const w = leadingIndentWidth(line);
-          if (w < minTargetIndent) {
-            minTargetIndent = w;
-            basePrefix = leadingIndentPrefix(line);
-          }
+        return line.trimStart();
+      });
+      if (base >= 0) {
+        for (let i = 0; i <= fileLines.length - winLen; i += 1) {
+          const shift = leadingIndentWidth(fileLines[i + base]!) - oldWidth;
+          const matches = bodies.every((body, j) => {
+            const line = fileLines[i + j]!;
+            return line.trim() === body && (!body || leadingIndentWidth(line) === widths[j]! + shift);
+          });
+          if (matches) hits.push(i);
         }
-        const { dedented: dedNew } = dedentLines(newLines);
-        const reindented = dedNew.map((l) => (l.length > 0 ? `${basePrefix}${l}` : ''));
-        const merged = [...fileLines.slice(0, at), ...reindented, ...fileLines.slice(at + winLen)];
-        return { ok: true, nextLf: merged.join('\n'), matchMode: 'indent-fuzzy' };
       }
-      if (indentHits.length > 1) {
-        return {
-          ok: false,
-          error: `oldText matched ${indentHits.length} locations (indent-normalized) in "${relPath}". Include more unique context lines.`,
-        };
+    }
+
+    if (hits.length > 1 && !hunk.replaceAll) {
+      return {
+        ok: false,
+        error: `oldText matched ${hits.length} locations (${matchMode}) in "${relPath}". Include more unique context lines or set replaceAll=true.`,
+      };
+    }
+    if (hits.length) {
+      const merged: string[] = [];
+      let cursor = 0;
+      for (const at of hits) {
+        if (at < cursor) continue;
+        while (cursor < at) merged.push(fileLines[cursor++]!);
+        const prefix = base >= 0 ? leadingIndentPrefix(fileLines[at + base]!) : '';
+        for (const line of newLines) merged.push(base >= 0 ? reindentLine(line, oldWidth, prefix) : line);
+        cursor = at + winLen;
       }
+      while (cursor < fileLines.length) merged.push(fileLines[cursor++]!);
+      return { ok: true, nextLf: merged.join('\n'), matchMode };
     }
   }
 

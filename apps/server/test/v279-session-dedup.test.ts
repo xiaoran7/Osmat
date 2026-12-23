@@ -3,7 +3,73 @@
  * Author: Tanner
  */
 import { describe, expect, it } from 'vitest';
-import { mergeDedupedRemoteSessions } from '../src/local-runner-merge.js';
+import { mergeDedupedRemoteSessions, mergeDiscoveryCandidates } from '../src/local-runner-merge.js';
+
+describe('mergeDiscoveryCandidates', () => {
+  it('merges case-variant provider_session_id rows into one entry while preserving workspace IDs and non-attachment titles', () => {
+    const merged = mergeDiscoveryCandidates(
+      [{
+        provider_session_id: 'Codex_ABC',
+        workspace_path: 'ws-alpha-0123456789abcdef',
+        title: 'Cloud task title',
+        execution_state: 'running',
+        last_activity_at_ms: 1_700_000_020_000,
+      }],
+      [{
+        provider_session_id: ' codex_abc ',
+        workspace_path: 'D:/work/alpha',
+        title: '[附件 screenshot.png]',
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_010_000,
+      }],
+      [],
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.execution_state).toBe('running');
+    expect(merged[0]?.title).toBe('Cloud task title');
+    expect(merged[0]?.workspace_path).toBe('ws-alpha-0123456789abcdef');
+    expect(merged[0]?.last_activity_at_ms).toBe(1_700_000_020_000);
+  });
+
+  it('allows newer or timestamp-omitting live local candidate state to update older cloud state', () => {
+    const newerLocal = mergeDiscoveryCandidates(
+      [{
+        provider_session_id: 'Codex_ABC',
+        title: 'Task',
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_010_000,
+      }],
+      [{
+        provider_session_id: 'codex_abc',
+        title: 'Task',
+        execution_state: 'running',
+        last_activity_at_ms: 1_700_000_030_000,
+      }],
+      [],
+    );
+    expect(newerLocal).toHaveLength(1);
+    expect(newerLocal[0]?.execution_state).toBe('running');
+    expect(newerLocal[0]?.last_activity_at_ms).toBe(1_700_000_030_000);
+
+    const untimedLiveLocal = mergeDiscoveryCandidates(
+      [{
+        provider_session_id: 'Codex_DEF',
+        title: 'Live Task',
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_040_000,
+      }],
+      [{
+        provider_session_id: 'codex_def',
+        title: 'Live Task',
+        execution_state: 'running',
+      }],
+      [],
+    );
+    expect(untimedLiveLocal).toHaveLength(1);
+    expect(untimedLiveLocal[0]?.execution_state).toBe('running');
+    expect(untimedLiveLocal[0]?.last_activity_at_ms).toBe(1_700_000_040_000);
+  });
+});
 
 describe('mergeDedupedRemoteSessions', () => {
   it('deduplicates Cloud + Local sessions sharing either hub_session_id or provider_session_id', () => {
@@ -51,5 +117,124 @@ describe('mergeDedupedRemoteSessions', () => {
     expect(merged).toHaveLength(1);
     expect(merged[0]?.hub_session_id).toBe('hub-local-3');
     expect(merged[0]?.execution_state).toBe('running');
+  });
+
+  it('breaks priority ties by recency and prevents older local idle snapshots from overwriting newer cloud running state', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-cloud-older',
+        provider_session_id: 'Codex_ABC',
+        provider: 'codex',
+        online: true,
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-1',
+        last_activity_at_ms: 1_700_000_010_000,
+        binding: {
+          hub_session_id: 'hub-cloud-older',
+          provider_session_id: 'Codex_ABC',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-1',
+          last_activity_at_ms: 1_700_000_010_000,
+        },
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-cloud-newer',
+        provider_session_id: 'codex_abc',
+        provider: 'codex',
+        online: true,
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-2',
+        last_activity_at_ms: 1_700_000_040_000,
+        binding: {
+          hub_session_id: 'hub-cloud-newer',
+          provider_session_id: 'codex_abc',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-2',
+          last_activity_at_ms: 1_700_000_040_000,
+        },
+      },
+    ];
+    const staleLocalSessions = [
+      {
+        hub_session_id: 'hub-local-stale',
+        provider_session_id: 'codex_abc',
+        provider: 'codex',
+        control_connected: false,
+        execution_state: 'idle',
+        current_turn_id: null,
+        last_activity_at_ms: 1_700_000_020_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(
+      cloudSessions,
+      'dev_1',
+      'gen-local',
+      staleLocalSessions,
+      new Map(),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.execution_state).toBe('running');
+    expect(merged[0]?.control_connected).toBe(true);
+    expect(merged[0]?.current_turn_id).toBe('turn-2');
+    expect((merged[0]?.binding as Record<string, unknown>)?.execution_state).toBe('running');
+    expect((merged[0]?.binding as Record<string, unknown>)?.control_connected).toBe(true);
+    expect((merged[0]?.binding as Record<string, unknown>)?.current_turn_id).toBe('turn-2');
+  });
+
+  it('allows live local snapshots omitting last_activity_at_ms to update older cloud state', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-cloud-1',
+        provider_session_id: 'Codex_Live',
+        provider: 'codex',
+        online: true,
+        control_connected: false,
+        execution_state: 'idle',
+        current_turn_id: null,
+        last_activity_at_ms: 1_700_000_050_000,
+        binding: {
+          hub_session_id: 'hub-cloud-1',
+          provider_session_id: 'Codex_Live',
+          control_connected: false,
+          execution_state: 'idle',
+          current_turn_id: null,
+          last_activity_at_ms: 1_700_000_050_000,
+        },
+      },
+    ];
+    const liveLocalWithoutTimestamp = [
+      {
+        hub_session_id: 'hub-local-live',
+        provider_session_id: 'codex_live',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-live-9',
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(
+      cloudSessions,
+      'dev_1',
+      'gen-local',
+      liveLocalWithoutTimestamp,
+      new Map(),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.execution_state).toBe('running');
+    expect(merged[0]?.control_connected).toBe(true);
+    expect(merged[0]?.current_turn_id).toBe('turn-live-9');
+    expect(merged[0]?.last_activity_at_ms).toBe(1_700_000_050_000);
+    expect((merged[0]?.binding as Record<string, unknown>)?.execution_state).toBe('running');
+    expect((merged[0]?.binding as Record<string, unknown>)?.control_connected).toBe(true);
+    expect((merged[0]?.binding as Record<string, unknown>)?.current_turn_id).toBe('turn-live-9');
   });
 });

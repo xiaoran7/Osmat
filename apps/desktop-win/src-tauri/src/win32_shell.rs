@@ -3,41 +3,95 @@
 
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
+use std::fs;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect, ScreenToClient, HBRUSH, HDC};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClientRect, IsIconic, IsZoomed, SetForegroundWindow, ShowWindow,
     HTCAPTION, HTCLIENT, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
+    LoadIconW, SendMessageW, ICON_BIG, IDI_APPLICATION, WM_SETICON,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
 };
 
 const OSMAT_SUBCLASS_ID: usize = 0x054D_4154;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const MAX_TOP_BAR_CSS_HEIGHT: f64 = 120.0;
 const MAX_INTERACTIVE_RECTS: usize = 64;
 const MAX_CSS_COORD: f64 = 16_384.0;
+const WINDOW_THEME_FILE: &str = "window-theme.json";
+const PERSONALIZE_REG_SUBKEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+const APPS_USE_LIGHT_THEME_VALUE: &str = "AppsUseLightTheme";
 
 // Lock-free hot-path atomics for WM_NCHITTEST (125-1000Hz mouse moves) & WM_ERASEBKGND
 static IS_DARK: AtomicBool = AtomicBool::new(false);
 static CACHED_DPI: AtomicU32 = AtomicU32::new(96);
 static CACHED_ZOOM_MILLIS: AtomicU32 = AtomicU32::new(1000);
 static TOP_BAR_PX: AtomicI32 = AtomicI32::new(28);
+static THEME_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+type ResumeCallback = Box<dyn Fn() + Send + Sync>;
+
+fn system_resume_callback() -> &'static Mutex<Option<ResumeCallback>> {
+    static CB: OnceLock<Mutex<Option<ResumeCallback>>> = OnceLock::new();
+    CB.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_system_resume_callback<F>(cb: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = system_resume_callback().lock() {
+        *guard = Some(Box::new(cb));
+    }
+}
+
+fn dispatch_system_resume_callback() {
+    if let Ok(guard) = system_resume_callback().lock() {
+        if let Some(cb) = guard.as_ref() {
+            cb();
+        }
+    }
+}
+
+fn is_power_resume_wparam(wparam: usize) -> bool {
+    matches!(wparam, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
+}
 
 const fn win32_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
 // Osmanthus Slate light #f7f9fc -> RGB(247, 249, 252); Deep Slate Night dark #0e121b -> RGB(14, 18, 27)
-const OSMAT_MINT_BG_COLORREF: COLORREF = win32_rgb(247, 249, 252);
-const OSMAT_FOREST_DARK_BG_COLORREF: COLORREF = win32_rgb(14, 18, 27);
+pub const LIGHT_BG_RGB: (u8, u8, u8) = (247, 249, 252);
+pub const DARK_BG_RGB: (u8, u8, u8) = (14, 18, 27);
+const OSMAT_MINT_BG_COLORREF: COLORREF =
+    win32_rgb(LIGHT_BG_RGB.0, LIGHT_BG_RGB.1, LIGHT_BG_RGB.2);
+const OSMAT_FOREST_DARK_BG_COLORREF: COLORREF =
+    win32_rgb(DARK_BG_RGB.0, DARK_BG_RGB.1, DARK_BG_RGB.2);
+
+pub const fn initial_window_bg_rgba(dark: bool) -> (u8, u8, u8, u8) {
+    let (r, g, b) = if dark { DARK_BG_RGB } else { LIGHT_BG_RGB };
+    (r, g, b, 255)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PersistedWindowTheme {
+    dark: bool,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +227,24 @@ pub fn clear_caption_hit_rects() {
     }
 }
 
+pub fn scale_factor_to_dpi(scale_factor: f64) -> u32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        (scale_factor * 96.0).round().clamp(48.0, 960.0) as u32
+    } else {
+        96
+    }
+}
+
+pub fn sync_window_dpi(dpi: u32) -> u32 {
+    let eff_dpi = if dpi == 0 { 96 } else { dpi.clamp(48, 960) };
+    CACHED_DPI.store(eff_dpi, Ordering::Relaxed);
+    let zoom_millis = CACHED_ZOOM_MILLIS.load(Ordering::Relaxed);
+    if let Ok(mut guard) = caption_state().lock() {
+        recompute_physical_rects(&mut guard, eff_dpi, zoom_millis);
+    }
+    eff_dpi
+}
+
 pub fn set_zoom_factor(factor: f64) -> f64 {
     let safe = sanitize_zoom_factor(factor);
     let millis = zoom_factor_to_millis(safe);
@@ -194,6 +266,122 @@ pub fn is_dark_theme_enabled() -> bool {
 
 pub fn set_theme_preference_only(dark: bool) {
     IS_DARK.store(dark, Ordering::Relaxed);
+}
+
+fn load_persisted_window_theme_from(base_dir: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(base_dir.join(WINDOW_THEME_FILE)).ok()?;
+    serde_json::from_str::<PersistedWindowTheme>(&raw)
+        .ok()
+        .map(|pref| pref.dark)
+}
+
+fn save_persisted_window_theme_to(base_dir: &Path, dark: bool) -> bool {
+    if fs::create_dir_all(base_dir).is_err() {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(&PersistedWindowTheme { dark }) else {
+        return false;
+    };
+    let seq = THEME_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = base_dir.join(format!(
+        "{WINDOW_THEME_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let target_path = base_dir.join(WINDOW_THEME_FILE);
+    if fs::write(&tmp_path, format!("{json}\n")).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    if fs::rename(&tmp_path, &target_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn read_windows_apps_dark_theme() -> Option<bool> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+    let subkey_w: Vec<u16> = PERSONALIZE_REG_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_w: Vec<u16> = APPS_USE_LIGHT_THEME_VALUE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let mut reg_type = REG_VALUE_TYPE(0);
+    let mut raw: u32 = 0;
+    let mut len = size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&mut raw as *mut u32).cast::<u8>()),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if ok && reg_type == REG_DWORD && len == size_of::<u32>() as u32 {
+        Some(raw == 0)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn read_windows_apps_dark_theme() -> Option<bool> {
+    None
+}
+
+fn resolve_initial_dark_theme_with<F>(base_dir: &Path, system_dark_probe: F) -> bool
+where
+    F: FnOnce() -> Option<bool>,
+{
+    load_persisted_window_theme_from(base_dir)
+        .or_else(system_dark_probe)
+        .unwrap_or(false)
+}
+
+pub fn init_theme_preference_from(base_dir: &Path) -> bool {
+    let dark = resolve_initial_dark_theme_with(base_dir, read_windows_apps_dark_theme);
+    IS_DARK.store(dark, Ordering::Relaxed);
+    dark
+}
+
+pub fn init_theme_preference() -> bool {
+    static THEME_INIT: Once = Once::new();
+    THEME_INIT.call_once(|| {
+        let _ = init_theme_preference_from(&crate::host_runtime::osmat_local_data_dir());
+    });
+    is_dark_theme_enabled()
+}
+
+pub fn set_and_persist_theme_preference(dark: bool) -> bool {
+    set_theme_preference_only(dark);
+    save_persisted_window_theme_to(&crate::host_runtime::osmat_local_data_dir(), dark)
 }
 
 pub fn set_window_dark_theme(hwnd: HWND, dark: bool) -> bool {
@@ -266,6 +454,17 @@ pub fn install_window_shell_hooks(hwnd: HWND) -> bool {
     let _ = set_window_dark_theme(hwnd, is_dark);
     let corner_pref = DWMWCP_ROUND.0 as u32;
     unsafe {
+        // Tao sets ICON_SMALL. Tauri embeds the shared app icon as resource 32512.
+        if let Ok(icon) = GetModuleHandleW(None)
+            .and_then(|module| LoadIconW(Some(module.into()), IDI_APPLICATION))
+        {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -300,11 +499,7 @@ unsafe extern "system" fn osmat_subclass_proc(
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xffff) as u32;
                 if new_dpi > 0 {
-                    CACHED_DPI.store(new_dpi, Ordering::Relaxed);
-                    let cur_zoom = CACHED_ZOOM_MILLIS.load(Ordering::Relaxed);
-                    if let Ok(mut guard) = caption_state().lock() {
-                        recompute_physical_rects(&mut guard, new_dpi, cur_zoom);
-                    }
+                    let _ = sync_window_dpi(new_dpi);
                 }
             }
             WM_ERASEBKGND => {
@@ -352,6 +547,11 @@ unsafe extern "system" fn osmat_subclass_proc(
                     }
                 }
                 return base;
+            }
+            WM_POWERBROADCAST => {
+                if is_power_resume_wparam(wparam.0) && crate::power_wake::notify_system_resumed() {
+                    dispatch_system_resume_callback();
+                }
             }
             WM_NCDESTROY => {
                 unsafe {
@@ -435,5 +635,90 @@ mod tests {
         assert_eq!(sanitize_zoom_factor(f64::NAN), 1.0);
         assert_eq!(sanitize_zoom_factor(2.5), 1.35);
         assert_eq!(sanitize_zoom_factor(0.4), 0.75);
+    }
+
+    #[test]
+    fn initial_window_bg_matches_win32_erase_brushes() {
+        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
+        assert_eq!((lr, lg, lb, la), (247, 249, 252, 255));
+        assert_eq!(win32_rgb(lr, lg, lb), OSMAT_MINT_BG_COLORREF);
+
+        let (dr, dg, db, da) = initial_window_bg_rgba(true);
+        assert_eq!((dr, dg, db, da), (14, 18, 27, 255));
+        assert_eq!(win32_rgb(dr, dg, db), OSMAT_FOREST_DARK_BG_COLORREF);
+    }
+
+    #[test]
+    fn theme_file_persists_round_trip_and_falls_back_on_missing_or_corrupted_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "osmat-window-theme-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Missing file falls back to system probe, then false (light).
+        assert_eq!(load_persisted_window_theme_from(&dir), None);
+        assert!(resolve_initial_dark_theme_with(&dir, || Some(true)));
+        assert!(!resolve_initial_dark_theme_with(&dir, || Some(false)));
+        assert!(!resolve_initial_dark_theme_with(&dir, || None));
+
+        // Round-trip save and reload overrides system probe.
+        assert!(save_persisted_window_theme_to(&dir, true));
+        assert_eq!(load_persisted_window_theme_from(&dir), Some(true));
+        assert!(resolve_initial_dark_theme_with(&dir, || Some(false)));
+
+        assert!(save_persisted_window_theme_to(&dir, false));
+        assert_eq!(load_persisted_window_theme_from(&dir), Some(false));
+        assert!(!resolve_initial_dark_theme_with(&dir, || Some(true)));
+
+        // Corrupted JSON falls back cleanly to system probe, then false.
+        fs::write(dir.join(WINDOW_THEME_FILE), b"{not-valid-json").expect("write corrupted theme");
+        assert_eq!(load_persisted_window_theme_from(&dir), None);
+        assert!(resolve_initial_dark_theme_with(&dir, || Some(true)));
+        assert!(!resolve_initial_dark_theme_with(&dir, || None));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_factor_to_dpi_and_sync_window_dpi_rescale_cached_rects() {
+        assert_eq!(scale_factor_to_dpi(1.0), 96);
+        assert_eq!(scale_factor_to_dpi(1.25), 120);
+        assert_eq!(scale_factor_to_dpi(1.5), 144);
+        assert_eq!(scale_factor_to_dpi(2.0), 192);
+        assert_eq!(scale_factor_to_dpi(f64::NAN), 96);
+        assert_eq!(scale_factor_to_dpi(-1.0), 96);
+        assert_eq!(scale_factor_to_dpi(0.0), 96);
+        assert_eq!(scale_factor_to_dpi(20.0), 960);
+
+        set_zoom_factor(1.0);
+        set_caption_hit_rects(
+            52.0,
+            vec![CssRect {
+                x: 100.0,
+                y: 8.0,
+                width: 40.0,
+                height: 32.0,
+            }],
+        );
+        assert_eq!(sync_window_dpi(144), 144);
+        assert_eq!(CACHED_DPI.load(Ordering::Relaxed), 144);
+        assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 78);
+        let guard = caption_state().lock().unwrap();
+        assert_eq!(guard.scaled_dpi, 144);
+        assert_eq!(guard.interactive_px_rects[0].left, 150);
+        assert_eq!(guard.interactive_px_rects[0].right, 210);
+        drop(guard);
+
+        assert_eq!(sync_window_dpi(0), 96);
+        assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 52);
+    }
+
+    #[test]
+    fn power_broadcast_filter_matches_only_resume_events() {
+        assert!(is_power_resume_wparam(PBT_APMRESUMESUSPEND));
+        assert!(is_power_resume_wparam(PBT_APMRESUMEAUTOMATIC));
+        assert!(!is_power_resume_wparam(0x0004)); // PBT_APMSUSPEND
+        assert!(!is_power_resume_wparam(0x000A)); // PBT_APMPOWERSTATUSCHANGE
     }
 }

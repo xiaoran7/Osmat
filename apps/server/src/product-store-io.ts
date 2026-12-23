@@ -84,13 +84,58 @@ async function writeAtomicAsync(filePath: string, content: string): Promise<void
   }
 }
 
-export function loadPersistedSessions(dataDir: string): PersistentChatSession[] {
+function backupCorruptLegacySessionsFile(legacyPath: string, reason: string): void {
+  const baseBackupPath = `${legacyPath}.corrupt.${Date.now()}.bak`;
+  const backupPath = existsSync(baseBackupPath)
+    ? `${legacyPath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}.bak`
+    : baseBackupPath;
+  try {
+    renameSync(legacyPath, backupPath);
+    try { chmodSync(backupPath, 0o600); } catch { /* ignore */ }
+    console.warn(`[product-store-io] Preserved corrupt legacy product-sessions.json (${reason}) at ${backupPath}`);
+    return;
+  } catch {
+    // Fall back to copy-and-remove when renameSync fails (e.g., cross-device or transient lock)
+  }
+  try {
+    copyFileSync(legacyPath, backupPath);
+    try { chmodSync(backupPath, 0o600); } catch { /* ignore */ }
+    rmSync(legacyPath, { force: true });
+    console.warn(`[product-store-io] Preserved corrupt legacy product-sessions.json (${reason}) at ${backupPath}`);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[product-store-io] Failed to back up corrupt legacy product-sessions.json (${reason}); leaving original intact: ${detail}`);
+  }
+}
+
+export function loadPersistedSessions(
+  dataDir: string,
+  options?: { cleanupLegacy?: boolean },
+): PersistentChatSession[] {
+  const cleanupLegacy = options?.cleanupLegacy ?? true;
   const byId = new Map<string, PersistentChatSession>();
   const legacyPath = join(dataDir, 'product-sessions.json');
   const hadLegacyFile = existsSync(legacyPath);
-  const legacy = hadLegacyFile ? readJsonFileSafe<PersistentChatSession[]>(legacyPath) : null;
-  if (Array.isArray(legacy)) {
-    for (const s of legacy) if (s?.sessionId?.trim()) byId.set(s.sessionId, s);
+  let hasValidLegacyArray = false;
+  if (hadLegacyFile) {
+    try {
+      const raw = readFileSync(legacyPath, 'utf8').trim();
+      if (!raw) {
+        backupCorruptLegacySessionsFile(legacyPath, 'empty file');
+      } else {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          hasValidLegacyArray = true;
+          for (const s of parsed as PersistentChatSession[]) {
+            if (s?.sessionId?.trim()) byId.set(s.sessionId, s);
+          }
+        } else {
+          backupCorruptLegacySessionsFile(legacyPath, 'expected JSON array');
+        }
+      }
+    } catch {
+      backupCorruptLegacySessionsFile(legacyPath, 'malformed JSON or unreadable file');
+    }
   }
   const sessionsDir = join(dataDir, 'sessions');
   if (existsSync(sessionsDir)) {
@@ -106,7 +151,7 @@ export function loadPersistedSessions(dataDir: string): PersistentChatSession[] 
       }
     } catch { /* ignore */ }
   }
-  if (hadLegacyFile) {
+  if (hasValidLegacyArray && cleanupLegacy) {
     try {
       mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
       for (const s of byId.values()) {

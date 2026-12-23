@@ -709,13 +709,20 @@ export function SettingsNotificationsPanel({
                   ? 'Suppress redundant mobile FCM alerts while you are actively working on this computer; auto-resume when idle'
                   : '你在电脑前活跃操作时自动跳过手机端重复推送；离开电脑空闲后自动恢复推送至手机'
               }
-              checked={prefs.notifications.smartPcActiveMute !== false}
-              onChange={(on) =>
+              checked={
+                store.connectionMode === 'server-hub'
+                  ? store.settings.smartPcActiveMute !== false
+                  : prefs.notifications.smartPcActiveMute !== false
+              }
+              onChange={(on) => {
                 updateUiPrefs((p) => ({
                   ...p,
                   notifications: { ...p.notifications, smartPcActiveMute: on },
-                }))
-              }
+                }));
+                if (store.connectionMode === 'server-hub') {
+                  void store.updateSettings({ smartPcActiveMute: on });
+                }
+              }}
             />
             <SettingsDivider />
           </>

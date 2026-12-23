@@ -3,7 +3,7 @@
  * & Loopback Graceful Shutdown (`product-run-stream.ts`).
  * Author: Tanner
  */
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES } from '@osmat/protocol';
 import type {
@@ -19,6 +19,19 @@ import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 
 const VALID_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_COALESCED_TOOL_OUTPUT_BYTES = 4096;
+
+type PendingDeltaBuffer =
+  | { kind: 'text_delta' | 'thinking_delta'; turn: number; delta: string }
+  | {
+      kind: 'tool_output_delta';
+      turn: number;
+      toolCallId: string;
+      toolName: string;
+      stream: 'stdout' | 'stderr';
+      delta: string;
+      bytes: number;
+    };
 
 export function sanitizeIncomingImages(raw: unknown): WireImageAttachment[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
@@ -62,11 +75,8 @@ export function createDetachedRunEventSink(params: {
   const { runId, sessionId, res, store, options } = params;
   const { productStore } = options;
 
-  let pendingDeltaKind: 'text_delta' | 'thinking_delta' | null = null;
-  let pendingDeltaText = '';
-  let pendingDeltaTurn = 0;
+  let pendingDelta: PendingDeltaBuffer | null = null;
   let deltaTimer: ReturnType<typeof setTimeout> | null = null;
-  let approvalNonceSeq = 0;
 
   const unsubscribeInitial = productStore.subscribeRunEvents(runId, 0, (seq, ev) => {
     writeSseFrameWithId(res, seq, ev);
@@ -89,47 +99,94 @@ export function createDetachedRunEventSink(params: {
       clearTimeout(deltaTimer);
       deltaTimer = null;
     }
-    if (pendingDeltaKind === null || !pendingDeltaText) {
-      pendingDeltaKind = null;
-      pendingDeltaText = '';
-      return;
-    }
-    const frame: RunStreamSseEvent = {
-      type: pendingDeltaKind,
-      sessionId,
-      turn: pendingDeltaTurn,
-      delta: pendingDeltaText,
-    };
-    pendingDeltaKind = null;
-    pendingDeltaText = '';
+    const cur = pendingDelta;
+    pendingDelta = null;
+    if (!cur || !cur.delta) return;
+    const frame: RunStreamSseEvent =
+      cur.kind === 'tool_output_delta'
+        ? {
+            type: 'tool_output_delta',
+            sessionId,
+            turn: cur.turn,
+            toolCallId: cur.toolCallId,
+            toolName: cur.toolName,
+            stream: cur.stream,
+            delta: cur.delta,
+          }
+        : {
+            type: cur.kind,
+            sessionId,
+            turn: cur.turn,
+            delta: cur.delta,
+          };
     productStore.pushRunEvent(runId, frame);
+  };
+
+  const scheduleDeltaFlush = (): void => {
+    if (deltaTimer === null) {
+      deltaTimer = setTimeout(flushPendingDelta, 16);
+      deltaTimer.unref?.();
+    }
   };
 
   const publishEvent = (ev: RunStreamSseEvent): void => {
     if (ev.type === 'text_delta' || ev.type === 'thinking_delta') {
-      if (pendingDeltaKind !== null && (pendingDeltaKind !== ev.type || pendingDeltaTurn !== ev.turn)) {
+      if (pendingDelta && (pendingDelta.kind !== ev.type || pendingDelta.turn !== ev.turn)) {
         flushPendingDelta();
       }
-      pendingDeltaKind = ev.type;
-      pendingDeltaTurn = ev.turn;
-      pendingDeltaText += ev.delta;
-      if (deltaTimer === null) {
-        deltaTimer = setTimeout(flushPendingDelta, 16);
-        deltaTimer.unref?.();
+      if (!pendingDelta) {
+        pendingDelta = { kind: ev.type, turn: ev.turn, delta: ev.delta };
+      } else if (pendingDelta.kind === ev.type) {
+        pendingDelta.delta += ev.delta;
+      }
+      scheduleDeltaFlush();
+      return;
+    }
+    if (ev.type === 'tool_output_delta') {
+      if (!ev.delta) return;
+      const incomingBytes = Buffer.byteLength(ev.delta, 'utf8');
+      if (
+        pendingDelta &&
+        (pendingDelta.kind !== 'tool_output_delta' ||
+          pendingDelta.turn !== ev.turn ||
+          pendingDelta.toolCallId !== ev.toolCallId ||
+          pendingDelta.toolName !== ev.toolName ||
+          pendingDelta.stream !== ev.stream ||
+          pendingDelta.bytes + incomingBytes > MAX_COALESCED_TOOL_OUTPUT_BYTES)
+      ) {
+        flushPendingDelta();
+      }
+      if (!pendingDelta) {
+        pendingDelta = {
+          kind: 'tool_output_delta',
+          turn: ev.turn,
+          toolCallId: ev.toolCallId,
+          toolName: ev.toolName,
+          stream: ev.stream,
+          delta: ev.delta,
+          bytes: incomingBytes,
+        };
+      } else if (pendingDelta.kind === 'tool_output_delta') {
+        pendingDelta.delta += ev.delta;
+        pendingDelta.bytes += incomingBytes;
+      }
+      if (pendingDelta.kind === 'tool_output_delta' && pendingDelta.bytes >= MAX_COALESCED_TOOL_OUTPUT_BYTES) {
+        flushPendingDelta();
+      } else {
+        scheduleDeltaFlush();
       }
       return;
     }
     flushPendingDelta();
     let frame: RunStreamSseEvent = ev.type === 'run_start' ? { ...ev, runId } : ev;
     if (ev.type === 'approval_needed' && !ev.approvalId) {
-      approvalNonceSeq += 1;
       const pendingApproval = createHardwareApprovalRequest({
         runId,
         action: ev.toolName,
         detail: `${ev.code}: ${ev.reason}`,
         risk: ev.code.includes('CASHIER') ? 'critical' : 'high',
         signer: ev.code.includes('CASHIER') ? 'StrongBox_EC_P256' : 'Desktop_Owner_Confirm',
-        nonce: `${ev.toolCallId ?? 'evt'}:${approvalNonceSeq}`,
+        nonce: randomUUID(),
         createdAt: new Date().toISOString(),
       });
       store.upsertApproval(pendingApproval);
@@ -139,16 +196,18 @@ export function createDetachedRunEventSink(params: {
   };
 
   const createApprovalWaiter = (turnRef: () => number, signal: AbortSignal) => {
-    return (req: ToolApprovalRequest): Promise<ToolApprovalDecision> => {
+    const requestApproval = (req: ToolApprovalRequest): Promise<ToolApprovalDecision> => {
+      if (signal.aborted || productStore.getActiveRun(runId)?.abortController.signal !== signal) {
+        return Promise.resolve({ approved: false, reason: 'Run is no longer active.' });
+      }
       flushPendingDelta();
-      approvalNonceSeq += 1;
       const pendingApproval = createHardwareApprovalRequest({
         runId,
         action: req.toolName,
         detail: `${req.code}: ${req.reason}`,
         risk: req.risk === 'critical' ? 'critical' : 'high',
         signer: req.code.includes('CASHIER') ? 'StrongBox_EC_P256' : 'Desktop_Owner_Confirm',
-        nonce: `${req.toolCallId}:${approvalNonceSeq}`,
+        nonce: randomUUID(),
         createdAt: new Date().toISOString(),
       });
       store.upsertApproval(pendingApproval);
@@ -160,6 +219,7 @@ export function createDetachedRunEventSink(params: {
           if (settled) return;
           settled = true;
           signal.removeEventListener('abort', onAbort);
+          if (!dec.approved) store.upsertApproval(signHardwareApproval(pendingApproval, false));
           publishEvent({
             type: 'approval_resolved',
             sessionId,
@@ -174,10 +234,6 @@ export function createDetachedRunEventSink(params: {
         const onAbort = (): void => {
           finishDecision({ approved: false, reason: 'Run aborted while waiting for approval.' });
         };
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
         signal.addEventListener('abort', onAbort, { once: true });
 
         productStore.setPendingApproval(runId, {
@@ -212,12 +268,21 @@ export function createDetachedRunEventSink(params: {
               body: `${req.code}: ${req.reason}`.slice(0, 200),
               type: 'approval',
               sessionId,
+              runId,
               approvalId,
-              suppressWhenPcActive: true,
+              suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
             })
             .catch(() => {});
         }
       });
+    };
+    // The UI presents one approval card per run. Keep the original tool promises
+    // alive and publish the next request only after the preceding one settles.
+    let tail = Promise.resolve();
+    return (req: ToolApprovalRequest): Promise<ToolApprovalDecision> => {
+      const decision = tail.then(() => requestApproval(req));
+      tail = decision.then(() => undefined, () => undefined);
+      return decision;
     };
   };
 
@@ -320,19 +385,69 @@ export async function handleDetachedRunControlRoute(
   if (approvalMatch) {
     const approvalId = decodeURIComponent(approvalMatch[1]!);
     const body = await readJsonBody(req);
-    const approved = typeof body.approved === 'boolean' ? body.approved : body.decision === 'approved';
+    if (typeof body.approved !== 'boolean') {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_approval_payload',
+        message: 'Request body must include boolean `approved`.',
+      });
+      return true;
+    }
+    const approved = body.approved;
     const allowInSession = body.allowInSession === true;
     const reason = typeof body.reason === 'string' ? body.reason : undefined;
+    const scopeSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    const scopeRunId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : undefined;
 
-    const liveRes = productStore.resolvePendingApproval(approvalId, { approved, allowInSession, reason });
+    const liveRes = productStore.resolvePendingApproval(
+      approvalId,
+      { approved, allowInSession, reason },
+      { sessionId: scopeSessionId, runId: scopeRunId },
+    );
+    if (liveRes.conflict) {
+      sendJson(res, 409, {
+        ok: false,
+        error: liveRes.conflict,
+        message: liveRes.message ?? `Approval ${approvalId} scope conflict.`,
+      });
+      return true;
+    }
     const storeId = liveRes.approval?.approvalId ?? approvalId;
     const existing = store.getApproval(storeId);
     if (!existing && !liveRes.found) {
       sendJson(res, 404, { ok: false, error: 'not_found', message: `Approval ${approvalId} not found.` });
       return true;
     }
-    const signed = existing ? signHardwareApproval(existing, approved) : undefined;
-    if (signed) store.upsertApproval(signed);
+    if (!liveRes.found && existing) {
+      if (scopeRunId && existing.runId && existing.runId !== scopeRunId) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'scope_mismatch',
+          message: `Approval ${storeId} belongs to run "${existing.runId}", not "${scopeRunId}".`,
+        });
+        return true;
+      }
+      if (existing.status !== 'pending') {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'approval_already_resolved',
+          message: `Approval ${storeId} is already in terminal state "${existing.status}".`,
+          approval: existing,
+        });
+        return true;
+      }
+      if (existing.signer === 'Desktop_Owner_Confirm') {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'approval_no_active_waiter',
+          message: `Approval ${storeId} has no active run waiter.`,
+          approval: existing,
+        });
+        return true;
+      }
+    }
+    const signed = existing?.status === 'pending' ? signHardwareApproval(existing, approved) : existing;
+    if (signed && signed !== existing) store.upsertApproval(signed);
     sendJson(res, 200, {
       ok: true,
       resumed: liveRes.found,

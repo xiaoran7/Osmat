@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { RemotePendingQuestion, RemoteQuestionOption } from '../lib/agenthubRemoteFold';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 
@@ -27,9 +27,20 @@ export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: Questio
   const id = useId();
   const [picked, setPicked] = useState<string[]>([]);
   const [custom, setCustom] = useState('');
+  const [preferCustom, setPreferCustom] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const { header, prompt, options, multiSelect } = question;
   const text = custom.trim();
-  const disabled = busy || (!picked.length && !text);
+  const effectiveBusy = busy || submitting;
+  const disabled = effectiveBusy || (!picked.length && !text);
   let placeholder = isEn ? 'Your answer' : '输入回答';
   if (options.length) {
     placeholder = multiSelect ? (isEn ? 'Add details' : '补充说明') : (isEn ? 'Or type another answer' : '或输入其他回答');
@@ -38,34 +49,50 @@ export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: Questio
   function select(label: string, checked: boolean) {
     triggerTactileFeedback('tick');
     if (!multiSelect) {
-      setCustom('');
       setPicked([label]);
+      setPreferCustom(false);
       return;
     }
     setPicked(previous => checked ? [...previous, label] : previous.filter(item => item !== label));
   }
 
+  function changeCustom(value: string) {
+    setCustom(value);
+    setPreferCustom(value.trim().length > 0);
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (disabled) return;
+    if (submittingRef.current || disabled) return;
+    submittingRef.current = true;
+    setSubmitting(true);
     const answer = multiSelect
       ? [...picked, ...(text ? [text] : [])]
-      : text || picked[0]!;
-    if (await onAnswer(answer)) setCustom('');
+      : (preferCustom && text) ? text : (picked[0] || text);
+    try {
+      if (await onAnswer(answer) && mountedRef.current) {
+        setCustom('');
+        setPicked([]);
+        setPreferCustom(false);
+      }
+    } finally {
+      submittingRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
+    }
   }
 
   return (
-    <form className="ah-question-card" aria-labelledby={id} onSubmit={submit}>
+    <form className="ah-question-card" aria-labelledby={id} aria-busy={effectiveBusy} onSubmit={submit}>
       <div className="ah-question-body">
         {header && header !== prompt && <div className="ah-question-title">{header}</div>}
         <p className="ah-question-prompt" id={id}>{prompt}</p>
-        {options.map(option => {
+        {options.map((option, index) => {
           const display = optionText(option);
-          const selected = picked.includes(option.label) && (multiSelect || !text);
+          const selected = picked.includes(option.label) && (multiSelect || !preferCustom);
           return (
-            <label className="ah-question-option" key={option.label}>
+            <label className="ah-question-option" key={`${index}:${option.label}`}>
               <input type={multiSelect ? 'checkbox' : 'radio'} name={id} checked={selected}
-                disabled={busy} onChange={event => select(option.label, event.target.checked)} />
+                disabled={effectiveBusy} onChange={event => select(option.label, event.target.checked)} />
               <span>
                 {display.title}
                 {display.recommended && <span className="ah-question-recommended">{isEn ? 'Recommended' : '推荐'}</span>}
@@ -78,9 +105,9 @@ export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: Questio
       </div>
       <div className="ah-question-input-row">
         <input type="text" className="field-input" placeholder={placeholder} aria-label={placeholder}
-          value={custom} disabled={busy} onChange={event => setCustom(event.target.value)} />
+          value={custom} disabled={effectiveBusy} onChange={event => changeCustom(event.target.value)} />
         <button type="submit" className="btn btn-primary ah-touch-btn" disabled={disabled}>
-          {busy ? (isEn ? 'Sending…' : '提交中…') : (isEn ? 'Submit' : '提交')}
+          {effectiveBusy ? (isEn ? 'Sending…' : '提交中…') : (isEn ? 'Submit' : '提交')}
         </button>
       </div>
     </form>

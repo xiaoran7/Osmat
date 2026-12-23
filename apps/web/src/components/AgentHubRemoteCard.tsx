@@ -93,7 +93,7 @@ export function AgentHubRemoteCard({
       ) : activeTab === 'insights' ? (
         <AgentHubInsightsPanel runners={runners} onToast={store.pushToast} />
       ) : errorMsg ? (
-        <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
+        <div className="stat-tile" role="alert" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
           <span className="pill pill-danger"><IconAlertFence size={12} /><span>无法拉取远端会话</span></span>
           <span className="muted-text" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
             {formattedError?.summary || errorMsg}

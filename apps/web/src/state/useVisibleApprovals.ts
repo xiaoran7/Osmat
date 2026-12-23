@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { GlobalRemoteApproval } from './agentHubFsm';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { GlobalRemoteApproval, GlobalRemoteQuestion } from './agentHubFsm';
 import type { PendingRuntimeApproval } from '../types/product';
 
 const APPROVAL_SETTLE_MS = 450;
 
 export function approvalKey(approval: GlobalRemoteApproval | PendingRuntimeApproval) {
   return 'runnerId' in approval
-    ? JSON.stringify([approval.runnerId, approval.hostGeneration, approval.hubSessionId, approval.turnId, approval.approvalId])
+    ? JSON.stringify([approval.runnerId, approval.hubSessionId, approval.approvalId])
     : JSON.stringify([approval.runId, approval.id]);
 }
 
@@ -38,4 +38,54 @@ export function useVisibleApprovals<T extends GlobalRemoteApproval | PendingRunt
     return () => clearTimeout(timer);
   }, [keys]);
   return useMemo(() => requests.filter(request => visible.has(approvalKey(request))), [requests, visible]);
+}
+
+export function stabilizePendingCounts(
+  prev: ReadonlyMap<string, number>,
+  approvals: ReadonlyArray<GlobalRemoteApproval>,
+  questions: ReadonlyArray<GlobalRemoteQuestion>,
+): ReadonlyMap<string, number> {
+  const next = new Map<string, number>();
+  for (const a of approvals) {
+    const key = `${a.runnerId || ''}::${a.hubSessionId}`;
+    next.set(key, (next.get(key) ?? 0) + 1);
+  }
+  for (const q of questions) {
+    const key = `${q.runnerId || ''}::${q.hubSessionId}`;
+    next.set(key, (next.get(key) ?? 0) + 1);
+  }
+  if (prev.size === next.size) {
+    let same = true;
+    for (const [key, value] of next) {
+      if (prev.get(key) !== value) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return prev;
+  }
+  return next;
+}
+
+export function lookupPendingCount(
+  counts: ReadonlyMap<string, number>,
+  runnerId: string,
+  hubSessionId: string,
+): number {
+  return (counts.get(`${runnerId}::${hubSessionId}`) ?? 0) + (runnerId ? (counts.get(`::${hubSessionId}`) ?? 0) : 0);
+}
+
+export function useStablePendingCount(
+  approvals: ReadonlyArray<GlobalRemoteApproval>,
+  questions: ReadonlyArray<GlobalRemoteQuestion>,
+) {
+  const countsRef = useRef<ReadonlyMap<string, number>>(new Map());
+  const counts = useMemo(
+    () => (countsRef.current = stabilizePendingCounts(countsRef.current, approvals, questions)),
+    [approvals, questions],
+  );
+  return useCallback(
+    (runnerId: string, hubSessionId: string) => lookupPendingCount(counts, runnerId, hubSessionId),
+    [counts],
+  );
 }

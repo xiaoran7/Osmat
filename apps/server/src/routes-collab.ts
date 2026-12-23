@@ -7,7 +7,6 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type {
   CollabDispatchMode,
@@ -22,7 +21,7 @@ import {
   recommendCollabDispatchMode,
 } from '@osmat/harness';
 import { stopBackgroundProcessesForWorkspace } from './bg-process-manager.js';
-import { computeContentReadToken } from './code-intel-and-edit.js';
+import { probeArbiterFile } from './arbiter-workspace-ops.js';
 import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from './repo-arbiter.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import { WorktreeSlotManager } from './worktree-slot-manager.js';
@@ -40,7 +39,7 @@ export interface PrepareRunWorkspaceInput {
   runId: string;
   sessionId: string;
   workspaceRoot: string;
-  baseWorkspace: WorkspaceOperations;
+  baseWorkspace: NodeWorkspaceOperations;
   agentLabel: string;
   taskTitle: string;
   intentSummary?: string;
@@ -59,15 +58,16 @@ export interface PrepareRunWorkspaceResult {
   repoKey: string;
   mode: CollabDispatchMode;
   slotId?: string;
+  shellError?: (command: string) => string | undefined;
   release: () => void;
 }
 
-function parseDispatchMode(raw: unknown): CollabDispatchMode | undefined {
+export function parseDispatchMode(raw: unknown): CollabDispatchMode | undefined {
   if (raw === 'readonly' || raw === 'scoped_shared' || raw === 'isolated_worktree') return raw;
   return undefined;
 }
 
-function parseWriteScopeInput(raw: unknown): WriteScopeSpec | undefined {
+export function parseWriteScopeInput(raw: unknown): WriteScopeSpec | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const allowGlobs = Array.isArray(obj.allowGlobs)
@@ -111,6 +111,10 @@ export class CollabRuntime {
   close(): void {
     this.slots.close();
     this.arbiter.close();
+  }
+
+  probeFile(workspace: string, path: string, hash: string) {
+    return probeArbiterFile(workspace, path, this.defaultWorkspace.protectedDataDirCtx, hash);
   }
 
   resolveAuthorizedWorkspace(rawPath?: string | null): string | null {
@@ -230,6 +234,7 @@ export class CollabRuntime {
       ok: true,
       effectiveRoot,
       workspace: wrapped,
+      shellError: wrapped.shellError,
       coordinationContext,
       repoKey: identity.repoKey,
       mode,
@@ -465,77 +470,44 @@ export async function handleCollabRoute(
   }
 
   // --- Unified Internal & External Hook Arbiter Gate (`/v1/arbiter/*`) ---
-  if (method === 'POST' && pathname === '/v1/arbiter/read') {
+  if (method === 'POST' && ['/v1/arbiter/read', '/v1/arbiter/check', '/v1/arbiter/record'].includes(pathname)) {
     const body = await readJsonBody(req);
     const authWs = runtime.resolveAuthorizedWorkspace(typeof body.workspacePath === 'string' ? body.workspacePath : undefined);
-    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
-    const relPath = normalizeCollabRelPath(typeof body.relPath === 'string' ? body.relPath : '');
-    if (!authWs || !runId || !relPath) {
+    const action = pathname.slice('/v1/arbiter/'.length);
+    const author = action === 'record' && typeof body.authorRunId === 'string' ? body.authorRunId : body.runId;
+    const runId = typeof author === 'string' ? author.trim() : '';
+    const path = normalizeCollabRelPath(typeof body.relPath === 'string' ? body.relPath : '');
+    if (!authWs || !runId || !path) {
       sendJson(res, !authWs ? 403 : 400, { ok: false, error: !authWs ? 'workspace_not_registered' : 'invalid_request' });
       return true;
     }
-    let readHash = typeof body.readHash === 'string' ? body.readHash.trim() : '';
-    if (!readHash) {
-      const abs = resolve(authWs, relPath);
-      if (existsSync(abs)) {
-        readHash = computeContentReadToken(await readFile(abs));
-      }
-    }
-    const id = resolveCanonicalRepoIdentity(authWs);
-    if (readHash) runtime.arbiter.recordReadSnapshot({ runId, repoKey: id.repoKey, relPath, readHash });
-    sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash });
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/v1/arbiter/check') {
-    const body = await readJsonBody(req);
-    const authWs = runtime.resolveAuthorizedWorkspace(typeof body.workspacePath === 'string' ? body.workspacePath : undefined);
-    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
-    const relPath = normalizeCollabRelPath(typeof body.relPath === 'string' ? body.relPath : '');
-    if (!authWs || !runId || !relPath) {
-      sendJson(res, !authWs ? 403 : 400, { ok: false, error: !authWs ? 'workspace_not_registered' : 'invalid_request' });
+    const supplied = action === 'read' ? body.readHash : action === 'check' ? body.currentDiskHash : body.nextHash;
+    const disk = await runtime.probeFile(authWs, path, typeof supplied === 'string' ? supplied.trim() : '');
+    if (!disk.ok) {
+      sendJson(res, disk.status, disk);
       return true;
     }
     const id = resolveCanonicalRepoIdentity(authWs);
-    const abs = resolve(authWs, relPath);
-    const fileExists = existsSync(abs);
-    let currentDiskHash = typeof body.currentDiskHash === 'string' ? body.currentDiskHash.trim() : '';
-    if (!currentDiskHash && fileExists) {
-      currentDiskHash = computeContentReadToken(await readFile(abs));
-    }
-    const result = runtime.arbiter.checkWriteAllowed({
-      runId,
-      repoKey: id.repoKey,
-      relPath,
-      fileExists,
-      currentDiskHash: currentDiskHash || undefined,
-      expectedReadHash: typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined,
-    });
-    sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/v1/arbiter/record') {
-    const body = await readJsonBody(req);
-    const authWs = runtime.resolveAuthorizedWorkspace(typeof body.workspacePath === 'string' ? body.workspacePath : undefined);
-    const authorRunId = typeof body.authorRunId === 'string' ? body.authorRunId.trim() : typeof body.runId === 'string' ? body.runId.trim() : '';
-    const relPath = normalizeCollabRelPath(typeof body.relPath === 'string' ? body.relPath : '');
-    if (!authWs || !authorRunId || !relPath) {
-      sendJson(res, !authWs ? 403 : 400, { ok: false, error: !authWs ? 'workspace_not_registered' : 'invalid_request' });
+    const { relPath, hash } = disk;
+    if (action === 'read') {
+      if (hash) runtime.arbiter.recordReadSnapshot({ runId, repoKey: id.repoKey, relPath, readHash: hash });
+      sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash: hash });
       return true;
     }
-    const id = resolveCanonicalRepoIdentity(authWs);
-    let nextHash = typeof body.nextHash === 'string' ? body.nextHash.trim() : '';
-    if (!nextHash) {
-      const abs = resolve(authWs, relPath);
-      if (existsSync(abs)) nextHash = computeContentReadToken(await readFile(abs));
+    if (action === 'check') {
+      const result = runtime.arbiter.checkWriteAllowed({
+        runId, repoKey: id.repoKey, relPath, fileExists: disk.exists, currentDiskHash: hash || undefined,
+        expectedReadHash: typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined,
+      });
+      sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
+      return true;
     }
     const entry = runtime.arbiter.recordFileChange({
       repoKey: id.repoKey,
       relPath,
       prevHash: typeof body.prevHash === 'string' ? body.prevHash : '',
-      nextHash,
-      authorRunId,
+      nextHash: hash,
+      authorRunId: runId,
       authorLabel: typeof body.authorLabel === 'string' ? body.authorLabel : undefined,
       taskTitle: typeof body.taskTitle === 'string' ? body.taskTitle : undefined,
       intentSummary: typeof body.intentSummary === 'string' ? body.intentSummary : undefined,

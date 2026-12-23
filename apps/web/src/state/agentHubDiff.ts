@@ -1,10 +1,15 @@
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import type { TurnRetry } from '../lib/remoteTurnRetry';
-import { extractEventTurnId, type RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
+import type { RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import type { useRemotePromptQueue } from './useRemotePromptQueue';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
-import { sameTranscriptImages, toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
-import { firstPromptTitle, isCodexInterruptContext } from '../lib/codexTranscript';
+import { sameEventValue } from './agentHubEventCompare';
+import { sameTranscriptImages } from '../lib/agenthubRemoteFold';
+import { firstPromptTitle } from '../lib/codexTranscript';
+import {
+  extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, shouldRejectRegressiveBackgroundSnapshot,
+  type HistoryItem,
+} from './agentHubSnapshotGuard';
 import type {
   PlanStepEntry,
   RemoteCommandRecord,
@@ -32,6 +37,9 @@ import type {
 } from './useAgentHubActions';
 import { isCodexNativeThreadId, isLiveRunningExecutionState, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
+import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
+
+export { resolveEffectiveBindingStateAtMs };
 
 export interface AgentHubGlobalStore {
   configured: boolean;
@@ -43,6 +51,7 @@ export interface AgentHubGlobalStore {
   controlPhase: AgentHubControlPhase;
   lastSyncedAt: number | null;
   fromCache: boolean;
+  snapshotPartial?: boolean;
   runners: RemoteRunnerInfo[];
   onlineRunners: RemoteRunnerInfo[];
   sessions: RemoteSessionInfo[];
@@ -59,9 +68,10 @@ export interface AgentHubGlobalStore {
   loadingHistory: boolean;
   historyFailed: boolean;
   hasPendingOptimisticPrompt: boolean;
-  queue: ReturnType<typeof useRemotePromptQueue>;
+  queue: ReturnType<typeof useRemotePromptQueue>; endpointKey?: string; draftScope?: { endpoint?: string; account?: string; explicitAccount?: boolean };
   launchingKey: string | null;
   cmdBusy: boolean;
+  startingTurn?: boolean;
   resolvingIds: ReadonlySet<string>;
   allPendingApprovals: GlobalRemoteApproval[];
   allPendingQuestions: GlobalRemoteQuestion[];
@@ -87,7 +97,7 @@ export interface AgentHubGlobalStore {
   sendOptimisticPrompt: (text: string, acquireOrOpts?: boolean | SendRemotePromptOptions) => Promise<boolean>;
   retryOptimisticPrompt: (optimisticId: string) => Promise<boolean>;
   dismissOptimisticPrompt: (optimisticId: string) => void;
-  resolveApproval: (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string) => Promise<'confirmed' | 'pending' | false>;
+  resolveApproval: (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string) => Promise<'confirmed' | 'pending' | 'already_resolved' | false>;
   answerQuestion: (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => Promise<boolean>;
   delegateOsmatToRunner: (
     runner: RemoteRunnerInfo,
@@ -256,7 +266,7 @@ export function mergeSlimRunnersWithoutFlash(
   const prevById = new Map(prevRunners.map((r) => [r.id, r]));
   return incomingRunners.map((r) => {
     const prev = prevById.get(r.id);
-    if (!prev || r.hasFullDiscovery) return r;
+    if (!prev) return r;
     const sameGen = Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
     return {
       ...r,
@@ -275,8 +285,10 @@ export function mergeSlimRunnersWithoutFlash(
       sessionRelease: r.sessionRelease ?? prev.sessionRelease,
       attachRunning: r.attachRunning ?? prev.attachRunning,
       candidates: mergeDiscovery(prev, r),
-      discoveryPending: r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
-      hasFullDiscovery: Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
+      pendingApprovals: r.hasFullDiscovery ? r.pendingApprovals : (r.pendingApprovals?.length ? r.pendingApprovals : (sameGen ? prev.pendingApprovals : undefined)),
+      pendingQuestions: r.hasFullDiscovery ? r.pendingQuestions : (r.pendingQuestions?.length ? r.pendingQuestions : (sameGen ? prev.pendingQuestions : undefined)),
+      discoveryPending: r.hasFullDiscovery ? false : r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
+      hasFullDiscovery: r.hasFullDiscovery || Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
     };
   });
 }
@@ -336,17 +348,7 @@ export function stabilizeSessions(
   let allSame = prev.length === next.length;
   const stabilized = next.map((incoming, idx) => {
     const old = prevByKey.get(`${incoming.runnerId}::${incoming.hubSessionId}`);
-    let session = incoming;
-    if (snapshotStartedAt !== undefined && old && old.hostGeneration === incoming.hostGeneration &&
-        old.providerSessionId === incoming.providerSessionId) {
-      const changed = old.controlConnected !== incoming.controlConnected || old.executionState !== incoming.executionState ||
-        (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
-      if ((old.bindingStateAtMs ?? 0) > snapshotStartedAt) session = old;
-      else if (changed || old.bindingStateAtMs !== undefined) {
-        session = { ...incoming, bindingStateAtMs: changed ? snapshotStartedAt : old.bindingStateAtMs, desktopActive: false };
-      }
-    }
-    session = preserveFinishedCodexTurn(old, session);
+    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;
@@ -357,18 +359,10 @@ export function stabilizeSessions(
   return allSame ? prev : stabilized;
 }
 
-export type HistoryItem = { id?: string; turn_id?: string; phase?: string; text?: string; role?: string };
-
-export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): HistoryItem[] | null {
-  if (!env?.payload || typeof env.payload !== 'object') return null;
-  const ev = (env.payload as { event?: Record<string, unknown> }).event;
-  if (!ev || ev.kind !== 'history/snapshot') return null;
-  const raw = ev.raw && typeof ev.raw === 'object' ? (ev.raw as Record<string, unknown>) : null;
-  const params = raw?.params && typeof raw.params === 'object' ? (raw.params as Record<string, unknown>) : null;
-  if (Array.isArray(params?.items)) return params.items;
-  if (Array.isArray(ev.items)) return ev.items;
-  return null;
-}
+export {
+  extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, shouldRejectRegressiveBackgroundSnapshot,
+  type HistoryItem,
+};
 
 export function historyFetchWindow(cached: CachedRemoteSessionEntry | null, detail: RemoteSessionDetail | null) {
   const cursor = cached?.cursorMeta.cursor ?? 0;
@@ -383,74 +377,6 @@ export function historyFetchWindow(cached: CachedRemoteSessionEntry | null, deta
   return { existingEvents: cached.events, httpCursor: cursor, startCursor: cursor };
 }
 
-export function hasTranscriptContent(events: readonly RemoteEventEnvelope[]): boolean {
-  return events.some(event => {
-    const native = event.payload.event as { kind?: string; raw?: { params?: Record<string, unknown> } } | undefined;
-    if (native?.kind === 'history/snapshot') return Boolean(extractSnapshotItemsArray(event)?.some(hasMessageBody));
-    if (native?.kind === 'turn/failed') return true;
-    const params = native?.raw?.params;
-    return Boolean(native?.kind?.startsWith('item/') &&
-      (hasMessageBody(params?.item) || (typeof params?.delta === 'string' && params.delta.trim())));
-  });
-}
-
-function hasMessageBody(value: unknown): boolean {
-  if (!value || typeof value !== 'object') return false;
-  const item = value as Record<string, unknown>;
-  if (Array.isArray(item.images) && item.images.length) return true;
-  if (item.role === 'user' || item.type === 'userMessage') {
-    const content = Array.isArray(item.content) && item.content.length === 1 ? item.content[0]?.text : item.content;
-    const text = item.text || content;
-    if (typeof text === 'string' && isCodexInterruptContext(text)) return false;
-  }
-  return item.kind === 'tool' || Boolean(
-    (typeof item.text === 'string' && item.text.trim()) ||
-    (typeof item.content === 'string' && item.content.trim()) ||
-    (Array.isArray(item.content) && item.content.length),
-  );
-}
-
-export function finalAnswerTurn(events: readonly RemoteEventEnvelope[]) {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const native = toCoreRemoteEvent(events[i]!).payload.event;
-    if (native?.kind === 'history/snapshot') {
-      const tail = extractSnapshotItemsArray(events[i])?.at(-1);
-      return tail?.phase === 'final_answer' ? tail.turn_id : undefined;
-    }
-    if (native?.kind === 'item/completed') {
-      const params = native.raw?.params;
-      const item = params?.item as { phase?: string } | undefined;
-      return params && item?.phase === 'final_answer' ? extractEventTurnId(params) : undefined;
-    }
-    if (native?.kind === 'turn/started' || native?.kind === 'item/started') break;
-  }
-}
-
-export function shouldRejectRegressiveBackgroundSnapshot(
-  prev: readonly RemoteEventEnvelope[], next: readonly RemoteEventEnvelope[], direct = false,
-): boolean {
-  if (!prev.length || prev === next) return false;
-  if (!hasTranscriptContent(next)) return hasTranscriptContent(prev);
-  const snapshot = next.findLast(event => extractSnapshotItemsArray(event));
-  if (!snapshot || prev.includes(snapshot)) return false;
-  const after = extractSnapshotItemsArray(snapshot)!;
-  const before = extractSnapshotItemsArray(prev.findLast(event => extractSnapshotItemsArray(event)));
-  // Both sources use a sliding window. An older window can have the same length and different tool metadata.
-  const turn = finalAnswerTurn(prev);
-  const tail = after.findLast(item => item?.turn_id || item?.role === 'user')?.turn_id;
-  if (turn && tail && tail !== turn && before?.some(item => item?.turn_id === tail)) return true;
-  if (turn && tail === turn) {
-    // Compaction can leave an earlier final_answer in the same turn.
-    const last = before?.at(-1);
-    const answer = after.findLast(item => item?.turn_id === turn && item.phase === 'final_answer');
-    if (!answer) return true;
-    if (last?.phase === 'final_answer' && last.text !== answer.text &&
-        before?.some(item => item?.turn_id === turn && item.phase === 'final_answer' && item.text === answer.text)) return true;
-  }
-  if (!direct || !before || after.length >= before.length) return false;
-  return after.every((item, index) => JSON.stringify(item) === JSON.stringify(before[index]));
-}
-
 export function stabilizeEvents(
   prev: RemoteEventEnvelope[],
   next: RemoteEventEnvelope[],
@@ -462,18 +388,15 @@ export function stabilizeEvents(
     if ((prev[0]!.cursor === 0) !== (next[0]!.cursor === 0)) return next;
     const prevItems = extractSnapshotItemsArray(prev[0]);
     const nextItems = extractSnapshotItemsArray(next[0]);
-    if (prevItems && nextItems && prevItems.length === nextItems.length) {
-      if (prevItems === nextItems || JSON.stringify(prevItems) === JSON.stringify(nextItems)) return prev;
-    }
+    if (prevItems && nextItems) return sameEventValue(prevItems, nextItems) ? prev : next;
   }
   if (prev.length !== next.length) return next;
-  for (let i = 0; i < prev.length; i += 1) {
+  for (let i = prev.length - 1; i >= 0; i--) {
     const a = prev[i]!;
     const b = next[i]!;
+    if (a === b) continue;
     if (a.cursor !== b.cursor || a.runner_id !== b.runner_id) return next;
-    if (a.payload !== b.payload) {
-      if (JSON.stringify(a.payload) !== JSON.stringify(b.payload)) return next;
-    }
+    if (!sameEventValue(a.payload, b.payload)) return next;
   }
   return prev;
 }
@@ -539,7 +462,8 @@ export function stabilizeCommands(
     if ((a.receipt?.status ?? null) !== (b.receipt?.status ?? null)) return next;
     if ((a.receipt?.code ?? null) !== (b.receipt?.code ?? null)) return next;
     if (a.receipt?.result?.turn?.id !== b.receipt?.result?.turn?.id) return next;
-    if (a.command.command.action === 'resolve_approval' && JSON.stringify(a.receipt?.result) !== JSON.stringify(b.receipt?.result)) return next;
+    if ((a.command.command.action === 'resolve_approval' || a.command.command.action === 'answer_question') &&
+        !sameEventValue(a.receipt?.result, b.receipt?.result)) return next;
   }
   return prev;
 }
@@ -675,10 +599,7 @@ export function buildConnectingSessionPlaceholder(
   };
 }
 
-/**
- * Resolves whether an empty online bound session should auto-dispatch a one-shot read-only
- * `preview` command to hydrate history when Gateway's replay ring no longer holds a snapshot.
- */
+// Preview an empty binding once when the gateway lost its snapshot.
 export function resolveAutoPreviewPlan(params: {
   target: ActiveRemoteTarget;
   mergedCount: number;
@@ -796,4 +717,25 @@ export function resolveFastResumeStartCursor(
     return Math.max(0, transcript - 1);
   }
   return 0;
+}
+
+export function applyTitlesToRunners(
+  runners: RemoteRunnerInfo[],
+  titles: ReadonlyMap<string, string>,
+  makeKey: (runnerId: string, providerSessionId: string) => string,
+): RemoteRunnerInfo[] {
+  if (!titles.size) return runners;
+  return runners.map((runner) => ({
+    ...runner,
+    candidates: runner.candidates.map((candidate) => {
+      const title = titles.get(makeKey(runner.id, candidate.providerSessionId));
+      return title ? { ...candidate, title } : candidate;
+    }),
+  }));
+}
+
+export function buildSessionTitleMap(sessions: readonly RemoteSessionInfo[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const s of sessions) map.set(`${s.runnerId}::${s.hubSessionId}`, s.title);
+  return map;
 }

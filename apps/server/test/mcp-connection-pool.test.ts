@@ -89,7 +89,7 @@ afterEach(() => {
 });
 
 describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
-  it('reuses 1 stdio process and 1 initialize handshake across 10 consecutive calls', async () => {
+  it('reuses 1 stdio process and 1 initialize handshake across 10 consecutive calls, and skips pooling when pooled=false', async () => {
     const dir = makeTempDir('osmat-mcp-pool-');
     const script = writeTestStdioServer(dir);
     const cfg: LocalMcpServerConfig = {
@@ -98,6 +98,12 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
       command: process.execPath,
       args: [script],
     };
+
+    const oneShot = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: { tag: 'oneshot' } }, { pooled: false });
+    expect(oneShot.ok).toBe(true);
+    const oneShotPid = parseToolPayload(oneShot).pid;
+    expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+    await expect.poll(() => isPidAlive(oneShotPid), { timeout: 2000 }).toBe(false);
 
     const pids = new Set<number>();
     const initCounts: number[] = [];
@@ -227,25 +233,25 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
   it('evicts timed-out stdio process and respawns cleanly on next call', async () => {
     const dir = makeTempDir('osmat-mcp-timeout-');
     const script = writeTestStdioServer(dir);
-    const cfg: LocalMcpServerConfig = {
+    const baseCfg: LocalMcpServerConfig = {
       name: 'timeout-stdio',
       transport: 'stdio',
       command: process.execPath,
       args: [script],
-      timeoutMs: 120,
+      timeoutMs: 5_000,
     };
 
-    const first = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: {} });
+    const first = await invokeLocalMcpServer(baseCfg, 'tools/call', { name: 'probe', arguments: {} });
     expect(first.ok).toBe(true);
     const pid1 = parseToolPayload(first).pid;
 
-    const timedOut = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: { delayMs: 2_000 } });
+    const timedOut = await invokeLocalMcpServer({ ...baseCfg, timeoutMs: 120 }, 'tools/call', { name: 'probe', arguments: { delayMs: 2_000 } });
     expect(timedOut.ok).toBe(false);
     expect(timedOut.error).toContain('timed out after 120ms');
     expect(getLocalMcpPoolStats().stdioCount).toBe(0);
     await expect.poll(() => isPidAlive(pid1), { timeout: 2000 }).toBe(false);
 
-    const recovered = await invokeLocalMcpServer({ ...cfg, timeoutMs: 5_000 }, 'tools/call', { name: 'probe', arguments: {} });
+    const recovered = await invokeLocalMcpServer(baseCfg, 'tools/call', { name: 'probe', arguments: {} });
     expect(recovered.ok).toBe(true);
     expect(parseToolPayload(recovered).pid).not.toBe(pid1);
   });
@@ -270,25 +276,33 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
     await expect.poll(() => isPidAlive(pid), { timeout: 2000 }).toBe(false);
   });
 
-  it('sends 11 POSTs with 1 initialize across 10 consecutive Streamable HTTP calls', async () => {
-    let totalPosts = 0;
-    let initPosts = 0;
+  it('sends initialize + notifications/initialized once across 10 warm Streamable HTTP calls and sends DELETE on dispose', async () => {
+    const methodsSeen: string[] = [];
+    const deletedSessions: string[] = [];
     const seenSessionHeaders: (string | null)[] = [];
 
     const mockFetch: typeof fetch = async (_url, init) => {
-      totalPosts += 1;
       const headers = new Headers(init?.headers);
+      if (init?.method === 'DELETE') {
+        methodsSeen.push('DELETE');
+        deletedSessions.push(headers.get('mcp-session-id') ?? '');
+        return new Response(null, { status: 204 });
+      }
       const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+      methodsSeen.push(body.method ?? 'unknown');
       if (body.method === 'initialize') {
-        initPosts += 1;
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }), {
           status: 200,
           headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess-warm-1' },
         });
       }
+      if (body.method === 'notifications/initialized') {
+        expect(headers.get('mcp-session-id')).toBe('sess-warm-1');
+        return new Response(null, { status: 202 });
+      }
       seenSessionHeaders.push(headers.get('mcp-session-id'));
       return new Response(
-        JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `ok-${totalPosts}` }] } }),
+        JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `ok-${methodsSeen.length}` }] } }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     };
@@ -299,18 +313,25 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
       expect(res.ok).toBe(true);
     }
 
-    expect(totalPosts).toBe(11);
-    expect(initPosts).toBe(1);
+    expect(methodsSeen.slice(0, 3)).toEqual(['initialize', 'notifications/initialized', 'tools/call']);
+    expect(methodsSeen.filter((m) => m === 'initialize')).toHaveLength(1);
+    expect(methodsSeen.filter((m) => m === 'notifications/initialized')).toHaveLength(1);
+    expect(methodsSeen.filter((m) => m === 'tools/call')).toHaveLength(10);
     expect(seenSessionHeaders).toEqual(Array(10).fill('sess-warm-1'));
+
+    disposeLocalMcpPool();
+    await expect.poll(() => deletedSessions, { timeout: 1000 }).toEqual(['sess-warm-1']);
   });
 
-  it('automatically re-initializes once when HTTP server rejects a stale session with 404 or 400', async () => {
+  it('re-initializes once on HTTP 404 for expired session, but NEVER retries non-idempotent tools/call on HTTP 400', async () => {
     let sessionGen = 0;
     let activeSession = '';
     let initPosts = 0;
+    let callPosts = 0;
     let rejectWithStatus: number | null = null;
 
     const mockFetch: typeof fetch = async (_url, init) => {
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
       const headers = new Headers(init?.headers);
       const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
       if (body.method === 'initialize') {
@@ -322,8 +343,12 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
           headers: { 'content-type': 'application/json', 'mcp-session-id': activeSession },
         });
       }
+      if (body.method === 'notifications/initialized') {
+        return new Response(null, { status: 202 });
+      }
+      callPosts += 1;
       if (rejectWithStatus !== null && headers.get('mcp-session-id') !== activeSession) {
-        return new Response('session expired', { status: rejectWithStatus });
+        return new Response('rejected', { status: rejectWithStatus });
       }
       return new Response(
         JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: activeSession }] } }),
@@ -335,26 +360,74 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
     const r1 = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: {} }, { fetchImpl: mockFetch });
     expect(r1.ok).toBe(true);
     expect(initPosts).toBe(1);
+    expect(callPosts).toBe(1);
 
-    // Expire session with HTTP 404
+    // Expire session with HTTP 404 -> re-initializes once and succeeds
     activeSession = 'server-rotated-away';
     rejectWithStatus = 404;
     const r2 = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: {} }, { fetchImpl: mockFetch });
     expect(r2.ok).toBe(true);
     expect(initPosts).toBe(2);
+    expect(callPosts).toBe(3);
 
-    // Expire session with HTTP 400
+    // HTTP 400 MUST NOT retry non-idempotent tools/call (only 1 attempt, no re-init)
     activeSession = 'server-rotated-again';
     rejectWithStatus = 400;
-    const r3 = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: {} }, { fetchImpl: mockFetch });
-    expect(r3.ok).toBe(true);
-    expect(initPosts).toBe(3);
+    const r3 = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'transfer', arguments: { amount: 1 } }, { fetchImpl: mockFetch });
+    expect(r3.ok).toBe(false);
+    expect(r3.error).toContain('HTTP 400');
+    expect(initPosts).toBe(2);
+    expect(callPosts).toBe(4);
+  });
+
+  it('decouples single-flight HTTP initialization from Caller A AbortSignal so Caller B succeeds', async () => {
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((r) => { releaseInit = r; });
+    let initCalls = 0;
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+      if (body.method === 'initialize') {
+        initCalls += 1;
+        await initGate;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': 'sf-sess-1' },
+        });
+      }
+      if (body.method === 'notifications/initialized') {
+        return new Response(null, { status: 202 });
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'caller-b-ok' }] } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const cfg: LocalMcpServerConfig = { name: 'http-sf', transport: 'http', url: 'https://mcp.singleflight.test/rpc' };
+    const acA = new AbortController();
+    const pA = invokeLocalMcpServer(cfg, 'tools/call', { name: 'a', arguments: {} }, { fetchImpl: mockFetch, signal: acA.signal });
+    const pB = invokeLocalMcpServer(cfg, 'tools/call', { name: 'b', arguments: {} }, { fetchImpl: mockFetch });
+
+    // Caller A aborts while single-flight initialize is still in progress
+    acA.abort();
+    const resA = await pA;
+    expect(resA.ok).toBe(false);
+    expect(resA.error).toContain('aborted');
+
+    // Release shared initialize -> Caller B completes cleanly without re-initializing
+    releaseInit();
+    const resB = await pB;
+    expect(resB.ok).toBe(true);
+    expect(initCalls).toBe(1);
   });
 
   it('isolates cached HTTP sessions across distinct custom fetchImpl overrides and clears on disposeLocalMcpPool', async () => {
     const createMockFetch = (sid: string) => {
       let inits = 0;
       const fn: typeof fetch = async (_url, init) => {
+        if (init?.method === 'DELETE') return new Response(null, { status: 204 });
         const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
         if (body.method === 'initialize') {
           inits += 1;
@@ -363,6 +436,7 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
             headers: { 'content-type': 'application/json', 'mcp-session-id': sid },
           });
         }
+        if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
         const sentSid = new Headers(init?.headers).get('mcp-session-id');
         return new Response(
           JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: sentSid ?? 'none' }] } }),

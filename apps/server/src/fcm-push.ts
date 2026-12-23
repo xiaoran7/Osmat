@@ -359,6 +359,7 @@ export class FcmPushService {
     body: string;
     type?: 'reply' | 'approval' | 'test' | 'alert';
     sessionId?: string;
+    runId?: string;
     approvalId?: string;
     deviceId?: string;
     suppressWhenPcActive?: boolean;
@@ -387,7 +388,8 @@ export class FcmPushService {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'EMPTY_BODY', message: '推送内容不能为空。' };
     }
     if (input.type !== 'test') {
-      const dedupKey = `${input.type ?? 'alert'}|${input.sessionId?.trim() || ''}|${input.approvalId?.trim() || ''}|${cleanTitle}`;
+      const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
+      const dedupKey = `${input.type ?? 'alert'}|${input.sessionId?.trim() || ''}|${input.runId?.trim() || ''}|${input.approvalId?.trim() || ''}|${cleanTitle}|${normalizedBody}`;
       if (this.isDuplicateDispatch(dedupKey)) {
         return {
           ok: true,

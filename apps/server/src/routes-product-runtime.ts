@@ -7,16 +7,15 @@
  * Author: Tanner
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { isReasoningEffort, parseContextPolicy } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
   TerminalEngineKind, WireToolSchema,
 } from '@osmat/protocol';
 import {
-  analyzeTaskPrompt, buildHarnessToolSchemas, compileThreeTierSystemPrompt,
+  analyzeTaskPrompt, formatShanghaiDate, initializeLoopToolSurface,
   parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
 import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
@@ -32,12 +31,17 @@ import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
+import type { PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
+import { readWorkspaceAgentsMd } from './context-bootstrap.js';
 import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
 import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-agent-tools.js';
 import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
+import { magpieToolSchema } from './magpie-plugin-store.js';
 import { maskSecretKey } from './product-store.js';
+import { resolvePreviewPrompt } from './prompt-preview.js';
+import { resolveWorkspaceSkills } from './skill-sync.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -45,8 +49,30 @@ import { NodeWorkspaceOperations } from './workspace-ops.js';
 const HOST_CAPS_TTL_MS = 3_000;
 const hostCapsCache = new Map<string, { at: number; value: ProductHostCapabilities }>();
 const hostCapsInFlight = new Map<string, Promise<ProductHostCapabilities>>();
-const agentsMdCache = new Map<string, { file: string; mtimeMs: number; content: string }>();
 const customWorkspacePool = new Map<string, NodeWorkspaceOperations>();
+
+function sessionToolRuntimes(
+  options: OsmatProductRouteOptions, workspaceRoot: string, sessionId: string,
+  signal?: AbortSignal, lease?: PrepareRunWorkspaceResult,
+) {
+  const { fetchImpl, dovetPluginStore, productStore, crossDeviceBridge } = options;
+  return [
+    buildLocalMcpToolsRuntime({
+      osmatHomeDir: productStore.osmatHome?.rootDir ?? productStore.dataDir,
+      workspaceRoot,
+      fetchImpl,
+      signal,
+    }),
+    buildBgProcessToolsRuntime({ workspaceRoot, shellError: lease?.shellError, readonly: lease?.mode === 'readonly' }),
+    buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl }),
+    buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
+  ];
+}
+
+function conversationDate(createdAt?: string): string {
+  const start = createdAt ? Date.parse(createdAt) : NaN;
+  return formatShanghaiDate(Number.isFinite(start) ? new Date(start) : undefined);
+}
 
 export function getOrCreateWorkspaceOps(
   rootDir: string,
@@ -157,27 +183,6 @@ export async function probeHostCapabilities(
   return { ...(await runProbe()) };
 }
 
-function readWorkspaceAgentsMd(workspaceRoot: string): string | undefined {
-  for (const name of ['AGENTS.md', 'AGENT.md', 'CLAUDE.md']) {
-    const candidate = join(workspaceRoot, name);
-    if (existsSync(candidate)) {
-      try {
-        const st = statSync(candidate);
-        const cached = agentsMdCache.get(workspaceRoot);
-        if (cached && cached.file === candidate && cached.mtimeMs === st.mtimeMs) return cached.content;
-        const content = readFileSync(candidate, 'utf8');
-        if (agentsMdCache.size >= 32) {
-          const oldest = agentsMdCache.keys().next().value;
-          if (oldest !== undefined) agentsMdCache.delete(oldest);
-        }
-        agentsMdCache.set(workspaceRoot, { file: candidate, mtimeMs: st.mtimeMs, content });
-        return content;
-      } catch { /* ignore */ }
-    }
-  }
-  return undefined;
-}
-
 async function resolveModelDescriptor(params: {
   requestedModelId: string;
   store: OsmatHubStore;
@@ -243,28 +248,40 @@ export async function handleProductRuntimeRoute(
     const surface = executionPlane === 'phone-direct-api' ? 'android' : 'desktop';
     const decision = routeTaskAndModel(model, analyzeTaskPrompt(samplePrompt, surface), diy, harnessMode);
     const capabilities = await probeHostCapabilities(options, resolvedWsRoot);
-    const useTieredTools = body.tiered !== false;
+    const useTieredTools = body.tiered !== undefined ? body.tiered !== false : body.tieredTools !== false;
     const adbConnected = (capabilities.adbDevicesCount ?? 0) > 0;
-    const activeToolNames = buildHarnessToolSchemas(decision, useTieredTools ? { tiered: true, surface, adbConnected } : undefined).map((t) => t.name);
+    const effectiveActiveLeafId = Object.prototype.hasOwnProperty.call(body, 'activeLeafId')
+      ? (body.activeLeafId === null ? null : typeof body.activeLeafId === 'string' && body.activeLeafId.trim() ? body.activeLeafId.trim() : undefined)
+      : existingSession?.activeLeafId;
+    const extraTools = sessionToolRuntimes(options, resolvedWsRoot, sessionId ?? '').flatMap(runtime => runtime?.tools ?? []);
+    const magpie = options.magpiePluginStore;
+    const config = magpie?.getRawConfig();
+    if (config?.enabled && config.enabledMcpServers.length && magpie?.resolveEffectiveConnection().baseUrl) {
+      extraTools.unshift(magpieToolSchema(config.enabledMcpServers));
+    }
+    const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
+      decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
+      subagentDepth: 0, readonlySubagent: false,
+      options: { tieredTools: useTieredTools, extraTools, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
+    });
+    const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
+    const deferredToolNames = deferredTools.map((tool) => tool.name);
+    const registeredTools = [...activeTools, ...deferredTools].map(({ name, description }) => ({ name, description }));
     const startInstruction = typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction;
     const agentsMdContent = readWorkspaceAgentsMd(resolvedWsRoot);
 
     const compileParams = {
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
-      skills: productStore.listSkills(),
+      skills: resolveWorkspaceSkills(productStore, resolvedWsRoot).skills,
       memory: productStore.getMemoryState(),
-      startInstruction, activeToolNames,
+      startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
     };
 
-    if (sessionId) {
-      if (body.invalidate === true) productStore.promptCache.invalidate(sessionId);
-      const { prompt, fromCache } = productStore.promptCache.getOrCompile(sessionId, compileParams);
-      sendJson(res, 200, { ok: true, sessionId, fromCache, prompt, ...prompt });
-      return true;
-    }
-
-    const prompt = compileThreeTierSystemPrompt(compileParams);
-    sendJson(res, 200, { ok: true, fromCache: false, prompt, ...prompt });
+    const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
+      liveCache: productStore.promptCache, sessionId, compileParams, invalidate: body.invalidate === true,
+    });
+    const prompt = { ...basePrompt, deferredToolNames, registeredTools };
+    sendJson(res, 200, { ok: true, ...(sessionId ? { sessionId } : {}), fromCache, prompt, ...prompt });
     return true;
   }
 
@@ -539,17 +556,17 @@ export async function handleProductRuntimeRoute(
       }
       // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
       const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);
-      // Sync `~/.Osmat/skills/` before compiling prompt so newly dropped SKILL.md files take effect immediately
-      productStore.listSkills();
+      // Resolve layered builtin + global + project skills without persisting project skills globally
+      const scopedSkills = resolveWorkspaceSkills(productStore, effectiveWsRoot);
 
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
         skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
         signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl,
+        shellError: collabPrep?.shellError,
         onCheckpointCreated: (cp) => { productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }); },
         onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
         onMemoryMutated: () => { productStore.persistMemoryFiles(); },
-        onSkillMutated: () => { productStore.persistSkills(); },
         drainSteerMessages: () => productStore.drainSteer(runCtrl.runId),
       });
 
@@ -573,22 +590,7 @@ export async function handleProductRuntimeRoute(
         }
         if (effMp.baseUrl && rawMp.enabledMcpServers.length > 0) {
           const allowedServers = rawMp.enabledMcpServers;
-          magpieExtraTools = [
-            {
-              name: 'magpie_mcp',
-              description: `Invoke an enabled read-only Magpie cloud MCP server (${allowedServers.join(', ')}). Pass action="list_tools" to inspect tools on a server, or action="call_tool" with tool and arguments.`,
-              inputSchema: {
-                type: 'object',
-                properties: {
-                  server: { type: 'string', enum: allowedServers, description: 'Enabled Magpie cloud MCP server name.' },
-                  action: { type: 'string', enum: ['list_tools', 'call_tool'], description: 'list_tools or call_tool (default call_tool).' },
-                  tool: { type: 'string', description: 'MCP tool name when action=call_tool.' },
-                  arguments: { type: 'object', description: 'JSON object arguments for the MCP tool.' },
-                },
-                required: ['server'],
-              },
-            },
-          ];
+          magpieExtraTools = [magpieToolSchema(allowedServers)];
           magpieExtraToolExecutor = async (call) => {
             if (call.name !== 'magpie_mcp') return null;
             const server = typeof call.input.server === 'string' ? call.input.server.trim() : '';
@@ -628,30 +630,12 @@ export async function handleProductRuntimeRoute(
             baseStreamTurn({ ...wireReq, extraHeaders: { ...magpieExtraHeaders, ...wireReq.extraHeaders } })
         : baseStreamTurn;
 
-      const dovetToolRuntime = buildDovetAgentToolsRuntime({
-        dovetPluginStore: options.dovetPluginStore,
-        workspaceRoot: effectiveWorkspace.rootDir,
-        sessionId: session.sessionId,
-        dataDir: productStore.dataDir,
-        fetchImpl: options.fetchImpl,
-      });
-      const crossDeviceRuntime = buildCrossDeviceAgentToolsRuntime(options.crossDeviceBridge);
-      const localMcpRuntime = buildLocalMcpToolsRuntime({
-        fetchImpl: options.fetchImpl,
-        signal: runCtrl.abortController.signal,
-      });
-      const bgProcessRuntime = buildBgProcessToolsRuntime({
-        workspaceRoot: effectiveWorkspace.rootDir,
-      });
-      const composedExtras = composeExtraToolRuntimes([
-        magpieExtraTools && magpieExtraToolExecutor
-          ? { tools: magpieExtraTools, execute: magpieExtraToolExecutor }
-          : null,
-        localMcpRuntime,
-        bgProcessRuntime,
-        dovetToolRuntime,
-        crossDeviceRuntime,
-      ]);
+    const composedExtras = composeExtraToolRuntimes([
+      magpieExtraTools && magpieExtraToolExecutor
+        ? { runtimeId: 'magpie_mcp', tools: magpieExtraTools, execute: magpieExtraToolExecutor }
+        : null,
+      ...sessionToolRuntimes(options, effectiveWorkspace.rootDir, session.sessionId, runCtrl.abortController.signal, collabPrep),
+    ]);
 
       const useTieredTools = body.tieredTools !== false;
       const priorCount = session.entries.length;
@@ -700,7 +684,8 @@ export async function handleProductRuntimeRoute(
           }),
         endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
         priorEntries: session.entries, initialTodos: session.todos,
-        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: productStore.skillsRegistry,
+        conversationDate: conversationDate(session.createdAt),
+        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: scopedSkills.registry,
         startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {
@@ -731,7 +716,8 @@ export async function handleProductRuntimeRoute(
             body: snippet,
             type: 'reply',
             sessionId: session.sessionId,
-            suppressWhenPcActive: true,
+            runId: runCtrl.runId,
+            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
           })
           .catch(() => {});
       }
@@ -770,7 +756,8 @@ export async function handleProductRuntimeRoute(
             body: errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
             type: 'alert',
             sessionId: session.sessionId,
-            suppressWhenPcActive: true,
+            runId: runCtrl.runId,
+            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
           })
           .catch(() => {});
       }

@@ -247,22 +247,42 @@ export function humanizeToolStatusLabel(rawLabel: string, isEn: boolean): string
   return trimmed;
 }
 
+export const REMOTE_TURN_IDLE_FLICKER_GRACE_MS = 5_000;
+export const MAX_REMOTE_TURN_ANCHORS = 256;
+
 interface RemoteTurnAnchorEntry {
   turnKey: string;
   startedAtMs: number;
   wasRunning: boolean;
+  idleSinceMs: number | null;
 }
 
 const REMOTE_TURN_ANCHORS = new Map<string, RemoteTurnAnchorEntry>();
+
+function setRemoteTurnAnchor(scopeKey: string, entry: RemoteTurnAnchorEntry): void {
+  if (REMOTE_TURN_ANCHORS.has(scopeKey)) {
+    REMOTE_TURN_ANCHORS.delete(scopeKey);
+  } else if (REMOTE_TURN_ANCHORS.size >= MAX_REMOTE_TURN_ANCHORS) {
+    const oldestKey = REMOTE_TURN_ANCHORS.keys().next().value;
+    if (oldestKey !== undefined) REMOTE_TURN_ANCHORS.delete(oldestKey);
+  }
+  REMOTE_TURN_ANCHORS.set(scopeKey, entry);
+}
 
 export function resetRemoteTurnStartAnchorsForTest(): void {
   REMOTE_TURN_ANCHORS.clear();
 }
 
+export function getRemoteTurnAnchorCountForTest(): number {
+  return REMOTE_TURN_ANCHORS.size;
+}
+
 /**
  * Shared monotonic start-time anchor for remote AgentHub turns across Header, Stage, and Android overlay.
  * - Never resets back to `0s` when `lastActivityAtMs` updates mid-turn.
- * - On an `idle -> running` transition (or new `turnKey`), anchors cleanly to `nowMs` instead of jumping to an old turn's `lastActivityAtMs`.
+ * - Immediately returns `null` when `isRunning` is `false` so genuine completions converge with zero delay,
+ *   while preserving the prior `startedAtMs` for a brief grace window if the same non-empty `turnKey` resumes.
+ * - On a genuine `idle -> running` transition (new `turnKey` or resume after grace), anchors cleanly to `nowMs`.
  * - On first observation of an ALREADY-running session, honors recent `fallbackLastActivityMs` (`< 1h`) so resumed progress stays truthful.
  */
 export function resolveAnchoredRemoteTurnStart(
@@ -275,11 +295,51 @@ export function resolveAnchoredRemoteTurnStart(
   if (!scopeKey) return null;
   const prev = REMOTE_TURN_ANCHORS.get(scopeKey);
   if (!isRunning) {
-    REMOTE_TURN_ANCHORS.set(scopeKey, { turnKey, startedAtMs: 0, wasRunning: false });
+    if (prev && prev.wasRunning && prev.startedAtMs > 0) {
+      setRemoteTurnAnchor(scopeKey, {
+        turnKey: prev.turnKey || turnKey,
+        startedAtMs: prev.startedAtMs,
+        wasRunning: false,
+        idleSinceMs: nowMs,
+      });
+    } else if (prev && !prev.wasRunning && prev.startedAtMs > 0 && prev.idleSinceMs !== null) {
+      setRemoteTurnAnchor(scopeKey, prev);
+    } else {
+      setRemoteTurnAnchor(scopeKey, {
+        turnKey,
+        startedAtMs: 0,
+        wasRunning: false,
+        idleSinceMs: nowMs,
+      });
+    }
     return null;
   }
   if (prev && prev.wasRunning && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey || !prev.turnKey)) {
-    if (turnKey && !prev.turnKey) prev.turnKey = turnKey;
+    const resolvedTurnKey = turnKey || prev.turnKey;
+    setRemoteTurnAnchor(scopeKey, {
+      turnKey: resolvedTurnKey,
+      startedAtMs: prev.startedAtMs,
+      wasRunning: true,
+      idleSinceMs: null,
+    });
+    return prev.startedAtMs;
+  }
+  if (
+    prev &&
+    !prev.wasRunning &&
+    prev.startedAtMs > 0 &&
+    prev.idleSinceMs !== null &&
+    Boolean(turnKey) &&
+    prev.turnKey === turnKey &&
+    nowMs >= prev.idleSinceMs &&
+    nowMs - prev.idleSinceMs <= REMOTE_TURN_IDLE_FLICKER_GRACE_MS
+  ) {
+    setRemoteTurnAnchor(scopeKey, {
+      turnKey,
+      startedAtMs: prev.startedAtMs,
+      wasRunning: true,
+      idleSinceMs: null,
+    });
     return prev.startedAtMs;
   }
   const transitionedFromIdle = Boolean(prev && !prev.wasRunning);
@@ -292,7 +352,7 @@ export function resolveAnchoredRemoteTurnStart(
     nowMs - fallbackLastActivityMs < 3_600_000
       ? fallbackLastActivityMs
       : nowMs;
-  REMOTE_TURN_ANCHORS.set(scopeKey, { turnKey, startedAtMs, wasRunning: true });
+  setRemoteTurnAnchor(scopeKey, { turnKey, startedAtMs, wasRunning: true, idleSinceMs: null });
   return startedAtMs;
 }
 

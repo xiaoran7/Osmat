@@ -39,6 +39,7 @@ export function ComposerModelControl<Level extends string>({
   const text = MESSAGES[isEn ? 'en' : 'zh'];
   const { name, label } = composerEffortCopy(value, isEn);
   const title = `${text.selectModel} · ${name}`;
+  const selection = supported?.length ? `${modelLabel} · ${label}` : modelLabel;
   const style = useComposerPopoverStyle({
     open: open || visible, anchorRef: isMobile ? composerCardRef : anchorRef, composerCardRef,
     isMobile, desiredDesktopWidth: 292, align: isMobile ? 'center' : 'start',
@@ -98,8 +99,8 @@ export function ComposerModelControl<Level extends string>({
   return (
     <div className="composer-tier-wrap is-model-wrap" data-composer-popover="model-trigger">
       <button ref={anchorRef} type="button" className="composer-tool-btn is-model" aria-expanded={open}
-        aria-haspopup="dialog" aria-label={title} aria-description={`${modelLabel} · ${label}`}
-        title={`${modelLabel} · ${label}  Ctrl+Shift+M`} aria-keyshortcuts="Control+Shift+M" onClick={onToggle}>
+        aria-haspopup="dialog" aria-label={`${title} · ${selection}`}
+        title="Ctrl+Shift+M" aria-keyshortcuts="Control+Shift+M" onClick={onToggle}>
         <span className="composer-model-label">{modelLabel}</span>
         {!!supported?.length && <span key={value} className="composer-effort-label" data-level={value}>{label}</span>}
       </button>
@@ -177,7 +178,9 @@ export function ComposerEffortOptions<Level extends string>({
 
   return (
     <div className="ah-effort-picker" style={style} data-level={current} data-persistent={Boolean(persistent)}>
-      <button type="button" className="ah-effort-model" onClick={onOpenModel} title={switchModel} aria-label={switchModel}>
+      <button type="button" className="ah-effort-model" onClick={onOpenModel}
+        aria-label={`${switchModel} · ${continuous ? persistentLabel : label}`}
+        aria-description={continuous ? persistentHint : undefined}>
         <strong className="ah-effort-level" key={current}>{continuous ? persistentLabel : label}</strong>
         <span><span>{continuous ? persistentHint : modelLabel}</span>{!continuous && <IconChevronRight size={13} />}</span>
       </button>
