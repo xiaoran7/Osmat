@@ -349,6 +349,7 @@ export class AgentHubRunnerSidecarManager {
         running: state === 'managed_running' || state === 'external_running',
         managedByOsmat: state === 'managed_running',
         supervisedBy: resolveRunnerSupervisor(),
+        portOccupiedByOther: portConflict,
         binaryFound: Boolean(binaryPath),
         binaryName: binaryPath ? basename(binaryPath) : null,
         binaryPath,
@@ -631,6 +632,17 @@ export class AgentHubRunnerSidecarManager {
     }
 
     if (!current.running) {
+      if (this.portOccupiedByOther || current.portOccupiedByOther) {
+        const msg = formatRunnerPortConflictMessage(this.port);
+        this.lastError = msg;
+        return {
+          ok: false,
+          statusCode: 409,
+          status: { ...current, portOccupiedByOther: true, lastError: msg },
+          error: 'RUNNER_PORT_CONFLICT',
+          message: msg,
+        };
+      }
       if (isRunnerSupervisedByHost()) {
         current = await waitForHostSupervisedRunner(
           current,
@@ -638,8 +650,20 @@ export class AgentHubRunnerSidecarManager {
           this.hostSupervisedWaitMs,
         );
         if (!current.running) {
+          if (this.portOccupiedByOther || current.portOccupiedByOther) {
+            const msg = formatRunnerPortConflictMessage(this.port);
+            this.lastError = msg;
+            return {
+              ok: false,
+              statusCode: 409,
+              status: { ...current, portOccupiedByOther: true, lastError: msg },
+              error: 'RUNNER_PORT_CONFLICT',
+              message: msg,
+            };
+          }
           return {
             ok: false,
+            statusCode: 409,
             status: current,
             error: 'RUNNER_NOT_RUNNING',
             message: '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
@@ -659,6 +683,7 @@ export class AgentHubRunnerSidecarManager {
         if (!started.ok || !current.running) {
           return {
             ok: false,
+            statusCode: started.statusCode,
             status: current,
             error: started.error ?? 'RUNNER_START_FAILED',
             message: started.message ?? '启动本机 osmat-runner 失败。',

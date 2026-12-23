@@ -24,6 +24,7 @@ import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import { handleWorkspaceRoute } from './routes-workspaces.js';
+import { formatRunnerPortConflictMessage } from './runner-status-probe.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
@@ -214,7 +215,25 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
     }
-    const runnerState = await runnerSidecar.getStatus(false);
+    const runnerState = await runnerSidecar.getStatus(true);
+    if (runnerState.portOccupiedByOther) {
+      sendJson(res, 409, {
+        ok: false,
+        status: runnerState,
+        error: 'RUNNER_PORT_CONFLICT',
+        message: runnerState.lastError ?? formatRunnerPortConflictMessage(runnerState.port),
+      });
+      return true;
+    }
+    if (runnerState.supervisedBy === 'tauri-host' && !runnerState.running) {
+      sendJson(res, 409, {
+        ok: false,
+        status: runnerState,
+        error: 'RUNNER_NOT_RUNNING',
+        message: '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
+      });
+      return true;
+    }
     if (!runnerState.running && !runnerState.binaryFound) {
       sendJson(res, 502, {
         ok: false,
@@ -245,7 +264,7 @@ export async function handleEmbeddedAgentHubRoute(
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
       }
     }
-    sendJson(res, bindRes.ok ? 200 : 502, bindRes);
+    sendJson(res, bindRes.statusCode ?? (bindRes.ok ? 200 : 502), bindRes);
     return true;
   }
 

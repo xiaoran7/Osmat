@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows Tauri 一键绑定 `osmat-runner` 时被 Node Hub 状态覆盖的问题：停止态自动绑定前先经 Rust `startDesktopOsmatRunner` 拉起并在失败时中止，绑定后统一通过 Tauri IPC `loadStatus()` 刷新权威状态；服务端 `autoBindToGateway` 与 `POST /v1/desktop/osmat-runner/auto-bind` 在端口被占用或宿主托管未启动时于申请绑定码前快速返回 `409 RUNNER_PORT_CONFLICT` / `RUNNER_NOT_RUNNING`（零轮询、零浪费绑定码）；对齐右侧栏 `ContextHostTelemetryCard` 本机执行器就绪灯，仅在运行中且已绑定网关且未远端离线时显示绿灯，本地仅运行/未连网关时显示琥珀色告警灯。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

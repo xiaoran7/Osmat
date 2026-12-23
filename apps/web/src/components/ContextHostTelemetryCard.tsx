@@ -95,6 +95,16 @@ function shortRunnerDisambiguator(runnerId?: string): string | undefined {
   return clean.length > 6 ? clean.slice(-6) : clean;
 }
 
+export type LocalRunnerReadiness = 'ready' | 'local_only' | 'standby';
+
+export function resolveLocalRunnerReadiness(
+  runner: { running?: boolean; boundGateway?: string | null; remoteConnected?: boolean | null } | null | undefined,
+): LocalRunnerReadiness {
+  if (!runner?.running) return 'standby';
+  if (runner.boundGateway?.trim() && runner.remoteConnected !== false) return 'ready';
+  return 'local_only';
+}
+
 export function buildHostTelemetryTargets(params: {
   canQueryLocalHost: boolean;
   isEn: boolean;
@@ -236,7 +246,7 @@ export function ContextHostTelemetryCard({
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
-  const [localRunnerOnline, setLocalRunnerOnline] = useState<boolean | null>(null);
+  const [localRunnerReadiness, setLocalRunnerReadiness] = useState<LocalRunnerReadiness | null>(null);
   const [isStale, setIsStale] = useState(false);
 
   useEffect(() => {
@@ -265,7 +275,7 @@ export function ContextHostTelemetryCard({
         if (isTauriDesktopHost()) {
           const native = await getDesktopOsmatRunnerStatus();
           if (alive && native) {
-            setLocalRunnerOnline(native.running);
+            setLocalRunnerReadiness(resolveLocalRunnerReadiness(native));
             if (native.deviceId?.trim()) setLocalRunnerId(native.deviceId.trim());
             return;
           }
@@ -273,10 +283,15 @@ export function ContextHostTelemetryCard({
         const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
         const res = await fetch(url, withAndroidLoopbackAuth(url));
         const data = (await res.json().catch(() => null)) as {
-          runner?: { running?: boolean; deviceId?: string | null };
+          runner?: {
+            running?: boolean;
+            deviceId?: string | null;
+            boundGateway?: string | null;
+            remoteConnected?: boolean | null;
+          };
         } | null;
         if (alive && res.ok && data?.runner) {
-          setLocalRunnerOnline(Boolean(data.runner.running));
+          setLocalRunnerReadiness(resolveLocalRunnerReadiness(data.runner));
           if (data.runner.deviceId?.trim()) setLocalRunnerId(data.runner.deviceId.trim());
         }
       } catch {
@@ -429,6 +444,20 @@ export function ContextHostTelemetryCard({
     isViewingSelfLocalPc && targets.length <= 1
       ? (isEn ? 'This PC' : '本机电脑状态')
       : (isEn ? 'PC & Remote Control' : '电脑与远程操控');
+  const localRunnerDotClass =
+    localRunnerReadiness === 'ready'
+      ? 'online'
+      : localRunnerReadiness === 'local_only'
+        ? 'warn'
+        : '';
+  const localRunnerLabel =
+    localRunnerReadiness === 'ready'
+      ? (isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连')
+      : localRunnerReadiness === 'local_only'
+        ? (isEn ? 'osmat-runner local · gateway offline' : 'osmat-runner 本地运行 · 未连网关')
+        : localRunnerReadiness === 'standby'
+          ? (isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理')
+          : (isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)');
 
   return (
     <section
@@ -678,22 +707,8 @@ export function ContextHostTelemetryCard({
               onClick={onOpenAgentHubRunner}
             >
               <span>
-                <span className={`remote-status-dot ${localRunnerOnline ? 'online' : ''}`} />
-                <span
-                  title={
-                    localRunnerOnline === true
-                      ? (isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连')
-                      : localRunnerOnline === false
-                        ? (isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理')
-                        : (isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)')
-                  }
-                >
-                  {localRunnerOnline === true
-                    ? (isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连')
-                    : localRunnerOnline === false
-                      ? (isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理')
-                      : (isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)')}
-                </span>
+                <span className={`remote-status-dot${localRunnerDotClass ? ` ${localRunnerDotClass}` : ''}`} />
+                <span title={localRunnerLabel}>{localRunnerLabel}</span>
               </span>
               <span className="ctx-host-runner-arrow">›</span>
             </button>

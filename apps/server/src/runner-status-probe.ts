@@ -21,6 +21,7 @@ export interface RunnerActionResult {
 
 export interface RunnerBindOutcome {
   ok: boolean;
+  statusCode?: number;
   alreadyBound?: boolean;
   deviceId?: string | null;
   boundGateway?: string | null;
@@ -34,6 +35,7 @@ export interface DesktopRunnerStatus {
   running: boolean;
   managedByOsmat: boolean;
   supervisedBy: 'tauri-host' | 'osmat-server';
+  portOccupiedByOther?: boolean;
   binaryFound: boolean;
   binaryName: string | null;
   binaryPath: string | null;
@@ -112,7 +114,7 @@ export async function waitForHostSupervisedRunner(
 ): Promise<DesktopRunnerStatus> {
   let current = initialStatus;
   const deadline = Date.now() + Math.max(0, waitMs);
-  while (!current.running && Date.now() < deadline) {
+  while (!current.running && !current.portOccupiedByOther && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
