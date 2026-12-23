@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 浮层焦点管理、模型切换关闭与预选权限保持
+
+- 新增共用浮层焦点钩子 `useComposerPopoverFocus`（`ComposerModelPopover.tsx`）并接入本地与远端 6 处 Portal 输入框浮层（`ComposerRemoteLaunchPermissionControl`、`AgentHubComposerPopover`、`ComposerAddMenuPopover`、`ComposerPermissionPopover`、`ComposerModelControl`、`ComposerRemoteAgentPopover`），打开时自动聚焦搜索框/选中项/首个可用按钮，支持方向键/Home/End 移动并在 `Escape` 关闭时恢复焦点至触发按钮。
+- `RemoteModelList` 接入共用 `useImeCompositionGuard`，修复 WebKit/Safari 组合输入结束后的尾随 `Enter` 误选模型。
+- 修复 `ComposerModelControl` 从支持思考强度的模型切换至不支持思考强度的模型后浮层卡在打开状态的问题。
+- 修复 `useRemoteComposerPreferences` 在尚未选择工作区目录前切换模型或思考强度时丢失待持久化 `permissionMode`（误回跳为 `bypassPermissions`）的问题。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

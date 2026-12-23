@@ -700,6 +700,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       <AgentHubComposerPopover
         openPopover={attachMenuOpen || permMenuOpen ? openPopover : null}
         popoverRef={popoverRef}
+        triggerRef={openPopover === 'attach' ? plusBtnRef : permBtnRef}
         popoverStyle={popoverStyle}
         isEn={isEn}
         permissionMode={permissionMode}

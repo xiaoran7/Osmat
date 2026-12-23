@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Infinity as InfinityIcon } from 'lucide-react';
 import { MESSAGES } from '../i18n/messages';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import { IconArrowLeft, IconChevronRight } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
@@ -46,6 +46,29 @@ export function ComposerModelControl<Level extends string>({
   });
   const showModels = models || !supported?.length;
   const back = () => setModels(false);
+  const prevModelsRef = useRef(false);
+  const onToggleRef = useRef(onToggle);
+  onToggleRef.current = onToggle;
+
+  useEffect(() => {
+    const wasModels = prevModelsRef.current;
+    prevModelsRef.current = models;
+    if (open && wasModels && !models && !supported?.length) {
+      onToggleRef.current();
+    }
+  }, [open, models, supported?.length]);
+
+  useComposerPopoverFocus({
+    open,
+    ready: Boolean(style),
+    containerRef: panel,
+    triggerRef: anchorRef,
+    focusKey: showModels ? 'models' : 'effort',
+    onEscape: () => {
+      if (models && supported?.length) back();
+      else onToggleRef.current();
+    },
+  });
 
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {

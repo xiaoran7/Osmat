@@ -502,7 +502,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                   runners={agentHub?.runners ?? []} localAgents={store.agents} desktop={desktop}
                   hideLocalAgents={isPlatformGateway}
                   currentRunnerId={activeRemoteLaunch?.runnerId} currentAgentId={activeRemoteAgentId || store.selectedAgentId}
-                  isEn={isEn} isMobile={isMobile} anchorRef={agentWrapRef}
+                  isEn={isEn} isMobile={isMobile} anchorRef={agentWrapRef} onClose={() => setOpenMenu(null)}
                   onOpenWorkstationSettings={() => {
                     setOpenMenu(null);
                     if (onOpenGatewaySettings) onOpenGatewaySettings();
