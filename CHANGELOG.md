@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `mergeDedupedRemoteSessions`（`apps/server/src/local-runner-merge.ts`）跨 ID 合并优先级与代次同步缺陷：在 `liveSessions` 碰撞时引入 `remoteSessionPriorityScore` 优先级与 `incomingStale` 原子身份守卫（防止空闲预览覆盖运行中受控会话或产出混合 `hub_session_id` 行），并在碰撞与前置分支同步更新嵌套 `binding.host_generation`（空代次不覆盖既有值）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
