@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 稳定原生对话时间线工具组与消息操作引用（`OsmatRemoteTimeline`、`TimelineToolGroupCard`、`TimelineMessageActions`、`productSessionTree`）：新增 `buildTimelineBlocks` 与 `buildSiblingBranchIndex` 结构共享、复用未变更的 `visibleBlocks` 工具组与模块级空数组常量、提升 `onSwitchBranch`/`onRetryEntry` 稳定回调，消除追加条目时历史 `ToolGroupCard` 与 `MessageActionRow` 的冗余重渲染；为 `ToolGroupCard`、`MessageActionRow` 与 `UnifiedDiffViewer` 的 1500ms 复制重置定时器补齐重复点击防抖与卸载清理。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

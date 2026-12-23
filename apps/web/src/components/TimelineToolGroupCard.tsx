@@ -3,7 +3,7 @@
  * Extracted from `OsmatRemoteTimeline.tsx` for strict single-file hygiene and isolated leaf memoization.
  * Author: Tanner
  */
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { SessionTreeEntry, TodoChecklistItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { normalizePlanStepStatus, type PlanStepEntry } from '../lib/liveTurnProgress';
@@ -120,10 +120,58 @@ function isThinkingOnlyAssistant(entry: SessionTreeEntry): boolean {
   return entry.kind === 'assistant' && !(entry.content ?? '').trim() && Boolean((entry.thinking ?? '').trim());
 }
 
+const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
+const EMPTY_THINKING_SEGMENTS: string[] = [];
+
+function sameDiffStat(
+  a?: MergedToolItem['diffStat'],
+  b?: MergedToolItem['diffStat'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.additions === b.additions && a.deletions === b.deletions && a.patch === b.patch;
+}
+
+function sameMergedToolItem(a: MergedToolItem, b: MergedToolItem): boolean {
+  return (
+    a === b ||
+    (a.id === b.id &&
+      a.toolName === b.toolName &&
+      a.category === b.category &&
+      a.argSummary === b.argSummary &&
+      a.rawInput === b.rawInput &&
+      a.outputText === b.outputText &&
+      a.status === b.status &&
+      sameDiffStat(a.diffStat, b.diffStat))
+  );
+}
+
+function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameToolGroupBlock(
+  prev: Extract<TimelineBlock, { kind: 'tool_group' }>,
+  next: Extract<TimelineBlock, { kind: 'tool_group' }>,
+): boolean {
+  if (prev.id !== next.id || prev.items.length !== next.items.length) return false;
+  if (!sameStringArray(prev.thinkingSegments, next.thinkingSegments)) return false;
+  for (let i = 0; i < next.items.length; i += 1) {
+    if (!sameMergedToolItem(prev.items[i]!, next.items[i]!)) return false;
+  }
+  return true;
+}
+
 export function buildTimelineBlocks(
   entries: SessionTreeEntry[],
   isStreamingSession: boolean,
   mergeAdjacentTools = true,
+  previousBlocks?: ReadonlyArray<TimelineBlock>,
 ): TimelineBlock[] {
   let lastUserIdx = -1;
   let lastAssistantAfterUserIdx = -1;
@@ -213,6 +261,21 @@ export function buildTimelineBlocks(
     blocks.push({ kind: 'entry', entry: cur });
     idx += 1;
   }
+  if (!previousBlocks || previousBlocks.length === 0) return blocks;
+  const prevToolGroups = new Map<string, Extract<TimelineBlock, { kind: 'tool_group' }>>();
+  for (let i = 0; i < previousBlocks.length; i += 1) {
+    const prev = previousBlocks[i];
+    if (prev?.kind === 'tool_group') prevToolGroups.set(prev.id, prev);
+  }
+  if (prevToolGroups.size === 0) return blocks;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block?.kind !== 'tool_group') continue;
+    const prev = prevToolGroups.get(block.id);
+    if (prev && sameToolGroupBlock(prev, block)) {
+      blocks[i] = prev;
+    }
+  }
   return blocks;
 }
 
@@ -249,7 +312,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({ title, text, isLive =
 
 export const ToolGroupCard = memo(function ToolGroupCard({
   items,
-  thinkingSegments = [],
+  thinkingSegments = EMPTY_THINKING_SEGMENTS,
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
@@ -265,15 +328,27 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const visibleThinking = useMemo(
-    () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : []),
+    () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : EMPTY_THINKING_SEGMENTS),
     [showReasoning, thinkingSegments],
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
   const statusLabels = isEn
     ? { blocked: 'Blocked', failed: 'Failed', running: 'Running', completed: 'Done' }
     : { blocked: '已拦截', failed: '失败', running: '执行中', completed: '已完成' };
   return (
-    <ToolActivityGroup tools={showToolActivity ? items : []} thoughts={visibleThinking} isEn={isEn}
+    <ToolActivityGroup tools={showToolActivity ? items : EMPTY_TOOL_ITEMS} thoughts={visibleThinking} isEn={isEn}
       includeBlocked defaultExpanded={defaultExpanded}
       describe={item => ({ name: item.toolName, detail: item.argSummary })}
       renderTool={item => {
@@ -322,9 +397,13 @@ export const ToolGroupCard = memo(function ToolGroupCard({
               {payload && (
                 <div className="ah-tool-foot-actions">
                   <button type="button" className="remote-card-mini-copy" onClick={async () => {
-                    if (await copyTextUniversal(payload)) {
+                    if ((await copyTextUniversal(payload)) && mountedRef.current) {
                       setCopiedId(item.id);
-                      window.setTimeout(() => setCopiedId(null), 1500);
+                      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                      copyTimerRef.current = window.setTimeout(() => {
+                        copyTimerRef.current = null;
+                        setCopiedId(null);
+                      }, 1500);
                     }
                   }}>
                     <IconCopy size={14} /><span>{copiedId === item.id ? t.copiedBtn : t.copyBtn}</span>

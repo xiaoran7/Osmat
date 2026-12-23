@@ -772,4 +772,27 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(busyUserHtml).toContain('请先释放桌面端控制权。');
     expect(busyUserHtml).toContain('去远控释放');
   });
+
+  it('reuses unchanged historical tool_group blocks and replaces groups updated in place', () => {
+    const base = [
+      { id: 'u1', parentId: null, timestamp: '2026-12-09T00:00:00Z', kind: 'user' as const, harnessMode: 'auto' as const, content: 'turn 1' },
+      { id: 'tc1', parentId: 'u1', timestamp: '2026-12-09T00:00:01Z', kind: 'tool_call' as const, harnessMode: 'auto' as const, toolName: 'read_file', toolStatus: 'completed' as const },
+      { id: 'a1', parentId: 'tc1', timestamp: '2026-12-09T00:00:02Z', kind: 'assistant' as const, harnessMode: 'auto' as const, content: 'done 1' },
+      { id: 'u2', parentId: 'a1', timestamp: '2026-12-09T00:00:03Z', kind: 'user' as const, harnessMode: 'auto' as const, content: 'turn 2' },
+      { id: 'tc2', parentId: 'u2', timestamp: '2026-12-09T00:00:04Z', kind: 'tool_call' as const, harnessMode: 'auto' as const, toolName: 'edit_file', toolStatus: 'running' as const },
+    ];
+    const b1 = buildTimelineBlocks(base, false, true);
+    const b2 = buildTimelineBlocks(
+      [...base, { id: 'tr2', parentId: 'tc2', timestamp: '2026-12-09T00:00:05Z', kind: 'tool_result' as const, harnessMode: 'auto' as const, toolName: 'edit_file', toolStatus: 'completed' as const, content: 'ok' }],
+      false,
+      true,
+      b1,
+    );
+    const g1 = b1.filter((b) => b.kind === 'tool_group');
+    const g2 = b2.filter((b) => b.kind === 'tool_group');
+    expect(g2[0]).toBe(g1[0]);
+    expect(g2[1]).not.toBe(g1[1]);
+    expect(g2[1]!.items[0]!.status).toBe('completed');
+    expect(g2[1]!.items[0]!.outputText).toBe('ok');
+  });
 });

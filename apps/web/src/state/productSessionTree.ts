@@ -79,8 +79,27 @@ export function getSessionActiveBranchEntries(
  * Computes `< index+1 / total >` sibling branch navigation targets for a user or assistant entry
  * when multiple non-destructive branches share the same `parentId`.
  */
+function sameBranchSiblingInfo(a: BranchSiblingInfo, b: BranchSiblingInfo): boolean {
+  if (
+    a.index !== b.index ||
+    a.total !== b.total ||
+    a.prevLeafId !== b.prevLeafId ||
+    a.nextLeafId !== b.nextLeafId ||
+    a.siblings.length !== b.siblings.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.siblings.length; i += 1) {
+    if (a.siblings[i]!.entryId !== b.siblings[i]!.entryId || a.siblings[i]!.leafId !== b.siblings[i]!.leafId) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildSiblingBranchIndex(
   entries: ReadonlyArray<SessionTreeEntry>,
+  previousIndex?: ReadonlyMap<string, BranchSiblingInfo>,
 ): Map<string, BranchSiblingInfo> {
   const index = new Map<string, BranchSiblingInfo>();
   if (entries.length < 2 || (!entries.some(entry => entry.parentId) && entries.some(entry => entry.kind !== 'user'))) {
@@ -113,11 +132,15 @@ export function buildSiblingBranchIndex(
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     const siblings = group.map(entryId => ({ entryId, leafId: resolveDeepestLeafId(entryId) }));
-    siblings.forEach(({ entryId }, position) => index.set(entryId, {
-      index: position, total: siblings.length, siblings,
-      prevLeafId: siblings[position - 1]?.leafId ?? null,
-      nextLeafId: siblings[position + 1]?.leafId ?? null,
-    }));
+    siblings.forEach(({ entryId }, position) => {
+      const nextInfo: BranchSiblingInfo = {
+        index: position, total: siblings.length, siblings,
+        prevLeafId: siblings[position - 1]?.leafId ?? null,
+        nextLeafId: siblings[position + 1]?.leafId ?? null,
+      };
+      const prevInfo = previousIndex?.get(entryId);
+      index.set(entryId, prevInfo && sameBranchSiblingInfo(prevInfo, nextInfo) ? prevInfo : nextInfo);
+    });
   }
   return index;
 }

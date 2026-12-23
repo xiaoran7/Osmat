@@ -5,7 +5,7 @@
  * Used across AgentHub tool cards, merged activity rollups, Osmat native tool cards, and Right Sidebar Review.
  * Author: Tanner
  */
-import { memo, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { ParsedDiffLine } from '../lib/universalDiffParser';
 import { IconCheck, IconCopy } from './Icons';
 import { copyTextUniversal } from './MarkdownView';
@@ -29,6 +29,18 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
 }: UnifiedDiffViewerProps) {
   const [expandedAll, setExpandedAll] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const visibleLines = expandedAll || lines.length <= maxInitialLines
     ? lines
@@ -40,10 +52,13 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
     const raw = patch ?? lines.map((l) => l.text).join('\n');
     if (!raw) return;
     void copyTextUniversal(raw).then((ok) => {
-      if (ok) {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
-      }
+      if (!ok || !mountedRef.current) return;
+      setCopied(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
     });
   };
 
