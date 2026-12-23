@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端会话补齐与切会话防丢帧：`onResync`、`onWake` 与 `preloader.resync()` 统一透传 `reconcileGap: true` 绕过同游标快路径以补齐断线/唤醒期间遗漏事件；抽离 `flushTaggedRemoteFrames`，在 `requestAnimationFrame` 前切换会话时将已入队帧按 `targetKey` 落盘至对应会话缓存并保持 `preserveHttpCursor: true`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

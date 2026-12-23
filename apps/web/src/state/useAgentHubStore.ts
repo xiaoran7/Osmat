@@ -30,10 +30,11 @@ import {
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import {
-  cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader,
+  cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
+  type TaggedRemoteFrame,
 } from './agentHubPreload';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from './agentHubHistory';
+import { hasLoadedHistory, mergeHistoryWithLiveEvents, readRemoteHistory } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
@@ -56,11 +57,6 @@ export type {
   GlobalRemoteApproval, GlobalRemoteQuestion, LaunchWorkspaceOptions,
   MergedRemoteTranscriptItem, SendRemotePromptOptions,
 };
-
-interface TaggedRemoteFrame {
-  targetKey: string;
-  frame: RemoteEventEnvelope;
-}
 
 const VISIBLE_SYNC_INTERVAL_MS = 20_000;
 
@@ -488,20 +484,10 @@ export function useAgentHubStore(params: {
     let disposed = false;
     const frameBatcher = createRafBatcher<TaggedRemoteFrame>((batch) => {
       if (disposed || batch.length === 0) return;
-      const curTarget = activeTargetRef.current;
-      if (!curTarget) return;
-      const expectedKey = remoteSessionCacheKey(curTarget.runnerId, curTarget.hubSessionId);
-      const matching = batch.filter((item) => item.targetKey === expectedKey).map((item) => item.frame);
-      if (matching.length === 0) return;
-      const cached = getCachedRemoteSessionEvents(curTarget.runnerId, curTarget.hubSessionId);
-      const next = mergeStreamFrames(cached, activeEventsRef.current, matching);
-      if (next === activeEventsRef.current) return;
+      const next = flushTaggedRemoteFrames(batch, activeTargetRef.current, activeEventsRef.current, globalCursorRef.current);
+      if (!next) return;
       activeEventsRef.current = next;
       setActiveEvents(next);
-      // Preserve HTTP-verified cursorMeta.cursor so live SSE bursts never advance httpCursor past an unfetched snapshot.
-      setCachedRemoteSessionEvents(curTarget.runnerId, curTarget.hubSessionId, next, globalCursorRef.current, {
-        preserveHttpCursor: true,
-      });
     });
 
     const unsub = subscribeRemoteStream(
@@ -535,7 +521,7 @@ export function useAgentHubStore(params: {
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
         if (activeTargetRef.current) {
-          void refreshActiveHistory(false, { background: true });
+          void refreshActiveHistory(false, { background: true, reconcileGap: true });
         }
       },
       (bindingUpdates) => {
@@ -564,7 +550,14 @@ export function useAgentHubStore(params: {
         if (batch.events.length > 0) {
           const targetKey = remoteSessionCacheKey(curTarget.runnerId, curTarget.hubSessionId);
           for (const ev of batch.events) {
-            if (isRemoteFrameForSession(ev, curTarget)) frameBatcher.push({ targetKey, frame: ev as unknown as RemoteEventEnvelope });
+            if (isRemoteFrameForSession(ev, curTarget)) {
+              frameBatcher.push({
+                runnerId: curTarget.runnerId,
+                hubSessionId: curTarget.hubSessionId,
+                targetKey,
+                frame: ev as unknown as RemoteEventEnvelope,
+              });
+            }
           }
         }
         if (batch.events.some(event => event.payload.event?.kind === 'turn/completed' && isRemoteFrameForSession(event, curTarget))) {
@@ -591,7 +584,7 @@ export function useAgentHubStore(params: {
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
         if (activeTargetRef.current) {
-          void refreshActiveHistory(false, { background: true });
+          void refreshActiveHistory(false, { background: true, reconcileGap: true });
         }
       },
     }).attach();
