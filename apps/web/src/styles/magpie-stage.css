@@ -634,6 +634,18 @@
 }
 
 /* 8. Responsive Mobile Adaptation */
+@media (pointer: coarse), (max-width: 700px) {
+  .mp-header-icon-btn,
+  .remote-main > header .remote-main-header-actions .mp-header-icon-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .mp-stage-tab {
+    min-height: 44px;
+  }
+}
 @media (max-width: 820px) {
   .mp-stage-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mp-breakdown-grid { grid-template-columns: 1fr; }
