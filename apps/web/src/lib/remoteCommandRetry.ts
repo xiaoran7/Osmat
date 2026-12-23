@@ -258,6 +258,7 @@ export function resolveRemoteCommandRetryStatus(
 
 export interface ExecuteUnknownOutcomeRetryParams {
   prompt: OptimisticRemotePrompt;
+  currentHostGeneration?: string;
   inFlightIds: Set<string>;
   setOptimisticPrompts: (updater: (prev: OptimisticRemotePrompt[]) => OptimisticRemotePrompt[]) => void;
   refreshActiveHistory: (forceFull?: boolean) => Promise<void>;
@@ -275,6 +276,7 @@ export async function executeUnknownOutcomeRetry(
 ): Promise<UnknownOutcomeRetryResult> {
   const {
     prompt,
+    currentHostGeneration,
     inFlightIds,
     setOptimisticPrompts,
     refreshActiveHistory,
@@ -286,6 +288,7 @@ export async function executeUnknownOutcomeRetry(
   } = params;
   if (!prompt.clientCmdId || inFlightIds.has(prompt.id)) return 'locked';
 
+  let nextRetryCommand = prompt.retryCommand;
   inFlightIds.add(prompt.id);
   setOptimisticPrompts((prev) =>
     prev.map((item) =>
@@ -333,7 +336,9 @@ export async function executeUnknownOutcomeRetry(
       return 'fallback';
     }
 
-    const { hostGeneration, command } = prompt.retryCommand;
+    const hostGeneration = currentHostGeneration || prompt.retryCommand.hostGeneration;
+    const { command } = prompt.retryCommand;
+    nextRetryCommand = { hostGeneration, command };
     const result = await dispatchCommand(prompt.runnerId, prompt.hubSessionId, hostGeneration, command, prompt.clientCmdId);
     const turnId = result.data?.receipt?.result?.turn?.id;
     setOptimisticPrompts((prev) =>
@@ -346,7 +351,7 @@ export async function executeUnknownOutcomeRetry(
             turnId: turnId ?? item.turnId,
             errorCode: undefined,
             errorMessage: undefined,
-            retryCommand: result.status === 202 ? item.retryCommand : undefined,
+            retryCommand: result.status === 202 ? nextRetryCommand : undefined,
           };
         }
         return {
@@ -354,7 +359,7 @@ export async function executeUnknownOutcomeRetry(
           status: 'failed',
           errorCode: result.errorCode,
           errorMessage: result.errorMessage,
-          retryCommand: isUnknownOutcomeError(result.errorCode) ? prompt.retryCommand : undefined,
+          retryCommand: isUnknownOutcomeError(result.errorCode) ? nextRetryCommand : undefined,
         };
       }),
     );
@@ -375,7 +380,7 @@ export async function executeUnknownOutcomeRetry(
               status: 'failed',
               errorCode: prompt.errorCode,
               errorMessage: prompt.errorMessage,
-              retryCommand: prompt.retryCommand,
+              retryCommand: nextRetryCommand,
             }
           : item,
       ),

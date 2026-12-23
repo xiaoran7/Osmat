@@ -599,9 +599,10 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (isUnknownOutcomeError(found.errorCode) && found.clientCmdId) {
         const epoch = navigationEpochRef.current;
         const startedAt = Date.now();
-        const hostGen = found.retryCommand?.hostGeneration ?? activeSession.hostGeneration;
+        const hostGen = activeRunner?.hostGeneration || activeSession.hostGeneration || found.retryCommand?.hostGeneration || '';
         const outcome = await executeUnknownOutcomeRetry({
           prompt: found,
+          currentHostGeneration: hostGen,
           inFlightIds: retryingPromptIdsRef.current,
           setOptimisticPrompts,
           refreshActiveHistory,
@@ -650,7 +651,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
-    [activeSession, dispatch, dismissOptimisticPrompt, launchWorkspaceSession, navigationEpochRef, onToastRef,
+    [activeRunner, activeSession, dispatch, dismissOptimisticPrompt, launchWorkspaceSession, navigationEpochRef, onToastRef,
       optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt, setControlPhase,
       setOptimisticPrompts, setSessions, timersRef],
   );

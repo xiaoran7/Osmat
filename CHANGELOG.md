@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端消息未知回执重试沿用工作站重启前旧 `hostGeneration` 导致首击 409 `host_generation_mismatch` 的问题：`retryOptimisticPrompt` 与 `executeUnknownOutcomeRetry` 改为优先解析在线 Runner/会话的实时 `hostGeneration`，保持 `clientCmdId` 幂等去重并在 202/再次未知回执/网络异常时刷新持久化 `retryCommand.hostGeneration`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

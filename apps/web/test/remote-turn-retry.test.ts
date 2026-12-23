@@ -512,4 +512,130 @@ describe('Remote v3 command status check before retry', () => {
       reason: 'detail_unavailable',
     });
   });
+
+  it('dispatches live currentHostGeneration instead of stale retryCommand.hostGeneration while keeping clientCmdId', async () => {
+    const command = { action: 'send_prompt', text: '重启后重试', acquire_control: true };
+    const failedPrompt: OptimisticRemotePrompt = {
+      id: 'opt_gen',
+      runnerId: 'pc',
+      hubSessionId: 'hub_gen',
+      text: '重启后重试',
+      clientCmdId: 'cmd_gen_1',
+      createdAt: 1,
+      status: 'failed',
+      errorCode: 'command_outcome_unknown',
+      retryCommand: { hostGeneration: 'gen_old', command },
+    };
+    let prompts = [failedPrompt];
+    const dispatched: Array<{ hostGen: string; clientCmdId?: string; command: Record<string, unknown> }> = [];
+    const onResentAccepted = vi.fn();
+
+    const outcome = await executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      currentHostGeneration: 'gen_live',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+      onResentAccepted,
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
+      dispatchCommand: async (_runnerId, _hubSessionId, hostGen, cmd, clientCmdId) => {
+        dispatched.push({ hostGen, clientCmdId, command: cmd });
+        return { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn_live' } } } } };
+      },
+    });
+
+    expect(outcome).toBe('resent_ok');
+    expect(dispatched).toEqual([{ hostGen: 'gen_live', clientCmdId: 'cmd_gen_1', command }]);
+    expect(onResentAccepted).toHaveBeenCalledWith('turn_live');
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_live', retryCommand: undefined });
+  });
+
+  it('updates stored retryCommand.hostGeneration when resend returns unknown outcome, 202, or throws', async () => {
+    const command = { action: 'send_prompt', text: '再次不确定' };
+    const makePrompt = (id: string): OptimisticRemotePrompt => ({
+      id,
+      runnerId: 'pc',
+      hubSessionId: 'hub_gen',
+      text: '再次不确定',
+      clientCmdId: `cmd_${id}`,
+      createdAt: 1,
+      status: 'failed',
+      errorCode: 'command_outcome_unknown',
+      retryCommand: { hostGeneration: 'gen_old', command },
+    });
+
+    for (const errorCode of ['command_outcome_unknown', 'indeterminate'] as const) {
+      let prompts = [makePrompt(errorCode)];
+      const outcome = await executeUnknownOutcomeRetry({
+        prompt: prompts[0]!,
+        currentHostGeneration: 'gen_new',
+        inFlightIds: new Set(),
+        setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+        refreshActiveHistory: async () => {},
+        fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
+        dispatchCommand: async () => ({ ok: false, status: 504, data: null, errorCode, errorMessage: '超时' }),
+      });
+      expect(outcome).toBe('resent_failed');
+      expect(prompts[0]?.retryCommand).toEqual({ hostGeneration: 'gen_new', command });
+    }
+
+    let accepted202 = [makePrompt('202')];
+    const outcome202 = await executeUnknownOutcomeRetry({
+      prompt: accepted202[0]!,
+      currentHostGeneration: 'gen_new',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { accepted202 = updater(accepted202); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
+      dispatchCommand: async () => ({ ok: true, status: 202, data: { receipt: { status: 'running' } } }),
+    });
+    expect(outcome202).toBe('resent_ok');
+    expect(accepted202[0]?.retryCommand).toEqual({ hostGeneration: 'gen_new', command });
+
+    let thrown = [makePrompt('throw')];
+    const outcomeThrow = await executeUnknownOutcomeRetry({
+      prompt: thrown[0]!,
+      currentHostGeneration: 'gen_new',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { thrown = updater(thrown); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
+      dispatchCommand: async () => { throw new Error('network down'); },
+    });
+    expect(outcomeThrow).toBe('resent_failed');
+    expect(thrown[0]?.retryCommand).toEqual({ hostGeneration: 'gen_new', command });
+  });
+
+  it('falls back to prompt.retryCommand.hostGeneration when currentHostGeneration is omitted or empty', async () => {
+    const command = { action: 'send_prompt', text: '回退旧代次' };
+    for (const currentHostGeneration of [undefined, '']) {
+      const prompt: OptimisticRemotePrompt = {
+        id: `opt_fb_${currentHostGeneration === undefined ? 'undef' : 'empty'}`,
+        runnerId: 'pc',
+        hubSessionId: 'hub_fb',
+        text: '回退旧代次',
+        clientCmdId: 'cmd_fb_1',
+        createdAt: 1,
+        status: 'failed',
+        errorCode: 'indeterminate',
+        retryCommand: { hostGeneration: 'gen_saved', command },
+      };
+      let prompts = [prompt];
+      let usedHostGen = '';
+      const outcome = await executeUnknownOutcomeRetry({
+        prompt,
+        ...(currentHostGeneration !== undefined ? { currentHostGeneration } : {}),
+        inFlightIds: new Set(),
+        setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+        refreshActiveHistory: async () => {},
+        fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
+        dispatchCommand: async (_runnerId, _hubSessionId, hostGen) => {
+          usedHostGen = hostGen;
+          return { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn_fb' } } } } };
+        },
+      });
+      expect(outcome).toBe('resent_ok');
+      expect(usedHostGen).toBe('gen_saved');
+    }
+  });
 });
