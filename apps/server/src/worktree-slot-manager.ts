@@ -21,8 +21,9 @@ import type {
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
-  SLOTS_DDL_SQL,
+  collectConflictIntents,
   copyWorktreeIncludes,
+  ensureSlotsSchema,
   execGit,
   parseNumstatTotals,
   parsePorcelainPaths,
@@ -91,7 +92,7 @@ export class WorktreeSlotManager {
     if (this.dbPath !== ':memory:') {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
-    this.db.exec(SLOTS_DDL_SQL);
+    ensureSlotsSchema(this.db);
   }
 
   close(): void {
@@ -106,8 +107,8 @@ export class WorktreeSlotManager {
         slot_id, repo_key, main_repo_path, worktree_path, branch_name, base_branch,
         task_title, intent_summary, owner_run_id, owner_session_id, agent_id, status,
         port_offset, linked_node_modules, copied_includes_json, changed_files_json,
-        additions, deletions, conflict_files_json, last_error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        additions, deletions, conflict_files_json, conflict_intents_json, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slot_id) DO UPDATE SET
         status = excluded.status,
         linked_node_modules = excluded.linked_node_modules,
@@ -118,6 +119,7 @@ export class WorktreeSlotManager {
         additions = excluded.additions,
         deletions = excluded.deletions,
         conflict_files_json = excluded.conflict_files_json,
+        conflict_intents_json = excluded.conflict_intents_json,
         last_error = excluded.last_error,
         updated_at = excluded.updated_at
     `).run(
@@ -140,6 +142,7 @@ export class WorktreeSlotManager {
       slot.additions,
       slot.deletions,
       JSON.stringify(slot.conflictFiles ?? []),
+      JSON.stringify(slot.conflictIntents ?? []),
       slot.lastError ?? null,
       slot.createdAt,
       slot.updatedAt,
@@ -489,6 +492,7 @@ export class WorktreeSlotManager {
           status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
           linkedNodeModules: slot.linkedNodeModules,
           conflictFiles: result.conflictFiles,
+          conflictIntents: result.conflictIntents,
           lastError: result.error,
           updatedAt: new Date().toISOString(),
         });
@@ -500,7 +504,14 @@ export class WorktreeSlotManager {
       if (!removed.ok) return { ...result, ok: false, code: 'SLOT_CLEANUP_FAILED', error: removed.error };
       return { ...result, cleanedUp: true };
     }
-    this.saveSlot({ ...this.getSlot(slotId)!, status: 'merged', conflictFiles: [], lastError: undefined, updatedAt: new Date().toISOString() });
+    this.saveSlot({
+      ...this.getSlot(slotId)!,
+      status: 'merged',
+      conflictFiles: [],
+      conflictIntents: [],
+      lastError: undefined,
+      updatedAt: new Date().toISOString(),
+    });
     if (slot.ownerRunId) this.arbiter.releaseLease(slot.ownerRunId);
     return result;
   }
@@ -585,32 +596,30 @@ export class WorktreeSlotManager {
       return { ok: true, slotId, baseBranch: slot.baseBranch, cleanedUp: false };
     }
 
-    // 3. Rebase slot branch onto latest baseBranch inside the slot (never corrupting main!)
-    const rebaseRes = await execGit(slot.worktreePath, ['rebase', slot.baseBranch]);
-    if (!rebaseRes.ok) {
-      const unmergedRes = await execGit(slot.worktreePath, ['diff', '--name-only', '-z', '--diff-filter=U']);
-      const conflictFiles = unmergedRes.ok
-        ? unmergedRes.stdout.split('\0').filter(Boolean)
-        : freshSlot.changedFiles;
-      const aborted = await execGit(slot.worktreePath, ['rebase', '--abort']);
-      if (!aborted.ok) throw new Error(`${rebaseRes.stderr.trim()} ${aborted.stderr.trim()}`);
+    // 3. Rebase slot branch onto latest baseBranch unless baseBranch is already an ancestor of HEAD (e.g. after `git merge <baseBranch>`)
+    const ancestorRes = await execGit(slot.worktreePath, ['merge-base', '--is-ancestor', slot.baseBranch, 'HEAD']);
+    if (!ancestorRes.ok) {
+      const rebaseRes = await execGit(slot.worktreePath, ['rebase', slot.baseBranch]);
+      if (!rebaseRes.ok) {
+        const unmergedRes = await execGit(slot.worktreePath, ['diff', '--name-only', '-z', '--diff-filter=U']);
+        const conflictFiles = unmergedRes.ok
+          ? unmergedRes.stdout.split('\0').filter(Boolean)
+          : freshSlot.changedFiles;
+        const aborted = await execGit(slot.worktreePath, ['rebase', '--abort']);
+        if (!aborted.ok) throw new Error(`${rebaseRes.stderr.trim()} ${aborted.stderr.trim()}`);
 
-      const conflictIntents = conflictFiles.map((relPath) => {
-        const recent = this.arbiter.listRecentChanges(slot.repoKey, relPath, 3);
-        const summaries = recent.map((e) => `[${e.authorLabel}: ${e.taskTitle}] ${e.intentSummary}`);
-        summaries.push(`[${slot.agentId || 'osmat'}: ${slot.taskTitle}] ${slot.intentSummary}`);
-        return { relPath, summaries };
-      });
-      return {
-        ok: false,
-        slotId,
-        baseBranch: slot.baseBranch,
-        conflictFiles,
-        conflictIntents,
-        cleanedUp: false,
-        code: 'REBASE_CONFLICT',
-        error: `Rebase onto ${slot.baseBranch} conflicted on: ${conflictFiles.join(', ')}. Aborted safely without touching main.`,
-      };
+        const conflictIntents = collectConflictIntents(conflictFiles, slot, this.arbiter);
+        return {
+          ok: false,
+          slotId,
+          baseBranch: slot.baseBranch,
+          conflictFiles,
+          conflictIntents,
+          cleanedUp: false,
+          code: 'REBASE_CONFLICT',
+          error: `Rebase onto ${slot.baseBranch} conflicted on: ${conflictFiles.join(', ')}. Aborted safely without touching main.`,
+        };
+      }
     }
 
     // 4. Merge rebased slot branch into main (--no-ff preserves clear task boundary & atomic revert)
@@ -685,6 +694,7 @@ export class WorktreeSlotManager {
       ...slot,
       status: opts?.markStatus ?? 'removed',
       conflictFiles: [],
+      conflictIntents: [],
       lastError: undefined,
       updatedAt: new Date().toISOString(),
     });
