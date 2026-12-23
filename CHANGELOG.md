@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 云端平台网关鉴权恢复与邮箱验证重试：`AccountGateView` 在 `/v1/auth/status` 请求失败时不再静默回退至普通登录页，改为展示可访问错误提示（`role="alert"`）与带防连点守卫的重试按钮，支持首次管理员重试后进入初始化流程；`VerifyEmailView` 拆分至 `PlatformVerifyEmailView.tsx` 以守住 800 行门禁，挂载时继续清理 URL Hash 令牌并在组件状态内保留令牌，按 `isPermanentVerificationTokenError` 区分永久拒绝（`400`/`404`/`410`）与瞬时故障（5xx/网络/超时），仅为瞬时故障提供重试按钮。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
