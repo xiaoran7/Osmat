@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Magpie 配置校验与模型发现缓存加固：在 `MagpiePluginStore.updateConfig` 与 `/v1/plugins/magpie/config`（`PATCH`/`PUT`/`POST`）复用 `validateMagpieEndpoint`，拒绝 `:3430` 控制面、非 HTTP(S) 协议、公网明文 HTTP、非 HTTPS 下 Cloudflare Access 头及内嵌 URL 凭据（返回 HTTP `400`），保存归一化地址并在 `load`/`getPublicConfig` 中剥离历史配置内嵌凭据；将 `routes-v2.ts` 模型发现缓存改为按 `OsmatHubStore` 隔离的 `WeakMap` 仅正向缓存，缓存键纳入 `extraHeaders` 确定性摘要并按超时档位隔离在途去重，防止快速探测超时与瞬态 `503` 污染正常探测或覆盖健康陈旧目录。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

@@ -454,7 +454,7 @@ export async function handleOsmatProductRoute(
       ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
     };
     productStore.updateSettings(patch);
-    invalidateMagpieDiscoveryCache();
+    invalidateMagpieDiscoveryCache(store);
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;
