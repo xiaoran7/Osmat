@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 协作仲裁补齐 `dovet_pull` 写盘守卫：`ArbiterWorkspaceOps` 新增受锁二进制写入守卫，代理工具 `dovet_pull` 下载前先校验只读、写域、受保护热点与 Intent-CAS 冲突，放行写入纳入路径锁并写入 `file_change_ledger`，同时保持手动 UI 拉取路由不受影响。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

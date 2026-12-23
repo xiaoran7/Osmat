@@ -7,8 +7,9 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, WireToolSchema } from '@osmat/protocol';
+import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, WireToolSchema, WorkspaceOperations } from '@osmat/protocol';
 import { DovetRelayClient, DovetRelayError, describeFetchError, normalizeDovetRoom } from '@osmat/plugins';
+import { ArbiterWorkspaceOps } from './arbiter-workspace-ops.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
 import {
   derivePartClientMessageId,
@@ -16,7 +17,7 @@ import {
   normalizeClientMessageId,
   reconcileDovetMessageByClientId,
 } from './dovet-send-dedup.js';
-import { validateWorkspaceFileForDovet } from './dovet-workspace-bridge.js';
+import { createArbiterDovetWriteGuard, validateWorkspaceFileForDovet } from './dovet-workspace-bridge.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { deliverWorkspaceFileViaDovet, pullDovetFileToWorkspace } from './routes-dovet-plugin.js';
 
@@ -87,6 +88,7 @@ export function buildDovetAgentToolsRuntime(params: {
   sessionId: string;
   dataDir?: string | null;
   fetchImpl?: typeof fetch;
+  workspace?: WorkspaceOperations;
 }): ExtraToolRuntime | null {
   const store = params.dovetPluginStore;
   if (!store) return null;
@@ -94,6 +96,9 @@ export function buildDovetAgentToolsRuntime(params: {
   if (!raw.enabled || raw.enableAgentTools === false) return null;
   const eff = store.resolveEffectiveConnection();
   if (!eff.serverUrl) return null;
+  const writeGuard = params.workspace instanceof ArbiterWorkspaceOps
+    ? createArbiterDovetWriteGuard(params.workspace)
+    : undefined;
 
   const tools: WireToolSchema[] = [
     {
@@ -294,6 +299,7 @@ export function buildDovetAgentToolsRuntime(params: {
           room,
           targetPath,
           dataDir: params.dataDir,
+          writeGuard,
         });
         return {
           ok: true,
