@@ -51,6 +51,7 @@ export interface ToolDispatchOutcome {
   modifiedPath?: string;
   modifiedPaths?: string[];
   readPath?: string;
+  invalidateFileCaches?: boolean;
 }
 
 const ISO_OUTLINE_LINE_RE =
@@ -488,7 +489,7 @@ export async function dispatchExtendedProductionTool(params: {
 
     if (hostHandlers?.execTermux) {
       const res = await hostHandlers.execTermux({ command, cwd, engine });
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
+      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, invalidateFileCaches: true, content: JSON.stringify(res) };
     }
 
     return {

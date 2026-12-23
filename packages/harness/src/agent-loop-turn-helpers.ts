@@ -43,6 +43,7 @@ export interface PrefetchedToolEntry {
   startedMs: number;
   stagedReadTokens: Map<string, string>;
   stagedLastKnown: Map<string, string>;
+  stagedLastKnownDeletes: Set<string>;
   promise: Promise<PrefetchedToolOutcome>;
 }
 
@@ -115,10 +116,22 @@ export function planConcurrentReadonlyPrefetch(params: {
       const batchCall = toolCalls[k]!;
       const stagedReadTokens = new Map<string, string>();
       const stagedLastKnown = new Map<string, string>();
+      const stagedLastKnownDeletes = new Set<string>();
+      const rawSet = stagedLastKnown.set.bind(stagedLastKnown);
+      const rawDelete = stagedLastKnown.delete.bind(stagedLastKnown);
+      stagedLastKnown.set = (key, value) => {
+        stagedLastKnownDeletes.delete(key);
+        return rawSet(key, value);
+      };
+      stagedLastKnown.delete = (key) => {
+        stagedLastKnownDeletes.add(key);
+        return rawDelete(key);
+      };
       prefetchedByIndex.set(k, {
         startedMs: Date.now(),
         stagedReadTokens,
         stagedLastKnown,
+        stagedLastKnownDeletes,
         promise: dispatchWorkspaceOrCodemodeTool({
           call: batchCall,
           decision: params.decision,

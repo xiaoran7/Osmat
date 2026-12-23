@@ -197,6 +197,7 @@ export interface WorkspaceReadResult {
   lineEnding: 'LF' | 'CRLF';
   readToken: string;
   hashlineFormatted?: string;
+  notFound?: boolean;
   error?: string;
 }
 

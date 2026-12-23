@@ -619,6 +619,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
               maxTurns,
               runLoop: runAdaptiveAgentLoop,
             });
+        if (call.input.readonly === false) {
+          lastKnownContentByPath.clear();
+          readTokensByPath.clear();
+        }
         if (subOutcome.subResult) {
           accumulateUsage(totalUsage, subOutcome.subResult.totalUsage);
           for (const p of subOutcome.subResult.workspaceFilesModified) recordModified(p);
@@ -632,6 +636,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });
+        lastKnownContentByPath.clear();
+        readTokensByPath.clear();
         if (ranExtra) recordCall();
       } else {
         let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
@@ -640,6 +646,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           if (!prefetchedRes.ok) throw prefetchedRes.error;
           outcome = prefetchedRes.outcome;
           for (const [k, v] of prefetchedEntry.stagedReadTokens) readTokensByPath.set(k, v);
+          for (const k of prefetchedEntry.stagedLastKnownDeletes) lastKnownContentByPath.delete(k);
           for (const [k, v] of prefetchedEntry.stagedLastKnown) lastKnownContentByPath.set(k, v);
         } else {
           outcome = await dispatchWorkspaceOrCodemodeTool({

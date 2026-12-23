@@ -348,10 +348,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       });
       if (!res.ok) return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to read "${rawPath}".` };
       if (res.readToken) readTokensByPath.set(normPath, res.readToken);
-      if (res.startLine === 1 && !res.truncated) {
+      if (res.startLine === 1 && !res.truncated && res.content.length <= MAX_CHECKPOINT_CACHE_CHARS) {
         lastKnownContentByPath?.set(normPath, res.content);
       } else {
-        // Invalidate cached full snapshot on partial/truncated slices so checkpoints never reuse stale content.
+        // Invalidate cached full snapshot on partial/truncated/oversized slices so checkpoints never reuse stale content.
         lastKnownContentByPath?.delete(normPath);
       }
       const body = decision.hashlineEnabled
@@ -370,6 +370,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       let existedBefore = false;
       let beforeContent = '';
       let preReadTruncated = false;
+      let preReadUnavailable = false;
       if (lastKnownContentByPath?.has(normPath)) {
         existedBefore = true;
         beforeContent = lastKnownContentByPath.get(normPath) ?? '';
@@ -381,8 +382,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           withHashlines: false,
           forCheckpoint: true,
         });
-        existedBefore = preRead.ok;
+        const isNotFound = !preRead.ok && (preRead.notFound === true || /\bENOENT\b/.test(preRead.error ?? ''));
+        existedBefore = !isNotFound;
         preReadTruncated = preRead.ok && preRead.truncated;
+        preReadUnavailable = !preRead.ok && !isNotFound;
         beforeContent = preRead.ok && !preRead.truncated ? preRead.content : '';
       }
 
@@ -404,14 +407,17 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         lastKnownContentByPath?.delete(normPath);
       }
 
-      if (preReadTruncated || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS) {
+      if (preReadUnavailable || preReadTruncated || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS) {
+        const checkpointSkippedReason = preReadUnavailable
+          ? 'pre_read_unavailable'
+          : 'file_exceeds_8mib_checkpoint_limit';
         const content = JSON.stringify({
           ok: true,
           path: res.path,
           bytesWritten: res.bytesWritten,
           created: res.created,
           checkpointId: null,
-          checkpointSkippedReason: 'file_exceeds_8mib_checkpoint_limit',
+          checkpointSkippedReason,
           diffStat: { additions: res.diffStat.additions, deletions: res.diffStat.deletions },
         });
         return { toolStatus: 'completed', isError: false, diffStat: res.diffStat, modifiedPath: normPath, content };
@@ -440,6 +446,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       let existedBefore = true;
       let beforeContent = lastKnownContentByPath?.get(normPath) ?? '';
       let preReadTruncated = false;
+      let preReadUnavailable = false;
       if (!lastKnownContentByPath?.has(normPath)) {
         const preRead = await workspace.readFile({
           path: rawPath,
@@ -448,8 +455,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           withHashlines: false,
           forCheckpoint: true,
         });
-        existedBefore = preRead.ok;
+        const isNotFound = !preRead.ok && (preRead.notFound === true || /\bENOENT\b/.test(preRead.error ?? ''));
+        existedBefore = !isNotFound;
         preReadTruncated = preRead.ok && preRead.truncated;
+        preReadUnavailable = !preRead.ok && !isNotFound;
         beforeContent = preRead.ok && !preRead.truncated ? preRead.content : '';
       }
 
@@ -500,14 +509,22 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         lastKnownContentByPath?.delete(normPath);
       }
 
-      if (preReadTruncated) {
+      if (preReadUnavailable || preReadTruncated || postTruncated || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS) {
+        const checkpointSkippedReason =
+          preReadTruncated || (postRead.ok && postRead.truncated) || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS
+            ? 'file_exceeds_8mib_checkpoint_limit'
+            : preReadUnavailable
+              ? 'pre_read_unavailable'
+              : 'post_read_unavailable';
         const content = JSON.stringify({
           ok: true,
           path: res.path,
           lineEndingPreserved: res.lineEndingPreserved,
           checkpointId: null,
-          checkpointSkippedReason: 'file_exceeds_8mib_checkpoint_limit',
+          checkpointSkippedReason,
           diffStat: { additions: res.diffStat.additions, deletions: res.diffStat.deletions },
+          ...(res.syntaxWarning ? { syntaxWarning: res.syntaxWarning } : {}),
+          ...(res.lineCountWarning ? { lineCountWarning: res.lineCountWarning } : {}),
         });
         return { toolStatus: 'completed', isError: false, diffStat: res.diffStat, modifiedPath: normPath, content };
       }
@@ -519,7 +536,6 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         existedBefore,
         beforeContent,
         afterContent,
-        ...(postTruncated ? { overrideUnified: res.diffStat } : {}),
         hostHandlers,
       });
       const content = JSON.stringify({
@@ -599,8 +615,9 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         signal,
         onOutputDelta: onShellOutputDelta,
       });
-      // Shell commands can modify workspace files; clear cached pre-read contents so future checkpoints read fresh disk state
+      // Shell commands can modify workspace files; clear cached pre-read contents and read tokens so future writes/checkpoints read fresh disk state
       lastKnownContentByPath?.clear();
+      readTokensByPath.clear();
       const ok = res.ok && res.exitCode === 0 && !res.timedOut;
       const lines = [
         `exitCode=${res.exitCode} durationMs=${res.durationMs}${res.timedOut ? ' timedOut=true' : ''}`,
@@ -617,6 +634,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         ? await codemodeRunner(code, { signal, productionOnly: true })
         : await executeCustomCodemodeScript(code);
       lastKnownContentByPath?.clear();
+      readTokensByPath.clear();
       const modifiedPaths: string[] = [];
       for (const j of cmRes.journal) {
         if (
@@ -664,7 +682,13 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       skillsRegistry: params.skillsRegistry ?? (needsSkills ? new SkillsRegistry() : (undefined as unknown as SkillsRegistryPort)),
       signal,
     });
-    if (extOutcome) return extOutcome;
+    if (extOutcome) {
+      if (extOutcome.invalidateFileCaches) {
+        lastKnownContentByPath?.clear();
+        readTokensByPath.clear();
+      }
+      return extOutcome;
+    }
 
     return { toolStatus: 'failed', isError: true, content: `Unknown tool "${call.name}".` };
   } catch (err) {
