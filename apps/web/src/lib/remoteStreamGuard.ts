@@ -10,27 +10,40 @@ import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformG
 const STREAM_CONNECT_TIMEOUT_MS = 25_000;
 const AUTH_RETRY_WAIT_MS = 45_000;
 
-function waitForAuthChangeOrAbort(signal?: AbortSignal | null): Promise<void> {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const done = () => {
+type AuthWaitWakeReason = 'abort' | 'token-ready' | 'timeout';
+
+function abortErrorFromSignal(signal?: AbortSignal | null): Error {
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : new DOMException('Stream aborted', 'AbortError');
+}
+
+function waitForAuthChangeOrAbort(signal?: AbortSignal | null): Promise<AuthWaitWakeReason> {
+  if (signal?.aborted) return Promise.resolve('abort');
+  return new Promise<AuthWaitWakeReason>((resolve) => {
+    let settled = false;
+    const finish = (reason: AuthWaitWakeReason) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      signal?.removeEventListener('abort', done);
+      signal?.removeEventListener('abort', onAbort);
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('osmat:hub-token-ready', done);
+        window.removeEventListener('osmat:hub-token-ready', onTokenReady);
       }
-      resolve();
+      resolve(reason);
     };
-    const timer = setTimeout(done, AUTH_RETRY_WAIT_MS);
-    signal?.addEventListener('abort', done, { once: true });
+    const onAbort = () => finish('abort');
+    const onTokenReady = () => finish('token-ready');
+    const timer = setTimeout(() => finish('timeout'), AUTH_RETRY_WAIT_MS);
+    signal?.addEventListener('abort', onAbort, { once: true });
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('osmat:hub-token-ready', done, { once: true });
+      window.addEventListener('osmat:hub-token-ready', onTokenReady, { once: true });
     }
   });
 }
 
 function authHeaderSignature(headers?: HeadersInit): string {
-  if (!headers) return '';
+  if (!headers) return '\0';
   const h = new Headers(headers);
   return `${h.get('authorization') ?? ''}\0${h.get('x-osmat-token') ?? ''}`;
 }
@@ -41,14 +54,22 @@ export function createGuardedStreamFetch(baseFetch: typeof fetch = (...args) => 
 
   return async (input, init) => {
     const sig = authHeaderSignature(init?.headers);
-    const hasAuthHeader = sig !== '' && sig !== '\0';
-    if (hasAuthHeader && blockedAuthSig !== null && blockedAuthSig === sig) {
-      await waitForAuthChangeOrAbort(init?.signal);
-      if (init?.signal?.aborted) {
-        throw init.signal.reason instanceof Error ? init.signal.reason : new DOMException('Stream aborted', 'AbortError');
+    if (blockedAuthSig !== null && blockedAuthSig === sig) {
+      const wakeReason = await waitForAuthChangeOrAbort(init?.signal);
+      if (wakeReason === 'token-ready') {
+        blockedAuthSig = null;
+        throw init?.signal?.aborted
+          ? abortErrorFromSignal(init.signal)
+          : new DOMException('Stream auth refreshed', 'AbortError');
       }
-      // Allow a single probe after wake (token-ready event or bounded backoff timeout).
+      if (wakeReason === 'abort' || init?.signal?.aborted) {
+        throw abortErrorFromSignal(init?.signal);
+      }
+      // Allow a single probe after bounded backoff timeout.
       blockedAuthSig = null;
+    }
+    if (init?.signal?.aborted) {
+      throw abortErrorFromSignal(init.signal);
     }
     const elapsed = Date.now() - lastAttemptAt;
     if (lastAttemptAt > 0 && elapsed < 20_000) {
@@ -60,6 +81,9 @@ export function createGuardedStreamFetch(baseFetch: typeof fetch = (...args) => 
           const timer = setTimeout(() => { init?.signal?.removeEventListener('abort', onAbort); resolve(); }, jitterMs);
           init?.signal?.addEventListener('abort', onAbort, { once: true });
         });
+        if (init?.signal?.aborted) {
+          throw abortErrorFromSignal(init.signal);
+        }
       }
     }
     lastAttemptAt = Date.now();
