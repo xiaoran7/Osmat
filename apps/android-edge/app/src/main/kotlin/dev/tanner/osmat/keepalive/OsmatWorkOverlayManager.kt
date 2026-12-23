@@ -157,6 +157,13 @@ object OsmatWorkOverlayManager {
         overlayPermissionGranted &&
         !keyguardLocked
 
+    internal fun resolveInitialDockEdge(dock: OsmatWorkOverlayView.Dock = lastDockEdge): OsmatWorkOverlayView.Dock =
+        if (dock == OsmatWorkOverlayView.Dock.LEFT) {
+            OsmatWorkOverlayView.Dock.LEFT
+        } else {
+            OsmatWorkOverlayView.Dock.RIGHT
+        }
+
     private fun openSessionWindow() {
         val owner = activity.get() ?: return
         val keyguardLocked = owner.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
@@ -170,11 +177,7 @@ object OsmatWorkOverlayManager {
             )
         ) return
         val browser = owner.floatingBrowser() ?: return
-        val initialDock = if (lastDockEdge == OsmatWorkOverlayView.Dock.LEFT) {
-            OsmatWorkOverlayView.Dock.LEFT
-        } else {
-            OsmatWorkOverlayView.Dock.RIGHT
-        }
+        val initialDock = resolveInitialDockEdge()
         val window = FloatingSessionWindow(
             owner = owner,
             browser = browser,

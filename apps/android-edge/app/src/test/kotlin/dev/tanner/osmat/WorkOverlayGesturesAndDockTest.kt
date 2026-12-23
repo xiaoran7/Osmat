@@ -303,4 +303,41 @@ class WorkOverlayGesturesAndDockTest {
         assertEquals(820, OsmatWorkOverlayView.clampHandleTop(1800, 180, safeTop = 80, safeBottom = 1000))
         assertEquals(80, OsmatWorkOverlayView.clampHandleTop(10, 180, safeTop = 80, safeBottom = 1000))
     }
+
+    @Test
+    fun `file chooser hidden blocks reopening overlay while preserving dock edge normalization`() {
+        OsmatWorkOverlayManager.setFileChooserHidden(false)
+        assertFalse(OsmatWorkOverlayManager.isOverlayHiddenNow())
+
+        // While system file chooser is active, onStop must not reopen the session window.
+        OsmatWorkOverlayManager.setFileChooserHidden(true)
+        assertTrue(OsmatWorkOverlayManager.isOverlayHiddenNow())
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "ah:pc::s1",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+                fileChooserHidden = OsmatWorkOverlayManager.isOverlayHiddenNow(),
+            ),
+        )
+
+        // After picker settles/cancels, reopening is allowed again and remembered edge normalizes cleanly.
+        OsmatWorkOverlayManager.setFileChooserHidden(false)
+        assertFalse(OsmatWorkOverlayManager.isOverlayHiddenNow())
+        assertTrue(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "ah:pc::s1",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+                fileChooserHidden = OsmatWorkOverlayManager.isOverlayHiddenNow(),
+            ),
+        )
+        assertEquals(Dock.LEFT, OsmatWorkOverlayManager.resolveInitialDockEdge(Dock.LEFT))
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayManager.resolveInitialDockEdge(Dock.RIGHT))
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayManager.resolveInitialDockEdge(Dock.NONE))
+    }
 }
