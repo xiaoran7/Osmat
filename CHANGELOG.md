@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 侧栏切换性能：`agentHubPreload.ts` 新增单调 `promptTitleVersion` 订阅修订号（仅在新发现/变更 `promptTitle` 或清缓存时递增），`useAgentHubStore.ts` 通过 `usePromptTitleVersion()`（`useSyncExternalStore`）替代 `activePromptTitle` 依赖，消除已缓存远端会话 `A -> B -> A` 切换时的全量 `hydratedSessions` 重建与侧栏行全量重渲染。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

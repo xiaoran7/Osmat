@@ -42,6 +42,22 @@ const INTENT_PRELOAD_FRESH_MS = 15_000;
 const sessionEventCache = new Map<string, CachedRemoteSessionEntry & { estBytes?: number }>();
 let totalCacheBytes = 0;
 let cacheEpoch = 0;
+let promptTitleVersion = 0;
+const promptTitleListeners = new Set<() => void>();
+
+function bumpPromptTitleVersion(): void {
+  promptTitleVersion += 1;
+  for (const listener of promptTitleListeners) listener();
+}
+
+export function getPromptTitleVersion(): number {
+  return promptTitleVersion;
+}
+
+export function subscribePromptTitleVersion(listener: () => void): () => void {
+  promptTitleListeners.add(listener);
+  return () => { promptTitleListeners.delete(listener); };
+}
 
 function estimateItemBytes(item: unknown): number {
   if (!item || typeof item !== 'object') return 0;
@@ -146,7 +162,8 @@ export function setCachedRemoteSessionEvents(
         : prev?.cursorMeta.replayEpoch,
   };
   const nextCommands = options?.commands ?? prev?.commands ?? [];
-  let promptTitle = prev?.promptTitle;
+  const prevPromptTitle = prev?.promptTitle;
+  let promptTitle = prevPromptTitle;
   if (!promptTitle) {
     const launch = nextCommands.find(record => record.command.command?.action === 'connect' &&
       record.command.command.initial_prompt && record.receipt?.status === 'accepted')?.command.command;
@@ -179,6 +196,7 @@ export function setCachedRemoteSessionEvents(
     sessionEventCache.delete(oldest[0]);
     totalCacheBytes = Math.max(0, totalCacheBytes - (oldest[1].estBytes ?? 0));
   }
+  if (promptTitle !== prevPromptTitle) bumpPromptTitleVersion();
 }
 
 export function clearCachedRemoteSessionEvents(): void {
@@ -186,6 +204,7 @@ export function clearCachedRemoteSessionEvents(): void {
   sessionEventCache.clear();
   totalCacheBytes = 0;
   clearPromptImages();
+  bumpPromptTitleVersion();
 }
 
 function recentSessions(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
