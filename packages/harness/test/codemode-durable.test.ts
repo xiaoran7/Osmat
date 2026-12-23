@@ -199,6 +199,67 @@ describe('@osmat/harness — Custom Codemode Sandbox, Crash Replay & Security Gu
     const hung = await executeCustomCodemodeScript('await new Promise(() => {});', { timeoutMs: 35 });
     expect(hung.ok).toBe(false);
     expect(hung.errorHint).toContain('TimeoutError');
+
+    const assertHostConstructorsRestored = (): void => {
+      const regularFn = () => {};
+      const asyncFn = async () => {};
+      const genFn = function* () {};
+      const asyncGenFn = async function* () {};
+      expect(regularFn.constructor).toBe(Function);
+      expect(typeof asyncFn.constructor).toBe('function');
+      expect(asyncFn.constructor.name).toBe('AsyncFunction');
+      expect(typeof genFn.constructor).toBe('function');
+      expect(genFn.constructor.name).toBe('GeneratorFunction');
+      expect(typeof asyncGenFn.constructor).toBe('function');
+      expect(asyncGenFn.constructor.name).toBe('AsyncGeneratorFunction');
+    };
+    assertHostConstructorsRestored();
+
+    const hungReplay = await executeCustomCodemodeScript('await new Promise(() => {});', {
+      timeoutMs: 30,
+      simulateCrashReplay: true,
+    });
+    expect(hungReplay.ok).toBe(false);
+    expect(hungReplay.errorHint).toContain('TimeoutError');
+    assertHostConstructorsRestored();
+
+    // Concurrent overlapping runs: when one times out, prototypes stay locked until the active run completes.
+    const slowEscapeAttempt = [
+      "await new Promise((resolve) => AbortSignal.timeout(90).addEventListener('abort', resolve, { once: true }));",
+      "const k = 'con' + 'structor';",
+      "return (() => {})[k]('return 1')();",
+    ].join('\n');
+    const [timedOutConcurrent, activeConcurrent] = await Promise.all([
+      executeCustomCodemodeScript('await new Promise(() => {});', { timeoutMs: 25 }),
+      executeCustomCodemodeScript(slowEscapeAttempt, { timeoutMs: 400 }),
+    ]);
+    expect(timedOutConcurrent.ok).toBe(false);
+    expect(timedOutConcurrent.errorHint).toContain('TimeoutError');
+    expect(activeConcurrent.ok).toBe(false);
+    expect(activeConcurrent.errorHint).toContain('SecurityError');
+    assertHostConstructorsRestored();
+
+    // Late-settling timed-out runner must not double-decrement lock depth while a subsequent run is active.
+    const lateSettlingScript = [
+      "await new Promise((resolve) => AbortSignal.timeout(80).addEventListener('abort', resolve, { once: true }));",
+      "return 'late';",
+    ].join('\n');
+    const lateTimedOut = await executeCustomCodemodeScript(lateSettlingScript, { timeoutMs: 20 });
+    expect(lateTimedOut.ok).toBe(false);
+    expect(lateTimedOut.errorHint).toContain('TimeoutError');
+    assertHostConstructorsRestored();
+
+    const activeDuringLateSettle = await executeCustomCodemodeScript(
+      [
+        "await new Promise((resolve) => AbortSignal.timeout(120).addEventListener('abort', resolve, { once: true }));",
+        "const k = 'con' + 'structor';",
+        "return (async () => {})[k]('return 1')();",
+      ].join('\n'),
+      { timeoutMs: 500 },
+    );
+    expect(activeDuringLateSettle.ok).toBe(false);
+    expect(activeDuringLateSettle.errorHint).toContain('SecurityError');
+    assertHostConstructorsRestored();
   });
 
   it('rejects static, macrotask, unicode-escape, and computed-constructor RCE escapes and shadows ambient globals', async () => {

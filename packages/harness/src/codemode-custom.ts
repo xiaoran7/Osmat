@@ -348,20 +348,37 @@ export async function executeCustomCodemodeScript(
     };
   }
 
-  const invokeLockedRunner = async (
+  const runLockedWithTimeout = async (
     proxy: Record<string, (args?: Record<string, unknown>) => Promise<unknown>>,
-    con: Record<string, (...args: unknown[]) => void>
+    con: Record<string, (...args: unknown[]) => void>,
+    onTimeout: () => void
   ): Promise<unknown> => {
     enterSandboxIntrinsicLock();
-    try {
-      const rawOut = await runner.call(undefined, proxy, con, parseSpecWeightGrams, ...UNDEFINED_SHADOW_ARGS);
-      // Force eager serialization inside the lock so user-crafted thenables/getters cannot execute after lock exit.
-      if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function')) {
-        return JSON.parse(JSON.stringify(rawOut)) as unknown;
-      }
-      return rawOut;
-    } finally {
+    let lockReleased = false;
+    const releaseLock = (): void => {
+      if (lockReleased) return;
+      lockReleased = true;
       exitSandboxIntrinsicLock();
+    };
+    try {
+      return await runWithTimeout(
+        async () => {
+          try {
+            const rawOut = await runner.call(undefined, proxy, con, parseSpecWeightGrams, ...UNDEFINED_SHADOW_ARGS);
+            // Force eager serialization inside the lock so user-crafted thenables/getters cannot execute after lock exit.
+            if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function')) {
+              return JSON.parse(JSON.stringify(rawOut)) as unknown;
+            }
+            return rawOut;
+          } finally {
+            releaseLock();
+          }
+        },
+        timeoutMs,
+        onTimeout
+      );
+    } finally {
+      releaseLock();
     }
   };
 
@@ -387,11 +404,7 @@ export async function executeCustomCodemodeScript(
     });
     const silentConsole = createBoundedConsole([], true);
     try {
-      await runWithTimeout(
-        () => invokeLockedRunner(dryProxy, silentConsole),
-        timeoutMs,
-        () => { dryDisposed = true; }
-      );
+      await runLockedWithTimeout(dryProxy, silentConsole, () => { dryDisposed = true; });
     } catch {
       // Dry pass may fail on intentional error scripts; replay whatever completed before checkpoint.
     }
@@ -424,11 +437,7 @@ export async function executeCustomCodemodeScript(
   });
 
   try {
-    const rawValue = await runWithTimeout(
-      () => invokeLockedRunner(toolsProxy, safeConsole),
-      timeoutMs,
-      () => { disposed = true; }
-    );
+    const rawValue = await runLockedWithTimeout(toolsProxy, safeConsole, () => { disposed = true; });
     if (fatalSandboxError) throw fatalSandboxError;
 
     const elapsedWall = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
