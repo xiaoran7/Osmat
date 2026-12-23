@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `apps/web/src/state/agentHubPreload.ts` 中 `createRemotePreloader().accept()` 的 SSE 信封预过滤：改为解析嵌套 `parsed.payload`（兼容 `event`/`receipt`）并按 `runner_id + hub_session_id` 复合键匹配，避免活跃会话或其他 Runner 突发帧反复触发全量后台目标 `parseDirectSseBatch` 重复解析。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
