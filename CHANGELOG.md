@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Web 远端在线态、hostGeneration 与等待态收敛守卫
+
+- 修复 Web 端四类远端状态收敛缺口：`mergeDiscovery`/`mergeSlimRunnersWithoutFlash` 改为要求 `online` 才保留同代发现与待办，离线时清空 `hasFullDiscovery`、待办与候选活跃标记；`hydrateRunnerHello`/`mergeHelloRunners` 按 `hostGeneration` 围栏拦截迟到旧代次 `/hello` 响应；`reconcileSessionSnapshot` 在入站快照缺少 `providerSessionId` 时同样执行 `bindingStateAtMs > snapshotStartedAt` 围栏；`retainMissingSessions`/`sanitizeColdCachedSessions` 与 `deriveAgentHubSessionStatus` 同步清理离线及冷缓存的 `awaiting_*`/`waiting_*` 等待态徽章。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
