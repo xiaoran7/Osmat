@@ -38,6 +38,7 @@ import { OsmatDiskPersistence, type PersistedHubSnapshot } from './persistence.j
 import { migrateLegacyRunnerConfig, resolveDefaultOsmatHomeDir, syncRunnerGatewayHint, type LegacyRunnerMigrationResult, type OsmatHomeLayout } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { ProductStore, type ActiveRunController, type ProductSettings, type ProductStoreOptions } from './product-store.js';
+import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
@@ -496,9 +497,10 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
         return;
       }
 
-      if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl })) return;
+      const invalidatePromptCache = () => { productStore.promptCache.invalidateAll(); invalidatePreviewPromptCache(productStore.promptCache); };
+      if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
-      if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl })) return;
+      if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
       if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
       if (await handleOsmatProductRoute(req, res, reqUrl, store, productOptions)) return;
       if (await handleOsmatM4Route(req, res, reqUrl, store, { workspaceRoot: workspace.rootDir })) return;

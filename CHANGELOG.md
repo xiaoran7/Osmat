@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 设置页技能与工具预览同步：新增 `productSkillsApi.ts` 按工作区实时加载 `/v1/skills?workspacePath=...` 并在技能列表/详情页展示作用域徽章（项目/全局/内置）与项目级只读保护；`POST /v1/prompt/compile` 统一复用 `composeExtraToolRuntimes` 与 `/v1/runs/stream` 去重一致，Magpie/Dovet 插件配置变更即时失效服务端 `promptCache` 并刷新前端工具预览；修复 `skill_manage` 创建技能丢弃 `autoLoad`/`enabled`/`requiresTools` 的问题；技能表单改用 `ModernSwitch`、接入 `registerOverlayBackHandler` 逐层返回，并在删除失败时保留当前详情视图。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

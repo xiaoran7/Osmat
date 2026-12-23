@@ -285,7 +285,7 @@ export interface OsmatProductStore {
     autoLoad?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
-  deleteSkill: (id: string) => Promise<void>;
+  deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Built-in Terminal, Shizuku, Termux & Media
   terminalEngine: TerminalEngineKind;

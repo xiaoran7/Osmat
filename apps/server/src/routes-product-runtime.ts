@@ -253,12 +253,12 @@ export async function handleProductRuntimeRoute(
     const effectiveActiveLeafId = Object.prototype.hasOwnProperty.call(body, 'activeLeafId')
       ? (body.activeLeafId === null ? null : typeof body.activeLeafId === 'string' && body.activeLeafId.trim() ? body.activeLeafId.trim() : undefined)
       : existingSession?.activeLeafId;
-    const extraTools = sessionToolRuntimes(options, resolvedWsRoot, sessionId ?? '').flatMap(runtime => runtime?.tools ?? []);
     const magpie = options.magpiePluginStore;
     const config = magpie?.getRawConfig();
-    if (config?.enabled && config.enabledMcpServers.length && magpie?.resolveEffectiveConnection().baseUrl) {
-      extraTools.unshift(magpieToolSchema(config.enabledMcpServers));
-    }
+    const magpieRuntime = config?.enabled && config.enabledMcpServers.length && magpie?.resolveEffectiveConnection().baseUrl
+      ? { runtimeId: 'magpie_mcp', tools: [magpieToolSchema(config.enabledMcpServers)], execute: async () => null }
+      : null;
+    const extraTools = composeExtraToolRuntimes([magpieRuntime, ...sessionToolRuntimes(options, resolvedWsRoot, sessionId ?? '')]).extraTools ?? [];
     const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
       decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
       subagentDepth: 0, readonlySubagent: false,
