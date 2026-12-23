@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubRunnerSidecarManager` 关闭与启动竞态导致孤儿 `osmat-runner` 子进程泄漏（新增 `shuttingDown`/`lifecycleGen` 取消守卫并在 `shutdown()`/`stop()` 中等待 `startInFlight` 收尾，`shuttingDown` 后拒绝新启动返回 `503 RUNNER_SHUTTING_DOWN`）；`stop()` 改为强制实时探测 `getStatus(true)` 避免 3 秒缓存误报 `409 EXTERNAL_RUNNER_PROTECTED`；`createOsmatServer().shutdown()` 改为单飞幂等且在 `finally` 中收尾，容错 `ERR_SERVER_NOT_RUNNING`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

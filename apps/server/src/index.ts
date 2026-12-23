@@ -680,24 +680,36 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   });
 
   let stopRemoteControlAnnounce: (() => void) | null = null;
-  const shutdown = async () => {
-    stopRemoteControlAnnounce?.();
-    stopRemoteControlAnnounce = null;
-    productStore.abortAllActiveRuns();
-    removeLocalHubRuntimeFile(options.dataDir);
-    for (const cleanup of [...sseCleanups]) cleanup();
-    server.closeAllConnections?.();
-    if (server.listening) {
-      await new Promise<void>((resolveStop, rejectStop) => {
-        server.close((err) => (err ? rejectStop(err) : resolveStop()));
-      });
-    }
-    productStore.abortAllActiveRuns();
-    const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses()]);
-    await Promise.all([store.flush(), productStore.flush()]);
-    productStore.close();
-    collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
-    for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      stopRemoteControlAnnounce?.();
+      stopRemoteControlAnnounce = null;
+      productStore.abortAllActiveRuns();
+      removeLocalHubRuntimeFile(options.dataDir);
+      for (const cleanup of [...sseCleanups]) cleanup();
+      server.closeAllConnections?.();
+      let closeErr: unknown = null;
+      try {
+        if (server.listening) {
+          await new Promise<void>((resolveStop, rejectStop) => {
+            server.close((err) => (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? rejectStop(err) : resolveStop()));
+          });
+        }
+      } catch (err) {
+        closeErr = err;
+      } finally {
+        productStore.abortAllActiveRuns();
+        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses()]);
+        await Promise.all([store.flush(), productStore.flush()]);
+        productStore.close();
+        collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
+        if (closeErr) throw closeErr;
+        for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
+      }
+    })();
+    return shutdownPromise;
   };
   shutdownHubFn = shutdown;
 
