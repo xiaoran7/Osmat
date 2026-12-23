@@ -75,20 +75,30 @@ pub fn classify_runner_executable(path: &Path) -> &'static str {
     "unknown"
 }
 
-fn decode_http_body(raw: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))?;
-    let is_chunked = headers
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+pub(crate) fn decode_http_body(raw: &[u8]) -> Option<String> {
+    let (headers_bytes, body_bytes) = if let Some(idx) = find_subslice(raw, b"\r\n\r\n") {
+        (&raw[..idx], &raw[idx + 4..])
+    } else {
+        let idx = find_subslice(raw, b"\n\n")?;
+        (&raw[..idx], &raw[idx + 2..])
+    };
+    let headers = String::from_utf8_lossy(headers_bytes);
+    let is_chunked = headers.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("transfer-encoding:") && lower.contains("chunked")
+    });
     if !is_chunked {
-        return Some(body.trim().to_string());
+        return Some(String::from_utf8_lossy(body_bytes).trim().to_string());
     }
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
+    let mut out = Vec::with_capacity(body_bytes.len());
+    let mut rest = body_bytes;
+    while let Some(line_end) = find_subslice(rest, b"\r\n") {
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let after = &rest[line_end + 2..];
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
             break;
@@ -96,10 +106,12 @@ fn decode_http_body(raw: &[u8]) -> Option<String> {
         if chunk_len == 0 || after.len() < chunk_len {
             break;
         }
-        out.push_str(&after[..chunk_len]);
-        rest = after[chunk_len..].strip_prefix("\r\n").unwrap_or(&after[chunk_len..]);
+        out.extend_from_slice(&after[..chunk_len]);
+        rest = after[chunk_len..]
+            .strip_prefix(b"\r\n")
+            .unwrap_or(&after[chunk_len..]);
     }
-    Some(out.trim().to_string())
+    Some(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 pub fn probe_runner_http_api_status(
