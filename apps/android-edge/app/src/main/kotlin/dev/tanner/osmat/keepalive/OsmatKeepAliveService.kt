@@ -38,6 +38,7 @@ class OsmatKeepAliveService : Service() {
     }
 
     private val binder = LocalBinder()
+    @Volatile
     private var loopbackServer: LoopbackControlServer? = null
     private var taskWakeLock: PowerManager.WakeLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -54,6 +55,11 @@ class OsmatKeepAliveService : Service() {
 
     val loopbackBaseUrl: String
         get() = loopbackServer?.baseUrl ?: "http://127.0.0.1:${LoopbackControlServer.DEFAULT_PORT}"
+
+    fun ensureLoopbackServerStarted(): Int =
+        ensureLoopbackServerStarted(loopbackServer) { err ->
+            Log.w(TAG, "Loopback server restart failed", err)
+        }
 
     override fun onCreate() {
         super.onCreate()
@@ -490,6 +496,16 @@ class OsmatKeepAliveService : Service() {
             runCatching {
                 appCtx.getSystemService(NotificationManager::class.java)?.cancel(notifId)
             }
+        }
+
+        internal fun ensureLoopbackServerStarted(
+            server: LoopbackControlServer?,
+            onFailure: (Throwable) -> Unit = {},
+        ): Int {
+            val currentPort = server?.boundPort ?: 0
+            if (currentPort > 0) return currentPort
+            if (server == null) return 0
+            return runCatching { server.start() }.onFailure(onFailure).getOrDefault(0)
         }
 
         internal fun generateLoopbackToken(): String {
