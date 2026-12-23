@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复原生运行流 `productRunStreamProcessor` 在 `approval_resolved` 省略 `approvalId`（或 `toolCallId` 为空）时因 `undefined === undefined` 误清除无关 `pendingApproval` 横幅的问题，并补充行为级回归测试。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

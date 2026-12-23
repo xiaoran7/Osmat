@@ -257,11 +257,15 @@ export function createRunStreamEventProcessor(
         ...(ev.input ? { input: ev.input } : {}),
       });
     } else if (ev.type === 'approval_resolved') {
-      setPendingApproval((prev) =>
-        prev && (prev.id === ev.approvalId || prev.approvalId === ev.approvalId || prev.id === ev.toolCallId)
-          ? null
-          : prev,
-      );
+      const hasApprovalId = typeof ev.approvalId === 'string' && ev.approvalId.length > 0;
+      const hasToolCallId = typeof ev.toolCallId === 'string' && ev.toolCallId.length > 0;
+      if (!hasApprovalId && !hasToolCallId) return;
+      setPendingApproval((prev) => {
+        if (!prev) return prev;
+        const matchesApprovalId = hasApprovalId && (prev.id === ev.approvalId || prev.approvalId === ev.approvalId);
+        const matchesToolCallId = hasToolCallId && prev.id === ev.toolCallId;
+        return matchesApprovalId || matchesToolCallId ? null : prev;
+      });
     } else if (ev.type === 'steer_applied') {
       pushToast('已按你的补充要求调整方向');
     } else if (ev.type === 'dag_update') {
