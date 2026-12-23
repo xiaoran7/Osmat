@@ -8,12 +8,15 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
+import { fetchSessionEventsSince } from '@xiaoran7/agenthub-remote-core';
 import { CrossDeviceBridge } from '../src/cross-device-bridge.js';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
 import {
+  detectBindingHostGenerationMismatch,
   extractFrameHubSessionId,
   isHostGenerationMismatchCode,
   mapLocalFallbackEventFrames,
+  translateLocalEventsResponse,
   translateLocalExecuteResponse,
 } from '../src/local-runner-protocol.js';
 
@@ -97,6 +100,82 @@ describe('local-runner-protocol pure helpers', () => {
 
     const unfiltered = mapLocalFallbackEventFrames(rawEvents, 'runner_local');
     expect(unfiltered.map((f) => f.cursor)).toEqual([11, 12, 13, 14, 15, 16, 17]);
+  });
+
+  it('translates EventsAfter::SnapshotRequired to truncated:true and propagates has_more accurately', () => {
+    const snapReq = translateLocalEventsResponse(
+      { type: 'events', result: { status: 'snapshot_required', snapshot: { cursor: 120, sessions: [] } } },
+      'runner_1',
+      40,
+      200,
+      'hub_1',
+    );
+    expect(snapReq).toEqual({
+      handled: true,
+      status: 200,
+      body: {
+        ok: true,
+        local_direct: true,
+        truncated: true,
+        events: [],
+        cursor: 120,
+        server_cursor: 120,
+        has_more: false,
+      },
+    });
+
+    const snapReqTopCursor = translateLocalEventsResponse(
+      { status: 'snapshot_required', cursor: 88 },
+      'runner_1',
+      40,
+      200,
+    );
+    expect(snapReqTopCursor.body).toMatchObject({ truncated: true, events: [], cursor: 88, server_cursor: 88, has_more: false });
+
+    const saturated = translateLocalEventsResponse(
+      {
+        status: 'events',
+        cursor: 12,
+        events: [
+          { cursor: 11, payload: { type: 'event', event: { kind: 'item/delta', hub_session_id: 'hub_1' } } },
+          { cursor: 12, payload: { type: 'event', event: { kind: 'item/delta', hub_session_id: 'hub_1' } } },
+        ],
+      },
+      'runner_1',
+      10,
+      2,
+      'hub_1',
+    );
+    expect(saturated.body.has_more).toBe(true);
+    expect(saturated.body.truncated).toBeUndefined();
+
+    const explicitMore = translateLocalEventsResponse(
+      { status: 'events', cursor: 11, has_more: true, events: [{ cursor: 11, payload: { type: 'ready' } }] },
+      'runner_1',
+      10,
+      200,
+    );
+    expect(explicitMore.body.has_more).toBe(true);
+
+    const partial = translateLocalEventsResponse(
+      { status: 'events', cursor: 11, events: [{ cursor: 11, payload: { type: 'ready' } }] },
+      'runner_1',
+      10,
+      200,
+    );
+    expect(partial.body.has_more).toBe(false);
+  });
+
+  it('detects host_generation mismatches between cached status and live snapshot bindings', () => {
+    expect(detectBindingHostGenerationMismatch('gen-1', [])).toBeNull();
+    expect(detectBindingHostGenerationMismatch('gen-1', [{ hub_session_id: 'hub_1', host_generation: '  ' }])).toBeNull();
+    expect(detectBindingHostGenerationMismatch('gen-1', [{ hub_session_id: 'hub_1', host_generation: 'gen-1' }])).toBeNull();
+    expect(
+      detectBindingHostGenerationMismatch('gen-1', [
+        { hub_session_id: 'hub_1', host_generation: 'gen-1' },
+        { hub_session_id: 'hub_2', host_generation: 'gen-2' },
+      ]),
+    ).toBe('gen-2');
   });
 });
 
@@ -380,5 +459,163 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
       [53, 'ready'],
       [54, 'host_lost'],
     ]);
+  });
+
+  it('recovers from snapshot_required and drains saturated event pages without stalling or dropping events', async () => {
+    const runnerId = 'runner_events_recovery';
+    const seenAfter: number[] = [];
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/events') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        seenAfter.push(after);
+        res.writeHead(200, JSON_HEADERS);
+        if (after === 50) {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'snapshot_required', snapshot: { cursor: 100, sessions: [] } },
+          }));
+          return;
+        }
+        if (after === 0) {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: {
+              status: 'events',
+              cursor: 2,
+              events: [
+                { cursor: 1, payload: { type: 'event', event: { kind: 'turn/started', hub_session_id: 'hub_1' } } },
+                { cursor: 2, payload: { type: 'event', event: { kind: 'item/delta', hub_session_id: 'hub_1', delta: 'a' } } },
+              ],
+            },
+          }));
+          return;
+        }
+        res.end(JSON.stringify({
+          type: 'events',
+          result: {
+            status: 'events',
+            cursor: 3,
+            events: [
+              { cursor: 3, payload: { type: 'event', event: { kind: 'turn/completed', hub_session_id: 'hub_1' } } },
+            ],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port, deviceId: runnerId, hostGeneration: 'gen-2' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    let accumulated: Array<{ cursor: number; payload: Record<string, unknown> }> = [];
+    const syncRes = await fetchSessionEventsSince({
+      startCursor: 50,
+      pageLimit: 200,
+      getAccumulated: () => accumulated as never,
+      setAccumulated: (next) => { accumulated = next as never; },
+      requestPage: async (pageAfter) => {
+        const res = await client.fetchLocalEventsFallback(runnerId, pageAfter, 2, 'hub_1');
+        return {
+          events: (res.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>) ?? [],
+          truncated: res.body.truncated === true,
+          has_more: res.body.has_more === true,
+        } as never;
+      },
+    });
+
+    expect(syncRes.truncatedReset).toBe(true);
+    expect(syncRes.nextHttpCursor).toBe(3);
+    expect(seenAfter).toEqual([50, 0, 2]);
+    expect(accumulated.map((e) => e.cursor)).toEqual([1, 2, 3]);
+  });
+
+  it('reconciles stale 3-second hostGeneration cache against live /api/snapshot bindings in fetchLocalSnapshotLight', async () => {
+    const runnerId = 'runner_gen_reconcile';
+    let cachedGen = 'gen-1';
+    let sidecarRefreshesToNew = true;
+    let invalidateCount = 0;
+    const forceCalls: boolean[] = [];
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          cursor: 15,
+          sessions: [
+            {
+              hub_session_id: 'hub_codex_1',
+              agent: 'codex',
+              provider_session_id: '01950000-0000-7000-8000-000000000001',
+              host_generation: 'gen-2',
+              execution_state: 'idle',
+              control_connected: false,
+            },
+          ],
+          pending_approvals: [],
+          pending_questions: [],
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        invalidateStatusCache: () => {
+          invalidateCount += 1;
+          if (sidecarRefreshesToNew) cachedGen = 'gen-2';
+        },
+        getStatus: async (force = false) => {
+          forceCalls.push(force);
+          if (force && sidecarRefreshesToNew) cachedGen = 'gen-2';
+          return { running: true, port, deviceId: runnerId, deviceName: 'Dev PC', hostGeneration: cachedGen };
+        },
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const enriched = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-1' } }], sessions: [] },
+      false,
+    );
+    expect(enriched.status).toBe(200);
+    const runner = (enriched.body.runners as Array<Record<string, unknown>>)[0]!;
+    const session = (enriched.body.sessions as Array<Record<string, unknown>>)[0]!;
+    expect(runner.host_generation).toBe('gen-2');
+    expect((runner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect((session.binding as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(invalidateCount).toBe(1);
+    expect(forceCalls).toEqual([false, true]);
+
+    // Fallback when sidecar status refresh still returns the old generation
+    cachedGen = 'gen-1';
+    sidecarRefreshesToNew = false;
+    client.invalidateAccountCaches();
+    const fallbackEnriched = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-1' } }], sessions: [] },
+      false,
+    );
+    const fallbackRunner = (fallbackEnriched.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(fallbackRunner.host_generation).toBe('gen-2');
   });
 });

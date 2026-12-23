@@ -171,6 +171,72 @@ export function extractFrameHubSessionId(payload: Record<string, unknown>): stri
   return '';
 }
 
+export function translateLocalEventsResponse(
+  rawJson: unknown,
+  localId: string,
+  afterCursor: number,
+  clampedLimit: number,
+  hubSessionId?: string,
+): LocalDirectHttpResult {
+  const unwrapped = unwrapDaemonResult(rawJson);
+  if (unwrapped?.status === 'snapshot_required') {
+    const snap = asObj(unwrapped.snapshot);
+    const cursor =
+      typeof snap?.cursor === 'number' && Number.isFinite(snap.cursor)
+        ? snap.cursor
+        : typeof unwrapped.cursor === 'number' && Number.isFinite(unwrapped.cursor)
+          ? unwrapped.cursor
+          : afterCursor;
+    return {
+      handled: true,
+      status: 200,
+      body: {
+        ok: true,
+        local_direct: true,
+        truncated: true,
+        events: [],
+        cursor,
+        server_cursor: cursor,
+        has_more: false,
+      },
+    };
+  }
+  const rawEvents = Array.isArray(unwrapped?.events) ? unwrapped.events : [];
+  const mapped = mapLocalFallbackEventFrames(rawEvents, localId, hubSessionId);
+  const cursor =
+    typeof unwrapped?.cursor === 'number' && Number.isFinite(unwrapped.cursor)
+      ? unwrapped.cursor
+      : afterCursor;
+  const hasMore = unwrapped?.has_more === true || (clampedLimit > 0 && rawEvents.length >= clampedLimit);
+  return {
+    handled: true,
+    status: 200,
+    body: {
+      ok: true,
+      local_direct: true,
+      events: mapped,
+      cursor,
+      server_cursor: cursor,
+      has_more: hasMore,
+    },
+  };
+}
+
+export function detectBindingHostGenerationMismatch(
+  cachedGeneration: string,
+  sessions: ReadonlyArray<Record<string, unknown>>,
+): string | null {
+  const cached = cachedGeneration.trim();
+  for (const session of sessions) {
+    const raw = session.host_generation;
+    if (typeof raw === 'string') {
+      const gen = raw.trim();
+      if (gen && gen !== cached) return gen;
+    }
+  }
+  return null;
+}
+
 export function mapLocalFallbackEventFrames(
   rawEvents: unknown[],
   localId: string,
