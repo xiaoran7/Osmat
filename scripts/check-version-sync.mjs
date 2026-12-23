@@ -30,6 +30,12 @@ if (!match) {
 const major = Number(match[1]);
 const minor = Number(match[2]);
 const patch = Number(match[3]);
+if (minor > 99) {
+  console.error(
+    `[FAIL] Minor version ${minor} exceeds 99 and collides with Android versionCode scheme (major*10000 + minor*100 + patch*10 + abi). Bump major instead.`,
+  );
+  process.exit(1);
+}
 if (patch > 9) {
   console.error(
     `[FAIL] Patch version ${patch} exceeds 9 and collides with Android versionCode scheme (major*10000 + minor*100 + patch*10 + abi). Bump minor instead.`,
@@ -87,6 +93,16 @@ for (const cargoRel of [
   expectMatch(cargoRel, /^version\s*=\s*"([^"]+)"/m, version);
 }
 
+const cargoLock = readText('apps/desktop-win/Cargo.lock').replace(/\r\n/g, '\n');
+for (const crateName of ['osmat-desktop', 'osmat-runner', 'osmat-win-driver']) {
+  const crateMatch = new RegExp(`^\\[\\[package\\]\\]\\nname\\s*=\\s*"${crateName}"\\nversion\\s*=\\s*"([^"]+)"`, 'm').exec(cargoLock);
+  if (!crateMatch) {
+    failures.push(`apps/desktop-win/Cargo.lock (${crateName}): package block not found`);
+  } else {
+    expectEqual(`apps/desktop-win/Cargo.lock (${crateName})`, crateMatch[1], version);
+  }
+}
+
 const gradle = readText('apps/android-edge/app/build.gradle.kts');
 const verNameMatch = /versionName\s*=\s*"([^"]+)"/.exec(gradle);
 expectEqual('build.gradle.kts (versionName)', verNameMatch?.[1] ?? 'missing', version);
@@ -105,6 +121,7 @@ expectMatch(
 );
 
 expectMatch('packages/plugins/src/wire-client.ts', /const OSMAT_WIRE_USER_AGENT\s*=\s*'osmat\/([^']+)'/, version, 'wire-client.ts User-Agent');
+expectMatch('packages/plugins/test/wire-client.test.ts', /'User-Agent':\s*'osmat\/([^']+)'/, version, 'wire-client.test.ts User-Agent');
 expectMatch('packages/plugins/src/agenthub-plugin.ts', /id:\s*'osmat',[\s\S]*?version:\s*'([^']+)'/, version, 'agenthub-plugin.ts ACP version');
 expectMatch('packages/plugins/src/agenthub-plugin.ts', /id:\s*'agenthub-remote-v3',[\s\S]*?version:\s*'([^']+)'/, version, 'agenthub-plugin.ts manifest version');
 expectMatch('packages/plugins/src/magpie-cloud-client.ts', /'User-Agent':\s*'osmat-magpie-plugin\/([^']+)'/, version, 'magpie-cloud-client.ts User-Agent');

@@ -6,9 +6,14 @@ import { describe, expect, it } from 'vitest';
 import {
   AWAY_ENTER_PX,
   AWAY_EXIT_PX,
+  BOTTOM_EPSILON_PX,
   computeAwayFromBottomState,
+  DETAIL_CLICK_SELECTOR,
+  DETAIL_SCROLL_SELECTOR,
   groupVisibleIntoTurns,
+  resolveBottomEpsilon,
   resolveReadingTop,
+  shouldPauseFollowForInnerScroll,
 } from '../src/utils/chatViewportStage';
 import {
   clearScrollPositions, readHistoryStart, readMessageAnchor, readScrollPosition, saveScrollPosition,
@@ -103,5 +108,49 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     expect(computeAwayFromBottomState({ distFromBottom: AWAY_ENTER_PX + 1, wasAway: false })).toBe(true);
     expect(computeAwayFromBottomState({ distFromBottom: AWAY_EXIT_PX + 10, wasAway: true })).toBe(true);
     expect(computeAwayFromBottomState({ distFromBottom: AWAY_EXIT_PX - 1, wasAway: true })).toBe(false);
+  });
+
+  it('computes a zoom-aware bottom epsilon with safe fallbacks for invalid zoom values', () => {
+    expect(BOTTOM_EPSILON_PX).toBe(2);
+    expect(resolveBottomEpsilon()).toBe(2);
+    expect(resolveBottomEpsilon(1)).toBe(2);
+    expect(resolveBottomEpsilon(1.25)).toBe(2);
+    expect(resolveBottomEpsilon(0.75)).toBe(3);
+    expect(resolveBottomEpsilon(0.5)).toBe(4);
+    expect(resolveBottomEpsilon(0)).toBe(BOTTOM_EPSILON_PX);
+    expect(resolveBottomEpsilon(-1)).toBe(BOTTOM_EPSILON_PX);
+    expect(resolveBottomEpsilon(Number.NaN)).toBe(BOTTOM_EPSILON_PX);
+  });
+
+  it('resumes live follow when 125% CSS zoom leaves a 1.2px bottom residual', () => {
+    const epsilon125 = resolveBottomEpsilon(1.25);
+    expect(resolveReadingTop(1488, 1488, 1498.8, 1500, epsilon125)).toBeNull();
+    expect(resolveReadingTop(2490, 2490, 2581.8, 2583, epsilon125)).toBeNull();
+    // A 1px upward scroll from maxTop must still pause follow instead of snapping back.
+    expect(resolveReadingTop(null, 1500, 1499, 1500, epsilon125)).toBe(1499);
+  });
+
+  it('retains saved reading target on clamped partial-history snapshots at 125% zoom', () => {
+    const epsilon125 = resolveBottomEpsilon(1.25);
+    expect(resolveReadingTop(944, 944, 298.8, 300, epsilon125)).toBe(944);
+    expect(resolveReadingTop(944, 300, 298.8, 300, epsilon125)).toBe(298.8);
+  });
+
+  it('pauses follow for vertically overflowing inner blocks even at the bottom edge, while ignoring horizontal-only scrolls', () => {
+    // Vertically overflowing tool/thinking/code block ALWAYS pauses follow (including at the live edge).
+    expect(shouldPauseFollowForInnerScroll({ scrollHeight: 480, clientHeight: 240 })).toBe(true);
+    expect(shouldPauseFollowForInnerScroll({ scrollHeight: 242, clientHeight: 240 })).toBe(true);
+
+    // Pure horizontal scroll with no vertical overflow (<= 1px rounding tolerance) does not pause follow.
+    expect(shouldPauseFollowForInnerScroll({ scrollHeight: 240, clientHeight: 240 })).toBe(false);
+    expect(shouldPauseFollowForInnerScroll({ scrollHeight: 241, clientHeight: 240 })).toBe(false);
+
+    // Disclosure click selectors include summary/aria-expanded, while scroll excludes them.
+    expect(DETAIL_CLICK_SELECTOR).toContain('summary');
+    expect(DETAIL_CLICK_SELECTOR).toContain('button[aria-expanded]');
+    expect(DETAIL_SCROLL_SELECTOR).toContain('.md-code-card');
+    expect(DETAIL_SCROLL_SELECTOR).toContain('.ah-activity-unified');
+    expect(DETAIL_SCROLL_SELECTOR).toContain('.cds-thinking');
+    expect(DETAIL_SCROLL_SELECTOR).not.toContain('summary');
   });
 });

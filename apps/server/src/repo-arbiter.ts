@@ -24,6 +24,7 @@ import {
   doWriteScopesOverlap,
   evaluateWriteScope,
   formatStaleConflictFeedback,
+  normalizeCollabGlob,
   normalizeCollabRelPath,
 } from '@osmat/harness';
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
@@ -302,6 +303,7 @@ function rowToResourceLock(row: Record<string, unknown>): ResourceLockLease {
 export class RepoArbiter {
   readonly dbPath: string;
   private readonly db: SqliteDatabaseLike;
+  private readonly pathLocks = new Map<string, Promise<void>>();
   private closed = false;
 
   constructor(dataDir?: string | null) {
@@ -324,6 +326,28 @@ export class RepoArbiter {
     if (this.closed) return;
     this.closed = true;
     try { this.db.close(); } catch { /* ignore */ }
+  }
+
+  async withRepoPathLock<T>(repoKey: string, relPath: string, fn: () => Promise<T>): Promise<T> {
+    const norm = normalizeCollabRelPath(relPath);
+    const pathKey = process.platform === 'win32' ? norm.toLowerCase() : norm;
+    const lockKey = `${repoKey}::${pathKey}`;
+    const prior = this.pathLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolveLock) => {
+      release = resolveLock;
+    });
+    const tail = prior.then(() => gate);
+    this.pathLocks.set(lockKey, tail);
+    await prior;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.pathLocks.get(lockKey) === tail) {
+        this.pathLocks.delete(lockKey);
+      }
+    }
   }
 
   pruneExpired(nowIso = new Date().toISOString()): void {
@@ -469,6 +493,14 @@ export class RepoArbiter {
   }): ArbiterWriteCheckResult {
     this.pruneExpired();
     const normPath = normalizeCollabRelPath(params.relPath);
+    if (!normPath) {
+      return {
+        allowed: false,
+        code: 'OUT_OF_SCOPE',
+        reason: 'Target relative path is empty or escapes the workspace root.',
+        recoveryInstruction: 'Provide a valid workspace-relative path inside the repository root.',
+      };
+    }
     const lease = this.getLease(params.runId);
     const caseInsensitive = process.platform === 'win32';
 
@@ -515,22 +547,31 @@ export class RepoArbiter {
     }
 
     // Intent-CAS stale-read detection (works across both shared runs and sequential edits on same repo!)
-    if (params.fileExists !== false && params.currentDiskHash) {
+    const effectiveDiskHash = params.fileExists === false ? 'DELETED' : params.currentDiskHash;
+    if (effectiveDiskHash) {
       const recordedHash = params.expectedReadHash ?? this.getReadSnapshot(params.runId, params.repoKey, normPath);
       const siblingChanges = this.listRecentChanges(params.repoKey, normPath, 8).filter(
         (e) => e.authorRunId !== params.runId,
       );
-      const isStaleRead = Boolean(recordedHash && recordedHash !== params.currentDiskHash);
-      const unreadSiblingEdited = !recordedHash && siblingChanges.length > 0;
+      const isStaleRead = Boolean(recordedHash && recordedHash !== effectiveDiskHash);
+      const latestSibling = siblingChanges[0];
+      const activeDeleter = params.fileExists === false && latestSibling?.nextHash === 'DELETED'
+        ? this.getLease(latestSibling.authorRunId)
+        : null;
+      const unreadSiblingEdited = !recordedHash && (
+        params.fileExists === false
+          ? Boolean(activeDeleter && activeDeleter.repoKey === params.repoKey)
+          : siblingChanges.length > 0
+      );
       if (isStaleRead || unreadSiblingEdited) {
-        const feedback = formatStaleConflictFeedback(normPath, siblingChanges, params.currentDiskHash);
+        const feedback = formatStaleConflictFeedback(normPath, siblingChanges, effectiveDiskHash);
         return {
           allowed: false,
           code: 'STALE_READ_CONFLICT',
           reason: feedback,
           recoveryInstruction: feedback,
           conflictingEntries: siblingChanges.slice(0, 3),
-          currentDiskHash: params.currentDiskHash,
+          currentDiskHash: effectiveDiskHash,
         };
       }
     }
@@ -540,6 +581,7 @@ export class RepoArbiter {
 
   recordFileChange(input: RecordChangeInput): FileChangeLedgerEntry {
     const normPath = normalizeCollabRelPath(input.relPath);
+    if (!normPath) throw new Error('Expected a valid workspace-relative path.');
     const lease = this.getLease(input.authorRunId);
     const id = `chg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const createdAt = new Date().toISOString();
@@ -635,7 +677,7 @@ export class RepoArbiter {
   }): WorkspaceDecisionRecord {
     const decisionId = `dec_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const createdAt = new Date().toISOString();
-    const scopeGlobs = (params.scopeGlobs ?? []).map(normalizeCollabRelPath).filter(Boolean);
+    const scopeGlobs = (params.scopeGlobs ?? []).map(normalizeCollabGlob).filter(Boolean);
     const summary = params.summary.trim().slice(0, 320);
     const doNotRevert = params.doNotRevert !== false;
     this.db.prepare(`

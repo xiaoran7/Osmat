@@ -32,8 +32,26 @@ import {
   formatCompactTokens,
   formatThroughputFloor,
   formatUsd,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
 } from '../src/lib/agenthubRemoteClient';
+import { mergeSlimRunnersWithoutFlash } from '../src/state/agentHubDiff';
 import {
+  applyGlobalStreamFrameToInterventions,
+  extractInitialGlobalInterventions,
+  interventionKey,
+  mergeGlobalPendingApprovals,
+  mergeGlobalPendingQuestions,
+  questionKey,
+  reconcileSnapshotInterventions,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+} from '../src/state/agentHubFsm';
+import { fetchWorkspaceGitDiff } from '../src/lib/workspaceGitDiffClient';
+import { parseAllUnifiedDiffs } from '../src/lib/universalDiffParser';
+import {
+  fetchProductBootstrap,
+  fetchProductWorkspaceFiles,
   resetAndroidLoopbackTokenCacheForTest,
   withAndroidLoopbackAuth,
 } from '../src/state/productApiClient';
@@ -186,7 +204,7 @@ describe('@osmat/web code-review regressions', () => {
   });
 
   it('blocks file:///, protocol-relative //host, and /\\host links while preventing nested <a> tags', () => {
-    expect(isSafeHref('file:///C:/Users/demo/.ssh/id_rsa')).toBe(false);
+    expect(isSafeHref('file:///C:/Users/tanner/.ssh/id_rsa')).toBe(false);
     expect(isSafeHref('FILE:///etc/passwd')).toBe(false);
     expect(isSafeHref('javascript:alert(1)')).toBe(false);
     expect(isSafeHref('data:text/html,<script>alert(1)</script>')).toBe(false);
@@ -215,6 +233,21 @@ describe('@osmat/web code-review regressions', () => {
     expect(isValidExternalMediaUrl('javascript:alert(1)')).toBe(false);
     expect(isValidExternalMediaUrl('file:///C:/bg.png')).toBe(false);
     expect(isValidExternalMediaUrl('//evil.example.com/bg.png')).toBe(false);
+  });
+
+  it('keeps the file action in bold Codex report links without exposing a browser file URL', () => {
+    const render = (text: string) => renderToStaticMarkup(createElement('div', null, renderInlineMarkdown(text, '', 'report')));
+    const html = render('**[打开 GitHub 仓库安全审计报告](<D:/报告 (草稿)/GitHub-20261222.html>)**');
+    expect(html).toContain('<strong><span class="md-file">');
+    expect(html).toContain('title="D:\\报告 (草稿)\\GitHub-20261222.html"');
+    expect(html).toContain('打开 GitHub 仓库安全审计报告');
+    expect(html).not.toContain('href=');
+    expect(render('[源文件](/C:/My%20App/code.ts:12:3)')).toContain('title="C:\\My App\\code.ts"');
+    expect(render('[笔记](C:\\work\\notes.md#L3)')).toContain('title="C:\\work\\notes.md"');
+    expect(render('[web](<https://example.org>)')).toContain('href="https://example.org"');
+    for (const target of ['file:///C:/x.html', 'C:/x%00.pdf', 'C:/../x.txt', 'D:/a:stream.txt', '//host/doc.html']) {
+      expect(render('[x](' + target + ')')).toBe('<div><span>x</span></div>');
+    }
   });
 
   it('renders incomplete spans containing repeated Windows paths as plain text', () => {
@@ -684,5 +717,82 @@ describe('@osmat/web code-review regressions', () => {
     const fullHtml = renderToStaticMarkup(createElement(MarkdownView, { content: multilineMathDoc }));
     expect(fullHtml).toContain('md-math-block');
     expect(fullHtml).toContain('After math paragraph stays intact.');
+  });
+
+  it('isolates concurrent sessions sharing bare approval/question IDs, preserves slim runner queues, and filters stale questions', () => {
+    let approvals: Record<string, GlobalRemoteApproval> = {};
+    let questions: Record<string, GlobalRemoteQuestion> = {};
+    const apply = (frame: { runner_id: string; payload: Record<string, unknown> }) =>
+      applyGlobalStreamFrameToInterventions(frame, (u) => { approvals = u(approvals); }, (u) => { questions = u(questions); }, () => {});
+
+    for (const [hub, turn] of [['hub-A', 'tA'], ['hub-B', 'tB']] as const) {
+      apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'approval_requested', binding: { hub_session_id: hub, runner_id: 'r1' }, approval: { approval_id: 'same-id', hub_session_id: hub, host_generation: 'g1', turn_id: turn } } } });
+      apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'question_requested', binding: { hub_session_id: hub, runner_id: 'r1' }, question: { question_id: 'same-q', hub_session_id: hub, host_generation: 'g1', turn_id: turn, prompt: `${hub}?` } } } });
+    }
+    expect(mergeGlobalPendingApprovals(approvals, { runnerId: 'r1', hubSessionId: 'hub-A' }, [], new Map())).toHaveLength(2);
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-A' }, [], new Map())).toHaveLength(2);
+
+    apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'approval_resolved', approval_id: 'same-id', binding: { hub_session_id: 'hub-A', runner_id: 'r1' } } } });
+    apply({ runner_id: 'r1', payload: { type: 'event', event: { kind: 'question_resolved', question_id: 'same-q', binding: { hub_session_id: 'hub-A', runner_id: 'r1' } } } });
+    expect(Object.keys(approvals)).toEqual([interventionKey('r1', 'hub-B', 'same-id')]);
+    expect(Object.keys(questions)).toEqual([questionKey('r1', { hubSessionId: 'hub-B', questionId: 'same-q' })]);
+
+    const prevRunner: RemoteRunnerInfo = {
+      id: 'r1', online: true, hostGeneration: 'g1', workspaces: ['/ws'], workspaceLabels: {}, remoteFsSupported: true, candidates: [], hasFullDiscovery: true,
+      pendingApprovals: [{ approvalId: 'same-id', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB' }],
+      pendingQuestions: [{ questionId: 'same-q', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB', prompt: 'B?', options: [], multiSelect: false }],
+    };
+    const slimSameGen: RemoteRunnerInfo = { id: 'r1', online: true, hostGeneration: 'g1', workspaces: [], workspaceLabels: {}, remoteFsSupported: true, candidates: [], hasFullDiscovery: false, pendingApprovals: [], pendingQuestions: [] };
+    const mergedSlim = mergeSlimRunnersWithoutFlash([prevRunner], [slimSameGen]);
+    expect(mergedSlim[0]?.pendingApprovals).toHaveLength(1);
+    expect(mergedSlim[0]?.pendingQuestions).toHaveLength(1);
+    expect(Object.keys(extractInitialGlobalInterventions(mergedSlim).approvals)).toEqual([interventionKey('r1', 'hub-B', 'same-id')]);
+
+    const sseOnly = { [interventionKey('r1', 'hub-C', 'sse-1')]: { runnerId: 'r1', approvalId: 'sse-1', hubSessionId: 'hub-C', hostGeneration: 'g1', turnId: 'tC' } };
+    const extract = (r: RemoteRunnerInfo): Array<[string, GlobalRemoteApproval]> =>
+      (r.pendingApprovals ?? []).map((a) => [interventionKey(r.id, a.hubSessionId, a.approvalId), { ...a, runnerId: r.id }]);
+    const afterSlim = reconcileSnapshotInterventions(sseOnly, [{ ...prevRunner, pendingApprovals: [] }], [slimSameGen], [{ ...slimSameGen, pendingApprovals: [] }], { snapshotStale: false, gatewayPartial: false }, extract);
+    expect(Object.keys(afterSlim)).toEqual([interventionKey('r1', 'hub-C', 'sse-1')]);
+
+    const slimNewGen: RemoteRunnerInfo = { ...slimSameGen, hostGeneration: 'g2' };
+    const mergedNewGen = mergeSlimRunnersWithoutFlash([prevRunner], [slimNewGen]);
+    expect(mergedNewGen[0]?.pendingApprovals).toBeUndefined();
+    expect(Object.keys(reconcileSnapshotInterventions(sseOnly, [prevRunner], [slimNewGen], mergedNewGen, { snapshotStale: false, gatewayPartial: false }, extract))).toEqual([]);
+
+    const qB = Object.values(questions)[0]!;
+    const liveSess = { runnerId: 'r1', hubSessionId: 'hub-B', executionState: 'awaiting_input', currentTurnId: 'tB', hostGeneration: 'g1' } as RemoteSessionInfo;
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [liveSess])).toHaveLength(1);
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, executionState: 'idle' }])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, executionState: 'completed' }])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, currentTurnId: 'tC', executionState: 'running' }])).toHaveLength(0);
+    expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, hostGeneration: 'g2' }])).toHaveLength(0);
+  });
+
+  it('hardens Git diff client errors/aborts, parses tracked binary patches, and propagates workspace truncation', async () => {
+    const parsedBin = parseAllUnifiedDiffs('--- a/assets/logo.png\n+++ b/assets/logo.png\n@@ -0,0 +0,0 @@\n(binary file)', 'assets/logo.png');
+    expect(parsedBin[0]?.lines.some((l) => l.text.includes('(binary file)'))).toBe(true);
+
+    const ctrl = new AbortController();
+    vi.stubGlobal('fetch', vi.fn(async (_u: string, init?: RequestInit) => {
+      if (init?.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      return { ok: false, status: 500, json: async () => ({ error: 'git_exec_failed' }) };
+    }));
+    expect(await fetchWorkspaceGitDiff('/tmp/ws-a', ctrl.signal, true)).toEqual({ ok: false, error: 'git_exec_failed' });
+    ctrl.abort();
+    expect(await fetchWorkspaceGitDiff('/tmp/ws-a', ctrl.signal, true)).toMatchObject({ ok: false, aborted: true });
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ECONNREFUSED'); }));
+    expect(await fetchWorkspaceGitDiff('/tmp/ws-b', new AbortController().signal, true)).toEqual({ ok: false, error: 'ECONNREFUSED' });
+
+    const headers = new Headers({ 'content-type': 'application/json' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+      ok: true, status: 200, headers,
+      json: async () => (url.includes('/v1/workspaces/files')
+        ? { ok: true, truncated: true, files: [{ path: 'a.txt', name: 'a.txt', isDir: false, sizeBytes: 12, updatedAt: '2026-12-22T00:00:00Z' }] }
+        : { ok: true, serverVersion: '2.10.7', sessions: [], checkpoints: [], workspaces: [] }),
+    })));
+    await fetchProductBootstrap();
+    let truncated = false;
+    expect(await fetchProductWorkspaceFiles('/tmp/large-ws', undefined, false, (t) => { truncated = t; })).toHaveLength(1);
+    expect(truncated).toBe(true);
   });
 });

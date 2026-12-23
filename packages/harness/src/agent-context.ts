@@ -1,8 +1,15 @@
 import type {
-  CompactionPayload, ContextEditPayload, SessionTreeEntry, TodoChecklistItem, WireConversationMessage,
-  WireProtocol, WireTokenUsage, WireToolSchema,
+  CompactionPayload, ContextEditPayload, RunStreamSseEvent, SessionTreeEntry, TodoChecklistItem,
+  WireConversationMessage, WireProtocol, WireTokenUsage, WireToolSchema,
 } from '@osmat/protocol';
-import { buildStructuredCompactionSummary, estimateTranscriptTokens, findFirstKeptEntryId, messagesFromProjection } from './agent-loop-helpers.js';
+import {
+  buildStructuredCompactionSummary,
+  estimateTranscriptTokens,
+  findFirstKeptEntryId,
+  isCountedUserTurnEntry,
+  isManualCompactMetaEntry,
+  messagesFromProjection,
+} from './agent-loop-helpers.js';
 import { estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
 
 export interface CheckpointRequest {
@@ -29,39 +36,130 @@ export function recallSession(entries: SessionTreeEntry[], leaf: string | null, 
   return matches;
 }
 
+export function hasUsageMetrics(usage: WireTokenUsage): boolean {
+  return usage.reported !== false && (
+    usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.totalInputTokens ?? 0) > 0 ||
+    (usage.cacheInputTokens ?? 0) > 0 || usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0
+  );
+}
+
 export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
+  const prevInputTokens = total.inputTokens;
   total.inputTokens += turn.inputTokens;
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  if (turn.cacheInputTokens !== undefined) total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
+  if (turn.totalInputTokens !== undefined) {
+    total.totalInputTokens = (total.totalInputTokens ?? Math.max(0, prevInputTokens)) + turn.totalInputTokens;
+  } else if (total.totalInputTokens !== undefined) {
+    total.totalInputTokens += turn.inputTokens;
+  }
+  if (turn.cacheInputTokens !== undefined) {
+    total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
+  }
+  if (turn.reported === true) {
+    total.reported = true;
+  } else if (turn.reported === false && total.reported === undefined) {
+    total.reported = false;
+  }
 }
 
 export function contextMeter(system: string[], tools: WireToolSchema[], messages: WireConversationMessage[],
   window: number, usage: WireTokenUsage, protocol: WireProtocol) {
   const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + Math.ceil(JSON.stringify(tools).length / 4);
-  return { estimatedTokens, window, ...(usage.cacheInputTokens
-    ? { cacheReadTokens: usage.cacheReadTokens, cacheInputTokens: usage.cacheInputTokens } : {}) };
+  return {
+    estimatedTokens,
+    window,
+    ...(usage.cacheInputTokens
+      ? {
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheInputTokens: usage.cacheInputTokens,
+          ...(usage.cacheWriteTokens > 0 ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+        }
+      : {}),
+    ...(usage.reported !== undefined ? { usageReported: usage.reported } : {}),
+  };
 }
 
-// Rebuild from original results so a later page replaces the previous cursor, even across repeated folds.
+const UNRESOLVED_COMMAND_STATUSES = new Set(['queued', 'indeterminate', 'pending']);
+
+function isUnresolvedCommandStatus(status?: string): boolean {
+  return !status || UNRESOLVED_COMMAND_STATUSES.has(status.toLowerCase());
+}
+
+interface PcSessionState {
+  runnerId: string;
+  hubSessionId: string;
+  cursor: number;
+  commandId?: string;
+  status?: string;
+  state?: string;
+  code?: string;
+}
+
+// Rebuild chronologically per (runnerId, hubSessionId) with monotonic max(cursor) and unresolved commandId retention.
 function pcSessionNotes(branch: SessionTreeEntry[]) {
-  const notes: string[] = [];
-  const sessions = new Set<string>();
-  for (let i = branch.length - 1; i >= 0 && sessions.size < 3; i--) {
-    const entry = branch[i]!;
+  const sessions = new Map<string, PcSessionState>();
+  for (const entry of branch) {
     if (entry.kind !== 'tool_result' || entry.toolName !== 'pc_control' || !entry.content) continue;
-    let data;
+    let data: Record<string, unknown> | undefined;
     try { data = JSON.parse(entry.content)?.data; } catch { continue; }
-    if (!data?.runnerId || !data.hubSessionId || !Number.isSafeInteger(data.cursor)) continue;
-    const { runnerId, hubSessionId, cursor, status, state, code } = data;
+    const runnerId = typeof data?.runnerId === 'string' ? data.runnerId.trim() : '';
+    const hubSessionId = typeof data?.hubSessionId === 'string' ? data.hubSessionId.trim() : '';
+    if (
+      !runnerId ||
+      !hubSessionId ||
+      typeof data?.cursor !== 'number' || !Number.isSafeInteger(data.cursor) || data.cursor < 0
+    ) continue;
     const key = JSON.stringify([runnerId, hubSessionId]);
-    if (sessions.has(key)) continue;
-    sessions.add(key);
-    const commandId = data.local ? undefined : data.commandId;
-    notes.push(`pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`);
+    const prev = sessions.get(key);
+    const cursor = prev ? Math.max(prev.cursor, data.cursor) : data.cursor;
+    const isLocal = data.local === true;
+    const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
+    const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
+    const incomingState = typeof data.state === 'string' && data.state.trim() ? data.state.trim() : undefined;
+    const incomingCode = typeof data.code === 'string' && data.code.trim() ? data.code.trim() : undefined;
+
+    let commandId: string | undefined;
+    let status: string | undefined;
+    let code: string | undefined;
+    if (isLocal) {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    } else if (incomingCommandId) {
+      commandId = incomingCommandId;
+      const sameCmd = prev?.commandId === incomingCommandId;
+      status = incomingStatus ?? (sameCmd ? prev?.status : undefined);
+      code = incomingCode ?? (sameCmd && !incomingStatus ? prev?.code : undefined);
+    } else if (incomingStatus && !isUnresolvedCommandStatus(incomingStatus)) {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    } else if (prev?.commandId && isUnresolvedCommandStatus(prev.status)) {
+      commandId = prev.commandId;
+      status = incomingStatus ?? prev.status;
+      code = incomingCode ?? prev.code;
+    } else {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    }
+
+    sessions.delete(key);
+    sessions.set(key, {
+      runnerId,
+      hubSessionId,
+      cursor,
+      commandId,
+      status,
+      state: incomingState ?? prev?.state,
+      code,
+    });
   }
-  return notes;
+  return Array.from(sessions.values()).slice(-3).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
+    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
+  );
 }
 
 // A checkpoint is a view of the active branch. Original tool outputs remain searchable.
@@ -84,22 +182,25 @@ export function prepareCheckpoint(params: {
   const branch = sessionBranch(entries, leaf);
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
-  const history = activeEntries.filter(entry => entry.kind !== 'compaction');
-  const keep = request.trigger === 'manual' ? request.keepRecentTurns + 1 : request.keepRecentTurns;
+  const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
-    : findFirstKeptEntryId(history, keep, params.keepRecentTokens);
+    : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
   const cut = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
   const kept = history.slice(cut);
   const old = history.slice(0, cut);
-  const first = branch.find(entry => entry.kind === 'user');
-  const notes = old.filter(entry => entry.id !== first?.id && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
+  const first = branch.find(isCountedUserTurnEntry) ?? branch.find(entry => entry.kind === 'user' && !isManualCompactMetaEntry(entry));
+  const primaryGoal = first?.content?.trim() || previous?.compaction?.goal?.trim() || request.goal.trim() || 'Continue the current task';
+  const effectiveGoal = request.trigger === 'model-self-checkpoint' && request.goal.trim() ? request.goal.trim() : primaryGoal;
+  const focusSummary = request.trigger === 'manual' && request.summary.trim() ? `Focus: ${request.summary.trim()}` : request.summary.trim();
+  const notes = old
+    .filter(entry => entry.id !== first?.id && !isManualCompactMetaEntry(entry) && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
     .slice(-6).map(entry => `${entry.kind}: ${entry.content!.slice(0, 180)}`);
   const prior = previous?.compaction?.done.join('\n') ?? previous?.content;
-  const details = [...new Set([prior?.slice(-1200), ...notes, request.summary, ...request.nextSteps ?? []].filter(Boolean))];
+  const details = [...new Set([prior?.slice(-1200), ...notes, focusSummary, ...request.nextSteps ?? []].filter(Boolean))];
   const resume = pcSessionNotes(branch);
   if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${first.content.slice(0, 220)}`);
   const summary = buildStructuredCompactionSummary({
-    goal: request.goal, customSummary: [...resume, ...details].join('\n'),
+    goal: effectiveGoal, customSummary: [...resume, ...details].join('\n'),
     readFiles: params.readFiles, modifiedFiles: params.modifiedFiles, todos: params.todos,
   });
 
@@ -125,15 +226,82 @@ export function prepareCheckpoint(params: {
   }
   const current = kept.findIndex(entry => entry.id === params.currentPromptId);
   if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
-  const projected = messagesFromProjection(kept);
+  const projected = messagesFromProjection(kept, false);
   projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
   const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
   const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
   const compaction: CompactionPayload = {
-    trigger: request.trigger, goal: request.goal, constraints: params.constraints,
+    trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
     done: [details.join('\n')], inProgress: [], keyDecisions: [], nextSteps: request.nextSteps ?? [],
     readFiles: [...params.readFiles], modifiedFiles: params.modifiedFiles,
     tokensBefore, tokensAfter, firstKeptEntryId,
   };
   return { projected, edits, summary, compaction };
+}
+
+export type StagedCheckpoint = ReturnType<typeof prepareCheckpoint>;
+
+export function evaluateContextCheckpointCall(params: {
+  input: Record<string, unknown>;
+  entries: SessionTreeEntry[];
+  leaf: string | null;
+  prompt: string;
+  keepRecentTurns: number;
+  hasPending: boolean;
+  meter: () => unknown;
+}): { content: string; queuedCheckpoint?: CheckpointRequest } {
+  const { input, entries, leaf, prompt, keepRecentTurns, hasPending, meter } = params;
+  const { action, query, summary, goal, nextSteps } = input;
+  if (action === 'inspect') return { content: JSON.stringify(meter()) };
+  if (action === 'recall') return { content: JSON.stringify(recallSession(entries, leaf, String(query))) };
+  if (hasPending) return { content: JSON.stringify({ queued: false, reason: 'checkpoint_already_queued' }) };
+  return {
+    content: JSON.stringify({ queued: true }),
+    queuedCheckpoint: {
+      trigger: 'model-self-checkpoint',
+      summary: String(summary).trim(),
+      goal: String(goal || prompt),
+      foldOnly: action === 'fold_outputs',
+      keepRecentTurns: Number(input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
+      nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
+    },
+  };
+}
+
+export function canCommitStagedCompaction(staged: StagedCheckpoint, signal?: AbortSignal): boolean {
+  return !signal?.aborted && staged.compaction.tokensAfter < staged.compaction.tokensBefore;
+}
+
+export function commitStagedCompaction(params: {
+  staged: StagedCheckpoint;
+  signal?: AbortSignal;
+  sessionId: string;
+  messages: WireConversationMessage[];
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+  onLoopEvent?: (event: RunStreamSseEvent) => void;
+  onCommitted: () => void;
+}): CompactionPayload | undefined {
+  if (!canCommitStagedCompaction(params.staged, params.signal)) return undefined;
+  const { projected, edits, summary, compaction } = params.staged;
+  const { trigger, tokensBefore, tokensAfter } = compaction;
+  for (const edit of edits) params.appendEntry({ kind: 'context_edit', contextEdit: edit, tokenEstimate: 0 });
+  params.appendEntry({
+    kind: 'compaction',
+    title: `Context Checkpoint (${tokensBefore} -> ${tokensAfter} tokens)`,
+    content: summary,
+    compaction,
+  });
+  params.messages.splice(0, params.messages.length, ...projected);
+  params.onLoopEvent?.({
+    type: 'compaction_done',
+    sessionId: params.sessionId,
+    trigger,
+    tokensBefore,
+    tokensAfter,
+    summary,
+    compaction,
+    edits,
+  });
+  params.onCommitted();
+  return compaction;
 }

@@ -1,8 +1,11 @@
 package dev.tanner.osmat.push
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
@@ -26,8 +29,11 @@ internal object AgentHubFcmPayloadHandler {
 
     private const val DEDUP_MAX_ENTRIES = 128
     private const val DEDUP_TTL_MS = 5 * 60_000L
-    private const val NOTIF_ID_BASE = 20_000
-    private const val NOTIF_ID_RANGE = 40_000
+    internal const val COMPLETION_CLOCK_SKEW_MS = 5_000L
+    internal const val NOTIF_ID_BASE = 200_000
+    internal const val NOTIF_ID_RANGE = 100_000
+    internal const val FCM_TAP_PI_BASE = 1_200_000
+    private const val EXTRA_AGENTHUB_INTERVENTION = "osmat_agenthub_intervention"
 
     sealed class ParsedAction {
         data class Post(
@@ -37,63 +43,174 @@ internal object AgentHubFcmPayloadHandler {
             val sessionKey: String?,
             val eventId: String?,
             val category: String,
+            val kind: String? = null,
+            val targetId: String? = null,
         ) : ParsedAction()
 
         data class Cancel(
             val notifId: Int,
             val kind: String,
             val targetId: String,
+            val sessionKey: String? = null,
         ) : ParsedAction()
 
         data object Ignore : ParsedAction()
     }
 
     private val seenEventIds = LinkedHashMap<String, Long>(DEDUP_MAX_ENTRIES + 1, 0.75f, true)
+    private val activeInterventionNotifIds = LinkedHashSet<Int>()
+
+    @Synchronized
+    fun clearDedupCache() {
+        seenEventIds.clear()
+    }
 
     @Synchronized
     fun clearDedupCacheForTest() {
-        seenEventIds.clear()
+        clearDedupCache()
+        activeInterventionNotifIds.clear()
+    }
+
+    @Synchronized
+    internal fun trackActiveInterventionNotification(notifId: Int) {
+        activeInterventionNotifIds.add(notifId)
+    }
+
+    @Synchronized
+    internal fun untrackActiveInterventionNotification(notifId: Int) {
+        activeInterventionNotifIds.remove(notifId)
+    }
+
+    @Synchronized
+    internal fun cancelActiveInterventionNotifications(cancel: (Int) -> Unit): Int {
+        val ids = activeInterventionNotifIds.toList()
+        activeInterventionNotifIds.clear()
+        ids.forEach(cancel)
+        return ids.size
+    }
+
+    fun cancelActiveInterventionNotifications(context: Context?) {
+        val trackedIds = synchronized(this) {
+            activeInterventionNotifIds.toList().also { activeInterventionNotifIds.clear() }
+        }
+        val nm = context?.let {
+            runCatching { it.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager }.getOrNull()
+        } ?: return
+        for (id in trackedIds) {
+            runCatching { nm.cancel(id) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                nm.activeNotifications?.forEach { sbn ->
+                    if (sbn.notification?.extras?.getBoolean(EXTRA_AGENTHUB_INTERVENTION, false) == true) {
+                        nm.cancel(sbn.tag, sbn.id)
+                    }
+                }
+            }
+        }
+    }
+
+    fun resetForAccountSwitch(context: Context?) {
+        clearDedupCache()
+        cancelActiveInterventionNotifications(context)
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val iter = seenEventIds.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (nowMs - entry.value > DEDUP_TTL_MS) iter.remove()
+        }
+    }
+
+    private fun recordSeenLocked(key: String, nowMs: Long) {
+        seenEventIds.remove(key)
+        seenEventIds[key] = nowMs
+        while (seenEventIds.size > DEDUP_MAX_ENTRIES) {
+            val firstKey = seenEventIds.entries.firstOrNull()?.key ?: break
+            seenEventIds.remove(firstKey)
+        }
+    }
+
+    private fun cancelTombstoneKey(kind: String?, targetId: String?): String? {
+        val cleanKind = kind?.trim()?.lowercase().orEmpty()
+        val cleanTarget = targetId?.trim().orEmpty()
+        if (cleanKind.isEmpty() || cleanTarget.isEmpty()) return null
+        return "cancel:$cleanKind:$cleanTarget"
+    }
+
+    @Synchronized
+    fun recordCancelTombstone(kind: String, targetId: String, nowMs: Long = System.currentTimeMillis()) {
+        val key = cancelTombstoneKey(kind, targetId) ?: return
+        pruneExpiredLocked(nowMs)
+        recordSeenLocked(key, nowMs)
+    }
+
+    @Synchronized
+    fun isCanceledTombstone(kind: String?, targetId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val key = cancelTombstoneKey(kind, targetId) ?: return false
+        pruneExpiredLocked(nowMs)
+        val ts = seenEventIds[key] ?: return false
+        return nowMs - ts <= DEDUP_TTL_MS
     }
 
     @Synchronized
     fun shouldDropDuplicate(eventId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
         val clean = eventId?.trim().orEmpty()
         if (clean.isEmpty()) return false
-        val iter = seenEventIds.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            if (nowMs - entry.value > DEDUP_TTL_MS) iter.remove()
-        }
+        pruneExpiredLocked(nowMs)
         val prev = seenEventIds[clean]
         if (prev != null && nowMs - prev <= DEDUP_TTL_MS) {
             return true
         }
-        seenEventIds[clean] = nowMs
-        while (seenEventIds.size > DEDUP_MAX_ENTRIES) {
-            val firstKey = seenEventIds.entries.firstOrNull()?.key ?: break
-            seenEventIds.remove(firstKey)
-        }
+        recordSeenLocked(clean, nowMs)
         return false
     }
 
     @Synchronized
     fun duplicateCompletion(key: String, turnId: String, sentAtMs: Long? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
+        pruneExpiredLocked(nowMs)
         val observedKey = "observed:$key"
-        if (sentAtMs != null && turnId.isBlank()) {
-            val observed = seenEventIds[observedKey] ?: return false
-            return sentAtMs > 0 && sentAtMs <= observed && nowMs - sentAtMs <= DEDUP_TTL_MS
+        val blankKey = "blank:$key"
+        if (turnId.isBlank()) {
+            val observed = seenEventIds[observedKey]
+            val duplicate = if (observed != null && nowMs - observed <= DEDUP_TTL_MS) {
+                if (sentAtMs != null && sentAtMs > 0L) {
+                    sentAtMs <= observed + COMPLETION_CLOCK_SKEW_MS && nowMs - sentAtMs <= DEDUP_TTL_MS
+                } else {
+                    nowMs >= observed && nowMs - observed <= COMPLETION_CLOCK_SKEW_MS
+                }
+            } else {
+                false
+            }
+            if (duplicate) return true
+            recordSeenLocked(observedKey, nowMs)
+            recordSeenLocked(blankKey, nowMs)
+            return false
         }
-        if (turnId.isNotBlank() && shouldDropDuplicate("turn:$key:$turnId", nowMs)) return true
-        if (sentAtMs == null) {
-            seenEventIds.remove(observedKey)
-            shouldDropDuplicate(observedKey, nowMs)
+        val turnKey = "turn:$key:$turnId"
+        val seenTurn = seenEventIds[turnKey]
+        if (seenTurn != null && nowMs - seenTurn <= DEDUP_TTL_MS) return true
+        val blankObserved = seenEventIds[blankKey]
+        if (blankObserved != null && nowMs >= blankObserved && nowMs - blankObserved <= COMPLETION_CLOCK_SKEW_MS) {
+            recordSeenLocked(turnKey, nowMs)
+            seenEventIds.remove(blankKey)
+            return true
         }
+        seenEventIds.remove(blankKey)
+        recordSeenLocked(turnKey, nowMs)
+        recordSeenLocked(observedKey, nowMs)
         return false
     }
 
     fun notificationIdForKey(key: String): Int {
         val positive = key.hashCode() and 0x7FFF_FFFF
         return NOTIF_ID_BASE + (positive % NOTIF_ID_RANGE)
+    }
+
+    fun tapRequestCodeForNotifId(notifId: Int): Int {
+        val slot = (notifId - NOTIF_ID_BASE).mod(NOTIF_ID_RANGE)
+        return FCM_TAP_PI_BASE + slot
     }
 
     fun approvalNotificationId(approvalId: String): Int =
@@ -110,6 +227,16 @@ internal object AgentHubFcmPayloadHandler {
         val type = data["type"]?.trim()?.lowercase().orEmpty()
         val eventId = data["event_id"]?.trim()?.takeIf { it.isNotEmpty() }
 
+        val runnerId = data["runner_id"]?.trim().orEmpty()
+        val hubSessionId = data["hub_session_id"]?.trim().orEmpty()
+        val nativeSessionId = data["sessionId"]?.trim().orEmpty()
+        val sessionKey = when {
+            runnerId.isNotEmpty() && hubSessionId.isNotEmpty() -> "ah:$runnerId::$hubSessionId"
+            hubSessionId.isNotEmpty() -> "ah::$hubSessionId"
+            nativeSessionId.isNotEmpty() -> nativeSessionId
+            else -> null
+        }
+
         if (type == "cancel_approval") {
             val approvalId = data["approval_id"]?.trim().orEmpty()
             return if (approvalId.isNotEmpty()) {
@@ -117,6 +244,7 @@ internal object AgentHubFcmPayloadHandler {
                     notifId = approvalNotificationId(approvalId),
                     kind = "approval",
                     targetId = approvalId,
+                    sessionKey = sessionKey,
                 )
             } else {
                 ParsedAction.Ignore
@@ -129,17 +257,15 @@ internal object AgentHubFcmPayloadHandler {
                     notifId = questionNotificationId(questionId),
                     kind = "question",
                     targetId = questionId,
+                    sessionKey = sessionKey,
                 )
             } else {
                 ParsedAction.Ignore
             }
         }
 
-        val runnerId = data["runner_id"]?.trim().orEmpty()
-        val hubSessionId = data["hub_session_id"]?.trim().orEmpty()
         val approvalId = data["approval_id"]?.trim().orEmpty()
         val questionId = data["question_id"]?.trim().orEmpty()
-        val nativeSessionId = data["sessionId"]?.trim().orEmpty()
 
         val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
             ?: fallbackTitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -156,19 +282,22 @@ internal object AgentHubFcmPayloadHandler {
             ?: fallbackBody?.trim()?.takeIf { it.isNotEmpty() }
             ?: return ParsedAction.Ignore
 
-        val sessionKey = when {
-            runnerId.isNotEmpty() && hubSessionId.isNotEmpty() -> "ah:$runnerId::$hubSessionId"
-            hubSessionId.isNotEmpty() -> "ah::$hubSessionId"
-            nativeSessionId.isNotEmpty() -> nativeSessionId
-            else -> null
-        }
-
         val notifId = when {
             type == "approval" && approvalId.isNotEmpty() -> approvalNotificationId(approvalId)
             type == "question" && questionId.isNotEmpty() -> questionNotificationId(questionId)
             !eventId.isNullOrEmpty() -> notificationIdForKey("evt:$eventId")
             !sessionKey.isNullOrEmpty() -> notificationIdForKey("sess:$sessionKey:$type")
             else -> notificationIdForKey("msg:$title:$body")
+        }
+        val kind = when {
+            type == "approval" && approvalId.isNotEmpty() -> "approval"
+            type == "question" && questionId.isNotEmpty() -> "question"
+            else -> null
+        }
+        val targetId = when (kind) {
+            "approval" -> approvalId
+            "question" -> questionId
+            else -> null
         }
 
         val category = NotificationCompat.CATEGORY_MESSAGE
@@ -180,6 +309,8 @@ internal object AgentHubFcmPayloadHandler {
             sessionKey = sessionKey,
             eventId = eventId,
             category = category,
+            kind = kind,
+            targetId = targetId,
         )
     }
 
@@ -202,6 +333,11 @@ internal object AgentHubFcmPayloadHandler {
         return when (action) {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
+                recordCancelTombstone(action.kind, action.targetId)
+                untrackActiveInterventionNotification(action.notifId)
+                if (action.kind == "approval") {
+                    OsmatWorkOverlayManager.onRemoteApprovalCancelled(action.targetId, action.sessionKey)
+                }
                 runCatching {
                     val nm = OsmatNotificationHelper.ensureAlertChannel(context)
                     nm?.cancel(action.notifId)
@@ -209,19 +345,20 @@ internal object AgentHubFcmPayloadHandler {
                 }.getOrDefault(false)
             }
             is ParsedAction.Post -> {
+                if (isCanceledTombstone(action.kind, action.targetId)) return false
                 if (completion && action.sessionKey != null) {
                     OsmatWorkOverlayManager.onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
                 }
                 val allowed = when (type) {
                     "reply", "desktop_idle", "error" -> OsmatNotificationHelper.shouldNotifyTask(context)
                     "approval", "question" -> OsmatNotificationHelper.shouldNotifyTask(context, approval = true)
-                    else -> (type == "test" || !OsmatNotificationHelper.isForegroundVisible) &&
+                    else -> (type == "test" || (if (action.sessionKey != null) !OsmatNotificationHelper.isSessionInForeground(action.sessionKey) else !OsmatNotificationHelper.isForegroundVisible)) &&
                         OsmatNotificationHelper.isAlertsEnabled(context) && OsmatNotificationHelper.isNotificationPermissionGranted(context)
                 }
                 if (!allowed) return false
                 if (shouldDropDuplicate(action.eventId)) return false
                 if (completion && action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
-                if (type != "test" && OsmatNotificationHelper.taskInForeground) {
+                if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
                     return OsmatNotificationHelper.playAlertSound(context)
                 }
                 runCatching {
@@ -234,10 +371,11 @@ internal object AgentHubFcmPayloadHandler {
                     }
                     val pending = PendingIntent.getActivity(
                         context,
-                        action.notifId and 0x7FFF,
+                        tapRequestCodeForNotifId(action.notifId),
                         tapIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                     )
+                    val isIntervention = type == "approval" || type == "question"
                     val notification = OsmatNotificationHelper.applyOsmaBrand(
                         context,
                         NotificationCompat.Builder(context, OsmatNotificationHelper.ALERT_CHANNEL_ID),
@@ -256,7 +394,13 @@ internal object AgentHubFcmPayloadHandler {
                         .setOngoing(false)
                         .setAutoCancel(true)
                         .setContentIntent(pending)
+                        .apply {
+                            if (isIntervention) {
+                                addExtras(Bundle().apply { putBoolean(EXTRA_AGENTHUB_INTERVENTION, true) })
+                            }
+                        }
                         .build()
+                    if (isIntervention) trackActiveInterventionNotification(action.notifId)
                     nm.notify(action.notifId, notification)
                     OsmatNotificationHelper.playFallbackSoundIfChannelMuted(context, nm)
                     true

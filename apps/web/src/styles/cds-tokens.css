@@ -112,6 +112,7 @@
   --remote-green: #227a52;
   --remote-amber: #b45309;
   --remote-red: #c93b44;
+  --cds-on-danger: #ffffff;
   --warn-ink: #b45309;
   --warn-tint: rgba(217, 119, 6, 0.13);
 
@@ -220,6 +221,7 @@
   --remote-green: #6ee7a8;
   --remote-amber: #fbbf24;
   --remote-red: #ff8c91;
+  --cds-on-danger: #1a080a;
   --warn-ink: #fbbf24;
   --warn-tint: rgba(251, 191, 36, 0.16);
 

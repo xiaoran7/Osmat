@@ -19,7 +19,8 @@ export function idleCodexBinding(
       !runner.hostGeneration || runner.codexSessionControl === false || runner.discoveryPending) return;
   const candidates = runner.candidates.filter(item => item.providerSessionId.toLowerCase() === id);
   if (!candidates.length || candidates.some(item => item.provider !== 'codex' || item.desktopActive ||
-      item.resumable === false || item.archived || !isIdleState(item.executionState))) return;
+      item.resumable === false || item.archived ||
+      !(isIdleState(item.executionState) || (item.desktopActive === false && !item.executionState?.trim())))) return;
 
   let owner: RemoteSessionInfo | undefined;
   for (const item of [session, ...sessions]) {
@@ -53,9 +54,13 @@ function pause(ms: number, signal: AbortSignal) {
 
 export type ControlProgress = 'checking' | 'acquiring' | 'queued' | 'waiting' | 'releasing' | 'settling';
 
+function isAbortError(error: unknown, signal: AbortSignal) {
+  return signal.aborted || (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError');
+}
+
 function sameBinding(binding: RemoteBinding, session: RemoteSessionInfo) {
   return binding.host_generation === session.hostGeneration && binding.hub_session_id === session.hubSessionId &&
-    binding.provider_session_id === session.providerSessionId;
+    binding.provider_session_id?.trim().toLowerCase() === session.providerSessionId?.trim().toLowerCase();
 }
 
 async function controlCommand(
@@ -75,7 +80,13 @@ async function controlCommand(
     progress('queued');
     for (;;) {
       await pause(800, signal);
-      const detail = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, true);
+      let detail;
+      try {
+        detail = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, true);
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err;
+        return 'command_outcome_unknown';
+      }
       if (!detail.ok) return 'command_outcome_unknown';
       const match = detail.data?.commands?.find(({ command }) => command.client_cmd_id === cmdId);
       if (match && (match.command.host_generation !== hostGeneration || match.command.hub_session_id !== hubSessionId)) {
@@ -105,7 +116,13 @@ export async function releaseSessionControl(
   if (binding.execution_state === 'releasing_control') progress('settling');
   while (binding.execution_state === 'releasing_control') {
     await pause(1_500, signal);
-    const detail = await fetchRemoteSessionDetail(session.runnerId, session.hubSessionId, signal);
+    let detail;
+    try {
+      detail = await fetchRemoteSessionDetail(session.runnerId, session.hubSessionId, signal);
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      throw Error(unknown);
+    }
     if (!detail.ok || !detail.data?.binding || !sameBinding(detail.data.binding, session)) throw Error(unknown);
     binding = detail.data.binding;
   }
@@ -119,19 +136,30 @@ export async function takeOverIdleCodex(
   let waiting = false;
   for (;;) {
     signal.throwIfAborted();
-    const snapshot = await fetchRemoteSessionsSnapshot(undefined, localDirect ? 'live' : false, signal);
+    let snapshot;
+    try {
+      snapshot = await fetchRemoteSessionsSnapshot(undefined, localDirect ? 'live' : false, signal);
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+    }
     let runner = snapshot.runners.find(r => r.id === target.runnerId);
     if (!runner?.online || runner.hostGeneration !== target.hostGeneration) throw Error('工作站状态已变化，请刷新后重试');
     if (localDirect !== !!runner.localDirect) throw Error('工作站连接已变化，请刷新后重试');
     if (!localDirect && !runner.hasFullDiscovery) {
-      runner = (await fetchRemoteRunnerHello(runner.id, signal)).runner ?? undefined;
+      try {
+        runner = (await fetchRemoteRunnerHello(runner.id, signal)).runner ?? undefined;
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err;
+        throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+      }
     }
     const matches = snapshot.sessions.filter(item => item.runnerId === target.runnerId &&
       item.providerSessionId?.toLowerCase() === target.providerSessionId?.toLowerCase());
     const session = matches.find(item => item.hubSessionId === target.hubSessionId);
     if (!runner || runner.hostGeneration !== target.hostGeneration || !session) throw Error('无法确认当前会话，已停止接管');
     // Runner preview bindings are stored as unknown. Only fresh, explicit desktop inactivity can settle a preview.
-    const candidate = runner.candidates.find(c => c.providerSessionId === session.providerSessionId);
+    const candidate = runner.candidates.find(c => c.providerSessionId.trim().toLowerCase() === session.providerSessionId?.trim().toLowerCase());
     const preview = session.executionState === 'unknown' && !session.controlConnected && session.currentTurnId === null &&
       !session.desktopActive && candidate?.desktopActive === false;
     const active = preview ? enrichSessionsWithRunners([session], [runner])[0]! : session;
@@ -140,7 +168,9 @@ export async function takeOverIdleCodex(
     signal.throwIfAborted();
     if (binding.controlConnected) return binding;
     if (!waiting) progress('acquiring');
-    const result = await controlCommand(binding, buildTakeControlCommand(binding, runner), signal, progress);
+    const result = await controlCommand(
+      binding, buildTakeControlCommand(binding, runner), signal, phase => { if (!waiting) progress(phase); },
+    );
     signal.throwIfAborted();
     if (typeof result !== 'string') {
       if (result.control_connected && isIdleState(result.execution_state) && !result.current_turn_id) {

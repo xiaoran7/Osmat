@@ -6,7 +6,7 @@ import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
-import { idleCodexBinding, isIdleState } from '../lib/codexTakeover';
+import { resolveCodexControlView } from '../lib/codexControlView';
 import { resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import {
@@ -16,16 +16,17 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
-import type { MergedRemoteTranscriptItem } from '../state/agentHubFsm';
+import { interventionKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { AgentHubActivityGroup } from './AgentHubActivityGroup';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
-import { AgentHubComposerDock } from './AgentHubComposerDock';
+import { AgentHubComposerDock, type ComposerDraftHandoff } from './AgentHubComposerDock';
 import { AgentHubMessageCard } from './AgentHubMessageCard';
 import { AgentHubSwarmPanel } from './AgentHubSwarmPanel';
 import { AgentHubApprovalCard } from './AgentHubApprovalCard';
@@ -35,6 +36,7 @@ import { LiveTurnProgress } from './LiveTurnProgress';
 import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
 import { JumpToLatest } from './TimelineMessageActions';
+import { formatEntryTime } from './TimelineToolGroupCard';
 
 function retryPayload(prompt?: MergedRemoteTranscriptItem): AgentHubComposerSubmitPayload | undefined {
   if (!prompt || prompt.missingImageCount || prompt.text.startsWith('[附件: ')) return;
@@ -82,19 +84,26 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const sessionScopeKey = `ah:${session.runnerId}::${session.hubSessionId}`;
+  const draftScopeKey = buildSessionDraftScopeKey(session, agentHub.draftScope);
   const [pageUrl, setPageUrl] = useState('');
   useEffect(() => setPageUrl(''), [sessionScopeKey, stageVisible]);
 
   const showReasoning = chatPrefs?.showReasoning === true;
   const showToolActivity = chatPrefs?.showToolActivity !== false;
   const mergeAdjacentTools = chatPrefs?.mergeAdjacentTools !== false;
+  const showTimestamps = Boolean(chatPrefs?.showTimestamps);
 
   const hasQueued = (agentHub.queue?.items.length ?? 0) > 0;
   const [windowLimit, setWindowLimit] = useState<number>(INITIAL_WINDOW_TURNS);
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const [submission, setSubmission] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const turnBlocksCacheRef = useRef<Map<string, { items: readonly MergedRemoteTranscriptItem[]; optsKey: string; blocks: TurnRenderBlock[] }>>(new Map());
+  const turnBlocksCacheRef = useRef<Map<string, {
+    items: readonly MergedRemoteTranscriptItem[];
+    optsKey: string;
+    blocks: TurnRenderBlock[];
+    retryPayload?: AgentHubComposerSubmitPayload;
+  }>>(new Map());
 
   const {
     activeItems,
@@ -119,15 +128,27 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       const grouped = groupVisibleIntoTurns(items, 0, (item) => item.kind === 'user');
       const optsKey = `${mergeAdjacentTools ? 1 : 0}${showReasoning ? 1 : 0}${showToolActivity ? 1 : 0}`;
       const prevCache = turnBlocksCacheRef.current;
-      const nextCache = new Map<string, { items: readonly MergedRemoteTranscriptItem[]; optsKey: string; blocks: TurnRenderBlock[] }>();
+      const nextCache = new Map<string, {
+        items: readonly MergedRemoteTranscriptItem[];
+        optsKey: string;
+        blocks: TurnRenderBlock[];
+        retryPayload?: AgentHubComposerSubmitPayload;
+      }>();
       const built = grouped.turns.map(turn => {
         const hit = prevCache.get(turn.key);
-        const blocks = hit && hit.optsKey === optsKey && hit.items.length === turn.items.length &&
-          hit.items.every((it, i) => it === turn.items[i])
-          ? hit.blocks
+        const sameItems = Boolean(
+          hit &&
+          hit.items.length === turn.items.length &&
+          hit.items.every((it, i) => it === turn.items[i]),
+        );
+        const blocks = sameItems && hit!.optsKey === optsKey
+          ? hit!.blocks
           : buildTurnRenderBlocks(turn.items, { mergeAdjacentTools, showReasoning, showToolActivity });
-        nextCache.set(turn.key, { items: turn.items, optsKey, blocks });
-        return { ...turn, blocks };
+        const cachedRetry = sameItems
+          ? hit!.retryPayload
+          : retryPayload(turn.items.find(item => item.kind === 'user'));
+        nextCache.set(turn.key, { items: turn.items, optsKey, blocks, retryPayload: cachedRetry });
+        return { ...turn, blocks, retryPayload: cachedRetry };
       }).filter(turn => turn.blocks.length > 0);
       turnBlocksCacheRef.current = nextCache;
       return built;
@@ -152,7 +173,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const lastItemLen = activeItems.at(-1)?.text.length ?? 0;
   const contentVersion =
     activeItems.length * 100000 +
-    lastItemLen +
     activePendingApprovals.length * 10 +
     activePendingQuestions.length * 10 +
     (isRemoteRunning ? 1 : 0);
@@ -167,6 +187,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     historyStart: hiddenEarlierCount,
   });
 
+  const streamingRafRef = useRef<number | null>(null);
+  const notifyStreamingFrame = viewportStage.notifyStreamingFrame;
+  const cancelStreamingRaf = useCallback(() => {
+    if (streamingRafRef.current !== null) {
+      if (typeof window !== 'undefined') window.cancelAnimationFrame(streamingRafRef.current);
+      streamingRafRef.current = null;
+    }
+  }, []);
+  useEffect(() => cancelStreamingRaf, [sessionScopeKey, notifyStreamingFrame, cancelStreamingRaf]);
+  useEffect(() => {
+    if (lastItemLen === 0 || streamingRafRef.current !== null || typeof window === 'undefined') return;
+    streamingRafRef.current = window.requestAnimationFrame(() => {
+      streamingRafRef.current = null;
+      notifyStreamingFrame();
+    });
+  }, [lastItemLen, notifyStreamingFrame]);
+
   const expandHistory = (start: number) => {
     viewportStage.keepHistoryPosition(start);
     setWindowLimit(allTurns.length - start);
@@ -175,7 +212,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const resolvedRunner =
     agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === session.runnerId) ?? null;
-  const control = useSessionControl(agentHub, session, stageVisible, isEn);
+  const composerDraftHandoffRef = useRef<ComposerDraftHandoff | null>(null);
+  const control = useSessionControl(agentHub, session, stageVisible, isEn, composerDraftHandoffRef);
   const cmdBusy = agentHub.cmdBusy || control.pending;
   const resolvedHostGen = resolvedRunner?.hostGeneration || session.hostGeneration || '';
   const codexGoal = Boolean(resolvedRunner?.codexGoal && session.agent === 'codex');
@@ -192,63 +230,127 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     session.agent === 'codex' && session.currentTurnId);
   const canSendGoalNow = codexGoal && session.controlConnected && canSendToRunner;
 
+  const latestActionRef = useRef({ agentHub, currentTurnId: session.currentTurnId });
+  latestActionRef.current = { agentHub, currentTurnId: session.currentTurnId };
+
   const dispatchPayload = useCallback(
     async (payload: AgentHubComposerSubmitPayload, steer = false) => {
       setSubmission(count => count + 1);
-      return agentHub.sendOptimisticPrompt(payload.prompt, {
+      const { agentHub: hub, currentTurnId } = latestActionRef.current;
+      return hub.sendOptimisticPrompt(payload.prompt, {
         acquireControl: !steer,
-        expectedTurnId: steer ? session.currentTurnId ?? undefined : undefined,
+        expectedTurnId: steer ? currentTurnId ?? undefined : undefined,
         model: payload.model,
         permissionMode: payload.permissionMode,
         effort: payload.effort,
         attachments: payload.attachments,
       });
     },
-    [agentHub, session.currentTurnId],
+    [],
   );
+
+  const handleRetryPrompt = useCallback((payload?: AgentHubComposerSubmitPayload) => {
+    if (payload) void dispatchPayload(payload);
+  }, [dispatchPayload]);
 
   const handleRetryOptimistic = useCallback((optId: string) => {
     setSubmission(count => count + 1);
-    void agentHub.retryOptimisticPrompt(optId);
-  }, [agentHub]);
+    void latestActionRef.current.agentHub.retryOptimisticPrompt(optId);
+  }, []);
   const handleDismissOptimistic = useCallback((optId: string) => {
-    agentHub.dismissOptimisticPrompt(optId);
-  }, [agentHub]);
+    latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
+  }, []);
 
   const runnerLabel = resolvedRunner?.deviceName || session.runnerId;
-  const sameDevice = resolvedRunner?.localDirect && typeof window !== 'undefined' &&
+  const sameDevice = resolvedRunner?.id === session.runnerId && resolvedRunner.localDirect && typeof window !== 'undefined' &&
     localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href);
-  const viewDesktop = onOpenDesktop && (() => onOpenDesktop({
-    deviceKey: session.runnerId, runnerId: session.runnerId, deviceName: runnerLabel,
-    online: session.online, runningTaskCount: agentHub.sessions.filter(item =>
-      item.runnerId === session.runnerId && isRemoteSessionRunning(item)).length,
-  }));
-  const idle = !waiting && !session.currentTurnId && !isRemoteRunning;
-  const canRelease = isControlled && session.online && resolvedRunner?.sessionRelease !== false && idle &&
-    !hasQueued && !agentHub.hasPendingOptimisticPrompt &&
-    !agentHub.pendingCountForSession(session.runnerId, session.hubSessionId) &&
-    (session.agent !== 'codex' || isIdleState(session.executionState));
-  const canTakeoverIdleCodex = !isControlled && idle && !agentHub.fromCache && agentHub.browserOnline &&
-    agentHub.launchingKey !== session.providerSessionId && controlPhase !== 'interrupting' && controlPhase !== 'releasing' &&
-    !hasQueued && !agentHub.hasPendingOptimisticPrompt && !agentHub.cmdBusy && stageVisible !== false &&
-    !!idleCodexBinding(session, resolvedRunner, agentHub.sessions, agentHub.pendingCountForSession);
-  const retryBlocked = !canSendToRunner || isRemoteRunning || releasing || waiting || agentHub.hasPendingOptimisticPrompt;
-  const writerStatus = () => {
-    if (control.writerStatus) return control.writerStatus;
-    if (control.notice) return isEn ? 'Message unsent.' : '这条消息尚未发送。';
-    if (releasing) return isEn ? 'Releasing control…' : '正在释放控制权…';
-    if (!isControlled) return;
-    if (retryBlocked) return isEn ? 'Message unsent. Wait for the session to be idle.' : '消息尚未发送，等待会话空闲。';
-    return isEn ? 'Control acquired. Retry to send this message.' : '已接管，点重试发送这条消息。';
+  const remoteLinks = useMemo(() => sameDevice ? null : { runnerId: session.runnerId, showPage: setPageUrl },
+    [sameDevice, session.runnerId]);
+  const recoveryRef = useRef({
+    stop: control.stop,
+    start: control.start,
+    onOpenDesktop,
+    runnerId: session.runnerId,
+    runnerLabel,
+    online: session.online,
+    sessions: agentHub.sessions,
+  });
+  recoveryRef.current = {
+    stop: control.stop,
+    start: control.start,
+    onOpenDesktop,
+    runnerId: session.runnerId,
+    runnerLabel,
+    online: session.online,
+    sessions: agentHub.sessions,
   };
-  const writerRecovery = () => {
-    if (control.pending) return { label: control.stopLabel, run: control.stop };
+  const handleStopControl = useCallback(() => {
+    recoveryRef.current.stop();
+  }, []);
+  const handleTakeoverControl = useCallback(() => {
+    void recoveryRef.current.start('acquire');
+  }, []);
+  const handleOpenDesktop = useCallback(() => {
+    const { onOpenDesktop: open, runnerId, runnerLabel: deviceName, online, sessions } = recoveryRef.current;
+    open?.({
+      deviceKey: runnerId,
+      runnerId,
+      deviceName,
+      online,
+      runningTaskCount: sessions.filter(item =>
+        item.runnerId === runnerId && isRemoteSessionRunning(item)).length,
+    });
+  }, []);
+  const viewDesktop = onOpenDesktop ? handleOpenDesktop : undefined;
+  const { slimStatusNote, canRelease, canTakeoverIdleCodex, showContext } = resolveCodexControlView({
+    session,
+    runner: resolvedRunner,
+    sessions: agentHub.sessions,
+    controlPhase,
+    browserOnline: agentHub.browserOnline,
+    fromCache: agentHub.fromCache,
+    stageVisible,
+    isEn,
+    waiting,
+    isRemoteRunning,
+    releasing,
+    hasQueued,
+    hasPendingOptimisticPrompt: agentHub.hasPendingOptimisticPrompt,
+    cmdBusy: agentHub.cmdBusy,
+    launchingKey: agentHub.launchingKey,
+    pendingCountForSession: agentHub.pendingCountForSession,
+    controlPending: control.pending,
+    controlNotice: control.notice,
+    controlReleased: control.released,
+  });
+  const retryBlocked = !canSendToRunner || isRemoteRunning || releasing || waiting || agentHub.hasPendingOptimisticPrompt;
+  const writerStatusText = control.writerStatus
+    || (control.notice ? (isEn ? 'Message unsent.' : '这条消息尚未发送。')
+      : releasing ? (isEn ? 'Releasing control…' : '正在释放控制权…')
+        : !isControlled ? undefined
+          : retryBlocked ? (isEn ? 'Message unsent. Wait for the session to be idle.' : '消息尚未发送，等待会话空闲。')
+            : (isEn ? 'Control acquired. Retry to send this message.' : '已接管，点重试发送这条消息。'));
+  const writerRecoveryAction = useMemo(() => {
+    if (control.pending) return { label: control.stopLabel, run: handleStopControl };
     if (retryBlocked || isControlled) return undefined;
-    if (canTakeoverIdleCodex) return { label: control.takeoverLabel, run: () => void control.start('acquire') };
+    if (canTakeoverIdleCodex) return { label: control.takeoverLabel, run: handleTakeoverControl };
     if (!resolvedRunner?.localDirect && viewDesktop) {
       return { label: isEn ? 'Open desktop' : '去远控释放', run: viewDesktop };
     }
-  };
+    return undefined;
+  }, [
+    canTakeoverIdleCodex,
+    control.pending,
+    control.stopLabel,
+    control.takeoverLabel,
+    handleStopControl,
+    handleTakeoverControl,
+    isControlled,
+    isEn,
+    resolvedRunner?.localDirect,
+    retryBlocked,
+    viewDesktop,
+  ]);
   const sessionModelOptions = useMemo(
     () =>
       resolveRemoteAgentModelOptions(resolvedRunner, session.agent, {
@@ -264,28 +366,20 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   }, [resolvedRunner?.workspaceLabels, session.workspacePath]);
 
   const canOfferContinue = useMemo(() => {
-    if (isRemoteRunning || cmdBusy || activeItems.length === 0) return false;
+    if (isRemoteRunning || cmdBusy || releasing || control.pending || activeItems.length === 0) return false;
     const last = activeItems.at(-1);
     if (!last) return false;
     if (last.kind === 'system' && /中断|interrupt|abort|cancel|失败|error/i.test(last.text)) return true;
     if (last.kind === 'tool' && last.status === 'failed') return true;
     return /error|interrupt|abort|stopped/i.test(session.executionState);
-  }, [activeItems, cmdBusy, isRemoteRunning, session.executionState]);
+  }, [activeItems, cmdBusy, control.pending, isRemoteRunning, releasing, session.executionState]);
 
-  const slimStatusNote = !agentHub.browserOnline
-    ? (isEn ? 'Offline' : '离线')
-    : !session.online
-      ? (isEn ? 'Workstation offline' : '工作站离线')
-      : controlPhase === 'interrupting'
-        ? (isEn ? 'Stopping…' : '中断中…')
-        : releasing ? (isEn ? 'Releasing…' : '正在释放…') : '';
   const isSessionLaunching = Boolean(
     session.providerSessionId && agentHub.launchingKey === session.providerSessionId,
   );
   const isRenderingEmpty = !turns.length && (loadingHistory || isSessionLaunching ||
     (isRemoteRunning && !agentHub.historyFailed && !activeItems.length && !agentHub.activePlanSteps.length));
   const waitingForReply = activeItems.at(-1)?.optimisticStatus === 'sent';
-  const showContext = control.pending || control.notice || control.released || session.agent !== 'codex' || Boolean(slimStatusNote) || canRelease || canTakeoverIdleCodex;
   const localOnline = resolvedRunner?.localDirect && resolvedRunner.online;
   const disconnected = agentHub.streamState === 'disconnected' && isRemoteRunning;
   const retryingText = isRemoteRunning && !waiting ? reconnectLabel(agentHub, isEn) : null;
@@ -319,7 +413,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         {showContext && <AgentHubControlStrip control={control} canRelease={canRelease} canAcquire={canTakeoverIdleCodex}
           busy={cmdBusy} statusNote={slimStatusNote} workspace={readableWsPath} isEn={isEn}
           connected={agentHub.streamState === 'connected' || !!localOnline} offline={!agentHub.browserOnline || !session.online} />}
-        <RemoteLinkContext.Provider value={sameDevice ? null : setPageUrl}>
+        <RemoteLinkContext.Provider value={remoteLinks}>
         <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={onScroll}>
           <div className="ah-stage-inner" id="osmat-stage-heading" tabIndex={-1} role="region" aria-label={readableWsPath}>
             <AgentHubSwarmPanel
@@ -385,7 +479,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const active = isLastTurn && (isRemoteRunning || waiting || waitingForReply);
                   const turnPrompt = turn.items.find(item => item.kind === 'user');
                   const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
-                  const retry = !active && !continued ? retryPayload(turnPrompt) : undefined;
+                  const retry = !active && !continued ? turn.retryPayload : undefined;
                   const streaming = isLastTurn && isRemoteRunning && !retryingText &&
                     !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
                     !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
@@ -422,6 +516,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           );
                         }
                         const meta = block.optimisticMeta;
+                        const timestampLabel = formatEntryTime(meta?.timestamp);
                         const progress = Boolean(continued) || meta?.phase === 'commentary' || blockIdx !== lastAssistantBlockIdx ||
                           (active && meta?.phase !== 'final_answer');
                         const isContinuationAssistant =
@@ -438,6 +533,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             answerTextOverride={block.answerText}
                             agent={session.agent}
                             runnerLabel={runnerLabel}
+                            timestampLabel={timestampLabel || undefined}
+                            showTimestamp={showTimestamps}
                             isStreaming={streaming && block === lastBlock}
                             isEn={isEn}
                             showReasoning={showReasoning}
@@ -448,11 +545,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             optimisticError={meta?.optimisticError}
                             indeterminate={meta?.optimisticErrorCode === 'indeterminate'}
                             durationMs={meta?.durationMs}
-                            recoveryStatus={meta?.optimisticErrorCode === 'native_writer_busy' ? writerStatus() : undefined}
-                            recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecovery() : undefined}
+                            recoveryStatus={meta?.optimisticErrorCode === 'native_writer_busy' ? writerStatusText : undefined}
+                            recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecoveryAction : undefined}
                             onRetryOptimistic={handleRetryOptimistic}
                             onDismissOptimistic={handleDismissOptimistic}
-                            onRetryPrompt={retry ? () => void dispatchPayload(retry) : undefined}
+                            retryPayload={retry}
+                            onRetryPrompt={retry ? handleRetryPrompt : undefined}
                             retryDisabled={meta?.optimisticStatus ? retryBlocked : !canDeliverNow}
                           />
                         );
@@ -497,24 +595,27 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       <div className="remote-composer-dock ah-composer-dock">
         <div className="ah-interventions">
           {activePendingApprovals.map(approval => (
-            <AgentHubApprovalCard key={`${approval.hostGeneration}:${approval.turnId}:${approval.approvalId}`}
+            <AgentHubApprovalCard key={interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} />
           ))}
 
           {activePendingQuestions.map(question => (
             <AgentHubQuestionCard
-              key={question.questionId}
+              key={questionAttemptKey(session.runnerId, question)}
               question={question}
-              busy={cmdBusy || resolvingIds.has(question.questionId)}
+              busy={cmdBusy || resolvingIds.has(questionAttemptKey(session.runnerId, question))}
               isEn={isEn}
               onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
             />
           ))}
         </div>
         <AgentHubComposerDock
+          key={`${agentHub.endpointKey ?? '0'}:${session.runnerId}:${session.hubSessionId}`}
           agentHub={agentHub}
           session={session}
-          sessionScopeKey={sessionScopeKey}
+          sessionScopeKey={draftScopeKey}
+          draftScope={agentHub.draftScope}
+          draftHandoffRef={composerDraftHandoffRef}
           stageVisible={stageVisible}
           runnerLabel={runnerLabel}
           contextUsage={agentHub.activeContext}

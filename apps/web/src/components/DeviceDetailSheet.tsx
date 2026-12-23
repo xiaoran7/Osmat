@@ -11,7 +11,9 @@ import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import {
   fetchLocalDesktopSystemStatus,
   fetchRemoteRunnerSystemStatus,
+  formatSampledAtLabel,
   formatStorageBytes,
+  getTelemetryFreshness,
 } from '../lib/remoteDesktopClient';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import {
@@ -34,6 +36,12 @@ export interface DeviceDetailSheetProps {
   onClose: () => void;
   onViewTasks: (target: ActiveDeviceDetailTarget) => void;
   onToast: (msg: string) => void;
+}
+
+function toNullablePct(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(100, Math.round(value)))
+    : null;
 }
 
 function formatActivityLabel(snap: DeviceSystemSnapshot | null, online: boolean, isEn: boolean): string {
@@ -75,73 +83,126 @@ export function DeviceDetailSheet({
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const prevTargetKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [isStale, setIsStale] = useState(false);
+
+  const hasTarget = Boolean(target);
+  const targetDeviceKey = target?.deviceKey ?? '';
+  const targetRunnerId = target?.runnerId ?? '';
+  const targetIsLocalHost = Boolean(target?.isLocalHost);
+  const targetOnline = Boolean(target?.online);
 
   useEffect(() => {
     return () => {
       loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
+  useEffect(() => {
+    if (!hasTarget || !snapshot) { setIsStale(false); return; }
+    const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(snapshot);
+    if (alreadyStale) { setIsStale(true); return; }
+    setIsStale(false);
+    if (ageMs === null) return;
+    const timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
+    return () => window.clearTimeout(timer);
+  }, [hasTarget, snapshot]);
+
   const loadTelemetry = useCallback(
     async (force: boolean) => {
-      if (!target) return;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (!hasTarget) {
+        loadSeqRef.current += 1;
+        prevTargetKeyRef.current = '';
+        setLoading(false);
+        return;
+      }
+      if (prevTargetKeyRef.current !== targetDeviceKey) {
+        prevTargetKeyRef.current = targetDeviceKey;
+        setSnapshot(null);
+      }
+      if (!targetIsLocalHost && !targetRunnerId) {
+        loadSeqRef.current += 1;
+        setLoading(false);
+        setSnapshot(null);
+        setErrorMsg(
+          isEn
+            ? 'This workstation is not bound to osmat-runner yet. Sign in and start Osmat on that computer first.'
+            : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。',
+        );
+        return;
+      }
+      if (!force && !targetIsLocalHost && !targetOnline) {
+        loadSeqRef.current += 1;
+        setLoading(false);
+        setSnapshot(null);
+        setErrorMsg(
+          isEn
+            ? 'Workstation is currently offline. Confirm Osmat is running on the computer, then retry.'
+            : '工作站当前离线，已暂停远端硬件探测，请确认电脑端 Osmat 已运行后重试。',
+        );
+        return;
+      }
       const reqSeq = ++loadSeqRef.current;
-      const isStale = () => loadSeqRef.current !== reqSeq;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStaleReq = () => loadSeqRef.current !== reqSeq || controller.signal.aborted;
       setLoading(true);
       setErrorMsg('');
       try {
-        if (target.isLocalHost) {
-          const localRes = await fetchLocalDesktopSystemStatus(force);
-          if (isStale()) return;
+        if (targetIsLocalHost) {
+          const localRes = await fetchLocalDesktopSystemStatus(force, controller.signal);
+          if (localRes.aborted || isStaleReq()) return;
           if (localRes.ok && localRes.snapshot) {
             setSnapshot(localRes.snapshot);
           } else {
             setSnapshot(null);
-            setErrorMsg(localRes.error || (isEn ? 'Unable to read local host status' : '无法读取本机状态'));
+            setErrorMsg(
+              localRes.timedOut
+                ? (isEn ? 'Local telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
+                : (localRes.error || (isEn ? 'Unable to read local host status' : '无法读取本机状态')),
+            );
           }
           return;
         }
-        if (target.runnerId) {
-          const remoteRes = await fetchRemoteRunnerSystemStatus(target.runnerId, force);
-          if (isStale()) return;
+        if (targetRunnerId) {
+          const remoteRes = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
+          if (remoteRes.aborted || isStaleReq()) return;
           if (remoteRes.ok && remoteRes.snapshot) {
             setSnapshot(remoteRes.snapshot);
             return;
           }
-          const isAndroidWebView =
-            typeof window !== 'undefined' &&
-            Boolean((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge);
-          if (!isAndroidWebView) {
-            const localProbe = await fetchLocalDesktopSystemStatus(force);
-            if (isStale()) return;
-            if (
-              localProbe.ok &&
-              localProbe.snapshot &&
-              localProbe.snapshot.hostname.toLowerCase() === target.deviceName.trim().toLowerCase()
-            ) {
-              setSnapshot(localProbe.snapshot);
-              return;
-            }
-          }
           setSnapshot(null);
-          setErrorMsg(remoteRes.error || (isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态'));
+          setErrorMsg(
+            remoteRes.timedOut
+              ? (isEn ? 'Workstation telemetry timed out after 10s. Check connection and retry.' : '读取工作站硬件状态超时（10s），请检查连接后重试。')
+              : (remoteRes.error ||
+                (!targetOnline
+                  ? (isEn
+                      ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
+                      : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试。')
+                  : (isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态'))),
+          );
         }
       } finally {
-        if (!isStale()) setLoading(false);
+        if (abortRef.current === controller) abortRef.current = null;
+        if (!isStaleReq()) setLoading(false);
       }
     },
-    [isEn, target],
+    [hasTarget, isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
   );
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (target) {
-      setSnapshot(null);
-      setErrorMsg('');
+    if (hasTarget) {
       if (!dialog.open) {
         if (typeof dialog.showModal === 'function') {
           dialog.showModal();
@@ -149,12 +210,29 @@ export function DeviceDetailSheet({
           dialog.setAttribute('open', '');
         }
       }
-      void loadTelemetry(false);
-    } else {
-      loadSeqRef.current += 1;
-      if (dialog.open) dialog.close();
+    } else if (dialog.open) {
+      dialog.close();
     }
-  }, [target, loadTelemetry]);
+  }, [hasTarget]);
+
+  useEffect(() => {
+    if (!hasTarget) {
+      loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      prevTargetKeyRef.current = '';
+      setSnapshot(null);
+      setErrorMsg('');
+      setLoading(false);
+      return;
+    }
+    void loadTelemetry(false);
+    return () => {
+      loadSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [hasTarget, loadTelemetry]);
 
   useEffect(() => {
     if (!target) return;
@@ -210,10 +288,13 @@ export function DeviceDetailSheet({
     ? `${snapshot.osName}${snapshot.osVersion ? ` · ${snapshot.osVersion}` : ''}`
     : (target.isLocalHost ? (isEn ? 'Local Workstation' : '本机工作站') : (isEn ? 'AgentHub Workstation' : 'AgentHub 远端工作站'));
 
-  const cpuPct = Math.round(snapshot?.cpu.usagePct ?? 0);
-  const memPct = Math.round(snapshot?.memory.usedPct ?? 0);
-  const diskPct = Math.round(snapshot?.disk.usedPct ?? 0);
+  const cpuPct = toNullablePct(snapshot?.cpu.usagePct);
+  const memPct = toNullablePct(snapshot?.memory.usedPct);
+  const diskPct = toNullablePct(snapshot?.disk.usedPct);
+  const sampledAtText = snapshot ? formatSampledAtLabel(snapshot.sampledAt) : '--';
+  const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const canLaunchRemote = Boolean(target.runnerId && target.online);
+  const canRetryProbe = Boolean(target.isLocalHost || target.runnerId);
 
   const handleOpenRemoteDesktop = () => {
     if (!target.runnerId) {
@@ -246,7 +327,14 @@ export function DeviceDetailSheet({
                 <span className={`dev-detail-avatar-dot${target.online ? ' is-online' : ''}`} />
               </div>
               <div className="dev-detail-title-col">
-                <h2 id={titleId} className="dev-detail-title">{target.deviceName}</h2>
+                <div className="dev-detail-title-row">
+                  <h2 id={titleId} className="dev-detail-title">{target.deviceName}</h2>
+                  {target.isLocalHost ? (
+                    <span className="dev-detail-tag">{isEn ? 'Local' : '本机'}</span>
+                  ) : target.disambiguator ? (
+                    <span className="dev-detail-tag mono">{target.disambiguator}</span>
+                  ) : null}
+                </div>
                 <div className="dev-detail-sub">{osSubtitle}</div>
                 <div className="dev-detail-meta-row">
                   <span>{activityLabel}</span>
@@ -298,13 +386,25 @@ export function DeviceDetailSheet({
               <button
                 type="button"
                 className="btn btn-compact btn-subtle"
-                disabled={loading}
+                disabled={loading || !canRetryProbe}
                 onClick={() => void loadTelemetry(true)}
               >
                 <IconRefresh size={13} className={loading ? 'is-spinning' : undefined} />
                 <span>{loading ? (isEn ? 'Sampling…' : '刷新中…') : (isEn ? 'Refresh' : '刷新')}</span>
               </button>
             </div>
+
+            {snapshot ? (
+              <div className="dev-telemetry-freshness" role="status">
+                <span className="dev-telemetry-source mono">{snapshot.source}</span>
+                <span className="dev-telemetry-dot" aria-hidden="true">·</span>
+                <time className="tabular" dateTime={snapshot.sampledAt || undefined} title={snapshot.sampledAt || undefined}>
+                  {isEn ? `Sampled ${sampledAtText}` : `采样 ${sampledAtText}`}
+                </time>
+                {snapshot.cached ? <span className="dev-telemetry-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
+                {isStale ? <span className="dev-telemetry-pill is-stale">{isEn ? 'Stale' : '已过期'}</span> : null}
+              </div>
+            ) : null}
 
             {loading && !snapshot ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} aria-busy="true">
@@ -325,16 +425,20 @@ export function DeviceDetailSheet({
                       </span>
                       <div className="dev-metric-model" title={snapshot.cpu.model}>{snapshot.cpu.model}</div>
                     </div>
-                    <div className="dev-metric-big">{cpuPct}%</div>
+                    <div className="dev-metric-big">{cpuPct !== null ? `${cpuPct}%` : '--'}</div>
                   </div>
                   <progress
-                    className={`dev-meter${cpuPct >= 80 ? ' is-warn' : cpuPct >= 60 ? ' is-high' : ''}`}
+                    className={`dev-meter${cpuPct === null ? ' is-unknown' : cpuPct >= 80 ? ' is-warn' : cpuPct >= 60 ? ' is-high' : ''}`}
                     max={100}
-                    value={cpuPct}
+                    value={cpuPct ?? 0}
                     aria-label={isEn ? 'CPU usage percentage' : 'CPU 使用率'}
+                    aria-valuetext={cpuPct !== null ? `${cpuPct}%` : unavailableText}
                   />
                   <div className="dev-metric-foot">
-                    <span>{snapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}</span>
+                    <span>
+                      {snapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}
+                      {cpuPct === null ? ` · ${unavailableText}` : ''}
+                    </span>
                     <span className="dev-task-pill">
                       <span className="dev-task-pill-dot" />
                       <span>
@@ -352,17 +456,22 @@ export function DeviceDetailSheet({
                     </span>
                     <div>
                       <span className="dev-metric-big">{formatStorageBytes(snapshot.memory.availableBytes)}</span>
-                      <span className="dev-metric-big-unit">{isEn ? 'free' : '可用'}</span>
+                      <span className="dev-metric-big-unit">
+                        {snapshot.memory.availableBytes !== null ? (isEn ? 'free' : '可用') : unavailableText}
+                      </span>
                     </div>
                     <progress
-                      className={`dev-meter${memPct >= 85 ? ' is-warn' : ''}`}
+                      className={`dev-meter${memPct === null ? ' is-unknown' : memPct >= 85 ? ' is-warn' : ''}`}
                       max={100}
-                      value={memPct}
+                      value={memPct ?? 0}
                       aria-label={isEn ? 'Memory usage percentage' : '内存占用率'}
+                      aria-valuetext={memPct !== null ? `${memPct}%` : unavailableText}
                     />
                     <div className="dev-metric-foot">
                       <span>
-                        {isEn ? 'Total' : '共'} {formatStorageBytes(snapshot.memory.totalBytes)} · {isEn ? 'Used' : '已用'} {memPct}%
+                        {snapshot.memory.totalBytes !== null
+                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(snapshot.memory.totalBytes)} · ${isEn ? 'Used' : '已用'} ${memPct !== null ? `${memPct}%` : '--'}`
+                          : (isEn ? 'Memory probe unavailable' : '内存指标暂不可用')}
                       </span>
                     </div>
                   </article>
@@ -374,30 +483,67 @@ export function DeviceDetailSheet({
                     </span>
                     <div>
                       <span className="dev-metric-big">{formatStorageBytes(snapshot.disk.freeBytes)}</span>
-                      <span className="dev-metric-big-unit">{isEn ? 'left' : '剩余'}</span>
+                      <span className="dev-metric-big-unit">
+                        {snapshot.disk.freeBytes !== null ? (isEn ? 'left' : '剩余') : unavailableText}
+                      </span>
                     </div>
                     <progress
-                      className={`dev-meter${diskPct >= 88 ? ' is-warn' : ''}`}
+                      className={`dev-meter${diskPct === null ? ' is-unknown' : diskPct >= 88 ? ' is-warn' : ''}`}
                       max={100}
-                      value={diskPct}
+                      value={diskPct ?? 0}
                       aria-label={isEn ? 'Disk usage percentage' : '磁盘占用率'}
+                      aria-valuetext={diskPct !== null ? `${diskPct}%` : unavailableText}
                     />
                     <div className="dev-metric-foot">
                       <span>
-                        {isEn ? 'Total' : '共'} {formatStorageBytes(snapshot.disk.totalBytes)} · {isEn ? 'Used' : '已用'} {diskPct}%
+                        {snapshot.disk.totalBytes !== null
+                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(snapshot.disk.totalBytes)} · ${isEn ? 'Used' : '已用'} ${diskPct !== null ? `${diskPct}%` : '--'}`
+                          : (isEn ? 'Disk probe unavailable' : '磁盘指标暂不可用')}
                       </span>
                     </div>
                   </article>
                 </div>
               </>
             ) : (
-              <div className="dev-metric-card" style={{ gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 500 }}>
-                  <IconAlertFence size={15} />
-                  <span>{isEn ? 'Hardware telemetry not reported yet' : '暂未获取到实时硬件指标'}</span>
+              <div className="dev-metric-card" style={{ gap: 8 }} role={errorMsg || !target.online || !canRetryProbe ? 'alert' : undefined}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 500 }}>
+                    <IconAlertFence size={15} />
+                    <span>
+                      {!target.isLocalHost && !target.runnerId
+                        ? (isEn ? 'Runner not bound' : '尚未绑定执行器')
+                        : !target.isLocalHost && !target.online
+                          ? (isEn ? 'Workstation is offline' : '工作站当前离线')
+                          : errorMsg
+                            ? (isEn ? 'Failed to read hardware telemetry' : '读取硬件状态失败')
+                            : (isEn ? 'Hardware telemetry unavailable' : '暂未获取到实时硬件指标')}
+                    </span>
+                  </div>
+                  {canRetryProbe ? (
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-subtle"
+                      disabled={loading}
+                      onClick={() => void loadTelemetry(true)}
+                    >
+                      <IconRefresh size={12} className={loading ? 'is-spinning' : undefined} />
+                      <span>{isEn ? 'Retry' : '重试'}</span>
+                    </button>
+                  ) : null}
                 </div>
                 <span className="muted-text" style={{ fontSize: 12.5, lineHeight: 1.55, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                  {errorMsg || (isEn ? 'Workstation is online; upgrade osmat-runner to display live CPU / RAM / Disk.' : '工作站在线，升级本机 osmat-runner 后即可实时展示 CPU / 内存 / 磁盘。')}
+                  {errorMsg ||
+                    (!target.isLocalHost && !target.runnerId
+                      ? (isEn
+                          ? 'This workstation is not bound to osmat-runner yet. Sign in and start Osmat on that computer first.'
+                          : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。')
+                      : !target.isLocalHost && !target.online
+                        ? (isEn
+                            ? 'Confirm Osmat is running on the remote PC, then retry.'
+                            : '请确认远端电脑已运行 Osmat 后手动重试。')
+                        : (isEn
+                            ? 'Telemetry has not been reported yet. Retry after confirming osmat-runner is up to date.'
+                            : '工作站暂未上报实时硬件指标，请确认 osmat-runner 已就绪后重试。'))}
                 </span>
               </div>
             )}

@@ -46,7 +46,7 @@ class DovetGatewayClientTest {
         val client = DovetGatewayClient(store, json)
         client.saveConfig(
             enabled = true,
-            serverUrl = "https://clip.example.org",
+            serverUrl = "https://clip.example.com",
             authCode = "my-dovet-secret-token",
             defaultRoom = "osmat",
             senderName = "Osma",
@@ -54,12 +54,12 @@ class DovetGatewayClientTest {
         val pub = client.publicConfigJson()
         assertEquals(true, pub["enabled"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(true, pub["hasAuthCode"]?.jsonPrimitive?.booleanOrNull)
-        assertEquals("https://clip.example.org", pub["effectiveServerUrl"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("https://clip.example.com", pub["effectiveServerUrl"]?.jsonPrimitive?.contentOrNull)
         assertEquals(true, pub["enableAgentTools"]?.jsonPrimitive?.booleanOrNull)
         assertFalse(pub.toString().contains("my-dovet-secret-token"))
 
         // Origin change without new authCode wipes stored secret
-        client.saveConfig(serverUrl = "https://clip-other.example.org")
+        client.saveConfig(serverUrl = "https://clip-other.example.com")
         assertEquals(false, client.publicConfigJson()["hasAuthCode"]?.jsonPrimitive?.booleanOrNull)
     }
 
@@ -193,9 +193,9 @@ class DovetGatewayClientTest {
     fun `blocks public HTTP, IMDS, NTFS ADS, cloud secret dirs, and streams 150KB downloads with local proxy rewrite`() {
         // 1. URL transport policy: block public http://, userInfo, and cloud metadata IPs
         assertTrue(runCatching { DovetGuards.validateServerUrl("http://clip.public.example.com") }.isFailure)
-        assertTrue(runCatching { DovetGuards.validateServerUrl("https://user:pass@clip.example.org") }.isFailure)
+        assertTrue(runCatching { DovetGuards.validateServerUrl("https://user:pass@clip.example.com") }.isFailure)
         assertTrue(runCatching { DovetGuards.validateServerUrl("http://169.254.169.254") }.isFailure)
-        assertEquals("https://clip.example.org", DovetGuards.validateServerUrl("clip.example.org/"))
+        assertEquals("https://clip.example.com", DovetGuards.validateServerUrl("clip.example.com/"))
         assertEquals("http://100.64.0.42:8090", DovetGuards.validateServerUrl("http://100.64.0.42:8090/"))
 
         // 2. Sensitive file patterns: *.env, NTFS ADS ':', trailing dots, .aws/.kube/.gnupg/.codex/.claude, data/config.json
@@ -342,6 +342,131 @@ class DovetGatewayClientTest {
             assertTrue(chRes.bodyJson.contains("nested envelope denied"))
         } finally {
             relay.stop(0)
+        }
+    }
+
+    @Test
+    fun `deduplicates retries, reconciles dropped receipts by clientMessageId, and returns textMessageId on partial upload failure`() {
+        val wsDir = Files.createTempDirectory("osmat-dovet-dedup-android-").toFile()
+        File(wsDir, "note.txt").writeText("companion-payload", StandardCharsets.UTF_8)
+
+        val storedMessages = mutableListOf<String>()
+        var nextId = 100
+        var textPosts = 0
+        var uploadFinishes = 0
+        var dropNextText = false
+        var failNextUploadInit = false
+        val relay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            relay.createContext("/text") { ex ->
+                textPosts += 1
+                val metaRaw = ex.requestHeaders.getFirst("X-Dovet-Meta")
+                val metaJson = metaRaw?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: "{}"
+                val id = nextId++
+                val textBody = String(ex.requestBody.readBytes(), StandardCharsets.UTF_8)
+                storedMessages.add("""{"id":$id,"type":"text","room":"osmat","sender":"osmat","senderName":"Osma","text":"$textBody","time":1700000100,"meta":$metaJson}""")
+                if (dropNextText) {
+                    dropNextText = false
+                    ex.sendResponseHeaders(502, -1)
+                    ex.close()
+                    return@createContext
+                }
+                val body = """{"code":200,"result":{"id":$id,"room":"osmat","url":"http://127.0.0.1/text/$id"}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.createContext("/upload/chunk") { ex ->
+                if (ex.requestURI.path == "/upload/chunk") {
+                    if (failNextUploadInit) {
+                        failNextUploadInit = false
+                        ex.sendResponseHeaders(502, -1)
+                        ex.close()
+                        return@createContext
+                    }
+                    val body = """{"code":200,"result":{"uuid":"0123456789abcdef0123456789abcdef"}}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                } else {
+                    ex.requestBody.readBytes()
+                    val body = """{"code":200}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+            }
+            relay.createContext("/upload/finish/") { ex ->
+                uploadFinishes += 1
+                val metaRaw = ex.requestHeaders.getFirst("X-Dovet-Meta")
+                val metaJson = metaRaw?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: "{}"
+                val id = nextId++
+                storedMessages.add("""{"id":$id,"type":"file","room":"osmat","sender":"osmat","senderName":"Osma","name":"note.txt","size":17,"cache":"0123456789abcdef0123456789abcdef","time":1700000101,"meta":$metaJson}""")
+                val body = """{"code":200,"result":{"id":$id,"room":"osmat","name":"note.txt","size":17,"cache":"0123456789abcdef0123456789abcdef"}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.createContext("/messages") { ex ->
+                val body = """{"code":200,"result":{"room":"osmat","items":[${storedMessages.joinToString(",")}]}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.start()
+
+            val baseUrl = "http://127.0.0.1:${relay.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = true, serverUrl = baseUrl, defaultRoom = "osmat")
+
+            // 1. Cached dedup on repeat text deliver with same clientMessageId
+            val t1 = client.deliver(wsDir, text = "once", clientMessageId = "android-t-1")
+            val t2 = client.deliver(wsDir, text = "once", clientMessageId = "android-t-1")
+            assertTrue(t1.ok && t2.ok)
+            assertEquals(1, textPosts)
+            assertEquals(
+                json.parseToJsonElement(t1.bodyJson).jsonObject["textMessageId"]?.jsonPrimitive?.intOrNull,
+                json.parseToJsonElement(t2.bodyJson).jsonObject["textMessageId"]?.jsonPrimitive?.intOrNull,
+            )
+
+            // 2. Dropped upstream receipt on text reconciles via /messages on retry
+            dropNextText = true
+            val dr1 = client.deliver(wsDir, text = "dropped", clientMessageId = "android-drop-1")
+            assertFalse(dr1.ok)
+            assertEquals(2, textPosts)
+            val dr2 = client.deliver(wsDir, text = "dropped", clientMessageId = "android-drop-1")
+            assertTrue(dr2.ok)
+            assertEquals(2, textPosts)
+
+            // 3. Partial upload failure returns textMessageId, and retry reuses cached text without duplicating it
+            failNextUploadInit = true
+            val partial = client.deliver(wsDir, relPath = "note.txt", text = "with-file", clientMessageId = "android-combo-1")
+            assertFalse(partial.ok)
+            val partialObj = json.parseToJsonElement(partial.bodyJson).jsonObject
+            val committedTextId = partialObj["textMessageId"]?.jsonPrimitive?.intOrNull
+            assertNotNull(committedTextId)
+            assertEquals(3, textPosts)
+
+            val retriedCombo = client.deliver(wsDir, relPath = "note.txt", text = "with-file", clientMessageId = "android-combo-1")
+            assertTrue(retriedCombo.ok)
+            assertEquals(3, textPosts)
+            assertEquals(1, uploadFinishes)
+            val comboObj = json.parseToJsonElement(retriedCombo.bodyJson).jsonObject
+            assertEquals(committedTextId, comboObj["textMessageId"]?.jsonPrimitive?.intOrNull)
+            assertNotNull(comboObj["fileMessageId"]?.jsonPrimitive?.intOrNull)
+
+            // 4. Max-length (128-char) clientMessageId preserves :text/:file discriminators without exceeding 128 chars
+            val maxId = "k".repeat(128)
+            val longCombo1 = client.deliver(wsDir, relPath = "note.txt", text = "long-id", clientMessageId = maxId)
+            val longCombo2 = client.deliver(wsDir, relPath = "note.txt", text = "long-id", clientMessageId = maxId)
+            assertTrue(longCombo1.ok && longCombo2.ok)
+            assertEquals(4, textPosts)
+            assertEquals(2, uploadFinishes)
+            val textMetaId = json.parseToJsonElement(storedMessages[storedMessages.size - 2]).jsonObject["meta"]?.jsonObject?.get("clientMessageId")?.jsonPrimitive?.contentOrNull
+            val fileMetaId = json.parseToJsonElement(storedMessages.last()).jsonObject["meta"]?.jsonObject?.get("clientMessageId")?.jsonPrimitive?.contentOrNull
+            assertNotNull(textMetaId)
+            assertNotNull(fileMetaId)
+            assertTrue(textMetaId!!.length <= 128 && textMetaId.endsWith(":text"))
+            assertTrue(fileMetaId!!.length <= 128 && fileMetaId.endsWith(":file"))
+        } finally {
+            relay.stop(0)
+            wsDir.deleteRecursively()
         }
     }
 }

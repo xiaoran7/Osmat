@@ -37,7 +37,7 @@ export interface RemoteLaunchTarget {
   workspacePath: string;
   /** Human-readable normalized path (`D:/Workspace/Project/Example-App`). */
   displayPath?: string;
-  /** Clean folder basename (`Example-App`). */
+  /** Clean folder basename (`Agent-Nexus`). */
   label: string;
   /** Explicit wire agent ID (e.g. `claude_code`, `codex`, `antigravity`, `osmat`). Never `auto`. */
   agentType: string;
@@ -101,10 +101,18 @@ export function ComposerRemoteTargetPicker({
     () => currentTarget?.agentType || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
   );
 
-  const effectiveAgent = useMemo(
-    () => pickedAgent || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
-    [activeRunner, excludeOsmat, pickedAgent],
-  );
+  const effectiveAgent = useMemo(() => {
+    if (pickedAgent && agentChoices.some((choice) => choice.id === pickedAgent && choice.launchable)) {
+      return pickedAgent;
+    }
+    return resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat });
+  }, [activeRunner, agentChoices, excludeOsmat, pickedAgent]);
+
+  useEffect(() => {
+    if (pickedAgent !== effectiveAgent) {
+      setPickedAgent(effectiveAgent);
+    }
+  }, [effectiveAgent, pickedAgent]);
 
   const effectiveAgentChoice = useMemo(
     () => agentChoices.find((choice) => choice.id === effectiveAgent && choice.launchable),
@@ -152,6 +160,7 @@ export function ComposerRemoteTargetPicker({
   }
 
   if (!activeRunner) {
+    const isPlatformGateway = store.connectionMode === 'platform-gateway';
     return (
       <div className="composer-remote-empty">
         <span className="composer-remote-empty-icon" aria-hidden="true">
@@ -163,6 +172,21 @@ export function ComposerRemoteTargetPicker({
             ? 'Start Osmat on your PC to bring osmat-runner online; this list updates automatically.'
             : '在电脑端启动 Osmat（自动随启 osmat-runner）后将自动出现在此列表。'}
         </p>
+        <button
+          type="button"
+          className="btn btn-compact btn-primary"
+          onClick={() => {
+            onClose();
+            onOpenGatewaySettings();
+          }}
+        >
+          <IconSliders size={13} />
+          <span>
+            {isPlatformGateway
+              ? (isEn ? 'Pair a Computer' : '前往绑定电脑设备')
+              : (isEn ? 'Open Workstation Settings' : '前往工作站设置')}
+          </span>
+        </button>
         <span className="remote-session-shimmer-label">
           {isEn ? 'Auto-syncing workstations…' : '正在后台自动同步工作站…'}
         </span>
@@ -357,9 +381,10 @@ export function ComposerRemoteTargetPicker({
         <button
           type="button"
           className="composer-ws-footer-btn"
-          disabled={!activeRunner.online || !effectiveAgentChoice}
+          disabled={!activeRunner.online || !effectiveAgentChoice || !activeRunner.remoteFsSupported}
+          title={!activeRunner.remoteFsSupported ? (isEn ? 'Remote folder browsing is not supported on this workstation.' : '该工作站不支持远端目录浏览') : undefined}
           onClick={() => {
-            if (!activeRunner.online) return;
+            if (!activeRunner.online || !activeRunner.remoteFsSupported) return;
             onClose();
             onBrowseRemoteFolder(activeRunner, effectiveAgent);
           }}
@@ -393,6 +418,7 @@ export function ComposerRemoteAgentPopover({
   anchorRef,
   onSelectRemote,
   onSelectLocal,
+  onOpenWorkstationSettings,
 }: {
   runners: readonly RemoteRunnerInfo[];
   localAgents: OsmatProductStore['agents'];
@@ -405,6 +431,7 @@ export function ComposerRemoteAgentPopover({
   anchorRef: RefObject<HTMLElement | null>;
   onSelectRemote: (runner: RemoteRunnerInfo, choice: RemoteAgentChoice) => void;
   onSelectLocal: (id: string) => void;
+  onOpenWorkstationSettings?: () => void;
 }) {
   const boxStyle = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: 298 });
   const devices = [...runners].sort((left, right) =>
@@ -440,7 +467,24 @@ export function ComposerRemoteAgentPopover({
           </>
         ) : null}
         {devices.length === 0 && hideLocalAgents ? (
-          <div className="composer-ctx-empty">{isEn ? 'No workstations bound yet' : '尚未绑定在线工作站'}</div>
+          <div className="composer-remote-empty">
+            <strong>{isEn ? 'No workstations bound yet' : '尚未绑定在线工作站'}</strong>
+            <p>
+              {isEn
+                ? 'Pair a computer in Settings to choose an online workstation and agent.'
+                : '在设置中绑定电脑设备后，即可选择在线工作站与 Agent。'}
+            </p>
+            {onOpenWorkstationSettings ? (
+              <button
+                type="button"
+                className="btn btn-compact btn-primary"
+                onClick={onOpenWorkstationSettings}
+              >
+                <IconSliders size={13} />
+                <span>{isEn ? 'Pair a Computer' : '前往绑定电脑设备'}</span>
+              </button>
+            ) : null}
+          </div>
         ) : null}
         {devices.map(runner => {
           const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });

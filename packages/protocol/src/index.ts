@@ -12,3 +12,5 @@ export * from './magpie-cloud.js';
 export * from './dovet.js';
 export * from './device-telemetry.js';
 export * from './collaboration.js';
+export * from './session-tree.js';
+

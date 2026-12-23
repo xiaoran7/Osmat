@@ -14,6 +14,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
+import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
@@ -35,6 +36,7 @@ import {
   enrichSessionsWithRunners,
   resolveCandidateConnectPlan,
 } from '../src/lib/agenthubSessionTree';
+import { resolveCodexControlView } from '../src/lib/codexControlView';
 import {
   buildCleanRunnerWorkspaces,
   formatAgentHubBannerError,
@@ -123,25 +125,25 @@ function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo
       { id: 'antigravity', label: 'Antigravity', kind: 'native', available: true, launchable: true },
     ],
     workspaces: [
-      'ws-2025-01-01-new-chat-777b28b8e8186b78',
-      'ws-Example-App-870b3dfdb01eb9c7',
-      'ws-AgentHub-QA-20250101-9467701c96eac1b3',
-      'ws-AgentHub-QA-20250101_-ada28bf842fa765b',
+      'ws-2026-04-22-new-chat-71cd92cb5901dead',
+      'ws-Agent-Nexus-c3fb77078ae87450',
+      'ws-AgentHub-QA-20261202-a432d5c895bccc4c',
+      'ws-AgentHub-QA-20261202_-21f6b74536abcdef',
       'ws-_tmp-9988776655',
       'ws-TempDir-1122334455',
     ],
     workspaceLabels: {
-      'ws-Example-App-870b3dfdb01eb9c7': 'D: Demospace/Project/Example-App',
-      'ws-AgentHub-QA-20250101-9467701c96eac1b3': '~/Desktop/AgentHub-QA-20250101',
-      'ws-AgentHub-QA-20250101_-ada28bf842fa765b': '~/Desktop/AgentHub-QA-20250101',
-      'ws-TempDir-1122334455': 'C:/Users/demo/AppData/Local/Temp/qa-run',
+      'ws-Agent-Nexus-c3fb77078ae87450': 'D: Demospace/Project/Agent-Nexus',
+      'ws-AgentHub-QA-20261202-a432d5c895bccc4c': '~/Desktop/AgentHub-QA-20261202',
+      'ws-AgentHub-QA-20261202_-21f6b74536abcdef': '~/Desktop/AgentHub-QA-20261202',
+      'ws-TempDir-1122334455': 'C:/Users/tanner/AppData/Local/Temp/qa-run',
     },
     candidates: [
       {
-        providerSessionId: 'antigravity_abcd0102-1111-2222-3333-444455556666',
+        providerSessionId: 'antigravity_042eee58-1111-2222-3333-444455556666',
         provider: 'antigravity',
         title: '正在执行的桌面端活跃会话',
-        workspacePath: 'D:/DemoSpace/Project/Example-App',
+        workspacePath: 'D:/DemoSpace/Project/Agent-Nexus',
         executionState: 'running',
         resumable: false,
         lastActivityAtMs: 1_700_000_000_000,
@@ -150,7 +152,7 @@ function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo
         providerSessionId: 'antigravity_old-hist-1',
         provider: 'antigravity',
         title: '很早以前的历史会话',
-        workspacePath: 'D:/DemoSpace/Project/Example-App',
+        workspacePath: 'D:/DemoSpace/Project/Agent-Nexus',
         executionState: 'idle',
         resumable: true,
         lastActivityAtMs: 1_799_000_000_000,
@@ -173,13 +175,13 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         { id: 'claude_code', label: 'Claude Code', kind: 'native', available: true, launchable: true },
         { id: 'codex', label: 'Codex', kind: 'native', available: true, launchable: true },
       ],
-      workspaces: ['ws-Example-App-870b3dfdb01eb9c7'],
-      workspace_labels: { 'ws-Example-App-870b3dfdb01eb9c7': 'D: Demospace/Project/Example-App' },
+      workspaces: ['ws-Agent-Nexus-c3fb77078ae87450'],
+      workspace_labels: { 'ws-Agent-Nexus-c3fb77078ae87450': 'D: Demospace/Project/Agent-Nexus' },
       discovery: {
         candidates: [
           {
             provider_session_id: 'antigravity_live_1',
-            workspace_path: 'ws-Example-App-870b3dfdb01eb9c7',
+            workspace_path: 'ws-Agent-Nexus-c3fb77078ae87450',
             title: 'Live Active Session',
             provider: 'antigravity',
             execution_state: 'running',
@@ -187,7 +189,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
           },
           {
             provider_session_id: 'antigravity_archived_1',
-            workspace_path: 'ws-Example-App-870b3dfdb01eb9c7',
+            workspace_path: 'ws-Agent-Nexus-c3fb77078ae87450',
             title: 'Archived Old Session',
             provider: 'antigravity',
             execution_state: 'idle',
@@ -206,10 +208,10 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     const boundWithStaleState: RemoteSessionInfo = {
       runnerId: runner.id,
       hubSessionId: 'hub_existing_1',
-      providerSessionId: 'antigravity_abcd0102-1111-2222-3333-444455556666',
-      title: 'ws-Example-App-870b3dfdb01eb9c7',
+      providerSessionId: 'antigravity_042eee58-1111-2222-3333-444455556666',
+      title: 'ws-Agent-Nexus-c3fb77078ae87450',
       agent: 'antigravity',
-      workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+      workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
       executionState: 'idle',
       controlConnected: false,
       hostGeneration: 'gen-stale-1',
@@ -234,7 +236,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(model.items[0]?.title).toBe('正在执行的桌面端活跃会话');
     expect(model.items[0]?.status.badgeKind).toBe('shimmer');
     expect(model.items[0]?.canOpen).toBe(true);
-    expect(model.items[0]?.workspaceLeaf).toBe('Example-App');
+    expect(model.items[0]?.workspaceLeaf).toBe('Agent-Nexus');
 
     // Existing bound session is reused instead of spawning a duplicate connect
     const reusePlan = resolveCandidateConnectPlan({
@@ -253,7 +255,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         providerSessionId: codexUuid,
         provider: 'codex',
         title: 'Codex Task',
-        workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+        workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
         resumable: true,
       },
       sessions: [],
@@ -275,25 +277,25 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(
       buildTakeControlCommand({
         agent: 'codex',
-        workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+        workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
         providerSessionId: codexUuid,
       }),
     ).toEqual({
       action: 'connect',
       mode: 'take_control',
-      workspace_path: 'ws-Example-App-870b3dfdb01eb9c7',
+      workspace_path: 'ws-Agent-Nexus-c3fb77078ae87450',
       provider_session_id: codexUuid,
     });
     expect(
       buildTakeControlCommand({
         agent: 'claude_code',
-        workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+        workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
         providerSessionId: 'claude_abc123',
       }),
     ).toEqual({
       action: 'connect',
       mode: 'resume',
-      workspace_path: 'ws-Example-App-870b3dfdb01eb9c7',
+      workspace_path: 'ws-Agent-Nexus-c3fb77078ae87450',
       provider_session_id: 'claude_abc123',
     });
 
@@ -381,9 +383,9 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
       runnerId: fullRunner.id,
       hubSessionId: 'hub_live_1',
       providerSessionId: fullRunner.candidates[0]!.providerSessionId,
-      title: 'ws-Example-App-870b3dfdb01eb9c7',
+      title: 'ws-Agent-Nexus-c3fb77078ae87450',
       agent: 'antigravity',
-      workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
+      workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
       executionState: 'unknown',
       controlConnected: false,
       hostGeneration: 'gen-live-2',
@@ -490,6 +492,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         }),
       ),
     );
+    expect(unifiedSidebarHtml).toMatch(/<aside [^>]*id="osmat-remote-sidebar"[\s\S]*role="separator"[^>]*aria-label="调整侧栏宽度"[^>]*>[\s\S]*<\/aside>/);
     expect(unifiedSidebarHtml).toContain('sidebar-new-chat-btn');
     expect(unifiedSidebarHtml).toContain('新建对话');
     expect(unifiedSidebarHtml).not.toContain('ah-sb-new-btn');
@@ -503,17 +506,17 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     const r1 = makeRunner();
     const r2 = makeRunner({ id: 'dev_office', deviceName: 'office-pc', online: false, candidates: [] });
 
-    const cleanWs = buildCleanRunnerWorkspaces(r1, 'ws-AgentHub-QA-20250101_-ada28bf842fa765b');
+    const cleanWs = buildCleanRunnerWorkspaces(r1, 'ws-AgentHub-QA-20261202_-21f6b74536abcdef');
     expect(cleanWs).toHaveLength(2);
     expect(cleanWs[0]).toEqual({
-      wireWorkspaceId: 'ws-Example-App-870b3dfdb01eb9c7',
-      name: 'Example-App',
-      displayPath: 'D:/DemoSpace/Project/Example-App',
+      wireWorkspaceId: 'ws-Agent-Nexus-c3fb77078ae87450',
+      name: 'Agent-Nexus',
+      displayPath: 'D:/DemoSpace/Project/Agent-Nexus',
     });
     expect(cleanWs[1]).toEqual({
-      wireWorkspaceId: 'ws-AgentHub-QA-20250101_-ada28bf842fa765b',
-      name: 'AgentHub-QA-20250101',
-      displayPath: '~/Desktop/AgentHub-QA-20250101',
+      wireWorkspaceId: 'ws-AgentHub-QA-20261202_-21f6b74536abcdef',
+      name: 'AgentHub-QA-20261202',
+      displayPath: '~/Desktop/AgentHub-QA-20261202',
     });
 
     const agents = resolveRunnerRemoteAgents(r1);
@@ -544,9 +547,9 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         currentTarget: {
           runnerId: r1.id,
           runnerName: 'demo-pc',
-          workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
-          displayPath: 'D:/DemoSpace/Project/Example-App',
-          label: 'Example-App',
+          workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
+          displayPath: 'D:/DemoSpace/Project/Agent-Nexus',
+          label: 'Agent-Nexus',
           agentType: 'claude_code',
           agentLabel: 'Claude',
         },
@@ -560,14 +563,14 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(pickerHtml).toContain('demo-pc');
     expect(pickerHtml).toContain('office-pc');
     expect(pickerHtml).toContain('离线');
-    expect(pickerHtml).toContain('Example-App');
-    expect(pickerHtml).toContain('D:/DemoSpace/Project/Example-App');
+    expect(pickerHtml).toContain('Agent-Nexus');
+    expect(pickerHtml).toContain('D:/DemoSpace/Project/Agent-Nexus');
     expect(pickerHtml).not.toContain('自动');
-    expect(pickerHtml).not.toContain('ws-Example-App-870b3dfdb01eb9c7');
-    expect(pickerHtml).not.toContain('ws-2025-01-01-new-chat-777b28b8e8186b78');
-    expect(pickerHtml).not.toContain('ws-AgentHub-QA-20250101');
+    expect(pickerHtml).not.toContain('ws-Agent-Nexus-c3fb77078ae87450');
+    expect(pickerHtml).not.toContain('ws-2026-04-22-new-chat-71cd92cb5901dead');
+    expect(pickerHtml).not.toContain('ws-AgentHub-QA-20261202');
     expect(pickerHtml.match(/class="composer-ws-item(?:"|\s)/g)?.length).toBe(2); // exactly 2 deduplicated workspace rows
-    expect(pickerHtml.match(/<strong>AgentHub-QA-20250101<\/strong>/g)?.length).toBe(1);
+    expect(pickerHtml.match(/<strong>AgentHub-QA-20261202<\/strong>/g)?.length).toBe(1);
 
     const composerHtml = renderToStaticMarkup(
       createElement(
@@ -580,22 +583,22 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
           initialRemoteLaunchTarget: {
             runnerId: r1.id,
             runnerName: 'demo-pc',
-            workspacePath: 'ws-Example-App-870b3dfdb01eb9c7',
-            displayPath: 'D:/DemoSpace/Project/Example-App',
-            label: 'Example-App',
+            workspacePath: 'ws-Agent-Nexus-c3fb77078ae87450',
+            displayPath: 'D:/DemoSpace/Project/Agent-Nexus',
+            label: 'Agent-Nexus',
             agentType: 'claude_code',
             agentLabel: 'Claude',
           },
         }),
       ),
     );
-    expect(composerHtml).toContain('demo-pc · Example-App');
+    expect(composerHtml).toContain('demo-pc · Agent-Nexus');
     expect(composerHtml).toContain('placeholder="输入消息，按 / 查看命令"');
     expect(composerHtml).toContain('aria-label="语音输入"');
     expect(composerHtml).toContain('>Claude</span>');
     expect(composerHtml).toContain('is-remote-agent-trigger');
     expect(composerHtml).not.toContain('Codex Business Fast');
-    expect(composerHtml).not.toContain('ws-Example-App-870b3dfdb01eb9c7');
+    expect(composerHtml).not.toContain('ws-Agent-Nexus-c3fb77078ae87450');
   });
 
   it('Phase 1 sibling-bug sweep: global toast dedup, zero-flash bootstrap merge & runner deviceName resolution', () => {
@@ -638,13 +641,13 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(mergedBumped[0]?.updatedAt).toBe('2026-12-09T12:01:00Z');
 
     // 3. AgentHubRemoteCard & SidebarAgentHubPanel resolve deviceName instead of raw dev_... runnerId
-    const runner = makeRunner({ id: 'dev_0d558286206ce5c17e32e4cae21dea86', deviceName: 'demo-pc' });
+    const runner = makeRunner({ id: 'dev_68f670f32263c1ca7dfcef21ca50793a', deviceName: 'demo-pc' });
     const session: RemoteSessionInfo = {
       runnerId: runner.id,
       hubSessionId: 'hub_abc',
       title: '构建验证',
       agent: 'codex',
-      workspacePath: 'D:/DemoSpace/Project/Example-App',
+      workspacePath: 'D:/DemoSpace/Project/Agent-Nexus',
       executionState: 'unknown',
       controlConnected: false,
       online: true,
@@ -680,7 +683,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
       ),
     );
     expect(sidebarHtml).toContain('demo-pc');
-    expect(sidebarHtml).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+    expect(sidebarHtml).not.toContain('dev_68f670f32263c1ca7dfcef21ca50793a');
 
     // Verify AgentHubRemoteCard renders deviceName (zero raw dev_... in visible text)
     const cardHtml = renderToStaticMarkup(
@@ -689,6 +692,81 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     const cardVisibleText = cardHtml.replace(/<[^>]+>/g, ' ');
     expect(cardVisibleText).toContain('AgentHub 洞察与执行器');
     expect(cardVisibleText).toContain('demo-pc (在线)');
-    expect(cardVisibleText).not.toContain('dev_0d558286206ce5c17e32e4cae21dea86');
+    expect(cardVisibleText).not.toContain('dev_68f670f32263c1ca7dfcef21ca50793a');
+
+    // 4. Codex Desktop-occupied preview keeps AgentHubControlStrip mounted with muted pill and no takeover button
+    const codexId = '019d7000-0000-7000-8000-000000000001';
+    const desktopRunner = makeRunner({
+      id: 'pc-codex',
+      candidates: [{
+        provider: 'codex',
+        providerSessionId: codexId,
+        title: 'Desktop Active Task',
+        workspacePath: 'osmat/apps/web',
+        executionState: 'running',
+        desktopActive: true,
+      }],
+    });
+    const prevDesktopSession: RemoteSessionInfo = {
+      ...session,
+      runnerId: desktopRunner.id,
+      providerSessionId: codexId,
+      bindingStateAtMs: 100,
+      desktopActive: false,
+    };
+    const syncedDesktop = stabilizeSessions(
+      [prevDesktopSession],
+      [{ ...prevDesktopSession, desktopActive: true, executionState: 'running' }],
+      200,
+    );
+    expect(syncedDesktop[0]?.desktopActive).toBe(true);
+    const occupiedView = resolveCodexControlView({
+      session: syncedDesktop[0]!,
+      runner: desktopRunner,
+      sessions: syncedDesktop,
+      controlPhase: 'readonly',
+      browserOnline: true,
+      fromCache: false,
+      isEn: true,
+      waiting: false,
+      isRemoteRunning: true,
+      releasing: false,
+      hasQueued: false,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: false,
+      controlNotice: '',
+      controlReleased: false,
+    });
+    expect(occupiedView.showContext).toBe(true);
+    expect(occupiedView.desktopOccupied).toBe(true);
+    expect(occupiedView.canTakeoverIdleCodex).toBe(false);
+    const stripHtml = renderToStaticMarkup(
+      createElement(AgentHubControlStrip, {
+        control: {
+          start: async () => {},
+          stop: () => {},
+          pending: false,
+          notice: '',
+          label: null,
+          writerStatus: '',
+          released: false,
+          stopLabel: 'Stop waiting',
+          takeoverLabel: 'Take over',
+        },
+        canRelease: occupiedView.canRelease,
+        canAcquire: occupiedView.canTakeoverIdleCodex,
+        busy: false,
+        statusNote: occupiedView.slimStatusNote,
+        workspace: 'osmat/apps/web',
+        isEn: true,
+        connected: true,
+        offline: false,
+      }),
+    );
+    expect(stripHtml).toContain('pill-muted');
+    expect(stripHtml).toContain('Active in Codex Desktop');
+    expect(stripHtml).not.toContain('Take over');
+    expect(stripHtml).not.toContain('Release control');
   });
 });

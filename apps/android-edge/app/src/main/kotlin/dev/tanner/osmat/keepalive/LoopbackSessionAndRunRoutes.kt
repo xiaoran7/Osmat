@@ -4,6 +4,8 @@ import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -28,7 +30,7 @@ internal class LoopbackSessionAndRunRoutes(
     private val runCounter: AtomicLong,
     private val onRunWakeAcquire: (() -> Unit)?,
     private val onRunWakeRelease: (() -> Unit)?,
-    private val onInlineApprovalNeeded: ((approvalId: String, summary: String) -> Unit)? = null,
+    private val onInlineApprovalNeeded: ((approvalId: String, summary: String, sessionId: String?) -> Unit)? = null,
 ) {
 
     fun tryHandle(
@@ -127,11 +129,28 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
-                val approved = body["approved"].boolOrNull()
-                    ?: (body["decision"].strOrNull()?.equals("approved", ignoreCase = true) == true)
+                val approvedPrim = body["approved"] as? JsonPrimitive
+                val approved = if (approvedPrim != null && !approvedPrim.isString) approvedPrim.booleanOrNull else null
+                if (approved == null) {
+                    respond(400, """{"ok":false,"error":"invalid_approval_payload","message":"Request body must include boolean approved."}""")
+                    return true
+                }
                 val allowInSession = body["allowInSession"].boolOrNull() == true
                 val reason = body["reason"].strOrNull()
-                val res = runRegistry.resolveApproval(approvalId, approved, allowInSession, reason)
+                val scopeSessionId = body["sessionId"].strOrNull()
+                val scopeRunId = body["runId"].strOrNull()
+                val res = runRegistry.resolveApproval(approvalId, approved, allowInSession, reason, scopeSessionId, scopeRunId)
+                if (res.conflict != null) {
+                    respond(
+                        409,
+                        buildJsonObject {
+                            put("ok", false)
+                            put("error", res.conflict)
+                            put("message", res.message ?: "Approval $approvalId scope conflict.")
+                        }.toString(),
+                    )
+                    return true
+                }
                 if (!res.found) {
                     respond(404, """{"ok":false,"error":"not_found","message":"Approval $approvalId not found."}""")
                     return true
@@ -445,7 +464,9 @@ internal class LoopbackSessionAndRunRoutes(
                             code = code,
                             reason = reason,
                             risk = risk,
-                            onInlineNotify = onInlineApprovalNeeded,
+                            onInlineNotify = onInlineApprovalNeeded?.let { cb ->
+                                { approvalId, summary -> cb(approvalId, summary, sessionId) }
+                            },
                         )
                     }
                 } else {

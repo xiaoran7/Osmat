@@ -1,0 +1,228 @@
+/**
+ * Strict local runner `/api/status` HTTP probe & host supervision helpers (`runner-status-probe.ts`).
+ * - Accepts HTTP 200 only when `Content-Type` is `application/json` and the JSON payload carries
+ *   genuine `osmat-runner` / `agenthub-runner` status markers (never generic `{ ok: true }`).
+ * - Accepts HTTP 401/403 only when `Content-Type` is `application/json` and the body matches
+ *   the runner auth contract (`{"error":"unauthorized"}` or `{"error":"csrf_required"}`).
+ * - Flags any other HTTP response on the configured port as `portOccupiedByOther: true`.
+ * - Enforces single-supervisor ownership when Tauri manages `osmat-runner` under `FloorJobCage`.
+ * Author: Tanner
+ */
+
+export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
+
+export interface RunnerActionResult {
+  ok: boolean;
+  statusCode: number;
+  status: DesktopRunnerStatus;
+  error?: string;
+  message?: string;
+}
+
+export interface RunnerBindOutcome {
+  ok: boolean;
+  alreadyBound?: boolean;
+  deviceId?: string | null;
+  boundGateway?: string | null;
+  status: DesktopRunnerStatus;
+  error?: string;
+  message?: string;
+}
+
+export interface DesktopRunnerStatus {
+  state: DesktopRunnerState;
+  running: boolean;
+  managedByOsmat: boolean;
+  supervisedBy: 'tauri-host' | 'osmat-server';
+  binaryFound: boolean;
+  binaryName: string | null;
+  binaryPath: string | null;
+  port: number;
+  consoleUrl: string;
+  deviceId: string | null;
+  deviceName: string | null;
+  boundGateway: string | null;
+  remoteConnected?: boolean | null;
+  remoteTransport?: string | null;
+  remoteEndpoint?: string | null;
+  hostGeneration?: string | null;
+  configDir: string;
+  configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
+  unifiedHomeActive: boolean;
+  legacyMigrationAvailable: boolean;
+  pid: number | null;
+  lastError: string | null;
+}
+
+export interface LocalStatusProbe {
+  reachable: boolean;
+  portOccupiedByOther: boolean;
+  remoteConnected: boolean | null;
+  remoteTransport: string | null;
+  remoteEndpoint: string | null;
+  hostGeneration: string | null;
+}
+
+export const DEFAULT_HOST_SUPERVISED_WAIT_MS = 9_000;
+export const HOST_SUPERVISED_POLL_INTERVAL_MS = 250;
+
+const EMPTY_PROBE: LocalStatusProbe = {
+  reachable: false,
+  portOccupiedByOther: false,
+  remoteConnected: null,
+  remoteTransport: null,
+  remoteEndpoint: null,
+  hostGeneration: null,
+};
+
+export function isRunnerSupervisedByHost(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OSMAT_RUNNER_SUPERVISED_BY_HOST === '1';
+}
+
+export function resolveRunnerSupervisor(env: NodeJS.ProcessEnv = process.env): 'tauri-host' | 'osmat-server' {
+  return isRunnerSupervisedByHost(env) ? 'tauri-host' : 'osmat-server';
+}
+
+export function resolveHostSupervisedWaitMs(optionMs?: number): number {
+  if (typeof optionMs !== 'number' || !Number.isFinite(optionMs)) {
+    return DEFAULT_HOST_SUPERVISED_WAIT_MS;
+  }
+  return Math.max(0, Math.floor(optionMs));
+}
+
+export function formatRunnerPortConflictMessage(port: number): string {
+  return `端口 127.0.0.1:${port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。`;
+}
+
+export function buildHostSupervisedStartBlockedResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: false,
+    statusCode: 409,
+    status,
+    error: 'RUNNER_SUPERVISED_BY_HOST',
+    message: '本机 osmat-runner 由桌面宿主托管，Node Hub 不再重复拉起子进程；请在桌面端设置或托盘中启动。',
+  };
+}
+
+export async function waitForHostSupervisedRunner(
+  initialStatus: DesktopRunnerStatus,
+  refreshStatus: () => Promise<DesktopRunnerStatus>,
+  waitMs: number,
+  pollIntervalMs = HOST_SUPERVISED_POLL_INTERVAL_MS,
+): Promise<DesktopRunnerStatus> {
+  let current = initialStatus;
+  const deadline = Date.now() + Math.max(0, waitMs);
+  while (!current.running && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+    current = await refreshStatus();
+  }
+  return current;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isJsonContentType(headers: Headers | undefined): boolean {
+  const ct = headers?.get('content-type')?.toLowerCase() ?? '';
+  return ct.includes('application/json');
+}
+
+function isRunnerStatusPayload(raw: Record<string, unknown>, body: Record<string, unknown>): boolean {
+  return (
+    raw.type === 'status' ||
+    body.type === 'status' ||
+    typeof body.host_generation === 'string' ||
+    typeof body.remote_connected === 'boolean' ||
+    typeof body.remote_enabled === 'boolean' ||
+    Array.isArray(body.workspaces)
+  );
+}
+
+function isRunnerAuthErrorPayload(raw: Record<string, unknown>): boolean {
+  return raw.error === 'unauthorized' || raw.error === 'csrf_required';
+}
+
+async function readJsonObject(res: Response): Promise<Record<string, unknown> | null> {
+  if (!isJsonContentType(res.headers) || typeof res.text !== 'function') {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(await res.text()) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function probeLocalRunnerStatus(
+  port: number,
+  tokens: readonly string[],
+  fetchImpl: typeof fetch,
+  timeoutMs = 4_000,
+): Promise<LocalStatusProbe> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const attempts: Array<string | null> = tokens.length > 0 ? [...tokens] : [null];
+    let res: Response | null = null;
+    for (let i = 0; i < attempts.length; i += 1) {
+      const tok = attempts[i];
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      res = await fetchImpl(`http://127.0.0.1:${port}/api/status`, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: ac.signal,
+      });
+      if (res.status === 200 || (res.status !== 401 && res.status !== 403)) break;
+      if (i < attempts.length - 1) await res.body?.cancel().catch(() => undefined);
+    }
+    if (!res) return { ...EMPTY_PROBE };
+
+    if (res.status === 200) {
+      const raw = await readJsonObject(res);
+      if (!raw) return { ...EMPTY_PROBE, portOccupiedByOther: true };
+      const body = isPlainObject(raw.result) ? raw.result : raw;
+      if (!isRunnerStatusPayload(raw, body)) {
+        return { ...EMPTY_PROBE, portOccupiedByOther: true };
+      }
+      return {
+        reachable: true,
+        portOccupiedByOther: false,
+        remoteConnected: typeof body.remote_connected === 'boolean' ? body.remote_connected : null,
+        remoteTransport:
+          typeof body.remote_transport === 'string' && body.remote_transport.trim()
+            ? body.remote_transport.trim()
+            : null,
+        remoteEndpoint:
+          typeof body.remote_endpoint === 'string' && body.remote_endpoint.trim()
+            ? body.remote_endpoint.trim()
+            : null,
+        hostGeneration:
+          typeof body.host_generation === 'string' && body.host_generation.trim()
+            ? body.host_generation.trim()
+            : null,
+      };
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      const raw = await readJsonObject(res);
+      if (raw && isRunnerAuthErrorPayload(raw)) {
+        return { ...EMPTY_PROBE, reachable: true };
+      }
+      return { ...EMPTY_PROBE, portOccupiedByOther: true };
+    }
+
+    await res.body?.cancel().catch(() => undefined);
+    return { ...EMPTY_PROBE, portOccupiedByOther: true };
+  } catch {
+    return { ...EMPTY_PROBE };
+  } finally {
+    clearTimeout(timer);
+  }
+}

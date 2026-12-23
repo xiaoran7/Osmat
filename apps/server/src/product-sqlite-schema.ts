@@ -93,6 +93,91 @@ export function buildFtsMatchQuery(raw: string): string {
   return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
 }
 
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+export function requiresLikeFallback(raw: string): boolean {
+  if (!/[\p{L}\p{N}]/u.test(raw)) return true;
+  return /[%_]|[\p{Extended_Pictographic}]/u.test(raw);
+}
+
+export function extractEntryContent(payloadJson: unknown): string {
+  if (typeof payloadJson !== 'string' || !payloadJson) return '';
+  try {
+    const parsed = JSON.parse(payloadJson) as { content?: unknown };
+    return typeof parsed?.content === 'string' ? parsed.content : '';
+  } catch {
+    return '';
+  }
+}
+
+function adjustSurrogateBounds(text: string, start: number, end: number): [number, number] {
+  let s = start;
+  let e = end;
+  if (s > 0 && s < text.length) {
+    const code = text.charCodeAt(s);
+    if (code >= 0xdc00 && code <= 0xdfff) s += 1;
+  }
+  if (e > s && e < text.length) {
+    const code = text.charCodeAt(e - 1);
+    if (code >= 0xd800 && code <= 0xdbff) e -= 1;
+  }
+  return [s, e];
+}
+
+export function extractRawSnippet(rawText: string, query: string, maxLen = 180): string {
+  const cleanText = rawText.replace(/\s+/g, ' ').trim();
+  if (!cleanText || maxLen <= 0) return '';
+  if (cleanText.length <= maxLen) return cleanText;
+
+  const lowerText = cleanText.toLowerCase();
+  const cleanQuery = query.replace(/\s+/g, ' ').trim().toLowerCase();
+  let matchIdx = cleanQuery ? lowerText.indexOf(cleanQuery) : -1;
+  let matchLen = matchIdx >= 0 ? cleanQuery.length : 0;
+
+  if (matchIdx < 0 && cleanQuery) {
+    const terms = cleanQuery.split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const term of terms) {
+      const idx = lowerText.indexOf(term);
+      if (idx >= 0) {
+        matchIdx = idx;
+        matchLen = term.length;
+        break;
+      }
+    }
+  }
+
+  if (matchIdx < 0) {
+    const budget = Math.max(1, maxLen - 1);
+    const [, end] = adjustSurrogateBounds(cleanText, 0, Math.min(cleanText.length, budget));
+    return `${cleanText.slice(0, end)}…`;
+  }
+
+  let start = Math.max(0, matchIdx - Math.floor(Math.max(0, maxLen - matchLen) / 2));
+  let end = Math.min(cleanText.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+
+  const hasPrefix = start > 0;
+  const hasSuffix = end < cleanText.length;
+  const ellipsisCount = (hasPrefix ? 1 : 0) + (hasSuffix ? 1 : 0);
+  if (ellipsisCount > 0 && end - start > maxLen - ellipsisCount) {
+    const trim = end - start - (maxLen - ellipsisCount);
+    const trimLeft = hasPrefix ? Math.ceil(trim / 2) : 0;
+    const trimRight = trim - trimLeft;
+    start = Math.min(matchIdx, start + trimLeft);
+    end = Math.max(matchIdx + Math.min(matchLen, maxLen - ellipsisCount), end - trimRight);
+    if (end - start > maxLen - ellipsisCount) {
+      end = start + (maxLen - ellipsisCount);
+    }
+  }
+
+  const [safeStart, safeEnd] = adjustSurrogateBounds(cleanText, start, end);
+  return `${hasPrefix ? '…' : ''}${cleanText.slice(safeStart, safeEnd)}${hasSuffix ? '…' : ''}`;
+}
+
 export function derivePreview(entries: readonly SessionTreeEntry[]): string {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const e = entries[i]!;
@@ -108,7 +193,7 @@ export function encodeBlob(raw: string): { data: Uint8Array | string; compressed
   return { data: deflateRawSync(Buffer.from(raw, 'utf8'), { level: 1 }), compressed: 1 };
 }
 
-export function decodeBlob(val: unknown, compressed: number): string {
+export function decodeBlob(val: unknown, compressed: number, context = 'checkpoint_blobs'): string {
   if (val === null || val === undefined) return '';
   if (compressed === 1) {
     const buf =
@@ -117,13 +202,30 @@ export function decodeBlob(val: unknown, compressed: number): string {
         : Buffer.from(String(val), 'utf8');
     try {
       return inflateRawSync(buf).toString('utf8');
-    } catch {
-      return buf.toString('utf8');
+    } catch (err) {
+      throw new Error(`Corrupt compressed checkpoint blob in "${context}": inflate failed; workspace restore aborted.`, { cause: err });
     }
   }
   if (typeof val === 'string') return val;
   if (val instanceof Uint8Array) return Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('utf8');
   return String(val);
+}
+
+// SQL NULL follows the latest entry, the empty string represents an explicit root.
+export function encodeActiveLeafId(id: string | null | undefined): string | null {
+  return id === null ? '' : id?.trim() || null;
+}
+
+function normalizeAllowedTools(tools: unknown): string[] {
+  if (tools === undefined) return [];
+  if (!Array.isArray(tools) || tools.some(tool => typeof tool !== 'string')) {
+    throw new Error('Invalid session allowedTools');
+  }
+  return [...new Set(tools.map(tool => tool.trim()).filter(Boolean))];
+}
+
+export function encodeAllowedTools(tools: readonly string[] | undefined): string {
+  return JSON.stringify(normalizeAllowedTools(tools));
 }
 
 export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRow {
@@ -134,6 +236,10 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
       if (Array.isArray(parsed)) todos = parsed as TodoChecklistItem[];
     } catch { /* ignore */ }
   }
+  const activeLeafId = typeof row.active_leaf_id === 'string' ? row.active_leaf_id || null : undefined;
+  const allowedTools = row.allowed_tools_json === '[]'
+    ? []
+    : normalizeAllowedTools(JSON.parse(String(row.allowed_tools_json)));
   return {
     sessionId: String(row.session_id),
     title: String(row.title ?? '新建对话'),
@@ -151,6 +257,8 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     updatedAt: String(row.updated_at ?? ''),
     ...(typeof row.parent_session_id === 'string' && row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
     ...(typeof row.branched_from_entry_id === 'string' && row.branched_from_entry_id ? { branchedFromEntryId: row.branched_from_entry_id } : {}),
+    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
+    ...(allowedTools.length ? { allowedTools } : {}),
     todos,
     entryCount: Number(row.entry_count ?? 0),
     lastPreview: String(row.last_preview ?? ''),
@@ -204,6 +312,8 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     updated_at TEXT NOT NULL,
     parent_session_id TEXT,
     branched_from_entry_id TEXT,
+    active_leaf_id TEXT,
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
     todos_json TEXT NOT NULL DEFAULT '[]',
     entry_count INTEGER NOT NULL DEFAULT 0,
     last_preview TEXT NOT NULL DEFAULT ''
@@ -257,6 +367,10 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
     fts_rowid INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS session_title_fts_seq (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT
+  );
 `;
 
 export function probeFtsTableAvailable(db: SqliteDatabaseLike): boolean {
@@ -272,28 +386,68 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer >= 5) {
+  if (userVer >= 7) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
-  if (userVer > 0 && userVer < 4) {
-    try { db.exec('DROP TABLE IF EXISTS session_fts;'); } catch { /* ignore */ }
-  }
-
-  db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
-  if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'effort')) {
-    db.exec("ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''");
-  }
-
-  let ftsMode: 'unicode61' | 'none' = 'none';
+  db.exec('BEGIN IMMEDIATE');
   try {
-    db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(session_id UNINDEXED, entry_id UNINDEXED, body, tokenize='unicode61');`);
-    ftsMode = probeFtsTableAvailable(db) ? 'unicode61' : 'none';
-  } catch {
-    ftsMode = 'none';
+    if (userVer > 0 && userVer < 4) {
+      db.exec('DROP TABLE IF EXISTS session_fts;');
+    }
+
+    db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
+    const sessionColumns = new Set(
+      db.prepare('PRAGMA table_info(sessions)').all().map((column) => String(column.name)),
+    );
+    if (!sessionColumns.has('effort')) {
+      db.exec("ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''");
+    }
+    if (!sessionColumns.has('active_leaf_id')) {
+      db.exec('ALTER TABLE sessions ADD COLUMN active_leaf_id TEXT');
+    }
+    if (!sessionColumns.has('allowed_tools_json')) {
+      db.exec("ALTER TABLE sessions ADD COLUMN allowed_tools_json TEXT NOT NULL DEFAULT '[]'");
+    }
+
+    const legacy = db.prepare("SELECT v FROM kv_store WHERE k = 'session_ext_map'").get();
+    if (legacy) {
+      migrateSessionExtensions(db, String(legacy.v));
+      db.exec("DELETE FROM kv_store WHERE k = 'session_ext_map'");
+    }
+
+    try {
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_title_fts_map_rowid ON session_title_fts_map (fts_rowid);`);
+    } catch { /* legacy DBs may contain pre-existing colliding rowids; new allocations still check uniqueness */ }
+
+    let ftsMode: 'unicode61' | 'none' = 'none';
+    try {
+      db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(session_id UNINDEXED, entry_id UNINDEXED, body, tokenize='unicode61');`);
+      ftsMode = probeFtsTableAvailable(db) ? 'unicode61' : 'none';
+    } catch {
+      ftsMode = 'none';
+    }
+    db.exec('PRAGMA user_version = 7;');
+    db.exec('COMMIT');
+    return ftsMode;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
-  db.exec('PRAGMA user_version = 5;');
-  return ftsMode;
+}
+
+function migrateSessionExtensions(db: SqliteDatabaseLike, raw: string): void {
+  const extensions: unknown = JSON.parse(raw);
+  if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) {
+    throw new Error('Invalid session_ext_map');
+  }
+  const update = db.prepare('UPDATE sessions SET active_leaf_id = ?, allowed_tools_json = ? WHERE session_id = ?');
+  for (const [id, value] of Object.entries(extensions)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid session extension');
+    const { activeLeafId, allowedTools } = value;
+    if (activeLeafId != null && typeof activeLeafId !== 'string') throw new Error('Invalid session activeLeafId');
+    update.run(encodeActiveLeafId(activeLeafId), encodeAllowedTools(allowedTools), id);
+  }
 }
 
 export interface LegacyJsonMigrationPayload {
@@ -322,7 +476,7 @@ export function loadLegacyJsonMigrationData(dataDir: string, maxCheckpoints: num
   return {
     hasAnyLegacy,
     legacySessionsExists,
-    sessions: loadPersistedSessions(dataDir),
+    sessions: loadPersistedSessions(dataDir, { cleanupLegacy: false }),
     checkpoints: loadPersistedCheckpoints(dataDir, maxCheckpoints),
     settings: readJsonFileSafe<Record<string, unknown>>(join(dataDir, 'product-settings.json')),
     skills: readJsonFileSafe<SkillDocument[]>(join(dataDir, 'product-skills.json')),

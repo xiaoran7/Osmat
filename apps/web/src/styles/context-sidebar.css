@@ -162,15 +162,15 @@
 
 /* Right Context Sidebar — Docked Resizable Panel Inside Bottom-Right Workspace DOM */
 .context-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
   width: 6px;
-  margin-inline: -3px;
-  flex-shrink: 0;
-  height: 100%;
   cursor: col-resize;
   z-index: 44;
   background: transparent;
   touch-action: none;
-  position: relative;
   transition: background-color 0.15s ease;
 }
 .context-sidebar-resizer::after {
@@ -186,14 +186,15 @@
 }
 .context-sidebar-resizer:hover::after,
 .context-sidebar-resizer:focus-visible::after,
-body.is-resizing-sidebar .context-sidebar-resizer::after {
+.context-sidebar-resizer:active::after {
   background: var(--cds-clay);
 }
 .context-sidebar-resizer:focus-visible {
-  outline: none;
+  outline-offset: -2px;
 }
 
 .osmat-context-sidebar {
+  position: relative;
   width: var(--ctx-sidebar-width, 356px);
   min-width: 280px;
   max-width: 580px;
@@ -402,6 +403,13 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
   background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600;
 }
 .ctx-host-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
+.ctx-host-chip-suffix {
+  flex-shrink: 0; font-size: 10.5px; font-weight: 500; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in oklab, var(--remote-ink) 8%, transparent); color: var(--remote-secondary);
+}
+.ctx-host-chip.active .ctx-host-chip-suffix {
+  background: color-mix(in oklab, var(--cds-clay) 18%, transparent); color: var(--cds-clay-ink);
+}
 
 .ctx-host-card {
   padding: 11px 12px; border-radius: 14px; border: 1px solid var(--remote-line);
@@ -465,8 +473,27 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
 .ctx-host-bar-fill.tone-ok { background: var(--remote-green); }
 .ctx-host-bar-fill.tone-warn { background: var(--warn-ink, var(--remote-amber)); }
 .ctx-host-bar-fill.tone-danger { background: var(--remote-red); }
+.ctx-host-bar-fill.tone-unknown { background: transparent; }
+
+.ctx-host-freshness {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  font-size: 11px; color: var(--remote-secondary); min-height: 20px;
+}
+.ctx-host-freshness-meta { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.ctx-host-fresh-pill {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; border: 0;
+  font: inherit; font-size: 10.5px; font-weight: 500; background: var(--well-bg, var(--cds-surface-0)); color: var(--remote-secondary);
+}
+.ctx-host-fresh-pill.is-stale { background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600; cursor: pointer; }
+.ctx-host-fresh-pill.is-stale:disabled { opacity: 0.6; cursor: default; }
 
 .ctx-host-skeleton { display: flex; flex-direction: column; gap: 7px; }
+.ctx-host-error {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: 10px; border: 1px solid var(--remote-line); background: var(--well-bg, var(--cds-surface-0));
+}
+.ctx-host-error-msg { margin: 0; flex: 1 1 auto; min-width: 0; color: var(--remote-secondary); }
+.ctx-host-retry-btn { flex-shrink: 0; }
 .ctx-host-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding-top: 2px; }
 .ctx-host-actions .btn { white-space: nowrap; }
 .ctx-host-rd-btn { flex: 1 1 auto; justify-content: center; }

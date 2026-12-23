@@ -23,6 +23,12 @@ export interface OsmatNotificationDispatchPrefs {
   ntfyToken: string;
 }
 
+export interface OsmatNotificationMetadata {
+  type?: 'reply' | 'approval' | 'test' | 'alert';
+  sessionId?: string;
+  approvalId?: string;
+}
+
 export type NotificationPermissionState = 'granted' | 'prompt' | 'blocked' | 'unsupported';
 export type NotificationPermissionRequestResult = 'granted' | 'pending' | 'blocked' | 'unsupported';
 
@@ -172,6 +178,7 @@ export async function dispatchOsmatNotification(
   forceEvenIfFocused = false,
   onClick?: () => void,
   nativeAlreadyHandlesAlert = false,
+  meta?: OsmatNotificationMetadata,
 ): Promise<{ localShown: boolean; ntfySent: boolean; ntfyError?: string; fcmSent?: boolean; fcmError?: string }> {
   if (notifPrefs.enabled === false && !forceEvenIfFocused) {
     return { localShown: false, ntfySent: false };
@@ -254,7 +261,9 @@ export async function dispatchOsmatNotification(
     const fcmRes = await sendFcmPushNotification({
       title,
       body,
-      type: 'alert',
+      type: meta?.type ?? 'alert',
+      ...(meta?.sessionId?.trim() ? { sessionId: meta.sessionId.trim() } : {}),
+      ...(meta?.approvalId?.trim() ? { approvalId: meta.approvalId.trim() } : {}),
       suppressWhenPcActive: !forceEvenIfFocused && notifPrefs.smartPcActiveMute !== false,
     });
     fcmSent = fcmRes.ok && fcmRes.sent > 0;

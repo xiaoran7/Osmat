@@ -33,14 +33,21 @@ data class WorkApproval(
         }
 
         fun remote(hello: JsonObject?, session: String, turn: String, generation: String): WorkApproval? {
-            if (turn.isBlank() || generation.isBlank() || session.isBlank()) return null
+            if (generation.isBlank() || session.isBlank()) return null
             val pending = hello?.get("pending_approvals") as? JsonArray ?: return null
-            val request = pending.filterIsInstance<JsonObject>().firstOrNull {
-                it.text("hub_session_id") == session && it.text("turn_id") == turn &&
-                    it.text("host_generation") == generation && it.text("approval_id").isNotEmpty()
+            val candidates = pending.filterIsInstance<JsonObject>().filter {
+                it.text("hub_session_id") == session &&
+                    it.text("host_generation") == generation &&
+                    it.text("approval_id").isNotEmpty()
+            }
+            val request = if (turn.isNotBlank()) {
+                candidates.firstOrNull { it.text("turn_id") == turn }
+            } else {
+                candidates.singleOrNull()
             } ?: return null
+            val resolvedTurn = turn.ifBlank { request.text("turn_id") }
             return WorkApproval(
-                request.text("approval_id"), turn, generation, request.text("tool_name"),
+                request.text("approval_id"), resolvedTurn, generation, request.text("tool_name"),
                 request.text("command_preview").ifBlank { request.text("path") }, request.text("description"),
                 request.text("risk_level"), (request["can_approve"] as? JsonPrimitive)?.booleanOrNull != false,
                 (request["can_decline"] as? JsonPrimitive)?.booleanOrNull != false,

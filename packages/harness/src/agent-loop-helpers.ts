@@ -206,7 +206,7 @@ export function seedPriorMessages(
   return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
 }
 
-export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireConversationMessage[] {
+export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensureLeadingUser = true): WireConversationMessage[] {
   const seeded: WireConversationMessage[] = [];
   let pendingCallIds = new Map<string, string>(); // callId -> toolName
 
@@ -243,6 +243,10 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireC
   };
 
   for (const entry of orderedEntries) {
+    if (isManualCompactMetaEntry(entry)) {
+      continue;
+    }
+
     if (entry.kind === 'compaction' && entry.content) {
       flushDanglingToolCalls();
       seeded.push({ role: 'user', content: `[Context Checkpoint Summary]\n${entry.content}` });
@@ -311,7 +315,7 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireC
   }
 
   flushDanglingToolCalls();
-  if (seeded.length > 0 && seeded[0]?.role === 'assistant') {
+  if (ensureLeadingUser && seeded[0]?.role === 'assistant') {
     seeded.unshift({ role: 'user', content: '[Continued session context]' });
   }
   return seeded;
@@ -537,9 +541,26 @@ export function buildStructuredCompactionSummary(params: {
   return parts.join('\n');
 }
 
+export function isManualCompactUserEntry(entry: SessionTreeEntry): boolean {
+  return entry.kind === 'user' && /^\/compact(?:\s|$)/i.test((entry.content ?? '').trim());
+}
+
+export function isManualCompactMetaEntry(entry: SessionTreeEntry): boolean {
+  return isManualCompactUserEntry(entry) || (entry.kind === 'assistant' && entry.title === 'Manual Compaction');
+}
+
+export function isCountedUserTurnEntry(entry: SessionTreeEntry): boolean {
+  return (
+    entry.kind === 'user' &&
+    entry.title !== 'Live Steer Instruction' &&
+    entry.title !== 'Owner Approval Note' &&
+    !isManualCompactUserEntry(entry)
+  );
+}
+
 /**
- * Picks a safe `firstKeptEntryId` snapped to a clean `user` turn boundary, respecting
- * either Pi's `keepRecentTokens` token budget or a minimum number of recent user exchanges.
+ * Prefer complete user exchanges. Within a long autonomous run, cut before a
+ * retained assistant batch so its signatures and tool results stay together.
  */
 export function findFirstKeptEntryId(
   entries: SessionTreeEntry[],
@@ -557,22 +578,30 @@ export function findFirstKeptEntryId(
       : entries;
   if (scopedEntries.length === 0) return null;
   let keptUsers = 0;
+  let keptAssistants = 0;
+  let assistantCut: string | undefined;
+  let hasOlderAssistant = false;
   let accumTokens = 0;
   let lastUserCandidate: string | null = null;
+  const enough = (count: number) => keepRecentTokens && keepRecentTokens > 0
+    ? accumTokens >= keepRecentTokens : count >= keepExchanges;
 
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
+    if (isManualCompactMetaEntry(e)) continue;
     accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : Math.max(12, Math.ceil((e.content?.length ?? 0) / 4));
-    if (e.kind === 'user' && e.title !== 'Live Steer Instruction' && e.title !== 'Owner Approval Note') {
+    if (e.kind === 'assistant' && e.toolStatus !== 'failed' && (e.content || e.toolCalls?.length)) {
+      if (assistantCut) hasOlderAssistant = true;
+      keptAssistants++;
+      if (!assistantCut && enough(keptAssistants)) assistantCut = e.id;
+    }
+    if (isCountedUserTurnEntry(e)) {
       keptUsers += 1;
       lastUserCandidate = e.id;
-      if (keepRecentTokens && keepRecentTokens > 0) {
-        if (accumTokens >= keepRecentTokens) return e.id;
-      } else if (keptUsers >= keepExchanges) {
-        return e.id;
-      }
+      if (enough(keptUsers) && (i > 0 || keptUsers > 1)) return e.id;
     }
   }
+  if (assistantCut && hasOlderAssistant) return assistantCut;
   return lastUserCandidate ?? scopedEntries[0]?.id ?? null;
 }
 

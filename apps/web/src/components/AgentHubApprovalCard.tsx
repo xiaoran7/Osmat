@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RemotePendingApproval, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import { interventionKey } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { IconCheck, IconClose, IconShieldKey } from './Icons';
 
 type Choice = 'allow' | 'decline' | 'cancel';
-type Feedback = { choice: Choice; status: 'submitting' | 'pending' | 'confirmed' | 'failed' };
+type Feedback = { choice: Choice; status: 'submitting' | 'pending' | 'confirmed' | 'already_resolved' | 'failed' };
 
 export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
   approval: RemotePendingApproval;
@@ -13,10 +14,12 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
   isEn: boolean;
 }) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const submittingRef = useRef(false);
   const decision = approval.decision;
-  const status = feedback?.status === 'pending' ? decision?.status ?? 'pending' : feedback?.status ?? decision?.status;
+  const status = feedback?.status ?? decision?.status;
   const choice = feedback?.choice ?? (decision?.approved ? 'allow' : 'decline');
-  const busy = status === 'submitting' || agentHub.cmdBusy || agentHub.resolvingIds.has(approval.approvalId);
+  const busy = status === 'submitting' || agentHub.cmdBusy ||
+    agentHub.resolvingIds.has(interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId));
   const offline = !agentHub.browserOnline || !session.online;
   const stale = Boolean((session.currentTurnId && approval.turnId && session.currentTurnId !== approval.turnId) ||
     (approval.hostGeneration && session.hostGeneration && approval.hostGeneration !== session.hostGeneration));
@@ -28,11 +31,19 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
   const riskText = risk && (isEn ? { high: 'High risk', medium: 'Medium risk', low: 'Low risk' }
     : { high: '高风险', medium: '中风险', low: '低风险' })[risk];
   const submit = async (next: Choice) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setFeedback({ choice: next, status: 'submitting' });
-    const result = next === 'cancel'
-      ? await agentHub.sendSessionCommand({ action: 'interrupt' }, '取消当前轮次') && 'pending'
-      : await agentHub.resolveApproval(approval, next === 'allow', session.runnerId);
-    setFeedback({ choice: next, status: result || 'failed' });
+    try {
+      const result = next === 'cancel'
+        ? await agentHub.sendSessionCommand({ action: 'interrupt' }, '取消当前轮次') && 'pending'
+        : await agentHub.resolveApproval(approval, next === 'allow', session.runnerId);
+      setFeedback({ choice: next, status: result || 'failed' });
+    } catch {
+      setFeedback({ choice: next, status: 'failed' });
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   const { refreshSnapshot, refreshActiveHistory } = agentHub;
@@ -45,7 +56,7 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn }: {
     const deadline = setTimeout(() => setFeedback({ choice, status: 'failed' }), 15000);
     return () => { clearInterval(timer); clearTimeout(deadline); };
   }, [choice, offline, status, refreshSnapshot, refreshActiveHistory]);
-  if (status === 'confirmed' || stale) return null;
+  if (status === 'confirmed' || status === 'already_resolved' || stale) return null;
 
   const negative = cancel ? (isEn ? 'Cancel turn' : '取消本轮') : (isEn ? 'Decline' : '拒绝执行');
   const positive = isEn ? 'Allow once' : '允许一次';

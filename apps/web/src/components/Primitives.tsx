@@ -116,6 +116,7 @@ export function SegmentedControl<T extends string>({
   scrollable,
   mode = 'radio',
   idPrefix,
+  panelId,
 }: {
   ariaLabel: string;
   options: ReadonlyArray<SegmentOption<T>>;
@@ -125,6 +126,7 @@ export function SegmentedControl<T extends string>({
   scrollable?: boolean;
   mode?: 'radio' | 'tab';
   idPrefix?: string;
+  panelId?: (value: T) => string;
 }) {
   const generatedId = useId().replace(/:/g, '');
   const baseId = idPrefix ?? generatedId;
@@ -164,6 +166,7 @@ export function SegmentedControl<T extends string>({
             role={isTabMode ? 'tab' : 'radio'}
             aria-checked={isTabMode ? undefined : selected}
             aria-selected={isTabMode ? selected : undefined}
+            aria-controls={panelId?.(opt.value)}
             tabIndex={selected ? 0 : -1}
             className={`ht-seg-btn${selected ? ' active' : ''}`}
             onClick={() => {
@@ -573,7 +576,7 @@ export function ModalDialog({
       <div className="dialog-inner">
         <div className="card-header-row" style={{ marginBottom: 0 }}>
           <div>
-            <h1 id={titleId} className="section-title" style={{ margin: 0 }}>{title}</h1>
+            <h2 id={titleId} className="section-title" style={{ margin: 0 }}>{title}</h2>
             {subtitle ? <div className="muted-text">{subtitle}</div> : null}
           </div>
           <button type="button" className="remote-modal-close" onClick={() => dialogRef.current?.close()} aria-label="关闭弹窗">
@@ -608,12 +611,14 @@ export function ZeroShiftTabs<T extends string>({
   children: (tab: T) => ReactNode;
 }) {
   const baseId = useId().replace(/:/g, '');
+  const panelId = (id: T) => `${baseId}-panel-${id}`;
   return (
     <div>
       <SegmentedControl
         ariaLabel={ariaLabel}
         mode="tab"
         idPrefix={baseId}
+        panelId={panelId}
         options={tabs.map((t) => ({ value: t.id, label: t.label, ...(t.badge ? { badge: t.badge } : {}) }))}
         value={activeTab}
         onChange={onSelect}
@@ -624,6 +629,7 @@ export function ZeroShiftTabs<T extends string>({
           <div
             key={tab.id}
             role="tabpanel"
+            id={panelId(tab.id)}
             aria-labelledby={`${baseId}-tab-${tab.id}`}
             hidden={!selected}
           >

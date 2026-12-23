@@ -76,9 +76,36 @@ function createConfiguredClient(ctx: MagpiePluginRouteContext): MagpieCloudClien
   });
 }
 
+interface DashboardCacheState {
+  generation: number;
+  cache: Map<string, { at: number; data: Record<string, unknown> }>;
+  inFlight: Map<string, Promise<Record<string, unknown>>>;
+}
+
 const DASHBOARD_CACHE_TTL_MS = 8_000;
-const dashboardCache = new Map<string, { at: number; data: Record<string, unknown> }>();
-const dashboardInFlight = new Map<string, Promise<Record<string, unknown>>>();
+const dashboardCacheStates = new WeakMap<MagpiePluginStore, DashboardCacheState>();
+
+function getDashboardCacheState(store: MagpiePluginStore): DashboardCacheState {
+  let state = dashboardCacheStates.get(store);
+  if (!state) {
+    state = {
+      generation: 0,
+      cache: new Map(),
+      inFlight: new Map(),
+    };
+    dashboardCacheStates.set(store, state);
+  }
+  return state;
+}
+
+export function invalidateMagpieDashboardCache(store?: MagpiePluginStore): void {
+  if (!store) return;
+  const state = dashboardCacheStates.get(store);
+  if (!state) return;
+  state.generation += 1;
+  state.cache.clear();
+  state.inFlight.clear();
+}
 
 export async function handleMagpiePluginRoute(
   req: IncomingMessage,
@@ -111,7 +138,7 @@ export async function handleMagpiePluginRoute(
       ...(Array.isArray(body.enabledMcpServers) ? { enabledMcpServers: body.enabledMcpServers as string[] } : {}),
     };
     const updated = ctx.magpiePluginStore.updateConfig(patch);
-    dashboardCache.clear();
+    invalidateMagpieDashboardCache(ctx.magpiePluginStore);
     sendJson(res, 200, { ok: true, config: updated });
     return true;
   }
@@ -119,10 +146,17 @@ export async function handleMagpiePluginRoute(
   // 2. Live Connectivity Probe (supports draft URL/key override with strict same-origin secret isolation)
   if (method === 'POST' && pathname === '/v1/plugins/magpie/probe') {
     const body = await readJsonBody(req);
-    const eff = ctx.magpiePluginStore.resolveEffectiveConnection();
-    const overrideBase = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : '';
-    const targetBase = overrideBase || eff.baseUrl;
-    const sameOrigin = !overrideBase || hasSameUrlOrigin(targetBase, eff.baseUrl);
+    const hasReuseOverride = typeof body.reusePrimaryEndpoint === 'boolean';
+    const reuseOverride = hasReuseOverride ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint as boolean } : undefined;
+    const eff = ctx.magpiePluginStore.resolveEffectiveConnection(reuseOverride);
+    const rawDraftBase = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
+    const targetBase =
+      body.reusePrimaryEndpoint === true
+        ? eff.baseUrl
+        : body.reusePrimaryEndpoint === false
+          ? (rawDraftBase !== undefined ? rawDraftBase : eff.baseUrl)
+          : (rawDraftBase || eff.baseUrl);
+    const sameOrigin = Boolean(targetBase && eff.baseUrl && hasSameUrlOrigin(targetBase, eff.baseUrl));
     const targetKey = body.clearApiKey === true
       ? ''
       : typeof body.apiKey === 'string' && body.apiKey.trim()
@@ -215,47 +249,48 @@ export async function handleMagpiePluginRoute(
       return true;
     }
     try {
+      const state = getDashboardCacheState(ctx.magpiePluginStore);
       const window = searchParams.get('window')?.trim() || '24h';
       const forceRefresh = searchParams.get('refresh') === '1';
-      const useCache = !forceRefresh && !ctx.fetchImpl;
       const credDigest = createHash('sha256')
         .update(`${eff.apiKey}|${eff.cfClientId}|${eff.cfClientSecret}`)
         .digest('hex')
         .slice(0, 16);
       const cacheKey = `${eff.baseUrl}|${credDigest}|${window}|${rawCfg.enabled ? 1 : 0}`;
-      if (useCache) {
-        const hit = dashboardCache.get(cacheKey);
+      if (!forceRefresh) {
+        const hit = state.cache.get(cacheKey);
         if (hit && Date.now() - hit.at < DASHBOARD_CACHE_TTL_MS) {
           sendJson(res, 200, hit.data);
           return true;
         }
-        const pending = dashboardInFlight.get(cacheKey);
+        const pending = state.inFlight.get(cacheKey);
         if (pending) {
           sendJson(res, 200, await pending);
           return true;
         }
+      } else {
+        state.generation += 1;
+        state.inFlight.delete(cacheKey);
       }
+      const capturedGeneration = state.generation;
       const client = createConfiguredClient(ctx);
-      const load = client.fetchDashboardSnapshot(window).then((snapshot) => ({ ...snapshot, enabled: rawCfg.enabled }));
-      if (!useCache) {
-        sendJson(res, 200, await load);
-        return true;
-      }
-      const tracked = load
-        .then((payload) => {
-          if (payload.ok) {
-            dashboardCache.set(cacheKey, { at: Date.now(), data: payload });
-            if (dashboardCache.size > 8) {
-              const oldest = dashboardCache.keys().next().value;
-              if (oldest !== undefined) dashboardCache.delete(oldest);
+      const tracked = client
+        .fetchDashboardSnapshot(window)
+        .then((snapshot) => {
+          const payload: Record<string, unknown> = { ...snapshot, enabled: rawCfg.enabled };
+          if (payload.ok && state.generation === capturedGeneration) {
+            state.cache.set(cacheKey, { at: Date.now(), data: payload });
+            if (state.cache.size > 8) {
+              const oldest = state.cache.keys().next().value;
+              if (oldest !== undefined) state.cache.delete(oldest);
             }
           }
           return payload;
         })
         .finally(() => {
-          if (dashboardInFlight.get(cacheKey) === tracked) dashboardInFlight.delete(cacheKey);
+          if (state.inFlight.get(cacheKey) === tracked) state.inFlight.delete(cacheKey);
         });
-      dashboardInFlight.set(cacheKey, tracked);
+      state.inFlight.set(cacheKey, tracked);
       sendJson(res, 200, await tracked);
     } catch (err) {
       sendMagpieError(res, err);
@@ -287,7 +322,7 @@ export async function handleMagpiePluginRoute(
 
     if (method === 'POST' && pathname === '/v1/plugins/magpie/quotas/refresh') {
       const quotas = await client.refreshQuotas();
-      dashboardCache.clear();
+      invalidateMagpieDashboardCache(ctx.magpiePluginStore);
       sendJson(res, 200, quotas);
       return true;
     }

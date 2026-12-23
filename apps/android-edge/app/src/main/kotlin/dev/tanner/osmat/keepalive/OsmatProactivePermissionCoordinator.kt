@@ -144,7 +144,7 @@ internal object OsmatProactivePermissionCoordinator {
             hasPermission = hasPerm,
             channelHeadsUpReady = hasPerm && OsmatNotificationHelper.isAlertChannelHeadsUpReady(activity),
             batteryOptimizationIgnored = VivoPowerGuide.isIgnoringBatteryOptimizations(activity),
-            permanentlyDenied = false,
+            permanentlyDenied = OsmatNotificationHelper.isPermanentlyDenied(activity),
             shouldShowRationale = canShowRationale,
             alreadyRequestedRuntimeThisLaunch = alreadyRequestedRuntimeThisLaunch,
             alreadyCheckedCompatThisLaunch = checkedCompatThisLaunch,
@@ -160,6 +160,7 @@ internal object OsmatProactivePermissionCoordinator {
             OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION -> {
                 dismissDialog()
                 onMarkRequestedRuntimeThisLaunch()
+                OsmatNotificationHelper.prepareRuntimePermissionLaunch(activity, userInitiated = false)
                 runCatching { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }
             }
             OsmatProactivePermissionStep.WAIT_COMPAT_THEN_SHEET_NOTIFICATIONS -> {

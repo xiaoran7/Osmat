@@ -37,8 +37,15 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
+import {
+  createRemoteEnvelopeBudgetTracker,
+  createSerializedAttachmentQueue,
+  handleComposerPasteEvent,
+  type SerializedAttachmentQueue,
+} from '../lib/composerAttachmentIntake';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
@@ -77,6 +84,7 @@ export interface AgentHubComposerProps {
   stageVisible?: boolean;
   isControlled?: boolean;
   isRemoteRunning: boolean;
+  turnTransition?: 'starting' | 'stopping';
   cmdBusy: boolean;
   controlPending?: boolean;
   browserOnline: boolean;
@@ -147,6 +155,88 @@ export async function readFileAsRemoteAttachment(file: File): Promise<RemoteAtta
   });
 }
 
+export interface EnqueueAgentHubAttachmentsOptions {
+  queue: SerializedAttachmentQueue;
+  getAttachments: () => RemoteAttachmentPayload[];
+  getPromptDraft: () => string;
+  commitAttachments: (next: RemoteAttachmentPayload[]) => void;
+  session: Pick<RemoteSessionInfo, 'hubSessionId' | 'hostGeneration'>;
+  commandExtra?: Record<string, unknown>;
+  expectedScopeKey?: string;
+  getCurrentScopeKey?: () => string;
+  isEn: boolean;
+  onToast?: (message: string) => void;
+  readFile?: (file: File) => Promise<RemoteAttachmentPayload | null>;
+}
+
+export function enqueueAgentHubAttachments(
+  files: FileList | File[],
+  options: EnqueueAgentHubAttachmentsOptions,
+): Promise<boolean> {
+  const batch = Array.from(files);
+  if (batch.length === 0) return Promise.resolve(false);
+  const isScopeStale = () =>
+    options.expectedScopeKey !== undefined &&
+    options.getCurrentScopeKey !== undefined &&
+    options.getCurrentScopeKey() !== options.expectedScopeKey;
+
+  return options.queue.enqueue(async () => {
+    if (isScopeStale()) return false;
+    const currentAttachments = options.getAttachments();
+    const currentDraft = options.getPromptDraft();
+    const reader = options.readFile ?? readFileAsRemoteAttachment;
+    const promptText = currentDraft.trim() || (options.isEn ? 'Inspect the attached file(s).' : '请查看附件内容。');
+    const budgetTracker = createRemoteEnvelopeBudgetTracker(
+      {
+        hubSessionId: options.session.hubSessionId,
+        hostGeneration: options.session.hostGeneration ?? null,
+        promptText,
+        attachments: currentAttachments,
+        commandExtra: options.commandExtra,
+        mode: 'send_prompt',
+      },
+      MAX_REMOTE_COMMAND_BYTES,
+    );
+    const next: RemoteAttachmentPayload[] = [];
+    for (const file of batch) {
+      if (isScopeStale()) return false;
+      if (file.size > MAX_REMOTE_ATTACHMENT_BYTES) {
+        options.onToast?.(options.isEn ? `${file.name} exceeds 6 MiB. No files added.` : `${file.name} 超过 6 MiB，本次选择未添加`);
+        return false;
+      }
+      const parsed = await reader(file);
+      if (isScopeStale()) return false;
+      if (!parsed) {
+        options.onToast?.(options.isEn ? `Cannot read ${file.name}. No files added.` : `${file.name} 为空或无法读取，本次选择未添加`);
+        return false;
+      }
+      if (!budgetTracker.tryAppend(parsed)) {
+        options.onToast?.(options.isEn ? 'Message and attachments exceed 10 MiB. No files added.' : '消息与附件合计超过 10 MiB，本次选择未添加');
+        return false;
+      }
+      next.push(parsed);
+    }
+    if (isScopeStale()) return false;
+    if (next.length > 0) {
+      options.commitAttachments(next);
+      return true;
+    }
+    return false;
+  });
+}
+
+export function computeOpenSlashDraft(draft: string): { nextText: string; nextCursor: number } {
+  const trimmedStart = draft.trimStart();
+  if (trimmedStart.startsWith('/')) {
+    const wsIdx = trimmedStart.search(/\s/);
+    return {
+      nextText: trimmedStart,
+      nextCursor: wsIdx >= 0 ? wsIdx : trimmedStart.length,
+    };
+  }
+  return { nextText: `/${draft}`, nextCursor: 1 };
+}
+
 export const AgentHubComposer = memo(function AgentHubComposer({
   session,
   codexGoal,
@@ -158,6 +248,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   stageVisible = true,
   isControlled: _isControlled,
   isRemoteRunning,
+  turnTransition,
   cmdBusy,
   controlPending = false,
   browserOnline,
@@ -200,7 +291,16 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const permBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const lastCompEndRef = useRef<number | null>(null);
+  const sessionScopeKey = `${session.runnerId}\0${session.hubSessionId}\0${session.agent ?? ''}`;
+  const sessionScopeKeyRef = useRef<string>(sessionScopeKey);
+  sessionScopeKeyRef.current = sessionScopeKey;
+  const attachmentsRef = useRef<RemoteAttachmentPayload[]>(attachments);
+  attachmentsRef.current = attachments;
+  const promptDraftRef = useRef<string>(promptDraft);
+  promptDraftRef.current = promptDraft;
+  const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
+  if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
+  const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? sessionScopeKey : null });
 
   const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {
@@ -233,6 +333,14 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const [cursorIndex, setCursorIndex] = useState<number>(promptDraft.length);
   const [slashIndex, setSlashIndex] = useState<number>(0);
   const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
+  const prevSessionScopeRef = useRef<string>(sessionScopeKey);
+  useEffect(() => {
+    if (prevSessionScopeRef.current === sessionScopeKey) return;
+    prevSessionScopeRef.current = sessionScopeKey;
+    setCursorIndex(promptDraftRef.current.length);
+    setSlashIndex(0);
+    setDismissedSlashKey(null);
+  }, [sessionScopeKey]);
   const attachMenuOpen = openPopover === 'attach';
   const permMenuOpen = openPopover === 'perm';
   const modelMenuOpen = openPopover === 'model';
@@ -305,46 +413,43 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     };
   }, [openPopover]);
 
-  const addFiles = async (files: FileList | File[]) => {
-    let bytes = new Blob([JSON.stringify(attachments)]).size;
-    const next: RemoteAttachmentPayload[] = [];
-    for (const file of Array.from(files)) {
-      if (file.size > MAX_REMOTE_ATTACHMENT_BYTES) {
-        onToast?.(isEn ? `${file.name} exceeds 6 MiB. No files added.` : `${file.name} 超过 6 MiB，本次选择未添加`);
-        return;
-      }
-      const parsed = await readFileAsRemoteAttachment(file);
-      if (!parsed) {
-        onToast?.(isEn ? `Cannot read ${file.name}. No files added.` : `${file.name} 为空或无法读取，本次选择未添加`);
-        return;
-      }
-      bytes += new Blob([JSON.stringify(parsed)]).size + (attachments.length || next.length ? 1 : 0);
-      if (bytes > MAX_REMOTE_COMMAND_BYTES) {
-        onToast?.(isEn ? 'Encoded attachments exceed 10 MiB. No files added.' : '附件编码后超过 10 MiB，本次选择未添加');
-        return;
-      }
-      next.push(parsed);
-    }
-    if (next.length > 0) {
-      setAttachments((prev) => [...prev, ...next]);
-      triggerTactileFeedback('tick');
-    }
+  const addFiles = (files: FileList | File[]) => {
+    const expectedScopeKey = sessionScopeKeyRef.current;
+    const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
+    return enqueueAgentHubAttachments(files, {
+      queue: intakeQueueRef.current!,
+      expectedScopeKey,
+      getCurrentScopeKey: () => sessionScopeKeyRef.current,
+      getAttachments: () => attachmentsRef.current,
+      getPromptDraft: () => promptDraftRef.current,
+      commitAttachments: (next) => {
+        attachmentsRef.current = [...attachmentsRef.current, ...next];
+        setAttachments((prev) => [...prev, ...next]);
+        triggerTactileFeedback('tick');
+      },
+      session,
+      commandExtra: {
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        permission_mode: permissionMode,
+      },
+      isEn,
+      onToast,
+    });
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const files: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-    if (files.length > 0) {
-      e.preventDefault();
-      void addFiles(files);
-    }
+    handleComposerPasteEvent(e, {
+      currentText: promptDraftRef.current,
+      textarea: textareaRef.current,
+      onTextChange: (nextText, nextCursor) => {
+        promptDraftRef.current = nextText;
+        setSlashIndex(0);
+        onPromptDraftChange(nextText);
+        setCursorIndex(nextCursor);
+      },
+      onFiles: (files) => { void addFiles(files); },
+    });
   };
 
   const submit = (alternate = false) => {
@@ -359,6 +464,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
       return;
     }
+    imeGuard.reset();
     submitting.current = true;
     setOpenPopover(null);
     void onSubmitPrompt({
@@ -376,12 +482,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
-    const composing =
-      native.isComposing ||
-      native.keyCode === 229 ||
-      (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50);
-    if (composing) return;
+    if (imeGuard.isComposingKeyEvent(e)) return;
     if (slashMatch && slashMatch.items.length > 0) {
       if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIndex((i) => (i + 1) % slashMatch.items.length); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIndex((i) => (i - 1 + slashMatch.items.length) % slashMatch.items.length); return; }
@@ -401,6 +502,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const canSend = Boolean(promptDraft.trim() || attachments.length > 0);
+  const canInterruptTurn =
+    !controlPending &&
+    session.executionState !== 'releasing_control' &&
+    (turnTransition === 'starting' || turnTransition === 'stopping' || (isRemoteRunning && session.controlConnected));
 
   const openSlashMenu = () => {
     setOpenPopover(null);
@@ -408,16 +513,16 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       if (slashTokenKey) setDismissedSlashKey(slashTokenKey);
       return;
     }
-    const next = promptDraft.trim().startsWith('/') ? promptDraft : `/${promptDraft}`;
+    const { nextText, nextCursor } = computeOpenSlashDraft(promptDraft);
     setDismissedSlashKey(null);
     setSlashIndex(0);
-    onPromptDraftChange(next);
-    setCursorIndex(1);
+    onPromptDraftChange(nextText);
+    setCursorIndex(nextCursor);
     window.requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
       el.focus();
-      try { el.setSelectionRange(1, 1); } catch { /* ignore */ }
+      try { el.setSelectionRange(nextCursor, nextCursor); } catch { /* ignore */ }
     });
   };
 
@@ -440,7 +545,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           </span>
           <div className="ah-queued-actions">
             {queueLength > 1 && onQueueIndexChange && (
-              <button type="button" className="remote-card-mini-copy" aria-label={isEn ? 'Next queued message' : '查看下一条排队消息'}
+              <button type="button" className="remote-card-mini-copy"
+                aria-label={`${isEn ? 'Next queued message' : '查看下一条排队消息'} · ${queueIndex + 1}/${queueLength}`}
                 onClick={() => onQueueIndexChange((queueIndex + 1) % queueLength)}>
                 {queueIndex + 1}/{queueLength} <IconChevronDown size={12} />
               </button>
@@ -551,17 +657,20 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             onClick={(event) => syncCursor(event.currentTarget)}
             onKeyUp={(event) => syncCursor(event.currentTarget)}
             onPaste={handlePaste}
+            onCompositionStart={imeGuard.onCompositionStart}
             onCompositionEnd={(event) => {
-              lastCompEndRef.current = event.timeStamp;
+              imeGuard.onCompositionEnd(event);
               syncCursor(event.currentTarget);
             }}
+            onBlur={imeGuard.onBlur}
             onKeyDown={handleKeyDown}
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} canSend={canSend && !controlPending}
+        <ComposerToolbar voice={voice} canSend={canSend && !controlPending && !turnTransition}
           sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
-          onStop={isRemoteRunning ? onInterrupt : undefined} stopDisabled={cmdBusy}
+          onStop={canInterruptTurn ? onInterrupt : undefined}
+          stopDisabled={turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting')}
           stopLabel={copy.stopBtn}>
           <button
             ref={plusBtnRef}
@@ -596,7 +705,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         permissionMode={permissionMode}
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
-        onStop={isRemoteRunning && canSend && !cmdBusy ? onInterrupt : undefined}
+        onStop={canInterruptTurn && turnTransition !== 'stopping' && canSend && !cmdBusy ? onInterrupt : undefined}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}

@@ -221,7 +221,6 @@ export function SettingsPluginsPanel({
               magpiePlugin={magpiePlugin}
               onToast={store.pushToast}
               onOpenTelemetry={() => {
-                void magpiePlugin.refreshDashboard();
                 setSubView('magpie-telemetry');
               }}
             />

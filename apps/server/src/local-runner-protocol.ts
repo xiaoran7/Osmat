@@ -1,0 +1,203 @@
+/**
+ * Pure protocol translation & SSE fallback frame mapping helpers for Local `osmat-runner` (`local-runner-protocol.ts`).
+ * - Maps both `host_generation_mismatch` and `stale_host_generation` to HTTP 409 + sidecar status invalidation.
+ * - Preserves `indeterminate` receipts with HTTP 200 and `ok: false` + `error: 'indeterminate'` + `indeterminate: true`
+ *   so Web clients preserve the receipt while `cross-device-bridge` never misclassifies it as accepted.
+ * - Forwards `event`, `receipt`, `ready`, and `host_lost` frames during fallback polling.
+ * Author: Tanner
+ */
+import { asObj, unwrapDaemonResult } from './local-runner-merge.js';
+
+export interface LocalDirectHttpResult {
+  handled: boolean;
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export interface LocalExecuteTranslation {
+  result: LocalDirectHttpResult;
+  invalidateRunnerStatus: boolean;
+  invalidateSnapshots: boolean;
+}
+
+export interface LocalFallbackEventFrame {
+  cursor: number;
+  runner_id: string;
+  payload: Record<string, unknown>;
+}
+
+export function isHostGenerationMismatchCode(code: string | null | undefined): boolean {
+  return code === 'host_generation_mismatch' || code === 'stale_host_generation';
+}
+
+export function translateLocalExecuteResponse(
+  res: { ok: boolean; status: number; json: unknown | null },
+  localId: string,
+  fallbackHubSessionId: unknown,
+  fallbackCommandId?: unknown,
+): LocalExecuteTranslation {
+  const envelope = asObj(res.json);
+  if (envelope?.type === 'error') {
+    const errObj = asObj(envelope.result);
+    const code = typeof errObj?.code === 'string' ? errObj.code : 'local_runner_error';
+    const mismatch = isHostGenerationMismatchCode(code);
+    return {
+      result: {
+        handled: true,
+        status: mismatch ? 409 : 400,
+        body: { ok: false, local_direct: true, error: code, message: code },
+      },
+      invalidateRunnerStatus: mismatch,
+      invalidateSnapshots: mismatch,
+    };
+  }
+
+  const receipt = unwrapDaemonResult(res.json);
+  if (!res.ok || !receipt || typeof receipt.status !== 'string') {
+    if (res.status >= 400 && res.status < 500) {
+      const mismatch = res.status === 409;
+      return {
+        result: {
+          handled: true,
+          status: res.status,
+          body: { ok: false, local_direct: true, error: 'local_runner_rejected' },
+        },
+        invalidateRunnerStatus: mismatch,
+        invalidateSnapshots: mismatch,
+      };
+    }
+    return {
+      result: {
+        handled: true,
+        status: 502,
+        body: {
+          ok: false,
+          local_direct: true,
+          error: 'command_outcome_unknown',
+          message: '工作站回执未收到，正在核对会话',
+        },
+      },
+      invalidateRunnerStatus: false,
+      invalidateSnapshots: false,
+    };
+  }
+
+  const hubSessionId = typeof receipt.hub_session_id === 'string' ? receipt.hub_session_id : fallbackHubSessionId;
+
+  if (receipt.status === 'accepted') {
+    return {
+      result: {
+        handled: true,
+        status: 200,
+        body: {
+          ok: true,
+          local_direct: true,
+          runner_id: localId,
+          hub_session_id: hubSessionId,
+          receipt,
+        },
+      },
+      invalidateRunnerStatus: false,
+      invalidateSnapshots: true,
+    };
+  }
+
+  if (receipt.status === 'indeterminate') {
+    const commandId =
+      typeof receipt.client_cmd_id === 'string' && receipt.client_cmd_id.trim()
+        ? receipt.client_cmd_id.trim()
+        : typeof fallbackCommandId === 'string' && fallbackCommandId.trim()
+          ? fallbackCommandId.trim()
+          : undefined;
+    return {
+      result: {
+        handled: true,
+        status: 200,
+        body: {
+          ok: false,
+          local_direct: true,
+          error: 'indeterminate',
+          message: '工作站回执结果未确认，正在核对会话',
+          indeterminate: true,
+          runner_id: localId,
+          hub_session_id: hubSessionId,
+          ...(commandId ? { commandId } : {}),
+          receipt,
+        },
+      },
+      invalidateRunnerStatus: false,
+      invalidateSnapshots: true,
+    };
+  }
+
+  const code = typeof receipt.code === 'string' ? receipt.code : 'command_rejected';
+  const mismatch = isHostGenerationMismatchCode(code);
+  return {
+    result: {
+      handled: true,
+      status: mismatch ? 409 : 400,
+      body: {
+        ok: false,
+        local_direct: true,
+        error: code,
+        message: code,
+        receipt,
+      },
+    },
+    invalidateRunnerStatus: mismatch,
+    invalidateSnapshots: mismatch,
+  };
+}
+
+export function extractFrameHubSessionId(payload: Record<string, unknown>): string {
+  const event = asObj(payload.event);
+  const eventBinding = asObj(event?.binding);
+  const receipt = asObj(payload.receipt);
+  const receiptResult = asObj(receipt?.result);
+  const receiptBinding = asObj(receiptResult?.binding);
+
+  for (const candidate of [
+    eventBinding?.hub_session_id,
+    event?.hub_session_id,
+    receipt?.hub_session_id,
+    receiptBinding?.hub_session_id,
+    receiptResult?.hub_session_id,
+    payload.hub_session_id,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return '';
+}
+
+export function mapLocalFallbackEventFrames(
+  rawEvents: unknown[],
+  localId: string,
+  hubSessionId?: string,
+): LocalFallbackEventFrame[] {
+  const cleanHub = hubSessionId?.trim() || '';
+  return rawEvents.flatMap((raw) => {
+    const item = asObj(raw);
+    const payload = asObj(item?.payload);
+    if (!item || typeof item.cursor !== 'number' || !payload || typeof payload.type !== 'string') {
+      return [];
+    }
+    if (payload.type === 'ready' || payload.type === 'host_lost') {
+      return [{ cursor: item.cursor, runner_id: localId, payload }];
+    }
+    if (payload.type === 'event') {
+      if (!asObj(payload.event)) return [];
+      const hub = extractFrameHubSessionId(payload);
+      if (cleanHub && hub !== cleanHub) return [];
+      return [{ cursor: item.cursor, runner_id: localId, payload }];
+    }
+    if (payload.type === 'receipt') {
+      if (!asObj(payload.receipt)) return [];
+      const hub = extractFrameHubSessionId(payload);
+      if (cleanHub && hub !== cleanHub) return [];
+      return [{ cursor: item.cursor, runner_id: localId, payload }];
+    }
+    return [];
+  });
+}

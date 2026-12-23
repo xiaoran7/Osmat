@@ -14,10 +14,22 @@ import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.cert.CertPathBuilderException
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLKeyException
+import javax.net.ssl.SSLPeerUnverifiedException
+import kotlin.math.roundToLong
 
 /**
  * Direct Remote v3 HTTP + SSE Gateway Client for existing AgentHub (`xiaoran7/agenthub` v2.8.12+, MIT).
@@ -34,6 +46,7 @@ class AgentHubGatewayClient(
     private val configStore: SecureConfigStore,
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val onFcmSyncStateChanged: ((Boolean) -> Unit)? = null,
+    internal val openConnection: (String) -> HttpURLConnection = { URI(it).toURL().openConnection() as HttpURLConnection },
 ) {
     data class GatewayCallResult(
         val ok: Boolean,
@@ -172,9 +185,10 @@ class AgentHubGatewayClient(
                 )
             }
 
+            inFlightGets.clear()
             configStore.saveAgentHubConfig(
                 baseUrl = validated.baseUrl,
-                token = bodyToken,
+                token = if (cookie != null) null else bodyToken,
                 cookie = cookie,
                 cfClientId = effCfId.ifBlank { null },
                 cfClientSecret = effCfSecret.ifBlank { null },
@@ -208,6 +222,7 @@ class AgentHubGatewayClient(
     }
 
     fun logout() {
+        inFlightGets.clear()
         configStore.saveAgentHubConfig(clearAuth = true)
     }
 
@@ -216,7 +231,9 @@ class AgentHubGatewayClient(
         pathWithQuery: String,
         requestBody: String?,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
+        isCancelled: (() -> Boolean)? = null,
     ): GatewayCallResult {
+        if (isRequestCancelled(isCancelled)) return clientAbortedResult()
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
             ?: return GatewayCallResult(
@@ -256,21 +273,21 @@ class AgentHubGatewayClient(
         }
         val isLongPoll = querySuffix.contains("wait_ms=", ignoreCase = true)
         val allowRetry = upperMethod == "GET" && !isLongPoll
-        val coalesce = allowRetry && isCoalesceableReadPath(normalizedPath)
+        val coalesce = allowRetry && isCancelled == null && isCoalesceableReadPath(normalizedPath)
         if (!coalesce) {
-            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
         }
 
-        val flightKey = "$targetUrl|${cfg.token.hashCode()}|${cfg.cookie.hashCode()}|${cfg.cfClientId.hashCode()}"
+        val flightKey = buildFlightKey(targetUrl, cfg)
         val created = CompletableFuture<GatewayCallResult>()
         val existing = inFlightGets.putIfAbsent(flightKey, created)
         if (existing != null) {
             return runCatching { existing.get() }.getOrElse {
-                executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+                executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
             }
         }
         return try {
-            val result = executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry)
+            val result = executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
             created.complete(result)
             result
         } catch (t: Throwable) {
@@ -279,6 +296,31 @@ class AgentHubGatewayClient(
         } finally {
             inFlightGets.remove(flightKey, created)
         }
+    }
+
+    private fun isRequestCancelled(isCancelled: (() -> Boolean)?): Boolean =
+        isCancelled?.invoke() == true || Thread.currentThread().isInterrupted
+
+    private fun clientAbortedResult(): GatewayCallResult = GatewayCallResult(
+        ok = false,
+        status = 499,
+        bodyJson = """{"ok":false,"error":"CLIENT_ABORTED","code":"CLIENT_ABORTED","message":"Request cancelled by caller."}""",
+    )
+
+    private fun sleepWithCancel(delayMs: Long, isCancelled: (() -> Boolean)?): Boolean {
+        var remaining = delayMs
+        while (remaining > 0L) {
+            if (isRequestCancelled(isCancelled)) return false
+            val step = minOf(remaining, 50L)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            remaining -= step
+        }
+        return !isRequestCancelled(isCancelled)
     }
 
     private fun executeProxyJson(
@@ -290,19 +332,23 @@ class AgentHubGatewayClient(
         cfg: SecureConfigStore.AgentHubGatewayConfig,
         effectiveReadTimeout: Int,
         allowRetry: Boolean,
+        isCancelled: (() -> Boolean)? = null,
     ): GatewayCallResult {
         val maxAttempts = if (allowRetry) MAX_IDEMPOTENT_GET_ATTEMPTS else 1
         var lastResult: GatewayCallResult? = null
         var lastError: Exception? = null
+        var nextRetryDelayMs = 0L
 
         for (attempt in 0 until maxAttempts) {
-            if (attempt > 0) {
-                runCatching { Thread.sleep(RETRY_BACKOFF_MS[minOf(attempt - 1, RETRY_BACKOFF_MS.lastIndex)]) }
+            if (isRequestCancelled(isCancelled)) return clientAbortedResult()
+            if (attempt > 0 && nextRetryDelayMs > 0L) {
+                if (!sleepWithCancel(nextRetryDelayMs, isCancelled)) return clientAbortedResult()
+                nextRetryDelayMs = 0L
             }
             var conn: HttpURLConnection? = null
             var shouldDisconnect = false
             try {
-                conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+                conn = openConnection(targetUrl).apply {
                     requestMethod = upperMethod
                     instanceFollowRedirects = false
                     connectTimeout = CONNECT_TIMEOUT_MS
@@ -345,16 +391,22 @@ class AgentHubGatewayClient(
                     bodyJson = wrapJsonOrError(bodyText, code in 200..299, "HTTP_$code", contentType),
                 )
                 if (allowRetry && code in RETRYABLE_HTTP_STATUS && attempt + 1 < maxAttempts) {
+                    nextRetryDelayMs = computeRetryDelayMs(attempt, conn.getHeaderField("Retry-After"))
                     lastResult = res
                     continue
                 }
                 return res
             } catch (e: IOException) {
                 shouldDisconnect = true
+                if (isRequestCancelled(isCancelled)) return clientAbortedResult()
                 lastError = e
                 if (!allowRetry || attempt + 1 >= maxAttempts) break
+                if (isNonRecoverableSslException(e)) break
+                if (isSocketTimeoutException(e) && attempt > 0) break
+                nextRetryDelayMs = computeRetryDelayMs(attempt)
             } catch (e: Exception) {
                 shouldDisconnect = true
+                if (isRequestCancelled(isCancelled)) return clientAbortedResult()
                 lastError = e
                 break
             } finally {
@@ -395,8 +447,9 @@ class AgentHubGatewayClient(
         val qs = if (cleanQuery.isBlank()) "" else "?$cleanQuery"
         val targetUrl = "${validated.baseUrl}/v3/remote/stream$qs"
         var conn: HttpURLConnection? = null
+        var headersWritten = false
         try {
-            conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+            conn = openConnection(targetUrl).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -409,6 +462,7 @@ class AgentHubGatewayClient(
             }
             val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
             if (code in 300..399) {
+                headersWritten = true
                 writeRawJson(
                     clientOutput,
                     502,
@@ -420,6 +474,7 @@ class AgentHubGatewayClient(
             }
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                headersWritten = true
                 writeRawJson(clientOutput, code, wrapJsonOrError(errBody, false, "HTTP_$code"), loopbackHost, boundPort)
                 return
             }
@@ -435,6 +490,7 @@ class AgentHubGatewayClient(
                 append("Access-Control-Allow-Origin: http://$loopbackHost:$boundPort\r\n")
                 append("\r\n")
             }
+            headersWritten = true
             clientOutput.write(header.toByteArray(StandardCharsets.UTF_8))
             clientOutput.flush()
             BufferedInputStream(conn.inputStream).use { input ->
@@ -446,8 +502,17 @@ class AgentHubGatewayClient(
                     clientOutput.flush()
                 }
             }
-        } catch (_: Exception) {
-            // Client disconnected or upstream closed stream
+        } catch (e: Exception) {
+            if (!headersWritten) {
+                val (causeCode, msg) = LoopbackHttpSupport.classifyNetworkFailure(e, targetUrl, "AgentHub 事件流")
+                val errJson = buildJsonObject {
+                    put("ok", false)
+                    put("error", "AGENTHUB_UPSTREAM_UNREACHABLE")
+                    put("causeCode", causeCode)
+                    put("message", msg)
+                }.toString()
+                runCatching { writeRawJson(clientOutput, 502, errJson, loopbackHost, boundPort) }
+            }
         } finally {
             runCatching { conn?.disconnect() }
         }
@@ -458,8 +523,9 @@ class AgentHubGatewayClient(
         isHttps: Boolean,
         cfg: SecureConfigStore.AgentHubGatewayConfig,
     ) {
-        if (cfg.token.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer ${cfg.token}")
-        if (cfg.cookie.isNotBlank() && (!cfg.cookie.startsWith("__Host-") || isHttps)) {
+        if (cfg.token.isNotBlank()) {
+            conn.setRequestProperty("Authorization", "Bearer ${cfg.token}")
+        } else if (cfg.cookie.isNotBlank() && (!cfg.cookie.startsWith("__Host-") || isHttps)) {
             conn.setRequestProperty("Cookie", cfg.cookie)
         }
         if (isHttps && cfg.cfClientId.isNotBlank() && cfg.cfClientSecret.isNotBlank()) {
@@ -512,9 +578,85 @@ class AgentHubGatewayClient(
         internal const val SSE_READ_TIMEOUT_MS = 65_000
         private const val FAST_PASS_JSON_THRESHOLD_CHARS = 32 * 1024
         private const val MAX_IDEMPOTENT_GET_ATTEMPTS = 3
+        private const val MIN_RETRY_AFTER_MS = 50L
+        internal const val MAX_RETRY_AFTER_MS = 2_000L
         private val RETRY_BACKOFF_MS = longArrayOf(200L, 450L)
-        private val RETRYABLE_HTTP_STATUS = setOf(502, 503, 504, 520, 522, 524)
+        internal val RETRYABLE_HTTP_STATUS = setOf(408, 429, 502, 503, 504, 520, 522, 524, 529)
+        private const val HEX_CHARS = "0123456789abcdef"
         private val TRAILING_API_SUFFIX_RE = Regex("/(?:v1(?:/auth/login)?|v3/remote)$", RegexOption.IGNORE_CASE)
+
+        internal fun computeRetryDelayMs(
+            attempt: Int,
+            retryAfterHeader: String? = null,
+            randomUnit: Double = ThreadLocalRandom.current().nextDouble(),
+            nowEpochMs: Long = System.currentTimeMillis(),
+        ): Long {
+            val trimmed = retryAfterHeader?.trim()
+            if (!trimmed.isNullOrEmpty()) {
+                val secs = trimmed.toDoubleOrNull()
+                if (secs != null && secs.isFinite() && secs >= 0.0) {
+                    val ms = (secs * 1000.0).coerceAtMost(MAX_RETRY_AFTER_MS.toDouble()).roundToLong()
+                    return ms.coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
+                }
+                val parsedMs = runCatching {
+                    ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+                }.getOrNull()
+                if (parsedMs != null) {
+                    return (parsedMs - nowEpochMs).coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
+                }
+            }
+            val base = RETRY_BACKOFF_MS[attempt.coerceIn(0, RETRY_BACKOFF_MS.lastIndex)]
+            val unit = randomUnit.coerceIn(0.0, 1.0)
+            return (base * (0.5 + unit * 0.5)).roundToLong()
+        }
+
+        internal fun buildFlightKey(targetUrl: String, cfg: SecureConfigStore.AgentHubGatewayConfig): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(targetUrl.toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(cfg.token.toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(cfg.cookie.toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(cfg.cfClientId.toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(cfg.cfClientSecret.toByteArray(StandardCharsets.UTF_8))
+            val bytes = digest.digest()
+            val sb = StringBuilder(32)
+            for (i in 0 until 16) {
+                val b = bytes[i].toInt() and 0xff
+                sb.append(HEX_CHARS[b ushr 4])
+                sb.append(HEX_CHARS[b and 0x0f])
+            }
+            return sb.toString()
+        }
+
+        internal fun isNonRecoverableSslException(err: Throwable): Boolean {
+            var cur: Throwable? = err
+            var depth = 0
+            var hasHandshake = false
+            while (cur != null && depth < 8) {
+                if (cur is SSLPeerUnverifiedException || cur is SSLKeyException) return true
+                if (cur is SSLHandshakeException) hasHandshake = true
+                if (hasHandshake && (cur is CertificateException || cur is CertPathValidatorException || cur is CertPathBuilderException)) {
+                    return true
+                }
+                cur = cur.cause
+                depth += 1
+            }
+            return false
+        }
+
+        private fun isSocketTimeoutException(err: Throwable): Boolean {
+            var cur: Throwable? = err
+            var depth = 0
+            while (cur != null && depth < 5) {
+                if (cur is SocketTimeoutException) return true
+                cur = cur.cause
+                depth += 1
+            }
+            return false
+        }
 
         private fun isLargeReadEndpoint(path: String): Boolean =
             path.endsWith("/hello") || path.endsWith("/events") || path.contains("/usage")

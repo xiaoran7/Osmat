@@ -1,10 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessDecision, ModelDescriptor, WireTurnRequest, WireTurnResult } from '@osmat/protocol';
 import {
+  analyzeTaskPrompt,
+  compileThreeTierSystemPrompt,
   resolvePermissionPolicy,
+  routeTaskAndModel,
   runAdaptiveAgentLoop,
   runCompressionCommitFence,
 } from '@osmat/harness';
@@ -12,8 +16,12 @@ import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
 import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
-import { buildLocalMcpToolsRuntime, loadLocalMcpServers } from '../src/mcp-client.js';
+import { composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
+import { createOsmatServer } from '../src/index.js';
+import { buildLocalMcpToolsRuntime, disposeLocalMcpPool, loadLocalMcpServers, resolveLocalMcpConfigPath } from '../src/mcp-client.js';
+import { ProductStore } from '../src/product-store.js';
 import { createServerHostToolHandlers } from '../src/production-executors.js';
+import { resolveWorkspaceSkills } from '../src/skill-sync.js';
 import { executeSafeWebSearch } from '../src/ssrf-fetch.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
@@ -25,6 +33,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  disposeLocalMcpPool();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -32,6 +41,8 @@ afterEach(() => {
   delete process.env.OSMAT_SEARXNG_URL;
   delete process.env.BRAVE_SEARCH_API_KEY;
   delete process.env.TAVILY_API_KEY;
+  delete process.env.OSMAT_MCP_CONFIG;
+  delete process.env.OSMAT_HOME;
 });
 
 function buildTinyBmpBuffer(width: number, height: number): Buffer {
@@ -324,5 +335,346 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     expect(seenArgs[0]).toContain('--delta-y');
     expect(seenArgs[1]).toContain('drag-point');
     expect(seenArgs[1]).toContain('--to-x');
+  });
+
+  it('reconciles global disk edits/deletes, updates nested SKILL.md in place, preserves disable/delete across restart, and isolates 2 homes & 2 projects', async () => {
+    const homeA = makeTempDir('osmat-home-a-');
+    const homeB = makeTempDir('osmat-home-b-');
+    const projA = makeTempDir('osmat-proj-a-');
+    const projB = makeTempDir('osmat-proj-b-');
+
+    const nestedDir = join(homeA, 'skills', 'nested-ops');
+    mkdirSync(nestedDir, { recursive: true });
+    const nestedFile = join(nestedDir, 'SKILL.md');
+    writeFileSync(
+      nestedFile,
+      '---\nid: nested-ops\nname: Nested Ops\ncategory: devops\nsummary: Nested disk skill\nautoLoad: true\nenabled: true\n---\nNESTED_OPS_V1\n',
+      'utf8',
+    );
+    mkdirSync(join(projA, '.Osmat', 'skills', 'proj-a-only'), { recursive: true });
+    writeFileSync(
+      join(projA, '.Osmat', 'skills', 'proj-a-only', 'SKILL.md'),
+      '---\nid: proj-a-only\nname: Project A Rule\nautoLoad: true\n---\nPROJECT_A_SECRET_RULE\n',
+      'utf8',
+    );
+    mkdirSync(join(projB, '.Osmat', 'skills'), { recursive: true });
+    writeFileSync(
+      join(projB, '.Osmat', 'skills', 'proj-b-only.md'),
+      '---\nid: proj-b-only\nname: Project B Rule\nautoLoad: true\n---\nPROJECT_B_SECRET_RULE\n',
+      'utf8',
+    );
+
+    const storeA1 = new ProductStore({ dataDir: homeA, workspaceRoot: projA });
+    const storeB = new ProductStore({ dataDir: homeB, workspaceRoot: projB });
+    try {
+      expect(storeA1.getSkill('nested-ops')?.content).toContain('NESTED_OPS_V1');
+      expect(storeB.getSkill('nested-ops')).toBeUndefined();
+
+      writeFileSync(
+        nestedFile,
+        '---\nid: nested-ops\nname: Nested Ops\ncategory: devops\nsummary: Nested disk skill\nautoLoad: true\nenabled: true\n---\nNESTED_OPS_V2_EDITED\n',
+        'utf8',
+      );
+      expect(storeA1.getSkill('nested-ops')?.content).toContain('NESTED_OPS_V2_EDITED');
+
+      expect(storeA1.toggleSkill('nested-ops', false).ok).toBe(true);
+      expect(existsSync(join(homeA, 'skills', 'nested-ops.md'))).toBe(false);
+      expect(readFileSync(nestedFile, 'utf8')).toContain('enabled: false');
+
+      const resA = resolveWorkspaceSkills(storeA1, projA);
+      const resB = resolveWorkspaceSkills(storeA1, projB);
+      expect(resA.skills.find((s) => s.id === 'proj-a-only')?.source).toBe('project');
+      expect(resA.skills.some((s) => s.id === 'proj-b-only')).toBe(false);
+      expect(resB.skills.find((s) => s.id === 'proj-b-only')?.source).toBe('project');
+      expect(resB.skills.some((s) => s.id === 'proj-a-only')).toBe(false);
+      expect(resA.skills.find((s) => s.id === 'mobile-smart-shopping')?.source).toBe('builtin');
+      expect(resA.skills.find((s) => s.id === 'nested-ops')?.source).toBe('global');
+
+      expect(storeA1.listSkills().some((s) => s.id === 'proj-a-only')).toBe(false);
+      expect(existsSync(join(homeA, 'skills', 'proj-a-only.md'))).toBe(false);
+      expect(resA.registry.delete('proj-a-only').ok).toBe(false);
+
+      const promptModel = { ...TEST_MODEL, displayName: 'GPT-5.4', tierReasons: ['frontier'], supportedEfforts: ['low', 'medium', 'high'] as const, preferredWireApi: 'openai-responses' as const };
+      const decision = routeTaskAndModel(promptModel, analyzeTaskPrompt('check project', 'desktop'), DEFAULT_DIY_PROFILE, 'pi-sovereign');
+      const previewA = compileThreeTierSystemPrompt({
+        model: promptModel, decision, diy: DEFAULT_DIY_PROFILE,
+        capabilities: { platform: 'linux', workspaceRoot: projA },
+        skills: resA.skills, conversationDate: '2026-12-22',
+      });
+      expect(previewA.combinedText).toContain('PROJECT_A_SECRET_RULE');
+      expect(previewA.combinedText).not.toContain('PROJECT_B_SECRET_RULE');
+      expect(previewA.combinedText).not.toContain('NESTED_OPS_V2_EDITED');
+
+      await storeA1.flush();
+    } finally {
+      storeA1.close();
+      storeB.close();
+    }
+
+    const storeA2 = new ProductStore({ dataDir: homeA, workspaceRoot: projA });
+    try {
+      expect(storeA2.getSkill('nested-ops')?.enabled).toBe(false);
+      rmSync(nestedFile, { force: true });
+      expect(storeA2.listSkills().some((s) => s.id === 'nested-ops')).toBe(false);
+      await storeA2.flush();
+    } finally {
+      storeA2.close();
+    }
+
+    const storeA3 = new ProductStore({ dataDir: homeA, workspaceRoot: projA });
+    try {
+      expect(storeA3.listSkills().some((s) => s.id === 'nested-ops')).toBe(false);
+    } finally {
+      storeA3.close();
+    }
+  });
+
+  it('returns lightweight registeredTools & deferredToolNames in /v1/prompt/compile matching /v1/runs/stream and invalidates cache on skill edits without breaking memory freeze', async () => {
+    const wsDir = makeTempDir('osmat-compile-ws-');
+    const dataDir = makeTempDir('osmat-compile-data-');
+    const cfgPath = join(dataDir, 'mcp.json');
+    writeFileSync(cfgPath, JSON.stringify({ mcpServers: { docsHttp: { url: 'https://mcp.example.test/rpc' } } }), 'utf8');
+    process.env.OSMAT_MCP_CONFIG = cfgPath;
+
+    const liveTurnTools: string[][] = [];
+    const srv = createOsmatServer({
+      port: 0, workspaceDir: wsDir, dataDir, skipAdbProbe: true,
+      streamTurnOverride: async (req: WireTurnRequest): Promise<WireTurnResult> => {
+        liveTurnTools.push(req.tools.map((t) => t.name));
+        return {
+          ok: true, protocolUsed: 'openai-responses', stopReason: 'end_turn',
+          text: 'ok', thinking: '', toolCalls: [],
+          resolvedModel: req.model.id, resolvedProvider: req.model.provider, ttftMs: 1,
+          usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    const { url } = await srv.start(0, '127.0.0.1');
+    try {
+      const sessJson = (await (await fetch(`${url}/v1/sessions`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Compile Parity', workspacePath: wsDir, modelId: 'gpt-5.4', harnessMode: 'pi-sovereign' }),
+      })).json()) as { session: { sessionId: string } };
+      const sessionId = sessJson.session.sessionId;
+
+      const compileReq = () =>
+        fetch(`${url}/v1/prompt/compile`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, workspacePath: wsDir, modelId: 'gpt-5.4', harnessMode: 'pi-sovereign' }),
+        }).then((r) => r.json() as Promise<{
+          ok: boolean; fromCache: boolean;
+          prompt: {
+            activeToolNames: string[]; deferredToolNames?: string[];
+            registeredTools?: Array<{ name: string; description: string; inputSchema?: unknown }>;
+            activeSkillIds: string[]; combinedText: string; cachePrefixPreserved: boolean;
+          };
+        }>);
+
+      const first = await compileReq();
+      expect(first.ok).toBe(true);
+      expect(first.fromCache).toBe(false);
+      const registeredNames = (first.prompt.registeredTools ?? []).map((t) => t.name);
+      expect(registeredNames).toContain('local_mcp');
+      expect(registeredNames).toContain('bg_process');
+      expect(first.prompt.deferredToolNames).toContain('local_mcp');
+      expect(first.prompt.deferredToolNames).toContain('bg_process');
+      expect((first.prompt.registeredTools ?? []).every((t) => typeof t.description === 'string' && t.description.trim().length > 0 && t.inputSchema === undefined)).toBe(true);
+
+      const runRes = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId, prompt: 'Inspect workspace', workspacePath: wsDir,
+          modelId: 'gpt-5.4', harnessMode: 'pi-sovereign', disableApprovals: true,
+        }),
+      });
+      await runRes.text();
+      expect(liveTurnTools[0]).toEqual(first.prompt.activeToolNames);
+
+      // Memory mutation keeps live promptCache frozen (preserves KV-Cache contract)
+      await fetch(`${url}/v1/memory`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'add', target: 'USER.md', content: 'Frozen memory note.' }),
+      });
+      const afterMem = await compileReq();
+      expect(afterMem.fromCache).toBe(true);
+      expect(afterMem.prompt.combinedText).not.toContain('Frozen memory note.');
+
+      // Skill create / toggle / delete immediately invalidate cache while preserving prefix hash
+      const createdJson = (await (await fetch(`${url}/v1/skills`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Release Audit', category: 'code', summary: 'Verify checklist', content: 'Check git status.', autoLoad: true }),
+      })).json()) as { ok: boolean; skill?: { id: string } };
+      expect(createdJson.ok).toBe(true);
+      const customSkillId = createdJson.skill!.id;
+
+      const afterCreate = await compileReq();
+      expect(afterCreate.fromCache).toBe(false);
+      expect(afterCreate.prompt.cachePrefixPreserved).toBe(true);
+      expect(afterCreate.prompt.activeSkillIds).toContain(customSkillId);
+
+      await fetch(`${url}/v1/skills/${encodeURIComponent(customSkillId)}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }),
+      });
+      const afterToggle = await compileReq();
+      expect(afterToggle.fromCache).toBe(false);
+      expect(afterToggle.prompt.activeSkillIds).not.toContain(customSkillId);
+
+      await fetch(`${url}/v1/skills/${encodeURIComponent(customSkillId)}`, { method: 'DELETE' });
+      expect((await compileReq()).ok).toBe(true);
+    } finally {
+      await srv.shutdown();
+    }
+  });
+
+  it('isolates scoped home/project MCP configs, runs Streamable HTTP lifecycle, binds extra executors, and preserves allowedTools', async () => {
+    const root = makeTempDir('osmat-mcp-scoped-');
+    const homeA = join(root, 'home-a');
+    const homeB = join(root, 'home-b');
+    const projA = join(root, 'proj-a');
+    const projB = join(root, 'proj-b');
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    mkdirSync(join(projA, '.Osmat'), { recursive: true });
+    mkdirSync(join(projB, '.Osmat'), { recursive: true });
+
+    const lifecycleLog: Array<{ method: string; rpcMethod?: string; sessionId?: string }> = [];
+    let sessionSeq = 0;
+    let forceErrorOnCall = false;
+    const httpSrv = createServer((req, res) => {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'] : undefined;
+      if (req.method === 'DELETE') {
+        lifecycleLog.push({ method: 'DELETE', sessionId: sid });
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { id?: number; method?: string };
+        lifecycleLog.push({ method: req.method ?? 'POST', rpcMethod: body.method, sessionId: sid });
+        if (body.method === 'initialize') {
+          const nextSid = `http-sid-${++sessionSeq}`;
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': nextSid });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }));
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'tools/list') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'ping_http', description: 'Ping' }] } }));
+          return;
+        }
+        if (body.method === 'tools/call') {
+          if (forceErrorOnCall) {
+            res.writeHead(500, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'simulated failure' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'pong-ok' }] } }));
+          return;
+        }
+        res.writeHead(400);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => httpSrv.listen(0, '127.0.0.1', r));
+    const addr = httpSrv.address();
+    const httpUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/mcp`;
+
+    try {
+      process.env.OSMAT_HOME = homeA;
+      writeFileSync(
+        join(homeA, 'mcp.json'),
+        JSON.stringify({ mcpServers: { sharedSrv: { url: httpUrl }, disabledByProj: { url: httpUrl }, homeAOnly: { url: httpUrl } } }),
+        'utf8',
+      );
+      writeFileSync(
+        join(projA, '.Osmat', 'mcp.json'),
+        JSON.stringify({ mcpServers: { sharedSrv: { url: httpUrl, headers: { 'x-scope': 'proj-a' } }, disabledByProj: { disabled: true }, projAOnly: { url: httpUrl } } }),
+        'utf8',
+      );
+      writeFileSync(
+        join(projB, '.Osmat', 'mcp.json'),
+        JSON.stringify({ mcpServers: { homeAOnly: { enabled: false }, projBOnly: { url: httpUrl } } }),
+        'utf8',
+      );
+
+      expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeB })).toBe(join(homeB, 'mcp.json'));
+      expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeB, workspaceRoot: projA })).toBe(join(projA, '.Osmat', 'mcp.json'));
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA }).map((s) => `${s.name}:${s.source}`)).toEqual([
+        'sharedSrv:project',
+        'homeAOnly:home',
+        'projAOnly:project',
+      ]);
+      expect(loadLocalMcpServers({ osmatHomeDir: homeB })).toEqual([]);
+      expect(loadLocalMcpServers({ osmatHomeDir: homeB, workspaceRoot: projB }).map((s) => `${s.name}:${s.source}`)).toEqual(['projBOnly:project']);
+
+      const envCfg = join(root, 'env-mcp.json');
+      writeFileSync(envCfg, JSON.stringify({ mcpServers: { envSrv: { url: httpUrl } } }), 'utf8');
+      process.env.OSMAT_MCP_CONFIG = envCfg;
+      expect(loadLocalMcpServers({ osmatHomeDir: homeB }).map((s) => `${s.name}:${s.source}`)).toEqual(['envSrv:env']);
+      delete process.env.OSMAT_MCP_CONFIG;
+
+      // Streamable HTTP lifecycle (one-shot pooled:false sends immediate DELETE, pooled sends DELETE on dispose)
+      const rtOneShot = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: projA, pooled: false });
+      expect(rtOneShot).not.toBeNull();
+      const listRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'sharedSrv', action: 'list_tools' } });
+      expect(listRes?.ok).toBe(true);
+      expect(JSON.parse(listRes!.content)).toMatchObject({ ok: true, server: 'sharedSrv', source: 'project' });
+      expect(lifecycleLog.map((e) => e.rpcMethod ?? e.method)).toEqual([
+        'initialize',
+        'notifications/initialized',
+        'tools/list',
+        'DELETE',
+      ]);
+      expect(lifecycleLog[1]?.sessionId).toBe('http-sid-1');
+      expect(lifecycleLog[3]?.sessionId).toBe('http-sid-1');
+
+      lifecycleLog.length = 0;
+      forceErrorOnCall = true;
+      const errRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'sharedSrv', action: 'call_tool', tool: 'ping_http' } });
+      expect(errRes?.ok).toBe(false);
+      expect(lifecycleLog.map((e) => e.rpcMethod ?? e.method)).toEqual([
+        'initialize',
+        'notifications/initialized',
+        'tools/call',
+        'DELETE',
+      ]);
+      forceErrorOnCall = false;
+
+      // Bound executor routing & duplicate tool disambiguation in composeExtraToolRuntimes
+      const callsSeen: string[] = [];
+      const composed = composeExtraToolRuntimes([
+        {
+          runtimeId: 'alpha',
+          tools: [{ name: 'dup_tool', description: 'from alpha', inputSchema: { type: 'object', properties: {} } }],
+          execute: async (call) => { callsSeen.push(`alpha:${call.name}`); return null; },
+        },
+        {
+          runtimeId: 'beta',
+          tools: [{ name: 'dup_tool', description: 'from beta', inputSchema: { type: 'object', properties: {} } }],
+          execute: async (call) => { callsSeen.push(`beta:${call.name}`); return { ok: true, content: `beta-handled:${call.name}` }; },
+        },
+      ]);
+      expect(composed.extraTools?.map((t) => t.name)).toEqual(['dup_tool', 'dup_tool__beta']);
+      expect(await composed.extraToolExecutor!({ name: 'dup_tool', input: {} })).toBeNull();
+      expect(await composed.extraToolExecutor!({ name: 'dup_tool__beta', input: {} })).toEqual({ ok: true, content: 'beta-handled:dup_tool' });
+      expect(callsSeen).toEqual(['alpha:dup_tool', 'beta:dup_tool']);
+
+      // Disconnected HTTP MCP server returns structured error without hanging
+      await new Promise<void>((r) => httpSrv.close(() => r()));
+      const discRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'sharedSrv', action: 'list_tools' } });
+      expect(discRes?.ok).toBe(false);
+      expect(discRes?.isError).toBe(true);
+      expect(JSON.parse(discRes!.content)).toMatchObject({ ok: false, server: 'sharedSrv' });
+    } finally {
+      try { httpSrv.close(); } catch { /* already closed */ }
+    }
   });
 });

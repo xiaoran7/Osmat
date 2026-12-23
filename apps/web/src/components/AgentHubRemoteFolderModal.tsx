@@ -4,7 +4,7 @@
  * create folders, and authorize remote workspaces on a connected Runner.
  * Author: Tanner
  */
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import {
   browseRemoteFsDirs,
   createRemoteFsDir,
@@ -14,6 +14,10 @@ import {
 import { extractWorkspaceBasename, normalizeReadableWorkspacePath } from '../lib/agenthubWorkspaceFormat';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconFolder, IconPlus, IconRefresh } from './Icons';
 import { BottomSheet } from './Primitives';
+
+function requestError(error: unknown) {
+  return error instanceof Error && error.name === 'TimeoutError' ? '请求超时，请刷新目录后重试' : '网络连接失败，请稍后重试';
+}
 
 function folderError(code: string | undefined, fallback: string) {
   switch (code) {
@@ -52,72 +56,103 @@ export function AgentHubRemoteFolderModal({
   const [listing, setListing] = useState<RemoteFsDirsResponse | null>(null);
   const [newDirName, setNewDirName] = useState('');
 
+  const pending = useRef<AbortController | null>(null);
+  const canAct = !loading && !busy && !errorMsg && Boolean(listing?.current_path);
+
   const loadDir = useCallback(async (targetPath?: string) => {
     if (!runnerId) return;
+    pending.current?.abort();
+    const request = new AbortController();
+    pending.current = request;
+    setBusy(false);
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await browseRemoteFsDirs(runnerId, targetPath);
+      const res = await browseRemoteFsDirs(runnerId, targetPath, request.signal);
+      if (request.signal.aborted) return;
       if (!res.ok || !res.data || res.data.ok === false) {
         setErrorMsg(folderError(res.data?.error ?? res.errorCode, '无法读取远端目录'));
         return;
       }
       setListing(res.data);
+    } catch (error) {
+      if (!request.signal.aborted) setErrorMsg(requestError(error));
     } finally {
-      setLoading(false);
+      if (!request.signal.aborted) {
+        pending.current = null;
+        setLoading(false);
+      }
     }
   }, [runnerId]);
 
-  useEffect(() => {
-    if (open && runnerId) {
-      setNewDirName('');
-      void loadDir(undefined);
-    }
-  }, [open, runnerId, loadDir]);
+  useLayoutEffect(() => {
+    setListing(null);
+    setNewDirName('');
+    setErrorMsg('');
+    setBusy(false);
+    setLoading(false);
+    if (open) void loadDir();
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [open, loadDir]);
 
   const handleMkdir = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!canAct || pending.current) return;
     const cleanName = newDirName.trim();
     const current = listing?.current_path;
     if (!cleanName || !current || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
       onToast('请输入合法的文件夹名称');
       return;
     }
-    setBusy(true);
-    try {
-      const res = await createRemoteFsDir(runnerId, current, cleanName);
-      if (res.ok && res.data?.ok !== false) {
+    await runAction(async (signal) => {
+      const res = await createRemoteFsDir(runnerId, current, cleanName, signal);
+      if (signal.aborted) return;
+      if (res.ok && res.data?.ok) {
         onToast(`已新建目录 ${cleanName}`);
         setNewDirName('');
-        await loadDir(res.data?.created_path || current);
+        void loadDir(res.data.created_path || current);
       } else {
         onToast(folderError(res.data?.error ?? res.errorCode, '创建目录失败'));
       }
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const handleAuthorizeCurrent = async () => {
     const current = listing?.current_path;
-    if (!current) return;
-    setBusy(true);
-    try {
-      const res = await selectRemoteFsWorkspace(runnerId, current);
-      if (res.ok && res.data?.ok !== false) {
-        const wsId = res.data?.workspace_id || current;
-        const displayPath = normalizeReadableWorkspacePath(res.data?.display_path || current);
-        const label = extractWorkspaceBasename(displayPath) || res.data?.label || displayPath || current;
+    if (!current || !canAct || pending.current) return;
+    await runAction(async (signal) => {
+      const res = await selectRemoteFsWorkspace(runnerId, current, signal);
+      if (signal.aborted) return;
+      if (res.ok && res.data?.ok && res.data.workspace_id) {
+        const displayPath = normalizeReadableWorkspacePath(res.data.display_path || current);
+        const label = extractWorkspaceBasename(displayPath) || res.data.label || displayPath;
         onToast(`已授权工作目录：${label}`);
-        onSelected({ workspacePath: wsId, displayPath, label });
+        onSelected({ workspacePath: res.data.workspace_id, displayPath, label });
         onClose();
       } else {
         onToast(folderError(res.data?.error ?? res.errorCode, '授权工作目录失败'));
       }
-    } finally {
-      setBusy(false);
-    }
+    });
   };
+
+  async function runAction(action: (signal: AbortSignal) => Promise<void>) {
+    const request = new AbortController();
+    pending.current = request;
+    setBusy(true);
+    try {
+      await action(request.signal);
+    } catch (error) {
+      if (!request.signal.aborted) onToast(requestError(error));
+    } finally {
+      if (!request.signal.aborted) {
+        pending.current = null;
+        setBusy(false);
+      }
+    }
+  }
 
   return (
     <BottomSheet
@@ -130,7 +165,7 @@ export function AgentHubRemoteFolderModal({
         {listing?.roots && listing.roots.length > 0 ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {listing.roots.map((root) => (
-              <button key={root} type="button" className="btn btn-compact btn-subtle mono" onClick={() => void loadDir(root)}>
+              <button key={root} type="button" className="btn btn-compact btn-subtle mono" disabled={busy} onClick={() => void loadDir(root)}>
                 {root}
               </button>
             ))}
@@ -141,22 +176,22 @@ export function AgentHubRemoteFolderModal({
           <button
             type="button"
             className="btn btn-compact btn-subtle"
-            disabled={loading || !listing?.parent_path}
+            disabled={loading || busy || !listing?.parent_path}
             onClick={() => listing?.parent_path && void loadDir(listing.parent_path)}
           >
             <IconArrowLeft size={13} />
             <span>上一级</span>
           </button>
           <span className="mono muted-text" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
-            {listing?.display_path || listing?.current_path || '加载中…'}
+            {listing?.display_path || listing?.current_path || (loading ? '加载中…' : '目录不可用')}
           </span>
-          <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadDir(listing?.current_path)}>
+          <button type="button" className="btn btn-compact btn-subtle" aria-label="刷新目录" disabled={loading || busy} onClick={() => void loadDir(listing?.current_path)}>
             <IconRefresh size={13} />
           </button>
         </div>
 
         {errorMsg ? (
-          <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
+          <div className="stat-tile" role="alert" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
             <span className="pill pill-danger"><IconAlertFence size={12} /><span>目录读取受限</span></span>
             <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
           </div>
@@ -172,6 +207,7 @@ export function AgentHubRemoteFolderModal({
                   key={entry.path}
                   type="button"
                   className="ctx-file-item"
+                  disabled={busy || loading}
                   onClick={() => void loadDir(entry.path)}
                 >
                   <span className="ctx-file-item-left">
@@ -189,11 +225,13 @@ export function AgentHubRemoteFolderModal({
             type="text"
             className="field-input"
             style={{ flex: 1, minWidth: 0 }}
+            aria-label="新文件夹名称"
             placeholder="在当前位置新建文件夹…"
+            disabled={!canAct}
             value={newDirName}
             onChange={(e) => setNewDirName(e.target.value)}
           />
-          <button type="submit" className="btn btn-compact btn-subtle" disabled={busy || !newDirName.trim() || !listing?.current_path}>
+          <button type="submit" className="btn btn-compact btn-subtle" disabled={!canAct || !newDirName.trim()}>
             <IconPlus size={13} />
             <span>新建</span>
           </button>
@@ -203,7 +241,7 @@ export function AgentHubRemoteFolderModal({
           type="button"
           className="btn btn-primary"
           style={{ width: '100%' }}
-          disabled={busy || !listing?.current_path}
+          disabled={!canAct}
           onClick={() => void handleAuthorizeCurrent()}
         >
           <IconCheck size={14} />

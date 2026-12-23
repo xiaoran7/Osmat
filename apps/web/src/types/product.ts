@@ -47,7 +47,9 @@ export interface ProductSettingsState {
   agentHubToken?: string;
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
+  agentHubAuthFingerprint?: string;
   sidebarPages: MainPageId[];
+  smartPcActiveMute?: boolean;
 }
 
 export type ProductSettingsPatch = Partial<ProductSettingsState> & {
@@ -173,10 +175,10 @@ export interface OsmatProductStore {
   setSelectedAgentId: (agentId: string) => void;
   workspaces: WorkspaceDirectoryEntry[];
   selectedWorkspacePath: string;
-  selectWorkspacePath: (path: string) => Promise<void>;
+  selectWorkspacePath: (path: string, signal?: AbortSignal) => Promise<{ ok: boolean; error?: string }>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
-  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) => Promise<WorkspaceTreeFileItem[]>;
+  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) => Promise<WorkspaceTreeFileItem[]>;
   readWorkspaceFile: (relPath: string) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
 
@@ -239,8 +241,13 @@ export interface OsmatProductStore {
   sendPrompt: (
     overrideText?: string,
     targetSessionId?: string,
-    opts?: { images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
-  ) => Promise<void>;
+    opts?: {
+      images?: WireImageAttachment[];
+      truncateBeforeEntryId?: string;
+      branchParentId?: string | null;
+      onAccepted?: () => void;
+    },
+  ) => Promise<boolean>;
   steerActiveRun: (text: string, images?: WireImageAttachment[]) => Promise<void>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;

@@ -370,6 +370,107 @@ class WorkOverlayAndRecoveryTest {
     }
 
     @Test
+    fun `auto recovery resets consecutive budget after quiet window while capping within window`() {
+        val windowMs = WebViewRecoveryHelper.RECOVERY_WINDOW_RESET_MS
+        assertFalse(
+            WebViewRecoveryHelper.shouldAttemptAutoRecovery(
+                nowMs = 10_000L + windowMs - 1L,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            4,
+            WebViewRecoveryHelper.effectiveConsecutiveRecoveries(
+                nowMs = 10_000L + windowMs - 1L,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertTrue(
+            WebViewRecoveryHelper.shouldAttemptAutoRecovery(
+                nowMs = 10_000L + windowMs,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            0,
+            WebViewRecoveryHelper.effectiveConsecutiveRecoveries(
+                nowMs = 10_000L + windowMs,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            1,
+            WebViewRecoveryHelper.nextConsecutiveRecoveries(
+                nowMs = 10_000L + windowMs,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+        assertEquals(
+            3,
+            WebViewRecoveryHelper.nextConsecutiveRecoveries(
+                nowMs = 12_600L,
+                lastRecoveryAtMs = 10_000L,
+                consecutiveRecoveries = 2,
+            ),
+        )
+        assertFalse(
+            WebViewRecoveryHelper.shouldAttemptAutoRecovery(
+                nowMs = 500_000L,
+                lastRecoveryAtMs = 0L,
+                consecutiveRecoveries = 4,
+            ),
+        )
+    }
+
+    @Test
+    fun `healthy loopback url check only accepts trusted loaded loopback origin`() {
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/index.html?osmat_token=abc", 4391))
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/", 4391))
+        assertTrue(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:43910/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4392/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1:4391/index.html", 0))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("file:///android_asset/web/index.html", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("http://127.0.0.1/", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("about:blank", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl("https://example.com/", 4391))
+        assertFalse(WebViewRecoveryHelper.isHealthyLoopbackUrl(null, 4391))
+        assertFalse(
+            WebViewRecoveryHelper.shouldHotSyncTokenInsteadOfReload(
+                boundPort = 4391,
+                loadedLoopbackPort = 0,
+                currentUrl = "http://127.0.0.1/",
+            ),
+        )
+    }
+
+    @Test
+    fun `fallback html renders retry button and bridge retry guard blocks external origins`() {
+        val html = WebViewRecoveryHelper.buildFallbackHtml("2.10.5")
+        assertTrue(html.contains("Osmat Edge v2.10.5"))
+        assertTrue(html.contains("<button"))
+        assertTrue(html.contains("OsmatAndroidBridge.retryWorkbenchLoad"))
+
+        val escapedHtml = WebViewRecoveryHelper.buildFallbackHtml("1.0<script>")
+        assertFalse(escapedHtml.contains("<script>"))
+        assertTrue(escapedHtml.contains("1.0&lt;script&gt;"))
+
+        assertTrue(WebViewRecoveryHelper.isRetryAllowedOrigin(WebViewRecoveryHelper.FALLBACK_BASE_URL, loadedLoopbackPort = 0))
+        assertTrue(WebViewRecoveryHelper.isRetryAllowedOrigin("file:///android_asset/web/index.html", loadedLoopbackPort = 0))
+        assertTrue(WebViewRecoveryHelper.isRetryAllowedOrigin("http://127.0.0.1:4391/index.html", loadedLoopbackPort = 4391, boundPort = 4391))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin(WebViewRecoveryHelper.FALLBACK_BASE_URL, loadedLoopbackPort = 4391, boundPort = 4391))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin("about:blank", loadedLoopbackPort = 0))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin("https://evil.example/", loadedLoopbackPort = 0))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin("http://127.0.0.1:9999/index.html", loadedLoopbackPort = 0, boundPort = 4391))
+        assertFalse(WebViewRecoveryHelper.isRetryAllowedOrigin(null, loadedLoopbackPort = 0))
+    }
+
+    @Test
     fun `token sync and resume probe scripts safely escape inputs and dispatch resume event`() {
         val syncJs = WebViewRecoveryHelper.buildSyncLoopbackTokenJs("tok_\"quoted\"_123")
         assertTrue(syncJs.contains("window.__osmatSyncLoopbackToken"))
@@ -484,5 +585,145 @@ class WorkOverlayAndRecoveryTest {
                 edgeMarginPx = 20,
             ),
         )
+    }
+
+    @Test
+    fun `finishFromPush applies 5s clock skew tolerance only when turnId matches and strictly rejects older blank-turn pushes`() {
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, {})
+        monitor.setBackground(true)
+        val task = RemoteWork("pc", "skew", "turn-exact", 20_000L, state = "running", start = true)
+        monitor.update(task)
+
+        // Blank turnId even 1ms before startedAtMs must NOT finish a newly started turn
+        monitor.finishFromPush(task.key, "", 19_999L)
+        assertEquals(task, current)
+
+        // Matching turnId older than 5s tolerance is still ignored
+        monitor.finishFromPush(task.key, "turn-exact", 14_999L)
+        assertEquals(task, current)
+
+        // Matching turnId within 5s lagging server clock tolerance finishes the turn
+        monitor.finishFromPush(task.key, "turn-exact", 18_000L)
+        assertNull(current)
+    }
+
+    @Test
+    fun `adaptive polling keeps 5s when screen is interactive without FCM and caps overlay-visible FCM polling at 15s`() {
+        // Screen on, FCM inactive -> responsive 5s polling regardless of keepalive
+        assertEquals(
+            5_000L,
+            RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = 5_000L,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = false,
+                persistentKeepAlive = false,
+            ),
+        )
+        assertEquals(
+            5_000L,
+            RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = 30_000L,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = false,
+                persistentKeepAlive = false,
+            ),
+        )
+
+        // Screen off with FCM active -> 15s -> 30s -> 60s -> 120s cap
+        var interval = RemoteWorkMonitor.STATUS_CHECK_MS
+        val screenOffSteps = mutableListOf<Long>()
+        repeat(5) {
+            interval = RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = interval,
+                hasActiveWork = true,
+                screenInteractive = false,
+                fcmActive = true,
+                persistentKeepAlive = false,
+            )
+            screenOffSteps.add(interval)
+        }
+        assertEquals(listOf(15_000L, 30_000L, 60_000L, 120_000L, 120_000L), screenOffSteps)
+
+        // Screen on with FCM active and persistentKeepAlive disabled (no overlay) -> 15s -> 30s -> 60s cap
+        var fcmInterval = RemoteWorkMonitor.STATUS_CHECK_MS
+        val fcmSteps = mutableListOf<Long>()
+        repeat(4) {
+            fcmInterval = RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = fcmInterval,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = true,
+                persistentKeepAlive = false,
+                overlayVisible = false,
+            )
+            fcmSteps.add(fcmInterval)
+        }
+        assertEquals(listOf(15_000L, 30_000L, 60_000L, 60_000L), fcmSteps)
+
+        // Screen on with FCM active AND floating overlay showing -> capped at 15s so overlay updates stay responsive
+        var overlayInterval = RemoteWorkMonitor.STATUS_CHECK_MS
+        val overlaySteps = mutableListOf<Long>()
+        repeat(4) {
+            overlayInterval = RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = overlayInterval,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = true,
+                persistentKeepAlive = false,
+                overlayVisible = true,
+            )
+            overlaySteps.add(overlayInterval)
+        }
+        assertEquals(listOf(15_000L, 15_000L, 15_000L, 15_000L), overlaySteps)
+
+        // Screen on with FCM active and explicit persistentKeepAlive enabled -> keeps 5s
+        assertEquals(
+            5_000L,
+            RemoteWorkMonitor.nextPollIntervalMs(
+                currentIntervalMs = 5_000L,
+                hasActiveWork = true,
+                screenInteractive = true,
+                fcmActive = true,
+                persistentKeepAlive = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `monitor resets backoff on foreground return and screen interactive changes`() {
+        var interactive = false
+        var fcmActive = true
+        val monitor = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            isScreenInteractive = { interactive },
+            isFcmActive = { fcmActive },
+            isPersistentKeepAlive = { false },
+        )
+        monitor.setBackground(true)
+        monitor.update(RemoteWork("pc", "one", "turn1", 10_000, state = "running", start = true))
+
+        assertEquals(15_000L, monitor.advancePollInterval())
+        assertEquals(30_000L, monitor.advancePollInterval())
+        assertEquals(60_000L, monitor.advancePollInterval())
+        assertEquals(120_000L, monitor.advancePollInterval())
+        assertEquals(120_000L, monitor.currentPollIntervalMs())
+
+        // Returning to foreground resets backoff immediately
+        monitor.setBackground(false)
+        assertEquals(RemoteWorkMonitor.STATUS_CHECK_MS, monitor.currentPollIntervalMs())
+
+        // Back in background with screen off backs off again, then waking screen resets backoff
+        monitor.setBackground(true)
+        assertEquals(15_000L, monitor.advancePollInterval())
+        assertEquals(30_000L, monitor.advancePollInterval())
+        interactive = true
+        fcmActive = false
+        monitor.onScreenInteractiveChanged(true)
+        assertEquals(RemoteWorkMonitor.STATUS_CHECK_MS, monitor.currentPollIntervalMs())
+        assertEquals(5_000L, monitor.advancePollInterval())
     }
 }

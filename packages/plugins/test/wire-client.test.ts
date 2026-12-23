@@ -93,7 +93,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       Authorization: 'Bearer magpie-osmat',
-      'User-Agent': 'osmat/2.10.5',
+      'User-Agent': 'osmat/2.10.7',
       'X-Magpie-Session': 'sess_anth_1',
       'anthropic-version': '2023-06-01',
       'x-api-key': 'magpie-osmat',
@@ -288,7 +288,15 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     expect(result.text).toBe('Running workspace verification.');
     expect(result.toolCalls).toHaveLength(1);
     expect(result.toolCalls[0]).toMatchObject({ id: 'call_codex_1', name: 'exec_shell', input: { command: 'git status' } });
-    expect(result.usage).toEqual({ inputTokens: 260, outputTokens: 48, cacheReadTokens: 192, cacheInputTokens: 260, cacheWriteTokens: 0 });
+    expect(result.usage).toEqual({
+      inputTokens: 260,
+      outputTokens: 48,
+      totalInputTokens: 260,
+      cacheReadTokens: 192,
+      cacheInputTokens: 260,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
     expect(result.resolvedModel).toBe('cloud/codex/gpt-6.2-codex-2026');
   });
 
@@ -565,4 +573,27 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       globalThis.fetch = origFetch;
     }
   });
+  it('keeps sparse and late indices attached to their call ids and emits each call once', async () => {
+    const chunks = [
+      { id: 'a', function: { name: 'read', arguments: '{"x":' } },
+      { id: 'b', index: 2, function: { name: 'other', arguments: '{"x":' } },
+      { function: { arguments: '2}' } },
+      { id: 'c', function: { name: 'get', arguments: '{"x":' } },
+      { id: 'a', index: 7, function: { name: 'read_file' } },
+      { index: 7, function: { arguments: '1}' } },
+      { id: 'c', function: { name: 'getter' } },
+      { function: { arguments: '3}' } },
+    ];
+    const frames = chunks.map(call => sseFrame({ choices: [{ delta: { tool_calls: [call] } }] }));
+    const events: WireStreamEvent[] = [];
+    const stream = new Response(frames.join('') + sseFrame('[DONE]')).body!;
+    const result = await parseOpenAiCompletionsSse(stream, {
+      markFirstDelta() {}, onEvent: event => events.push(event), tools: [{ name: 'getgetter' }],
+    });
+    expect(result.toolCalls.map(call => [call.id, call.name, call.input.x])).toEqual([
+      ['a', 'read_file', 1], ['b', 'other', 2], ['c', 'getgetter', 3],
+    ]);
+    expect(events.filter(event => event.type === 'tool_call_ready')).toHaveLength(3);
+  });
+
 });

@@ -493,13 +493,7 @@ const HASH_COMMENT_LANGS = new Set([
 const SQL_LANGS = new Set(['sql', 'sqlite', 'postgres', 'mysql']);
 const JSON_LANGS = new Set(['json', 'jsonc']);
 
-export function highlightCodeTokens(code: string, cleanLang: string): ReactNode | null {
-  if (!code || code.length > 24_000 || !HIGHLIGHT_LANGS.has(cleanLang)) return null;
-
-  const isHashComment = HASH_COMMENT_LANGS.has(cleanLang);
-  const isSql = SQL_LANGS.has(cleanLang);
-  const isJson = JSON_LANGS.has(cleanLang);
-
+function buildCodeTokenRegex(isHashComment: boolean, isSql: boolean): RegExp {
   const parts: string[] = [
     '(\\/\\*[^]*?\\*\\/|\\/\\/[^\\n]*)',
     ...(isHashComment ? ['(#[^\\n]*)'] : []),
@@ -509,7 +503,39 @@ export function highlightCodeTokens(code: string, cleanLang: string): ReactNode 
     '\\b(0x[0-9a-fA-F_]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?[a-zA-Z%]*)\\b',
     '\\b([A-Za-z_$][\\w$]*)\\b',
   ];
-  const re = new RegExp(parts.join('|'), 'g');
+  return new RegExp(parts.join('|'), 'g');
+}
+
+const CODE_TOKEN_REGEX_CACHE: readonly RegExp[] = [
+  buildCodeTokenRegex(false, false),
+  buildCodeTokenRegex(true, false),
+  buildCodeTokenRegex(false, true),
+  buildCodeTokenRegex(true, true),
+];
+
+function isFollowedByColon(code: string, fromIndex: number): boolean {
+  let idx = fromIndex;
+  const len = code.length;
+  while (idx < len) {
+    const ch = code.charCodeAt(idx);
+    if (ch === 32 || ch === 9 || ch === 13 || ch === 10) {
+      idx += 1;
+      continue;
+    }
+    return ch === 58;
+  }
+  return false;
+}
+
+export function highlightCodeTokens(code: string, cleanLang: string): ReactNode | null {
+  if (!code || code.length > 24_000 || !HIGHLIGHT_LANGS.has(cleanLang)) return null;
+
+  const isHashComment = HASH_COMMENT_LANGS.has(cleanLang);
+  const isSql = SQL_LANGS.has(cleanLang);
+  const isJson = JSON_LANGS.has(cleanLang);
+
+  const re = CODE_TOKEN_REGEX_CACHE[(isHashComment ? 1 : 0) | (isSql ? 2 : 0)]!;
+  re.lastIndex = 0;
 
   const out: ReactNode[] = [];
   let last = 0;
@@ -530,8 +556,7 @@ export function highlightCodeTokens(code: string, cleanLang: string): ReactNode 
     ) {
       kind = 'comment';
     } else if (raw[0] === '"' || raw[0] === "'" || raw[0] === '`') {
-      const after = code.slice(re.lastIndex).trimStart();
-      kind = isJson && after.startsWith(':') ? 'attr' : 'string';
+      kind = isJson && isFollowedByColon(code, re.lastIndex) ? 'attr' : 'string';
     } else if (raw[0] === '@') {
       kind = 'attr';
     } else if (/^\d/.test(raw)) {

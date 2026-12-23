@@ -1,9 +1,21 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { resolveCodexControlView, syncControlPhaseForSession } from '../src/lib/codexControlView';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
-import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { formatRemoteErrorCode, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { useAgentHubActions } from '../src/state/useAgentHubActions';
+import { createTimerBag } from '../src/state/ephemeralStores';
+import { migrateStagedAttachmentsMap, remoteQueuePath } from '../src/state/useRemotePromptQueue';
+import {
+  createIdempotencyGuard,
+  migrateSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../src/utils/experienceContinuity';
 
 const id = '01234567-1234-4321-9123-123456789abc';
 const session: RemoteSessionInfo = {
@@ -197,5 +209,291 @@ describe('Codex handoff', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await check;
     expect(writes).toEqual(['release_control']);
+  });
+
+  it('preserves incoming desktopActive after prior binding updates while fencing late snapshots', () => {
+    const prev = [{ ...session, executionState: 'unknown', bindingStateAtMs: 200, desktopActive: false }];
+    const activeIncoming = [{ ...session, executionState: 'unknown', desktopActive: true }];
+    const staleIncoming = [{ ...session, executionState: 'idle', controlConnected: true, desktopActive: false }];
+    expect(stabilizeSessions(prev, staleIncoming, 150)).toBe(prev);
+    const updated = stabilizeSessions(prev, activeIncoming, 250);
+    expect(updated[0]?.desktopActive).toBe(true);
+    expect(updated[0]?.bindingStateAtMs).toBe(200);
+  });
+
+  it.each(['idle', 'completed', 'done', ''])(
+    'settles post-release unknown preview to idle for desktop-inactive candidate state %j',
+    (candState) => {
+      const released = { ...session, executionState: 'unknown', bindingStateAtMs: 200, desktopActive: false };
+      const candRunner = { ...runner, candidates: [{ ...candidate, executionState: candState, desktopActive: false }] };
+      const enriched = enrichSessionsWithRunners([released], [candRunner])[0]!;
+      expect(enriched.executionState).toBe('idle');
+      expect(idleCodexBinding(enriched, candRunner, [enriched])?.hubSessionId).toBe('hub');
+    },
+  );
+
+  it('preserves releasing phase during releasing_control and resets cleanly on session switch', () => {
+    const key = `${session.runnerId}::${session.hubSessionId}`;
+    const releasingSession = { ...session, controlConnected: false, executionState: 'releasing_control' };
+    expect(syncControlPhaseForSession('releasing', key, releasingSession)).toBe('releasing');
+    expect(syncControlPhaseForSession('releasing', key, { ...session, controlConnected: false, executionState: 'unknown' })).toBe('readonly');
+    expect(syncControlPhaseForSession('acquiring', key, { ...session, controlConnected: false, executionState: 'idle' })).toBe('acquiring');
+    expect(syncControlPhaseForSession('releasing', key, { ...session, hubSessionId: 'hub-2', controlConnected: true, executionState: 'idle' })).toBe('controlled');
+    expect(syncControlPhaseForSession('releasing', key, { ...session, hubSessionId: 'hub-2', controlConnected: false, executionState: 'idle' })).toBe('readonly');
+  });
+
+  it('derives desktop-occupied status pill and post-release takeover in resolveCodexControlView', () => {
+    const occupiedSession = { ...session, executionState: 'running', desktopActive: true, controlConnected: false };
+    const occupiedRunner = { ...runner, candidates: [{ ...candidate, executionState: 'running', desktopActive: true }] };
+    const occupiedView = resolveCodexControlView({
+      session: occupiedSession, runner: occupiedRunner, sessions: [occupiedSession],
+      controlPhase: 'readonly', browserOnline: true, fromCache: false, isEn: true,
+      waiting: false, isRemoteRunning: true, releasing: false, hasQueued: false,
+      hasPendingOptimisticPrompt: false, cmdBusy: false, controlPending: false,
+      controlNotice: '', controlReleased: false,
+    });
+    expect(occupiedView).toEqual({
+      desktopOccupied: true,
+      slimStatusNote: 'Active in Codex Desktop',
+      canRelease: false,
+      canTakeoverIdleCodex: false,
+      showContext: true,
+    });
+
+    const releasedIdle = enrichSessionsWithRunners(
+      [{ ...session, executionState: 'unknown', bindingStateAtMs: 200, desktopActive: false }],
+      [{ ...runner, candidates: [{ ...candidate, executionState: 'completed', desktopActive: false }] }],
+    )[0]!;
+    const takeoverView = resolveCodexControlView({
+      session: releasedIdle, runner: { ...runner, candidates: [{ ...candidate, executionState: 'completed', desktopActive: false }] },
+      sessions: [releasedIdle], controlPhase: 'readonly', browserOnline: true, fromCache: false, isEn: false,
+      waiting: false, isRemoteRunning: false, releasing: false, hasQueued: false,
+      hasPendingOptimisticPrompt: false, cmdBusy: false, controlPending: false,
+      controlNotice: '', controlReleased: true,
+    });
+    expect(takeoverView).toEqual({
+      desktopOccupied: false,
+      slimStatusNote: '',
+      canRelease: false,
+      canTakeoverIdleCodex: true,
+      showContext: true,
+    });
+  });
+
+  it('maps host_generation_mismatch to the same localized restart message as stale_host_generation', () => {
+    expect(formatRemoteErrorCode('host_generation_mismatch')).toBe(formatRemoteErrorCode('stale_host_generation'));
+    expect(formatRemoteErrorCode('host_generation_mismatch')).toContain('重启');
+  });
+
+  it('matches providerSessionId case-insensitively across preview candidates and receipts', async () => {
+    const upperId = id.toUpperCase();
+    const upperSession: RemoteSessionInfo = { ...session, providerSessionId: upperId };
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/sessions')) {
+        return Response.json({
+          runners: [{ runner_id: 'pc', online: true, hello: {
+            host_generation: 'g', discovery: { candidates: [{
+              provider_session_id: id, provider: 'codex', desktop_active: false, execution_state: 'idle',
+            }] },
+          } }],
+          sessions: [{ runner_id: 'pc', provider: 'codex', online: true,
+            binding: { ...binding, provider_session_id: upperId, execution_state: 'unknown', control_connected: false } }],
+        });
+      }
+      const { client_cmd_id } = JSON.parse(String(options.body));
+      return Response.json({ receipt: { client_cmd_id, status: 'accepted', result: { binding: { ...binding, provider_session_id: id } } } });
+    });
+    await expect(takeOverIdleCodex(upperSession, new AbortController().signal, vi.fn())).resolves.toMatchObject({
+      hubSessionId: 'hub', controlConnected: true,
+    });
+  });
+
+  it('keeps waiting phase active during HTTP 202 retries after native_writer_busy', async () => {
+    vi.useFakeTimers();
+    const progress = vi.fn();
+    let attempts = 0;
+    let lastCommand: Record<string, unknown> | null = null;
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/sessions')) return snapshot();
+      if (options.method === 'POST') {
+        attempts += 1;
+        lastCommand = JSON.parse(String(options.body));
+        if (attempts === 1) return Response.json({ error: 'native_writer_busy' }, { status: 409 });
+        return Response.json({ status: 'queued', client_cmd_id: lastCommand?.client_cmd_id }, { status: 202 });
+      }
+      return Response.json({
+        commands: [{ command: lastCommand, receipt: { status: 'accepted', result: { binding } } }],
+      });
+    });
+    const pending = takeOverIdleCodex(session, new AbortController().signal, progress);
+    await vi.advanceTimersByTimeAsync(5_800);
+    await expect(pending).resolves.toMatchObject({ controlConnected: true });
+    expect(progress.mock.calls.flat()).toEqual(['acquiring', 'waiting']);
+  });
+
+  it('converts non-abort polling rejections to localized Chinese errors while rethrowing AbortError', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
+    await expect(takeOverIdleCodex(session, new AbortController().signal, vi.fn())).rejects.toThrow(/无法获取工作站状态/);
+
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        runners: [{ runner_id: 'pc', online: true, hello: { host_generation: 'g' } }],
+        sessions: [{ runner_id: 'pc', provider: 'codex', online: true, binding: { ...binding, control_connected: false } }],
+      }))
+      .mockRejectedValueOnce(new TypeError('network down')));
+    await expect(takeOverIdleCodex(session, new AbortController().signal, vi.fn())).rejects.toThrow(/无法获取工作站状态/);
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
+      if (url.endsWith('/sessions')) return snapshot();
+      if (options.method === 'POST') {
+        const { client_cmd_id } = JSON.parse(String(options.body));
+        return Response.json({ status: 'queued', client_cmd_id }, { status: 202 });
+      }
+      throw new TypeError('socket closed');
+    }));
+    const queuedPoll = expect(takeOverIdleCodex(session, new AbortController().signal, vi.fn())).rejects.toThrow(/接管结果尚未确认/);
+    await vi.advanceTimersByTimeAsync(800);
+    await queuedPoll;
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, options: RequestInit) => {
+      if (options.method === 'POST') {
+        const { client_cmd_id } = JSON.parse(String(options.body));
+        return Response.json({
+          receipt: { client_cmd_id, status: 'accepted', result: { binding: { ...binding, control_connected: false, execution_state: 'releasing_control' } } },
+        });
+      }
+      throw new TypeError('connection reset');
+    }));
+    const releasePoll = expect(releaseSessionControl({ ...session, controlConnected: true }, new AbortController().signal, vi.fn()))
+      .rejects.toThrow(/尚未确认释放结果/);
+    await vi.advanceTimersByTimeAsync(1_500);
+    await releasePoll;
+
+    const abortCtrl = new AbortController();
+    const abortErr = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(abortErr));
+    await expect(takeOverIdleCodex(session, abortCtrl.signal, vi.fn())).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('blocks non-holder/releasing interrupt & releasing send, while preserving connecting-sent fast interrupt', async () => {
+    const fetch = vi.fn(async () => Response.json({ receipt: { status: 'accepted', result: {} } }));
+    vi.stubGlobal('fetch', fetch);
+    const captureActions = (activeSession: RemoteSessionInfo, optimisticPrompts: Parameters<typeof useAgentHubActions>[0]['optimisticPrompts'] = []) => {
+      let api!: ReturnType<typeof useAgentHubActions>;
+      const Probe = () => {
+        api = useAgentHubActions({
+          runners: [runner],
+          sessionsRef: { current: [activeSession] },
+          navigationEpochRef: { current: 1 },
+          activeSession,
+          activeRunner: runner,
+          canonicalItems: [],
+          optimisticPrompts,
+          setOptimisticPrompts: vi.fn(),
+          setSessions: vi.fn(),
+          setActiveTarget: vi.fn(),
+          setControlPhase: vi.fn(),
+          setGlobalApprovals: vi.fn(),
+          setGlobalQuestions: vi.fn(),
+          refreshSnapshot: vi.fn(async () => {}),
+          refreshActiveHistory: vi.fn(async () => {}),
+          idempotencyRef: { current: createIdempotencyGuard() },
+          timersRef: { current: createTimerBag() },
+          onToastRef: { current: vi.fn() },
+        });
+        return null;
+      };
+      renderToStaticMarkup(createElement(Probe));
+      return api;
+    };
+
+    const nonHolder = captureActions({ ...session, controlConnected: false, desktopActive: true, executionState: 'unknown' });
+    await expect(nonHolder.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')).resolves.toBe(false);
+
+    const releasing = captureActions({ ...session, controlConnected: true, executionState: 'releasing_control' });
+    await expect(releasing.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')).resolves.toBe(false);
+    await expect(releasing.sendOptimisticPrompt('Continue from last step', { acquireControl: true })).resolves.toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+
+    const startingSent = captureActions(
+      { ...session, controlConnected: false, executionState: 'connecting' },
+      [{ id: 'opt_1', runnerId: 'pc', hubSessionId: 'hub', text: 'hi', createdAt: 1, status: 'sent' }],
+    );
+    await expect(startingSent.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')).resolves.toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('migrates drafts and staged attachments once on sibling takeover without clobbering existing target drafts', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      location: { hostname: 'localhost', protocol: 'http:', origin: 'http://localhost', port: '', pathname: '/', href: 'http://localhost/' },
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, val: string) => { store.set(key, val); },
+      },
+    });
+    const fromKey = 'ah:pc::hub';
+    const toKey = 'ah:pc::owner';
+    writeSessionDraft(fromKey, 'unsent sibling prompt');
+    expect(migrateSessionDraft(fromKey, toKey)).toBe(true);
+    expect(readSessionDraft(fromKey)).toBe('');
+    expect(readSessionDraft(toKey)).toBe('unsent sibling prompt');
+
+    writeSessionDraft(fromKey, 'older draft');
+    writeSessionDraft(toKey, 'existing owner draft');
+    expect(migrateSessionDraft(fromKey, toKey)).toBe(false);
+    expect(readSessionDraft(toKey)).toBe('existing owner draft');
+    expect(readSessionDraft(fromKey)).toBe('older draft');
+
+    const ep = 'https://gw.example';
+    const fromTarget = { runnerId: 'pc', hubSessionId: 'hub' };
+    const toTarget = { runnerId: 'pc', hubSessionId: 'owner' };
+    const fileA = { name: 'a.txt', media_type: 'text/plain', encoding: 'utf8' as const, data: 'hello' };
+    const fromAttachKey = JSON.stringify([ep, remoteQueuePath(fromTarget)]);
+    const toAttachKey = JSON.stringify([ep, remoteQueuePath(toTarget)]);
+    const migrated = migrateStagedAttachmentsMap({ [fromAttachKey]: [fileA] }, ep, fromTarget, toTarget);
+    expect(migrated[fromAttachKey]).toBeUndefined();
+    expect(migrated[toAttachKey]).toEqual([fileA]);
+
+    store.clear();
+    const migrateAttachments = vi.fn();
+    const data = await snapshot().json();
+    data.runners[0].local_direct = true;
+    data.sessions.unshift({ ...data.sessions[0], binding: { ...binding, hub_session_id: 'owner', execution_state: 'idle' } });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(data)));
+    let api!: ReturnType<typeof useAgentHubActions>;
+    const Probe = () => {
+      api = useAgentHubActions({
+        runners: [{ ...runner, localDirect: true }],
+        sessionsRef: { current: [session] },
+        navigationEpochRef: { current: 1 },
+        activeSession: session,
+        activeRunner: { ...runner, localDirect: true },
+        canonicalItems: [],
+        optimisticPrompts: [],
+        setOptimisticPrompts: vi.fn(),
+        setSessions: vi.fn(),
+        setActiveTarget: vi.fn(),
+        setControlPhase: vi.fn(),
+        setGlobalApprovals: vi.fn(),
+        setGlobalQuestions: vi.fn(),
+        refreshSnapshot: vi.fn(async () => {}),
+        refreshActiveHistory: vi.fn(async () => {}),
+        idempotencyRef: { current: createIdempotencyGuard() },
+        timersRef: { current: createTimerBag() },
+        onToastRef: { current: vi.fn() },
+        migrateAttachments,
+      });
+      return null;
+    };
+    renderToStaticMarkup(createElement(Probe));
+    await expect(
+      api.changeSessionControl('acquire', new AbortController().signal, vi.fn(), () => writeSessionDraft(fromKey, 'carry across takeover')),
+    ).resolves.toBe('owner');
+    expect(readSessionDraft(toKey)).toBe('carry across takeover');
+    expect(readSessionDraft(fromKey)).toBe('');
+    expect(migrateAttachments).toHaveBeenCalledTimes(1);
+    expect(migrateAttachments).toHaveBeenCalledWith(fromTarget, toTarget);
   });
 });

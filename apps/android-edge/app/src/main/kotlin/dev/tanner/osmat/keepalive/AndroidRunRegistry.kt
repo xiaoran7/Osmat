@@ -75,6 +75,8 @@ class AndroidRunRegistry(
 
     data class ResolveApprovalResult(
         val found: Boolean,
+        val conflict: String? = null,
+        val message: String? = null,
         val runId: String? = null,
         val sessionId: String? = null,
         val approvalId: String? = null,
@@ -189,13 +191,30 @@ class AndroidRunRegistry(
                     put("risk", risk)
                 }.toString(),
             )
-            runCatching { onInlineNotify?.invoke(approvalId, "$toolName: $reason".take(180)) }
+            val shouldNotify = synchronized(lock) {
+                !entry.cancelled.get() && !entry.finished && entry.pendingApproval === pending && !deferred.isCompleted
+            }
+            var inlineNotified = false
+            if (shouldNotify && onInlineNotify != null) {
+                inlineNotified = true
+                runCatching { onInlineNotify.invoke(approvalId, "$toolName: $reason".take(180)) }
+                val stillPending = synchronized(lock) {
+                    !entry.cancelled.get() && !entry.finished && entry.pendingApproval === pending && !deferred.isCompleted
+                }
+                if (!stillPending) {
+                    dismissApprovalNotification(approvalId)
+                }
+            }
 
             val decision = try {
                 deferred.await()
             } catch (e: CancellationException) {
                 clearPendingApproval(entry, approvalId)
                 throw e
+            } finally {
+                if (inlineNotified) {
+                    dismissApprovalNotification(approvalId)
+                }
             }
 
             val resolvedEventJson = buildJsonObject {
@@ -391,20 +410,46 @@ class AndroidRunRegistry(
         approved: Boolean,
         allowInSession: Boolean = false,
         reason: String? = null,
+        sessionId: String? = null,
+        runId: String? = null,
     ): ResolveApprovalResult {
         val target = approvalIdOrToolCallId.trim()
         if (target.isEmpty()) return ResolveApprovalResult(found = false)
+        val cleanSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanRunId = runId?.trim()?.takeIf { it.isNotEmpty() }
         var matched: PendingApproval? = null
+        var conflict: String? = null
+        var conflictMessage: String? = null
         synchronized(lock) {
-            for (entry in activeRuns.values) {
-                val p = entry.pendingApproval ?: continue
-                if (p.approvalId == target || p.toolCallId == target) {
-                    entry.pendingApproval = null
-                    entry.status = STATUS_RUNNING
-                    matched = p
-                    break
+            val exactByApprovalId = activeRuns.values.filter { it.pendingApproval?.approvalId == target }
+            val candidates = exactByApprovalId.ifEmpty {
+                activeRuns.values.filter { it.pendingApproval?.toolCallId == target }
+            }
+            if (candidates.isNotEmpty()) {
+                val scoped = candidates.filter { entry ->
+                    (cleanSessionId == null || entry.sessionId == cleanSessionId) &&
+                        (cleanRunId == null || entry.runId == cleanRunId)
+                }
+                when {
+                    scoped.isEmpty() -> {
+                        conflict = "scope_mismatch"
+                        conflictMessage = "Approval \"$target\" does not match the provided sessionId/runId scope."
+                    }
+                    scoped.size > 1 -> {
+                        conflict = "ambiguous_tool_call_id"
+                        conflictMessage = "Multiple active runs share approval target \"$target\"; specify sessionId and runId."
+                    }
+                    else -> {
+                        val entry = scoped[0]
+                        matched = entry.pendingApproval
+                        entry.pendingApproval = null
+                        entry.status = STATUS_RUNNING
+                    }
                 }
             }
+        }
+        if (conflict != null) {
+            return ResolveApprovalResult(found = false, conflict = conflict, message = conflictMessage)
         }
         val pending = matched ?: return ResolveApprovalResult(found = false)
         dismissApprovalNotification(pending.approvalId)
