@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远端文件浏览 HTTP 404 报错修正：收窄 `fetchSessionFiles` 的网关升级兜底条件，仅在 HTTP 501、`unsupported_host_rpc_action` 或缺少业务错误码/路由缺失类 404 时提示升级，使 `path_not_found`、`session_not_bound`、`session_not_found`、`device_not_found`、`runner_not_found` 等结构化 404 业务错误准确展示给用户。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
