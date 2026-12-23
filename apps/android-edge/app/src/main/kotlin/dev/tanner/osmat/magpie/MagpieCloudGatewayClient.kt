@@ -83,26 +83,34 @@ class MagpieCloudGatewayClient(
         }
     }
 
-    fun resolveEffectiveConnection(): ResolvedConnection {
+    fun resolveEffectiveConnection(reusePrimaryEndpointOverride: Boolean? = null): ResolvedConnection {
         val pluginCfg = configStore.getMagpiePluginConfig()
         val primary = configStore.getGatewayConfig()
+        val primaryBase = primary.apiBaseUrl.trim()
+        val effectiveReusePrimary = reusePrimaryEndpointOverride ?: pluginCfg.reusePrimaryEndpoint
         val baseUrl = when {
-            pluginCfg.reusePrimaryEndpoint && pluginCfg.baseUrl.isBlank() -> primary.apiBaseUrl.trim()
-            pluginCfg.baseUrl.isNotBlank() -> pluginCfg.baseUrl.trim()
-            else -> primary.apiBaseUrl.trim()
+            reusePrimaryEndpointOverride == true -> primaryBase
+            !effectiveReusePrimary -> pluginCfg.baseUrl.trim()
+            else -> pluginCfg.baseUrl.trim().ifEmpty { primaryBase }
         }
-        var apiKey = pluginCfg.apiKey.trim()
-        if (apiKey.isEmpty() && pluginCfg.reusePrimaryEndpoint) {
-            val primaryBase = primary.apiBaseUrl.trim()
-            if (baseUrl.isEmpty() || primaryBase.isEmpty() || HttpOriginGuard.isSameOrigin(baseUrl, primaryBase)) {
-                apiKey = primary.apiKey.trim()
-            }
+        val currentOrigin = HttpOriginGuard.extractNormalizedOrigin(baseUrl)
+        val storedCredsMatchOrigin = currentOrigin.isNotEmpty() &&
+            pluginCfg.credentialOrigin.isNotEmpty() &&
+            pluginCfg.credentialOrigin == currentOrigin
+        var apiKey = if (reusePrimaryEndpointOverride == true || !storedCredsMatchOrigin) "" else pluginCfg.apiKey.trim()
+        if (apiKey.isEmpty() && effectiveReusePrimary && baseUrl.isNotEmpty() && primaryBase.isNotEmpty() &&
+            HttpOriginGuard.isSameOrigin(baseUrl, primaryBase)
+        ) {
+            apiKey = primary.apiKey.trim()
+        }
+        if (apiKey.isEmpty() && reusePrimaryEndpointOverride == true && storedCredsMatchOrigin) {
+            apiKey = pluginCfg.apiKey.trim()
         }
         return ResolvedConnection(
             baseUrl = baseUrl,
             apiKey = apiKey,
-            cfClientId = pluginCfg.cfClientId.trim(),
-            cfClientSecret = pluginCfg.cfClientSecret.trim(),
+            cfClientId = if (storedCredsMatchOrigin) pluginCfg.cfClientId.trim() else "",
+            cfClientSecret = if (storedCredsMatchOrigin) pluginCfg.cfClientSecret.trim() else "",
             pinnedAccount = pluginCfg.pinnedAccount.trim(),
         )
     }
@@ -110,7 +118,7 @@ class MagpieCloudGatewayClient(
     fun publicConfigJson(): JsonObject {
         val cfg = configStore.getMagpiePluginConfig()
         val eff = resolveEffectiveConnection()
-        return cfg.toPublicJson(eff.baseUrl, eff.apiKey)
+        return cfg.toPublicJson(eff.baseUrl, eff.apiKey, eff.cfClientId, eff.cfClientSecret.isNotBlank())
     }
 
     fun probeModelsWithMetadata(
@@ -121,8 +129,10 @@ class MagpieCloudGatewayClient(
     ): GatewayCallResult {
         val primary = configStore.getGatewayConfig()
         val plugin = configStore.getMagpiePluginConfig()
+        val primaryBase = primary.apiBaseUrl.trim()
+        val effPlugin = if (plugin.enabled) resolveEffectiveConnection() else null
         val rawOverride = baseUrlOverride?.trim().orEmpty()
-        val targetBase = rawOverride.ifEmpty { primary.apiBaseUrl.trim().ifEmpty { plugin.baseUrl.trim() } }
+        val targetBase = rawOverride.ifEmpty { primaryBase.ifEmpty { effPlugin?.baseUrl.orEmpty() } }
         if (targetBase.isEmpty()) {
             return if (explicitProbe) {
                 GatewayCallResult(
@@ -135,12 +145,12 @@ class MagpieCloudGatewayClient(
                 GatewayCallResult(true, 200, """{"ok":true,"count":0,"models":[],"data":[]}""")
             }
         }
-        val sameOriginWithPrimary = rawOverride.isEmpty() ||
-            (primary.apiBaseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(targetBase, primary.apiBaseUrl))
-        val sameOriginWithPlugin = plugin.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(targetBase, plugin.baseUrl)
-        val canUsePluginCf = plugin.enabled && ((plugin.reusePrimaryEndpoint && sameOriginWithPrimary) || sameOriginWithPlugin)
-        val cfId = if (canUsePluginCf) plugin.cfClientId.trim() else ""
-        val cfSec = if (canUsePluginCf) plugin.cfClientSecret.trim() else ""
+        val sameOriginWithPrimary = primaryBase.isNotEmpty() &&
+            (rawOverride.isEmpty() || HttpOriginGuard.isSameOrigin(targetBase, primaryBase))
+        val sameOriginWithPlugin = effPlugin != null && effPlugin.baseUrl.isNotBlank() &&
+            HttpOriginGuard.isSameOrigin(targetBase, effPlugin.baseUrl)
+        val cfId = if (sameOriginWithPlugin) effPlugin.cfClientId else ""
+        val cfSec = if (sameOriginWithPlugin) effPlugin.cfClientSecret else ""
 
         val rawKeyOverride = apiKeyOverride?.trim().orEmpty()
         val savedMasked = primary.toPublicJson()["apiKeyMasked"].strOrNull().orEmpty()
@@ -149,7 +159,7 @@ class MagpieCloudGatewayClient(
             hasExplicitKey -> rawKeyOverride
             clearApiKey -> ""
             sameOriginWithPrimary && primary.apiKey.isNotBlank() -> primary.apiKey.trim()
-            sameOriginWithPlugin -> plugin.apiKey.trim()
+            sameOriginWithPlugin -> effPlugin.apiKey
             else -> ""
         }
         val conn = ResolvedConnection(
@@ -244,11 +254,17 @@ class MagpieCloudGatewayClient(
         cfClientSecretOverride: String? = null,
         clearApiKey: Boolean = false,
         clearCfSecret: Boolean = false,
+        reusePrimaryEndpointOverride: Boolean? = null,
     ): GatewayCallResult {
-        val eff = resolveEffectiveConnection()
-        val rawOverride = baseUrlOverride?.trim().orEmpty()
-        val targetBase = rawOverride.ifEmpty { eff.baseUrl }
-        val sameOrigin = rawOverride.isEmpty() || HttpOriginGuard.isSameOrigin(targetBase, eff.baseUrl)
+        val eff = resolveEffectiveConnection(reusePrimaryEndpointOverride)
+        val rawOverride = baseUrlOverride?.trim()
+        val targetBase = when (reusePrimaryEndpointOverride) {
+            true -> eff.baseUrl
+            false -> rawOverride ?: eff.baseUrl
+            null -> rawOverride?.takeIf { it.isNotEmpty() } ?: eff.baseUrl
+        }
+        val sameOrigin = targetBase.isNotEmpty() && eff.baseUrl.isNotEmpty() &&
+            HttpOriginGuard.isSameOrigin(targetBase, eff.baseUrl)
         val explicitKey = apiKeyOverride?.trim()?.takeIf {
             it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it)
         }
@@ -257,9 +273,22 @@ class MagpieCloudGatewayClient(
         }
         val conn = ResolvedConnection(
             baseUrl = targetBase,
-            apiKey = explicitKey ?: if (!clearApiKey && sameOrigin) eff.apiKey else "",
-            cfClientId = cfClientIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: if (sameOrigin) eff.cfClientId else "",
-            cfClientSecret = explicitCfSecret ?: if (!clearCfSecret && sameOrigin) eff.cfClientSecret else "",
+            apiKey = when {
+                clearApiKey -> ""
+                explicitKey != null -> explicitKey
+                sameOrigin -> eff.apiKey
+                else -> ""
+            },
+            cfClientId = when {
+                clearCfSecret -> ""
+                else -> cfClientIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: if (sameOrigin) eff.cfClientId else ""
+            },
+            cfClientSecret = when {
+                clearCfSecret -> ""
+                explicitCfSecret != null -> explicitCfSecret
+                sameOrigin -> eff.cfClientSecret
+                else -> ""
+            },
             pinnedAccount = eff.pinnedAccount,
         )
         val validated = validateEndpoint(conn.baseUrl, conn.cfClientId.isNotBlank() || conn.cfClientSecret.isNotBlank())
@@ -301,6 +330,8 @@ class MagpieCloudGatewayClient(
             limitObj?.get("held").boolOrNull() == true ||
             limitObj?.get("full").boolOrNull() == false
         val reachable = hello.ok || limit.ok || statusline.ok || models.ok
+        val invalidResp = !reachable && listOf(hello, limit, statusline, models).any { it.errorCode == "MAGPIE_INVALID_RESPONSE" }
+        val errCode = if (invalidResp) "MAGPIE_INVALID_RESPONSE" else if (!reachable) "MAGPIE_GATEWAY_UNREACHABLE" else null
 
         val out = buildJsonObject {
             put("ok", reachable)
@@ -311,11 +342,15 @@ class MagpieCloudGatewayClient(
             if (limitObj != null) put("limit", limitObj)
             if (statusline.ok) parseObj(statusline.bodyJson)?.let { put("statusline", it) }
             if (!reachable) {
-                put("error", "MAGPIE_GATEWAY_UNREACHABLE")
-                put("message", "无法连通该 Magpie 网关地址，请检查网络或鉴权。")
+                put("error", errCode!!)
+                if (invalidResp) put("code", errCode)
+                put(
+                    "message",
+                    if (invalidResp) "Magpie Gateway returned non-JSON response." else "无法连通该 Magpie 网关地址，请检查网络或鉴权。",
+                )
             }
         }
-        return GatewayCallResult(reachable, if (reachable) 200 else 502, out.toString(), heldKey)
+        return GatewayCallResult(reachable, if (reachable) 200 else 502, out.toString(), heldKey, errorCode = errCode)
     }
 
     fun getKeyLimit(): GatewayCallResult {
@@ -350,21 +385,24 @@ class MagpieCloudGatewayClient(
         val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
             ?: return invalidEndpointResult(eff.baseUrl)
         val normWin = window.trim().ifEmpty { "24h" }
-        if (forceRefresh) return fetchDashboardUncached(validated, eff, pluginCfg.enabled, normWin).first
-
         val cacheKey = "${validated.baseUrl}|${credentialDigest(eff)}|$normWin|${if (pluginCfg.enabled) 1 else 0}"
         var existingFuture: CompletableFuture<GatewayCallResult>? = null
         var ownedFuture: CompletableFuture<GatewayCallResult>? = null
         var startGen = 0L
         synchronized(dashboardCacheLock) {
-            val now = System.currentTimeMillis()
-            val hit = dashboardCache[cacheKey]
-            if (hit != null && now - hit.atMs < DASHBOARD_CACHE_TTL_MS) return hit.result
-            if (hit != null) dashboardCache.remove(cacheKey)
-            val pending = dashboardInFlight[cacheKey]
-            if (pending != null) {
-                existingFuture = pending
+            if (forceRefresh) {
+                cacheGeneration++
+                dashboardCache.remove(cacheKey)
+                dashboardInFlight.clear()
             } else {
+                val now = System.currentTimeMillis()
+                val hit = dashboardCache[cacheKey]
+                if (hit != null && now - hit.atMs < DASHBOARD_CACHE_TTL_MS) return hit.result
+                if (hit != null) dashboardCache.remove(cacheKey)
+                val pending = dashboardInFlight[cacheKey]
+                if (pending != null) existingFuture = pending
+            }
+            if (existingFuture == null) {
                 val created = CompletableFuture<GatewayCallResult>()
                 dashboardInFlight[cacheKey] = created
                 ownedFuture = created
@@ -441,43 +479,7 @@ class MagpieCloudGatewayClient(
             extraHeaders = mapOf("Accept" to "application/json, text/event-stream"),
             timeoutMs = 10_000,
         )
-        if (!res.ok) {
-            return GatewayCallResult(
-                false,
-                res.status,
-                buildJsonObject {
-                    put("ok", false)
-                    put("server", clean)
-                    put("tools", JsonArray(emptyList()))
-                    put("error", res.errorCode ?: "HTTP_${res.status}")
-                }.toString(),
-            )
-        }
-        val rpcObj = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson })
-        val errEl = rpcObj?.get("error")
-        val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
-        if (errMsg != null) {
-            return GatewayCallResult(
-                false,
-                502,
-                buildJsonObject {
-                    put("ok", false)
-                    put("server", clean)
-                    put("tools", JsonArray(emptyList()))
-                    put("error", errMsg)
-                }.toString(),
-            )
-        }
-        val toolsArr = rpcObj?.get("result").objOrNull()?.get("tools").arrOrNull() ?: JsonArray(emptyList())
-        return GatewayCallResult(
-            true,
-            200,
-            buildJsonObject {
-                put("ok", true)
-                put("server", clean)
-                put("tools", toolsArr)
-            }.toString(),
-        )
+        return MagpiePayloadNormalizer.normalizeMcpToolsResult(json, clean, res)
     }
 
     fun callMcpTool(server: String, tool: String, arguments: JsonElement = buildJsonObject {}): GatewayCallResult {
@@ -513,6 +515,7 @@ class MagpieCloudGatewayClient(
                     put("contentText", "")
                     put("error", res.errorCode ?: "HTTP_${res.status}")
                 }.toString(),
+                errorCode = res.errorCode,
             )
         }
         val rpcObj = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson })
@@ -601,18 +604,24 @@ class MagpieCloudGatewayClient(
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val rawText = stream?.use { readBoundedUtf8(it) }.orEmpty()
             val ok = code in 200..299
-            val errCode = if (!ok) extractErrorCode(rawText) else null
+            if (ok) {
+                val allowMcpSse = extraHeaders["Accept"]?.contains("text/event-stream", ignoreCase = true) == true
+                MagpiePayloadNormalizer.validateSuccessBody(json, rawText, conn.contentType.orEmpty(), allowMcpSse)
+                    ?.let { return it }
+                return GatewayCallResult(ok = true, status = code, bodyJson = rawText, rawText = rawText)
+            }
+            val errCode = extractErrorCode(rawText)
             val heldKey = code == 403 && errCode == "gateway_key_held"
             val normalizedBody = if (rawText.trim().startsWith("{") || rawText.trim().startsWith("[")) {
                 rawText
             } else {
                 buildJsonObject {
-                    put("ok", ok)
+                    put("ok", false)
                     put("text", rawText.take(2_000))
-                    if (!ok) put("error", errCode ?: "HTTP_$code")
+                    put("error", errCode ?: "HTTP_$code")
                 }.toString()
             }
-            GatewayCallResult(ok = ok, status = code, bodyJson = normalizedBody, heldKey = heldKey, errorCode = errCode, rawText = rawText)
+            GatewayCallResult(ok = false, status = code, bodyJson = normalizedBody, heldKey = heldKey, errorCode = errCode, rawText = rawText)
         } catch (_: PayloadTooLargeException) {
             shouldDisconnect = true
             GatewayCallResult(

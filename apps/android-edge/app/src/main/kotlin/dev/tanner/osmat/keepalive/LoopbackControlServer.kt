@@ -168,6 +168,7 @@ class LoopbackControlServer(
         shizukuManager = shizukuManager, shizukuExecutor = shizukuExecutor,
         nowPlayingController = nowPlayingController, agentHubClient = agentHubClient,
         nativeAgentHubStream = nativeAgentHubStream, crossDeviceBridge = crossDeviceBridge,
+        magpieClient = magpieClient,
     )
 
     private val connectionPool = ThreadPoolExecutor(

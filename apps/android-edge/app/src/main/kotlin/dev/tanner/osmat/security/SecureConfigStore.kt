@@ -107,12 +107,18 @@ class SecureConfigStore private constructor(
         val cfClientSecret: String = "",
         val pinnedAccount: String = "",
         val enabledMcpServers: List<String> = emptyList(),
+        val credentialOrigin: String = "",
     ) {
-        fun toPublicJson(effectiveBaseUrl: String, effectiveApiKey: String): JsonObject = buildJsonObject {
+        fun toPublicJson(
+            effectiveBaseUrl: String,
+            effectiveApiKey: String,
+            effectiveCfClientId: String = cfClientId,
+            effectiveHasCfSecret: Boolean = cfClientSecret.isNotBlank(),
+        ): JsonObject = buildJsonObject {
             put("enabled", enabled); put("reusePrimaryEndpoint", reusePrimaryEndpoint); put("baseUrl", baseUrl)
             put("effectiveBaseUrl", effectiveBaseUrl); put("hasApiKey", effectiveApiKey.isNotBlank())
-            put("apiKeyMasked", maskApiKey(effectiveApiKey)); put("cfClientId", cfClientId)
-            put("hasCfSecret", cfClientSecret.isNotBlank()); put("pinnedAccount", pinnedAccount)
+            put("apiKeyMasked", maskApiKey(effectiveApiKey)); put("cfClientId", effectiveCfClientId)
+            put("hasCfSecret", effectiveHasCfSecret); put("pinnedAccount", pinnedAccount)
             put("enabledMcpServers", buildJsonArray { enabledMcpServers.forEach { add(JsonPrimitive(it)) } })
         }
     }
@@ -293,21 +299,39 @@ class SecureConfigStore private constructor(
         readMagpiePluginConfigUnlocked()
     }
 
-    private fun readMagpiePluginConfigUnlocked(): MagpiePluginConfig = MagpiePluginConfig(
-        enabled = getSecret(KEY_MAGPIE_ENABLED) == "true",
-        reusePrimaryEndpoint = getSecret(KEY_MAGPIE_REUSE_PRIMARY) != "false",
-        baseUrl = getSecret(KEY_MAGPIE_BASE_URL)?.trim().orEmpty(),
-        apiKey = getSecret(KEY_MAGPIE_API_KEY)?.trim().orEmpty(),
-        cfClientId = getSecret(KEY_MAGPIE_CF_ID)?.trim().orEmpty(),
-        cfClientSecret = getSecret(KEY_MAGPIE_CF_SECRET)?.trim().orEmpty(),
-        pinnedAccount = getSecret(KEY_MAGPIE_PINNED_ACCOUNT)?.trim().orEmpty(),
-        enabledMcpServers = getSecret(KEY_MAGPIE_MCP_SERVERS).orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
-    )
+    private fun readMagpiePluginConfigUnlocked(): MagpiePluginConfig {
+        val reusePrimary = getSecret(KEY_MAGPIE_REUSE_PRIMARY) != "false"
+        val baseUrl = getSecret(KEY_MAGPIE_BASE_URL)?.trim().orEmpty()
+        val apiKey = getSecret(KEY_MAGPIE_API_KEY)?.trim().orEmpty()
+        val cfClientId = getSecret(KEY_MAGPIE_CF_ID)?.trim().orEmpty()
+        val cfClientSecret = getSecret(KEY_MAGPIE_CF_SECRET)?.trim().orEmpty()
+        val rawCredOrigin = getSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
+        val hasStoredCreds = apiKey.isNotEmpty() || cfClientId.isNotEmpty() || cfClientSecret.isNotEmpty()
+        val credOrigin = when {
+            rawCredOrigin != null -> HttpOriginGuard.extractNormalizedOrigin(rawCredOrigin)
+            hasStoredCreds -> {
+                val primaryBase = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
+                HttpOriginGuard.extractNormalizedOrigin(resolveEffectiveMagpieUrl(reusePrimary, baseUrl, primaryBase))
+            }
+            else -> ""
+        }
+        return MagpiePluginConfig(
+            enabled = getSecret(KEY_MAGPIE_ENABLED) == "true",
+            reusePrimaryEndpoint = reusePrimary,
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            cfClientId = cfClientId,
+            cfClientSecret = cfClientSecret,
+            pinnedAccount = getSecret(KEY_MAGPIE_PINNED_ACCOUNT)?.trim().orEmpty(),
+            enabledMcpServers = getSecret(KEY_MAGPIE_MCP_SERVERS).orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            credentialOrigin = credOrigin,
+        )
+    }
 
-    private fun resolveEffectiveMagpieUrl(reusePrimary: Boolean, customBaseUrl: String, primaryBaseUrl: String): String = when {
-        reusePrimary && customBaseUrl.isBlank() -> primaryBaseUrl
-        customBaseUrl.isNotBlank() -> customBaseUrl
-        else -> primaryBaseUrl
+    private fun resolveEffectiveMagpieUrl(reusePrimary: Boolean, customBaseUrl: String, primaryBaseUrl: String): String {
+        val custom = customBaseUrl.trim()
+        if (!reusePrimary) return custom
+        return custom.ifEmpty { primaryBaseUrl.trim() }
     }
 
     fun saveMagpiePluginConfig(
@@ -324,29 +348,34 @@ class SecureConfigStore private constructor(
     ): MagpiePluginConfig = synchronized(configLock) {
         val prevCfg = readMagpiePluginConfigUnlocked()
         val primaryBaseUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
-        val prevEffectiveUrl = resolveEffectiveMagpieUrl(prevCfg.reusePrimaryEndpoint, prevCfg.baseUrl, primaryBaseUrl)
+        val prevOrigin = HttpOriginGuard.extractNormalizedOrigin(
+            resolveEffectiveMagpieUrl(prevCfg.reusePrimaryEndpoint, prevCfg.baseUrl, primaryBaseUrl),
+        )
         val nextReuse = reusePrimaryEndpoint ?: prevCfg.reusePrimaryEndpoint
         val nextBaseUrl = baseUrl?.trim() ?: prevCfg.baseUrl
-        val nextEffectiveUrl = resolveEffectiveMagpieUrl(nextReuse, nextBaseUrl, primaryBaseUrl)
-        val originChanged = prevEffectiveUrl.isNotEmpty() &&
-            nextEffectiveUrl.isNotEmpty() &&
-            !HttpOriginGuard.isSameOrigin(prevEffectiveUrl, nextEffectiveUrl)
+        val nextOrigin = HttpOriginGuard.extractNormalizedOrigin(
+            resolveEffectiveMagpieUrl(nextReuse, nextBaseUrl, primaryBaseUrl),
+        )
+        val originChanged = prevOrigin != nextOrigin
+        val credOriginChanged = prevCfg.credentialOrigin.isNotEmpty() && prevCfg.credentialOrigin != nextOrigin
+        val clearStaleCreds = originChanged || credOriginChanged
 
         val effKey = unmaskedSecret(apiKey)
         val effCf = unmaskedSecret(cfClientSecret)
 
         // Wipe credentials BEFORE persisting the new URL whenever the effective origin changes.
-        if (originChanged) {
+        if (clearStaleCreds) {
             removeSecret(KEY_MAGPIE_API_KEY)
             removeSecret(KEY_MAGPIE_CF_SECRET)
             removeSecret(KEY_MAGPIE_CF_ID)
+            removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
         }
 
         enabled?.let { putSecret(KEY_MAGPIE_ENABLED, if (it) "true" else "false") }
         reusePrimaryEndpoint?.let { putSecret(KEY_MAGPIE_REUSE_PRIMARY, if (it) "true" else "false") }
         baseUrl?.let { putSecret(KEY_MAGPIE_BASE_URL, it.trim()) }
 
-        if (originChanged) {
+        if (clearStaleCreds) {
             if (!clearApiKey && !effKey.isNullOrBlank()) putSecret(KEY_MAGPIE_API_KEY, effKey.trim())
             if (!cfClientId.isNullOrBlank()) putSecret(KEY_MAGPIE_CF_ID, cfClientId.trim())
             if (!clearCfSecret && !effCf.isNullOrBlank()) putSecret(KEY_MAGPIE_CF_SECRET, effCf.trim())
@@ -354,6 +383,15 @@ class SecureConfigStore private constructor(
             updateSecretField(KEY_MAGPIE_API_KEY, effKey, clearApiKey)
             cfClientId?.let { putSecret(KEY_MAGPIE_CF_ID, it.trim()) }
             updateSecretField(KEY_MAGPIE_CF_SECRET, effCf, clearCfSecret)
+        }
+
+        val hasStoredCreds = !getSecret(KEY_MAGPIE_API_KEY).isNullOrBlank() ||
+            !getSecret(KEY_MAGPIE_CF_ID).isNullOrBlank() ||
+            !getSecret(KEY_MAGPIE_CF_SECRET).isNullOrBlank()
+        if (hasStoredCreds && nextOrigin.isNotEmpty()) {
+            putSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN, nextOrigin)
+        } else {
+            removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
         }
 
         pinnedAccount?.let { putSecret(KEY_MAGPIE_PINNED_ACCOUNT, it.trim().take(120)) }
@@ -371,16 +409,37 @@ class SecureConfigStore private constructor(
         defaultModel: String? = null,
         startInstruction: String? = null,
         clearApiKey: Boolean = false,
-    ): StandaloneGatewayConfig {
+    ): StandaloneGatewayConfig = synchronized(configLock) {
         putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
+        val prevPrimaryBase = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
         val originChanged = hasOriginChanged(KEY_API_BASE_URL, apiBaseUrl)
         val effKey = unmaskedSecret(apiKey)
+        if (originChanged) {
+            val magpieCfg = readMagpiePluginConfigUnlocked()
+            val nextPrimaryBase = apiBaseUrl?.trim().orEmpty()
+            val oldPrimaryOrigin = HttpOriginGuard.extractNormalizedOrigin(prevPrimaryBase)
+            val prevMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
+                resolveEffectiveMagpieUrl(magpieCfg.reusePrimaryEndpoint, magpieCfg.baseUrl, prevPrimaryBase),
+            )
+            val nextMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
+                resolveEffectiveMagpieUrl(magpieCfg.reusePrimaryEndpoint, magpieCfg.baseUrl, nextPrimaryBase),
+            )
+            val boundToOldPrimary = (magpieCfg.reusePrimaryEndpoint && magpieCfg.baseUrl.isBlank()) ||
+                (oldPrimaryOrigin.isNotEmpty() && magpieCfg.credentialOrigin == oldPrimaryOrigin) ||
+                prevMagpieOrigin != nextMagpieOrigin
+            if (boundToOldPrimary) {
+                removeSecret(KEY_MAGPIE_API_KEY)
+                removeSecret(KEY_MAGPIE_CF_ID)
+                removeSecret(KEY_MAGPIE_CF_SECRET)
+                removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
+            }
+        }
         apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
         updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
         wireProtocol?.let { putSecret(KEY_WIRE_PROTOCOL, it.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL }) }
         defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
         startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
-        return getGatewayConfig()
+        getGatewayConfig()
     }
 
     private fun fileStamp(f: File): Long = if (f.isFile) (f.lastModified() shl 20) xor f.length() else -1L
@@ -577,6 +636,7 @@ class SecureConfigStore private constructor(
         private const val KEY_MAGPIE_CF_SECRET = "magpie_plugin_cf_secret"
         private const val KEY_MAGPIE_PINNED_ACCOUNT = "magpie_plugin_pinned_account"
         private const val KEY_MAGPIE_MCP_SERVERS = "magpie_plugin_mcp_servers"
+        private const val KEY_MAGPIE_CREDENTIAL_ORIGIN = "magpie_plugin_credential_origin"
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

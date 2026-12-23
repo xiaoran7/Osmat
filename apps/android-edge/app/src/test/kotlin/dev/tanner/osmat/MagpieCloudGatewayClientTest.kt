@@ -637,4 +637,78 @@ class MagpieCloudGatewayClientTest {
             serverPool.shutdownNow()
         }
     }
+
+    @Test
+    fun `isolates disabled plugin probes, wipes Magpie secrets and cache on primary origin change, and honors probe flags`() {
+        val lastAuth = AtomicReference<String?>("")
+        val hits = AtomicInteger(0)
+        val srv1 = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val srv2 = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            srv1.createContext("/") { ex ->
+                hits.incrementAndGet()
+                lastAuth.set(ex.requestHeaders.getFirst("Authorization"))
+                val b = """{"ok":true,"data":[{"id":"openai/gpt-5.4"}]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            srv2.createContext("/") { ex ->
+                val b = """{"ok":true,"service":"magpie-2"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            srv1.start(); srv2.start()
+            val url1 = "http://127.0.0.1:${srv1.address.port}"
+            val url2 = "http://127.0.0.1:${srv2.address.port}"
+
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            store.saveGatewayConfig(apiBaseUrl = "", apiKey = "sk-orphan-primary")
+            store.saveMagpiePluginConfig(enabled = false, reusePrimaryEndpoint = false, baseUrl = url1, apiKey = "mp-disabled-secret")
+            val client = MagpieCloudGatewayClient(store)
+
+            val noFallback = client.probeModelsWithMetadata(explicitProbe = true)
+            assertEquals(400, noFallback.status)
+            assertEquals("MODEL_ENDPOINT_NOT_CONFIGURED", noFallback.errorCode)
+            assertEquals(0, hits.get())
+
+            lastAuth.set("stale")
+            val explicitOverride = client.probeModelsWithMetadata(baseUrlOverride = url1, explicitProbe = true)
+            assertTrue(explicitOverride.ok)
+            assertNull(lastAuth.get())
+
+            store.saveGatewayConfig(apiBaseUrl = url1, apiKey = "sk-primary-1")
+            store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = false, baseUrl = "")
+            assertEquals("", client.resolveEffectiveConnection().baseUrl)
+
+            store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, baseUrl = "", apiKey = "mp-bound-1", cfClientId = "cf-id", cfClientSecret = "cf-sec")
+            LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+                val port = loopback.start()
+                val (noReuseCode, noReuseBody) = httpRequest(port, "POST", "/v1/plugins/magpie/probe", """{"reusePrimaryEndpoint":false,"baseUrl":""}""")
+                assertEquals(503, noReuseCode)
+                assertTrue(noReuseBody.contains("MAGPIE_NOT_CONFIGURED"))
+
+                lastAuth.set("stale")
+                val (clearCode, clearBody) = httpRequest(
+                    port, "POST", "/v1/plugins/magpie/probe",
+                    """{"baseUrl":"$url1","apiKey":"sk-ignored","clearApiKey":true,"cfClientId":"cf-ignored","cfClientSecret":"cf-ignored","clearCfSecret":true}""",
+                )
+                assertEquals(200, clearCode)
+                assertTrue(clearBody.contains("\"ok\":true"))
+                assertNull(lastAuth.get())
+
+                // Prime dashboard cache, then change primary origin via POST /v1/config
+                store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, baseUrl = "", apiKey = "mp-bound-1", cfClientId = "", clearCfSecret = true)
+                val (d1Code, _) = httpRequest(port, "GET", "/v1/plugins/magpie/dashboard?window=24h")
+                assertEquals(200, d1Code)
+                store.saveMagpiePluginConfig(cfClientId = "cf-old", cfClientSecret = "cf-old-sec")
+                val (cfgCode, _) = httpRequest(port, "POST", "/v1/config", """{"apiBaseUrl":"$url2"}""")
+                assertEquals(200, cfgCode)
+                val after = store.getMagpiePluginConfig()
+                assertEquals("", after.apiKey); assertEquals("", after.cfClientId); assertEquals("", after.cfClientSecret)
+                val (d2Code, d2Body) = httpRequest(port, "GET", "/v1/plugins/magpie/dashboard?window=24h")
+                assertEquals(200, d2Code)
+                assertTrue(d2Body.contains("magpie-2"))
+            }
+        } finally {
+            srv1.stop(0); srv2.stop(0)
+        }
+    }
 }
