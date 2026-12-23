@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Codex 远端控制权交接加固：将大小写无关的 `providerSessionId` 匹配、确认回执乐观更新、取消释放后控制相位恢复（保留 `releasing_control` 对应的 `releasing` 相位）以及控制条会话切换/工作站重启过渡判定下沉至纯模块 `codexControlView.ts`（同步压降 `useAgentHubActions.ts` 行数至 800 行门禁以内）；当等待接管或释放期间工作站重启导致 `hostGeneration` 变更时，立即中止过期等待并在既有 `role="alert"` 槽位给出中英文重启提示，同时确保跨会话切换不串台。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
