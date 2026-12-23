@@ -62,14 +62,49 @@ export interface AndroidSessionOverlay {
   todos?: TodoChecklistItem[];
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function matchesFallbackShape(parsed: unknown, fallback: unknown): boolean {
+  if (fallback === null || fallback === undefined) return true;
+  if (Array.isArray(fallback)) return Array.isArray(parsed);
+  if (typeof fallback === 'object') return isPlainObject(parsed);
+  return typeof parsed === typeof fallback;
+}
+
 export function readLocalJson<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    raw = window.localStorage.getItem(key);
   } catch {
     return fallback;
   }
+  if (!raw) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!matchesFallbackShape(parsed, fallback)) {
+      console.warn(`[osmat] Ignored malformed localStorage shape for "${key}"`);
+      return fallback;
+    }
+    return parsed as T;
+  } catch {
+    console.warn(`[osmat] Ignored invalid localStorage JSON for "${key}"`);
+    return fallback;
+  }
+}
+
+export function sortSessionsList(list: PersistentChatSession[]): PersistentChatSession[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item): item is PersistentChatSession => isPlainObject(item) && typeof item.sessionId === 'string')
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const aUpdated = typeof a.updatedAt === 'string' ? a.updatedAt : '';
+      const bUpdated = typeof b.updatedAt === 'string' ? b.updatedAt : '';
+      return bUpdated > aUpdated ? 1 : bUpdated < aUpdated ? -1 : 0;
+    });
 }
 
 export function writeLocalJson(key: string, value: unknown): void {
