@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远程桌面滚轮合并与直触拖拽尾帧补发
+
+- 远程桌面输入优化：在 `remoteDesktopInput.ts` 新增 `deltaMode`（像素/行/页）Windows `WHEEL_DELTA` 缩放归一化（`DOM_DELTA_LINE` 按 40 单位/行换算，3 行映射标准 `-120` 刻度）与纯滚轮合并辅助函数；在 `RemoteDesktopCanvasSurface.tsx` 按 55ms 尾帧合并桌面滚轮并在点击/按键前即时冲刷、失焦/切后台/卸载时清理；在 `RemoteDesktopStage.tsx` 输入队列新增在途滚轮合并防点击队头阻塞；将 `direct` 触控拖拽 `mouse_client` 移动纳入统一尾帧冲刷路径，消除松手或停顿前的末端丢帧偏移。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
