@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 外观与背景工作室无障碍及韧性加固
+
+- 外观强调色单选组（`SettingsAppearanceSection`）补齐 roving `tabIndex`（仅选中项为 `0`，其余为 `-1`）与 `ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘切选及焦点跟随。
+- 背景遮罩滑块（`SettingsBackgroundSheet`）新增 `disabled` 透传，在纯色（`none`）模式下真实禁用 `<input type="range">` 防止键盘误改。
+- 自定义图片/视频背景（`SettingsBackgroundSheet`、`DynamicBackdrop`）补齐 `onError` 失败态恢复（预览区展示双语 `role="alert"` 告警与一键移除按钮，主画布隐藏损坏媒体回退底色）及 `prefers-reduced-motion: reduce` 视频播放门控（关闭 `autoPlay`/`loop`、暂停视频并阻止 `visibilitychange` 自动恢复播放）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
