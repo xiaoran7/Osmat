@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 首次启动引导与无模型错误恢复：`server-hub` 首次引导完成后若未发现模型且未配置上游地址/密钥，欢迎页展示 `.welcome-gateway-banner` 并直达「设置 → 连接与模型」；`run_error` 新增可选 `code: "no_model"`，前端缺失模型报错切换为中英双语提示并在 Toast 与时间线消息内提供一键前往模型设置入口。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

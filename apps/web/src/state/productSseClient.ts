@@ -426,8 +426,11 @@ export function normalizeIncomingFrame(
       finalText: typeof raw.text === 'string' ? raw.text : undefined,
     });
   } else if (type === 'run_error') {
-    emit({ type: 'run_error', runId, sessionId, turn, message: String(raw.message ?? raw.error ?? 'Run failed.'),
-      ...(raw.aborted === true ? { aborted: true } : {}) });
+    emit({
+      type: 'run_error', runId, sessionId, turn, message: String(raw.message ?? raw.error ?? 'Run failed.'),
+      ...(typeof raw.code === 'string' && raw.code.trim() ? { code: raw.code.trim() } : {}),
+      ...(raw.aborted === true ? { aborted: true } : {}),
+    });
   }
 }
 

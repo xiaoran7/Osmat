@@ -18,6 +18,7 @@ export interface OsmatWelcomeProps {
   isMobile: boolean;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
   onOpenWorkstationSettings?: () => void;
+  onOpenModelSettings?: () => void;
   composerSlot?: ReactNode;
 }
 
@@ -27,6 +28,7 @@ export const OsmatWelcome = memo(function OsmatWelcome({
   isMobile,
   onOpenRemoteSession,
   onOpenWorkstationSettings,
+  onOpenModelSettings,
   composerSlot,
 }: OsmatWelcomeProps) {
   const { locale, t } = useI18n();
@@ -37,13 +39,18 @@ export const OsmatWelcome = memo(function OsmatWelcome({
     hour < 6 ? t.greetNight : hour < 12 ? t.greetMorning : hour < 18 ? t.greetAfternoon : t.greetEvening;
 
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const hasConfiguredUpstream =
+    Boolean(store.settings.upstreamBaseUrl.trim()) ||
+    Boolean(store.settings.upstreamApiKey.trim()) ||
+    Boolean(store.settings.hasUpstreamApiKey);
   const needsConnectionSetup =
     !isPlatformGateway &&
     ((store.connectionMode === 'browser-local' && !store.magpieConnected) ||
-      (store.connectionMode === 'android-standalone' &&
-        !store.settings.upstreamBaseUrl.trim() &&
-        !store.settings.upstreamApiKey.trim() &&
-        !store.settings.hasUpstreamApiKey));
+      (store.connectionMode === 'android-standalone' && !hasConfiguredUpstream) ||
+      (store.connectionMode === 'server-hub' &&
+        Boolean(store.bootstrapped) &&
+        store.models.length === 0 &&
+        !hasConfiguredUpstream));
   const needsWorkstationSetup =
     isPlatformGateway &&
     Boolean(agentHub) &&
@@ -70,7 +77,13 @@ export const OsmatWelcome = memo(function OsmatWelcome({
           type="button"
           className="welcome-gateway-banner"
           {...intentPreloadHandlers(preloadSettingsPage)}
-          onClick={() => (needsWorkstationSetup && onOpenWorkstationSettings ? onOpenWorkstationSettings() : store.setSettingsOpen(true))}
+          onClick={() =>
+            needsWorkstationSetup && onOpenWorkstationSettings
+              ? onOpenWorkstationSettings()
+              : onOpenModelSettings
+                ? onOpenModelSettings()
+                : store.setSettingsOpen(true)
+          }
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <IconShieldKey size={16} />
