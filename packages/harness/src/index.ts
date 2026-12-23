@@ -71,8 +71,11 @@ export {
   SessionPromptCache,
   compileThreeTierSystemPrompt,
   computeDeterministicPrefixHash,
+  computePromptConfigurationHash,
   estimatePromptTokens,
   formatShanghaiDate,
+  peekSessionPromptCache,
+  previewSessionPrompt,
   resolvePromptTierArchitecture,
   truncateAgentsMdSmart,
 } from './system-prompt-engine.js';
@@ -111,6 +114,7 @@ export {
   stableJson,
 } from './agent-tools.js';
 export type { BuildToolSchemaOptions } from './agent-tools.js';
+export { initializeLoopToolSurface } from './agent-loop-turn-helpers.js';
 
 export {
   estimateTranscriptTokens,
@@ -135,6 +139,7 @@ export {
   formatStaleConflictFeedback,
   formatWorkspaceDecisionsDelta,
   matchesCollabGlob,
+  normalizeCollabGlob,
   normalizeCollabRelPath,
   parseOsc7501Status,
   recommendCollabDispatchMode,

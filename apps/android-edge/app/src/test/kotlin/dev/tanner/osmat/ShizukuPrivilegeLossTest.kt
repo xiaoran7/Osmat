@@ -1,0 +1,240 @@
+package dev.tanner.osmat
+
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.DeadObjectException
+import android.os.IBinder
+import android.os.IInterface
+import android.os.RemoteException
+import dev.tanner.osmat.privilege.ShizukuBinderManager
+import dev.tanner.osmat.privilege.ShizukuController
+import dev.tanner.osmat.privilege.ShizukuRuntimeProbe
+import dev.tanner.osmat.shizuku.IShizukuShellService
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import rikka.shizuku.Shizuku
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+
+/**
+ * JVM unit suite for fail-closed Shizuku privilege-loss atomic disarming across
+ * binder death, service disconnect, permission denial/revocation, refreshState transitions,
+ * and IPC RemoteException / DeadObjectException paths.
+ *
+ * Author: Tanner
+ */
+class ShizukuPrivilegeLossTest {
+
+    private fun generateEcKeyPair(): KeyPair = KeyPairGenerator.getInstance("EC").apply {
+        initialize(ECGenParameterSpec("secp256r1"))
+    }.generateKeyPair()
+
+    private fun signHex(kp: KeyPair, payload: ByteArray): String =
+        Signature.getInstance("SHA256withECDSA").run {
+            initSign(kp.private)
+            update(payload)
+            sign()
+        }.joinToString("") { "%02x".format(it) }
+
+    private fun armWithKey(controller: ShizukuController, kp: KeyPair) {
+        val ch = controller.issueArmChallenge()
+        assertTrue(controller.armWithSignature(signHex(kp, ch.challengeBytes)))
+        assertTrue(controller.isArmed)
+    }
+
+    private class FakeShellServiceBinder : IShizukuShellService.Stub() {
+        var alive = true
+        var deathRecipient: IBinder.DeathRecipient? = null
+        var execCalls = 0
+        var screencapCalls = 0
+        var dumpCalls = 0
+        var execBehavior: () -> String = { """{"exitCode":0,"stdout":"ok"}""" }
+        var screencapBehavior: () -> ByteArray = { byteArrayOf(1, 2, 3) }
+        var dumpBehavior: () -> ByteArray = { ByteArray(0) }
+
+        override fun queryLocalInterface(descriptor: String): IInterface = this
+        override fun isBinderAlive(): Boolean = alive
+        override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) { deathRecipient = recipient }
+        override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean {
+            if (deathRecipient === recipient) deathRecipient = null
+            return true
+        }
+        override fun destroy() { alive = false }
+        override fun exec(argv: Array<out String>?, timeoutMs: Long): String { execCalls++; return execBehavior() }
+        override fun screencap(displayId: Int): ByteArray { screencapCalls++; return screencapBehavior() }
+        override fun dumpCompactUiXmlGzip(displayId: Int): ByteArray { dumpCalls++; return dumpBehavior() }
+        override fun setClipboardText(text: String?): Boolean = true
+    }
+
+    private class FakeShizukuRuntimeProbe(
+        var installed: Boolean = true,
+        var binderAlive: Boolean = true,
+        var permissionGranted: Boolean = true,
+        var binderFactory: () -> FakeShellServiceBinder = { FakeShellServiceBinder() },
+    ) : ShizukuRuntimeProbe {
+        var unbindCount = 0
+        var lastConnection: ServiceConnection? = null
+        var lastBinder: FakeShellServiceBinder? = null
+        var onBinderDead: Shizuku.OnBinderDeadListener? = null
+        var onPermissionResult: Shizuku.OnRequestPermissionResultListener? = null
+
+        override fun isPackageInstalled(): Boolean = installed
+        override fun pingBinder(): Boolean = binderAlive
+        override fun getVersion(): Int = 13
+        override fun getUid(): Int = 2000
+        override fun isPreV11(): Boolean = false
+        override fun checkSelfPermission(): Int =
+            if (permissionGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+        override fun requestPermission(requestCode: Int) {}
+        override fun unbindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection, remove: Boolean) { unbindCount++ }
+        override fun bindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection): Boolean {
+            lastConnection = connection
+            val binder = binderFactory().also { lastBinder = it }
+            connection.onServiceConnected(null, binder)
+            return true
+        }
+        override fun registerListeners(
+            onBinderReceived: Shizuku.OnBinderReceivedListener,
+            onBinderDead: Shizuku.OnBinderDeadListener,
+            onPermissionResult: Shizuku.OnRequestPermissionResultListener,
+        ) {
+            this.onBinderDead = onBinderDead
+            this.onPermissionResult = onPermissionResult
+        }
+    }
+
+    @Test
+    fun disarmsCancelsKillsAndUnbindsOnBinderDeathDisconnectAndPermissionDenial() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+        var killCount = 0
+        manager.registerKillCallback { killCount++ }
+
+        suspend fun armBindAndAttach(): Job {
+            armWithKey(controller, kp)
+            assertTrue(manager.execAllowlisted(listOf("uname", "-a")).ok)
+            return Job().also { manager.attachActiveStepJob(it) }
+        }
+
+        // 1. binderDeadListener disarms, cancels activeStepJob, runs killCallbacks, and unbinds
+        val job1 = armBindAndAttach()
+        probe.binderAlive = false
+        probe.onBinderDead!!.onBinderDead()
+        assertFalse(controller.isArmed); assertTrue(job1.isCancelled)
+        assertEquals(1, killCount); assertEquals(1, probe.unbindCount)
+        assertFalse(manager.refreshState().armed); assertFalse(manager.refreshState().serviceBound)
+
+        // 2. IBinder.DeathRecipient performs full atomic teardown
+        probe.binderAlive = true
+        val job2 = armBindAndAttach()
+        probe.lastBinder!!.deathRecipient!!.binderDied()
+        assertFalse(controller.isArmed); assertTrue(job2.isCancelled)
+        assertEquals(2, killCount); assertEquals(2, probe.unbindCount)
+        assertFalse(manager.refreshState().armed)
+
+        // 3. ServiceConnection.onServiceDisconnected performs full atomic teardown
+        val job3 = armBindAndAttach()
+        probe.lastConnection!!.onServiceDisconnected(null)
+        assertFalse(controller.isArmed); assertTrue(job3.isCancelled)
+        assertEquals(3, killCount); assertEquals(3, probe.unbindCount)
+        assertFalse(manager.refreshState().armed)
+
+        // 4. Permission denial disarms, cancels, kills, unbinds, and reports permissionGranted = false
+        val job4 = armBindAndAttach()
+        probe.permissionGranted = false
+        probe.onPermissionResult!!.onRequestPermissionResult(ShizukuBinderManager.REQ_CODE_SHIZUKU, PackageManager.PERMISSION_DENIED)
+        assertFalse(controller.isArmed); assertTrue(job4.isCancelled)
+        assertEquals(4, killCount); assertEquals(4, probe.unbindCount)
+        val deniedSnap = manager.refreshState()
+        assertFalse(deniedSnap.armed); assertFalse(deniedSnap.permissionGranted); assertFalse(deniedSnap.serviceBound)
+    }
+
+    @Test
+    fun disarmsOnRefreshStateTransitionsOfflineArmedStateAndIpcExceptionsWithoutRetry() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+        var killCount = 0
+        manager.registerKillCallback { killCount++ }
+
+        // 1. refreshState detects granted -> !granted revocation
+        armWithKey(controller, kp)
+        assertTrue(manager.execAllowlisted(listOf("uname", "-a")).ok)
+        val jobRevoke = Job().also { manager.attachActiveStepJob(it) }
+        probe.permissionGranted = false
+        val revokedSnap = manager.refreshState()
+        assertFalse(revokedSnap.armed); assertFalse(revokedSnap.permissionGranted); assertFalse(revokedSnap.serviceBound)
+        assertFalse(controller.isArmed); assertTrue(jobRevoke.isCancelled)
+        assertEquals(1, killCount); assertEquals(1, probe.unbindCount)
+
+        // 2. refreshState detects alive -> dead binder transition
+        probe.permissionGranted = true
+        assertTrue(manager.refreshState().permissionGranted)
+        armWithKey(controller, kp)
+        assertTrue(manager.execAllowlisted(listOf("uname", "-a")).ok)
+        val jobDead = Job().also { manager.attachActiveStepJob(it) }
+        probe.binderAlive = false
+        val deadSnap = manager.refreshState()
+        assertFalse(deadSnap.armed); assertFalse(deadSnap.binderAlive)
+        assertFalse(controller.isArmed); assertTrue(jobDead.isCancelled)
+        assertEquals(2, killCount); assertEquals(2, probe.unbindCount)
+
+        // 3. refreshState disarms when binderAlive && !granted while armed
+        val noPermCtrl = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val noPermMgr = ShizukuBinderManager(context = null, controller = noPermCtrl, probe = FakeShizukuRuntimeProbe(binderAlive = true, permissionGranted = false))
+        armWithKey(noPermCtrl, kp)
+        val jobNoPerm = Job().also { noPermMgr.attachActiveStepJob(it) }
+        assertFalse(noPermMgr.refreshState().armed); assertFalse(noPermCtrl.isArmed); assertTrue(jobNoPerm.isCancelled)
+
+        // 4. refreshState fail-closes armed state even when !binderAlive && !wasBinderAlive
+        val offlineCtrl = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val offlineMgr = ShizukuBinderManager(context = null, controller = offlineCtrl, probe = FakeShizukuRuntimeProbe(installed = false, binderAlive = false, permissionGranted = false))
+        var offlineKills = 0
+        offlineMgr.registerKillCallback { offlineKills++ }
+        armWithKey(offlineCtrl, kp)
+        val jobOffline = Job().also { offlineMgr.attachActiveStepJob(it) }
+        assertFalse(offlineMgr.refreshState().armed)
+        assertFalse(offlineCtrl.isArmed)
+        assertTrue(jobOffline.isCancelled)
+        assertEquals(1, offlineKills)
+
+        // 5. DeadObjectException & RemoteException in execAllowlisted/screencap/dumpCompactUiXml disarm without retry
+        probe.binderAlive = true; probe.permissionGranted = true
+        val deadExecBinder = FakeShellServiceBinder().apply { execBehavior = { throw DeadObjectException("dead") } }
+        probe.binderFactory = { deadExecBinder }
+        armWithKey(controller, kp)
+        val jobExecDead = Job().also { manager.attachActiveStepJob(it) }
+        assertEquals("BINDER_DEAD", manager.execAllowlisted(listOf("uname", "-a"), idempotent = true).binderError)
+        assertEquals(1, deadExecBinder.execCalls); assertFalse(controller.isArmed); assertTrue(jobExecDead.isCancelled)
+
+        val remoteExecBinder = FakeShellServiceBinder().apply { execBehavior = { throw RemoteException("remote") } }
+        probe.binderFactory = { remoteExecBinder }
+        armWithKey(controller, kp)
+        val jobExecRemote = Job().also { manager.attachActiveStepJob(it) }
+        assertEquals("REMOTE_ERROR", manager.execAllowlisted(listOf("uname", "-a"), idempotent = true).binderError)
+        assertEquals(1, remoteExecBinder.execCalls); assertFalse(controller.isArmed); assertTrue(jobExecRemote.isCancelled)
+
+        val deadCapBinder = FakeShellServiceBinder().apply { screencapBehavior = { throw DeadObjectException("cap") } }
+        probe.binderFactory = { deadCapBinder }
+        armWithKey(controller, kp)
+        val jobCap = Job().also { manager.attachActiveStepJob(it) }
+        assertTrue(manager.screencap().isEmpty())
+        assertEquals(1, deadCapBinder.screencapCalls); assertFalse(controller.isArmed); assertTrue(jobCap.isCancelled)
+
+        val remoteDumpBinder = FakeShellServiceBinder().apply { dumpBehavior = { throw RemoteException("dump") } }
+        probe.binderFactory = { remoteDumpBinder }
+        armWithKey(controller, kp)
+        val jobDump = Job().also { manager.attachActiveStepJob(it) }
+        assertEquals("REMOTE_ERROR", manager.dumpCompactUiXml().error)
+        assertEquals(1, remoteDumpBinder.dumpCalls); assertFalse(controller.isArmed); assertTrue(jobDump.isCancelled)
+    }
+}

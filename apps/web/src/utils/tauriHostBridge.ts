@@ -8,6 +8,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { CssRect } from '@osmat/protocol';
+import { flushPreReleaseSync, runPreReleaseFlush } from './experienceContinuity';
 
 interface TauriInternalsBridge {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -141,6 +142,7 @@ export function resolveActiveCaptionPayload(
 
 export async function releaseDesktopWebViewToTray(): Promise<boolean> {
   if (!isTauriDesktopHost()) return false;
+  flushPreReleaseSync();
   try {
     await invokeTauriCommand('osmat_release_webview');
     return true;
@@ -255,6 +257,9 @@ export interface DesktopOsmatRunnerStatus {
   deviceId: string | null;
   deviceName: string | null;
   boundGateway: string | null;
+  remoteConnected?: boolean | null;
+  remoteTransport?: string | null;
+  remoteEndpoint?: string | null;
   configDir?: string;
   configSource?: 'osmat-home' | 'agenthub-legacy' | 'none';
   legacyMigrationAvailable?: boolean;
@@ -360,6 +365,7 @@ export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<boolean
 
 export async function closeDesktopWindow(): Promise<boolean> {
   if (!isTauriDesktopHost()) return false;
+  flushPreReleaseSync();
   try {
     return await invokeTauriCommand<boolean>('osmat_window_close');
   } catch {
@@ -397,6 +403,10 @@ export async function syncDesktopWindowZoom(factor: number): Promise<void> {
   }
 }
 
+export const OSMAT_WINDOW_MAXIMIZED_EVENT = 'osmat-window-maximized';
+export const OSMAT_WINDOW_DPI_EVENT = 'osmat-window-dpi-changed';
+export const OSMAT_WINDOW_ZOOM_EVENT = 'osmat-window-zoom-changed';
+
 /* Shared singleton maximized-state subscriber so multiple headers never fire duplicate resize IPCs */
 let cachedMaximized = false;
 const maximizedListeners = new Set<(val: boolean) => void>();
@@ -413,6 +423,16 @@ function pollDesktopMaximized(): void {
   void isDesktopWindowMaximized().then((val) => {
     broadcastDesktopMaximized(val);
   });
+}
+
+function handleHostMaximizedEvent(event: Event): void {
+  const detail = (event as CustomEvent<{ maximized?: unknown }>).detail;
+  if (typeof detail?.maximized !== 'boolean') return;
+  if (maximizedDebounceTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(maximizedDebounceTimer);
+    maximizedDebounceTimer = null;
+  }
+  broadcastDesktopMaximized(detail.maximized);
 }
 
 function handleSharedMaximizedResize(): void {
@@ -434,6 +454,7 @@ export function useDesktopWindowMaximized(inTauriHost: boolean): [boolean, (next
     if (!maximizedResizeBound) {
       maximizedResizeBound = true;
       window.addEventListener('resize', handleSharedMaximizedResize, { passive: true });
+      window.addEventListener(OSMAT_WINDOW_MAXIMIZED_EVENT, handleHostMaximizedEvent);
       pollDesktopMaximized();
     } else {
       setMaximized(cachedMaximized);
@@ -443,6 +464,7 @@ export function useDesktopWindowMaximized(inTauriHost: boolean): [boolean, (next
       if (maximizedListeners.size === 0 && maximizedResizeBound) {
         maximizedResizeBound = false;
         window.removeEventListener('resize', handleSharedMaximizedResize);
+        window.removeEventListener(OSMAT_WINDOW_MAXIMIZED_EVENT, handleHostMaximizedEvent);
         if (maximizedDebounceTimer !== null) {
           window.clearTimeout(maximizedDebounceTimer);
           maximizedDebounceTimer = null;
@@ -463,10 +485,32 @@ export function handleDesktopDragMouseDown(event: { button: number; detail?: num
   if (!isTauriDesktopHost() || event.button !== 0) return;
   if (!isDragRegionTarget(event.target)) return;
   if (event.detail && event.detail >= 2) {
-    void toggleMaximizeDesktopWindow();
+    void toggleMaximizeDesktopWindow().then((next) => {
+      broadcastDesktopMaximized(next);
+    });
     return;
   }
   void startDesktopWindowDragging();
+}
+
+export function bindTauriPrepareReleaseListener(): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => undefined;
+  }
+  const onPrepareRelease = (event: Event) => {
+    const detail = (event as CustomEvent<{ token?: unknown }>).detail;
+    const token =
+      typeof detail?.token === 'number' && Number.isFinite(detail.token) ? detail.token : null;
+    void runPreReleaseFlush(180).finally(() => {
+      if (token !== null && isTauriDesktopHost()) {
+        void invokeTauriCommand('osmat_flush_complete', { token }).catch(() => undefined);
+      }
+    });
+  };
+  window.addEventListener('osmat:prepare-release', onPrepareRelease);
+  return () => {
+    window.removeEventListener('osmat:prepare-release', onPrepareRelease);
+  };
 }
 
 export function useTauriDesktopLifecycle(layoutKey?: string): void {
@@ -476,6 +520,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     let cancelled = false;
     let rafOuter = 0;
     let rafInner = 0;
+    const unbindPrepareRelease = bindTauriPrepareReleaseListener();
 
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.desktopHost = 'true';
@@ -496,6 +541,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
 
     return () => {
       cancelled = true;
+      unbindPrepareRelease();
       window.cancelAnimationFrame(rafOuter);
       window.cancelAnimationFrame(rafInner);
     };
@@ -518,7 +564,10 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       const payload = resolveActiveCaptionPayload(topbarEl);
       if (!payload) return;
       overlayActive = payload.barHeight === 0 && Boolean(document.querySelector('dialog[open], .ht-sheet-backdrop, .rd-overlay'));
-      const signature = JSON.stringify(payload);
+      const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+      const signature = JSON.stringify({ dpr, payload });
       if (signature === lastSignature) return;
       lastSignature = signature;
       void invokeTauriCommand('osmat_update_caption_hit_rects', {
@@ -530,6 +579,33 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     const scheduleSync = () => {
       window.cancelAnimationFrame(syncRaf);
       syncRaf = window.requestAnimationFrame(pushCaptionRects);
+    };
+
+    const forceResync = () => {
+      lastSignature = '';
+      scheduleSync();
+    };
+
+    let removeDprListener: (() => void) | null = null;
+    const bindDprMediaListener = () => {
+      removeDprListener?.();
+      removeDprListener = null;
+      if (typeof window.matchMedia !== 'function') return;
+      const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+      const mql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      const onDprChange = () => {
+        bindDprMediaListener();
+        forceResync();
+      };
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', onDprChange, { once: true });
+        removeDprListener = () => mql.removeEventListener('change', onDprChange);
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(onDprChange);
+        removeDprListener = () => mql.removeListener(onDprChange);
+      }
     };
 
     const resizeObserver = new ResizeObserver(scheduleSync);
@@ -622,15 +698,22 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       });
     }
 
+    bindDprMediaListener();
     window.addEventListener('resize', scheduleSync);
+    window.addEventListener(OSMAT_WINDOW_DPI_EVENT, forceResync);
+    window.addEventListener(OSMAT_WINDOW_ZOOM_EVENT, forceResync);
 
     return () => {
       window.cancelAnimationFrame(syncRaf);
       window.clearTimeout(delayedTimer);
+      removeDprListener?.();
+      removeDprListener = null;
       resizeObserver.disconnect();
       mutationObserver.disconnect();
       bodyObserver.disconnect();
       window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener(OSMAT_WINDOW_DPI_EVENT, forceResync);
+      window.removeEventListener(OSMAT_WINDOW_ZOOM_EVENT, forceResync);
     };
   }, [layoutKey]);
 }

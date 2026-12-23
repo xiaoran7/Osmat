@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { classifyMagpieModel, type RawMagpieModel } from '@osmat/plugins';
-import { isHarnessMode, isModelStrengthProfile, isReasoningEffort } from '@osmat/protocol';
+import { isHarnessMode, isModelStrengthProfile, isReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus,
@@ -397,17 +397,7 @@ export function sliceEntriesByTruncateOpts(
   entries: SessionTreeEntry[],
   opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
 ): SessionTreeEntry[] {
-  let nextLen = entries.length;
-  if (typeof opts.keepCount === 'number') {
-    nextLen = Math.max(0, Math.min(entries.length, Math.floor(opts.keepCount)));
-  } else if (opts.beforeEntryId) {
-    const i = entries.findIndex((e) => e.id === opts.beforeEntryId);
-    if (i !== -1) nextLen = i;
-  } else if (opts.afterEntryId) {
-    const i = entries.findIndex((e) => e.id === opts.afterEntryId);
-    if (i !== -1) nextLen = i + 1;
-  }
-  return entries.slice(0, nextLen);
+  return truncateSessionTreeEntries(entries, opts)?.entries ?? entries.slice();
 }
 
 export function mapAndroidRecordToSession(

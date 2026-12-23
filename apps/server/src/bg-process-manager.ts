@@ -7,9 +7,10 @@
  * Author: Tanner
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
+import { killProcessTreeSafe } from './process-tree.js';
 
 const MAX_CONCURRENT_TASKS = 6;
 const MAX_RETAINED_TASKS = 24;
@@ -69,8 +70,19 @@ function readTaskLogTail(task: ManagedBackgroundTask, maxChars: number): string 
   return text.length > maxChars ? text.slice(text.length - maxChars) : text;
 }
 
-function resolveConfinedCwd(workspaceRoot: string, requestedCwd?: string): { cwd?: string; error?: string } {
-  const realRoot = realpathSync(workspaceRoot);
+function normalizeWorkspaceRoot(workspaceRoot: string): string | null {
+  const trimmed = workspaceRoot.trim();
+  if (!trimmed) return null;
+  try {
+    const canonical = realpathSync.native(trimmed);
+    if (!statSync(canonical).isDirectory()) return null;
+    return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  } catch {
+    return null;
+  }
+}
+
+function resolveConfinedCwd(realRoot: string, requestedCwd?: string): { cwd?: string; error?: string } {
   if (!requestedCwd || !requestedCwd.trim()) return { cwd: realRoot };
   const candidate = isAbsolute(requestedCwd.trim())
     ? resolve(requestedCwd.trim())
@@ -88,26 +100,6 @@ function resolveConfinedCwd(workspaceRoot: string, requestedCwd?: string): { cwd
     }
   }
   return { cwd: realCand };
-}
-
-async function killProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((done) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      const guard = setTimeout(() => {
-        try { killer.kill(); } catch { /* ignore */ }
-        done();
-      }, 3_000);
-      guard.unref();
-      const finish = () => { clearTimeout(guard); done(); };
-      killer.once('close', finish);
-      killer.once('error', finish);
-    });
-    return;
-  }
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
 }
 
 function toSnapshot(t: ManagedBackgroundTask): BackgroundTaskSnapshot {
@@ -152,7 +144,9 @@ export class BackgroundProcessManager {
     if (activeCount >= MAX_CONCURRENT_TASKS) {
       return { ok: false, error: `Maximum ${MAX_CONCURRENT_TASKS} concurrent background processes reached. Stop an existing task first.` };
     }
-    const cwdCheck = resolveConfinedCwd(params.workspaceRoot, params.cwd);
+    const workspaceRoot = normalizeWorkspaceRoot(params.workspaceRoot);
+    if (!workspaceRoot) return { ok: false, error: 'Invalid workspace root.' };
+    const cwdCheck = resolveConfinedCwd(workspaceRoot, params.cwd);
     if (!cwdCheck.cwd) return { ok: false, error: cwdCheck.error ?? 'Invalid working directory.' };
 
     const isWin = process.platform === 'win32';
@@ -175,7 +169,7 @@ export class BackgroundProcessManager {
       label: (params.label?.trim() || command).slice(0, 80),
       command,
       cwd: cwdCheck.cwd,
-      workspaceRoot: realpathSync(params.workspaceRoot),
+      workspaceRoot,
       child,
       status: 'running',
       exitCode: null,
@@ -184,6 +178,7 @@ export class BackgroundProcessManager {
       totalBytes: 0,
     };
 
+    child.stdin?.on('error', (err) => appendLogChunk(managed, Buffer.from(err.message)));
     child.stdout?.on('data', (chunk: Buffer) => appendLogChunk(managed, chunk));
     child.stderr?.on('data', (chunk: Buffer) => appendLogChunk(managed, chunk));
     child.once('error', (err) => {
@@ -204,22 +199,36 @@ export class BackgroundProcessManager {
     return { ok: true, task: toSnapshot(managed) };
   }
 
+  private getOwnedTask(taskId: string, workspaceRoot?: string): ManagedBackgroundTask | null {
+    const task = this.tasks.get(taskId.trim());
+    if (!task || (workspaceRoot !== undefined && task.workspaceRoot !== normalizeWorkspaceRoot(workspaceRoot))) return null;
+    return task;
+  }
+
   listTasks(workspaceRoot?: string): BackgroundTaskSnapshot[] {
-    const filterRoot = workspaceRoot && existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : null;
+    if (workspaceRoot === undefined) {
+      return Array.from(this.tasks.values()).map(toSnapshot);
+    }
+    const filterRoot = normalizeWorkspaceRoot(workspaceRoot);
+    if (!filterRoot) return [];
     return Array.from(this.tasks.values())
-      .filter((t) => !filterRoot || t.workspaceRoot === filterRoot)
+      .filter((t) => t.workspaceRoot === filterRoot)
       .map(toSnapshot);
   }
 
-  getLogs(taskId: string, tailChars = 8_000): { ok: true; task: BackgroundTaskSnapshot; logs: string } | { ok: false; error: string } {
-    const task = this.tasks.get(taskId.trim());
+  getLogs(
+    taskId: string,
+    tailChars = 8_000,
+    workspaceRoot?: string,
+  ): { ok: true; task: BackgroundTaskSnapshot; logs: string } | { ok: false; error: string } {
+    const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
     const bounded = Math.max(200, Math.min(32_000, Math.floor(tailChars)));
     return { ok: true, task: toSnapshot(task), logs: readTaskLogTail(task, bounded) };
   }
 
-  writeStdin(taskId: string, text: string, appendNewline = true): { ok: boolean; error?: string } {
-    const task = this.tasks.get(taskId.trim());
+  writeStdin(taskId: string, text: string, appendNewline = true, workspaceRoot?: string): { ok: boolean; error?: string } {
+    const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
     if (task.status !== 'running' || !task.child.stdin || task.child.stdin.destroyed) {
       return { ok: false, error: `Task "${taskId}" is not running or stdin is closed.` };
@@ -228,33 +237,40 @@ export class BackgroundProcessManager {
     return { ok: true };
   }
 
-  async stopTask(taskId: string): Promise<{ ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string }> {
-    const task = this.tasks.get(taskId.trim());
+  async stopTask(
+    taskId: string,
+    workspaceRoot?: string,
+  ): Promise<{ ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string }> {
+    const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
     if (task.status === 'running') {
+      try {
+        await killProcessTreeSafe(task.child.pid ?? null, task.child);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
       task.status = 'stopped';
       task.endedAt = new Date().toISOString();
-      try { task.child.stdin?.end(); } catch { /* ignore */ }
-      await killProcessTree(task.child.pid);
     }
     return { ok: true, task: toSnapshot(task) };
   }
 
   async stopTasksForWorkspace(workspaceRoot: string): Promise<void> {
-    if (!workspaceRoot || !existsSync(workspaceRoot)) return;
-    const targetReal = realpathSync(workspaceRoot);
-    const normTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
-    const matching = Array.from(this.tasks.values()).filter((t) => {
-      if (t.status !== 'running') return false;
-      const normRoot = process.platform === 'win32' ? t.workspaceRoot.toLowerCase() : t.workspaceRoot;
-      return normRoot === normTarget;
-    });
-    await Promise.all(matching.map((t) => this.stopTask(t.taskId)));
+    const normTarget = normalizeWorkspaceRoot(workspaceRoot);
+    if (!normTarget) return;
+    await this.stopRunning(normTarget);
   }
 
   async stopAll(): Promise<void> {
-    const running = Array.from(this.tasks.values()).filter((t) => t.status === 'running');
-    await Promise.all(running.map((t) => this.stopTask(t.taskId)));
+    await this.stopRunning();
+  }
+
+  private async stopRunning(root?: string): Promise<void> {
+    const running = Array.from(this.tasks.values()).filter(
+      (task) => task.status === 'running' && (!root || task.workspaceRoot === root),
+    );
+    const results = await Promise.all(running.map((task) => this.stopTask(task.taskId)));
+    for (const result of results) if (!result.ok) throw new Error(result.error);
   }
 }
 
@@ -271,7 +287,10 @@ export async function stopAllBackgroundProcesses(): Promise<void> {
 export function buildBgProcessToolsRuntime(options: {
   workspaceRoot: string;
   manager?: BackgroundProcessManager;
+  shellError?: (command: string) => string | undefined;
+  readonly?: boolean;
 }): {
+  runtimeId: string;
   tools: WireToolSchema[];
   execute: (call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 } {
@@ -300,10 +319,13 @@ export function buildBgProcessToolsRuntime(options: {
   const execute = async (call: { name: string; input: Record<string, unknown> }) => {
     if (call.name !== 'bg_process') return null;
     const action = typeof call.input.action === 'string' ? call.input.action.trim() : '';
+    const command = String(call.input.command ?? '');
     if (action === 'start') {
+      const error = options.shellError?.(command);
+      if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
       const res = manager.startTask({
         workspaceRoot: options.workspaceRoot,
-        command: String(call.input.command ?? ''),
+        command,
         cwd: typeof call.input.cwd === 'string' ? call.input.cwd : undefined,
         label: typeof call.input.label === 'string' ? call.input.label : undefined,
       });
@@ -315,23 +337,28 @@ export function buildBgProcessToolsRuntime(options: {
     }
     if (action === 'logs') {
       const tailChars = typeof call.input.tailChars === 'number' ? call.input.tailChars : 8_000;
-      const res = manager.getLogs(String(call.input.taskId ?? ''), tailChars);
+      const res = manager.getLogs(String(call.input.taskId ?? ''), tailChars, options.workspaceRoot);
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'write_stdin') {
+      if (options.readonly) {
+        const error = 'BLOCKED (READONLY_MODE): Cannot write stdin in readonly mode.';
+        return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
+      }
       const res = manager.writeStdin(
         String(call.input.taskId ?? ''),
         String(call.input.input ?? ''),
         call.input.newline !== false,
+        options.workspaceRoot,
       );
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'stop') {
-      const res = await manager.stopTask(String(call.input.taskId ?? ''));
+      const res = await manager.stopTask(String(call.input.taskId ?? ''), options.workspaceRoot);
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unsupported bg_process action "${action}".` }) };
   };
 
-  return { tools, execute };
+  return { runtimeId: 'bg_process', tools, execute };
 }

@@ -8,7 +8,11 @@ import type { WireStopReason, WireStreamEvent, WireThinkingBlock, WireTokenUsage
  */
 
 export interface RawSseFrame { event?: string; data: string }
-export interface SseParserContext { markFirstDelta: () => void; onEvent?: (event: WireStreamEvent) => void }
+export interface SseParserContext {
+  markFirstDelta: () => void;
+  onEvent?: (event: WireStreamEvent) => void;
+  tools?: readonly { name: string }[];
+}
 export interface ProtocolParseOutcome {
   text: string;
   thinking: string;
@@ -23,7 +27,7 @@ export interface ProtocolParseOutcome {
 }
 
 export function createEmptyWireUsage(): WireTokenUsage {
-  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -210,13 +214,18 @@ function createTurnCollector(ctx: SseParserContext) {
       ctx.onEvent?.({ type: 'tool_call_ready', call });
     },
     updateUsage(inp?: unknown, out?: unknown, read?: unknown, write?: unknown, separateCache = false): void {
-      if (typeof inp === 'number') state.usage.inputTokens = inp;
-      if (typeof out === 'number') state.usage.outputTokens = out;
-      if (typeof read === 'number') state.usage.cacheReadTokens = read;
-      if (typeof write === 'number') state.usage.cacheWriteTokens = write;
-      if (typeof read === 'number' || state.usage.cacheInputTokens !== undefined) {
-        const { inputTokens, cacheReadTokens, cacheWriteTokens } = state.usage;
-        state.usage.cacheInputTokens = inputTokens + (separateCache ? cacheReadTokens + cacheWriteTokens : 0);
+      let hasNumeric = false;
+      if (typeof inp === 'number') { state.usage.inputTokens = inp; hasNumeric = true; }
+      if (typeof out === 'number') { state.usage.outputTokens = out; hasNumeric = true; }
+      if (typeof read === 'number') { state.usage.cacheReadTokens = read; hasNumeric = true; }
+      if (typeof write === 'number') { state.usage.cacheWriteTokens = write; hasNumeric = true; }
+      if (!hasNumeric) return;
+      state.usage.reported = true;
+      const { inputTokens, cacheReadTokens, cacheWriteTokens } = state.usage;
+      const totalPrompt = inputTokens + (separateCache ? cacheReadTokens + cacheWriteTokens : 0);
+      state.usage.totalInputTokens = totalPrompt;
+      if (typeof read === 'number' || typeof write === 'number' || state.usage.cacheInputTokens !== undefined) {
+        state.usage.cacheInputTokens = totalPrompt;
       }
       ctx.onEvent?.({ type: 'usage', usage: { ...state.usage } });
     },
@@ -260,12 +269,14 @@ export async function parseAnthropicMessagesSse(
     if (u) col.updateUsage(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, true);
   };
 
+  let sawAnyFrame = false;
   let sawMessageStart = false;
   let sawTerminalStop = false;
 
   await consumeSseStream(stream, (frame) => {
     const payload = parseJsonFrame(frame);
     if (!payload) return;
+    sawAnyFrame = true;
     const ev = frame.event || nonEmptyStr(payload.type);
     const idx = typeof payload.index === 'number' ? payload.index : 0;
 
@@ -360,7 +371,9 @@ export async function parseAnthropicMessagesSse(
     col.state.thinkingBlocks = thinkingBlocks;
   }
 
-  if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
+  if (!col.state.streamError && !sawAnyFrame) {
+    col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed with no events';
+  } else if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
     col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed before terminal event';
   }
   for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
@@ -375,15 +388,18 @@ export async function parseOpenAiResponsesSse(
 ): Promise<ProtocolParseOutcome> {
   const col = createTurnCollector(ctx);
   const emittedIds = new Set<string>();
+  const callIdByItemId = new Map<string, string>();
   const fallbackCallIdByIdx = new Map<number, string>();
   interface PendingResponseToolItem {
     keys: string[];
     callId: string;
     name: string;
     initialArgs: string;
+    doneArgs?: string;
     chunks: string[];
   }
   const pendingItems = new Map<string, PendingResponseToolItem>();
+  let sawAnyFrame = false;
   let sawResponseLifecycleStart = false;
   let sawResponseTerminal = false;
 
@@ -391,6 +407,24 @@ export async function parseOpenAiResponsesSse(
     if (emittedIds.has(callId)) return;
     emittedIds.add(callId);
     col.addToolCall(callId, name, rawArgs);
+  };
+
+  const resolveToolArgs = (itemArgsRaw: unknown, pending?: PendingResponseToolItem): string => {
+    const itemArgs = nonEmptyStr(itemArgsRaw);
+    const itemTrimmed = itemArgs.trim();
+    const doneArgsRaw = pending?.doneArgs ?? '';
+    const doneTrimmed = doneArgsRaw.trim();
+    const streamedRaw = pending?.chunks.join('') ?? '';
+    const streamedTrimmed = streamedRaw.trim();
+    const initArgs = pending?.initialArgs ?? '';
+    if (itemTrimmed && (itemTrimmed !== '{}' || (!doneTrimmed && !streamedTrimmed))) {
+      return itemArgs;
+    }
+    if (doneTrimmed) return doneArgsRaw;
+    if (streamedTrimmed) return streamedRaw;
+    if (itemTrimmed) return itemArgs;
+    if (initArgs.trim()) return initArgs;
+    return '{}';
   };
 
   const resolvePendingItem = (itemIdRaw: unknown, outputIdxRaw: unknown): PendingResponseToolItem | undefined => {
@@ -406,6 +440,7 @@ export async function parseOpenAiResponsesSse(
   await consumeSseStream(stream, (frame) => {
     const payload = parseJsonFrame(frame);
     if (!payload) return;
+    sawAnyFrame = true;
     const ev = nonEmptyStr(payload.type) || frame.event || '';
 
     if (ev === 'response.output_text.delta') col.addText(payload.delta);
@@ -418,6 +453,7 @@ export async function parseOpenAiResponsesSse(
         const idxNum = typeof payload.output_index === 'number' ? payload.output_index : col.state.toolCalls.length + pendingItems.size;
         const keys = [itemId, `idx_${idxNum}`].filter(Boolean);
         const callId = nonEmptyStr(item.call_id) || itemId || `call_${idxNum}`;
+        if (itemId) callIdByItemId.set(itemId, callId);
         const init = nonEmptyStr(item.arguments);
         const entry: PendingResponseToolItem = {
           keys,
@@ -431,10 +467,16 @@ export async function parseOpenAiResponsesSse(
     } else if (ev === 'response.function_call_arguments.delta' && typeof payload.delta === 'string') {
       ctx.markFirstDelta();
       resolvePendingItem(payload.item_id, payload.output_index)?.chunks.push(payload.delta);
+    } else if (ev === 'response.function_call_arguments.done') {
+      ctx.markFirstDelta();
+      const pending = resolvePendingItem(payload.item_id, payload.output_index);
+      const args = nonEmptyStr(payload.arguments);
+      if (pending && args) pending.doneArgs = args;
     } else if (ev === 'response.output_item.done') {
       const item = asRecord(payload.item);
       if (item?.type === 'function_call') {
         ctx.markFirstDelta();
+        const itemId = nonEmptyStr(item.id);
         const pending = resolvePendingItem(item.id, payload.output_index);
         if (pending) {
           for (const k of pending.keys) pendingItems.delete(k);
@@ -442,19 +484,14 @@ export async function parseOpenAiResponsesSse(
         const idxNum = typeof payload.output_index === 'number' ? payload.output_index : col.state.toolCalls.length;
         const callId =
           nonEmptyStr(item.call_id) ||
-          nonEmptyStr(item.id) ||
           pending?.callId ||
+          (itemId ? callIdByItemId.get(itemId) : undefined) ||
+          itemId ||
           fallbackCallIdByIdx.get(idxNum) ||
           `call_${idxNum}`;
+        if (itemId) callIdByItemId.set(itemId, callId);
         fallbackCallIdByIdx.set(idxNum, callId);
-        const streamedArgs = pending?.chunks.join('').trim() ?? '';
-        const initArgs = pending?.initialArgs.trim() ?? '';
-        const doneArgs = nonEmptyStr(item.arguments).trim();
-        const rawArgs =
-          doneArgs && (doneArgs !== '{}' || !streamedArgs)
-            ? nonEmptyStr(item.arguments)
-            : (streamedArgs || doneArgs || initArgs || '{}');
-        emitOnce(callId, nonEmptyStr(item.name) || pending?.name || 'unknown', rawArgs);
+        emitOnce(callId, nonEmptyStr(item.name) || pending?.name || 'unknown', resolveToolArgs(item.arguments, pending));
       }
     } else if (ev === 'response.completed' || ev === 'response.incomplete') {
       sawResponseTerminal = true;
@@ -464,14 +501,21 @@ export async function parseOpenAiResponsesSse(
         for (let outIdx = 0; outIdx < resp.output.length; outIdx += 1) {
           const item = asRecord(resp.output[outIdx]);
           if (item?.type === 'function_call') {
-            const fallbackId = fallbackCallIdByIdx.get(outIdx) ?? `call_${outIdx}`;
-            const cid = nonEmptyStr(item.call_id) || nonEmptyStr(item.id) || fallbackId;
+            const itemId = nonEmptyStr(item.id);
+            const pending = resolvePendingItem(item.id, outIdx);
+            if (pending) {
+              for (const k of pending.keys) pendingItems.delete(k);
+            }
+            const cid =
+              nonEmptyStr(item.call_id) ||
+              pending?.callId ||
+              (itemId ? callIdByItemId.get(itemId) : undefined) ||
+              itemId ||
+              fallbackCallIdByIdx.get(outIdx) ||
+              `call_${outIdx}`;
+            if (itemId) callIdByItemId.set(itemId, cid);
             fallbackCallIdByIdx.set(outIdx, cid);
-            emitOnce(
-              cid,
-              nonEmptyStr(item.name, 'unknown'),
-              typeof item.arguments === 'string' ? item.arguments : '{}',
-            );
+            emitOnce(cid, nonEmptyStr(item.name) || pending?.name || 'unknown', resolveToolArgs(item.arguments, pending));
           } else if (item?.type === 'message' && col.state.text.length === 0 && Array.isArray(item.content)) {
             for (const partRaw of item.content) {
               const part = asRecord(partRaw);
@@ -482,6 +526,7 @@ export async function parseOpenAiResponsesSse(
           }
         }
       }
+      pendingItems.clear();
       const u = asRecord(resp.usage);
       if (u) {
         const details = asRecord(u.input_tokens_details);
@@ -489,6 +534,18 @@ export async function parseOpenAiResponsesSse(
       }
       const status = nonEmptyStr(resp.status, ev === 'response.incomplete' ? 'incomplete' : 'completed');
       col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
+    } else if (ev === 'response.cancelled') {
+      sawResponseTerminal = true;
+      pendingItems.clear();
+      const resp = asRecord(payload.response) ?? payload;
+      if (nonEmptyStr(resp.model)) col.state.payloadModel = String(resp.model);
+      const u = asRecord(resp.usage);
+      if (u) {
+        const details = asRecord(u.input_tokens_details);
+        col.updateUsage(u.input_tokens, u.output_tokens, details?.cached_tokens, details?.cache_write_tokens);
+      }
+      const errObj = asRecord(resp.error) ?? asRecord(payload.error);
+      col.state.streamError = nonEmptyStr(errObj?.message) || nonEmptyStr(payload.message, 'OpenAI Responses stream cancelled');
     } else if (ev === 'response.created' || ev === 'response.in_progress') {
       sawResponseLifecycleStart = true;
       const model = asRecord(payload.response)?.model;
@@ -500,7 +557,9 @@ export async function parseOpenAiResponsesSse(
   }, signal, idleTimeoutMs);
 
   const remainingPending = new Set(pendingItems.values());
-  if (!col.state.streamError && (remainingPending.size > 0 || (sawResponseLifecycleStart && !sawResponseTerminal))) {
+  if (!col.state.streamError && !sawAnyFrame) {
+    col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed with no events';
+  } else if (!col.state.streamError && (remainingPending.size > 0 || (sawResponseLifecycleStart && !sawResponseTerminal))) {
     col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed before terminal event';
   }
   for (const p of remainingPending) emitOnce(p.callId, p.name, p.chunks.join('') || p.initialArgs);
@@ -515,7 +574,13 @@ export async function parseOpenAiCompletionsSse(
 ): Promise<ProtocolParseOutcome> {
   const col = createTurnCollector(ctx);
   const accumulators = new Map<number, { id: string; name: string; argChunks: string[]; emitted: boolean }>();
+  const byId = new Map<string, number>();
+  const byIndex = new Map<number, number>();
+  const positions: number[] = [];
+  let activeSlot = 0;
+  let nextSlot = 0;
   let unflushedCount = 0;
+  let sawAnyFrame = false;
   let sawAnyChoice = false;
   let sawFinishOrDone = false;
 
@@ -535,11 +600,13 @@ export async function parseOpenAiCompletionsSse(
 
   await consumeSseStream(stream, (frame) => {
     if (isDoneSentinel(frame.data)) {
+      sawAnyFrame = true;
       sawFinishOrDone = true;
       return flushTools();
     }
     const payload = parseJsonFrame(frame, true);
     if (!payload) return;
+    sawAnyFrame = true;
     const errObj = asRecord(payload.error);
     if (errObj) {
       col.state.streamError = nonEmptyStr(errObj.message, 'Chat completions stream error');
@@ -559,14 +626,19 @@ export async function parseOpenAiCompletionsSse(
           const tc = asRecord(delta.tool_calls[arrPos]);
           if (!tc) continue;
           const explicitIdx = typeof tc.index === 'number' ? tc.index : undefined;
-          let idx = explicitIdx ?? arrPos;
           const incomingId = nonEmptyStr(tc.id);
-          if (explicitIdx === undefined && incomingId) {
-            const existingSlot = accumulators.get(idx);
-            if (existingSlot && existingSlot.id && existingSlot.id !== incomingId) {
-              idx = accumulators.size;
-            }
-          }
+          // A provider can add an explicit index after the first named delta.
+          const position = positions[arrPos] ?? arrPos;
+          let idx = byId.get(incomingId) ?? (explicitIdx !== undefined
+            ? byIndex.get(explicitIdx) ?? explicitIdx
+            : delta.tool_calls.length === 1 && !incomingId ? activeSlot : position);
+          const occupied = accumulators.get(idx)?.id;
+          if (incomingId && occupied && occupied !== incomingId) idx = nextSlot;
+          nextSlot = Math.max(nextSlot, idx + 1);
+          if (incomingId) byId.set(incomingId, idx);
+          if (explicitIdx !== undefined) byIndex.set(explicitIdx, idx);
+          positions[arrPos] = idx;
+          activeSlot = idx;
           let acc = accumulators.get(idx);
           if (!acc) {
             acc = { id: '', name: '', argChunks: [], emitted: false };
@@ -576,8 +648,10 @@ export async function parseOpenAiCompletionsSse(
           if (incomingId) acc.id = incomingId;
           const fn = asRecord(tc.function);
           if (typeof fn?.name === 'string' && fn.name.length > 0) {
-            if (!acc.name) acc.name = fn.name;
-            else if (acc.name !== fn.name) acc.name = `${acc.name}${fn.name}`;
+            const combined = acc.name + fn.name;
+            const cumulative = fn.name.startsWith(acc.name) &&
+              !ctx.tools?.some(tool => tool.name === combined && tool.name !== fn.name);
+            acc.name = cumulative ? fn.name : combined;
           }
           if (typeof fn?.arguments === 'string' && fn.arguments.length > 0) acc.argChunks.push(fn.arguments);
         }
@@ -600,13 +674,23 @@ export async function parseOpenAiCompletionsSse(
     const u = asRecord(payload.usage);
     if (u) {
       const hit = asRecord(u.prompt_tokens_details)?.cached_tokens ?? u.prompt_cache_hit_tokens;
-      const total = u.prompt_tokens ?? (typeof hit === 'number' && typeof u.prompt_cache_miss_tokens === 'number'
-        ? hit + u.prompt_cache_miss_tokens : undefined);
+      const miss = typeof u.prompt_cache_miss_tokens === 'number' ? u.prompt_cache_miss_tokens : undefined;
+      const total = u.prompt_tokens ?? (
+        typeof hit === 'number' && miss !== undefined
+          ? hit + miss
+          : miss !== undefined
+            ? miss
+            : typeof hit === 'number'
+              ? hit
+              : undefined
+      );
       col.updateUsage(total, u.completion_tokens, hit);
     }
   }, signal, idleTimeoutMs);
 
-  if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
+  if (!col.state.streamError && !sawAnyFrame) {
+    col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed with no events';
+  } else if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
     col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]';
   }
   flushTools();

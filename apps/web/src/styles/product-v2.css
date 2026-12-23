@@ -201,6 +201,27 @@ dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height
 .ctx-diff-status-badge.is-deleted { background: var(--danger-tint); color: var(--danger-ink); }
 .ctx-diff-status-badge.is-modified,
 .ctx-diff-status-badge.is-renamed { background: var(--cds-clay-soft); color: var(--cds-clay-ink); }
+.ctx-review-truncation-notice {
+  padding: 5px 10px; border-radius: 8px; border: 1px solid var(--remote-line);
+  background: var(--well-bg, var(--cds-surface-0)); color: var(--remote-secondary);
+  font-size: 11.5px; font-weight: 500; line-height: 1.4;
+}
+.ctx-review-file-meta {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; text-align: left;
+}
+.ctx-review-file-main {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.ctx-review-old-path {
+  font-size: 11px; color: var(--remote-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ctx-review-truncated-tag {
+  display: inline-flex; align-items: center; flex-shrink: 0; padding: 1px 5px; border-radius: 5px;
+  background: var(--cds-alpha-1); color: var(--remote-secondary); font-size: 10px; font-weight: 500; white-space: nowrap;
+}
+.ctx-review-error-actions {
+  margin-top: 8px; display: flex; justify-content: center;
+}
 .sidebar-footer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
 .sidebar-quiet-status {
   display: inline-flex; align-items: center; gap: 8px; min-width: 0; min-height: 38px; padding: 0 8px;
@@ -252,6 +273,10 @@ dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height
 }
 @media (prefers-reduced-motion: no-preference) {
   .timeline-find-bar { animation: cds-menu-drop var(--dur-base) var(--ease-out) both; }
+}
+:is(.timeline-find-bar, .cmdk-search-row, .composer-ws-search):has(input:focus-visible) {
+  outline: 2px solid var(--cds-clay-ink);
+  outline-offset: -2px;
 }
 .timeline-find-bar input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13.5px; color: var(--remote-ink); }
 mark.chat-find-mark { background: rgba(246, 200, 95, 0.42); color: inherit; padding: 0 2px; border-radius: 3px; }

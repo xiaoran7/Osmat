@@ -14,7 +14,7 @@ async function checkControl() {
   }
   const reply = await invokeLocalMcpServer({
     transport: 'stdio', name: 'osmat_control', command: process.execPath, args: [entry], timeoutMs: 20_000,
-  }, 'tools/call', { name: 'control_status', arguments: {} });
+  }, 'tools/call', { name: 'control_status', arguments: {} }, { pooled: false });
   const data = reply.result as { content?: { text?: string }[] } | undefined;
   const payload = data?.content?.[0]?.text;
   if (!reply.ok || !payload) return { ok: false, error: '控制组件连接失败，请重试。' };

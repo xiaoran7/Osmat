@@ -87,7 +87,7 @@ class LoopbackControlServer(
     val authToken: String? = null,
     private val onRunWakeAcquire: (() -> Unit)? = null,
     private val onRunWakeRelease: (() -> Unit)? = null,
-    private val onInlineApprovalNeeded: ((approvalId: String, summary: String) -> Unit)? = null,
+    private val onInlineApprovalNeeded: ((approvalId: String, summary: String, sessionId: String?) -> Unit)? = null,
     private val onApprovalDismissed: ((approvalId: String) -> Unit)? = null,
 ) : AutoCloseable {
 
@@ -98,7 +98,7 @@ class LoopbackControlServer(
         authToken: String? = null,
         onRunWakeAcquire: (() -> Unit)? = null,
         onRunWakeRelease: (() -> Unit)? = null,
-        onInlineApprovalNeeded: ((approvalId: String, summary: String) -> Unit)? = null,
+        onInlineApprovalNeeded: ((approvalId: String, summary: String, sessionId: String?) -> Unit)? = null,
     ) : this(
         context = context.applicationContext, requestedPort = requestedPort, streamHub = streamHub,
         assetLoader = createCachedAssetLoader(context.applicationContext), authToken = authToken,
@@ -717,7 +717,7 @@ class LoopbackControlServer(
         private const val LOG_TAG = "OsmatLoopback"
         const val LOOPBACK_HOST = "127.0.0.1"
         const val DEFAULT_PORT = 4391
-        const val SERVER_VERSION = "2.10.5"
+        const val SERVER_VERSION = "2.10.7"
         private const val MAX_STORED_RUNS = 200
         private const val MAX_KEEPALIVE_REQUESTS = 100
         private const val KEEPALIVE_IDLE_TIMEOUT_MS = 12_000

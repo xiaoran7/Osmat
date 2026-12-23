@@ -201,6 +201,20 @@ export const MessageActionRow = memo(function MessageActionRow({
   );
 });
 
+export function buildLiveToolSnapshots(
+  activeTools: ActiveStreamingRun['activeTools'],
+  showToolActivity: boolean,
+  toolSummaries?: Readonly<Record<string, string>>,
+): LiveToolSnapshot[] {
+  return (showToolActivity ? activeTools : []).map((tool) => ({
+    id: tool.id,
+    kind: 'tool',
+    title: tool.name,
+    command: ((tool.status === 'running' ? toolSummaries?.[tool.id] : undefined) ?? tool.summary) || undefined,
+    status: tool.status,
+  }));
+}
+
 /** Isolated 60Hz leaf subscriber: streams thinking/assistant deltas with ZERO parent or historical-message re-renders. */
 export const LiveStreamingTurn = memo(function LiveStreamingTurn({
   sessionId, liveRun, showReasoning, showToolActivity, findQuery, onStreamingFrame,
@@ -212,6 +226,7 @@ export const LiveStreamingTurn = memo(function LiveStreamingTurn({
   const delta = useStreamingDeltaForSession(sessionId);
   const thinkingText = delta?.thinkingText ?? liveRun.thinkingText;
   const assistantText = delta?.assistantText ?? liveRun.assistantText;
+  const toolSummaries = delta && delta.runId === liveRun.runId ? delta.toolSummaries : undefined;
   const rafRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -227,12 +242,8 @@ export const LiveStreamingTurn = memo(function LiveStreamingTurn({
   }, []);
 
   const liveToolItems = useMemo<LiveToolSnapshot[]>(
-    () =>
-      (showToolActivity ? liveRun.activeTools : []).map((tool) => ({
-        id: tool.id, kind: 'tool', title: tool.name,
-        command: tool.summary || undefined, status: tool.status,
-      })),
-    [liveRun.activeTools, showToolActivity],
+    () => buildLiveToolSnapshots(liveRun.activeTools, showToolActivity, toolSummaries),
+    [liveRun.activeTools, showToolActivity, toolSummaries],
   );
   const livePlanSteps = useMemo(() => mapLiveTodosToPlanSteps(liveRun.todos), [liveRun.todos]);
 

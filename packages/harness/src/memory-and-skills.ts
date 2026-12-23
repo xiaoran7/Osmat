@@ -517,7 +517,7 @@ function getCachedBuiltinSkillsReadOnly(): readonly SkillDocument[] {
 
   CACHED_BUILTIN_SKILLS = raw.map((item) => {
     const scan = scanSkillContent(item.content);
-    return { ...item, builtin: true, scanStatus: scan.status, scanFindings: scan.findings, updatedAt: BUILTIN_TIMESTAMP };
+    return { ...item, builtin: true, source: 'builtin' as const, scanStatus: scan.status, scanFindings: scan.findings, updatedAt: BUILTIN_TIMESTAMP };
   });
   return CACHED_BUILTIN_SKILLS;
 }
@@ -555,6 +555,7 @@ export class SkillsRegistry implements SkillsRegistryPort {
       const scan = scanSkillContent(`${item.name ?? ''}\n${item.summary ?? ''}\n${item.content}`);
       this.skills.set(item.id, {
         ...item,
+        source: item.source ?? (item.builtin ? 'builtin' : 'global'),
         requiresTools: [...item.requiresTools],
         scanStatus: scan.status,
         scanFindings: scan.findings,
@@ -600,6 +601,7 @@ export class SkillsRegistry implements SkillsRegistryPort {
       enabled: input.enabled ?? true,
       autoLoad: input.autoLoad ?? false,
       builtin: false,
+      source: 'global',
       requiresTools: [...(input.requiresTools ?? [])],
       content: input.content.replace(/\r\n/g, '\n'),
       scanStatus: scan.status,
@@ -658,5 +660,22 @@ export class SkillsRegistry implements SkillsRegistryPort {
     existing.enabled = enabled;
     existing.updatedAt = new Date().toISOString();
     return { ok: true, skill: this.view(existing.id)! };
+  }
+
+  public upsertFromDisk(doc: SkillDocument): void {
+    if (doc.builtin) return;
+    const existing = this.skills.get(doc.id);
+    if (existing?.builtin) return;
+    const scan = scanSkillContent(`${doc.name ?? ''}\n${doc.summary ?? ''}\n${doc.content}`);
+    this.skills.set(doc.id, {
+      ...doc,
+      builtin: false,
+      source: doc.source ?? 'global',
+      requiresTools: [...doc.requiresTools],
+      content: doc.content.replace(/\r\n/g, '\n'),
+      scanStatus: scan.status,
+      scanFindings: scan.findings,
+      enabled: scan.status === 'blocked' ? false : doc.enabled,
+    });
   }
 }

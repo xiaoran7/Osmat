@@ -113,8 +113,12 @@ class AndroidCrossDeviceBridge(
     fun buildPcControlToolSpecs(): List<PhoneDirectWireClient.AgentToolSpec> =
         pcClient.buildPcControlToolSpecs()
 
-    fun executePcTool(name: String, args: JsonObject): Pair<Boolean, String>? =
-        pcClient.executePcTool(name, args)
+    fun executePcTool(
+        name: String,
+        args: JsonObject,
+        isCancelled: (() -> Boolean)? = null,
+    ): Pair<Boolean, String>? =
+        pcClient.executePcTool(name, args, isCancelled)
 
     fun resolveRemoteControlSession(runnerId: String, deviceName: String): JsonObject =
         pcClient.resolveRemoteControlSession(runnerId, deviceName)
@@ -297,6 +301,8 @@ class AndroidCrossDeviceBridge(
                 "CROSS_DEVICE_TOOL_DISABLED" -> 403
                 "MISSING_RUNNER_ID",
                 "PROMPT_REQUIRED",
+                "HUB_SESSION_ID_REQUIRED",
+                "INVALID_SESSION_CURSOR",
                 "UNSUPPORTED_ACTION",
                 "INVALID_WORKSPACE",
                 "NO_AUTHORIZED_WORKSPACE",
@@ -313,6 +319,10 @@ class AndroidCrossDeviceBridge(
     fun stopMobileNodeRelay() = relayWorker.stop()
 
     fun wakeRelay() = relayWorker.wake()
+
+    fun resetRelayForAccountChange() = relayWorker.resetForAccountChange()
+
+    internal fun relayResetGeneration(): Long = relayWorker.currentResetGeneration()
 
     fun setNetworkAvailable(available: Boolean) = relayWorker.setNetworkAvailable(available)
 

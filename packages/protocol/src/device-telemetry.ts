@@ -19,22 +19,22 @@ export interface DeviceCpuTelemetry {
   model: string;
   logicalCores: number;
   physicalCores?: number | null;
-  usagePct: number;
+  usagePct: number | null;
 }
 
 export interface DeviceMemoryTelemetry {
-  totalBytes: number;
-  availableBytes: number;
-  usedBytes: number;
-  usedPct: number;
+  totalBytes: number | null;
+  availableBytes: number | null;
+  usedBytes: number | null;
+  usedPct: number | null;
 }
 
 export interface DeviceDiskTelemetry {
   mount: string;
-  totalBytes: number;
-  freeBytes: number;
-  usedBytes: number;
-  usedPct: number;
+  totalBytes: number | null;
+  freeBytes: number | null;
+  usedBytes: number | null;
+  usedPct: number | null;
 }
 
 export interface DeviceVersionTelemetry {
@@ -78,5 +78,7 @@ export interface DeviceSystemSnapshot {
   version: DeviceVersionTelemetry;
   remoteDesktop?: DeviceRemoteDesktopHostInfo;
   sampledAt: string;
+  cached?: boolean;
+  staleAfterMs?: number;
   error?: string;
 }

@@ -10,7 +10,6 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -59,28 +58,25 @@ export function sha256FileSafe(filePath: string): string | null {
 }
 
 export function safeUnlinkJunctionOrSymlink(targetPath: string): void {
-  try {
-    if (!existsSync(targetPath)) return;
-    const lst = lstatSync(targetPath);
-    if (!lst.isSymbolicLink()) return;
-    try {
-      unlinkSync(targetPath);
-    } catch {
-      rmdirSync(targetPath);
-    }
-  } catch { /* ignore */ }
+  const lst = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!lst?.isSymbolicLink()) return;
+  unlinkSync(targetPath);
 }
 
-export function parsePorcelainPaths(raw: string): string[] {
+export function parsePorcelainPaths(raw: string, opts?: { unstagedOnly?: boolean }): string[] {
   const out = new Set<string>();
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.length < 4) continue;
-    let filePart = line.slice(3).trim();
-    const arrow = filePart.indexOf(' -> ');
-    if (arrow !== -1) filePart = filePart.slice(arrow + 4).trim();
-    if (filePart.startsWith('"') && filePart.endsWith('"')) filePart = filePart.slice(1, -1);
-    const norm = normalizeCollabRelPath(filePart);
-    if (norm) out.add(norm);
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]!;
+    if (entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    const isRenameOrCopy = x === 'R' || x === 'C' || y === 'R' || y === 'C';
+    const orig = isRenameOrCopy ? tokens[i + 1] : undefined;
+    if (orig !== undefined) i += 1;
+    if (opts?.unstagedOnly && y === ' ') continue;
+    out.add(entry.slice(3));
+    if (orig && (!opts?.unstagedOnly || y === 'R' || y === 'C')) out.add(orig);
   }
   return Array.from(out);
 }

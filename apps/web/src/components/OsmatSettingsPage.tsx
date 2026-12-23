@@ -9,7 +9,7 @@ import { memo, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, u
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
 import { usePlatformGateway } from '../lib/platformGateway';
-import type { OsmatUiPreferences } from '../state/uiPreferences';
+import type { OsmatUiPreferences, UpdateUiPrefsFn } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -71,7 +71,7 @@ export interface OsmatSettingsPageProps {
   themeMode: OsmatThemeMode;
   onThemeModeChange: (mode: OsmatThemeMode) => void;
   prefs: OsmatUiPreferences;
-  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+  updateUiPrefs: UpdateUiPrefsFn;
   resetAppearance: () => Promise<void>;
   customMediaObjectUrl: string;
   setCustomMediaObjectUrl: (url: string) => void;
@@ -371,7 +371,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           return (
             <PlatformAccountPanel
               store={store}
-              onWorkspaceSwitched={() => void agentHub?.refreshSnapshot({ forceHello: true })}
+              onWorkspaceSwitched={() => {
+                agentHub?.clearRemoteTarget();
+                void agentHub?.refreshSnapshot({ forceHello: true });
+              }}
             />
           );
         case 'plugins':
@@ -399,7 +402,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               setCustomMediaObjectUrl={setCustomMediaObjectUrl}
               onToast={store.pushToast}
               settingsOpen={isOpen}
-              isMobile={false}
+              isMobile={isMobile}
             />
           );
         case 'system':

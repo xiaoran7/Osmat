@@ -157,6 +157,23 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     setExpandClicks(count => count + 1);
   };
 
+  const findStatusAnnouncement = !findQuery
+    ? ''
+    : visibleBlocks.length === 0
+      ? (locale === 'en' ? `No matches for "${findQuery}"` : `未在当前对话中找到与 "${findQuery}" 匹配的内容`)
+      : (locale === 'en'
+        ? `${visibleBlocks.length} ${visibleBlocks.length === 1 ? 'match' : 'matches'} for "${findQuery}"`
+        : `找到 ${visibleBlocks.length} 条与 "${findQuery}" 匹配的内容`);
+  const [announcedFindStatus, setAnnouncedFindStatus] = useState(findStatusAnnouncement);
+  useEffect(() => {
+    if (!findStatusAnnouncement) {
+      setAnnouncedFindStatus('');
+      return;
+    }
+    const timer = globalThis.setTimeout(() => setAnnouncedFindStatus(findStatusAnnouncement), 250);
+    return () => globalThis.clearTimeout(timer);
+  }, [findStatusAnnouncement]);
+
   if (!session) return null;
 
   const renderBlock = (block: TimelineBlock, showActions: boolean, durationMs?: number) => {
@@ -365,6 +382,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   return (
     <>
       <div ref={timelineRef} className="remote-timeline" aria-label="Timeline">
+        <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">{announcedFindStatus}</div>
         {!entries.length && !liveRun && store.sessionHistory === 'loading' ? (
           <div className="ah-rendering-stage" role="status" aria-busy="true">
             <span className="osmat-text-shimmer is-inline">{locale === 'en' ? 'Loading conversation…' : '正在加载对话…'}</span>
@@ -385,7 +403,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               value={store.findInChatQuery} onChange={(e) => store.setFindInChatQuery(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); store.setFindInChatOpen(false); } }}
             />
-            {findQuery ? <span className="pill tabular">{visibleBlocks.length}</span> : null}
+            {findQuery ? <span className="pill tabular" aria-hidden="true">{visibleBlocks.length}</span> : null}
             {store.findInChatQuery ? <button type="button" className="remote-search-clear" aria-label={t.cancelBtn} onClick={() => store.setFindInChatQuery('')}><IconClose size={12} /></button> : null}
             <button type="button" className="btn btn-compact" style={{ minHeight: 28, padding: '0 9px' }} onClick={() => store.setFindInChatOpen(false)}>{t.closeMenu}</button>
           </div>

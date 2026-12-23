@@ -1,0 +1,313 @@
+/**
+ * Osmat — Local Product Run Stream Event Processor (`productRunStreamProcessor.ts`).
+ * Extracted from `productRunActions.ts` to keep run lifecycle orchestration concise and well under 800 lines.
+ * Author: Tanner
+ */
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import type {
+  CompiledSystemPrompt, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
+  PermissionPolicy, PersistentChatSession, ResolvedHarnessMode, SessionTreeEntry,
+  TodoChecklistItem,
+} from '@osmat/protocol';
+import type { ActiveStreamingRun, PendingRuntimeApproval } from '../types/product';
+import {
+  buildLiveCompactionEntries, recordSessionRunUsage, setStreamingDeltaSnapshot,
+} from './ephemeralStores';
+import { appendLiveEntry } from './productSessionTree';
+import type { NormalizedRunStreamEvent } from './productSseClient';
+import { summarizeToolArgs } from './useProductStoreAux';
+
+export const mapHarnessToPermissionPolicy = (mode: HarnessMode): PermissionPolicy =>
+  mode === 'omo-guarded' ? 'strict' : mode === 'pi-sovereign' ? 'full' : 'auto';
+
+export const toResolvedMode = (mode: HarnessMode, profile?: ModelStrengthProfile): ResolvedHarnessMode =>
+  mode === 'omo-guarded' || mode === 'omo-dag' || mode === 'pi-sovereign'
+    ? mode
+    : profile === 'weak-omo' ? 'omo-guarded' : 'pi-sovereign';
+
+function extractLastOutputLine(raw: string): string {
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return (lines.at(-1) ?? '').slice(0, 120);
+}
+
+export interface StreamEventProcessorDeps {
+  liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
+  sessionsRef: MutableRefObject<PersistentChatSession[]>;
+  streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
+  runEpochRef: MutableRefObject<number>;
+  manualAbortedRef: MutableRefObject<boolean>;
+  deletedSessionIdsRef: MutableRefObject<Set<string>>;
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
+  setLastRunAborted: Dispatch<SetStateAction<boolean>>;
+  setCheckpoints: Dispatch<SetStateAction<FileCheckpointRecord[]>>;
+  setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  setPendingApproval: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
+  pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
+}
+
+export interface StreamEventProcessorContext {
+  sid: string;
+  initialRunId: string;
+  myEpoch: number;
+  initialModel: string;
+  initialMode: ResolvedHarnessMode;
+  initialEntries: SessionTreeEntry[];
+}
+
+export function createRunStreamEventProcessor(
+  deps: StreamEventProcessorDeps,
+  ctx: StreamEventProcessorContext,
+) {
+  const {
+    liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+    deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
+    setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast,
+  } = deps;
+
+  let effectiveRunId = ctx.initialRunId;
+  let accThinking = '';
+  let accText = '';
+  let accToolSummaries: Record<string, string> = {};
+  let accTodos: TodoChecklistItem[] | undefined;
+  let resolvedModel = ctx.initialModel;
+  let resolvedMode: ResolvedHarnessMode = ctx.initialMode;
+  let mutatedStateTools = false;
+  let sawRunError = false;
+  let assistantSegmentSeq = 0;
+  let deltaRafId: number | null = null;
+  let dirtyDelta = false;
+
+  const liveEntries: SessionTreeEntry[] = [...ctx.initialEntries];
+  liveEntriesRef.current = liveEntries;
+  const knownEntryIds = new Set(
+    (sessionsRef.current.find((s) => s.sessionId === ctx.sid)?.entries ?? []).map((e) => e.id),
+  );
+  for (const e of liveEntries) knownEntryIds.add(e.id);
+
+  const updateRun = (fn: (prev: ActiveStreamingRun) => ActiveStreamingRun) => {
+    if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
+    const prev = streamingRunRef.current;
+    if (!prev || prev.sessionId !== ctx.sid) return;
+    const next = fn(prev);
+    streamingRunRef.current = next;
+    setStreamingRun(next);
+  };
+
+  const buildDeltaSnapshot = () => ({
+    runId: effectiveRunId,
+    sessionId: ctx.sid,
+    thinkingText: accThinking,
+    assistantText: accText,
+    ...(Object.keys(accToolSummaries).length > 0 ? { toolSummaries: { ...accToolSummaries } } : {}),
+  });
+
+  const resetToolSummaries = () => {
+    if (Object.keys(accToolSummaries).length > 0) {
+      accToolSummaries = {};
+      dirtyDelta = true;
+    }
+  };
+
+  const flushStreamDelta = () => {
+    if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+    if (!dirtyDelta) return;
+    dirtyDelta = false;
+    if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
+    if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
+      streamingRunRef.current = { ...streamingRunRef.current, thinkingText: accThinking, assistantText: accText };
+    }
+    setStreamingDeltaSnapshot(buildDeltaSnapshot());
+  };
+
+  const scheduleStreamDelta = () => {
+    dirtyDelta = true;
+    if (deltaRafId !== null) return;
+    deltaRafId = window.requestAnimationFrame(() => { deltaRafId = null; flushStreamDelta(); });
+  };
+
+  const pushEntry = (entry: SessionTreeEntry) => {
+    if (deletedSessionIdsRef.current.has(ctx.sid) || knownEntryIds.has(entry.id)) return;
+    knownEntryIds.add(entry.id);
+    liveEntries.push(entry);
+    setSessions((prev) => prev.map((s) => (s.sessionId === ctx.sid ? appendLiveEntry(s, entry) : s)));
+  };
+
+  const flushCompletedAssistantSegment = () => {
+    flushStreamDelta();
+    if (!accText.trim() && !accThinking.trim()) return;
+    assistantSegmentSeq += 1;
+    pushEntry({
+      id: `${effectiveRunId}_assistant_t${assistantSegmentSeq}`,
+      parentId: liveEntries.at(-1)?.id ?? null,
+      timestamp: new Date().toISOString(),
+      kind: 'assistant',
+      harnessMode: resolvedMode,
+      modelId: resolvedModel,
+      ...(accThinking ? { thinking: accThinking } : {}),
+      content: accText,
+    });
+    accText = '';
+    accThinking = '';
+    if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
+      streamingRunRef.current = { ...streamingRunRef.current, thinkingText: '', assistantText: '' };
+    }
+    setStreamingDeltaSnapshot(buildDeltaSnapshot());
+  };
+
+  const handleEvent = (ev: NormalizedRunStreamEvent) => {
+    if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
+    if (ev.runId && ev.runId !== effectiveRunId) {
+      effectiveRunId = ev.runId;
+      dirtyDelta = true;
+      updateRun((p) => ({ ...p, runId: effectiveRunId }));
+    }
+    if (ev.type === 'run_start') {
+      resolvedMode = ev.resolvedMode;
+      resolvedModel = ev.modelId || resolvedModel;
+      resetToolSummaries();
+      flushStreamDelta();
+    } else if (ev.type === 'turn_start') {
+      if (ev.turn > 1) flushCompletedAssistantSegment();
+    } else if (ev.type === 'prompt_compiled') {
+      setCompiledPrompt(ev.prompt);
+    } else if (ev.type === 'thinking_delta') {
+      accThinking += ev.delta;
+      scheduleStreamDelta();
+    } else if (ev.type === 'text_delta') {
+      accText += ev.delta;
+      scheduleStreamDelta();
+    } else if (ev.type === 'tool_start') {
+      flushCompletedAssistantSegment();
+      if (ev.toolName === 'memory_manage' || ev.toolName === 'skill_manage') mutatedStateTools = true;
+      const summary = summarizeToolArgs(ev.input);
+      updateRun((p) => ({
+        ...p,
+        activeTools: p.activeTools.some((t) => t.id === ev.toolCallId)
+          ? p.activeTools
+          : [...p.activeTools, { id: ev.toolCallId, name: ev.toolName, status: 'running', ...(summary ? { summary } : {}) }],
+      }));
+      pushEntry({
+        id: ev.toolCallId,
+        parentId: liveEntries.at(-1)?.id ?? null,
+        timestamp: new Date().toISOString(),
+        kind: 'tool_call',
+        harnessMode: resolvedMode,
+        toolCallId: ev.toolCallId,
+        toolName: ev.toolName,
+        toolInput: ev.input,
+        toolStatus: 'running',
+      });
+    } else if (ev.type === 'tool_output_delta') {
+      const tail = extractLastOutputLine(ev.delta);
+      if (tail && accToolSummaries[ev.toolCallId] !== tail) {
+        accToolSummaries[ev.toolCallId] = tail;
+        scheduleStreamDelta();
+      }
+    } else if (ev.type === 'tool_end') {
+      if (ev.toolCallId in accToolSummaries) {
+        delete accToolSummaries[ev.toolCallId];
+        dirtyDelta = true;
+      }
+      flushStreamDelta();
+      updateRun((p) => ({
+        ...p,
+        activeTools: p.activeTools.map((t) =>
+          t.id === ev.toolCallId ? { ...t, status: ev.status, summary: ev.outputPreview.slice(0, 120) } : t,
+        ),
+      }));
+      pushEntry({
+        id: `${ev.toolCallId}_res`,
+        parentId: liveEntries.at(-1)?.id ?? null,
+        timestamp: new Date().toISOString(),
+        kind: 'tool_result',
+        harnessMode: resolvedMode,
+        toolCallId: ev.toolCallId,
+        toolName: ev.toolName,
+        toolStatus: ev.status,
+        isError: ev.isError,
+        content: ev.outputPreview,
+      });
+    } else if (ev.type === 'todo_update') {
+      accTodos = ev.todos;
+      updateRun((p) => ({ ...p, todos: ev.todos }));
+      setSessions((prev) => prev.map((s) => (s.sessionId === ctx.sid ? { ...s, todos: ev.todos } : s)));
+    } else if (ev.type === 'checkpoint_created') {
+      setCheckpoints((prev) => [ev.checkpoint, ...prev.filter((c) => c.checkpointId !== ev.checkpoint.checkpointId)]);
+    } else if (ev.type === 'compaction_done') {
+      flushStreamDelta();
+      for (const entry of buildLiveCompactionEntries({
+        runId: effectiveRunId, parentId: liveEntries.at(-1)?.id ?? null, harnessMode: resolvedMode,
+        trigger: ev.trigger, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
+        summary: ev.summary, compaction: ev.compaction, edits: ev.edits,
+      })) pushEntry(entry);
+      pushToast('已保存上下文检查点');
+    } else if (ev.type === 'approval_needed') {
+      flushStreamDelta();
+      setPendingApproval({
+        id: ev.approvalId || ev.toolCallId,
+        approvalId: ev.approvalId,
+        runId: effectiveRunId,
+        sessionId: ctx.sid,
+        toolName: ev.toolName,
+        title: `${ev.toolName} 需要你的确认`,
+        detail: ev.reason,
+        risk: ev.risk || ev.code,
+        code: ev.code,
+        ...(ev.input ? { input: ev.input } : {}),
+      });
+    } else if (ev.type === 'approval_resolved') {
+      setPendingApproval((prev) =>
+        prev && (prev.id === ev.approvalId || prev.approvalId === ev.approvalId || prev.id === ev.toolCallId)
+          ? null
+          : prev,
+      );
+    } else if (ev.type === 'steer_applied') {
+      pushToast('已按你的补充要求调整方向');
+    } else if (ev.type === 'dag_update') {
+      updateRun((p) => ({ ...p, liveDagNodes: ev.nodes }));
+    } else if (ev.type === 'run_done') {
+      resetToolSummaries();
+      flushStreamDelta();
+      resolvedModel = ev.resolvedModel || resolvedModel;
+      if (!accText && ev.finalText) accText = ev.finalText;
+      recordSessionRunUsage(ctx.sid, ev);
+    } else if (ev.type === 'run_error') {
+      resetToolSummaries();
+      flushStreamDelta();
+      if (ev.aborted) {
+        manualAbortedRef.current = true;
+        return setLastRunAborted(true);
+      }
+      sawRunError = true;
+      pushToast(`执行未完成：${ev.message}`);
+      if (!accText) accText = `执行遇到问题：${ev.message}`;
+    }
+  };
+
+  return {
+    handleEvent,
+    finalizeTail: () => {
+      if (liveEntriesRef.current === liveEntries) liveEntriesRef.current = [];
+      if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+      resetToolSummaries();
+      flushStreamDelta();
+      if (!deletedSessionIdsRef.current.has(ctx.sid) && ctx.myEpoch === runEpochRef.current && (accText.trim() || accThinking.trim())) {
+        const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
+        pushEntry({
+          id: `${effectiveRunId}_assistant`,
+          parentId: liveEntries.at(-1)?.id ?? null,
+          timestamp: new Date().toISOString(),
+          kind: 'assistant',
+          harnessMode: resolvedMode,
+          modelId: resolvedModel,
+          ...(accThinking ? { thinking: accThinking } : {}),
+          ...(liveDag && liveDag.length > 0 ? { dagSnapshot: liveDag } : {}),
+          content: accText,
+        });
+      }
+    },
+    appendErrorTextIfEmpty: (msg: string) => { sawRunError = true; if (!accText) accText = msg; },
+    getState: () => ({ effectiveRunId, liveEntries, accTodos, mutatedStateTools, sawRunError }),
+  };
+}

@@ -14,7 +14,7 @@ const COMPLETION_CLAIM_RE =
 const EXPLICIT_TEST_CLAIM_RE =
   /(?:测试通过|全部通过|编译通过|验证通过|\ball\s+tests?\s+pass(?:ed|ing)?\b|\btests?\s+pass(?:ed|ing)?\b|\bverified\b|\bbuild\s+succeeded\b)/i;
 
-const EDIT_TOOL_NAME_RE = /^(?:edit|edit_file|write|hashline_edit|patch_file|write_file)$/i;
+const EDIT_TOOL_NAME_RE = /^(?:edit|edit_file|write|hashline_edit|patch_file|write_file|delete_file)$/i;
 
 const SHELL_TOOL_NAME_RE =
   /^(?:bash|shell|sh|powershell|cmd|exec_shell|termux_exec|verify_receipt|run_command)$/i;
@@ -246,13 +246,14 @@ export function verifyClaimReceipt(
 
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i]!;
-    if (entry.toolStatus === 'blocked' || entry.toolStatus === 'failed') {
+    // A codemode batch can fail after an earlier write has committed.
+    const hasDiffMutation = entry.diffStat !== undefined && entry.kind === 'tool_result';
+    if (entry.toolStatus === 'blocked' || (entry.toolStatus === 'failed' && !hasDiffMutation)) {
       continue;
     }
     const isEditTool =
       (entry.kind === 'tool_call' || entry.kind === 'tool_result') &&
       Boolean(entry.toolName && EDIT_TOOL_NAME_RE.test(entry.toolName));
-    const hasDiffMutation = entry.diffStat !== undefined && entry.kind === 'tool_result';
     if (isEditTool || hasDiffMutation) {
       lastEditIdx = i;
       lastEditEntryId = entry.id;

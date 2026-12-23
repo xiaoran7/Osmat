@@ -1,0 +1,113 @@
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import type { WireStreamFn } from '@osmat/protocol';
+import { resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { OsmatAcpServer } from '../src/acp-server.js';
+import { buildBgProcessToolsRuntime, sharedBgProcessManager as manager } from '../src/bg-process-manager.js';
+import { createOsmatServer } from '../src/index.js';
+
+const dirs: string[] = [];
+function tempDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'osmat-shell-'));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+it.each([
+  ['readonly', 'git commit -m blocked'],
+  ['scoped_shared', 'git reset --hard HEAD'],
+  ['isolated_worktree', 'git checkout main'],
+] as const)('uses the %s Git rule for shell, background and Termux commands over HTTP and ACP', async (collabMode, command) => {
+  const workspaceDir = tempDir();
+  const dataDir = tempDir();
+  const results = new Map<string, string>();
+  const tools = ['exec_shell', 'bg_process', 'termux_exec'];
+  const streamTurn: WireStreamFn = async (req) => {
+    for (const message of req.messages) {
+      if (message.role === 'tool_result') results.set(message.toolCallId, message.content);
+    }
+    const done = results.size > 0;
+    const input = { command, action: 'start', engine: 'builtin-shell' };
+    return {
+      ok: true, protocolUsed: 'anthropic-messages', stopReason: done ? 'end_turn' : 'tool_use',
+      thinking: '', text: done ? 'done' : '', resolvedModel: req.model.id, resolvedProvider: 'anthropic',
+      ttftMs: 1, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      toolCalls: done ? [] : tools.map((name) => ({
+        name, id: name, input, inputJson: JSON.stringify(input),
+      })),
+    };
+  };
+  const server = createOsmatServer({
+    port: 0, workspaceDir, dataDir, autoStartRunner: false, skipAdbProbe: true, streamTurnOverride: streamTurn,
+  });
+  const { url } = await server.start(0, '127.0.0.1');
+  const params = { prompt: 'Inspect workspace', collabMode, writeScope: { allowGlobs: ['src/**'] } };
+  try {
+    const response = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...params, modelId: 'anthropic/claude-opus-4-6', executionPlane: 'phone-direct-api',
+        disableApprovals: true, tieredTools: false }),
+    });
+    await response.text();
+    for (const name of tools) expect(results.get(name), `HTTP ${name}`).toContain('DESTRUCTIVE_GIT_BLOCKED');
+    results.clear();
+
+    const acp = new OsmatAcpServer(undefined, { dataDir, streamTurn });
+    const created = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: workspaceDir } }));
+    const sessionId = JSON.parse(created[0]!).result.sessionId;
+    await acp.handleRpcLine(JSON.stringify({ id: 2, method: 'session/prompt', params: { ...params, sessionId } }));
+    for (const name of tools) expect(results.get(name), `ACP ${name}`).toContain('DESTRUCTIVE_GIT_BLOCKED');
+    expect(server.collab.arbiter.listActiveLeases(resolveCanonicalRepoIdentity(workspaceDir).repoKey)).toEqual([]);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+it('isolates two workers by real root, including stdin, deleted directories and global shutdown', async () => {
+  const wsA = tempDir();
+  const wsB = tempDir();
+  const alias = join(tempDir(), 'alias');
+  symlinkSync(wsA, alias, 'junction');
+  const server = createOsmatServer({ workspaceDir: wsA, dataDir: tempDir(), autoStartRunner: false, skipAdbProbe: true });
+  const a = buildBgProcessToolsRuntime({
+    workspaceRoot: wsA, manager, shellError: (command) => command.includes('git reset') ? 'blocked' : undefined,
+  });
+  const b = buildBgProcessToolsRuntime({ workspaceRoot: wsB, manager });
+  const command = `node -e "process.stdin.on('data', d => console.log('echo:' + d.toString().trim())); setTimeout(() => process.exit(), 30000)"`;
+  const call = async (runtime: typeof a, action: string, taskId?: string) => {
+    const result = await runtime.execute({
+      name: 'bg_process', input: { action, taskId, command, input: 'text about git reset --hard HEAD' },
+    });
+    return JSON.parse(result!.content);
+  };
+  try {
+    const first = (await call(a, 'start')).task;
+    const second = (await call(b, 'start')).task;
+    expect((await call(b, 'list')).tasks.map((t: { taskId: string }) => t.taskId)).toEqual([second.taskId]);
+    for (const action of ['logs', 'write_stdin', 'stop']) {
+      expect((await call(b, action, first.taskId)).error).toContain('Unknown background taskId');
+    }
+    const reader = buildBgProcessToolsRuntime({ workspaceRoot: alias, manager, readonly: true });
+    expect((await call(reader, 'write_stdin', first.taskId)).error).toContain('READONLY_MODE');
+    expect((await call(a, 'write_stdin', first.taskId)).ok).toBe(true);
+    await expect.poll(async () => (await call(reader, 'logs', first.taskId)).logs, { timeout: 10000 })
+      .toContain('echo:text about git reset --hard HEAD');
+
+    await manager.stopTasksForWorkspace(alias);
+    expect((await call(a, 'logs', first.taskId)).task.status).toBe('stopped');
+    expect((await call(b, 'logs', second.taskId)).task.status).toBe('running');
+    rmSync(wsA, { recursive: true });
+    expect((await call(a, 'list')).tasks).toEqual([]);
+    expect((await call(a, 'logs', first.taskId)).ok).toBe(false);
+    expect((await call(a, 'start')).ok).toBe(false);
+  } finally {
+    await server.shutdown();
+  }
+  expect(manager.listTasks(wsB)).toMatchObject([{ status: 'stopped' }]);
+});

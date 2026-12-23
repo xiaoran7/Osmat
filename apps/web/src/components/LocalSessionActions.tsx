@@ -5,7 +5,12 @@ import type { OsmatProductStore } from '../types/product';
 import { IconMoreHorizontal } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
-type SessionProps = { store: OsmatProductStore; session: PersistentChatSession };
+export type LocalSessionStoreActions = Pick<
+  OsmatProductStore,
+  'renameSession' | 'togglePinSession' | 'exportSessionMarkdown' | 'archiveSession' | 'deleteSession'
+>;
+
+type SessionProps = { store: LocalSessionStoreActions; session: PersistentChatSession };
 
 export function SessionRenameInput({ store, session, onClose }: SessionProps & { onClose: () => void }) {
   const { t } = useI18n();

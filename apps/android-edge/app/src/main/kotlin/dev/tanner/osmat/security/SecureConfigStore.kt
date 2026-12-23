@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -71,11 +72,13 @@ class SecureConfigStore private constructor(
         val agentHubBaseUrl: String = "",
         val hasAgentHubAuth: Boolean = false,
         val agentHubTokenMasked: String = "",
+        val agentHubAuthFingerprint: String = "",
     ) {
         fun toPublicJson(): JsonObject = buildJsonObject {
             put("apiBaseUrl", apiBaseUrl); put("hasApiKey", apiKey.isNotBlank()); put("apiKeyMasked", maskApiKey(apiKey))
             put("wireProtocol", wireProtocol); put("defaultModel", defaultModel); put("startInstruction", startInstruction)
             put("agentHubBaseUrl", agentHubBaseUrl); put("hasAgentHubAuth", hasAgentHubAuth); put("agentHubTokenMasked", agentHubTokenMasked)
+            put("agentHubAuthFingerprint", agentHubAuthFingerprint)
         }
     }
 
@@ -90,6 +93,7 @@ class SecureConfigStore private constructor(
             put("agentHubBaseUrl", baseUrl)
             put("hasAgentHubAuth", token.isNotBlank() || cookie.isNotBlank())
             put("agentHubTokenMasked", maskApiKey(token.ifBlank { cookie }))
+            put("agentHubAuthFingerprint", computeAgentHubAuthFingerprint(token, cookie))
             put("hasAgentHubCfSecret", cfClientSecret.isNotBlank())
         }
     }
@@ -175,6 +179,7 @@ class SecureConfigStore private constructor(
     }
 
     private val fileLock = Any()
+    private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
     private val secretCache = ConcurrentHashMap<String, Pair<String, String>>(16)
@@ -246,6 +251,7 @@ class SecureConfigStore private constructor(
             agentHubBaseUrl = hub.baseUrl,
             hasAgentHubAuth = hub.token.isNotBlank() || hub.cookie.isNotBlank(),
             agentHubTokenMasked = maskApiKey(hub.token.ifBlank { hub.cookie }),
+            agentHubAuthFingerprint = computeAgentHubAuthFingerprint(hub.token, hub.cookie),
         )
     }
 
@@ -271,16 +277,23 @@ class SecureConfigStore private constructor(
         baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
         if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
             removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
-        } else {
-            updateSecretField(KEY_AGENTHUB_TOKEN, effToken, originChanged && effToken.isNullOrBlank())
-            updateSecretField(KEY_AGENTHUB_COOKIE, effCookie, originChanged && effCookie.isNullOrBlank())
+        } else if (!effToken.isNullOrBlank()) {
+            putSecret(KEY_AGENTHUB_TOKEN, effToken.trim())
+            removeSecret(KEY_AGENTHUB_COOKIE)
+        } else if (!effCookie.isNullOrBlank()) {
+            putSecret(KEY_AGENTHUB_COOKIE, effCookie.trim())
+            removeSecret(KEY_AGENTHUB_TOKEN)
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
         updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
         return getAgentHubConfig()
     }
 
-    fun getMagpiePluginConfig(): MagpiePluginConfig = MagpiePluginConfig(
+    fun getMagpiePluginConfig(): MagpiePluginConfig = synchronized(configLock) {
+        readMagpiePluginConfigUnlocked()
+    }
+
+    private fun readMagpiePluginConfigUnlocked(): MagpiePluginConfig = MagpiePluginConfig(
         enabled = getSecret(KEY_MAGPIE_ENABLED) == "true",
         reusePrimaryEndpoint = getSecret(KEY_MAGPIE_REUSE_PRIMARY) != "false",
         baseUrl = getSecret(KEY_MAGPIE_BASE_URL)?.trim().orEmpty(),
@@ -290,6 +303,12 @@ class SecureConfigStore private constructor(
         pinnedAccount = getSecret(KEY_MAGPIE_PINNED_ACCOUNT)?.trim().orEmpty(),
         enabledMcpServers = getSecret(KEY_MAGPIE_MCP_SERVERS).orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
     )
+
+    private fun resolveEffectiveMagpieUrl(reusePrimary: Boolean, customBaseUrl: String, primaryBaseUrl: String): String = when {
+        reusePrimary && customBaseUrl.isBlank() -> primaryBaseUrl
+        customBaseUrl.isNotBlank() -> customBaseUrl
+        else -> primaryBaseUrl
+    }
 
     fun saveMagpiePluginConfig(
         enabled: Boolean? = null,
@@ -302,21 +321,47 @@ class SecureConfigStore private constructor(
         clearCfSecret: Boolean = false,
         pinnedAccount: String? = null,
         enabledMcpServers: List<String>? = null,
-    ): MagpiePluginConfig {
-        val originChanged = hasOriginChanged(KEY_MAGPIE_BASE_URL, baseUrl)
-        val effKey = unmaskedSecret(apiKey); val effCf = unmaskedSecret(cfClientSecret)
+    ): MagpiePluginConfig = synchronized(configLock) {
+        val prevCfg = readMagpiePluginConfigUnlocked()
+        val primaryBaseUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
+        val prevEffectiveUrl = resolveEffectiveMagpieUrl(prevCfg.reusePrimaryEndpoint, prevCfg.baseUrl, primaryBaseUrl)
+        val nextReuse = reusePrimaryEndpoint ?: prevCfg.reusePrimaryEndpoint
+        val nextBaseUrl = baseUrl?.trim() ?: prevCfg.baseUrl
+        val nextEffectiveUrl = resolveEffectiveMagpieUrl(nextReuse, nextBaseUrl, primaryBaseUrl)
+        val originChanged = prevEffectiveUrl.isNotEmpty() &&
+            nextEffectiveUrl.isNotEmpty() &&
+            !HttpOriginGuard.isSameOrigin(prevEffectiveUrl, nextEffectiveUrl)
+
+        val effKey = unmaskedSecret(apiKey)
+        val effCf = unmaskedSecret(cfClientSecret)
+
+        // Wipe credentials BEFORE persisting the new URL whenever the effective origin changes.
+        if (originChanged) {
+            removeSecret(KEY_MAGPIE_API_KEY)
+            removeSecret(KEY_MAGPIE_CF_SECRET)
+            removeSecret(KEY_MAGPIE_CF_ID)
+        }
+
         enabled?.let { putSecret(KEY_MAGPIE_ENABLED, if (it) "true" else "false") }
         reusePrimaryEndpoint?.let { putSecret(KEY_MAGPIE_REUSE_PRIMARY, if (it) "true" else "false") }
         baseUrl?.let { putSecret(KEY_MAGPIE_BASE_URL, it.trim()) }
-        updateSecretField(KEY_MAGPIE_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
-        cfClientId?.let { putSecret(KEY_MAGPIE_CF_ID, it.trim()) }
-        updateSecretField(KEY_MAGPIE_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
+
+        if (originChanged) {
+            if (!clearApiKey && !effKey.isNullOrBlank()) putSecret(KEY_MAGPIE_API_KEY, effKey.trim())
+            if (!cfClientId.isNullOrBlank()) putSecret(KEY_MAGPIE_CF_ID, cfClientId.trim())
+            if (!clearCfSecret && !effCf.isNullOrBlank()) putSecret(KEY_MAGPIE_CF_SECRET, effCf.trim())
+        } else {
+            updateSecretField(KEY_MAGPIE_API_KEY, effKey, clearApiKey)
+            cfClientId?.let { putSecret(KEY_MAGPIE_CF_ID, it.trim()) }
+            updateSecretField(KEY_MAGPIE_CF_SECRET, effCf, clearCfSecret)
+        }
+
         pinnedAccount?.let { putSecret(KEY_MAGPIE_PINNED_ACCOUNT, it.trim().take(120)) }
         enabledMcpServers?.let { list ->
             val safe = list.map { it.trim() }.filter { it.matches(Regex("^[A-Za-z0-9_-]{1,48}$")) }.distinct()
             putSecret(KEY_MAGPIE_MCP_SERVERS, safe.joinToString(","))
         }
-        return getMagpiePluginConfig()
+        readMagpiePluginConfigUnlocked()
     }
 
     fun saveGatewayConfig(
@@ -542,6 +587,16 @@ class SecureConfigStore private constructor(
         private fun maskApiKey(key: String): String {
             val t = key.trim()
             return when { t.isEmpty() -> ""; t.length <= 8 -> "••••"; else -> "${t.take(4)}••••${t.takeLast(4)}" }
+        }
+
+        @JvmStatic
+        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String {
+            val cleanToken = token.replace("\r", "").replace("\n", "").trim()
+            val cleanCookie = cookie.replace("\r", "").replace("\n", "").trim()
+            if (cleanToken.isEmpty() && cleanCookie.isEmpty()) return ""
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("$cleanToken\u0000$cleanCookie".toByteArray(StandardCharsets.UTF_8))
+            return digest.take(8).joinToString("") { "%02x".format(it) }
         }
 
         @JvmStatic

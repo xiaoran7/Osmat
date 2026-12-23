@@ -1,16 +1,21 @@
 package dev.tanner.osmat.keepalive
 
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
@@ -60,6 +65,7 @@ object OsmatWorkOverlayManager {
         private set
     private var showTools = true
     private val localRuns = linkedMapOf<String, OverlaySnapshot>()
+    private var screenStateReceiver: BroadcastReceiver? = null
     private val remote = RemoteWorkMonitor(
         onChange = { updateHandle() },
         onFinish = { work ->
@@ -73,7 +79,57 @@ object OsmatWorkOverlayManager {
                 }
             }
         },
+        isScreenInteractive = ::isScreenInteractiveNow,
+        isFcmActive = ::isAgentHubFcmActiveNow,
+        isPersistentKeepAlive = ::isPersistentKeepAliveNow,
+        isOverlayVisible = { hasSessionWindow },
     )
+
+    private fun isScreenInteractiveNow(): Boolean {
+        val ctx = appContext ?: return true
+        val pm = ctx.getSystemService(PowerManager::class.java) ?: return true
+        return runCatching { pm.isInteractive }.getOrDefault(true)
+    }
+
+    private fun isAgentHubFcmActiveNow(): Boolean {
+        val ctx = appContext ?: return false
+        return OsmatPushManager.isConfigured() &&
+            OsmatPushManager.isAgentHubFcmSyncEnabled(ctx) &&
+            OsmatPushManager.getCachedToken(ctx).isNotEmpty()
+    }
+
+    private fun isPersistentKeepAliveNow(): Boolean {
+        val ctx = appContext ?: return OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE
+        return OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx)
+    }
+
+    private fun registerScreenStateReceiver(context: Context) {
+        if (screenStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val interactive = when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> true
+                    Intent.ACTION_SCREEN_OFF -> false
+                    else -> return
+                }
+                mainHandler?.post { remote.onScreenInteractiveChanged(interactive) }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(context.applicationContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenStateReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenStateReceiver ?: return
+        screenStateReceiver = null
+        appContext?.let { ctx -> runCatching { ctx.unregisterReceiver(receiver) } }
+    }
 
     internal fun attachActivity(owner: MainActivity) {
         activity = WeakReference(owner)
@@ -154,14 +210,23 @@ object OsmatWorkOverlayManager {
     }.getOrDefault(false)
 
     internal fun bind(context: Context, gateway: AgentHubGatewayClient) {
-        appContext = context.applicationContext
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        registerScreenStateReceiver(appCtx)
         remote.bind(gateway)
     }
 
     internal fun release() {
+        unregisterScreenStateReceiver()
         localRuns.clear()
         remote.bind(null)
         closeSessionWindow()
+    }
+
+    internal fun resetRemoteAccountState() {
+        val handler = mainHandler
+        if (handler != null) handler.post { remote.resetForAccountSwitch() }
+        else remote.resetForAccountSwitch()
     }
 
     fun onAppForegroundChanged(context: Context, inForeground: Boolean) {
@@ -241,6 +306,17 @@ object OsmatWorkOverlayManager {
 
     fun onRemotePushFinished(key: String, turnId: String, sentAtMs: Long) {
         mainHandler?.post { remote.finishFromPush(key, turnId, sentAtMs) }
+    }
+
+    fun onRemoteApprovalCancelled(approvalId: String, sessionKey: String? = null) {
+        val cleanId = approvalId.trim()
+        if (cleanId.isEmpty()) return
+        val handler = mainHandler
+        if (handler != null) {
+            handler.post { remote.cancelApprovalFromPush(cleanId, sessionKey) }
+        } else {
+            remote.cancelApprovalFromPush(cleanId, sessionKey)
+        }
     }
 
     fun onNetworkChanged(available: Boolean) {
