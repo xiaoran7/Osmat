@@ -110,6 +110,28 @@ button.md-device-link {
 }
 
 .md-device-link svg { display: inline; margin-inline-start: 4px; vertical-align: -1px; }
+.md-file {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  vertical-align: middle;
+  color: var(--cds-clay-ink);
+}
+.md-file .md-device-link { min-width: 0; color: inherit; }
+.md-file .md-device-link svg { margin: 0 5px 0 0; vertical-align: -2px; }
+.md-file-more {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.md-file-more:hover { background: var(--cds-alpha-1); }
 dialog.osmat-dialog:has(.session-link-detail) {
   width: min(390px, 100vw - 28px);
   margin: auto;
@@ -232,7 +254,7 @@ dialog.osmat-dialog:has(.session-link-detail) {
   overflow: auto;
   white-space: pre;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
+  overscroll-behavior: contain;
   touch-action: pan-x pan-y;
   font-family: var(--font-mono);
   font-size: 0.875rem;
@@ -271,7 +293,7 @@ dialog.osmat-dialog:has(.session-link-detail) {
   margin: 10px 0 14px;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
+  overscroll-behavior: contain;
   touch-action: pan-x pan-y;
   border-radius: 10px;
   border: 1px solid var(--remote-line);

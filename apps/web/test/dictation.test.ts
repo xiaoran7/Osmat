@@ -1,5 +1,28 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
+import { I18nProvider } from '../src/i18n/messages';
+import type { OsmatProductStore } from '../src/types/product';
 import { dictationLanguage, insertDictation, startDictation } from '../src/utils/dictation';
+
+let mockedVoiceActive: boolean | null = null;
+const observedVoiceScopes: Array<string | null> = [];
+
+vi.mock('../src/components/ComposerToolbar', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/ComposerToolbar')>();
+  return {
+    ...actual,
+    useComposerVoice: (...args: Parameters<typeof actual.useComposerVoice>) => {
+      observedVoiceScopes.push(args[0]);
+      if (mockedVoiceActive === null) return actual.useComposerVoice(...args);
+      return {
+        active: mockedVoiceActive,
+        controls: createElement('div', { className: mockedVoiceActive ? 'composer-dictation' : 'composer-mic' }),
+      };
+    },
+  };
+});
 
 class TestRecognizer {
   lang = '';
@@ -89,6 +112,153 @@ describe('composer dictation', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith({ phase: 'error', text: 'not-allowed' });
     vi.stubGlobal('window', {});
     expect(() => startDictation('en-US', notify)).toThrow('unsupported');
+  });
+
+  it('keeps browser dictation active when results is empty', () => {
+    const { session, recognizer, notify } = browserVoice();
+    recognizer.onstart();
+    recognizer.onresult({ results: [] });
+    recognizer.result('继续说', false);
+    session.stop();
+    recognizer.result('继续说完', true);
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '继续说' },
+      { phase: 'final', text: '继续说完' },
+    ]);
+  });
+
+  it.each(['onend', 'no-speech', 'timeout', 'empty-timeout'] as const)(
+    'handles browser stop fallback once on %s and ignores late onstart',
+    outcome => {
+      vi.useFakeTimers();
+      const { session, recognizer, notify } = browserVoice();
+      recognizer.onstart();
+      if (outcome !== 'empty-timeout') recognizer.result('草稿预览', false);
+      session.stop();
+      recognizer.onstart();
+      if (outcome === 'onend') recognizer.onend();
+      if (outcome === 'no-speech') recognizer.onerror({ error: 'no-speech' });
+      vi.advanceTimersByTime(6000);
+      recognizer.onend();
+      recognizer.result('迟到文本', true);
+      expect(notify).toHaveBeenCalledTimes(outcome === 'empty-timeout' ? 2 : 3);
+      expect(notify.mock.lastCall?.[0]).toEqual(
+        outcome === 'empty-timeout'
+          ? { phase: 'error', text: 'no-speech' }
+          : { phase: 'final', text: '草稿预览' },
+      );
+      if (outcome === 'timeout' || outcome === 'empty-timeout') {
+        expect(recognizer.abort).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it('clears the browser stop timeout and rescues preview if recognition.stop() throws synchronously', () => {
+    vi.useFakeTimers();
+    const { session, recognizer, notify } = browserVoice();
+    recognizer.stop.mockImplementationOnce(() => { throw new Error('InvalidStateError'); });
+    recognizer.onstart();
+    recognizer.result('同步异常前草稿', false);
+    expect(() => session.stop()).not.toThrow();
+    vi.advanceTimersByTime(7000);
+    recognizer.onend();
+    expect(recognizer.abort).not.toHaveBeenCalled();
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '同步异常前草稿' },
+      { phase: 'final', text: '同步异常前草稿' },
+    ]);
+  });
+
+  it('clears the browser stop timeout and suppresses late callbacks on cancel', () => {
+    vi.useFakeTimers();
+    const { session, recognizer, notify } = browserVoice();
+    recognizer.onstart();
+    recognizer.result('取消前草稿', false);
+    session.stop();
+    session.cancel();
+    vi.advanceTimersByTime(7000);
+    recognizer.onend();
+    recognizer.result('迟到文本', true);
+    expect(recognizer.abort).toHaveBeenCalledOnce();
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '取消前草稿' },
+    ]);
+  });
+
+  it('keeps mobile local composer expanded and preserves dictation scope while voice input is active', () => {
+    const mockStore = {
+      activeSession: { sessionId: 'sess_local_1', workspacePath: '', workspaceLabel: '' },
+      streamingRun: null,
+      sessions: [],
+      models: [{ id: 'anthropic/claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'anthropic' }],
+      agents: [{ id: 'osmat', label: 'Osmat', kind: 'builtin', available: true, launchable: true }],
+      workspaces: [],
+      selectedModelId: 'anthropic/claude-opus-4-6',
+      selectedAgentId: 'osmat',
+      selectedWorkspacePath: '',
+      strengthProfile: 'auto',
+      harnessMode: 'auto',
+      effortLevel: 'medium',
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'android', workspaceRoot: '' },
+      isRunning: false,
+      runningSessionId: '',
+      quotes: [],
+      attachedImages: [],
+      queuedPrompt: '',
+      queuedPrompts: [],
+      pendingApproval: null,
+      skills: [],
+      settings: { defaultModelId: 'anthropic/claude-opus-4-6' },
+      setComposerText: () => {},
+      clearQuotes: () => {},
+      pushToast: () => {},
+      sendPrompt: async () => {},
+    } as unknown as OsmatProductStore;
+
+    try {
+      observedVoiceScopes.length = 0;
+      mockedVoiceActive = true;
+      const activeHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh', setLocale: () => {} },
+          createElement(OsmatRemoteComposer, {
+            store: mockStore,
+            isMobile: true,
+            stageVisible: true,
+            folded: true,
+          }),
+        ),
+      );
+      expect(observedVoiceScopes.at(-1)).toBeTruthy();
+      expect(activeHtml).not.toContain('composer-folded-row');
+      expect(activeHtml).toContain('composer-dictation');
+      expect(activeHtml).toContain('<textarea');
+
+      mockedVoiceActive = false;
+      const idleFoldedHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh', setLocale: () => {} },
+          createElement(OsmatRemoteComposer, {
+            store: mockStore,
+            isMobile: true,
+            stageVisible: true,
+            folded: true,
+          }),
+        ),
+      );
+      expect(observedVoiceScopes.at(-1)).toBeTruthy();
+      expect(idleFoldedHtml).toContain('composer-folded-row');
+      expect(idleFoldedHtml).not.toContain('<textarea');
+    } finally {
+      mockedVoiceActive = null;
+      observedVoiceScopes.length = 0;
+    }
   });
 
   it('prefers Android recognition and ignores events belonging to other requests', () => {

@@ -349,6 +349,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
             type="text"
             className="ctx-collab-input"
             placeholder="任务名称，如：重构登录态刷新"
+            aria-label="任务名称"
             value={taskTitle}
             onChange={(e) => setTaskTitle(e.target.value)}
             maxLength={120}
@@ -357,6 +358,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
             type="text"
             className="ctx-collab-input"
             placeholder="改动意图（可选，防其他 Agent 误回滚）"
+            aria-label="改动意图（可选）"
             value={intentSummary}
             onChange={(e) => setIntentSummary(e.target.value)}
             maxLength={240}
@@ -485,10 +487,11 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
             type="text"
             className="ctx-collab-input"
             placeholder="登记不许其他 Agent 改回的约定…"
+            aria-label="防回滚决策内容"
             value={decisionDraft}
             onChange={(e) => setDecisionDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && decisionDraft.trim()) {
+              if (!e.nativeEvent.isComposing && e.key === 'Enter' && decisionDraft.trim()) {
                 e.preventDefault();
                 void handleAddDecision();
               }
@@ -530,9 +533,9 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         aria-labelledby={discardTitleId}
         onClose={() => void handleDiscardDialogClose()}
       >
-        <h1 id={discardTitleId} className="ctx-collab-dialog-title">
+        <h2 id={discardTitleId} className="ctx-collab-dialog-title">
           确认放弃隔离槽位？
-        </h1>
+        </h2>
         <p className="ctx-collab-dialog-body">
           将删除临时工作树并清理分支 <code>{pendingDiscardSlot?.branchName ?? ''}</code>，槽位内未合并改动不可恢复（主仓库文件与主依赖不受影响）。
         </p>

@@ -23,10 +23,43 @@ import {
   probeMagpiePlugin,
   refreshMagpieQuotasRemote,
   updateMagpiePluginConfig,
+  type MagpieProbeDraft,
   type MagpieProbeOutcome,
+  type MagpieRequestOptions,
 } from '../lib/magpiePluginClient';
 
 export type MagpieUsageWindow = '24h' | '7d' | '30d';
+
+function isMagpieModeBlocked(connectionMode: string): boolean {
+  return connectionMode === 'browser-local' || connectionMode === 'platform-gateway';
+}
+
+export function shouldClearMagpieTelemetryOnConfigChange(
+  prev: PublicMagpiePluginConfig,
+  next: PublicMagpiePluginConfig,
+  patch: MagpiePluginConfigPatch,
+): boolean {
+  if (!next.enabled) return true;
+  if (
+    prev.enabled !== next.enabled ||
+    prev.effectiveBaseUrl !== next.effectiveBaseUrl ||
+    prev.baseUrl !== next.baseUrl ||
+    prev.reusePrimaryEndpoint !== next.reusePrimaryEndpoint ||
+    prev.hasApiKey !== next.hasApiKey ||
+    prev.apiKeyMasked !== next.apiKeyMasked ||
+    prev.cfClientId !== next.cfClientId ||
+    prev.hasCfSecret !== next.hasCfSecret
+  ) {
+    return true;
+  }
+  return Boolean(
+    patch.apiKey !== undefined ||
+    patch.clearApiKey ||
+    patch.cfClientId !== undefined ||
+    patch.cfClientSecret !== undefined ||
+    patch.clearCfSecret,
+  );
+}
 
 export interface MagpiePluginStore {
   config: PublicMagpiePluginConfig;
@@ -41,12 +74,7 @@ export interface MagpiePluginStore {
   savingConfig: boolean;
   reloadConfig: () => Promise<void>;
   saveConfig: (patch: MagpiePluginConfigPatch) => Promise<boolean>;
-  probeConnection: (draft?: {
-    baseUrl?: string;
-    apiKey?: string;
-    cfClientId?: string;
-    cfClientSecret?: string;
-  }) => Promise<MagpieProbeOutcome>;
+  probeConnection: (draft?: MagpieProbeDraft, options?: MagpieRequestOptions) => Promise<MagpieProbeOutcome>;
   refreshDashboard: (windowOverride?: MagpieUsageWindow) => Promise<void>;
   refreshQuotas: () => Promise<void>;
   toggleMcpServer: (serverName: string) => Promise<void>;
@@ -74,10 +102,48 @@ export function useMagpiePluginStore(params: {
   onToastRef.current = onToast;
   const windowRef = useRef<MagpieUsageWindow>(windowVal);
   windowRef.current = windowVal;
+  const configRef = useRef<PublicMagpiePluginConfig>(config);
+  configRef.current = config;
+  const enabledRef = useRef<boolean>(config.enabled);
+  enabledRef.current = config.enabled;
+  const effectiveBaseUrlRef = useRef<string>(config.effectiveBaseUrl);
+  effectiveBaseUrlRef.current = config.effectiveBaseUrl;
+  const connectionModeRef = useRef<string>(connectionMode);
+  connectionModeRef.current = connectionMode;
+
+  const configGenRef = useRef<number>(0);
+  const configAbortRef = useRef<AbortController | null>(null);
+  const statuslineGenRef = useRef<number>(0);
+  const statuslineAbortRef = useRef<AbortController | null>(null);
+  const dashboardGenRef = useRef<number>(0);
+  const dashboardAbortRef = useRef<AbortController | null>(null);
+  const quotasGenRef = useRef<number>(0);
+  const quotasAbortRef = useRef<AbortController | null>(null);
+
+  const abortAndInvalidateTelemetry = useCallback(() => {
+    statuslineGenRef.current += 1;
+    statuslineAbortRef.current?.abort();
+    statuslineAbortRef.current = null;
+    dashboardGenRef.current += 1;
+    dashboardAbortRef.current?.abort();
+    dashboardAbortRef.current = null;
+    quotasGenRef.current += 1;
+    quotasAbortRef.current?.abort();
+    quotasAbortRef.current = null;
+    setLoadingDashboard(false);
+    setRefreshingQuotas(false);
+  }, []);
 
   const reloadConfig = useCallback(async () => {
-    if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
-    const cfg = await fetchMagpiePluginConfig();
+    configGenRef.current += 1;
+    configAbortRef.current?.abort();
+    configAbortRef.current = null;
+    if (isMagpieModeBlocked(connectionMode)) return;
+    const gen = configGenRef.current;
+    const controller = new AbortController();
+    configAbortRef.current = controller;
+    const cfg = await fetchMagpiePluginConfig({ signal: controller.signal });
+    if (gen !== configGenRef.current || controller.signal.aborted) return;
     if (cfg) setConfig(cfg);
   }, [connectionMode]);
 
@@ -85,16 +151,44 @@ export function useMagpiePluginStore(params: {
     void reloadConfig();
   }, [connectionMode, primaryBaseUrl, reloadConfig]);
 
+  // Abort and invalidate in-flight telemetry when disabled, endpoint changes, or connectionMode changes
+  useEffect(() => {
+    abortAndInvalidateTelemetry();
+    setDashboard(null);
+    setStatusline(null);
+    if (!config.enabled) setSheetOpen(false);
+  }, [config.enabled, config.effectiveBaseUrl, connectionMode, abortAndInvalidateTelemetry]);
+
+  // Abort everything on unmount
+  useEffect(() => () => {
+    configGenRef.current += 1;
+    configAbortRef.current?.abort();
+    statuslineGenRef.current += 1;
+    statuslineAbortRef.current?.abort();
+    dashboardGenRef.current += 1;
+    dashboardAbortRef.current?.abort();
+    quotasGenRef.current += 1;
+    quotasAbortRef.current?.abort();
+  }, []);
+
   // Lightweight statusline poll ONLY when plugin is explicitly enabled
   useEffect(() => {
-    if (!config.enabled || !config.effectiveBaseUrl || connectionMode === 'browser-local' || connectionMode === 'platform-gateway') {
+    if (!config.enabled || !config.effectiveBaseUrl || isMagpieModeBlocked(connectionMode)) {
+      statuslineGenRef.current += 1;
+      statuslineAbortRef.current?.abort();
+      statuslineAbortRef.current = null;
       setStatusline(null);
       return;
     }
-    let cancelled = false;
     const load = async () => {
-      const s = await fetchMagpieStatusline();
-      if (!cancelled && s) {
+      statuslineGenRef.current += 1;
+      statuslineAbortRef.current?.abort();
+      const gen = statuslineGenRef.current;
+      const controller = new AbortController();
+      statuslineAbortRef.current = controller;
+      const s = await fetchMagpieStatusline({ signal: controller.signal });
+      if (gen !== statuslineGenRef.current || controller.signal.aborted || !enabledRef.current) return;
+      if (s) {
         setStatusline((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
       }
     };
@@ -103,62 +197,89 @@ export function useMagpiePluginStore(params: {
       if (document.visibilityState === 'visible') void load();
     }, 45_000);
     return () => {
-      cancelled = true;
+      statuslineGenRef.current += 1;
+      statuslineAbortRef.current?.abort();
+      statuslineAbortRef.current = null;
       window.clearInterval(timer);
     };
   }, [config.enabled, config.effectiveBaseUrl, connectionMode]);
 
   const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow) => {
+    if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
+      return;
+    }
     const win = winOverride ?? windowRef.current;
+    dashboardGenRef.current += 1;
+    dashboardAbortRef.current?.abort();
+    const gen = dashboardGenRef.current;
+    const controller = new AbortController();
+    dashboardAbortRef.current = controller;
     setLoadingDashboard(true);
     try {
-      const snap = await fetchMagpieDashboard(win);
+      const snap = await fetchMagpieDashboard(win, { signal: controller.signal });
+      if (gen !== dashboardGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (snap) {
         setDashboard(snap);
         if (snap.statusline) setStatusline(snap.statusline);
       }
     } finally {
-      setLoadingDashboard(false);
+      if (gen === dashboardGenRef.current) {
+        setLoadingDashboard(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (sheetOpen && config.enabled) {
+    if (sheetOpen && config.enabled && config.effectiveBaseUrl && !isMagpieModeBlocked(connectionMode)) {
       void refreshDashboard(windowVal);
     }
-  }, [sheetOpen, config.enabled, windowVal, refreshDashboard]);
+  }, [sheetOpen, config.enabled, config.effectiveBaseUrl, connectionMode, windowVal, refreshDashboard]);
 
   const saveConfig = useCallback(async (patch: MagpiePluginConfigPatch) => {
     setSavingConfig(true);
+    configGenRef.current += 1;
+    configAbortRef.current?.abort();
+    configAbortRef.current = null;
     try {
+      const prevConfig = configRef.current;
       const updated = await updateMagpiePluginConfig(patch);
       if (!updated) {
         onToastRef.current('保存 Magpie 插件配置失败');
         return false;
       }
       setConfig(updated);
-      if (!updated.enabled) {
-        setSheetOpen(false);
+      if (shouldClearMagpieTelemetryOnConfigChange(prevConfig, updated, patch)) {
+        abortAndInvalidateTelemetry();
         setDashboard(null);
         setStatusline(null);
+      }
+      if (!updated.enabled) {
+        setSheetOpen(false);
       }
       return true;
     } finally {
       setSavingConfig(false);
     }
-  }, []);
+  }, [abortAndInvalidateTelemetry]);
 
-  const probeConnection = useCallback((draft?: {
-    baseUrl?: string;
-    apiKey?: string;
-    cfClientId?: string;
-    cfClientSecret?: string;
-  }) => probeMagpiePlugin(draft), []);
+  const probeConnection = useCallback(
+    (draft?: MagpieProbeDraft, options?: MagpieRequestOptions) => probeMagpiePlugin(draft, options),
+    [],
+  );
 
   const refreshQuotas = useCallback(async () => {
+    if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
+      return;
+    }
+    quotasGenRef.current += 1;
+    quotasAbortRef.current?.abort();
+    const gen = quotasGenRef.current;
+    const controller = new AbortController();
+    quotasAbortRef.current = controller;
     setRefreshingQuotas(true);
     try {
-      const cards = await refreshMagpieQuotasRemote();
+      const cards = await refreshMagpieQuotasRemote({ signal: controller.signal });
+      if (gen !== quotasGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (cards) {
         setDashboard((prev) => (prev ? { ...prev, quotas: { ok: true, cards } } : prev));
         onToastRef.current('已刷新 Magpie 配额快照');
@@ -166,7 +287,9 @@ export function useMagpiePluginStore(params: {
         onToastRef.current('刷新配额失败（若当前为受限 Caller Key，仅支持查看个人额度）');
       }
     } finally {
-      setRefreshingQuotas(false);
+      if (gen === quotasGenRef.current) {
+        setRefreshingQuotas(false);
+      }
     }
   }, []);
 

@@ -151,7 +151,7 @@ describe('Osmat v2.7.7 UX Feedback & Latest-First Sync Regressions', () => {
     expect(html.indexOf('composer-mic')).toBeGreaterThan(scrollTrackIdx);
     expect(html.indexOf('remote-send-btn')).toBeGreaterThan(html.indexOf('composer-mic'));
     expect(html).toContain('aria-label="上传图片或文件"');
-    expect(html).toContain('aria-label="选择模型 · 思考强度"');
+    expect(html).toMatch(/aria-label="选择模型 · 思考强度 · [^"]+"/);
     expect(html).toContain('accept="image/*"');
   });
 
@@ -273,7 +273,7 @@ describe('Osmat v2.7.7 UX Feedback & Latest-First Sync Regressions', () => {
 
     expect(navHtml).not.toContain('class="ht-row-detail"');
     expect(navHtml).toContain('ht-detail-help-trigger');
-    expect(navHtml).toMatch(/popovertargetaction="show"/i);
+    expect(navHtml).toMatch(/popovertargetaction="toggle"/i);
     expect(navHtml).toContain('popover="hint"');
     expect(navHtml).toContain('role="tooltip"');
     expect(navHtml).toContain('aria-expanded="false"');

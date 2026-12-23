@@ -1,6 +1,11 @@
 export * from './http-resilience.js';
 export * from './magpie-plugin.js';
-export { normalizeRequestRow, summarizeUsageWindowFromSeries } from './magpie-cloud-normalizers.js';
+export {
+  normalizeBucketList,
+  normalizeRequestRow,
+  resolveUsageTotalTokens,
+  summarizeUsageWindowFromSeries,
+} from './magpie-cloud-normalizers.js';
 export * from './magpie-cloud-client.js';
 export * from './dovet-guards.js';
 export * from './dovet-client.js';

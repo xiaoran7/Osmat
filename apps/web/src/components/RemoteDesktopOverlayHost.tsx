@@ -4,8 +4,10 @@
  * seamlessly from the Right Context Sidebar, AgentHub stage, or Chat stage without duplicate dialogs.
  * Author: Tanner
  */
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, useMemo } from 'react';
 import { useI18n } from '../i18n/messages';
+import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
+import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 const DeviceDetailSheet = lazy(() =>
   import('./DeviceDetailSheet').then((m) => ({ default: m.DeviceDetailSheet })),
@@ -14,8 +16,56 @@ const RemoteDesktopStage = lazy(() =>
   import('./RemoteDesktopStage').then((m) => ({ default: m.RemoteDesktopStage })),
 );
 
+export type LiveTelemetryAgentHubSource = Pick<AgentHubGlobalStore, 'runners' | 'sessions'>;
+
+export function resolveLiveDeviceDetailTarget(
+  detailTarget: ActiveDeviceDetailTarget | null,
+  agentHub?: LiveTelemetryAgentHubSource,
+): ActiveDeviceDetailTarget | null {
+  if (!detailTarget || !agentHub) return detailTarget;
+  const runners = agentHub.runners ?? [];
+  const sessions = agentHub.sessions ?? [];
+  const matchedRunner = runners.find(
+    (r) =>
+      (detailTarget.runnerId && r.id === detailTarget.runnerId) ||
+      r.id === detailTarget.deviceKey,
+  );
+  if (!matchedRunner) {
+    if (detailTarget.isLocalHost) {
+      const runningTaskCount = detailTarget.runnerId
+        ? sessions.filter((s) => s.runnerId === detailTarget.runnerId && isRemoteSessionRunning(s)).length
+        : 0;
+      if (runningTaskCount === detailTarget.runningTaskCount) return detailTarget;
+      return { ...detailTarget, runningTaskCount };
+    }
+    return detailTarget;
+  }
+  const runningTaskCount = sessions.filter(
+    (s) => s.runnerId === matchedRunner.id && isRemoteSessionRunning(s),
+  ).length;
+  const nextOnline = detailTarget.isLocalHost ? true : matchedRunner.online;
+  const nextDeviceName = matchedRunner.deviceName || detailTarget.deviceName;
+  const nextRunnerId = matchedRunner.id;
+  if (
+    detailTarget.online === nextOnline &&
+    detailTarget.runningTaskCount === runningTaskCount &&
+    detailTarget.deviceName === nextDeviceName &&
+    detailTarget.runnerId === nextRunnerId
+  ) {
+    return detailTarget;
+  }
+  return {
+    ...detailTarget,
+    runnerId: nextRunnerId,
+    deviceName: nextDeviceName,
+    online: nextOnline,
+    runningTaskCount,
+  };
+}
+
 export interface RemoteDesktopOverlayHostProps {
   remoteDesktop: RemoteDesktopStore;
+  agentHub?: LiveTelemetryAgentHubSource;
   isMobile: boolean;
   onToast: (msg: string) => void;
   onViewTasks: (target: ActiveDeviceDetailTarget) => void;
@@ -23,19 +73,24 @@ export interface RemoteDesktopOverlayHostProps {
 
 export function RemoteDesktopOverlayHost({
   remoteDesktop,
+  agentHub,
   isMobile,
   onToast,
   onViewTasks,
 }: RemoteDesktopOverlayHostProps) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
+  const resolvedTarget = useMemo(
+    () => resolveLiveDeviceDetailTarget(remoteDesktop.detailTarget, agentHub),
+    [agentHub?.runners, agentHub?.sessions, remoteDesktop.detailTarget],
+  );
 
   return (
     <>
-      {remoteDesktop.detailTarget ? (
+      {resolvedTarget ? (
         <Suspense fallback={null}>
           <DeviceDetailSheet
-            target={remoteDesktop.detailTarget}
+            target={resolvedTarget}
             remoteDesktop={remoteDesktop}
             isEn={isEn}
             onClose={remoteDesktop.closeDeviceDetail}

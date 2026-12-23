@@ -25,6 +25,7 @@ import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
 import {
   applyBindingUpdatesToSessions,
   applyGlobalStreamFrameToInterventions,
+  interventionKey,
   isRemoteFrameForSession,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
@@ -50,7 +51,7 @@ import {
   normalizeLatexDelimiters,
   splitInlineMathSegments,
 } from '../src/components/MarkdownMath';
-import { splitMarkdownBlocks, stepStreamingMarkdownCache } from '../src/components/MarkdownView';
+import { MarkdownView, splitMarkdownBlocks, stepStreamingMarkdownCache } from '../src/components/MarkdownView';
 
 describe('AgentHub remote-core forward contract', () => {
   it('uses Remote v3 with three background sessions in Osmat', () => {
@@ -181,6 +182,17 @@ describe('AgentHub remote-core forward contract', () => {
     clearCachedRemoteSessionEvents();
     expect(getRemotePreloadCacheEpoch()).toBe(epochBefore + 1);
     expect(getCachedRemoteSessionEvents('r1', 'h1')).toBeNull();
+  });
+
+  it('clears the code generation label on stop even when the fence is unfinished', () => {
+    const render = (content: string, isStreaming: boolean) =>
+      renderToStaticMarkup(createElement(MarkdownView, { content, isStreaming }));
+    const code = '```markdown\n# 任务说明';
+    const label = /生成中…|streaming…/;
+    expect(render(code, true)).toMatch(label);
+    expect(render(code, false)).not.toMatch(label);
+    expect(render(code, false)).toContain('任务说明');
+    expect(render(code + '\n```', true)).not.toMatch(label);
   });
 
   it('keeps streaming Markdown cache offsets exact when \\(...\\) shortens string length', () => {
@@ -403,7 +415,7 @@ describe('AgentHub remote-core forward contract', () => {
     }
 
     let approvals: Record<string, GlobalRemoteApproval> = {
-      'app-r2': {
+      [interventionKey('r2', 'hub-r2', 'app-r2')]: {
         runnerId: 'r2',
         approvalId: 'app-r2',
         hubSessionId: 'hub-r2',
@@ -429,8 +441,12 @@ describe('AgentHub remote-core forward contract', () => {
       (upd) => { questions = upd(questions); },
       () => {},
     );
-    expect(Object.keys(approvals).sort()).toEqual(['app-r1', 'app-r2']);
-    expect(Object.keys(questions)).toEqual(['q-r1']);
+    expect(Object.keys(approvals).sort()).toEqual([
+      interventionKey('r1', 'hub-r1', 'app-r1'),
+      interventionKey('r2', 'hub-r2', 'app-r2'),
+    ]);
+    expect(Object.keys(questions)).toEqual([JSON.stringify(['r1', 'hub-r1', 'q-r1'])]);
+    expect(Object.values(questions)).toMatchObject([{ runnerId: 'r1', hubSessionId: 'hub-r1', questionId: 'q-r1' }]);
 
     applyGlobalStreamFrameToInterventions(
       { runner_id: 'r1', payload: { type: 'host_lost' } },
@@ -438,7 +454,7 @@ describe('AgentHub remote-core forward contract', () => {
       (upd) => { questions = upd(questions); },
       () => {},
     );
-    expect(Object.keys(approvals)).toEqual(['app-r2']);
+    expect(Object.keys(approvals)).toEqual([interventionKey('r2', 'hub-r2', 'app-r2')]);
     expect(Object.keys(questions)).toEqual([]);
   });
 

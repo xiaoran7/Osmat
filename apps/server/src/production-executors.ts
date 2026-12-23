@@ -34,6 +34,7 @@ import {
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { extractCodeOutlineFromText, searchWorkspaceSymbols } from './code-intel-and-edit.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
+import { killProcessTreeSafe } from './process-tree.js';
 import { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl } from './ssrf-fetch.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
@@ -179,26 +180,6 @@ function pruneCapturesDir(capturesDir: string, maxKeep = 16): void {
   } catch { /* ignore */ }
 }
 
-async function killProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((done) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      const guard = setTimeout(() => {
-        try { killer.kill(); } catch { /* ignore */ }
-        done();
-      }, 3_000);
-      guard.unref();
-      const finish = () => { clearTimeout(guard); done(); };
-      killer.once('close', finish);
-      killer.once('error', finish);
-    });
-    return;
-  }
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
-}
-
 function clampCwdToWorkspace(workspaceRoot: string, candidateDir: string): string {
   try {
     if (!existsSync(candidateDir)) return workspaceRoot;
@@ -232,6 +213,7 @@ function resolveInitialSessionCwd(
 
 export interface InteractiveTerminalContext {
   workspace: NodeWorkspaceOperations;
+  shellError?: (command: string) => string | undefined;
   sessionCwds: Map<string, string>;
   skipAdbProbe?: boolean;
   adbBinPath?: string;
@@ -262,6 +244,11 @@ export async function executeInteractiveTerminal(
       durationMs: 0,
       timedOut: false,
     };
+  }
+
+  const blocked = ctx.shellError?.(command);
+  if (blocked) {
+    return { ok: false, engine, cwd: activeCwd, exitCode: 126, stdout: '', stderr: blocked, durationMs: 0, timedOut: false };
   }
 
   const startedAt = performance.now();
@@ -306,6 +293,10 @@ export async function executeInteractiveTerminal(
       durationMs: Math.round(performance.now() - startedAt),
       timedOut: false,
     };
+  }
+
+  if (ctx.signal?.aborted) {
+    return { ok: false, engine, cwd: activeCwd, exitCode: 130, stdout: '', stderr: 'Command aborted', durationMs: 0, timedOut: false };
   }
 
   const isWin = process.platform === 'win32';
@@ -366,31 +357,31 @@ export async function executeInteractiveTerminal(
       if (settled || killed) return;
       if (isTimeout) timedOut = true;
       killed = true;
-      void killProcessTree(child.pid).finally(() => {
+      void killProcessTreeSafe(child.pid ?? null, child).then(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
         finalize(isTimeout ? 124 : 130, isTimeout ? `Command timed out after ${timeoutMs}ms` : 'Command aborted');
-      });
+      }, (err: Error) => finalize(1, err.message));
     };
 
     const onAbort = () => killTree(false);
+    const timer = setTimeout(() => killTree(true), timeoutMs);
+    timer.unref();
+    child.once('error', (err) => finalize(1, err.message));
+    child.once('close', (code) => {
+      if (!killed) finalize(code ?? 1);
+    });
     if (ctx.signal?.aborted) {
       killTree(false);
       return;
     }
     ctx.signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => killTree(true), timeoutMs);
-    timer.unref();
-
-    child.once('error', (err) => finalize(1, err.message));
-    child.once('close', (code) => {
-      if (!killed) finalize(code ?? 1);
-    });
   });
 }
 
 export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHandlers> {
   workspace: NodeWorkspaceOperations;
+  shellError?: (command: string) => string | undefined;
   desktopBridge?: DesktopNativeBridge;
   sessionId?: string;
   sessionCwds?: Map<string, string>;
@@ -479,6 +470,11 @@ export function createDesktopHandlers(desktopBridge?: DesktopNativeBridge): Exte
   };
 }
 
+function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
+}
+
 export function createServerHostToolHandlers(options: ServerHostToolHandlerOptions): ExtendedHostToolHandlers {
   const sessionCwds = options.sessionCwds ?? new Map<string, string>();
   const adbHandlers = createAdbPhoneHandlers({
@@ -488,8 +484,11 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
   });
 
   return {
-    async globFiles({ pattern, subPath }) {
+    async globFiles({ pattern, subPath, signal }) {
+      const effectiveSignal = combineAbortSignals(options.signal, signal);
+      effectiveSignal?.throwIfAborted();
       const relPaths = await options.workspace.listFilePaths(subPath);
+      effectiveSignal?.throwIfAborted();
       const cleanSub = subPath?.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') ?? '';
       const subPrefix = cleanSub ? `${cleanSub}/` : '';
       const re = globToRegExp(pattern || '**/*');
@@ -503,7 +502,9 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       return { files };
     },
 
-    async grepSearch({ query, isRegex = false, subPath, maxResults = 50 }) {
+    async grepSearch({ query, isRegex = false, subPath, maxResults = 50, signal }) {
+      const effectiveSignal = combineAbortSignals(options.signal, signal);
+      effectiveSignal?.throwIfAborted();
       const cap = Math.max(1, Math.min(500, Math.floor(maxResults || 50)));
       if (!isRegex && query.indexOf('\n') !== -1) return { matches: [], truncated: false };
       const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -548,6 +549,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       };
 
       for (let base = 0; base < relPaths.length; base += BATCH_SIZE) {
+        effectiveSignal?.throwIfAborted();
         if (matches.length >= cap) {
           truncated = true;
           break;
@@ -560,7 +562,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
             try {
               const st = await stat(full);
               if (!st.isFile() || st.size === 0 || st.size > MAX_GREP_FILE_BYTES) return null;
-              const buf = await readFile(full);
+              const buf = await readFile(full, { signal: effectiveSignal });
               if (buf.subarray(0, Math.min(8192, buf.length)).includes(0)) return null;
               if (asciiPlainQuery && !bufferMayMatchPlainAscii(buf)) return null;
               return { relPath, text: buf.toString('utf8') };
@@ -570,6 +572,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
           }),
         );
 
+        effectiveSignal?.throwIfAborted();
         for (let r = 0; r < loaded.length; r += 1) {
           if (matches.length >= cap) {
             truncated = true;
@@ -632,6 +635,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
         { ...req, sessionId: options.sessionId },
         {
           workspace: options.workspace,
+          shellError: options.shellError,
           sessionCwds,
           skipAdbProbe: options.skipAdbProbe,
           adbBinPath: options.adbBinPath,
@@ -648,11 +652,11 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
 
     ...createDesktopHandlers(options.desktopBridge),
 
-    async webFetch({ url, maxChars }) {
+    async webFetch({ url, maxChars, signal }) {
       return executeSafeWebFetch({
         url,
         maxChars,
-        signal: options.signal,
+        signal: combineAbortSignals(options.signal, signal),
         fetchImpl: options.fetchImpl,
       });
     },

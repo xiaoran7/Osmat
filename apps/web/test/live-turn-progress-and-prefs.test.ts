@@ -12,15 +12,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeUnconnectedFingerprint } from '../src/components/LocalIntegrationPromptDialog';
 import { foldRemoteEvents, type RemoteEventEnvelope } from '../src/lib/agenthubRemoteClient';
 import {
+  MAX_REMOTE_TURN_ANCHORS,
+  REMOTE_TURN_IDLE_FLICKER_GRACE_MS,
   extractLivePlanSteps,
   extractRunningBackgroundTasks,
   formatElapsedCompact,
   formatToolActionPhrase,
+  getRemoteTurnAnchorCountForTest,
   looksLikeBackgroundTaskOutput,
   parsePlanStepsFromTool,
+  resetRemoteTurnStartAnchorsForTest,
+  resolveAnchoredRemoteTurnStart,
   resolveLiveActivityLabel,
 } from '../src/lib/liveTurnProgress';
 import {
+  ACCENT_PALETTES,
+  type AccentPresetId,
   CURRENT_GLASS_SCHEMA_VER,
   CURRENT_PALETTE_VER,
   DEFAULT_UI_PREFS,
@@ -240,6 +247,33 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(cssVars.get('--acrylic-blur')).toBe('0px');
     expect(cssVars.get('--glass-chrome-backdrop-filter')).toBe('none');
     expect(cssVars.get('--glass-backdrop-filter')).toBe('none');
+  });
+
+  it('keeps accent text above 4.5:1 at rest and on hover for each surface', () => {
+    const luminance = (hex: string) => {
+      const linear = (offset: number) => {
+        const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
+    };
+    const vars = new Map<string, string>();
+    const root = { dataset: { theme: '' }, style: { setProperty: (k: string, v: string) => vars.set(k, v) } };
+    vi.stubGlobal('document', { documentElement: root });
+    for (const accent of Object.keys(ACCENT_PALETTES) as AccentPresetId[]) {
+      for (const theme of ['light', 'dark']) {
+        root.dataset.theme = theme;
+        for (const surfaceStyle of ['solid', 'acrylic', 'liquid'] as const) {
+          applyUiPrefsToDom({ ...DEFAULT_UI_PREFS, accent, surfaceStyle });
+          const ink = luminance(vars.get('--cds-on-clay')!);
+          for (const token of ['--cds-clay', '--cds-clay-hover', '--remote-accent']) {
+            const fill = luminance(vars.get(token)!);
+            const ratio = (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
+            expect(ratio, [accent, theme, surfaceStyle, token].join(' ')).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
+    }
   });
 
   it('keeps focused browser and desktop quiet, while Android plays only the foreground alerts it owns', async () => {
@@ -515,5 +549,35 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(bg?.background).toBe(true);
     expect(bg?.description).toBe('Local server');
     expect(fg?.status).toBe('completed');
+  });
+
+  it('preserves remote turn anchors across single-frame idle flickers, converges immediately on real completion, and caps map size', () => {
+    resetRemoteTurnStartAnchorsForTest();
+    const scope = 'ws-a::hub-1';
+
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 10_000, 10_000)).toBe(10_000);
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 10_000, 25_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 10_000, 26_000)).toBe(10_000);
+
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 10_000, 27_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 10_000, 28_000)).toBe(28_000);
+
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 28_000, 30_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 28_000, 33_000)).toBeNull();
+    expect(
+      resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 28_000, 30_000 + REMOTE_TURN_IDLE_FLICKER_GRACE_MS + 1),
+    ).toBe(30_000 + REMOTE_TURN_IDLE_FLICKER_GRACE_MS + 1);
+
+    expect(resolveAnchoredRemoteTurnStart(scope, '', false, 28_000, 40_000)).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, 28_000, 41_000)).toBe(41_000);
+
+    resetRemoteTurnStartAnchorsForTest();
+    for (let i = 0; i < MAX_REMOTE_TURN_ANCHORS + 5; i += 1) {
+      resolveAnchoredRemoteTurnStart(`scope-${i}`, `t-${i}`, true, 100_000 + i, 100_000 + i);
+    }
+    expect(getRemoteTurnAnchorCountForTest()).toBe(MAX_REMOTE_TURN_ANCHORS);
+    expect(resolveAnchoredRemoteTurnStart('scope-0', 't-0', true, null, 200_000)).toBe(200_000);
+    expect(resolveAnchoredRemoteTurnStart(`scope-${MAX_REMOTE_TURN_ANCHORS + 4}`, `t-${MAX_REMOTE_TURN_ANCHORS + 4}`, true, null, 200_000))
+      .toBe(100_000 + MAX_REMOTE_TURN_ANCHORS + 4);
   });
 });

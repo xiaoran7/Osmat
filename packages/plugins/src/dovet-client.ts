@@ -325,6 +325,7 @@ export class DovetRelayClient {
     sender?: string;
     senderName?: string;
     meta?: DovetMessageMeta;
+    signal?: AbortSignal;
   }): Promise<DovetDeliverResult> {
     const text = String(params.text ?? '').trim();
     if (!text) throw new DovetRelayError('DOVET_EMPTY_TEXT', '发送文本不能为空。', 400);
@@ -339,6 +340,8 @@ export class DovetRelayClient {
         body: text,
       },
       '发送文本到 Dovet',
+      undefined,
+      params.signal,
     );
     const json = await this.readJsonEnvelope(resp, '发送文本到 Dovet');
     const resObj = (json.result && typeof json.result === 'object' ? json.result : {}) as Record<string, unknown>;
@@ -361,6 +364,7 @@ export class DovetRelayClient {
     meta?: DovetMessageMeta;
     allowSidecar?: boolean;
     sourcePathForFence?: string;
+    signal?: AbortSignal;
   }): Promise<DovetDeliverResult> {
     const base = this.ensureServerUrl();
     if (params.sourcePathForFence) {
@@ -393,6 +397,8 @@ export class DovetRelayClient {
         body: safeName,
       },
       '初始化分片上传',
+      undefined,
+      params.signal,
     );
     const initJson = await this.readJsonEnvelope(initResp, '初始化分片上传');
     const initRes = (initJson.result && typeof initJson.result === 'object' ? initJson.result : {}) as Record<string, unknown>;
@@ -414,6 +420,7 @@ export class DovetRelayClient {
         },
         '上传文件分片',
         60_000,
+        params.signal,
       );
     }
 
@@ -422,6 +429,7 @@ export class DovetRelayClient {
       { method: 'POST', headers: this.buildHeaders({ sender, senderName, meta: params.meta }) },
       '完成文件上传',
       30_000,
+      params.signal,
     );
     const finJson = await this.readJsonEnvelope(finResp, '完成文件上传');
     const finRes = (finJson.result && typeof finJson.result === 'object' ? finJson.result : {}) as Record<string, unknown>;

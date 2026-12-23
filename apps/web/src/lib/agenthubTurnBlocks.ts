@@ -94,20 +94,7 @@ export function buildTurnRenderBlocks(
   const flushBuffer = () => {
     if (buffer.length === 0) return;
     const byId = new Map(buffer.map((it) => [it.id, it]));
-    const coreItems: ConversationItem[] = buffer.map((it) => ({
-      id: it.id,
-      kind: it.kind as 'user' | 'assistant' | 'tool',
-      text: it.text,
-      images: it.images,
-      title: it.title,
-      command: it.command,
-      output: it.output,
-      description: it.description,
-      status: it.status,
-      background: it.background,
-      turnId: it.turnId,
-    }));
-    const grouped = groupConversationItems(coreItems);
+    const grouped = groupConversationItems(buffer as ConversationItem[]);
     for (let i = 0; i < grouped.length; i += 1) {
       const g = grouped[i]!;
       if (g.type === 'activity_group') {

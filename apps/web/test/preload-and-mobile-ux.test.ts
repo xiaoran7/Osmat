@@ -9,12 +9,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
 import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
+import { DetailHelpToggletip } from '../src/components/DetailHelpTip';
 import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
 import { MagpieStage } from '../src/components/MagpieStage';
 import { ModelVendorIcon, resolveModelVendorIcon } from '../src/components/ModelVendorIcon';
 import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
-import { SegmentedControl } from '../src/components/Primitives';
+import { SegmentedControl, registerOverlayBackHandler } from '../src/components/Primitives';
 import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
+import { SettingsAppearanceSection } from '../src/components/SettingsAppearanceSection';
+import { SettingsConnectionPanel } from '../src/components/SettingsConnectionPanel';
+import { SettingsLoadingShell } from '../src/components/SettingsLoadingShell';
 import { SettingsNotificationsPanel } from '../src/components/SettingsNotificationsPanel';
 import { I18nProvider } from '../src/i18n/messages';
 import {
@@ -33,6 +37,7 @@ import {
 import type { OsmatProductStore } from '../src/types/product';
 import { isMobilePlatformContext } from '../src/utils/tauriHostBridge';
 import { isInteractiveDragExemptTarget } from '../src/utils/useBottomSheetPhysics';
+import { attachMobileEdgeSwipeListeners } from '../src/utils/useMobileGesturesAndViewport';
 import {
   intentPreloadHandlers,
   isSettingsChunkReady,
@@ -43,6 +48,8 @@ import {
 describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', () => {
   const originalFetch = globalThis.fetch;
   const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalElement = (globalThis as { Element?: unknown }).Element;
 
   afterEach(() => {
     clearAgentHubInsightsCache();
@@ -50,6 +57,10 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     globalThis.fetch = originalFetch;
     if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else (globalThis as { window?: unknown }).window = originalWindow;
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+    if (originalElement === undefined) delete (globalThis as { Element?: unknown }).Element;
+    else (globalThis as { Element?: unknown }).Element = originalElement;
     vi.restoreAllMocks();
   });
 
@@ -426,7 +437,7 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
       ),
     );
     expect(desktopSidebarHtml).toContain('context-sidebar-resizer');
-    expect(desktopSidebarHtml).toContain('role="separator"');
+    expect(desktopSidebarHtml).toMatch(/<aside [^>]*id="osmat-context-sidebar"[^>]*><div role="separator"[^>]*aria-label="调整右侧栏宽度"/);
     expect(desktopSidebarHtml).toContain('width:420px');
     expect(desktopSidebarHtml).not.toContain('内置终端');
     expect(desktopSidebarHtml).not.toContain('设备协同');
@@ -446,6 +457,13 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     expect(mobileSidebarHtml).not.toContain('context-sidebar-resizer');
     expect(mobileSidebarHtml).not.toContain('内置终端');
     expect(mobileSidebarHtml).toContain('设备协同');
+
+    const login = renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+      createElement(SettingsConnectionPanel, { store: baseStore, initialSubView: 'agenthub' })));
+    expect(login).toMatch(/<input[^>]*aria-label="Account email"[^>]*autoComplete="username"/i);
+    expect(login).toMatch(/<input[^>]*aria-label="Account password"[^>]*autoComplete="current-password"/i);
+    const accountId = login.match(/role="group" aria-labelledby="([^"]+)"/)?.[1];
+    expect(login).toContain(`id="${accountId}">Or Sign In with AgentHub Account`);
 
     const desktopNotifHtml = renderToStaticMarkup(
       createElement(
@@ -516,5 +534,187 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     const monoHtml = renderToStaticMarkup(createElement(ModelVendorIcon, { modelId: 'openai/gpt-5.4', size: 15 }));
     expect(monoHtml).toContain('is-mono');
     expect(monoHtml).toContain('./icons/models/openai.svg');
+  });
+
+  it('renders DetailHelpToggletip with toggle popover action and aligns SettingsLoadingShell two-column geometry (7 nav items)', () => {
+    const tipHtml = renderToStaticMarkup(
+      createElement(DetailHelpToggletip, {
+        title: '自动压缩时机',
+        detail: '上下文达到阈值后自动压缩旧对话',
+        isEn: false,
+      }),
+    );
+    expect(tipHtml.toLowerCase()).toContain('popovertargetaction="toggle"');
+    expect(tipHtml).toContain('aria-expanded="false"');
+    expect(tipHtml).toContain('role="tooltip"');
+    expect(tipHtml).toContain('查看“自动压缩时机”完整说明');
+
+    expect(renderToStaticMarkup(createElement(SettingsLoadingShell, { open: false, isMobile: false }))).toBe('');
+
+    const desktopShellHtml = renderToStaticMarkup(
+      createElement(SettingsLoadingShell, { open: true, isMobile: false }),
+    );
+    expect(desktopShellHtml).toContain('class="settings-md-body"');
+    expect(desktopShellHtml).toContain('class="settings-md-nav"');
+    expect(desktopShellHtml).toContain('class="settings-md-detail"');
+    expect(desktopShellHtml).toContain('class="settings-md-detail-inner"');
+    expect(desktopShellHtml).not.toContain('ht-settings-column');
+    const navMatch = desktopShellHtml.match(/<aside class="settings-md-nav"[^>]*>([\s\S]*?)<\/aside>/);
+    expect((navMatch?.[1].match(/osmat-skeleton-card/g) ?? []).length).toBe(7);
+
+    const mobileShellHtml = renderToStaticMarkup(
+      createElement(SettingsLoadingShell, { open: true, isMobile: true }),
+    );
+    expect(mobileShellHtml).toContain('class="settings-md-body"');
+    expect(mobileShellHtml).not.toContain('class="settings-md-nav"');
+    expect(mobileShellHtml).toContain('class="settings-md-detail"');
+    expect(mobileShellHtml).toContain('class="settings-md-detail-inner"');
+  });
+
+  it('supports symmetric left-drawer and right-sidebar mobile swipe open/close with scroller, gesture, and overlay guards', () => {
+    class FakeElement {
+      scrollWidth = 0;
+      clientWidth = 0;
+      parentElement: FakeElement | null = null;
+      constructor(private readonly matchesScroller = false) {}
+      closest(_selector: string): FakeElement | null {
+        return this.matchesScroller ? this : null;
+      }
+    }
+    (globalThis as { Element?: unknown }).Element = FakeElement;
+    (globalThis as { document?: unknown }).document = { body: null, documentElement: null };
+
+    const haptics: string[] = [];
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockWin = {
+      innerWidth: 390,
+      OsmatAndroidBridge: { performHaptic: (kind: string) => haptics.push(kind) },
+      addEventListener: (type: string, fn: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    (globalThis as { window?: unknown }).window = mockWin;
+
+    const state = {
+      drawerOpen: false,
+      rightSidebarOpen: false,
+      rightSidebarTab: 'overview' as 'overview',
+      settingsOpen: false,
+      commandPaletteOpen: false,
+      checkpointsModalOpen: false,
+    };
+    const store = {
+      get drawerOpen() { return state.drawerOpen; },
+      get rightSidebarOpen() { return state.rightSidebarOpen; },
+      get rightSidebarTab() { return state.rightSidebarTab; },
+      get settingsOpen() { return state.settingsOpen; },
+      get commandPaletteOpen() { return state.commandPaletteOpen; },
+      get checkpointsModalOpen() { return state.checkpointsModalOpen; },
+      setDrawerOpen: (open: boolean) => { state.drawerOpen = open; },
+      setRightSidebarOpen: (open: boolean) => { state.rightSidebarOpen = open; },
+      openContextSidebar: () => { state.rightSidebarOpen = true; },
+    } as unknown as OsmatProductStore;
+
+    const emit = (type: string, event: Record<string, unknown>) => {
+      for (const fn of listeners.get(type) ?? []) (fn as (e: unknown) => void)(event);
+    };
+    const swipe = (x1: number, y1: number, x2: number, y2: number, target: EventTarget | null = new FakeElement(false) as unknown as EventTarget) => {
+      emit('touchstart', { touches: [{ clientX: x1, clientY: y1 }], timeStamp: 100, target });
+      emit('touchmove', { touches: [{ clientX: (x1 + x2) / 2, clientY: (y1 + y2) / 2 }], timeStamp: 120, target });
+      emit('touchend', { changedTouches: [{ clientX: x2, clientY: y2 }], timeStamp: 140, target });
+    };
+
+    const detach = attachMobileEdgeSwipeListeners(
+      () => store,
+      mockWin as unknown as Pick<Window, 'innerWidth' | 'addEventListener' | 'removeEventListener'>,
+    );
+    try {
+      swipe(12, 320, 140, 324);
+      expect(state.drawerOpen).toBe(true);
+      swipe(220, 320, 80, 324);
+      expect(state.drawerOpen).toBe(false);
+
+      swipe(378, 320, 240, 324);
+      expect(state.rightSidebarOpen).toBe(true);
+      swipe(140, 320, 280, 324);
+      expect(state.rightSidebarOpen).toBe(false);
+      expect(state.drawerOpen).toBe(false);
+      expect(haptics).toEqual(['light', 'light', 'light', 'light']);
+
+      // Closing right sidebar from near left edge must not open left drawer
+      state.rightSidebarOpen = true;
+      swipe(12, 320, 160, 324);
+      expect(state.rightSidebarOpen).toBe(false);
+      expect(state.drawerOpen).toBe(false);
+
+      // Horizontal scroller inside right sidebar stays exempt from swipe close
+      state.rightSidebarOpen = true;
+      swipe(120, 320, 280, 324, new FakeElement(true) as unknown as EventTarget);
+      expect(state.rightSidebarOpen).toBe(true);
+
+      // Vertical scroll disambiguation drops swipe
+      swipe(140, 300, 210, 440);
+      expect(state.rightSidebarOpen).toBe(true);
+
+      // Multi-touch and touchcancel abort swipe
+      emit('touchstart', { touches: [{ clientX: 140, clientY: 320 }, { clientX: 180, clientY: 320 }], timeStamp: 200, target: new FakeElement(false) });
+      emit('touchend', { changedTouches: [{ clientX: 280, clientY: 320 }], timeStamp: 240, target: new FakeElement(false) });
+      expect(state.rightSidebarOpen).toBe(true);
+
+      emit('touchstart', { touches: [{ clientX: 140, clientY: 320 }], timeStamp: 300, target: new FakeElement(false) });
+      emit('touchcancel', {});
+      emit('touchend', { changedTouches: [{ clientX: 280, clientY: 320 }], timeStamp: 340, target: new FakeElement(false) });
+      expect(state.rightSidebarOpen).toBe(true);
+
+      // Active modal / overlay guards block swipe close
+      for (const flag of ['settingsOpen', 'commandPaletteOpen', 'checkpointsModalOpen'] as const) {
+        state[flag] = true;
+        swipe(140, 320, 280, 324);
+        expect(state.rightSidebarOpen).toBe(true);
+        state[flag] = false;
+      }
+      const unregisterOverlay = registerOverlayBackHandler(() => {});
+      try {
+        swipe(140, 320, 280, 324);
+        expect(state.rightSidebarOpen).toBe(true);
+      } finally {
+        unregisterOverlay();
+      }
+    } finally {
+      detach();
+    }
+  });
+
+  it('renders mobile vs desktop pure-black copy in SettingsAppearanceSection according to isMobile', () => {
+    const baseProps = {
+      themeMode: 'dark' as const,
+      onThemeModeChange: () => {},
+      prefs: DEFAULT_UI_PREFS,
+      updateUiPrefs: () => {},
+      customMediaObjectUrl: '',
+      setCustomMediaObjectUrl: () => {},
+      onToast: () => {},
+      settingsOpen: true,
+    };
+    const mobileZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} }, createElement(SettingsAppearanceSection, { ...baseProps, isMobile: true })),
+    );
+    expect(mobileZh).toContain('纯黑深色底板');
+    expect(mobileZh).not.toContain('纯黑深色背景 (OLED)');
+
+    const desktopZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} }, createElement(SettingsAppearanceSection, { ...baseProps, isMobile: false })),
+    );
+    expect(desktopZh).toContain('纯黑深色背景 (OLED)');
+
+    const mobileEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} }, createElement(SettingsAppearanceSection, { ...baseProps, isMobile: true })),
+    );
+    expect(mobileEn).toContain('Pure Black Dark Mode');
+    expect(mobileEn).not.toContain('Pure Black Dark Mode (OLED)');
   });
 });

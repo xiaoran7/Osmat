@@ -183,7 +183,7 @@ internal object LoopbackHttpCodec {
             append("X-Osmat-Auth-Mode: cookie-free-bearer\r\n")
             append("Access-Control-Allow-Origin: http://$loopbackHost:$boundPort\r\n")
             append("Access-Control-Allow-Methods: GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Osmat-Token, X-Magpie-Session, Last-Event-ID, If-None-Match, X-Dovet-Filename, X-Dovet-Room, X-Dovet-Summary, X-Dovet-Sender, X-Dovet-Sender-Name, X-Dovet-Allow-Sidecar, X-Dovet-Idempotency-Key\r\n")
             append(if (keepAlive) "Connection: keep-alive\r\nKeep-Alive: timeout=12, max=100\r\n\r\n" else "Connection: close\r\n\r\n")
         }.toByteArray(StandardCharsets.UTF_8)
         output.write(header)

@@ -511,12 +511,16 @@ class MainActivity : FragmentActivity() {
                 super.onPageStarted(wv, url, favicon)
                 dictation.cancel()
                 floatingSessionKey = ""
+                OsmatNotificationHelper.activeSessionKey = ""
                 currentMainFrameUrl = url
             }
 
             override fun onPageFinished(wv: WebView, url: String?) {
                 super.onPageFinished(wv, url)
                 currentMainFrameUrl = url
+                if (WebViewRecoveryHelper.isHealthyLoopbackUrl(url, loadedLoopbackPort)) {
+                    consecutiveRecoveries = 0
+                }
                 if (shouldClearHistoryOnNextFinish && url?.startsWith("http://") == true) {
                     shouldClearHistoryOnNextFinish = false
                     runCatching { wv.clearHistory() }
@@ -577,8 +581,8 @@ class MainActivity : FragmentActivity() {
         if (isFinishing || isDestroyed) return
         val now = System.currentTimeMillis()
         if (!WebViewRecoveryHelper.shouldAttemptAutoRecovery(now, lastRecoveryAtMs, consecutiveRecoveries)) return
+        consecutiveRecoveries = WebViewRecoveryHelper.nextConsecutiveRecoveries(now, lastRecoveryAtMs, consecutiveRecoveries)
         lastRecoveryAtMs = now
-        consecutiveRecoveries += 1
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             if (recreate) {
@@ -623,31 +627,52 @@ class MainActivity : FragmentActivity() {
             currentMainFrameUrl = ASSET_WORKBENCH_URL
             wv.loadUrl(ASSET_WORKBENCH_URL)
         } else {
-            currentMainFrameUrl = null
+            currentMainFrameUrl = WebViewRecoveryHelper.FALLBACK_BASE_URL
             wv.loadDataWithBaseURL(
-                "http://127.0.0.1/",
-                FALLBACK_HTML,
+                WebViewRecoveryHelper.FALLBACK_BASE_URL,
+                WebViewRecoveryHelper.buildFallbackHtml(LoopbackControlServer.SERVER_VERSION),
                 "text/html",
                 "utf-8",
-                null,
+                WebViewRecoveryHelper.FALLBACK_BASE_URL,
             )
         }
+    }
+
+    private fun resolveActiveWebViewUrl(): String? = if (Looper.myLooper() == Looper.getMainLooper()) {
+        webView?.url ?: currentMainFrameUrl
+    } else {
+        val ref = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+        runOnUiThread {
+            ref.set(webView?.url)
+            latch.countDown()
+        }
+        if (latch.await(400L, TimeUnit.MILLISECONDS)) ref.get() ?: currentMainFrameUrl else currentMainFrameUrl
+    }
+
+    internal fun retryWorkbenchLoadFromBridge(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        val activeUrl = resolveActiveWebViewUrl()
+        val boundPort = keepAliveService?.boundPort ?: 0
+        if (!WebViewRecoveryHelper.isRetryAllowedOrigin(activeUrl, loadedLoopbackPort, boundPort)) return false
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            consecutiveRecoveries = 0
+            lastRecoveryAtMs = 0L
+            val portNow = keepAliveService?.boundPort ?: 0
+            if (!serviceBound) {
+                runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+                if (portNow == 0) return@runOnUiThread
+            }
+            loadWorkbenchSurface(portNow, keepAliveService?.loopbackToken)
+        }
+        return true
     }
 
     internal fun resolveTrustedLoopbackToken(): String {
         val token = keepAliveService?.loopbackToken.orEmpty()
         if (token.isEmpty()) return ""
-        val activeUrl = if (Looper.myLooper() == Looper.getMainLooper()) {
-            webView?.url ?: currentMainFrameUrl
-        } else {
-            val ref = AtomicReference<String?>(null)
-            val latch = CountDownLatch(1)
-            runOnUiThread {
-                ref.set(webView?.url)
-                latch.countDown()
-            }
-            if (latch.await(400L, TimeUnit.MILLISECONDS)) ref.get() ?: currentMainFrameUrl else currentMainFrameUrl
-        }
+        val activeUrl = resolveActiveWebViewUrl()
         val port = keepAliveService?.boundPort?.takeIf { it > 0 } ?: loadedLoopbackPort
         return if (WebViewSecurityPolicy.isTrustedBridgeOrigin(activeUrl, port)) token else ""
     }
@@ -749,9 +774,5 @@ class MainActivity : FragmentActivity() {
         private const val ASSET_WORKBENCH_URL = "file:///android_asset/web/index.html"
         private val OSMAT_MINT_BG_COLOR = 0xFFF7F9FC.toInt()
         private val OSMAT_DARK_BG_COLOR = 0xFF0E121B.toInt()
-        private const val FALLBACK_HTML =
-            "<!doctype html><html style='color-scheme:light dark;font-family:system-ui'>" +
-                "<style>html{background:#F7F9FC;color:#121821}@media(prefers-color-scheme:dark){html{background:#0E121B;color:#EEF2F8}}</style>" +
-                "<body style='margin:24px'><h3>Osmat Edge v${LoopbackControlServer.SERVER_VERSION}</h3><p>正在启动本地服务…</p></body></html>"
     }
 }

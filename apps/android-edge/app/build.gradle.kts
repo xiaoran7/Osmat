@@ -45,9 +45,21 @@ val prepareSpeechModel = tasks.register("prepareSpeechModel") {
 val webDistDir = rootProject.file("../../apps/web/dist")
 val webSrcDir = rootProject.file("../../apps/web/src")
 val webIndexFile = file("${webDistDir.absolutePath}/index.html")
-val webAssetStamp: String = if (webIndexFile.exists()) {
-    MessageDigest.getInstance("SHA-256")
-        .digest(webIndexFile.readBytes())
+val webAssetStamp: String = if (webDistDir.isDirectory && webIndexFile.exists()) {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val distFiles = webDistDir.walkTopDown()
+        .filter { it.isFile }
+        .map { file -> file.relativeTo(webDistDir).invariantSeparatorsPath to file }
+        .filter { (relPath, _) -> relPath != "wallpapers/osma-desktop.webp" }
+        .sortedBy { (relPath, _) -> relPath }
+        .toList()
+    for ((relPath, file) in distFiles) {
+        digest.update(relPath.toByteArray(Charsets.UTF_8))
+        digest.update(0.toByte())
+        digest.update(file.readBytes())
+        digest.update(0.toByte())
+    }
+    digest.digest()
         .take(6)
         .joinToString("") { "%02x".format(it) }
 } else {
@@ -65,6 +77,11 @@ val syncWebWorkbenchAssets = tasks.register<Sync>("syncWebWorkbenchAssets") {
             if (!webIndexFile.exists()) {
                 throw GradleException(
                     "Missing apps/web/dist/index.html. Run `npm --workspace @osmat/web run build` before assembling Android APK.",
+                )
+            }
+            if (webAssetStamp == "missing") {
+                throw GradleException(
+                    "Invalid WEB_ASSET_STAMP=\"missing\" for packaging build. Run `npm --workspace @osmat/web run build` before invoking Gradle.",
                 )
             }
             if (webSrcDir.exists()) {
@@ -121,8 +138,8 @@ android {
         // allow native execve() of embedded Termux distribution binaries in filesDir/usr/bin.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 21050
-        versionName = "2.10.5"
+        versionCode = 21070
+        versionName = "2.10.7"
         buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServicesConfig.toString())
         buildConfigField("String", "WEB_ASSET_STAMP", "\"$webAssetStamp\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -132,14 +149,14 @@ android {
     productFlavors {
         create("arm64") {
             dimension = "abi"
-            versionCode = 21050
+            versionCode = 21070
             ndk {
                 abiFilters += "arm64-v8a"
             }
         }
         create("x86_64") {
             dimension = "abi"
-            versionCode = 21051
+            versionCode = 21071
             ndk {
                 abiFilters += "x86_64"
             }

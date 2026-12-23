@@ -2,14 +2,12 @@
  * Osmat v2.4.0 — Bilingual Hermes-Twin Right Sidebar & Mobile BottomSheet (`OsmatContextSidebar.tsx`).
  * Author: Tanner
  */
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
 import { extractSessionDiffsFromItems } from '../lib/universalDiffParser';
 import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
-  RIGHT_SIDEBAR_MAX_WIDTH,
-  RIGHT_SIDEBAR_MIN_WIDTH,
   clampRightSidebarWidth,
 } from '../state/useProductStoreAux';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -19,7 +17,8 @@ import type { OsmatProductStore, RightSidebarTabId } from '../types/product';
 import { HostTelemetryModal } from './HostTelemetryModal';
 import { consumeTopOverlayBack } from './Primitives';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
-import { getActiveCssZoom, isMobilePlatformContext } from '../utils/tauriHostBridge';
+import { SidebarResizer } from './SidebarResizer';
+import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreloader';
 import {
   IconArrowLeft,
@@ -86,78 +85,12 @@ export function OsmatContextSidebar({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const asideRef = useRef<HTMLElement | null>(null);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [visitedTabs, setVisitedTabs] = useState<ReadonlyArray<RightSidebarTabId>>([]);
   const [hostModalOpen, setHostModalOpen] = useState<boolean>(false);
   const [filesRefresh, setFilesRefresh] = useState(0);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const rightWidth = clampRightSidebarWidth(store.rightSidebarWidth ?? RIGHT_SIDEBAR_DEFAULT_WIDTH);
-
-  useEffect(() => () => {
-    resizeCleanupRef.current?.();
-    resizeCleanupRef.current = null;
-  }, []);
-
-  const handleResizerPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      resizeCleanupRef.current?.();
-      const targetEl = event.currentTarget;
-      const pointerId = event.pointerId;
-      try { targetEl.setPointerCapture(pointerId); } catch { /* ignore */ }
-      document.body.classList.add('is-resizing-sidebar');
-      const startWidth = rightWidth;
-      let latestWidth = startWidth;
-      let rafId: number | null = null;
-      const onMove = (ev: globalThis.PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
-        const zoom = getActiveCssZoom();
-        const maxViewportWidth = Math.max(RIGHT_SIDEBAR_MIN_WIDTH, Math.floor((window.innerWidth * 0.56) / zoom));
-        const rawWidth = Math.round((window.innerWidth - ev.clientX) / zoom);
-        latestWidth = Math.min(Math.min(RIGHT_SIDEBAR_MAX_WIDTH, maxViewportWidth), Math.max(RIGHT_SIDEBAR_MIN_WIDTH, rawWidth));
-        if (rafId !== null) return;
-        rafId = window.requestAnimationFrame(() => {
-          rafId = null;
-          const el = asideRef.current;
-          if (el) {
-            const px = `${latestWidth}px`;
-            el.style.width = px;
-            el.style.flexBasis = px;
-          }
-        });
-      };
-      const cleanup = () => {
-        if (rafId !== null) { window.cancelAnimationFrame(rafId); rafId = null; }
-        document.body.classList.remove('is-resizing-sidebar');
-        try { if (targetEl.hasPointerCapture(pointerId)) targetEl.releasePointerCapture(pointerId); } catch { /* ignore */ }
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onCancel);
-        resizeCleanupRef.current = null;
-      };
-      const onUp = (ev: globalThis.PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
-        cleanup();
-        store.setRightSidebarWidth?.(latestWidth);
-      };
-      const onCancel = (ev: globalThis.PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
-        cleanup();
-        const el = asideRef.current;
-        if (el) {
-          const px = `${startWidth}px`;
-          el.style.width = px;
-          el.style.flexBasis = px;
-        }
-      };
-      resizeCleanupRef.current = cleanup;
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onCancel);
-    },
-    [rightWidth, store.setRightSidebarWidth],
-  );
 
   useEffect(() => {
     if (!store.rightSidebarOpen) return;
@@ -242,7 +175,7 @@ export function OsmatContextSidebar({
 
   const dockedResizable = !isMobile && !isOverlay;
   const dockedStyle: CSSProperties | undefined = dockedResizable
-    ? { width: `${rightWidth}px`, flexBasis: `${rightWidth}px` }
+    ? { width: rightWidth }
     : undefined;
 
   return (
@@ -255,25 +188,6 @@ export function OsmatContextSidebar({
         />
       ) : null}
 
-      {dockedResizable ? (
-        <div
-          className="context-sidebar-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整右侧栏宽度"
-          aria-valuemin={RIGHT_SIDEBAR_MIN_WIDTH}
-          aria-valuemax={RIGHT_SIDEBAR_MAX_WIDTH}
-          aria-valuenow={rightWidth}
-          tabIndex={0}
-          onPointerDown={handleResizerPointerDown}
-          onDoubleClick={() => store.setRightSidebarWidth?.(RIGHT_SIDEBAR_DEFAULT_WIDTH)}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowLeft') { e.preventDefault(); store.setRightSidebarWidth?.(rightWidth + 16); }
-            else if (e.key === 'ArrowRight') { e.preventDefault(); store.setRightSidebarWidth?.(rightWidth - 16); }
-          }}
-        />
-      ) : null}
-
       <aside
         ref={asideRef}
         id="osmat-context-sidebar"
@@ -282,6 +196,9 @@ export function OsmatContextSidebar({
         style={dockedStyle}
         aria-label={t.auxTitle}
       >
+        {dockedResizable && store.setRightSidebarWidth && (
+          <SidebarResizer side="right" width={rightWidth} onResize={store.setRightSidebarWidth} />
+        )}
         {isMobile ? (
           <div className="ctx-sheet-handle-bar" {...dragBind}>
             <span className="ht-sheet-handle" aria-hidden="true" />

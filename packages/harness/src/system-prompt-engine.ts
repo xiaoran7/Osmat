@@ -1,5 +1,6 @@
 import type {
   CompiledPromptLayer,
+  CompiledPromptToolDescriptor,
   CompiledSystemPrompt,
   DeclarativeMemoryState,
   HarnessDecision,
@@ -35,6 +36,8 @@ export interface CompileSystemPromptParams {
   memory?: Partial<DeclarativeMemoryState>;
   startInstruction?: string;
   activeToolNames?: string[];
+  deferredToolNames?: string[];
+  registeredTools?: CompiledPromptToolDescriptor[];
   strengthProfile?: ModelStrengthProfile;
   conversationDate?: string;
   previousStablePrefixHash?: string;
@@ -143,7 +146,7 @@ function buildModeDisciplineBlock(
   const familyLabel = isClaudeFamily ? 'claude-family' : model.provider || 'general';
   if (decision.resolvedMode !== 'omo-dag') {
     return [
-      `<omo_weak_model_guardrails model="${model.id}" family="${familyLabel}" guards="${decision.enabledGuards.join(',') || 'standard'}">`,
+      `<omo_weak_model_guardrails model="${model.id}" family="${familyLabel}">`,
       '1. Step Decomposition First: For any task with >= 2 steps, call `todo_write` (`pending` -> `in_progress` -> `completed`) BEFORE mutating files.',
       '2. Hard Read-Before-Edit Lock: ALWAYS call `read_file` on an existing file before calling `edit_file`; un-read edits are rejected.',
       decision.hashlineEnabled
@@ -155,7 +158,7 @@ function buildModeDisciplineBlock(
   }
 
   return [
-    `<omo_dag_orchestration model="${model.id}" family="${familyLabel}" guards="${decision.enabledGuards.join(',') || 'dag-standard'}">`,
+    `<omo_dag_orchestration model="${model.id}" family="${familyLabel}">`,
     '- Execute complex work in four explicit phases (`调研 -> 规划 -> 实装 -> 验证`), keeping the live checklist synchronized via `todo_write`.',
     '- Fan out independent `glob_files`, `grep_search`, and `read_file` calls in parallel during `调研` before mutating files in `实装`.',
     decision.hashlineEnabled
@@ -211,18 +214,12 @@ function buildStableLayer(
 
 function buildContextLayer(params: CompileSystemPromptParams): CompiledPromptLayer {
   const workspaceRoot = params.capabilities?.workspaceRoot || '/';
-  const gitParts: string[] = [];
-  if (params.capabilities?.gitBranch) {
-    gitParts.push(`branch=${params.capabilities.gitBranch}`);
-  }
-  if (typeof params.capabilities?.gitDirtyCount === 'number') {
-    gitParts.push(`dirtyFiles=${params.capabilities.gitDirtyCount}`);
-  }
+  const gitBranch = params.capabilities?.gitBranch;
 
   const sections: string[] = [
     '<workspace_context>',
     `workspaceRoot: ${workspaceRoot}`,
-    ...(gitParts.length > 0 ? [`gitSnapshot: ${gitParts.join(', ')}`] : []),
+    ...(gitBranch ? [`gitSnapshot: branch=${gitBranch}`] : []),
     '</workspace_context>',
   ];
 
@@ -254,7 +251,11 @@ function buildCapabilitySnapshotBlock(
   const lines: string[] = [
     `platform=${caps?.platform ?? 'browser'}`,
     `executionPlane=${decision.executionPlane}`,
+    `activeGuards=${decision.enabledGuards.join(',') || 'none'}`,
   ];
+  if (typeof caps?.gitDirtyCount === 'number') {
+    lines.push(`gitDirtyFiles=${caps.gitDirtyCount}`);
+  }
   if (caps?.shizuku) {
     const s = caps.shizuku;
     lines.push(
@@ -405,27 +406,75 @@ export function compileThreeTierSystemPrompt(
     compiledAt: params.compiledAt ?? new Date().toISOString(),
     activeSkillIds,
     activeToolNames,
+    ...(params.deferredToolNames ? { deferredToolNames: params.deferredToolNames } : {}),
+    ...(params.registeredTools ? { registeredTools: params.registeredTools } : {}),
     tierArchitecture,
     tierSummary,
   };
 }
 
-// Memory, skills and transient device/git state stay frozen until a checkpoint or explicit refresh.
-export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
+function computeActiveSkillsFingerprint(skills?: readonly SkillDocument[]): string {
+  if (!skills || skills.length === 0) return '';
+  const active = skills
+    .filter((skill) => skill.enabled && skill.scanStatus !== 'blocked')
+    .map((skill) => [
+      skill.id,
+      skill.autoLoad ? 1 : 0,
+      skill.updatedAt,
+      computeDeterministicPrefixHash(`${skill.name}\n${skill.summary}\n${skill.content.trim()}`),
+    ])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  return computeDeterministicPrefixHash(JSON.stringify(active));
+}
+
+export function computePromptConfigurationHash(params: CompileSystemPromptParams): string {
   const { model, decision, capabilities } = params;
-  const configurationHash = computeDeterministicPrefixHash(JSON.stringify([
+  const activeSkillsFingerprint = computeActiveSkillsFingerprint(params.skills);
+  return computeDeterministicPrefixHash(JSON.stringify([
     model.id, model.provider, decision.resolvedMode, decision.executionPlane, params.strengthProfile ?? 'auto',
     decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
-    capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
+    capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch, capabilities?.gitDirtyCount,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
-    params.activeToolNames ?? decision.activeTools, params.conversationDate,
+    params.activeToolNames ?? decision.activeTools, params.conversationDate, activeSkillsFingerprint,
   ]));
+}
+
+export function peekSessionPromptCache(
+  cache: PromptCachePort,
+  sessionId: string,
+  params: CompileSystemPromptParams,
+): { configurationHash: string; prompt?: CompiledSystemPrompt; fromCache: boolean } {
+  const configurationHash = computePromptConfigurationHash(params);
   const cached = cache.get(sessionId);
-  if (cached?.configurationHash === configurationHash) return { prompt: cached, fromCache: true };
+  if (cached?.configurationHash === configurationHash) {
+    return { configurationHash, prompt: cached, fromCache: true };
+  }
+  return { configurationHash, fromCache: false };
+}
+
+export function previewSessionPrompt(
+  cache: PromptCachePort,
+  sessionId: string,
+  params: CompileSystemPromptParams,
+): { prompt: CompiledSystemPrompt; fromCache: boolean } {
+  const peeked = peekSessionPromptCache(cache, sessionId, params);
+  if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
+  const prompt = compileThreeTierSystemPrompt({
+    ...params,
+    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId),
+  });
+  prompt.configurationHash = peeked.configurationHash;
+  return { prompt, fromCache: false };
+}
+
+// Memory stays session-frozen until compaction or explicit refresh; active skills & Git snapshot are hashed.
+export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
+  const peeked = peekSessionPromptCache(cache, sessionId, params);
+  if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
   const prompt = compileThreeTierSystemPrompt({
     ...params, previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId),
   });
-  prompt.configurationHash = configurationHash;
+  prompt.configurationHash = peeked.configurationHash;
   cache.set(sessionId, prompt);
   return { prompt, fromCache: false };
 }
@@ -466,9 +515,20 @@ export class SessionPromptCache implements PromptCachePort {
     return this.cache.delete(sessionId);
   }
 
+  public invalidateAll(): void {
+    this.cache.clear();
+  }
+
   public clear(): void {
     this.cache.clear();
     this.lastPrefixHashes.clear();
+  }
+
+  public peek(
+    sessionId: string,
+    params: CompileSystemPromptParams,
+  ): { configurationHash: string; prompt?: CompiledSystemPrompt; fromCache: boolean } {
+    return peekSessionPromptCache(this, sessionId, params);
   }
 
   public getOrCompile(

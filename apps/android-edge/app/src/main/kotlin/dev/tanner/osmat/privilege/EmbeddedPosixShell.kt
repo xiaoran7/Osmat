@@ -25,6 +25,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Zero-dependency built-in POSIX terminal engine for Osmat Android Edge v2.0.0.
@@ -136,8 +137,8 @@ class EmbeddedPosixShell(
         }
 
         val startDir = currentCwd(sessionKey)
-        val pwdExpr = if (File.separatorChar == '\\') "\$(pwd -W 2>/dev/null || printf '%s' \"\$PWD\")" else "\"\$PWD\""
-        val wrappedCommand = "$trimmedCmd\n__osmat_ec=\$?\nprintf '\\n$PWD_SENTINEL_PREFIX%s\\n' $pwdExpr\nexit \$__osmat_ec"
+        val pwdAssign = if (File.separatorChar == '\\') "__osmat_pwd=\$(pwd -W 2>/dev/null || pwd)" else "__osmat_pwd=\$PWD"
+        val wrappedCommand = "$trimmedCmd\n__osmat_ec=\$?\n$pwdAssign\nif [ -n \"\$$ENV_PWD_FILE\" ] && printf '%s\\n' \"\$__osmat_pwd\" > \"\$$ENV_PWD_FILE\" 2>/dev/null; then :; else printf '\\n$PWD_SENTINEL_PREFIX%s\\n' \"\$__osmat_pwd\"; fi\nexit \$__osmat_ec"
 
         val bootstrap = termuxBootstrap
         val embeddedStatus = if (bootstrap != null && (normalizedEngine == ENGINE_EMBEDDED_TERMUX || normalizedEngine == ENGINE_POSIX)) {
@@ -160,7 +161,21 @@ class EmbeddedPosixShell(
         val effectiveShell = embeddedBashPath ?: posixShellPath
         val effectiveEngine = if (useEmbeddedTermux) ENGINE_EMBEDDED_TERMUX else ENGINE_POSIX
 
-        val pb = ProcessBuilder(effectiveShell, "-c", wrappedCommand).directory(startDir)
+        val scriptFile = if (File.separatorChar == '\\') {
+            runCatching {
+                tmpDir.mkdirs()
+                File.createTempFile(CMD_SCRIPT_PREFIX, ".sh", tmpDir).apply {
+                    writeText(wrappedCommand + "\n", Charsets.UTF_8)
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        val pb = if (scriptFile != null) {
+            ProcessBuilder(effectiveShell, scriptFile.absolutePath).directory(startDir)
+        } else {
+            ProcessBuilder(effectiveShell, "-c", wrappedCommand).directory(startDir)
+        }
         pb.environment().apply {
             if (useEmbeddedTermux && bootstrap != null) putAll(bootstrap.buildEnvironment(get("PATH")))
             else { put("HOME", workspaceRoot.absolutePath); put("TMPDIR", tmpDir.absolutePath); put("TERM", "xterm-256color"); put("LANG", "en_US.UTF-8") }
@@ -169,9 +184,18 @@ class EmbeddedPosixShell(
         while (!processPermits.tryAcquire(50L, TimeUnit.MILLISECONDS)) {
             currentCoroutineContext().ensureActive()
         }
+        val pwdFile = runCatching {
+            tmpDir.mkdirs()
+            File.createTempFile(PWD_FILE_PREFIX, ".tmp", tmpDir)
+        }.getOrNull()
+        if (pwdFile != null) {
+            pb.environment()[ENV_PWD_FILE] = pwdFile.absolutePath
+        }
         val proc = try {
             pb.start()
         } catch (e: Throwable) {
+            runCatching { pwdFile?.delete() }
+            runCatching { scriptFile?.delete() }
             processPermits.release()
             if (e is Exception) {
                 return@withContext failedOutcome(-1, "Failed to spawn shell ($effectiveShell): ${e.message ?: e::class.java.simpleName}", startDir.absolutePath, effectiveEngine, "SHELL_SPAWN_FAILED", System.currentTimeMillis() - startedAt)
@@ -183,9 +207,18 @@ class EmbeddedPosixShell(
         val errBuffer = ConcurrentByteBuffer(MAX_OUTPUT_BYTES)
         var outFuture: Future<*>? = null
         var errFuture: Future<*>? = null
+        val killLock = Any()
+        val treeTerminated = AtomicBoolean(false)
+        val terminateOnce = {
+            synchronized(killLock) {
+                if (treeTerminated.compareAndSet(false, true)) {
+                    ProcessTreeReaper.terminateProcessTree(proc)
+                }
+            }
+        }
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                ProcessTreeReaper.submitTermination(terminateOnce)
             }
         }
         try {
@@ -194,13 +227,13 @@ class EmbeddedPosixShell(
             runCatching { proc.outputStream.close() }
             outFuture = drainBoundedAsync(proc.inputStream, outBuffer, "stdout", onOutputDelta)
             errFuture = drainBoundedAsync(proc.errorStream, errBuffer, "stderr", onOutputDelta)
-            val finished = waitForProcessCancellable(proc, boundedTimeout)
+            val finished = waitForProcessCancellable(proc, boundedTimeout, terminateOnce)
             if (!currentCoroutineContext().isActive) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                runCatching { terminateOnce() }
                 throw CancellationException("Shell command cancelled")
             }
             if (!finished) {
-                proc.destroyForcibly()
+                terminateOnce()
             }
             runCatching { outFuture.get(200, TimeUnit.MILLISECONDS) }
             runCatching { errFuture.get(200, TimeUnit.MILLISECONDS) }
@@ -212,7 +245,8 @@ class EmbeddedPosixShell(
             val rawStdout = outBuffer.snapshot().toString(Charsets.UTF_8)
             val rawStderr = errBuffer.snapshot().toString(Charsets.UTF_8)
 
-            val (cleanStdout, updatedCwd) = extractAndStripPwdSentinel(rawStdout, startDir)
+            val (cleanStdout, sentinelCwd) = extractAndStripPwdSentinel(rawStdout, startDir)
+            val updatedCwd = pwdFile?.let { readCwdFromFile(it, startDir) } ?: sentinelCwd
             if (updatedCwd.isDirectory) {
                 sessionCwds[sessionKey] = updatedCwd
             }
@@ -236,25 +270,27 @@ class EmbeddedPosixShell(
         } finally {
             cancelHandle?.dispose()
             onActiveProcess?.invoke(null)
-            runCatching { proc.inputStream.close() }
-            runCatching { proc.errorStream.close() }
+            runCatching { if (proc.isAlive) terminateOnce() }
             outFuture?.cancel(true)
             errFuture?.cancel(true)
-            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            runCatching { pwdFile?.delete() }
+            runCatching { scriptFile?.delete() }
             processPermits.release()
         }
     }
 
-    private suspend fun waitForProcessCancellable(proc: Process, timeoutMs: Long): Boolean {
+    private suspend fun waitForProcessCancellable(proc: Process, timeoutMs: Long, onTerminate: () -> Unit): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
             if (!currentCoroutineContext().isActive) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+                runCatching { onTerminate() }
                 return false
             }
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0L) return !proc.isAlive
-            val slice = minOf(remaining, 150L)
+            val slice = minOf(remaining, 120L)
             if (proc.waitFor(slice, TimeUnit.MILLISECONDS)) {
                 return true
             }
@@ -320,6 +356,9 @@ class EmbeddedPosixShell(
         private const val MIN_TIMEOUT_MS = 500L
         const val MAX_OUTPUT_BYTES = 128 * 1024
         internal const val PWD_SENTINEL_PREFIX = "__OSMAT_PWD__:"
+        private const val ENV_PWD_FILE = "OSMAT_PWD_FILE"
+        private const val PWD_FILE_PREFIX = "osmat-pwd-"
+        private const val CMD_SCRIPT_PREFIX = "osmat-cmd-"
 
         val SHIZUKU_SHELL_BINARIES: Set<String> = setOf(
             "dumpsys",
@@ -450,6 +489,12 @@ class EmbeddedPosixShell(
             return true
         }
 
+        internal fun readCwdFromFile(file: File, fallbackDir: File): File? {
+            if (!file.isFile) return null
+            val line = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()?.substringBefore('\n')?.trimEnd('\r').orEmpty()
+            return if (line.isEmpty()) null else resolvePlatformPath(line, fallbackDir)
+        }
+
         internal fun extractAndStripPwdSentinel(rawStdout: String, fallbackDir: File): Pair<String, File> {
             val normalized = if ('\r' in rawStdout) rawStdout.replace("\r\n", "\n") else rawStdout
             val markerIdx = normalized.lastIndexOf(PWD_SENTINEL_PREFIX)
@@ -463,7 +508,7 @@ class EmbeddedPosixShell(
             return cleaned to resolvedFile
         }
 
-        private fun resolvePlatformPath(pwdRaw: String, fallbackDir: File): File {
+        internal fun resolvePlatformPath(pwdRaw: String, fallbackDir: File): File {
             if (pwdRaw.isEmpty()) return fallbackDir
             if (File.separatorChar == '\\') {
                 val msys = MSYS_DRIVE_REGEX.matchEntire(pwdRaw)

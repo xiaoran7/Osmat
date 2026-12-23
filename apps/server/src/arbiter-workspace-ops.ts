@@ -4,9 +4,9 @@
  * and destructive Git command blocking without modifying `workspace-ops.ts`.
  * Author: Tanner
  */
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { MAX_READ_FILE_BYTES, resolveJailedWorkspacePath, type ProtectedDataDirContext } from './workspace-jail.js';
 import type {
   WorkspaceEditInput,
   WorkspaceEditResult,
@@ -16,9 +16,35 @@ import type {
   WorkspaceShellResult,
   WorkspaceWriteResult,
 } from '@osmat/protocol';
-import { normalizeCollabRelPath } from '@osmat/harness';
+import type { NodeWorkspaceOperations } from './workspace-ops.js';
 import { computeContentReadToken } from './code-intel-and-edit.js';
 import type { RepoArbiter } from './repo-arbiter.js';
+
+export async function probeArbiterFile(
+  root: string,
+  path: string,
+  dataDirCtx: ProtectedDataDirContext,
+  providedHash = '',
+) {
+  try {
+    const { absPath, relPath } = resolveJailedWorkspacePath(realpathSync(root), path, dataDirCtx);
+    const info = await stat(absPath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (info && !info.isFile()) {
+      return { ok: false, status: 400, error: 'invalid_file_type', message: `Not a regular file: ${relPath}` } as const;
+    }
+    if (info && info.size > MAX_READ_FILE_BYTES) {
+      return { ok: false, status: 413, error: 'file_too_large', message: `File exceeds 16 MiB: ${relPath}` } as const;
+    }
+    const hash = providedHash || (info ? computeContentReadToken(await readFile(absPath)) : '');
+    return { ok: true, relPath, exists: !!info, hash } as const;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 403, error: 'workspace_boundary_violation', message } as const;
+  }
+}
 
 export interface ArbiterWorkspaceOpsOptions {
   arbiter: RepoArbiter;
@@ -33,30 +59,32 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
   readonly rootDir: string;
 
   constructor(
-    private readonly inner: WorkspaceOperations,
+    private readonly inner: NodeWorkspaceOperations,
     private readonly opts: ArbiterWorkspaceOpsOptions,
   ) {
     this.rootDir = inner.rootDir;
   }
 
-  private toRelPath(rawPath: string): string {
-    const trimmed = (rawPath ?? '').trim();
-    if (!trimmed) return '';
-    if (isAbsolute(trimmed)) {
-      return normalizeCollabRelPath(relative(this.rootDir, trimmed));
+  private resolveLockRelPath(rawPath: string): string {
+    try {
+      return resolveJailedWorkspacePath(realpathSync(this.rootDir), rawPath, this.inner.protectedDataDirCtx).relPath;
+    } catch {
+      return rawPath;
     }
-    return normalizeCollabRelPath(trimmed);
   }
 
-  private async readDiskHash(relPath: string): Promise<{ exists: boolean; hash?: string }> {
-    const abs = resolve(this.rootDir, relPath);
-    if (!existsSync(abs)) return { exists: false };
-    try {
-      const buf = await readFile(abs);
-      return { exists: true, hash: computeContentReadToken(buf) };
-    } catch {
-      return { exists: false };
-    }
+  private async checkWrite(path: string, expectedReadHash?: string) {
+    const disk = await probeArbiterFile(this.rootDir, path, this.inner.protectedDataDirCtx);
+    if (!disk.ok) return { allowed: false, relPath: path, error: disk.message, hash: '', exists: false };
+    const gate = this.opts.arbiter.checkWriteAllowed({
+      runId: this.opts.runId,
+      repoKey: this.opts.repoKey,
+      relPath: disk.relPath,
+      fileExists: disk.exists,
+      currentDiskHash: disk.hash,
+      expectedReadHash,
+    });
+    return { ...disk, allowed: gate.allowed, error: gate.recoveryInstruction || gate.reason };
   }
 
   listFiles(subPath?: string, options?: { includeLineCounts?: boolean }): Promise<WorkspaceFileEntry[]> {
@@ -83,128 +111,112 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
   }
 
   async writeFile(params: { path: string; content: string; readToken?: string }): Promise<WorkspaceWriteResult> {
-    const relPath = this.toRelPath(params.path);
-    const disk = await this.readDiskHash(relPath);
-    const gate = this.opts.arbiter.checkWriteAllowed({
-      runId: this.opts.runId,
-      repoKey: this.opts.repoKey,
-      relPath,
-      fileExists: disk.exists,
-      currentDiskHash: disk.hash,
-      expectedReadHash: params.readToken,
-    });
-    if (!gate.allowed) {
-      return {
-        ok: false,
-        path: relPath || params.path,
-        bytesWritten: 0,
-        created: false,
-        lineEnding: 'LF',
-        diffStat: { additions: 0, deletions: 0, patch: '' },
-        nextReadToken: disk.hash ?? '',
-        error: gate.recoveryInstruction || gate.reason || 'Write blocked by RepoArbiter.',
-      };
-    }
+    const lockPath = this.resolveLockRelPath(params.path);
+    return this.opts.arbiter.withRepoPathLock(this.opts.repoKey, lockPath, async () => {
+      const disk = await this.checkWrite(params.path, params.readToken);
+      if (!disk.allowed) {
+        return {
+          ok: false,
+          path: disk.relPath,
+          bytesWritten: 0,
+          created: false,
+          lineEnding: 'LF',
+          diffStat: { additions: 0, deletions: 0, patch: '' },
+          nextReadToken: disk.hash,
+          error: disk.error || 'Write blocked by RepoArbiter.',
+        };
+      }
 
-    const res = await this.inner.writeFile(params);
-    if (res.ok) {
-      this.opts.arbiter.recordFileChange({
-        repoKey: this.opts.repoKey,
-        relPath: res.path,
-        prevHash: disk.hash ?? '',
-        nextHash: res.nextReadToken,
-        authorRunId: this.opts.runId,
-        authorLabel: this.opts.authorLabel,
-        taskTitle: this.opts.taskTitle,
-        intentSummary: this.opts.intentSummary,
-        additions: res.diffStat.additions,
-        deletions: res.diffStat.deletions,
-      });
-    }
-    return res;
+      const res = await this.inner.writeFile(params);
+      if (res.ok) {
+        this.opts.arbiter.recordFileChange({
+          repoKey: this.opts.repoKey,
+          relPath: res.path,
+          prevHash: disk.hash,
+          nextHash: res.nextReadToken,
+          authorRunId: this.opts.runId,
+          authorLabel: this.opts.authorLabel,
+          taskTitle: this.opts.taskTitle,
+          intentSummary: this.opts.intentSummary,
+          additions: res.diffStat.additions,
+          deletions: res.diffStat.deletions,
+        });
+      }
+      return res;
+    });
   }
 
   async editFile(input: WorkspaceEditInput): Promise<WorkspaceEditResult> {
-    const relPath = this.toRelPath(input.path);
-    const disk = await this.readDiskHash(relPath);
-    const gate = this.opts.arbiter.checkWriteAllowed({
-      runId: this.opts.runId,
-      repoKey: this.opts.repoKey,
-      relPath,
-      fileExists: disk.exists,
-      currentDiskHash: disk.hash,
-      expectedReadHash: input.readToken,
-    });
-    if (!gate.allowed) {
-      return {
-        ok: false,
-        path: relPath || input.path,
-        lineEndingPreserved: 'LF',
-        diffStat: { additions: 0, deletions: 0, patch: '' },
-        error: gate.recoveryInstruction || gate.reason || 'Edit blocked by RepoArbiter.',
-      };
-    }
+    const lockPath = this.resolveLockRelPath(input.path);
+    return this.opts.arbiter.withRepoPathLock(this.opts.repoKey, lockPath, async () => {
+      const disk = await this.checkWrite(input.path, input.readToken);
+      if (!disk.allowed) {
+        return {
+          ok: false,
+          path: disk.relPath,
+          lineEndingPreserved: 'LF',
+          diffStat: { additions: 0, deletions: 0, patch: '' },
+          error: disk.error || 'Edit blocked by RepoArbiter.',
+        };
+      }
 
-    const res = await this.inner.editFile(input);
-    if (res.ok) {
-      this.opts.arbiter.recordFileChange({
-        repoKey: this.opts.repoKey,
-        relPath: res.path,
-        prevHash: disk.hash ?? '',
-        nextHash: res.nextReadToken ?? '',
-        authorRunId: this.opts.runId,
-        authorLabel: this.opts.authorLabel,
-        taskTitle: this.opts.taskTitle,
-        intentSummary: this.opts.intentSummary,
-        additions: res.diffStat.additions,
-        deletions: res.diffStat.deletions,
-      });
-    }
-    return res;
+      const res = await this.inner.editFile(input);
+      if (res.ok) {
+        this.opts.arbiter.recordFileChange({
+          repoKey: this.opts.repoKey,
+          relPath: res.path,
+          prevHash: disk.hash,
+          nextHash: res.nextReadToken ?? '',
+          authorRunId: this.opts.runId,
+          authorLabel: this.opts.authorLabel,
+          taskTitle: this.opts.taskTitle,
+          intentSummary: this.opts.intentSummary,
+          additions: res.diffStat.additions,
+          deletions: res.diffStat.deletions,
+        });
+      }
+      return res;
+    });
   }
 
   async deleteFile(params: { path: string; readToken?: string }) {
-    if (!this.inner.deleteFile) {
-      return { ok: false, path: params.path, existedBefore: false, beforeContent: '', error: 'deleteFile unsupported.' };
-    }
-    const relPath = this.toRelPath(params.path);
-    const disk = await this.readDiskHash(relPath);
-    const gate = this.opts.arbiter.checkWriteAllowed({
-      runId: this.opts.runId,
-      repoKey: this.opts.repoKey,
-      relPath,
-      fileExists: disk.exists,
-      currentDiskHash: disk.hash,
-      expectedReadHash: params.readToken,
-    });
-    if (!gate.allowed) {
-      return {
-        ok: false,
-        path: relPath || params.path,
-        existedBefore: disk.exists,
-        beforeContent: '',
-        error: gate.recoveryInstruction || gate.reason || 'Delete blocked by RepoArbiter.',
-      };
-    }
+    const lockPath = this.resolveLockRelPath(params.path);
+    return this.opts.arbiter.withRepoPathLock(this.opts.repoKey, lockPath, async () => {
+      const disk = await this.checkWrite(params.path, params.readToken);
+      if (!disk.allowed) {
+        return {
+          ok: false,
+          path: disk.relPath,
+          existedBefore: disk.exists,
+          beforeContent: '',
+          error: disk.error || 'Delete blocked by RepoArbiter.',
+        };
+      }
 
-    const res = await this.inner.deleteFile(params);
-    if (res.ok) {
-      this.opts.arbiter.recordFileChange({
-        repoKey: this.opts.repoKey,
-        relPath: res.path,
-        prevHash: disk.hash ?? '',
-        nextHash: 'DELETED',
-        authorRunId: this.opts.runId,
-        authorLabel: this.opts.authorLabel,
-        taskTitle: this.opts.taskTitle,
-        intentSummary: this.opts.intentSummary,
-        additions: 0,
-        deletions: res.beforeContent ? res.beforeContent.split('\n').length : 0,
-        changedSummary: 'deleted file',
-      });
-    }
-    return res;
+      const res = await this.inner.deleteFile(params);
+      if (res.ok) {
+        this.opts.arbiter.recordFileChange({
+          repoKey: this.opts.repoKey,
+          relPath: res.path,
+          prevHash: disk.hash,
+          nextHash: 'DELETED',
+          authorRunId: this.opts.runId,
+          authorLabel: this.opts.authorLabel,
+          taskTitle: this.opts.taskTitle,
+          intentSummary: this.opts.intentSummary,
+          additions: 0,
+          deletions: res.beforeContent ? res.beforeContent.split('\n').length : 0,
+          changedSummary: 'deleted file',
+        });
+      }
+      return res;
+    });
   }
+
+  readonly shellError = (command: string): string | undefined => {
+    const gate = this.opts.arbiter.checkShellCommand({ runId: this.opts.runId, repoKey: this.opts.repoKey, command });
+    if (!gate.allowed) return `BLOCKED (${gate.code}): ${gate.recoveryInstruction || gate.reason}`;
+  };
 
   async execShell(params: {
     command: string;
@@ -213,13 +225,8 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     signal?: AbortSignal;
     onOutputDelta?: (stream: 'stdout' | 'stderr', chunk: string) => void;
   }): Promise<WorkspaceShellResult> {
-    const gate = this.opts.arbiter.checkShellCommand({
-      runId: this.opts.runId,
-      repoKey: this.opts.repoKey,
-      command: params.command,
-    });
-    if (!gate.allowed) {
-      const msg = gate.recoveryInstruction || gate.reason || 'Command blocked by RepoArbiter.';
+    const msg = this.shellError(params.command);
+    if (msg) {
       return {
         ok: false,
         command: params.command,

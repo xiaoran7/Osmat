@@ -1,0 +1,195 @@
+/**
+ * Osmat — Shared Composer Attachment Intake Queue & Selection-Aware Clipboard Paste Helpers (`composerAttachmentIntake.ts`).
+ * Re-exports unified 10 MiB remote envelope budgeting from `composerSubmitPreflight.ts` so both
+ * composers and submit preflight share a single source of truth.
+ * Author: Tanner
+ */
+import type { ClipboardEvent } from 'react';
+import type { ComposerPermission } from './composerPermissions';
+import { resolveWireWorkspaceId } from './agenthubSessionTree';
+import type { RemoteRunnerInfo } from './agenthubRemoteClient';
+import {
+  createRemoteEnvelopeBudgetTracker,
+  estimateRemoteCommandEnvelopeBytes,
+  exceedsRemoteCommandBudget,
+  type RemoteAttachmentWireItem,
+  type RemoteCommandEnvelopeParams,
+  type RemoteEnvelopeBudgetTracker,
+} from './composerSubmitPreflight';
+
+export {
+  createRemoteEnvelopeBudgetTracker,
+  estimateRemoteCommandEnvelopeBytes,
+  exceedsRemoteCommandBudget,
+  type RemoteAttachmentWireItem,
+  type RemoteCommandEnvelopeParams,
+  type RemoteEnvelopeBudgetTracker,
+};
+
+export interface SerializedAttachmentQueue {
+  enqueue<T>(task: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Per-composer FIFO async intake queue.
+ * Batch N+1 starts only after batch N finishes reading files and committing state.
+ */
+export function createSerializedAttachmentQueue(): SerializedAttachmentQueue {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    enqueue<T>(task: () => Promise<T>): Promise<T> {
+      const next = tail.then(task, task);
+      tail = next.then(() => undefined, () => undefined);
+      return next;
+    },
+  };
+}
+
+const UNSUPPORTED_IMAGE_EXT_RE = /\.(heic|heif|svg|bmp|tiff?|ico|avif|jxl|psd|raw|cr2|nef|arw|dng)$/i;
+
+/**
+ * Returns true for image formats that are NOT in the allowed raster set
+ * (PNG, JPEG, WebP, GIF) — intended to be called after `inferImageMediaType(file)` returns null.
+ */
+export function isUnsupportedImageFile(file: Pick<File, 'name' | 'type'>): boolean {
+  const type = (file.type || '').toLowerCase();
+  if (type.startsWith('image/')) return true;
+  return UNSUPPORTED_IMAGE_EXT_RE.test(file.name || '');
+}
+
+export function buildOsmatRemoteEnvelopeConfig(params: {
+  runner: RemoteRunnerInfo | null;
+  workspacePath: string;
+  agentId: string;
+  model?: string;
+  effort?: string;
+  permissionMode: ComposerPermission;
+}): Omit<RemoteCommandEnvelopeParams, 'attachments' | 'promptText' | 'quotes'> {
+  return {
+    mode: 'connect',
+    hostGeneration: params.runner?.hostGeneration ?? null,
+    workspacePath: resolveWireWorkspaceId(params.workspacePath, params.runner),
+    agentType: params.agentId && params.agentId !== 'auto' ? params.agentId : undefined,
+    model: params.model || undefined,
+    effort: params.effort || undefined,
+    permissionMode: params.permissionMode,
+  };
+}
+
+export interface ClipboardDataLike {
+  items?: ArrayLike<{ kind: string; type?: string; getAsFile(): File | null }> | null;
+  files?: ArrayLike<File> | null;
+  getData?: (format: string) => string;
+}
+
+export interface ComposerPasteEventLike {
+  clipboardData?: ClipboardDataLike | null;
+  preventDefault: () => void;
+  currentTarget?: Pick<HTMLTextAreaElement, 'selectionStart' | 'selectionEnd' | 'setSelectionRange'> | null;
+}
+
+export interface ComposerPasteOptions {
+  currentText: string;
+  textarea?: Pick<HTMLTextAreaElement, 'selectionStart' | 'selectionEnd' | 'setSelectionRange'> | null;
+  onTextChange: (nextText: string, nextCursor: number) => void;
+  onFiles: (files: File[]) => void;
+}
+
+export function extractClipboardFiles(clipboardData: ClipboardDataLike | null | undefined): File[] {
+  const items = clipboardData?.items;
+  if (items) {
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    return files;
+  }
+  return clipboardData?.files ? Array.from(clipboardData.files) : [];
+}
+
+export function insertTextAtSelection(
+  currentText: string,
+  insertedText: string,
+  selectionStart?: number | null,
+  selectionEnd?: number | null,
+): { nextText: string; nextCursor: number } {
+  const start = typeof selectionStart === 'number' && Number.isFinite(selectionStart)
+    ? Math.max(0, Math.min(currentText.length, selectionStart))
+    : currentText.length;
+  const end = typeof selectionEnd === 'number' && Number.isFinite(selectionEnd)
+    ? Math.max(start, Math.min(currentText.length, selectionEnd))
+    : start;
+  return {
+    nextText: `${currentText.slice(0, start)}${insertedText}${currentText.slice(end)}`,
+    nextCursor: start + insertedText.length,
+  };
+}
+
+/**
+ * Detects OS file-manager clipboard echoes where copying image file(s) also populates
+ * `text/plain` solely with those exact filenames (or `file://` URLs).
+ */
+export function isClipboardFileNameEcho(plainText: string, files: readonly File[]): boolean {
+  const lines = plainText.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0 || lines.length !== files.length) return false;
+  const names = files.map((file) => file.name.trim()).filter(Boolean);
+  if (names.length !== files.length) return false;
+  return lines.every((line, idx) => {
+    const name = names[idx]!;
+    if (line === name) return true;
+    if (/^file:\/\//i.test(line)) {
+      try {
+        const decoded = decodeURIComponent(line);
+        return decoded.endsWith(`/${name}`) || decoded.endsWith(`\\${name}`);
+      } catch {
+        return line.endsWith(`/${name}`);
+      }
+    }
+    return false;
+  });
+}
+
+/**
+ * Shared selection-aware clipboard paste handler for both composers.
+ * When clipboard items contain files, prevents default browser handling, preserves any non-empty
+ * `text/plain` payload (excluding OS file-manager filename echoes) at `selectionStart..selectionEnd`,
+ * restores caret placement after the inserted text, syncs draft state, and enqueues all pasted files.
+ */
+export function handleComposerPasteEvent(
+  event: ComposerPasteEventLike | ClipboardEvent<HTMLTextAreaElement>,
+  options: ComposerPasteOptions,
+): boolean {
+  const files = extractClipboardFiles(event.clipboardData);
+  if (files.length === 0) return false;
+  event.preventDefault();
+  const plainText = event.clipboardData?.getData?.('text/plain') ?? '';
+  if (plainText.length > 0 && !isClipboardFileNameEcho(plainText, files)) {
+    const target = event.currentTarget ?? options.textarea ?? null;
+    const { nextText, nextCursor } = insertTextAtSelection(
+      options.currentText,
+      plainText,
+      target?.selectionStart,
+      target?.selectionEnd,
+    );
+    options.onTextChange(nextText, nextCursor);
+    if (target) {
+      const restore = () => {
+        try {
+          target.setSelectionRange(nextCursor, nextCursor);
+        } catch {
+          /* ignore */
+        }
+      };
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(restore);
+      } else {
+        restore();
+      }
+    }
+  }
+  options.onFiles(files);
+  return true;
+}

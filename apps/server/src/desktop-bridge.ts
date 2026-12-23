@@ -431,6 +431,22 @@ export class DesktopNativeBridge {
     const version = (json.version ?? {}) as Record<string, unknown>;
     const rd = (json.remoteDesktop ?? {}) as Record<string, unknown>;
     const openuu = (rd.openuu ?? {}) as Record<string, unknown>;
+    const optPct = (v: unknown): number | null => {
+      const n = optNum(v);
+      return n === undefined ? null : Math.max(0, Math.min(100, n));
+    };
+    const optNonNeg = (v: unknown): number | null => {
+      const n = optNum(v);
+      return n === undefined || n < 0 ? null : n;
+    };
+    const memTotal = optNonNeg(mem.totalBytes);
+    const hasMemTotal = memTotal !== null && memTotal > 0;
+    const diskTotal = optNonNeg(disk.totalBytes);
+    const hasDiskTotal = diskTotal !== null && diskTotal > 0;
+    const rawSampledAt = optStr(json.sampledAt)?.trim();
+    const sampledAt =
+      rawSampledAt && Number.isFinite(Date.parse(rawSampledAt)) ? rawSampledAt : new Date().toISOString();
+    const staleAfterMs = optNonNeg(json.staleAfterMs);
     return {
       ok: true,
       source: 'osmat-win-driver',
@@ -449,20 +465,20 @@ export class DesktopNativeBridge {
       cpu: {
         model: optStr(cpu.model) ?? 'Windows Processor',
         logicalCores: Math.max(1, asNum(cpu.logicalCores, 1)),
-        usagePct: Math.max(0, Math.min(100, asNum(cpu.usagePct, 0))),
+        usagePct: optPct(cpu.usagePct),
       },
       memory: {
-        totalBytes: Math.max(0, asNum(mem.totalBytes, 0)),
-        availableBytes: Math.max(0, asNum(mem.availableBytes, 0)),
-        usedBytes: Math.max(0, asNum(mem.usedBytes, 0)),
-        usedPct: Math.max(0, Math.min(100, asNum(mem.usedPct, 0))),
+        totalBytes: hasMemTotal ? memTotal : null,
+        availableBytes: hasMemTotal ? optNonNeg(mem.availableBytes) : null,
+        usedBytes: hasMemTotal ? optNonNeg(mem.usedBytes) : null,
+        usedPct: hasMemTotal ? optPct(mem.usedPct) : null,
       },
       disk: {
         mount: optStr(disk.mount) ?? 'C:\\',
-        totalBytes: Math.max(0, asNum(disk.totalBytes, 0)),
-        freeBytes: Math.max(0, asNum(disk.freeBytes, 0)),
-        usedBytes: Math.max(0, asNum(disk.usedBytes, 0)),
-        usedPct: Math.max(0, Math.min(100, asNum(disk.usedPct, 0))),
+        totalBytes: hasDiskTotal ? diskTotal : null,
+        freeBytes: hasDiskTotal ? optNonNeg(disk.freeBytes) : null,
+        usedBytes: hasDiskTotal ? optNonNeg(disk.usedBytes) : null,
+        usedPct: hasDiskTotal ? optPct(disk.usedPct) : null,
       },
       version: {
         component: 'osmat-desktop',
@@ -481,7 +497,9 @@ export class DesktopNativeBridge {
         sunshineDetected: Boolean(rd.sunshineDetected),
         rdpEnabled: Boolean(rd.rdpEnabled),
       },
-      sampledAt: new Date().toISOString(),
+      sampledAt,
+      ...(typeof json.cached === 'boolean' ? { cached: json.cached } : {}),
+      ...(staleAfterMs !== null && staleAfterMs > 0 ? { staleAfterMs } : {}),
     };
   }
 

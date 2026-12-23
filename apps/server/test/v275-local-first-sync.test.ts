@@ -49,7 +49,7 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
 
   it('serves local session detail via lightweight /api/snapshot without calling slow /api/discover', async () => {
     const runnerId = 'runner_local_fast';
-    const providerSessionId = 'claude_abcd0103-1234-4000-8000-000000000012';
+    const providerSessionId = 'claude_ed367a1c-7ff4-4579-99e2-11cce781c33d';
     let discoverCalls = 0;
     let snapshotCalls = 0;
 
@@ -137,6 +137,58 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
     const c = await client.fetchLiveSnapshot();
     expect(c?.runnerId).toBe(runnerId);
     expect(discoverCalls).toBe(1);
+
+    // Structured cloud error metadata for 401, 403, 429, and 5xx without emitting authoritative cursor: 0
+    for (const [status, error, message, expectedAuth] of [
+      [401, 'unauthorized', 'Session expired', true],
+      [403, 'forbidden', 'Access denied', true],
+      [429, 'rate_limited', 'Too many requests', false],
+      [503, 'gateway_down', 'Upstream unavailable', false],
+    ] as const) {
+      const degraded = await client.enrichRemoteSessionsResponse(status, { ok: false, error, message });
+      expect(degraded.status).toBe(200);
+      expect(degraded.body).toMatchObject({
+        ok: true,
+        local_direct: true,
+        gateway_unavailable: true,
+        gateway_status: status,
+        gateway_error: error,
+        gateway_message: message,
+        gateway_auth_error: expectedAuth,
+        sessions: [{ hub_session_id: 'hub_claude_1', execution_state: 'idle' }],
+      });
+      expect(degraded.body.cursor).toBeUndefined();
+    }
+
+    // 2.10.7 mode='catalog' must NOT be treated as localOnly: cloud 401/429 still emits gateway metadata
+    const catalogDegraded = await client.enrichRemoteSessionsResponse(
+      401,
+      { ok: false, error: 'unauthorized', message: 'Token expired' },
+      'catalog',
+    );
+    expect(catalogDegraded.status).toBe(200);
+    expect(catalogDegraded.body).toMatchObject({
+      ok: true,
+      local_direct: true,
+      gateway_unavailable: true,
+      gateway_status: 401,
+      gateway_error: 'unauthorized',
+      gateway_auth_error: true,
+    });
+    expect(catalogDegraded.body.cursor).toBeUndefined();
+
+    // AGENTHUB_NOT_CONFIGURED and localOnly previews (true / 'live') do not emit gateway_unavailable
+    const unconfigured = await client.enrichRemoteSessionsResponse(503, { ok: false, error: 'AGENTHUB_NOT_CONFIGURED' });
+    expect(unconfigured.status).toBe(200);
+    expect(unconfigured.body.gateway_unavailable).toBeUndefined();
+    expect(unconfigured.body.cursor).toBe(0);
+
+    for (const localMode of [true, 'live'] as const) {
+      const localPreview = await client.enrichRemoteSessionsResponse(404, { ok: false, error: 'local_snapshot_unavailable' }, localMode);
+      expect(localPreview.status).toBe(200);
+      expect(localPreview.body.gateway_unavailable).toBeUndefined();
+      expect(localPreview.body.gateway_status).toBeUndefined();
+    }
   });
 
   it('wires local-first lookup ahead of cloud relay in routes-agenthub-v3.ts for detail & events', () => {
@@ -160,5 +212,104 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
     const evRelayIdx = eventsBlock.indexOf('proxyJson(');
     expect(evLocalIdx).toBeGreaterThan(0);
     expect(evRelayIdx).toBeGreaterThan(evLocalIdx);
+  });
+
+  it('maps host_generation_mismatch to 409 and preserves indeterminate receipts (ok:false) with cache invalidation', async () => {
+    let snapshotCalls = 0;
+    let mode: 'error_mismatch' | 'receipt_mismatch' | 'indeterminate' = 'error_mismatch';
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port: 4200, deviceId: 'runner', hostGeneration: 'gen-1' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+      fetchImpl: async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/') return new Response('', { status: 200, headers: { 'x-agenthub-csrf': '0123456789abcdef0123456789abcdef' } });
+        if (path === '/api/snapshot') {
+          snapshotCalls += 1;
+          return Response.json({ cursor: snapshotCalls, sessions: [{ hub_session_id: 'hub-1', execution_state: 'idle' }] });
+        }
+        if (path === '/api/execute') {
+          if (mode === 'error_mismatch') {
+            return Response.json({ type: 'error', result: { code: 'host_generation_mismatch' } });
+          }
+          if (mode === 'receipt_mismatch') {
+            return Response.json({ result: { status: 'rejected', code: 'host_generation_mismatch', hub_session_id: 'hub-1' } });
+          }
+          return Response.json({
+            result: { client_cmd_id: 'cmd-1', hub_session_id: 'hub-1', status: 'indeterminate', code: 'transport_lost' },
+          });
+        }
+        return Response.json({}, { status: 404 });
+      },
+    });
+
+    const errMismatch = await client.executeCommandDirect('runner', { hub_session_id: 'hub-1', command: { action: 'send' } });
+    expect(errMismatch).toMatchObject({ handled: true, status: 409, body: { ok: false, error: 'host_generation_mismatch' } });
+
+    mode = 'receipt_mismatch';
+    const receiptMismatch = await client.executeCommandDirect('runner', { hub_session_id: 'hub-1', command: { action: 'send' } });
+    expect(receiptMismatch).toMatchObject({ handled: true, status: 409, body: { ok: false, error: 'host_generation_mismatch' } });
+
+    // Prime snapshot cache via enrichRemoteSessionsResponse, then execute indeterminate command.
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ runner_id: 'runner', online: true }], sessions: [] });
+    expect(snapshotCalls).toBe(1);
+
+    mode = 'indeterminate';
+    const indeterminate = await client.executeCommandDirect('runner', { hub_session_id: 'hub-1', command: { action: 'release_control' } });
+    expect(indeterminate).toMatchObject({
+      handled: true,
+      status: 200,
+      body: {
+        ok: false,
+        error: 'indeterminate',
+        indeterminate: true,
+        local_direct: true,
+        commandId: 'cmd-1',
+        runner_id: 'runner',
+        hub_session_id: 'hub-1',
+        receipt: { client_cmd_id: 'cmd-1', status: 'indeterminate', code: 'transport_lost' },
+      },
+    });
+
+    // Snapshot cache must be invalidated by indeterminate receipt.
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ runner_id: 'runner', online: true }], sessions: [] });
+    expect(snapshotCalls).toBe(2);
+  });
+
+  it('bypasses the 2s snapshot cache in fetchLocalSessionDetailFallback during releasing_control polls without calling /api/discover', async () => {
+    let snapshotCalls = 0;
+    let discoverCalls = 0;
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port: 4200, deviceId: 'runner', hostGeneration: 'gen-1' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+      fetchImpl: async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/api/discover') {
+          discoverCalls += 1;
+          return Response.json({ result: { candidates: [] } });
+        }
+        if (path === '/api/snapshot') {
+          snapshotCalls += 1;
+          const state = snapshotCalls === 1 ? 'releasing_control' : 'unknown';
+          return Response.json({
+            cursor: snapshotCalls,
+            sessions: [{ hub_session_id: 'hub-1', provider: 'codex', execution_state: state, control_connected: false }],
+          });
+        }
+        return Response.json({}, { status: 404 });
+      },
+    });
+
+    const first = await client.fetchLocalSessionDetailFallback('runner', 'hub-1');
+    const second = await client.fetchLocalSessionDetailFallback('runner', 'hub-1');
+    expect((first.body.binding as Record<string, unknown>)?.execution_state).toBe('releasing_control');
+    expect((second.body.binding as Record<string, unknown>)?.execution_state).toBe('unknown');
+    expect(snapshotCalls).toBe(2);
+    expect(discoverCalls).toBe(0);
   });
 });

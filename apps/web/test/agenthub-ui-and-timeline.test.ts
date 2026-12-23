@@ -3,9 +3,11 @@
  * Local/Remote Timeline Grouping, Live Progress & Attachment Validation.
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { MAX_REMOTE_ATTACHMENT_BYTES, validateRemoteAttachmentSize } from '../src/components/AgentHubComposer';
 import { AgentHubMainStage, buildTurnRenderBlocks } from '../src/components/AgentHubMainStage';
@@ -13,6 +15,7 @@ import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { AgentHubToolCard, extractToolDiffStats, formatCleanToolHeader } from '../src/components/AgentHubToolCard';
 import { AgentHubTurnDiffRollup } from '../src/components/AgentHubTurnDiffRollup';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
+import { highlightCodeTokens } from '../src/components/MarkdownExtras';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
@@ -33,6 +36,7 @@ import {
   sanitizeSessionTitle,
 } from '../src/lib/agenthubSessionTree';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import { interventionKey, questionAttemptKey } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore, MergedRemoteTranscriptItem } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -87,7 +91,7 @@ function createMinimalStore(overrides: Partial<OsmatProductStore> = {}): OsmatPr
     togglePinSession: async () => {},
     addQuote: () => {},
     branchFromEntry: async () => {},
-    sendPrompt: async () => {},
+    sendPrompt: async () => true,
     setFindInChatOpen: () => {},
     setFindInChatQuery: () => {},
     pushToast: () => {},
@@ -589,5 +593,183 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(validateRemoteAttachmentSize(-1)).toBe('empty');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES)).toBe('ok');
     expect(validateRemoteAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES + 1)).toBe('too_large');
+  });
+
+  it('scopes resolvingIds busy state by composite key across approval and question cards', () => {
+    const questionB = {
+      questionId: 'shared-q',
+      hubSessionId: 'hub-B',
+      hostGeneration: 'g1',
+      turnId: 'tB',
+      prompt: 'Continue?',
+      options: [{ label: 'Yes' }, { label: 'No' }],
+      multiSelect: false,
+    };
+    const baseHub = {
+      configured: true,
+      browserOnline: true,
+      streamState: 'connected',
+      controlPhase: 'controlled',
+      cmdBusy: false,
+      loadingHistory: false,
+      hasPendingOptimisticPrompt: false,
+      activeRunner: { id: 'r1', deviceName: 'demo-pc', online: true },
+      activeItems: [{ id: 'u1', kind: 'user', text: 'check' }],
+      activePlanSteps: [],
+      queue: { items: [], attachments: [], setAttachments: () => {} },
+      activePendingApprovals: [
+        { approvalId: 'shared-app', hubSessionId: 'hub-B', hostGeneration: 'g1', turnId: 'tB', toolName: 'Bash', commandPreview: 'ls' },
+      ],
+      activePendingQuestions: [questionB],
+      resolvingIds: new Set<string>([
+        interventionKey('r1', 'hub-A', 'shared-app'),
+        questionAttemptKey('r1', { ...questionB, hubSessionId: 'hub-A' }),
+      ]),
+      refreshActiveHistory: async () => {},
+      sendOptimisticPrompt: async () => true,
+      sendSessionCommand: async () => true,
+      resolveApproval: async () => 'confirmed',
+      answerQuestion: async () => true,
+      retryOptimisticPrompt: async () => true,
+      dismissOptimisticPrompt: () => {},
+    } as unknown as AgentHubGlobalStore;
+
+    const sessionB: RemoteSessionInfo = {
+      runnerId: 'r1',
+      hubSessionId: 'hub-B',
+      title: 'Session B',
+      agent: 'codex',
+      workspacePath: 'D:/DemoSpace',
+      executionState: 'awaiting_permission',
+      controlConnected: true,
+      hostGeneration: 'g1',
+      online: true,
+    };
+
+    const htmlNotBusy = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, { agentHub: baseHub, session: sessionB, isMobile: false }),
+      ),
+    );
+    expect(htmlNotBusy).toContain('Allow once');
+    expect(htmlNotBusy).not.toMatch(/<button[^>]*disabled=""[^>]*>[^<]*Allow once/);
+    expect(htmlNotBusy).toContain('aria-busy="false"');
+
+    const htmlBusySelf = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub: {
+            ...baseHub,
+            resolvingIds: new Set<string>([
+              interventionKey('r1', 'hub-B', 'shared-app'),
+              questionAttemptKey('r1', questionB),
+            ]),
+          } as unknown as AgentHubGlobalStore,
+          session: sessionB,
+          isMobile: false,
+        }),
+      ),
+    );
+    expect(htmlBusySelf).toMatch(/<button[^>]*disabled=""[^>]*>(?:<[^>]+>)*Allow once/);
+    expect(htmlBusySelf).toContain('aria-busy="true"');
+  });
+
+  it('highlights JSON keys vs string values, TypeScript strings, comments, and enforces 24k cap', () => {
+    const jsonCode = '{\n  "key": "value",\n  "escaped \\"quote\\" key" \t\r\n : "other:val"\n}';
+    const jsonHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens(jsonCode, 'json')));
+    expect(jsonHtml).toContain('<span class="md-tok-attr">&quot;key&quot;</span>');
+    expect(jsonHtml).toContain('<span class="md-tok-string">&quot;value&quot;</span>');
+    expect(jsonHtml).toContain('<span class="md-tok-attr">&quot;escaped \\&quot;quote\\&quot; key&quot;</span>');
+    expect(jsonHtml).toContain('<span class="md-tok-string">&quot;other:val&quot;</span>');
+
+    const tsCode = 'const obj = { "notAttr": "val" }; // note';
+    const tsHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens(tsCode, 'ts')));
+    expect(tsHtml).toContain('<span class="md-tok-string">&quot;notAttr&quot;</span>');
+    expect(tsHtml).not.toContain('md-tok-attr');
+    expect(tsHtml).toContain('<span class="md-tok-comment">// note</span>');
+
+    // Repeated calls across language variants reuse cached regexes with clean lastIndex reset
+    const pyHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens('# py comment\nreturn 1', 'py')));
+    expect(pyHtml).toContain('<span class="md-tok-comment"># py comment</span>');
+    const sqlHtml = renderToStaticMarkup(createElement('code', null, highlightCodeTokens('-- sql comment\nSELECT 1', 'sql')));
+    expect(sqlHtml).toContain('<span class="md-tok-comment">-- sql comment</span>');
+    expect(sqlHtml).toContain('<span class="md-tok-keyword">SELECT</span>');
+
+    expect(highlightCodeTokens('a'.repeat(24_001), 'ts')).toBeNull();
+  });
+
+  it('contains vertical and horizontal overscroll on all six inner chat scroll containers', () => {
+    const stylesDir = resolve(__dirname, '../src/styles');
+    const markdownCss = readFileSync(resolve(stylesDir, 'markdown.css'), 'utf8');
+    const hubCss = readFileSync(resolve(stylesDir, 'agenthub-hub.css'), 'utf8');
+    const composerCss = readFileSync(resolve(stylesDir, 'remote-timeline-composer.css'), 'utf8');
+
+    const extractBlock = (css: string, selector: string): string => {
+      const idx = css.indexOf(`${selector} {`);
+      expect(idx, `missing selector block: ${selector}`).toBeGreaterThanOrEqual(0);
+      return css.slice(idx, css.indexOf('}', idx) + 1);
+    };
+
+    const codePreBlock = extractBlock(markdownCss, '.md-code-card pre');
+    expect(codePreBlock).toContain('overscroll-behavior: contain;');
+    expect(codePreBlock).not.toContain('overscroll-behavior-x: contain;');
+    expect(codePreBlock).toContain('touch-action: pan-x pan-y;');
+
+    const tableBlock = extractBlock(markdownCss, '.remote-md-table-wrapper');
+    expect(tableBlock).toContain('overscroll-behavior: contain;');
+    expect(tableBlock).not.toContain('overscroll-behavior-x: contain;');
+    expect(tableBlock).toContain('touch-action: pan-x pan-y;');
+    expect(markdownCss).toContain('max-block-size: min(460px, 75vh);');
+    expect(markdownCss).toContain('.remote-md-table thead {\n  position: sticky;');
+
+    const tabpanelBlock = extractBlock(hubCss, '.ah-activity-panels > [role="tabpanel"]');
+    expect(tabpanelBlock).toContain('overscroll-behavior: contain;');
+    expect(tabpanelBlock).toContain('scrollbar-gutter: stable;');
+
+    const toolPreBlock = extractBlock(hubCss, '.ah-code-pre,\n.ah-output-pre');
+    expect(toolPreBlock).toContain('overscroll-behavior: contain;');
+    expect(toolPreBlock).toContain('scrollbar-gutter: stable;');
+
+    const approvalBlock = extractBlock(composerCss, '.approval-details');
+    expect(approvalBlock).toContain('overscroll-behavior: contain;');
+    expect(approvalBlock).toContain('scrollbar-gutter: stable;');
+  });
+
+  it('renders retry menu with stable retryPayload + onRetryPrompt and native_writer_busy recoveryAction', () => {
+    const assistantHtml = renderToStaticMarkup(
+      createElement(AgentHubMessageCard, {
+        item: { id: 'a-retry', kind: 'assistant', text: '分析完成。' },
+        agent: 'codex',
+        runnerLabel: 'demo-pc',
+        showFooterActions: true,
+        isStreaming: false,
+        isEn: false,
+        retryPayload: { prompt: '重新分析这段日志' },
+        onRetryPrompt: vi.fn(),
+      }),
+    );
+    expect(assistantHtml).toContain('msg-more-wrap');
+    expect(assistantHtml).toContain('更多消息操作');
+
+    const busyUserHtml = renderToStaticMarkup(
+      createElement(AgentHubMessageCard, {
+        item: { id: 'u-busy', kind: 'user', text: '继续执行测试' },
+        agent: 'codex',
+        runnerLabel: 'demo-pc',
+        optimisticStatus: 'failed',
+        optimisticId: 'opt-1',
+        recoveryStatus: '请先释放桌面端控制权。',
+        recoveryAction: { label: '去远控释放', run: vi.fn() },
+        onRetryOptimistic: vi.fn(),
+        onDismissOptimistic: vi.fn(),
+        retryDisabled: true,
+      }),
+    );
+    expect(busyUserHtml).toContain('请先释放桌面端控制权。');
+    expect(busyUserHtml).toContain('去远控释放');
   });
 });

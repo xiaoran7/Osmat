@@ -8,10 +8,13 @@ import type {
   SkillsRegistryPort,
   TodoChecklistItem,
   WireConversationMessage,
+  WireTokenUsage,
   WireToolCall,
   WireToolSchema,
   WorkspaceOperations,
 } from '@osmat/protocol';
+import { accumulateUsage } from './agent-context.js';
+import type { PrefetchedSubagentMap } from './agent-loop-subagents.js';
 import {
   evaluateToolApprovalRequirement,
   resolveEffectiveLeafId,
@@ -21,6 +24,7 @@ import { buildHarnessToolSchemas, dispatchWorkspaceOrCodemodeTool, stableJson } 
 import { verifyClaimReceipt } from './omo-guards.js';
 import { buildPiSystemDelta, projectSessionBranch, sessionBranch } from './pi-sovereign.js';
 import { buildToolSearchSchema } from './production-tool-schemas.js';
+import { rankDeferredTools } from './tool-search.js';
 
 /**
  * Osmat Agent Loop Turn Helpers (`agent-loop-turn-helpers.ts`).
@@ -48,18 +52,58 @@ export interface PrefetchedToolEntry {
 
 export type PrefetchedToolMap = Map<number, PrefetchedToolEntry>;
 
-export function planConcurrentReadonlyPrefetch(params: {
+export interface PrefetchGuardParams {
   callIdx: number;
   toolCalls: readonly WireToolCall[];
-  prefetchedByIndex: PrefetchedToolMap;
-  hasCatchAllExtraExecutor: boolean;
-  extraToolNames: ReadonlySet<string>;
   toolSchemaMap: ReadonlyMap<string, WireToolSchema>;
   lastCallName: string;
   lastCallSig: string | null;
   lastCallInput: unknown;
   consecutiveRepeats: number;
   decision: HarnessDecision;
+  permissionPolicy: PermissionPolicy;
+  sessionAllowedTools: Set<string>;
+}
+
+// Simulate the serial guards without advancing the actual repeat counter.
+export function readonlySegmentEnd(
+  params: PrefetchGuardParams,
+  eligible: (call: WireToolCall) => boolean,
+  limit = params.toolCalls.length,
+): number {
+  const { callIdx, toolCalls, toolSchemaMap, permissionPolicy, sessionAllowedTools } = params;
+  if (callIdx + 1 >= toolCalls.length || !eligible(toolCalls[callIdx]!)) return callIdx;
+  let simLastName = params.lastCallName;
+  let simLastSig = params.lastCallSig ?? (simLastName ? `${simLastName}:${stableJson(params.lastCallInput)}` : null);
+  let simRepeats = params.consecutiveRepeats;
+  let segEnd = callIdx;
+  while (segEnd < Math.min(limit, toolCalls.length)) {
+    const cand = toolCalls[segEnd]!;
+    if (
+      cand.parseError ||
+      !toolSchemaMap.has(cand.name) ||
+      !eligible(cand) ||
+      validateToolCallArguments(cand, toolSchemaMap.get(cand.name)) ||
+      evaluateToolApprovalRequirement({ call: cand, policy: permissionPolicy, sessionAllowedTools })
+    ) {
+      break;
+    }
+    const candSig = `${cand.name}:${stableJson(cand.input)}`;
+    const nextRep = cand.name === simLastName && candSig === simLastSig ? simRepeats + 1 : 1;
+    if (nextRep >= resolveRepeatCallBlockThreshold(cand) && params.decision.enabledGuards.includes('repeat-call-circuit-breaker')) break;
+    simLastName = cand.name;
+    simLastSig = candSig;
+    simRepeats = nextRep;
+    segEnd += 1;
+  }
+
+  return segEnd;
+}
+
+export function planConcurrentReadonlyPrefetch(params: PrefetchGuardParams & {
+  prefetchedByIndex: PrefetchedToolMap;
+  hasCatchAllExtraExecutor: boolean;
+  extraToolNames: ReadonlySet<string>;
   workspace: WorkspaceOperations;
   codemodeRunner: LiveAgentLoopOptions['codemodeRunner'];
   readTokensByPath: Map<string, string>;
@@ -71,47 +115,13 @@ export function planConcurrentReadonlyPrefetch(params: {
   skillsRegistry: SkillsRegistryPort;
   signal?: AbortSignal;
 }): void {
-  const { callIdx, toolCalls, prefetchedByIndex, hasCatchAllExtraExecutor, extraToolNames, toolSchemaMap } = params;
-  const call = toolCalls[callIdx];
-  if (
-    !call ||
-    prefetchedByIndex.has(callIdx) ||
-    hasCatchAllExtraExecutor ||
-    extraToolNames.has(call.name) ||
-    !toolSchemaMap.has(call.name) ||
-    call.parseError ||
-    !CONCURRENT_READONLY_TOOLS.has(call.name) ||
-    validateToolCallArguments(call, toolSchemaMap.get(call.name))
-  ) {
-    return;
-  }
-
-  let simLastName = params.lastCallName;
-  let simLastSig = params.lastCallSig ?? (simLastName ? `${simLastName}:${stableJson(params.lastCallInput)}` : null);
-  let simRepeats = params.consecutiveRepeats;
-  let segEnd = callIdx;
-  while (segEnd < toolCalls.length) {
-    const cand = toolCalls[segEnd]!;
-    if (
-      cand.parseError ||
-      extraToolNames.has(cand.name) ||
-      !toolSchemaMap.has(cand.name) ||
-      !CONCURRENT_READONLY_TOOLS.has(cand.name) ||
-      validateToolCallArguments(cand, toolSchemaMap.get(cand.name))
-    ) {
-      break;
-    }
-    const candSig = `${cand.name}:${stableJson(cand.input)}`;
-    const nextRep = cand.name === simLastName && candSig === simLastSig ? simRepeats + 1 : 1;
-    if (nextRep >= 3 && params.decision.enabledGuards.includes('repeat-call-circuit-breaker')) break;
-    simLastName = cand.name;
-    simLastSig = candSig;
-    simRepeats = nextRep;
-    segEnd += 1;
-  }
+  const { callIdx, toolCalls, prefetchedByIndex, hasCatchAllExtraExecutor, extraToolNames } = params;
+  if (prefetchedByIndex.has(callIdx) || hasCatchAllExtraExecutor) return;
+  const segEnd = readonlySegmentEnd(params,
+    call => !extraToolNames.has(call.name) && CONCURRENT_READONLY_TOOLS.has(call.name));
 
   if (segEnd - callIdx >= 2) {
-    for (let k = callIdx; k < segEnd; k += 1) {
+    for (let k = callIdx; k < segEnd && !params.signal?.aborted; k += 1) {
       const batchCall = toolCalls[k]!;
       const stagedReadTokens = new Map<string, string>();
       const stagedLastKnown = new Map<string, string>();
@@ -138,6 +148,96 @@ export function planConcurrentReadonlyPrefetch(params: {
         ),
       });
     }
+  }
+}
+
+export const DEFAULT_PREFETCH_DRAIN_TIMEOUT_MS = 250;
+
+/**
+ * Bounded isomorphic drain for unconsumed prefetched read-only tools and subagents.
+ * Awaits unsettled promises up to `timeoutMs`, reconciles token usage and modified paths
+ * from settled unconsumed subagents without double-counting, and clears timers cleanly.
+ */
+export async function drainPrefetchedBatch(params: {
+  prefetchedByIndex: PrefetchedToolMap;
+  prefetchedSubagents: PrefetchedSubagentMap;
+  consumedToolIndices: ReadonlySet<number>;
+  consumedSubagentIndices: ReadonlySet<number>;
+  totalUsage: WireTokenUsage;
+  recordModified: (path: string) => void;
+  timeoutMs?: number;
+}): Promise<void> {
+  const {
+    prefetchedByIndex,
+    prefetchedSubagents,
+    consumedToolIndices,
+    consumedSubagentIndices,
+    totalUsage,
+    recordModified,
+    timeoutMs = DEFAULT_PREFETCH_DRAIN_TIMEOUT_MS,
+  } = params;
+
+  let drained = false;
+  const pending: Array<Promise<void>> = [];
+
+  for (const [idx, entry] of prefetchedByIndex) {
+    if (consumedToolIndices.has(idx)) continue;
+    pending.push(entry.promise.then(() => undefined, () => undefined));
+  }
+
+  for (const [idx, entry] of prefetchedSubagents) {
+    if (consumedSubagentIndices.has(idx)) continue;
+    pending.push(
+      entry.promise.then(
+        (outcome) => {
+          if (drained || !outcome.subResult) return;
+          accumulateUsage(totalUsage, outcome.subResult.totalUsage);
+          for (const p of outcome.subResult.workspaceFilesModified) recordModified(p);
+        },
+        () => undefined,
+      ),
+    );
+  }
+
+  if (pending.length === 0) return;
+
+  const boundedMs = Math.max(0, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, boundedMs);
+        if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    drained = true;
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function skipRemainingBatchToolCalls(params: {
+  toolCalls: readonly WireToolCall[];
+  fromIndex: number;
+  reason: string;
+  isError: boolean;
+  prefetchedByIndex: PrefetchedToolMap;
+  prefetchedSubagents: PrefetchedSubagentMap;
+  emitToolExchange: (call: WireToolCall, status: 'blocked', content: string, isError: boolean) => void;
+  emitToolEnd: (call: WireToolCall, status: 'blocked', isError: boolean, content: string, startedMs: number) => void;
+}): void {
+  const { toolCalls, fromIndex, reason, isError, prefetchedByIndex, prefetchedSubagents, emitToolExchange, emitToolEnd } = params;
+  const baseReason = reason.replace(/\]$/, '');
+  for (let remIdx = fromIndex + 1; remIdx < toolCalls.length; remIdx += 1) {
+    const skipped = toolCalls[remIdx]!;
+    const prefetchedStartMs = prefetchedByIndex.get(remIdx)?.startedMs ?? prefetchedSubagents.get(remIdx)?.startedMs;
+    const suffix = prefetchedStartMs !== undefined ? 'prefetched branch cancelled in-flight' : 'never started';
+    const detail = `${baseReason} (${suffix})]`;
+    emitToolExchange(skipped, 'blocked', detail, isError);
+    emitToolEnd(skipped, 'blocked', isError, detail, prefetchedStartMs ?? Date.now());
   }
 }
 
@@ -202,7 +302,7 @@ export function evaluatePostTurnCompletionGuards(params: {
 }
 
 export function initializeLoopToolSurface(params: {
-  options: LiveAgentLoopOptions;
+  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
@@ -213,6 +313,7 @@ export function initializeLoopToolSurface(params: {
   deferredToolPool: WireToolSchema[];
   toolSchemaMap: Map<string, WireToolSchema>;
   extraToolNames: Set<string>;
+  extraToolAliases: Map<string, string>;
   hasCatchAllExtraExecutor: boolean;
 } {
   const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
@@ -229,13 +330,32 @@ export function initializeLoopToolSurface(params: {
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => !baseTools.some((bt) => bt.name === s.name),
   );
-  const builtInNames = new Set([...baseTools, ...deferredToolPool].map(tool => tool.name));
-  const extraFiltered = options.extraTools?.length && !readonlySubagent
-    ? options.extraTools.filter(tool => !builtInNames.has(tool.name))
-    : [];
+  const builtInNames = new Set([...baseTools, ...deferredToolPool].map((tool) => tool.name));
+  builtInNames.add('tool_search');
+  const usedNames = new Set<string>(builtInNames);
+  const extraResolved: WireToolSchema[] = [];
+  const extraToolAliases = new Map<string, string>();
+  if (options.extraTools?.length && !readonlySubagent) {
+    for (const tool of options.extraTools) {
+      if (!usedNames.has(tool.name)) {
+        usedNames.add(tool.name);
+        extraResolved.push(tool);
+        continue;
+      }
+      let exposedName = `extra__${tool.name}`;
+      let suffix = 2;
+      while (usedNames.has(exposedName)) {
+        exposedName = `extra__${tool.name}__${suffix}`;
+        suffix += 1;
+      }
+      usedNames.add(exposedName);
+      extraToolAliases.set(exposedName, tool.name);
+      extraResolved.push({ ...tool, name: exposedName });
+    }
+  }
   const activeTools: WireToolSchema[] = [...baseTools];
-  if (tiered && decision.resolvedMode === 'pi-sovereign') deferredToolPool.push(...extraFiltered);
-  else activeTools.push(...extraFiltered);
+  if (tiered && decision.resolvedMode === 'pi-sovereign') deferredToolPool.push(...extraResolved);
+  else activeTools.push(...extraResolved);
   if (deferredToolPool.length > 0 && !activeTools.some((t) => t.name === 'tool_search')) {
     activeTools.push(buildToolSearchSchema());
   }
@@ -263,9 +383,9 @@ export function initializeLoopToolSurface(params: {
       } catch { /* A truncated result cannot establish which tools were found. */ }
     }
   }
-  const extraToolNames = new Set(extraFiltered.map(t => t.name));
+  const extraToolNames = new Set(extraResolved.map(t => t.name));
   const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !readonlySubagent);
-  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, hasCatchAllExtraExecutor };
+  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, extraToolAliases, hasCatchAllExtraExecutor };
 }
 
 export function executeProgressiveToolSearch(params: {
@@ -275,15 +395,12 @@ export function executeProgressiveToolSearch(params: {
   toolSchemaMap: Map<string, WireToolSchema>;
   nextSections: Record<string, string>;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+  limit?: number;
 }): string {
   const { call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry } = params;
   const q = String(call.input.query ?? '').trim().toLowerCase();
   const prevNames = activeTools.map((t) => t.name);
-  const matched = deferredToolPool.filter(
-    (s) =>
-      !toolSchemaMap.has(s.name) &&
-      (!q || q === '*' || q === 'all' || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)),
-  );
+  const matched = rankDeferredTools(deferredToolPool, toolSchemaMap, q, params.limit);
   for (const schema of matched) {
     activeTools.push(schema);
     toolSchemaMap.set(schema.name, schema);
@@ -372,14 +489,67 @@ export async function enforcePreToolApprovalGate(params: {
   return 'proceed';
 }
 
+export const DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3;
+export const READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD = 9;
+
+export function resolveRepeatCallBlockThreshold(call: {
+  name: string;
+  input: Record<string, unknown>;
+}): number {
+  if (call.name === 'pc_control' && String(call.input.action ?? '').trim() === 'read_session') {
+    return READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD;
+  }
+  return DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD;
+}
+
+export function evaluateRepeatCallStep(params: {
+  call: { name: string; input: Record<string, unknown> };
+  lastCallName: string;
+  lastCallInput: unknown;
+  lastCallSig: string | null;
+  consecutiveRepeats: number;
+  enabledGuards: readonly string[];
+}): {
+  lastCallSig: string | null;
+  currentSig: string | null;
+  candidateRepeats: number;
+  blocked: boolean;
+  blockedMessage?: string;
+} {
+  const { call, lastCallName, lastCallInput, consecutiveRepeats, enabledGuards } = params;
+  let lastCallSig = params.lastCallSig;
+  let currentSig: string | null = null;
+  let isSameAsLast = false;
+  if (call.name === lastCallName) {
+    if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
+    currentSig = `${call.name}:${stableJson(call.input)}`;
+    isSameAsLast = currentSig === lastCallSig;
+  }
+  const candidateRepeats = isSameAsLast ? consecutiveRepeats + 1 : 1;
+  const blockThreshold = resolveRepeatCallBlockThreshold(call);
+  const blocked = candidateRepeats >= blockThreshold && enabledGuards.includes('repeat-call-circuit-breaker');
+  return {
+    lastCallSig,
+    currentSig,
+    candidateRepeats,
+    blocked,
+    ...(blocked
+      ? {
+          blockedMessage: `[GUARD:repeat-call-circuit-breaker] Tool "${call.name}" repeated ${blockThreshold} consecutive times with identical arguments; execution blocked to break loop.`,
+        }
+      : {}),
+  };
+}
+
 export async function executeExtraToolSafely(params: {
   call: WireToolCall;
   executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']>;
+  signal?: AbortSignal;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'failed', isError: boolean, content: string) => void;
 }): Promise<boolean> {
   try {
-    const extraRes = await params.executor(params.call);
+    const extraRes = await params.executor(params.call, params.signal ? { signal: params.signal } : undefined);
     if (extraRes !== null) {
       const st: 'completed' | 'failed' = extraRes.ok ? 'completed' : 'failed';
       params.emitToolExchange(params.call, st, extraRes.content, extraRes.isError ?? !extraRes.ok);
@@ -403,9 +573,6 @@ export async function handlePostToolApprovalPause(params: {
   call: WireToolCall;
   turn: number;
   sessionId: string;
-  turnsExecuted: number;
-  resolvedModel: string;
-  totalUsage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
   options: LiveAgentLoopOptions;
   signal?: AbortSignal;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
@@ -427,10 +594,7 @@ export async function handlePostToolApprovalPause(params: {
       code: pauseForApproval.code, reason: pauseForApproval.reason, risk: 'critical',
     });
     if (signal?.aborted) return 'aborted';
-    if (!decisionRes.approved) {
-      options.onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted: params.turnsExecuted, resolvedModel: params.resolvedModel, usage: params.totalUsage });
-      return 'paused';
-    }
+    if (!decisionRes.approved) return 'paused';
     params.deferredPostToolNotes.push(`[APPROVAL_GRANTED] Owner confirmed "${pauseForApproval.code}". Continue safely.`);
     return 'resumed';
   }
@@ -438,6 +602,5 @@ export async function handlePostToolApprovalPause(params: {
     type: 'approval_needed', sessionId, turn, toolCallId: call.id, toolName: call.name,
     code: pauseForApproval.code, reason: pauseForApproval.reason,
   });
-  options.onLoopEvent?.({ type: 'run_done', sessionId, turnsExecuted: params.turnsExecuted, resolvedModel: params.resolvedModel, usage: params.totalUsage });
   return 'paused';
 }

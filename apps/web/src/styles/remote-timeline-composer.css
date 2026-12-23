@@ -141,6 +141,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   min-width: 0;
   max-height: min(22dvh, 220px);
   overflow: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   overflow-wrap: anywhere;
   font-size: 14px;

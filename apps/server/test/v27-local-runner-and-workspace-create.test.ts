@@ -250,6 +250,16 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
         }));
         return;
       }
+      if (req.method === 'POST' && urlObj.pathname === '/api/authorize-workspace') {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const { workspace } = JSON.parse(Buffer.concat(chunks).toString());
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify(req.headers['x-agenthub-csrf'] === localCsrf && workspace.endsWith('new-folder')
+          ? { type: 'workspace', result: workspace }
+          : { type: 'error', result: { code: 'workspace_limit_exceeded' } }));
+        return;
+      }
       if (req.method === 'POST' && urlObj.pathname === '/api/execute') {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -357,6 +367,33 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(executedLocally[0]?.csrf).toBe(localCsrf);
     expect(executedLocally[0]?.origin).toBe(`http://127.0.0.1:${runnerPort}`);
     expect((executedLocally[0]?.body.command as { model?: string })?.model).toBe('gpt-5.4');
+
+    const post = (path: string, body: object) => fetch(url + path, {
+      method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body),
+    });
+    const peers = await (await fetch(url + '/v1/cross-device/peers')).json();
+    const ws = peers.pcs.find((pc: { id: string }) => pc.id === localDeviceId).workspaces[0];
+    expect(ws).toMatch(/^ws-ws-[0-9a-f]{16}$/);
+    const input = { action: 'dispatch_session', runnerId: localDeviceId, workspacePath: defaultWs, prompt: 'test' };
+    const result = await post('/v1/cross-device/invoke', { tool: 'pc_control', input });
+    expect(await result.json()).toMatchObject({ ok: true, data: { workspaceId: ws, local: true } });
+    expect(executedLocally).toHaveLength(2);
+    expect(executedLocally[1]?.body.command).toMatchObject({ workspace_path: ws });
+
+    const fs = '/v3/remote/runners/' + localDeviceId + '/fs/';
+    const list = await fetch(url + fs + 'dirs?path=' + encodeURIComponent(root));
+    expect(await list.json()).toMatchObject({ local_direct: true, entries: [{ name: 'ws' }] });
+    const folder = { path: defaultWs, name: 'new-folder' };
+    expect((await post(fs + 'mkdir', { ...folder, name: '..' })).status).toBe(400);
+    expect((await post(fs + 'mkdir', { ...folder, name: 'NUL.txt' })).status).toBe(400);
+    expect((await post(fs + 'mkdir', { ...folder, path: dataDir })).status).toBe(403);
+    expect((await post(fs + 'mkdir', folder)).status).toBe(200);
+    expect((await post(fs + 'mkdir', folder)).status).toBe(409);
+    const path = join(defaultWs, folder.name);
+    const selected = await post(fs + 'select', { path });
+    expect(await selected.json()).toMatchObject({ workspace_id: expect.stringMatching(/^ws-new-folder-[0-9a-f]{16}$/) });
+    expect((await post(fs + 'select', { path: root })).status).toBe(400);
+    expect(srv.workspaceBrowser.resolveRegisteredWorkspacePath(root)).toBeNull();
   });
 
   it('discovers an archived mirror and reads only the active branch through the installed ACP bridge', async () => {
@@ -397,7 +434,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       { role: 'user', text: 'report status' }, { role: 'assistant', text: 'verified' },
     ]);
     expect(output).not.toContain('private thought');
-    expect(frames.some(f => f.params?.update?.content?.text?.includes('已保存上下文检查点'))).toBe(true);
+    expect(frames.some(f => f.params?.update?.content?.text?.includes('已跳过上下文压缩'))).toBe(true);
     expect(frames.at(-1)?.result?.stopReason).toBe('end_turn');
   });
 
@@ -417,7 +454,10 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     const requests = [
       { method: 'session/new', params: { _meta: { model: 'initial' } } },
       ...['none', 'xhigh', undefined].map(effort => ({
-        method: 'session/prompt', params: { sessionId: 'test', prompt: [{ type: 'text', text: 'Check' }], _meta: { model: 'chosen', effort } },
+        method: 'session/prompt', params: {
+          sessionId: 'test', prompt: [{ type: 'text', text: 'Check' }], _meta: { model: 'chosen', effort },
+          collabMode: 'scoped_shared', writeScope: { allowGlobs: ['src/**'] },
+        },
       })),
     ];
     await new Promise<void>((resolve, reject) => {
@@ -428,7 +468,9 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     });
     expect(received).toHaveLength(4);
     expect(received[0]?.modelId).toBe('initial');
-    expect(received[1]).toMatchObject({ modelId: 'chosen', effort: 'none' });
+    expect(received[1]).toMatchObject({
+      modelId: 'chosen', effort: 'none', collabMode: 'scoped_shared', writeScope: { allowGlobs: ['src/**'] },
+    });
     expect(received[2]).toMatchObject({ modelId: 'chosen', effort: 'xhigh' });
     expect(received[3]).not.toHaveProperty('effort');
   });
@@ -499,7 +541,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     const localCsrf = 'abcdef0123456789abcdef0123456789';
     const localDeviceId = 'dev_local_pc_ws_001';
     const liveHostGen = 'gen-ws-preserve-1';
-    const validWsId = 'ws-Demospace-00c635a8e14d1949';
+    const validWsId = 'ws-Demospace-0123456789abcdef';
     let cloudCommands = 0;
     writeFileSync(join(runnerDir, 'local-web.token'), `${localToken}\n`, 'utf8');
     writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: localDeviceId }), 'utf8');

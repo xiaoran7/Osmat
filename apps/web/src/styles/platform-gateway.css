@@ -176,6 +176,10 @@
   background: var(--remote-surface);
 }
 
+.osmat-auth-input[aria-invalid="true"] {
+  border-color: rgba(220, 38, 38, 0.72);
+}
+
 .osmat-auth-pw-wrap {
   position: relative;
   display: flex;

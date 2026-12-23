@@ -16,57 +16,29 @@ import {
   isFileStrictlyNewer,
   liveCodexEndpoint,
   migrateLegacyRunnerConfig,
+  readRunnerGatewayHint,
   resolveDefaultOsmatHomeDir,
   syncRunnerGatewayHint,
   type LegacyRunnerMigrationResult,
 } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
+import {
+  buildHostSupervisedStartBlockedResult,
+  formatRunnerPortConflictMessage,
+  isRunnerSupervisedByHost,
+  probeLocalRunnerStatus,
+  resolveHostSupervisedWaitMs,
+  resolveRunnerSupervisor,
+  waitForHostSupervisedRunner,
+  type DesktopRunnerState,
+  type DesktopRunnerStatus,
+  type LocalStatusProbe,
+  type RunnerActionResult,
+  type RunnerBindOutcome,
+} from './runner-status-probe.js';
 
-export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
-
-interface RunnerActionResult {
-  ok: boolean;
-  statusCode: number;
-  status: DesktopRunnerStatus;
-  error?: string;
-  message?: string;
-}
-
-interface RunnerBindOutcome {
-  ok: boolean;
-  alreadyBound?: boolean;
-  deviceId?: string | null;
-  boundGateway?: string | null;
-  status: DesktopRunnerStatus;
-  error?: string;
-  message?: string;
-}
-
-export interface DesktopRunnerStatus {
-  state: DesktopRunnerState;
-  running: boolean;
-  managedByOsmat: boolean;
-  supervisedBy: 'tauri-host' | 'osmat-server';
-  binaryFound: boolean;
-  binaryName: string | null;
-  binaryPath: string | null;
-  port: number;
-  consoleUrl: string;
-  deviceId: string | null;
-  deviceName: string | null;
-  boundGateway: string | null;
-  remoteConnected?: boolean | null;
-  remoteTransport?: string | null;
-  remoteEndpoint?: string | null;
-  hostGeneration?: string | null;
-  configDir: string;
-  configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
-  unifiedHomeActive: boolean;
-  legacyMigrationAvailable: boolean;
-  pid: number | null;
-  lastError: string | null;
-}
+export type { DesktopRunnerState, DesktopRunnerStatus };
 
 export interface AgentHubRunnerSidecarOptions {
   runnerBinPath?: string;
@@ -75,6 +47,7 @@ export interface AgentHubRunnerSidecarOptions {
   osmatRunnerDir?: string;
   agentHubHomeDir?: string;
   startupTimeoutMs?: number;
+  hostSupervisedWaitMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -86,14 +59,6 @@ interface PublicRunnerMeta {
   configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
   unifiedHomeActive: boolean;
   legacyMigrationAvailable: boolean;
-}
-
-interface LocalStatusProbe {
-  reachable: boolean;
-  remoteConnected: boolean | null;
-  remoteTransport: string | null;
-  remoteEndpoint: string | null;
-  hostGeneration: string | null;
 }
 
 function safeReadJson(filePath: string): Record<string, unknown> | null {
@@ -125,9 +90,11 @@ export class AgentHubRunnerSidecarManager {
   private readonly osmatRunnerDir: string;
   private readonly agentHubHomeDir: string;
   private readonly startupTimeoutMs: number;
+  private readonly hostSupervisedWaitMs: number;
   private readonly fetchImpl: typeof fetch;
   private managedChild: ChildProcess | null = null;
   private lastError: string | null = null;
+  private portOccupiedByOther = false;
   private cachedBinPath: { at: number; value: string | null } | null = null;
   private cachedStatus: { at: number; value: DesktopRunnerStatus } | null = null;
   private statusInFlight: Promise<DesktopRunnerStatus> | null = null;
@@ -147,6 +114,7 @@ export class AgentHubRunnerSidecarManager {
         : join(resolveDefaultOsmatHomeDir(), 'runner');
     this.agentHubHomeDir = options.agentHubHomeDir?.trim() || join(homedir(), '.agenthub');
     this.startupTimeoutMs = Math.max(150, options.startupTimeoutMs ?? 6_000);
+    this.hostSupervisedWaitMs = resolveHostSupervisedWaitMs(options.hostSupervisedWaitMs);
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -296,23 +264,25 @@ export class AgentHubRunnerSidecarManager {
     return migrateLegacyRunnerConfig(osmatHomeDir, this.agentHubHomeDir);
   }
 
-  public syncGatewayHint(gatewayUrl: string): void {
+  public syncGatewayHint(gatewayUrl: string, authFingerprint?: string): void {
     const clean = gatewayUrl.trim();
     if (!clean) return;
-    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean);
+    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean, authFingerprint);
     this.cachedStatus = null;
   }
 
-  /** Checks strictly persisted binding.json + identity.json (by mtime; never gateway-sync.json hints). */
-  public hasConfirmedBindingFor(gatewayUrl: string) {
+  /** Checks strictly persisted binding.json + identity.json (by mtime; optional authFingerprint via gateway-sync.json). */
+  public hasConfirmedBindingFor(gatewayUrl: string, expectedAuthFingerprint?: string) {
     const target = gatewayUrl.trim().replace(/\/+$/, '').toLowerCase();
     if (!target) return { bound: false, deviceId: null, boundGateway: null, routes: [] };
     const identity = this.readFreshestRunnerJson('identity.json');
     const binding = this.readFreshestRunnerJson('binding.json');
     const deviceId = typeof identity?.device_id === 'string' && identity.device_id.trim() ? identity.device_id.trim() : null;
     const boundGateway = this.extractBoundGatewayFromBinding(binding);
+    const expectedFp = expectedAuthFingerprint?.trim() ?? '';
+    const fpMatched = !expectedFp || (readRunnerGatewayHint(dirname(this.osmatRunnerDir))?.authFingerprint ?? '') === expectedFp;
     const matched = Boolean(
-      deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
+      fpMatched && deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
       (!binding?.device_id || binding.device_id === deviceId),
     );
     const routes = matched && binding?.registered === true && binding.device_id === deviceId ? [
@@ -323,56 +293,12 @@ export class AgentHubRunnerSidecarManager {
   }
 
   private async probeLocalStatusDetailed(timeoutMs = 4_000): Promise<LocalStatusProbe> {
-    const empty: LocalStatusProbe = {
-      reachable: false,
-      remoteConnected: null,
-      remoteTransport: null,
-      remoteEndpoint: null,
-      hostGeneration: null,
-    };
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
-    try {
-      const tokens = this.readCandidateRunnerTexts('local-web.token');
-      const attempts = tokens.length > 0 ? tokens : [null];
-      let res: Response | null = null;
-      for (let i = 0; i < attempts.length; i += 1) {
-        const tok = attempts[i];
-        const headers: Record<string, string> = { Accept: 'application/json' };
-        if (tok) headers.Authorization = `Bearer ${tok}`;
-        res = await this.fetchImpl(`http://127.0.0.1:${this.port}/api/status`, {
-          method: 'GET',
-          headers,
-          redirect: 'manual',
-          signal: ac.signal,
-        });
-        if (res.ok || (res.status !== 401 && res.status !== 403)) break;
-        if (i < attempts.length - 1) await res.body?.cancel().catch(() => undefined);
-      }
-      if (!res) return empty;
-      const reachable = res.ok || res.status === 401 || res.status === 403;
-      if (!reachable || !res.ok || typeof res.text !== 'function') {
-        await res.body?.cancel().catch(() => undefined);
-        return { ...empty, reachable };
-      }
-      try {
-        const raw = JSON.parse(await res.text()) as Record<string, unknown>;
-        const body = (raw?.result && typeof raw.result === 'object' ? raw.result : raw) as Record<string, unknown>;
-        return {
-          reachable: true,
-          remoteConnected: typeof body.remote_connected === 'boolean' ? body.remote_connected : null,
-          remoteTransport: typeof body.remote_transport === 'string' && body.remote_transport.trim() ? body.remote_transport.trim() : null,
-          remoteEndpoint: typeof body.remote_endpoint === 'string' && body.remote_endpoint.trim() ? body.remote_endpoint.trim() : null,
-          hostGeneration: typeof body.host_generation === 'string' && body.host_generation.trim() ? body.host_generation.trim() : null,
-        };
-      } catch {
-        return { ...empty, reachable: true };
-      }
-    } catch {
-      return empty;
-    } finally {
-      clearTimeout(timer);
-    }
+    return probeLocalRunnerStatus(
+      this.port,
+      this.readCandidateRunnerTexts('local-web.token'),
+      this.fetchImpl,
+      timeoutMs,
+    );
   }
 
   private async probeLocalStatus(timeoutMs = 1_500): Promise<boolean> {
@@ -381,6 +307,10 @@ export class AgentHubRunnerSidecarManager {
 
   private isManagedAlive(): boolean {
     return Boolean(this.managedChild && this.managedChild.exitCode === null && !this.managedChild.killed);
+  }
+
+  public invalidateStatusCache(): void {
+    this.cachedStatus = null;
   }
 
   public async getStatus(forceRefresh = false): Promise<DesktopRunnerStatus> {
@@ -397,6 +327,14 @@ export class AgentHubRunnerSidecarManager {
       const managedAlive = this.isManagedAlive();
       const liveProbe = await this.probeLocalStatusDetailed();
       const portReachable = liveProbe.reachable;
+      const portConflict = !managedAlive && liveProbe.portOccupiedByOther;
+      const conflictMsg = formatRunnerPortConflictMessage(this.port);
+      this.portOccupiedByOther = portConflict;
+      if (portConflict) {
+        this.lastError = conflictMsg;
+      } else if (this.lastError === conflictMsg) {
+        this.lastError = null;
+      }
 
       const state: DesktopRunnerState = managedAlive
         ? 'managed_running'
@@ -410,7 +348,7 @@ export class AgentHubRunnerSidecarManager {
         state,
         running: state === 'managed_running' || state === 'external_running',
         managedByOsmat: state === 'managed_running',
-        supervisedBy: process.env.OSMAT_RUNNER_SUPERVISED_BY_HOST === '1' ? 'tauri-host' : 'osmat-server',
+        supervisedBy: resolveRunnerSupervisor(),
         binaryFound: Boolean(binaryPath),
         binaryName: binaryPath ? basename(binaryPath) : null,
         binaryPath,
@@ -464,6 +402,20 @@ export class AgentHubRunnerSidecarManager {
         status: current,
         message: '检测到本机已有外部 Runner 在运行，已自动复用该实例',
       };
+    }
+    if (this.portOccupiedByOther) {
+      const msg = formatRunnerPortConflictMessage(this.port);
+      this.lastError = msg;
+      return {
+        ok: false,
+        statusCode: 409,
+        status: { ...current, lastError: msg },
+        error: 'RUNNER_PORT_CONFLICT',
+        message: msg,
+      };
+    }
+    if (isRunnerSupervisedByHost()) {
+      return buildHostSupervisedStartBlockedResult(current);
     }
     if (!current.binaryPath) {
       const msg = '未在本机找到 osmat-runner 可执行文件。请将其放在 ~/.Osmat/runner/、系统 PATH 或通过 OSMAT_RUNNER_BIN 指定路径。';
@@ -521,7 +473,7 @@ export class AgentHubRunnerSidecarManager {
     const sharedCodex = await liveCodexEndpoint(this.agentHubHomeDir);
     if (sharedCodex) spawnArgs.push('--codex-remote', sharedCodex);
     const child = spawn(current.binaryPath, spawnArgs, {
-      cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: false,
+      cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32',
     });
     this.managedChild = child;
 
@@ -555,11 +507,11 @@ export class AgentHubRunnerSidecarManager {
     }
 
     // Health probe timed out or process died — kill any lingering spawned child to prevent orphan leaks!
-    if (this.managedChild === child) this.managedChild = null;
     this.cachedStatus = null;
     if (child.exitCode === null && !child.killed) {
       await killProcessTreeSafe(child.pid ?? null, child);
     }
+    if (this.managedChild === child) this.managedChild = null;
     const finalStatus = await this.getStatus(true);
     const errMsg = this.lastError || stderrTail.trim() || 'agenthub-runner 启动后未在预期时间内就绪';
     this.lastError = errMsg;
@@ -588,15 +540,18 @@ export class AgentHubRunnerSidecarManager {
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
     }
 
-    this.managedChild = null;
-    this.cachedStatus = null;
     await killProcessTreeSafe(child.pid ?? null, child);
+    if (this.managedChild === child) this.managedChild = null;
+    this.cachedStatus = null;
     const next = await this.getStatus(true);
     return { ok: true, statusCode: 200, status: next, message: '已停止 Osmat 托管的 osmat-runner' };
   }
 
   public async autoStartIfAvailable(workspaceDir?: string): Promise<DesktopRunnerStatus> {
     const current = await this.getStatus();
+    if (isRunnerSupervisedByHost()) {
+      return current;
+    }
     if (current.state === 'external_running' || current.state === 'managed_running' || !current.binaryFound) {
       return current;
     }
@@ -636,7 +591,7 @@ export class AgentHubRunnerSidecarManager {
   public async autoBindToGateway(
     gatewayUrl: string,
     bindingCode: string,
-    options: { forceRebind?: boolean } = {},
+    options: { forceRebind?: boolean; authFingerprint?: string } = {},
   ): Promise<RunnerBindOutcome> {
     if (this.bindInFlight) return this.bindInFlight;
     const run = this.doAutoBindToGateway(gatewayUrl, bindingCode, options).finally(() => {
@@ -649,7 +604,7 @@ export class AgentHubRunnerSidecarManager {
   private async doAutoBindToGateway(
     gatewayUrl: string,
     bindingCode: string,
-    options: { forceRebind?: boolean } = {},
+    options: { forceRebind?: boolean; authFingerprint?: string } = {},
   ): Promise<RunnerBindOutcome> {
     const cleanGateway = gatewayUrl.trim().replace(/\/+$/, '');
     const cleanCode = bindingCode.trim();
@@ -663,7 +618,7 @@ export class AgentHubRunnerSidecarManager {
     }
 
     let current = await this.getStatus(true);
-    const confirmed = this.hasConfirmedBindingFor(cleanGateway);
+    const confirmed = this.hasConfirmedBindingFor(cleanGateway, options.authFingerprint);
     if (!options.forceRebind && confirmed.bound && confirmed.deviceId) {
       return {
         ok: true,
@@ -676,13 +631,12 @@ export class AgentHubRunnerSidecarManager {
     }
 
     if (!current.running) {
-      if (process.env.OSMAT_RUNNER_SUPERVISED_BY_HOST === '1') {
-        // Wait briefly for Tauri host supervision to bring up :4200 instead of spawning a competing runner
-        const deadline = Date.now() + 2_500;
-        while (Date.now() < deadline && !current.running) {
-          await new Promise((r) => setTimeout(r, 250));
-          current = await this.getStatus(true);
-        }
+      if (isRunnerSupervisedByHost()) {
+        current = await waitForHostSupervisedRunner(
+          current,
+          () => this.getStatus(true),
+          this.hostSupervisedWaitMs,
+        );
         if (!current.running) {
           return {
             ok: false,
@@ -787,11 +741,9 @@ export class AgentHubRunnerSidecarManager {
     }
   }
 
-  public shutdown(): void {
+  public async shutdown(): Promise<void> {
     const child = this.managedChild;
-    this.managedChild = null;
-    if (child && child.exitCode === null && !child.killed) {
-      void killProcessTreeSafe(child.pid ?? null, child);
-    }
+    if (child && child.exitCode === null) await killProcessTreeSafe(child.pid ?? null, child);
+    if (this.managedChild === child) this.managedChild = null;
   }
 }

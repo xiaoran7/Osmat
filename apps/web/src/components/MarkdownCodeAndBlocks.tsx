@@ -10,6 +10,7 @@ import { useI18n } from '../i18n/messages';
 import { localPageUrl } from '../utils/externalLinks';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
+import { MarkdownFileLink, windowsFilePath } from './MarkdownFileLink';
 import {
   EXTENDED_LANG_LABELS,
   MarkdownSafeImage,
@@ -99,17 +100,23 @@ export function highlightFind(text: string, query: string, keyBase: string): Rea
   );
 }
 
-export const RemoteLinkContext = createContext<((url: string) => void) | null>(null);
+export const RemoteLinkContext = createContext<{ runnerId: string; showPage: (url: string) => void } | null>(null);
 
 function SessionLink({ href, children }: { href: string; children: ReactNode }) {
-  const showRemotePage = useContext(RemoteLinkContext);
+  const remote = useContext(RemoteLinkContext);
   const { locale } = useI18n();
+  if (/^\/?[a-z]:[\\/]/i.test(href)) {
+    const path = windowsFilePath(href);
+    return path
+      ? <MarkdownFileLink path={path} runnerId={remote?.runnerId} copy={copyTextUniversal}>{children}</MarkdownFileLink>
+      : <span>{children}</span>;
+  }
   const local = localPageUrl(href);
-  if (local && showRemotePage) {
+  if (local && remote) {
     return (
       <button type="button" className="md-link md-device-link" aria-haspopup="dialog"
         title={locale === 'en' ? 'Local page on the session computer' : '会话电脑上的本地网页'}
-        onClick={() => showRemotePage(local)}>
+        onClick={() => remote.showPage(local)}>
         {children}<IconMonitor size={13} />
       </button>
     );
@@ -131,7 +138,7 @@ export function isSafeImageSrc(rawSrc: string): boolean {
 }
 
 const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
-const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
+const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 function inlineSpanAtom(delimiter: string) {
   return '(?:`[^`\\n]+`|`(?![^`\\n]+`)|\\\\.|[^`\\\\\\n' + delimiter + '])';
 }
@@ -267,8 +274,8 @@ export function renderInlineMarkdown(
       );
     } else if (raw.startsWith('[') && match[9] && match[10]) {
       const label = match[9];
-      const href = match[10];
-      if (!inLink && isSafeHref(href)) {
+      const href = match[10].replace(/^<(.+)>$/, '$1');
+      if (!inLink && (isSafeHref(href) || /^[a-z]:[\\/]/i.test(href))) {
         nodes.push(
           <SessionLink key={`${keyPrefix}-a-${seq++}`} href={href}>
             {renderInlineMarkdown(label, findQuery, `${keyPrefix}-ai-${seq}`, depth + 1, true)}
@@ -392,12 +399,12 @@ function countLinesFast(text: string): number {
 export const FencedCodeBlock = memo(function FencedCodeBlock({
   lang,
   code,
-  unclosed,
+  isStreaming,
   findQuery,
 }: {
   lang: string;
   code: string;
-  unclosed: boolean;
+  isStreaming: boolean;
   findQuery: string;
 }) {
   const { locale, t } = useI18n();
@@ -424,11 +431,11 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
     && lineCount <= 16 && code.length <= 1200 && !/\t|[^\n]{241}/.test(code);
   const wrapped = wrapOverride ?? (globalWrap === 'always' || autoWrap);
   const [expandedLong, setExpandedLong] = useState(false);
-  const isLongCode = !unclosed && lineCount > 36;
+  const isLongCode = !isStreaming && lineCount > 36;
   const linesLabel =
     locale === 'en'
-      ? `${lineCount} line${lineCount === 1 ? '' : 's'}${unclosed ? ' · streaming…' : ''}`
-      : `${lineCount} 行${unclosed ? ' · 生成中…' : ''}`;
+      ? `${lineCount} line${lineCount === 1 ? '' : 's'}${isStreaming ? ' · streaming…' : ''}`
+      : `${lineCount} 行${isStreaming ? ' · 生成中…' : ''}`;
 
   return (
     <div className={`md-code-card${wrapped ? ' is-wrapped' : ''}${expandedLong ? ' is-expanded' : ''}`}>
@@ -499,11 +506,13 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
   block,
   findQuery,
   blockKey,
+  isStreaming,
   nestDepth = 0,
 }: {
   block: string;
   findQuery: string;
   blockKey: string;
+  isStreaming: boolean;
   nestDepth?: number;
 }) {
   const { locale } = useI18n();
@@ -530,6 +539,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
                 block={ib}
                 findQuery={findQuery}
                 blockKey={`${blockKey}-db-${idx}`}
+                isStreaming={isStreaming && idx === innerBlocks.length - 1}
                 nestDepth={nestDepth + 1}
               />
             ))}
@@ -544,7 +554,6 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     const marker = fenceStart[1]!;
     const lang = fenceStart[2]?.trim() ?? '';
     let body = fenceStart[3] ?? '';
-    let unclosed = true;
     const lastNl = body.lastIndexOf('\n');
     const lastLine = (lastNl === -1 ? body : body.slice(lastNl + 1)).trim();
     const fenceChar = marker[0] ?? '`';
@@ -559,13 +568,12 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     }
     if (isValidClosingFence) {
       body = lastNl === -1 ? '' : body.slice(0, lastNl);
-      unclosed = false;
     }
     return (
       <FencedCodeBlock
         lang={lang}
         code={body}
-        unclosed={unclosed}
+        isStreaming={isStreaming && !isValidClosingFence}
         findQuery={findQuery}
       />
     );
@@ -664,6 +672,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
                   block={ib}
                   findQuery={findQuery}
                   blockKey={`${blockKey}-ab-${idx}`}
+                  isStreaming={isStreaming && idx === innerAlertBlocks.length - 1}
                   nestDepth={nestDepth + 1}
                 />
               ))}
@@ -687,6 +696,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
               block={ib}
               findQuery={findQuery}
               blockKey={`${blockKey}-qb-${idx}`}
+              isStreaming={isStreaming && idx === innerQuoteBlocks.length - 1}
               nestDepth={nestDepth + 1}
             />
           ))
