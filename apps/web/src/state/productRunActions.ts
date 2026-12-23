@@ -114,6 +114,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     let effectiveRunId = ctx.initialRunId;
     let accThinking = '';
     let accText = '';
+    let accToolSummaries: Record<string, string> = {};
     let accTodos: TodoChecklistItem[] | undefined;
     let resolvedModel = ctx.initialModel;
     let resolvedMode: ResolvedHarnessMode = ctx.initialMode;
@@ -138,6 +139,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       setStreamingRun(next);
     };
 
+    const buildDeltaSnapshot = () => ({
+      runId: effectiveRunId, sessionId: ctx.sid, thinkingText: accThinking, assistantText: accText,
+      ...(Object.keys(accToolSummaries).length > 0 ? { toolSummaries: { ...accToolSummaries } } : {}),
+    });
+    const resetToolSummaries = () => { if (Object.keys(accToolSummaries).length > 0) { accToolSummaries = {}; dirtyDelta = true; } };
+
     const flushStreamDelta = () => {
       if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
       if (!dirtyDelta) return;
@@ -146,7 +153,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
         streamingRunRef.current = { ...streamingRunRef.current, thinkingText: accThinking, assistantText: accText };
       }
-      setStreamingDeltaSnapshot({ runId: effectiveRunId, sessionId: ctx.sid, thinkingText: accThinking, assistantText: accText });
+      setStreamingDeltaSnapshot(buildDeltaSnapshot());
     };
 
     const scheduleStreamDelta = () => {
@@ -187,7 +194,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
         streamingRunRef.current = { ...streamingRunRef.current, thinkingText: '', assistantText: '' };
       }
-      setStreamingDeltaSnapshot({ runId: effectiveRunId, sessionId: ctx.sid, thinkingText: '', assistantText: '' });
+      setStreamingDeltaSnapshot(buildDeltaSnapshot());
     };
 
     const handleEvent = (ev: NormalizedRunStreamEvent) => {
@@ -199,6 +206,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       if (ev.type === 'run_start') {
         resolvedMode = ev.resolvedMode;
         resolvedModel = ev.modelId || resolvedModel;
+        resetToolSummaries();
+        flushStreamDelta();
       } else if (ev.type === 'turn_start') {
         if (ev.turn > 1) flushCompletedAssistantSegment();
       } else if (ev.type === 'prompt_compiled') {
@@ -232,13 +241,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         });
       } else if (ev.type === 'tool_output_delta') {
         const tail = extractLastOutputLine(ev.delta);
-        if (tail) {
-          updateRun((p) => ({
-            ...p,
-            activeTools: p.activeTools.map((t) => (t.id === ev.toolCallId ? { ...t, summary: tail } : t)),
-          }));
+        if (tail && accToolSummaries[ev.toolCallId] !== tail) {
+          accToolSummaries[ev.toolCallId] = tail;
+          scheduleStreamDelta();
         }
       } else if (ev.type === 'tool_end') {
+        if (ev.toolCallId in accToolSummaries) { delete accToolSummaries[ev.toolCallId]; dirtyDelta = true; }
         flushStreamDelta();
         updateRun((p) => ({
           ...p,
@@ -300,11 +308,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       } else if (ev.type === 'dag_update') {
         updateRun((p) => ({ ...p, liveDagNodes: ev.nodes }));
       } else if (ev.type === 'run_done') {
+        resetToolSummaries();
         flushStreamDelta();
         resolvedModel = ev.resolvedModel || resolvedModel;
         if (!accText && ev.finalText) accText = ev.finalText;
         if (ev.turnsExecuted > 0) lastUsageBySession.set(ctx.sid, ev.usage);
       } else if (ev.type === 'run_error') {
+        resetToolSummaries();
         flushStreamDelta();
         if (ev.aborted) {
           manualAbortedRef.current = true;
@@ -320,6 +330,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       handleEvent,
       finalizeTail: () => {
         if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+        resetToolSummaries();
+        flushStreamDelta();
         if (!deletedSessionIdsRef.current.has(ctx.sid) && ctx.myEpoch === runEpochRef.current && (accText.trim() || accThinking.trim())) {
           const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
           pushEntry({
@@ -603,13 +615,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
 
     const curSession = sessionsRef.current.find((s) => s.sessionId === cleanId);
     const initRun: ActiveStreamingRun = {
-      runId: live.runId,
-      sessionId: cleanId,
-      startedAtMs: Date.parse(live.startedAt) || Date.now(),
-      thinkingText: '',
-      assistantText: '',
-      activeTools: [],
-      todos: curSession?.todos ?? [],
+      runId: live.runId, sessionId: cleanId, startedAtMs: Date.parse(live.startedAt) || Date.now(),
+      thinkingText: '', assistantText: '', activeTools: [], todos: curSession?.todos ?? [],
     };
     streamingRunRef.current = initRun;
     setStreamingDeltaSnapshot({ runId: live.runId, sessionId: cleanId, thinkingText: '', assistantText: '' });
@@ -782,13 +789,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   }, [activeSessionIdRef, connectionMode, sendPromptRef, sessionsRef, streamingRunRef]);
 
   return {
-    sendPrompt,
-    reattachActiveSessionRun,
-    steerActiveRun,
-    abortRun,
-    resolvePendingApproval,
-    regenerateFromEntry,
-    editUserEntryAndRerun,
-    retryLastTurn,
+    sendPrompt, reattachActiveSessionRun, steerActiveRun, abortRun,
+    resolvePendingApproval, regenerateFromEntry, editUserEntryAndRerun, retryLastTurn,
   };
 }

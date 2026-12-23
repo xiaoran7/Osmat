@@ -49,6 +49,21 @@ export interface StreamingDeltaSnapshot {
   sessionId: string;
   thinkingText: string;
   assistantText: string;
+  toolSummaries?: Readonly<Record<string, string>>;
+}
+
+function areToolSummariesEqual(
+  a?: Readonly<Record<string, string>>,
+  b?: Readonly<Record<string, string>>,
+): boolean {
+  if (a === b) return true;
+  const aKeys = a ? Object.keys(a) : [];
+  const bKeys = b ? Object.keys(b) : [];
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a![key] !== b![key]) return false;
+  }
+  return true;
 }
 
 let currentStreamingDelta: StreamingDeltaSnapshot | null = null;
@@ -66,7 +81,8 @@ export function setStreamingDeltaSnapshot(next: StreamingDeltaSnapshot | null): 
       currentStreamingDelta.runId === next.runId &&
       currentStreamingDelta.sessionId === next.sessionId &&
       currentStreamingDelta.thinkingText === next.thinkingText &&
-      currentStreamingDelta.assistantText === next.assistantText)
+      currentStreamingDelta.assistantText === next.assistantText &&
+      areToolSummariesEqual(currentStreamingDelta.toolSummaries, next.toolSummaries))
   ) {
     return;
   }

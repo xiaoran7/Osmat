@@ -19,6 +19,19 @@ import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 
 const VALID_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_COALESCED_TOOL_OUTPUT_BYTES = 4096;
+
+type PendingDeltaBuffer =
+  | { kind: 'text_delta' | 'thinking_delta'; turn: number; delta: string }
+  | {
+      kind: 'tool_output_delta';
+      turn: number;
+      toolCallId: string;
+      toolName: string;
+      stream: 'stdout' | 'stderr';
+      delta: string;
+      bytes: number;
+    };
 
 export function sanitizeIncomingImages(raw: unknown): WireImageAttachment[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
@@ -62,9 +75,7 @@ export function createDetachedRunEventSink(params: {
   const { runId, sessionId, res, store, options } = params;
   const { productStore } = options;
 
-  let pendingDeltaKind: 'text_delta' | 'thinking_delta' | null = null;
-  let pendingDeltaText = '';
-  let pendingDeltaTurn = 0;
+  let pendingDelta: PendingDeltaBuffer | null = null;
   let deltaTimer: ReturnType<typeof setTimeout> | null = null;
   let approvalNonceSeq = 0;
 
@@ -89,33 +100,81 @@ export function createDetachedRunEventSink(params: {
       clearTimeout(deltaTimer);
       deltaTimer = null;
     }
-    if (pendingDeltaKind === null || !pendingDeltaText) {
-      pendingDeltaKind = null;
-      pendingDeltaText = '';
-      return;
-    }
-    const frame: RunStreamSseEvent = {
-      type: pendingDeltaKind,
-      sessionId,
-      turn: pendingDeltaTurn,
-      delta: pendingDeltaText,
-    };
-    pendingDeltaKind = null;
-    pendingDeltaText = '';
+    const cur = pendingDelta;
+    pendingDelta = null;
+    if (!cur || !cur.delta) return;
+    const frame: RunStreamSseEvent =
+      cur.kind === 'tool_output_delta'
+        ? {
+            type: 'tool_output_delta',
+            sessionId,
+            turn: cur.turn,
+            toolCallId: cur.toolCallId,
+            toolName: cur.toolName,
+            stream: cur.stream,
+            delta: cur.delta,
+          }
+        : {
+            type: cur.kind,
+            sessionId,
+            turn: cur.turn,
+            delta: cur.delta,
+          };
     productStore.pushRunEvent(runId, frame);
+  };
+
+  const scheduleDeltaFlush = (): void => {
+    if (deltaTimer === null) {
+      deltaTimer = setTimeout(flushPendingDelta, 16);
+      deltaTimer.unref?.();
+    }
   };
 
   const publishEvent = (ev: RunStreamSseEvent): void => {
     if (ev.type === 'text_delta' || ev.type === 'thinking_delta') {
-      if (pendingDeltaKind !== null && (pendingDeltaKind !== ev.type || pendingDeltaTurn !== ev.turn)) {
+      if (pendingDelta && (pendingDelta.kind !== ev.type || pendingDelta.turn !== ev.turn)) {
         flushPendingDelta();
       }
-      pendingDeltaKind = ev.type;
-      pendingDeltaTurn = ev.turn;
-      pendingDeltaText += ev.delta;
-      if (deltaTimer === null) {
-        deltaTimer = setTimeout(flushPendingDelta, 16);
-        deltaTimer.unref?.();
+      if (!pendingDelta) {
+        pendingDelta = { kind: ev.type, turn: ev.turn, delta: ev.delta };
+      } else if (pendingDelta.kind === ev.type) {
+        pendingDelta.delta += ev.delta;
+      }
+      scheduleDeltaFlush();
+      return;
+    }
+    if (ev.type === 'tool_output_delta') {
+      if (!ev.delta) return;
+      const incomingBytes = Buffer.byteLength(ev.delta, 'utf8');
+      if (
+        pendingDelta &&
+        (pendingDelta.kind !== 'tool_output_delta' ||
+          pendingDelta.turn !== ev.turn ||
+          pendingDelta.toolCallId !== ev.toolCallId ||
+          pendingDelta.toolName !== ev.toolName ||
+          pendingDelta.stream !== ev.stream ||
+          pendingDelta.bytes + incomingBytes > MAX_COALESCED_TOOL_OUTPUT_BYTES)
+      ) {
+        flushPendingDelta();
+      }
+      if (!pendingDelta) {
+        pendingDelta = {
+          kind: 'tool_output_delta',
+          turn: ev.turn,
+          toolCallId: ev.toolCallId,
+          toolName: ev.toolName,
+          stream: ev.stream,
+          delta: ev.delta,
+          bytes: incomingBytes,
+        };
+      } else if (pendingDelta.kind === 'tool_output_delta') {
+        pendingDelta.delta += ev.delta;
+        pendingDelta.bytes += incomingBytes;
+      }
+      if (pendingDelta.kind === 'tool_output_delta' && pendingDelta.bytes >= MAX_COALESCED_TOOL_OUTPUT_BYTES) {
+        flushPendingDelta();
+      } else {
+        scheduleDeltaFlush();
       }
       return;
     }
