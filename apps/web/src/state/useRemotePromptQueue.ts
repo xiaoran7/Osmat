@@ -139,8 +139,14 @@ export async function executeRemoteQueueRequest(
           if (deps.isCurrentScope() && refreshed.items) {
             scope.revision = refreshed.revision;
             deps.onSnapshot(refreshed.items);
-            if (isIndeterminate && body.action === 'enqueue' && body.id && refreshed.items.some(item => item.id === body.id)) {
-              return true;
+            if (isIndeterminate && body.id) {
+              const present = refreshed.items.some(item => item.id === body.id);
+              if (
+                (body.action === 'enqueue' && present) ||
+                ((body.action === 'remove' || body.action === 'steer') && !present && (revision === undefined || refreshed.revision !== revision))
+              ) {
+                return true;
+              }
             }
           }
         } catch {

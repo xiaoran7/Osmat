@@ -310,6 +310,74 @@ describe('Remote prompt queue conflict refresh and keepalive', () => {
     expect(draftAction('unsent draft', { revision: 2, text: 'remote draft' }, { revision: 1, dirty: true })).toBe('conflict');
     expect(items.map(i => i.id)).toEqual(['fifo-1', 'fifo-2']);
   });
+
+  it('(e) reconciles indeterminate remove and steer writes when refreshed list confirms removal and revision advances', async () => {
+    const path = remoteQueuePath(target);
+    const key = JSON.stringify(['ep', path]);
+    const scope: RemoteQueueScope = { key, revision: '4', loading: false, writing: false };
+    let items: RemoteQueueEntry[] = [
+      { id: 'q-1', state: 'waiting', command: { text: 'edit me' } },
+      { id: 'q-2', state: 'waiting', command: { text: 'steer me' } },
+      { id: 'q-3', state: 'waiting', command: { text: 'keep me' } },
+    ];
+    const toasts: string[] = [];
+
+    let serverRev = '4';
+    let serverItems: RemoteQueueEntry[] = [...items];
+    let commitWrite = true;
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { action: string; id?: string; turn?: string };
+      if (payload.action === 'list') {
+        return jsonResponse({ revision: serverRev, items: serverItems });
+      }
+      if ((payload.action === 'remove' || payload.action === 'steer') && payload.id) {
+        if (commitWrite) {
+          serverRev = String(Number(serverRev) + 1);
+          serverItems = serverItems.filter(item => item.id !== payload.id);
+        }
+        throw new Error('network_timeout');
+      }
+      return jsonResponse({ revision: serverRev, items: serverItems });
+    }));
+
+    const submit = (body: Parameters<typeof executeRemoteQueueRequest>[2]) =>
+      executeRemoteQueueRequest(path, scope, body, {
+        isCurrentScope: () => true,
+        onSnapshot: (next) => { items = next; },
+        toast: (msg) => { toasts.push(msg); },
+      });
+
+    expect(await submit({ action: 'remove', id: 'q-1' })).toBe(true);
+    expect(scope.revision).toBe('5');
+    expect(items.map(i => i.id)).toEqual(['q-2', 'q-3']);
+    expect(toasts).toEqual([]);
+
+    expect(await submit({ action: 'steer', id: 'q-2', turn: 'turn-1' })).toBe(true);
+    expect(scope.revision).toBe('6');
+    expect(items.map(i => i.id)).toEqual(['q-3']);
+    expect(toasts).toEqual([]);
+
+    commitWrite = false;
+    expect(await submit({ action: 'remove', id: 'q-3' })).toBe(false);
+    expect(scope.revision).toBe('6');
+    expect(items.map(i => i.id)).toEqual(['q-3']);
+    expect(toasts).toEqual(['未能确认队列变更，请检查连接后重试']);
+
+    // Initial undefined revision also reconciles when refreshed list confirms removal
+    const freshScope: RemoteQueueScope = { key, revision: undefined, loading: false, writing: false };
+    commitWrite = true;
+    toasts.length = 0;
+    const freshOk = await executeRemoteQueueRequest(path, freshScope, { action: 'remove', id: 'q-3' }, {
+      isCurrentScope: () => true,
+      onSnapshot: (next) => { items = next; },
+      toast: (msg) => { toasts.push(msg); },
+    });
+    expect(freshOk).toBe(true);
+    expect(freshScope.revision).toBe('7');
+    expect(items).toEqual([]);
+    expect(toasts).toEqual([]);
+  });
 });
 
 describe('Remote v3 command status check before retry', () => {
