@@ -22,6 +22,7 @@ import {
   type DesktopOsmatRunnerStatus,
 } from '../utils/tauriHostBridge';
 import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
+import { StatusBanner } from './Primitives';
 
 export function AgentHubRunnerSidecarCard({
   store,
@@ -282,10 +283,10 @@ export function AgentHubRunnerSidecarCard({
         </div>
 
         {errorMsg ? (
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--danger-ink)', fontSize: 12.5, minWidth: 0 }}>
+          <StatusBanner variant="inline" politeness="assertive" style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--danger-ink)', fontSize: 12.5, minWidth: 0 }}>
             <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
             <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
-          </div>
+          </StatusBanner>
         ) : status ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5, minWidth: 0 }}>
             {status.deviceName || status.deviceId ? (

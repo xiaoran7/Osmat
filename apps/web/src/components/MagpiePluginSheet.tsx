@@ -7,7 +7,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { MagpieProbeOutcome } from '../lib/magpiePluginClient';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import { IconCheck, IconRefresh, IconShieldKey, IconSpark } from './Icons';
-import { BottomSheet, SettingsDivider, SettingsSwitchRow } from './Primitives';
+import { BottomSheet, SettingsDivider, SettingsSwitchRow, StatusBanner } from './Primitives';
 
 export interface MagpiePluginSheetProps {
   open: boolean;
@@ -72,7 +72,6 @@ export function MagpiePluginSheet({
         ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
       });
       setProbeResult(res);
-      onToast(res.ok ? `已连通云端 Magpie（${res.modelsCount ?? 0} 个模型）` : (res.message ?? '探测失败'));
     } finally {
       probingRef.current = false;
       setProbing(false);
@@ -151,23 +150,29 @@ export function MagpiePluginSheet({
         </div>
       </label>
 
-      {probeResult ? (
-        <div className={`mp-probe-box ${probeResult.ok ? 'is-ok' : 'is-err'}`}>
-          <div className="mp-probe-head">
-            <strong>{probeResult.ok ? '云端 Magpie 连接正常' : '连接探测失败'}</strong>
-            {probeResult.ok ? (
-              <span className={`pill ${probeResult.heldKey ? 'pill-muted' : 'pill-ok'}`}>
-                {probeResult.heldKey ? '受限只读模式' : '完整只读遥测'}
-              </span>
-            ) : null}
-          </div>
-          <div className="muted-text mono" style={{ fontSize: '0.75rem', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-            {probeResult.ok
-              ? `${probeResult.hello?.version ? `v${probeResult.hello.version} · ` : ''}${probeResult.modelsCount ?? 0} 个可用模型 · ${probeResult.baseUrl ?? ''}`
-              : (probeResult.message ?? probeResult.error ?? '无法连接')}
-          </div>
-        </div>
-      ) : null}
+      <StatusBanner
+        variant="probe"
+        tone={probeResult ? (probeResult.ok ? 'ok' : 'error') : 'ok'}
+        visuallyHidden={!probeResult}
+      >
+        {probeResult ? (
+          <>
+            <div className="mp-probe-head">
+              <strong>{probeResult.ok ? '云端 Magpie 连接正常' : '连接探测失败'}</strong>
+              {probeResult.ok ? (
+                <span className={`pill ${probeResult.heldKey ? 'pill-muted' : 'pill-ok'}`}>
+                  {probeResult.heldKey ? '受限只读模式' : '完整只读遥测'}
+                </span>
+              ) : null}
+            </div>
+            <div className="muted-text mono" style={{ fontSize: '0.75rem', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+              {probeResult.ok
+                ? `${probeResult.hello?.version ? `v${probeResult.hello.version} · ` : ''}${probeResult.modelsCount ?? 0} 个可用模型 · ${probeResult.baseUrl ?? ''}`
+                : (probeResult.message ?? probeResult.error ?? '无法连接')}
+            </div>
+          </>
+        ) : null}
+      </StatusBanner>
 
       <div className="mp-sheet-footer">
         <button

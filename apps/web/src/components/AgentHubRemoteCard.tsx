@@ -17,7 +17,7 @@ import { AgentHubInsightsPanel } from './AgentHubInsightsPanel';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { AgentHubRunnerSidecarCard } from './AgentHubRunnerSidecarCard';
 import { IconAlertFence, IconCheck, IconChevronRight, IconFolder, IconMonitor, IconRefresh } from './Icons';
-import { SegmentedControl } from './Primitives';
+import { SegmentedControl, StatusBanner } from './Primitives';
 
 type HubCardTab = 'insights' | 'sessions' | 'runner';
 
@@ -93,7 +93,7 @@ export function AgentHubRemoteCard({
       ) : activeTab === 'insights' ? (
         <AgentHubInsightsPanel runners={runners} onToast={store.pushToast} />
       ) : errorMsg ? (
-        <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
+        <StatusBanner variant="stat-tile" politeness="assertive" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
           <span className="pill pill-danger"><IconAlertFence size={12} /><span>无法拉取远端会话</span></span>
           <span className="muted-text" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
             {formattedError?.summary || errorMsg}
@@ -103,7 +103,7 @@ export function AgentHubRemoteCard({
               {formattedError.detail}
             </span>
           ) : null}
-        </div>
+        </StatusBanner>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {onlineRunners.length > 0 ? (

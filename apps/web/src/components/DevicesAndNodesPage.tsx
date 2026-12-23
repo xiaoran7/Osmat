@@ -19,7 +19,7 @@ import {
   IconPlay,
   IconRefresh,
 } from './Icons';
-import { HelpTip } from './Primitives';
+import { HelpTip, LiveStatusRegion, StatusBanner } from './Primitives';
 import { WindowsLiveDriverCard } from './WindowsLiveDriverCard';
 
 interface NormalizedUiNode {
@@ -163,7 +163,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         }
         return prev ? { ...prev, statusBanner: res.message ?? res.detail ?? res.hint ?? prev.statusBanner } : res;
       });
-      if (res.ok === false) {
+      if (res.ok === false && !res.fenceBlocked && res.code !== 'CASHIER_HARD_FENCE_BLOCKED') {
         const msg = String(res.detail ?? res.message ?? res.hint ?? res.error ?? '控屏指令未完成');
         store.pushToast(msg);
       }
@@ -277,17 +277,21 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         </div>
 
         {observed?.fenceBlocked ? (
-          <div className="gate-callout gate-callout-danger">
+          <StatusBanner variant="gate-callout-danger" politeness="assertive">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <IconCartFence size={16} />
               <strong>检测到支付或密码输入界面：自动点击已暂停，请在手机上亲自确认</strong>
             </div>
-          </div>
+          </StatusBanner>
         ) : null}
 
-        {observed?.statusMessage && observed.elements.length === 0 ? (
-          <div className="muted-text">{observed.statusMessage}</div>
-        ) : null}
+        <LiveStatusRegion
+          politeness="polite"
+          className={observed?.statusMessage && observed.elements.length === 0 ? 'muted-text' : undefined}
+          visuallyHidden={!(observed?.statusMessage && observed.elements.length === 0)}
+        >
+          {observed?.statusMessage && observed.elements.length === 0 ? observed.statusMessage : null}
+        </LiveStatusRegion>
 
         {!observed ? (
           <div className="muted-text" style={{ padding: '8px 2px' }}>

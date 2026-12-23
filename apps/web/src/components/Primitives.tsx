@@ -25,6 +25,16 @@ import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
 
+export {
+  LiveStatusRegion,
+  StatusBanner,
+  type LiveStatusPoliteness,
+  type LiveStatusRegionProps,
+  type StatusBannerProps,
+  type StatusBannerTone,
+  type StatusBannerVariant,
+} from './LiveStatusPrimitives';
+
 export type OsmatThemeMode = 'light' | 'dark' | 'system';
 
 interface AndroidBridgeWindow extends Window {

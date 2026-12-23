@@ -16,7 +16,7 @@ import {
   IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
 } from './Icons';
-import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { LiveStatusRegion, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 
 function useSyncedModalDialog(
   dialogRef: RefObject<HTMLDialogElement | null>,
@@ -280,6 +280,13 @@ export function CommandPaletteModal({
     }
   };
 
+  const trimmedQuery = query.trim();
+  const cmdkStatusMessage = !trimmedQuery
+    ? ''
+    : filtered.length === 0
+      ? `未找到与 "${query}" 匹配的命令或会话`
+      : `找到 ${filtered.length} 个匹配项`;
+
   return (
     <dialog ref={dialogRef} className="v2-dialog cmdk-dialog" aria-labelledby="osmat-cmdk-title" {...({ closedby: 'any' } as Record<string, string>)}>
       <h1 id="osmat-cmdk-title" className="visually-hidden">全局命令面板</h1>
@@ -303,11 +310,9 @@ export function CommandPaletteModal({
         </button>
       </div>
 
-      <div ref={listRef} className="cmdk-list" role="listbox" aria-label="命令结果列表">
-        {filtered.length === 0 ? (
-          <div className="muted-text" style={{ padding: '24px 14px', textAlign: 'center' }}>未找到与 "{query}" 匹配的命令或会话</div>
-        ) : (
-          filtered.map((item, idx) => {
+      {filtered.length > 0 ? (
+        <div ref={listRef} className="cmdk-list" role="listbox" aria-label="命令结果列表">
+          {filtered.map((item, idx) => {
             const prev = idx > 0 ? filtered[idx - 1] : undefined;
             const showGroup = !prev || prev.group !== item.group;
             return (
@@ -340,9 +345,14 @@ export function CommandPaletteModal({
                 </button>
               </div>
             );
-          })
-        )}
-      </div>
+          })}
+        </div>
+      ) : (
+        <div className="cmdk-list">
+          <div className="muted-text" style={{ padding: '24px 14px', textAlign: 'center' }}>未找到与 "{query}" 匹配的命令或会话</div>
+        </div>
+      )}
+      <LiveStatusRegion politeness="polite" visuallyHidden debounceMs={250} message={cmdkStatusMessage} />
     </dialog>
   );
 }

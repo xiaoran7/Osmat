@@ -30,7 +30,7 @@ import {
   type UsagePeriod,
 } from '../lib/agenthubRemoteClient';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
-import { SegmentedControl } from './Primitives';
+import { SegmentedControl, StatusBanner } from './Primitives';
 
 export interface InsightsOutputSpeedSummary {
   label: string;
@@ -325,10 +325,10 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       ) : null}
 
       {errorMsg ? (
-        <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
+        <StatusBanner variant="stat-tile" politeness="assertive" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
           <span className="pill pill-danger"><IconAlertFence size={12} /><span>拉取失败</span></span>
           <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
-        </div>
+        </StatusBanner>
       ) : subTab === 'usage' ? (
         usageDigest ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>

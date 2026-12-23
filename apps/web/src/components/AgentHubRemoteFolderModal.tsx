@@ -13,7 +13,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { extractWorkspaceBasename, normalizeReadableWorkspacePath } from '../lib/agenthubWorkspaceFormat';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconFolder, IconPlus, IconRefresh } from './Icons';
-import { BottomSheet } from './Primitives';
+import { BottomSheet, StatusBanner } from './Primitives';
 
 function folderError(code: string | undefined, fallback: string) {
   switch (code) {
@@ -156,10 +156,10 @@ export function AgentHubRemoteFolderModal({
         </div>
 
         {errorMsg ? (
-          <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
+          <StatusBanner variant="stat-tile" politeness="assertive" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
             <span className="pill pill-danger"><IconAlertFence size={12} /><span>目录读取受限</span></span>
             <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
-          </div>
+          </StatusBanner>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 240, overflowY: 'auto' }}>
             {(listing?.entries ?? []).length === 0 ? (

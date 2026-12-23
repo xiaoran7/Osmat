@@ -35,7 +35,7 @@ import {
 } from './Icons';
 import { MagpiePluginSheet } from './MagpiePluginSheet';
 import { ModelVendorIcon } from './ModelVendorIcon';
-import { SegmentedControl } from './Primitives';
+import { SegmentedControl, StatusBanner } from './Primitives';
 
 export interface MagpieStageProps {
   store: OsmatProductStore;
@@ -314,18 +314,20 @@ export function MagpieStage({
             </div>
           </section>
 
-          {dashboard?.heldKeyMode ? (
-            <div className="mp-notice is-info">
-              <IconAlertFence size={14} />
-              <span>当前凭证为受限调用 Key，已自动切换为个人额度与账本只读视图。</span>
-            </div>
-          ) : null}
+          <StatusBanner variant="mp-notice" tone="info" visuallyHidden={!dashboard?.heldKeyMode}>
+            {dashboard?.heldKeyMode ? (
+              <>
+                <IconAlertFence size={14} />
+                <span>当前凭证为受限调用 Key，已自动切换为个人额度与账本只读视图。</span>
+              </>
+            ) : null}
+          </StatusBanner>
 
           {dashboard?.error && activeTab !== 'settings' ? (
-            <div className="mp-notice is-warn">
+            <StatusBanner variant="mp-notice" tone="warn">
               <IconAlertFence size={14} />
               <span>{dashboard.error}</span>
-            </div>
+            </StatusBanner>
           ) : null}
 
           <div
