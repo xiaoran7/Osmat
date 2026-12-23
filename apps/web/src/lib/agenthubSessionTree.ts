@@ -362,7 +362,7 @@ export function deriveAgentHubSessionStatus(params: {
   if (st === 'releasing_control') {
     return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Releasing' : '正在归还', badgeKind: 'reconnecting' };
   }
-  if (st === 'reconnecting' || st === 'connecting') {
+  if (online && (st === 'reconnecting' || st === 'connecting')) {
     return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Syncing' : '连接中', badgeKind: 'reconnecting' };
   }
   return { dotClass: 'idle', badgeLabel: '', badgeKind: 'none' };

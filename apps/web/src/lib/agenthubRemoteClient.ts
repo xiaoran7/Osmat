@@ -51,6 +51,7 @@ import {
   type UsagePeriod,
 } from './agenthubRemoteFold';
 import { sanitizeSessionTitle } from './agenthubSessionTree';
+import { classifyRemoteCommandResult, isBrowserOffline } from './remoteCommandRetry';
 import { createGuardedStreamFetch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import {
@@ -392,13 +393,18 @@ export async function dispatchRemoteCommand(
     command,
   });
   if (exceedsUtf8Bytes(payload)) {
-    return { ok: false, status: 413, data: null, errorCode: 'payload_too_large', errorMessage: '远端单条消息的附件总量过大，请移除部分附件后重试' };
+    return { ok: false, status: 413, data: null, errorCode: 'payload_too_large', errorMessage: '远端单条消息的附件总量过大，请移除部分附件后重试', outcome: 'not_delivered' as const, clientCmdId };
+  }
+  if (isBrowserOffline()) {
+    return { ok: false, status: 0, data: null, errorCode: 'network_offline', errorMessage: formatRemoteErrorCode('network_offline'), outcome: 'not_delivered' as const, clientCmdId };
   }
   const result = await fetchRemoteJson<{
     receipt?: RemoteEvent['payload']['receipt'];
     hub_session_id?: string;
     status?: string;
     client_cmd_id?: string;
+    indeterminate?: boolean;
+    error?: string;
   }>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -406,26 +412,14 @@ export async function dispatchRemoteCommand(
     signal,
     ...(!exceedsUtf8Bytes(payload, 60 * 1024) ? { keepalive: true } : {}),
   }).catch(() => null);
-  if (!result || (!result.ok && (result.status >= 500 || result.status === 408 || result.status < 400))) {
-    return { ok: false, status: result?.status ?? 0, data: null, errorCode: 'command_outcome_unknown',
-      errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。' };
-  }
-  const receipt = result.data?.receipt;
-  if (receipt?.status === 'indeterminate') {
-    return { ...result, ok: false, errorCode: 'indeterminate', errorMessage: formatRemoteErrorCode('indeterminate') };
-  }
-  if (receipt?.status === 'rejected' || receipt?.status === 'failed' ||
-      (command.action === 'resolve_approval' && receipt?.result?.response_sent === false)) {
-    const errorCode = receipt.code || 'command_rejected';
-    return { ...result, ok: false, errorCode, errorMessage: formatRemoteErrorCode(errorCode) };
-  }
-  if (result.ok && command.action === 'answer_question' &&
-      (!command.question_id || deliveredQuestionId(receipt?.status, receipt?.result) !== command.question_id ||
-       (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||
-       (receipt?.client_cmd_id && receipt.client_cmd_id !== clientCmdId))) {
-    return { ...result, ok: false, errorCode: 'question_unconfirmed', errorMessage: '工作站尚未确认回复送达' };
-  }
-  return result;
+  return classifyRemoteCommandResult({
+    result,
+    command,
+    hubSessionId,
+    clientCmdId,
+    aborted: Boolean(signal?.aborted),
+    deliveredQuestionId,
+  });
 }
 
 export async function fetchRemoteEventsPage(

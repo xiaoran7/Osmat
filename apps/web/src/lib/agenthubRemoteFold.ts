@@ -112,6 +112,8 @@ const OSMAT_EXTRA_REMOTE_ERROR_MAP: Readonly<Record<string, string>> = {
   steer_not_supported: '此会话暂不支持立即补充，可以加入队列',
   turn_changed: '原任务已结束，这条补充没有发送',
   indeterminate: '工作站未能确认执行结果，请先核对对话，避免重复发送。',
+  network_offline: '当前处于离线状态，指令未送达工作站。恢复网络后可重试。',
+  request_aborted: '已取消发送该指令',
 };
 
 export function formatRemoteErrorCode(code?: string, fallbackMessage?: string): string {

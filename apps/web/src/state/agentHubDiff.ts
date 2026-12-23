@@ -67,6 +67,7 @@ export interface AgentHubGlobalStore {
   activePendingQuestions: RemotePendingQuestion[];
   loadingHistory: boolean;
   historyFailed: boolean;
+  historyError?: string;
   hasPendingOptimisticPrompt: boolean;
   queue: ReturnType<typeof useRemotePromptQueue>; endpointKey?: string; draftScope?: { endpoint?: string; account?: string; explicitAccount?: boolean };
   launchingKey: string | null;
@@ -562,11 +563,18 @@ export function includePendingLaunches(
   for (const prompt of prompts) {
     if (!prompt.launch || sessions.some(session =>
       session.runnerId === prompt.runnerId && session.hubSessionId === prompt.hubSessionId)) continue;
+    const base = buildConnectingSessionPlaceholder(prompt, runners);
+    const executionState = prompt.status === 'failed'
+      ? 'error'
+      : prompt.status === 'sent'
+        ? (base.online ? 'running' : 'idle')
+        : (base.online ? 'connecting' : 'error');
     pending.push({
-      ...buildConnectingSessionPlaceholder(prompt, runners),
+      ...base,
       title: firstPromptTitle(prompt.text) || prompt.launch.label,
       agent: prompt.launch.agentType ?? 'agenthub',
       workspacePath: prompt.launch.workspacePath,
+      executionState,
       lastActivityAtMs: prompt.createdAt,
     });
   }
@@ -581,13 +589,14 @@ export function buildConnectingSessionPlaceholder(
   const candidate = runner?.candidates.find((entry) =>
     entry.providerSessionId === target.hubSessionId && isCodexNativeThreadId(entry.providerSessionId, entry.provider),
   );
+  const online = Boolean(runner?.online);
   return {
     hubSessionId: target.hubSessionId,
     runnerId: target.runnerId,
     title: candidate ? sanitizeSessionTitle(candidate.title, 'Codex') : '正在连接远端会话…',
     agent: candidate ? 'codex' : 'agenthub',
     workspacePath: candidate?.workspacePath || runner?.workspaces[0] || '.',
-    executionState: candidate?.executionState || 'connecting',
+    executionState: candidate?.executionState || (online ? 'connecting' : 'idle'),
     providerSessionId: candidate?.providerSessionId,
     desktopActive: candidate?.desktopActive,
     lastActivityAtMs: candidate?.lastActivityAtMs,
@@ -595,7 +604,7 @@ export function buildConnectingSessionPlaceholder(
     totalTokens: candidate?.totalTokens,
     controlConnected: false,
     hostGeneration: runner?.hostGeneration ?? '',
-    online: Boolean(runner?.online),
+    online,
   };
 }
 
