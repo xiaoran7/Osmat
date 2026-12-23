@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Windows 桌面端窗口销毁串行化与二次启动前台移交
+
+- Windows 宿主抽离 `apps/desktop-win/src-tauri/src/window_lifecycle.rs`：新增有界 `WindowDestroyGate`（上限 `1500ms`），在 `release_main_webview` 持有 `window_create_lock()` 期间等待 `WindowEvent::Destroyed` 完成，消除关闭到托盘后立即点击托盘图标重开时的窗口销毁/重建竞态。
+- 扩展已鉴权单实例 IPC 回执为 `OSMAT_ACK <host_pid>`（向下兼容无 PID 的旧版 `OSMAT_ACK`），二次非静默启动先经 `PING` 验权获取运行中宿主 PID，调用 `AllowSetForegroundWindow(host_pid)`（旧版回执回退 `ASFW_ANY`）后再发送 `SHOW`，解决 Windows 11 二次启动仅闪烁任务栏而非置前的问题。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

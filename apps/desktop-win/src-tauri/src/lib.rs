@@ -11,14 +11,16 @@ pub mod runner_runtime;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
+pub mod window_lifecycle;
 pub mod window_state;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
 use host_runtime::{
     cached_verify_floor_job, ensure_local_hub_online, load_or_create_instance_token,
-    osmat_local_data_dir, send_single_instance_command, spawn_coalesced_instance_listener,
-    stop_managed_hub_child, LocalHubBootStatus, SINGLE_INSTANCE_PORT,
+    osmat_local_data_dir, send_single_instance_command, send_single_instance_command_with_ack,
+    spawn_coalesced_instance_listener, stop_managed_hub_child, LocalHubBootStatus,
+    SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -43,10 +45,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
-    clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
-    init_theme_preference, initial_window_bg_rgba, install_window_shell_hooks_raw,
-    is_dark_theme_enabled, set_and_persist_theme_preference, set_caption_hit_rects,
-    set_system_resume_callback, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
+    get_zoom_factor, init_theme_preference, initial_window_bg_rgba,
+    install_window_shell_hooks_raw, is_dark_theme_enabled, set_and_persist_theme_preference,
+    set_caption_hit_rects, set_system_resume_callback, set_window_dark_theme_raw, set_zoom_factor,
+    CssRect,
 };
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
@@ -293,7 +296,17 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
         let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
-        win.destroy().is_ok()
+        let destroy_token = window_lifecycle::begin_main_window_destroy();
+        if win.destroy().is_ok() {
+            let _ = window_lifecycle::wait_for_main_window_destroyed(
+                destroy_token,
+                window_lifecycle::WINDOW_DESTROY_TIMEOUT,
+            );
+            true
+        } else {
+            window_lifecycle::cancel_main_window_destroy(destroy_token);
+            false
+        }
     } else {
         true
     }
@@ -575,9 +588,15 @@ pub fn run_desktop_host() {
                 Some((listener, token))
             }
             Err(_) => {
-                let probe_cmd = if opts.headless_tray { "PING" } else { "SHOW" };
-                if send_single_instance_command(probe_cmd) {
-                    return;
+                if opts.headless_tray {
+                    if send_single_instance_command("PING") {
+                        return;
+                    }
+                } else if let Some(ack) = send_single_instance_command_with_ack("PING") {
+                    let _ = allow_host_set_foreground(ack.host_pid);
+                    if send_single_instance_command("SHOW") {
+                        return;
+                    }
                 }
                 None
             }
@@ -599,6 +618,7 @@ pub fn run_desktop_host() {
                     WindowEvent::Destroyed => {
                         reset_emitted_maximized_state();
                         window.state::<dictation::Dictation>().cancel();
+                        let _ = window_lifecycle::notify_main_window_destroyed();
                     }
                     _ => {
                         handle_main_window_metric_event(window, event);
