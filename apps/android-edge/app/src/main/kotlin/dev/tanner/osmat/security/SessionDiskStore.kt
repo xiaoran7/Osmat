@@ -1,0 +1,126 @@
+package dev.tanner.osmat.security
+
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+/**
+ * Per-session atomic file persistence (`sessions/<sha256>.json`) and idempotent one-time
+ * migration from legacy `sessions.json` for [SecureConfigStore].
+ *
+ * Author: Tanner
+ */
+internal class SessionDiskStore(
+    private val storageDir: File,
+    private val json: Json,
+) {
+    val sessionsDir: File get() = File(storageDir, SESSIONS_DIR_NAME)
+    val legacyFile: File get() = File(storageDir, LEGACY_SESSIONS_FILE)
+
+    fun sessionFile(sessionId: String): File = File(sessionsDir, sessionFileName(sessionId))
+
+    fun writeSession(record: SecureConfigStore.StoredSessionRecord) {
+        sessionsDir.mkdirs()
+        val target = sessionFile(record.id)
+        val tmp = File(sessionsDir, "${target.name}.tmp")
+        val bytes = json.encodeToString(record).toByteArray(StandardCharsets.UTF_8)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            if (tmp.isFile) runCatching { tmp.delete() }
+            throw t
+        }
+    }
+
+    fun deleteSession(sessionId: String) {
+        val target = sessionFile(sessionId)
+        if (target.isFile) runCatching { target.delete() }
+        val tmp = File(sessionsDir, "${target.name}.tmp")
+        if (tmp.isFile) runCatching { tmp.delete() }
+    }
+
+    fun loadAll(): List<SecureConfigStore.StoredSessionRecord> {
+        val byId = LinkedHashMap<String, SecureConfigStore.StoredSessionRecord>()
+        readExistingSessions(byId)
+
+        if (legacyFile.isFile) {
+            val legacyRecords = runCatching {
+                json.decodeFromString<List<SecureConfigStore.StoredSessionRecord>>(
+                    legacyFile.readText(StandardCharsets.UTF_8),
+                )
+            }.getOrNull()
+
+            if (legacyRecords != null) {
+                val capped = legacyRecords
+                    .sortedByDescending { it.updatedAt }
+                    .take(SessionStoreSupport.MAX_SESSIONS)
+                var allMigrated = true
+                for (rec in capped) {
+                    val existing = byId[rec.id]
+                    if (existing == null || rec.updatedAt > existing.updatedAt) {
+                        val migrated = runCatching { writeSession(rec) }.isSuccess
+                        if (!migrated) allMigrated = false
+                        byId[rec.id] = rec
+                    }
+                }
+                if (allMigrated) {
+                    runCatching { legacyFile.delete() }
+                    val legacyTmp = File(storageDir, "$LEGACY_SESSIONS_FILE.tmp")
+                    if (legacyTmp.isFile) runCatching { legacyTmp.delete() }
+                }
+            }
+        }
+
+        return byId.values
+            .sortedByDescending { it.updatedAt }
+            .take(SessionStoreSupport.MAX_SESSIONS)
+    }
+
+    private fun readExistingSessions(dest: MutableMap<String, SecureConfigStore.StoredSessionRecord>) {
+        val files = sessionsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
+        for (file in files) {
+            val record = runCatching {
+                json.decodeFromString<SecureConfigStore.StoredSessionRecord>(
+                    file.readText(StandardCharsets.UTF_8),
+                )
+            }.getOrNull() ?: continue
+            val prev = dest[record.id]
+            if (prev == null || record.updatedAt > prev.updatedAt) {
+                dest[record.id] = record
+            }
+        }
+    }
+
+    companion object {
+        const val SESSIONS_DIR_NAME = "sessions"
+        const val LEGACY_SESSIONS_FILE = "sessions.json"
+
+        fun sessionFileName(sessionId: String): String = "${sha256Hex(sessionId)}.json"
+
+        private fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(StandardCharsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+    }
+}

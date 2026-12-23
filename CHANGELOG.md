@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 会话持久化拆分单会话原子文件存储（`SessionDiskStore.kt`，`sessions/<sha256>.json`）并实现一次性幂等迁移、`MAX_SESSIONS = 50` 淘汰同步清理旧文件、`memoryFileLock`/`sessionStateLock`/`sessionIoLock` 锁解耦与 `@Volatile sessionsSnapshot` 无锁读，消除 50 会话全量重写写放大与 `fsync` 阻塞并发读取。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
