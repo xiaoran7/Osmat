@@ -1,23 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
+  DagNodeState,
   ModelDescriptor,
   OsmatDiyProfile,
   SessionTreeEntry
 } from '@osmat/protocol';
 import {
   PI_CORE_TOOLS,
+  advanceDagFrontier,
   analyzeTaskPrompt,
   buildInteractiveRunTrace,
   buildPiSystemDelta,
   checkNoSleepPollingCommand,
   computeLineHash2,
   escalateDagNode,
+  finalizeDagNodes,
   formatHashlines,
   parseEscalationSignal,
   planFrontierDag,
   projectSessionBranch,
   routeTaskAndModel,
   streamLiveOrSimulatedTurn,
+  unskipDownstreamDagNodes,
   verifyAndApplyHashlineEdit,
   verifyClaimReceipt,
   verifyReadBeforeWriteLock
@@ -348,6 +352,66 @@ describe('@osmat/harness — Pi SystemDelta, Session Branch Projection & Frontie
     expect(origin?.residency).toBe('persisted_only');
     expect(escalated.some((n) => n.category === 'deep-high' && n.status === 'running')).toBe(true);
     expect(escalated.filter((n) => n.residency === 'resident').length).toBeLessThanOrEqual(2);
+  });
+
+  it('propagates transitive skip in non-topological order before computing maxResident, and supports finalizeDagNodes / unskipDownstreamDagNodes', () => {
+    const base = (id: string, dependsOn: string[], status: DagNodeState['status'], residency: DagNodeState['residency']): DagNodeState => ({
+      id,
+      title: id,
+      category: 'quick',
+      assignedModel: FRONTIER_MODEL.id,
+      dependsOn,
+      status,
+      residency,
+    });
+
+    // Reverse topological order: d -> c -> b -> a (failed), plus independent ready branches r1, r2, r3
+    const nonTopo: DagNodeState[] = [
+      base('d', ['c'], 'pending', 'queued'),
+      base('c', ['b'], 'ready', 'resident'),
+      base('b', ['a'], 'pending', 'queued'),
+      base('a', [], 'failed', 'resident'),
+      base('r1', [], 'pending', 'queued'),
+      base('r2', [], 'pending', 'queued'),
+      base('r3', [], 'pending', 'queued'),
+    ];
+
+    const advanced = advanceDagFrontier(nonTopo, 2);
+    const byId = new Map(advanced.map((n) => [n.id, n]));
+    expect(byId.get('a')?.residency).toBe('persisted_only');
+    expect(byId.get('b')).toMatchObject({ status: 'skipped', residency: 'persisted_only' });
+    expect(byId.get('c')).toMatchObject({ status: 'skipped', residency: 'persisted_only' });
+    expect(byId.get('d')).toMatchObject({ status: 'skipped', residency: 'persisted_only' });
+    // Skipped nodes do not consume maxResident slots; exactly 2 independent ready nodes become resident
+    expect(byId.get('r1')).toMatchObject({ status: 'ready', residency: 'resident' });
+    expect(byId.get('r2')).toMatchObject({ status: 'ready', residency: 'resident' });
+    expect(byId.get('r3')).toMatchObject({ status: 'ready', residency: 'queued' });
+    expect(advanced.filter((n) => n.residency === 'resident')).toHaveLength(2);
+
+    // unskipDownstreamDagNodes restores multi-hop skipped chain without altering root or unrelated nodes
+    const unskipped = unskipDownstreamDagNodes(
+      advanced.map((n) => (n.id === 'b' ? { ...n, status: 'running', residency: 'resident' } : n)),
+      'b',
+    );
+    const unskippedById = new Map(unskipped.map((n) => [n.id, n]));
+    expect(unskippedById.get('b')).toMatchObject({ status: 'running', residency: 'resident' });
+    expect(unskippedById.get('c')).toMatchObject({ status: 'pending', residency: 'queued' });
+    expect(unskippedById.get('d')).toMatchObject({ status: 'pending', residency: 'queued' });
+    expect(unskippedById.get('a')).toMatchObject({ status: 'failed', residency: 'persisted_only' });
+
+    // finalizeDagNodes converts running -> failed, pending/ready -> skipped on failed/aborted, and releases residency
+    const finalizedAborted = finalizeDagNodes(unskipped, 'aborted');
+    expect(finalizedAborted.every((n) => n.residency === 'persisted_only')).toBe(true);
+    expect(finalizedAborted.find((n) => n.id === 'b')?.status).toBe('failed');
+    expect(finalizedAborted.find((n) => n.id === 'c')?.status).toBe('skipped');
+    expect(finalizedAborted.find((n) => n.id === 'd')?.status).toBe('skipped');
+    expect(finalizedAborted.find((n) => n.id === 'r1')?.status).toBe('skipped');
+
+    const finalizedCompleted = finalizeDagNodes(unskipped, 'completed');
+    expect(finalizedCompleted.every((n) => n.residency === 'persisted_only')).toBe(true);
+    expect(finalizedCompleted.find((n) => n.id === 'a')?.status).toBe('failed');
+    expect(finalizedCompleted.find((n) => n.id === 'b')?.status).toBe('completed');
+    expect(finalizedCompleted.find((n) => n.id === 'c')?.status).toBe('completed');
   });
 });
 

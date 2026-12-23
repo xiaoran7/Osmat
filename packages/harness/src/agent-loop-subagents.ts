@@ -16,9 +16,11 @@ import {
   advanceDagFrontier,
   cloneDagNodes,
   escalateDagNode,
+  finalizeDagNodes,
   parseEscalationSignal,
   planFrontierDag,
   resolveModelForDagCategory,
+  unskipDownstreamDagNodes,
 } from './omo-dag.js';
 import { SessionPromptCache } from './system-prompt-engine.js';
 
@@ -261,7 +263,11 @@ export async function executeLiveOmoDagPrelude(params: {
     }),
   );
 
-  if (options.signal?.aborted) return null;
+  if (options.signal?.aborted) {
+    dag = finalizeDagNodes(dag, 'failed');
+    emitDag(dag);
+    return null;
+  }
 
   let escalated = false;
   let escalationTarget: TaskCategory | null = null;
@@ -291,12 +297,9 @@ export async function executeLiveOmoDagPrelude(params: {
   let activeModel = resolveModelForDagCategory('deep-low', options.model, available);
   const deepNode = dag.find((n) => n.id === 'dag-deep-low');
   if (deepNode && (deepNode.status === 'ready' || deepNode.status === 'skipped')) {
-    dag = dag.map((n) =>
-      n.id === 'dag-deep-low'
-        ? { ...n, status: 'running', residency: 'resident' }
-        : n.id === 'dag-claim-receipt' && n.status === 'skipped'
-          ? { ...n, status: 'pending' }
-          : n,
+    dag = unskipDownstreamDagNodes(
+      dag.map((n) => (n.id === 'dag-deep-low' ? { ...n, status: 'running', residency: 'resident' } : n)),
+      'dag-deep-low',
     );
   }
 
