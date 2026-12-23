@@ -6,12 +6,26 @@
  *
  * Author: Tanner
  */
-import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
+import {
+  acquireStdioConnection,
+  armHttpSessionIdleTimer,
+  buildMcpServerSignature,
+  configureLocalMcpPool,
+  deleteHttpSessionEntry,
+  disposeLocalMcpPool,
+  getHttpSessionPool,
+  getLocalMcpPoolStats,
+  setHttpSessionEntry,
+  type CachedHttpSession,
+  type McpInvokeResult,
+} from './mcp-pool.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
+
+export { configureLocalMcpPool, disposeLocalMcpPool, getLocalMcpPoolStats };
 
 export interface LocalMcpServerConfig {
   name: string;
@@ -139,116 +153,12 @@ async function invokeStdioMcp(
   method: 'tools/list' | 'tools/call',
   params: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<McpInvokeResult> {
   if (!cfg.command) return { ok: false, error: 'Missing stdio MCP command.' };
+  if (signal?.aborted) return { ok: false, error: 'MCP stdio request aborted.' };
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
-  return new Promise((resolveDone) => {
-    let settled = false;
-    const child = spawn(cfg.command!, cfg.args ?? [], {
-      cwd: cfg.cwd,
-      env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    let stdoutBuf = '';
-    let stderrTail = '';
-    const pending = new Map<number, (msg: Record<string, unknown>) => void>();
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      try { child.stdin?.end(); } catch { /* ignore */ }
-      try { child.kill(); } catch { /* ignore */ }
-    };
-    const finish = (res: { ok: boolean; result?: unknown; error?: string }) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolveDone(res);
-    };
-    const onAbort = () => finish({ ok: false, error: 'MCP stdio request aborted.' });
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
-      finish({ ok: false, error: `MCP stdio server "${cfg.name}" timed out after ${timeoutMs}ms.` });
-    }, timeoutMs);
-    timer.unref?.();
-
-    const sendFrame = (obj: Record<string, unknown>) => {
-      if (!child.stdin || child.stdin.destroyed) return;
-      child.stdin.write(`${JSON.stringify(obj)}\n`);
-    };
-
-    const requestRpc = (id: number, rpcMethod: string, rpcParams: Record<string, unknown>): Promise<Record<string, unknown>> =>
-      new Promise((res) => {
-        pending.set(id, res);
-        sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams });
-      });
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
-      let nl = stdoutBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = pending.get(msg.id);
-              if (handler) {
-                pending.delete(msg.id);
-                handler(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
-        nl = stdoutBuf.indexOf('\n');
-      }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-2000);
-    });
-    child.once('error', (err) => finish({ ok: false, error: `Failed to spawn MCP server "${cfg.name}": ${err.message}` }));
-    child.once('close', (code) => {
-      if (!settled) {
-        finish({ ok: false, error: `MCP stdio server "${cfg.name}" exited early (code=${code ?? -1})${stderrTail ? `: ${stderrTail.trim().slice(0, 300)}` : ''}` });
-      }
-    });
-
-    void (async () => {
-      try {
-        const initRes = await requestRpc(1, 'initialize', {
-          protocolVersion: MCP_PROTOCOL_VERSION,
-          capabilities: {},
-          clientInfo: { name: 'osmat', version: '2.6.8' },
-        });
-        if (isPlainRecord(initRes.error)) {
-          finish({ ok: false, error: String(initRes.error.message ?? 'MCP initialize failed') });
-          return;
-        }
-        sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
-        const callRes = await requestRpc(2, method, params);
-        if (isPlainRecord(callRes.error)) {
-          finish({ ok: false, error: String(callRes.error.message ?? JSON.stringify(callRes.error)) });
-          return;
-        }
-        const isToolErr = isPlainRecord(callRes.result) && callRes.result.isError === true;
-        finish({
-          ok: !isToolErr,
-          result: callRes.result,
-          ...(isToolErr ? { error: extractMcpTextContent(callRes.result) } : {}),
-        });
-      } catch (err) {
-        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
-      }
-    })();
-  });
+  const conn = acquireStdioConnection(cfg);
+  return conn.call(method, params, timeoutMs, signal);
 }
 
 async function invokeHttpMcp(
@@ -257,7 +167,7 @@ async function invokeHttpMcp(
   params: Record<string, unknown>,
   fetchImpl?: typeof fetch,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<McpInvokeResult> {
   if (!cfg.url) return { ok: false, error: 'Missing HTTP MCP url.' };
   const fn = createProxyAwareServerFetch(fetchImpl);
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
@@ -270,7 +180,7 @@ async function invokeHttpMcp(
   const postRpc = async (
     payload: Record<string, unknown>,
     sessionId?: string,
-  ): Promise<{ ok: boolean; msg?: Record<string, unknown>; sessionId?: string; error?: string }> => {
+  ): Promise<{ ok: boolean; status?: number; msg?: Record<string, unknown>; sessionId?: string; error?: string }> => {
     const timeoutSig = AbortSignal.timeout(timeoutMs);
     const mergedSig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
     const headers = sessionId ? { ...baseHeaders, 'mcp-session-id': sessionId } : baseHeaders;
@@ -283,35 +193,55 @@ async function invokeHttpMcp(
     });
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => undefined);
-      return { ok: false, error: `HTTP ${res.status}: Redirect blocked for MCP server "${cfg.name}".` };
+      return { ok: false, status: res.status, error: `HTTP ${res.status}: Redirect blocked for MCP server "${cfg.name}".` };
     }
     const nextSessionId = res.headers.get('mcp-session-id') || sessionId;
     const text = await res.text().catch(() => '');
     if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}: ${text.trim().slice(0, 300) || res.statusText}` };
+      return { ok: false, status: res.status, error: `HTTP ${res.status}: ${text.trim().slice(0, 300) || res.statusText}` };
     }
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     if (ct.includes('text/event-stream')) {
       const msgs = parseSseJsonRpcMessages(text);
       const target = msgs.find((m) => m.id === payload.id) ?? msgs[msgs.length - 1];
-      return target ? { ok: true, msg: target, sessionId: nextSessionId } : { ok: false, error: 'Empty SSE MCP response.' };
+      return target
+        ? { ok: true, status: res.status, msg: target, sessionId: nextSessionId }
+        : { ok: false, status: res.status, error: 'Empty SSE MCP response.' };
     }
-    if (!text.trim()) return { ok: true, sessionId: nextSessionId };
+    if (!text.trim()) return { ok: true, status: res.status, sessionId: nextSessionId };
     const parsed = JSON.parse(text);
     return isPlainRecord(parsed)
-      ? { ok: true, msg: parsed, sessionId: nextSessionId }
-      : { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server.' };
+      ? { ok: true, status: res.status, msg: parsed, sessionId: nextSessionId }
+      : { ok: false, status: res.status, error: 'Malformed JSON-RPC response from HTTP MCP server.' };
   };
 
-  try {
-    const init = await postRpc({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'osmat', version: '2.6.8' } },
+  const pool = getHttpSessionPool(fetchImpl);
+  const key = buildMcpServerSignature(cfg);
+
+  const initializeSession = (): Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }> => {
+    const existing = pool.inFlightInit.get(key);
+    if (existing) return existing;
+    const task = (async () => {
+      const init = await postRpc({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'osmat', version: '2.6.8' } },
+      });
+      if (!init.ok) return { ok: false, error: init.error };
+      if (init.msg && isPlainRecord(init.msg.error)) {
+        return { ok: false, error: String(init.msg.error.message ?? JSON.stringify(init.msg.error)) };
+      }
+      const session = setHttpSessionEntry(pool.sessions, key, init.sessionId);
+      return { ok: true, session };
+    })().finally(() => {
+      if (pool.inFlightInit.get(key) === task) pool.inFlightInit.delete(key);
     });
-    if (!init.ok) return { ok: false, error: init.error };
-    const call = await postRpc({ jsonrpc: '2.0', id: 2, method, params }, init.sessionId);
+    pool.inFlightInit.set(key, task);
+    return task;
+  };
+
+  const finalizeCall = (call: { ok: boolean; msg?: Record<string, unknown>; error?: string }): McpInvokeResult => {
     if (!call.ok) return { ok: false, error: call.error };
     if (call.msg && isPlainRecord(call.msg.error)) {
       return { ok: false, error: String(call.msg.error.message ?? JSON.stringify(call.msg.error)) };
@@ -319,6 +249,41 @@ async function invokeHttpMcp(
     const result = call.msg?.result;
     const isToolErr = isPlainRecord(result) && result.isError === true;
     return { ok: !isToolErr, result, ...(isToolErr ? { error: extractMcpTextContent(result) } : {}) };
+  };
+
+  try {
+    let session = pool.sessions.get(key);
+    let usedWarmSession = false;
+    if (session) {
+      usedWarmSession = true;
+      // Refresh LRU position and idle TTL.
+      pool.sessions.delete(key);
+      pool.sessions.set(key, session);
+      armHttpSessionIdleTimer(pool.sessions, key, session);
+    } else {
+      const initRes = await initializeSession();
+      if (!initRes.ok || !initRes.session) return { ok: false, error: initRes.error };
+      session = initRes.session;
+    }
+
+    let call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, session.sessionId);
+    if (!call.ok && (call.status === 400 || call.status === 404)) {
+      deleteHttpSessionEntry(pool.sessions, key);
+      if (usedWarmSession) {
+        const reinit = await initializeSession();
+        if (!reinit.ok || !reinit.session) return { ok: false, error: reinit.error };
+        session = reinit.session;
+        call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, session.sessionId);
+        if (!call.ok && (call.status === 400 || call.status === 404)) {
+          deleteHttpSessionEntry(pool.sessions, key);
+        }
+      }
+    }
+    if (call.ok && call.sessionId && pool.sessions.get(key) === session) {
+      session.sessionId = call.sessionId;
+      armHttpSessionIdleTimer(pool.sessions, key, session);
+    }
+    return finalizeCall(call);
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

@@ -31,6 +31,7 @@ import { DovetPluginStore } from './dovet-plugin-store.js';
 import { FcmPushService, OSMAT_FCM_CHANNEL_ID, buildSignedGoogleJwtAssertion, type FcmPushServiceOptions } from './fcm-push.js';
 import { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { MagpiePluginStore } from './magpie-plugin-store.js';
+import { disposeLocalMcpPool } from './mcp-client.js';
 import { ensureOsmatAcpPluginInstalled, removeLocalHubRuntimeFile, writeLocalHubRuntimeFile } from './osmat-acp-plugin-bridge.js';
 import { OsmatDiskPersistence, type PersistedHubSnapshot } from './persistence.js';
 import { migrateLegacyRunnerConfig, resolveDefaultOsmatHomeDir, syncRunnerGatewayHint, type LegacyRunnerMigrationResult, type OsmatHomeLayout } from './osmat-home.js';
@@ -712,7 +713,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     await stopAllBackgroundProcesses();
     await Promise.all([store.flush(), productStore.flush()]);
     productStore.close();
-    collab.close(); disposeQuickJsWarmPool();
+    collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
   };
   shutdownHubFn = shutdown;
 
