@@ -41,7 +41,7 @@ import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { magpieToolSchema } from './magpie-plugin-store.js';
 import { maskSecretKey } from './product-store.js';
 import { resolvePreviewPrompt } from './prompt-preview.js';
-import { resolveWorkspaceSkills } from './skill-sync.js';
+import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -272,7 +272,7 @@ export async function handleProductRuntimeRoute(
 
     const compileParams = {
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
-      skills: resolveWorkspaceSkills(productStore, resolvedWsRoot).skills,
+      skills: (await resolveWorkspaceSkillsAsync(productStore, resolvedWsRoot)).skills,
       memory: productStore.getMemoryState(),
       startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
     };
@@ -557,7 +557,7 @@ export async function handleProductRuntimeRoute(
       // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
       const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);
       // Resolve layered builtin + global + project skills without persisting project skills globally
-      const scopedSkills = resolveWorkspaceSkills(productStore, effectiveWsRoot);
+      const scopedSkills = await resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot);
 
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,

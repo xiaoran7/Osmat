@@ -181,6 +181,10 @@ export class ProductStore {
     this.skillSync.reconcileIfStale(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
+  async syncDiskSkillsIfStaleAsync(force = false): Promise<boolean> {
+    return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
+  }
+
   getRevision(): number { return this.revision; }
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
@@ -634,8 +638,14 @@ export class ProductStore {
     return res;
   }
 
-  listSkills(): SkillDocument[] { this.syncDiskSkillsIfStale(); return this.skillsRegistry.list(); }
-  getSkill(id: string): SkillDocument | undefined { this.syncDiskSkillsIfStale(); return this.skillsRegistry.view(id); }
+  listSkills(options?: { skipSync?: boolean }): SkillDocument[] {
+    if (!options?.skipSync) this.syncDiskSkillsIfStale();
+    return this.skillsRegistry.list();
+  }
+  getSkill(id: string, options?: { skipSync?: boolean }): SkillDocument | undefined {
+    if (!options?.skipSync) this.syncDiskSkillsIfStale();
+    return this.skillsRegistry.view(id);
+  }
   createSkill(input: { id?: string; name: string; category?: SkillCategory; summary: string; content: string; autoLoad?: boolean; enabled?: boolean; requiresTools?: string[] }) {
     return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'create', input });
   }
