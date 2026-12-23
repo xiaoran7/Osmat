@@ -18,14 +18,16 @@ internal class FloatingSessionWindow(
     private val owner: MainActivity,
     private val browser: WebView,
     private var palette: OverlayColors,
+    private val initialDock: OsmatWorkOverlayView.Dock = OsmatWorkOverlayView.Dock.RIGHT,
     private val onExpanded: (Boolean) -> Unit,
+    private val onDockChanged: (OsmatWorkOverlayView.Dock) -> Unit = {},
     private val onClose: () -> Unit,
 ) {
     private val parent = browser.parent as FrameLayout
     private val originalLayout = browser.layoutParams
     private val manager = owner.applicationContext.getSystemService(WindowManager::class.java)
     private var active = false
-    private var expanded = true
+    private var expanded = initialDock == OsmatWorkOverlayView.Dock.NONE
     private val params = WindowManager.LayoutParams(
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -33,20 +35,54 @@ internal class FloatingSessionWindow(
         PixelFormat.TRANSLUCENT,
     ).apply {
         gravity = Gravity.TOP or Gravity.LEFT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            fitInsetsTypes = 0
+        }
         softInputMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         title = "Osmat Session"
     }
-    private val root = OsmatWorkOverlayView(owner, manager, params) {
-        expanded = it
-        onExpanded(it)
-        updateFocusFlags()
-    }
+    private val root = OsmatWorkOverlayView(
+        context = owner,
+        manager = manager,
+        params = params,
+        onExpanded = { isExpanded ->
+            expanded = isExpanded
+            onExpanded(isExpanded)
+            updateFocusFlags()
+            syncBrowserLifecycle(isExpanded)
+        },
+        onDockChanged = onDockChanged,
+    )
     private val controls = WorkOverlayControls(owner, ::back, root::collapse, onClose, root.dragListener())
 
     private fun back() {
         browser.evaluateJavascript("Boolean(window.__osmatHandleAndroidBack?.())") { handled ->
             if (root.isAttachedToWindow && expanded && handled != "true") root.collapse()
+        }
+    }
+
+    private fun syncBrowserLifecycle(isExpanded: Boolean) {
+        if (isExpanded) {
+            runCatching {
+                browser.onResume()
+                browser.resumeTimers()
+                browser.invalidate()
+                browser.postInvalidateOnAnimation()
+            }
+            owner.pushSafeAreaInsetsToWebView()
+        } else if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            runCatching {
+                browser.onPause()
+                browser.pauseTimers()
+            }
         }
     }
 
@@ -69,14 +105,14 @@ internal class FloatingSessionWindow(
     }
 
     fun show(hidden: Boolean) {
-        root.setup(controls)
+        val startDock = if (initialDock == OsmatWorkOverlayView.Dock.NONE) OsmatWorkOverlayView.Dock.RIGHT else initialDock
+        expanded = false
+        root.setup(controls, startDock)
         applyColors(palette)
         hideForCapture(hidden)
         manager.addView(root, params)
         parent.removeView(browser)
         root.content.addView(browser, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        browser.onResume()
-        browser.resumeTimers()
         owner.pushSafeAreaInsetsToWebView()
     }
 
