@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { clearAgentHubInsightsCache, preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { syncControlPhaseForSession } from '../lib/codexControlView';
@@ -170,6 +170,8 @@ export function useAgentHubStore(params: {
     idempotencyRef.current.clear();
     resetActionsRef.current();
     timersRef.current.clearAll();
+    snapshotRequest.current?.abort();
+    snapshotRequest.current = null;
     historyRequest.current?.abort();
     pendingRefresh.current = null;
     clearCachedRemoteSessionEvents();
@@ -244,6 +246,8 @@ export function useAgentHubStore(params: {
     snapshotRequest.current?.abort();
     const request = new AbortController();
     snapshotRequest.current = request;
+    const epoch = connectionEpochRef.current;
+    const scope = draftScopeRef.current;
     const hasData = runnersRef.current.length > 0 || sessionsRef.current.length > 0;
     if (!(opts?.silent ?? hasData)) setLoading(true);
     const snapshotStartedAt = Date.now();
@@ -254,6 +258,7 @@ export function useAgentHubStore(params: {
     });
     try {
       await readSessionSnapshots(request.signal, localFirst, current, snap => {
+        if (request.signal.aborted || connectionEpochRef.current !== epoch) return;
         if (!snap.configured) {
           setConfigured(false);
           resetConnection();
@@ -274,7 +279,7 @@ export function useAgentHubStore(params: {
             (scope, changes) => requestRemoteV3Json('/archives', { scope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
             () => onToastRef.current('归档已保存在本机，稍后重试同步'));
         }
-        if (!snap.gateway) syncPendingChoices(snap.sessions, draftScopeRef.current);
+        if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
         const prevRunners = runnersRef.current;
         const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
         const nextRunners = stabilizeRunners(prevRunners, merged);
@@ -326,7 +331,8 @@ export function useAgentHubStore(params: {
         }
       });
     } finally {
-      if (!request.signal.aborted) setLoading(false);
+      if (snapshotRequest.current === request) snapshotRequest.current = null;
+      if (!request.signal.aborted && connectionEpochRef.current === epoch) setLoading(false);
     }
   }, [hydrateRunnerHello, resetConnection, writeCache]);
 
@@ -438,6 +444,16 @@ export function useAgentHubStore(params: {
       }
     }
   }, [applyBindings, historySource, preloader, refreshSnapshot]);
+
+  const layoutEndpointKeyRef = useRef(endpointKey);
+  useLayoutEffect(() => {
+    if (layoutEndpointKeyRef.current === endpointKey) return;
+    layoutEndpointKeyRef.current = endpointKey;
+    connectionEpochRef.current += 1;
+    helloEpochRef.current += 1;
+    snapshotRequest.current?.abort();
+    snapshotRequest.current = null;
+  }, [endpointKey]);
 
   const prevEndpointKeyRef = useRef(initial.changed ? null : endpointKey);
   useEffect(() => {

@@ -101,8 +101,7 @@ export function useAgentHubEndpoint(settings: AgentHubEndpointSettings) {
     setRemotePreferenceScope(draftScope);
   }, [hub, stableAccount, revision, draftScope]);
   const writeCache = useCallback((snapshot: CachedAgentHubSnapshot) => {
-    const { hub, account } = previous.current;
-    writeCachedAgentHubSnapshot({ ...snapshot, endpoint: { hub, account } });
-  }, []);
+    writeCachedAgentHubSnapshot({ ...snapshot, endpoint: { hub, account: stableAccount } });
+  }, [hub, stableAccount]);
   return { initial, endpointKey: String(revision), draftScope, writeCache };
 }

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端切号快照中止与代次围栏：`useAgentHubEndpoint` 的 `writeCache` 改为绑定闭包捕获的 `{ hub, account: stableAccount }` 端点身份；`useAgentHubStore` 在 `resetConnection` 与 `endpointKey` 变更的 `useLayoutEffect` 同步中止 `snapshotRequest` 并递增连接代次，`refreshSnapshot` 按 `connectionEpochRef` 与捕获的 `draftScope` 守卫所有状态写入、偏好/归档同步、`writeCache` 与 `loading` 复位，杜绝账号/工作区切换窗口内的跨账号串台与缓存污染。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
