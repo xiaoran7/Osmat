@@ -392,6 +392,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const needsFtsRebuild = userVer > 0 && (userVer < 4 || !probeFtsTableAvailable(db));
     if (userVer > 0 && userVer < 4) {
       db.exec('DROP TABLE IF EXISTS session_fts;');
     }
@@ -416,6 +417,10 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
       db.exec("DELETE FROM kv_store WHERE k = 'session_ext_map'");
     }
 
+    if (needsFtsRebuild) {
+      db.exec('DELETE FROM session_title_fts_map;');
+    }
+
     try {
       db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_title_fts_map_rowid ON session_title_fts_map (fts_rowid);`);
     } catch { /* legacy DBs may contain pre-existing colliding rowids; new allocations still check uniqueness */ }
@@ -427,12 +432,43 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
     } catch {
       ftsMode = 'none';
     }
+    if (needsFtsRebuild && ftsMode === 'unicode61') {
+      rebuildSessionFtsIndex(db);
+    }
     db.exec('PRAGMA user_version = 7;');
     db.exec('COMMIT');
     return ftsMode;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
+  }
+}
+
+function rebuildSessionFtsIndex(db: SqliteDatabaseLike): void {
+  const stAllocTitleSeq = db.prepare('INSERT INTO session_title_fts_seq DEFAULT VALUES');
+  const stInsertFts = db.prepare('INSERT INTO session_fts (rowid, session_id, entry_id, body) VALUES (?, ?, ?, ?)');
+  const stInsertTitleMap = db.prepare('INSERT INTO session_title_fts_map (session_id, fts_rowid) VALUES (?, ?)');
+
+  const sessionRows = db.prepare('SELECT session_id, title FROM sessions').all();
+  for (let i = 0; i < sessionRows.length; i += 1) {
+    const row = sessionRows[i]!;
+    const sessionId = String(row.session_id);
+    const title = typeof row.title === 'string' ? row.title : '';
+    const tokenizedTitle = title ? tokenizeForFts(title) : '';
+    if (!tokenizedTitle.trim()) continue;
+    const seqRes = stAllocTitleSeq.run();
+    const titleRowId = -Number(seqRes.lastInsertRowid);
+    stInsertFts.run(titleRowId, sessionId, '__title__', tokenizedTitle);
+    stInsertTitleMap.run(sessionId, titleRowId);
+  }
+
+  const entryRows = db.prepare('SELECT row_id, session_id, entry_id, payload_json FROM session_entries').all();
+  for (let i = 0; i < entryRows.length; i += 1) {
+    const row = entryRows[i]!;
+    const content = extractEntryContent(row.payload_json);
+    const tokenizedContent = content ? tokenizeForFts(content) : '';
+    if (!tokenizedContent.trim()) continue;
+    stInsertFts.run(Number(row.row_id), String(row.session_id), String(row.entry_id), tokenizedContent);
   }
 }
 

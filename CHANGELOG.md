@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 SQLite 会话检索在 FTS5 分页越界返回空页时回退全表 `LIKE` 扫描并混用结果集的问题；同时在 `user_version` 1 至 3（或缺失 `session_fts`）升级至 v7 的同一事务中清理过期 `session_title_fts_map` 并全量回填 `session_fts` 索引，避免旧会话升级后不可检索。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
