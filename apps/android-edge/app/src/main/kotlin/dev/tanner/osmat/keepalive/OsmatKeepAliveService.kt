@@ -346,8 +346,8 @@ class OsmatKeepAliveService : Service() {
             .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
-            .addAction(0, getString(R.string.approval_action_approve), approvePi)
-            .addAction(0, getString(R.string.approval_action_deny), denyPi)
+            .addAction(buildInlineApproveAction(getString(R.string.approval_action_approve), approvePi))
+            .addAction(buildInlineDenyAction(getString(R.string.approval_action_deny), denyPi))
             .build()
 
         nm.notify(notifId, notification)
@@ -450,6 +450,22 @@ class OsmatKeepAliveService : Service() {
 
         internal fun inlineApprovalContentRequestCode(approvalId: String): Int =
             INLINE_APPROVAL_CONTENT_PI_BASE + inlineApprovalSlot(approvalId)
+
+        internal fun buildInlineApproveAction(
+            title: CharSequence,
+            pendingIntent: PendingIntent?,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, pendingIntent)
+                .setAuthenticationRequired(true)
+                .build()
+
+        internal fun buildInlineDenyAction(
+            title: CharSequence,
+            pendingIntent: PendingIntent?,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, pendingIntent)
+                .setAuthenticationRequired(false)
+                .build()
 
         internal fun buildInlineApprovalContentIntent(context: Context, sessionId: String?): Intent =
             Intent(context, MainActivity::class.java).apply {

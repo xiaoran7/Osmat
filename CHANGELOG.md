@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 内联审批与 FCM 回执对齐：`OsmatKeepAliveService` 为内联"允许执行"操作启用 `setAuthenticationRequired(true)`（锁屏点击触发系统解锁提示，保留"拒绝"锁屏直达与 `ApprovalActionReceiver` 锁屏兜底阻断）；`RemoteWorkMonitor` 新增 `RemoteWork.matchesSessionKey` 兼容缺 `runner_id` 的 `ah::<hubSessionId>` 取消审批与完成推送，并拒绝跨不同非空 `runner_id` 误匹配。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
