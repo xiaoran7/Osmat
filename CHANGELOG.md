@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 屏幕自动化实时分辨率与显示路由修复：`ShizukuStepExecutor` 每次实时抓取前重新查询 `backend.displaySize(displayId)`，归一化 `tap x y`、`scroll` 与文本回退均使用最新 `currentScreen` 宽高，并在 `tap #id` 过期校验中纳入分辨率变更检测；统一 `observeScreen` 与 `executeActions` 的显示目标路由（默认跟随活跃 `VirtualDisplay`、显式 `main_screen` 强制主屏 Display 0、无会话时显式 `virtual_display` 快速返回 `VIRTUAL_DISPLAY_UNAVAILABLE`），并在 `phone_screen_observe` 与跨设备 `observe` 入口透传可选 `display_mode`/`displayMode`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
