@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 组合框与浮层无障碍 Hook
+
+- 新增共享 Hook 模块 `apps/web/src/utils/useAccessibleOverlay.ts`（`useComboboxAria`、`usePortaledPopoverFocus`），补齐 `CommandPaletteModal`、`CheckpointsModal`、`ComposerSlashAndFileMenu`、本机与 AgentHub 远端双轨输入框以及四个 `document.body` 浮层（添加上下文、权限、上下文占用、Agent 选择器）的 WCAG 2.2 组合框语义、分组 `role="listbox"` 结构、`aria-pressed` 状态、键盘导航与焦点进出恢复，并补充行为单元测试。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

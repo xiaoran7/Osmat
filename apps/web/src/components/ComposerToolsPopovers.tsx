@@ -5,7 +5,7 @@
  * - Permissions for the local composer
  * Author: Tanner
  */
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { registerOverlayBackHandler } from './Primitives';
 import { createPortal } from 'react-dom';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
@@ -13,6 +13,7 @@ import { COMPOSER_PERMISSIONS, localComposerPermission } from '../lib/composerPe
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
+import { usePortaledPopoverFocus } from '../utils/useAccessibleOverlay';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import {
@@ -63,9 +64,11 @@ export function ComposerAddMenuPopover({
   }, [subView]);
   const [files, setFiles] = useState<WorkspaceTreeFileItem[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const boxStyle = useComposerPopoverStyle({
     anchorRef, composerCardRef, isMobile, desiredDesktopWidth: subView === 'overview' ? 276 : 348,
   });
+  usePortaledPopoverFocus({ open: true, ready: Boolean(boxStyle), panelRef, triggerRef: anchorRef });
 
   const openWorkspaceFiles = () => {
     setSubView('files');
@@ -97,6 +100,8 @@ export function ComposerAddMenuPopover({
 
   return createPortal(
     <div
+      ref={panelRef}
+      tabIndex={-1}
       data-composer-popover="add"
       className="composer-model-popover is-portaled composer-add-menu"
       role="dialog"
@@ -263,15 +268,19 @@ export function ComposerPermissionPopover({
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const permission = localComposerPermission(store.harnessMode);
   const boxStyle = useComposerPopoverStyle({
     anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 264, align: 'end',
   });
+  usePortaledPopoverFocus({ open: true, ready: Boolean(boxStyle), panelRef, triggerRef: anchorRef });
 
   if (typeof document === 'undefined') return null;
 
   return createPortal(
     <div
+      ref={panelRef}
+      tabIndex={-1}
       data-composer-popover="permission"
       className="composer-model-popover is-portaled"
       role="dialog"

@@ -3,7 +3,7 @@
  * Pure matcher exported for deterministic unit testing; zero native colorful Emoji; weights 400/500/600.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import type { SkillDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import { formatRemoteAgentDisplayName } from '../lib/agenthubWorkspaceFormat';
@@ -477,6 +477,8 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
   isEn,
   agentId,
   agentLabel,
+  listboxId,
+  getOptionId,
 }: {
   match: ComposerAutocompleteMatch | null;
   activeIndex: number;
@@ -485,7 +487,13 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
   isEn: boolean;
   agentId?: string;
   agentLabel?: string;
+  listboxId?: string;
+  getOptionId?: (idx: number) => string;
 }) {
+  const autoId = useId();
+  const resolvedListboxId = listboxId ?? `composer-slash-lb-${autoId}`;
+  const headerId = `${resolvedListboxId}-label`;
+  const resolveOptionId = (idx: number) => (getOptionId ? getOptionId(idx) : `${resolvedListboxId}-opt-${idx}`);
   const activeOptionRef = useRef<HTMLButtonElement | null>(null);
   const mouseDownSelectedIdRef = useRef<string | null>(null);
 
@@ -508,9 +516,7 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
 
   return (
     <div
-      role="listbox"
       className="composer-slash-menu"
-      aria-label={match.mode === 'slash' ? (isEn ? 'Slash commands' : '斜杠命令') : (isEn ? 'Workspace files' : '工作区文件')}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -526,6 +532,7 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
       }}
     >
       <div
+        id={headerId}
         style={{
           display: 'flex',
           alignItems: 'center',
@@ -544,69 +551,77 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
             : (isEn ? 'Workspace Files' : '引用工作区文件')}
         </span>
       </div>
-      {match.items.map((item, idx) => {
-        const selected = idx === activeIndex;
-        return (
-          <button
-            key={item.id}
-            ref={selected ? activeOptionRef : undefined}
-            type="button"
-            role="option"
-            aria-selected={selected}
-            onMouseEnter={() => onHoverIndex(idx)}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              mouseDownSelectedIdRef.current = item.id;
-              onSelect(item);
-            }}
-            onClick={() => {
-              if (mouseDownSelectedIdRef.current === item.id) {
+      <div
+        id={resolvedListboxId}
+        role="listbox"
+        aria-labelledby={headerId}
+        style={{ display: 'flex', flexDirection: 'column', gap: 2 }}
+      >
+        {match.items.map((item, idx) => {
+          const selected = idx === activeIndex;
+          return (
+            <button
+              key={item.id}
+              id={resolveOptionId(idx)}
+              ref={selected ? activeOptionRef : undefined}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              onMouseEnter={() => onHoverIndex(idx)}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                mouseDownSelectedIdRef.current = item.id;
+                onSelect(item);
+              }}
+              onClick={() => {
+                if (mouseDownSelectedIdRef.current === item.id) {
+                  mouseDownSelectedIdRef.current = null;
+                  return;
+                }
                 mouseDownSelectedIdRef.current = null;
-                return;
-              }
-              mouseDownSelectedIdRef.current = null;
-              onSelect(item);
-            }}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              width: '100%',
-              textAlign: 'left',
-              padding: '6px 9px',
-              borderRadius: 8,
-              border: 'none',
-              cursor: 'pointer',
-              background: selected ? 'var(--remote-surface-2, rgba(15, 23, 42, 0.06))' : 'transparent',
-              color: 'var(--remote-ink)',
-            }}
-          >
-            <span style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0, overflow: 'hidden' }}>
-              <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, flexShrink: 0 }}>
-                {item.label}
+                onSelect(item);
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                width: '100%',
+                textAlign: 'left',
+                padding: '6px 9px',
+                borderRadius: 8,
+                border: 'none',
+                cursor: 'pointer',
+                background: selected ? 'var(--remote-surface-2, rgba(15, 23, 42, 0.06))' : 'transparent',
+                color: 'var(--remote-ink)',
+              }}
+            >
+              <span style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0, overflow: 'hidden' }}>
+                <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, flexShrink: 0 }}>
+                  {item.label}
+                </span>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 400,
+                    color: 'var(--remote-secondary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {item.description}
+                </span>
               </span>
-              <span
-                style={{
-                  fontSize: 12,
-                  fontWeight: 400,
-                  color: 'var(--remote-secondary)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {item.description}
-              </span>
-            </span>
-            {match.mode === 'file' && item.badge ? (
-              <span className="pill" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                {item.badge}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
+              {match.mode === 'file' && item.badge ? (
+                <span className="pill" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                  {item.badge}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 });

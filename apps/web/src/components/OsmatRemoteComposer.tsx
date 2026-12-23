@@ -26,6 +26,7 @@ import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
+import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import {
   ComposerApprovalBanner, ComposerDelegateFolderModal,
@@ -304,6 +305,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     codexGoal: activeRemoteAgentId === 'codex' && activeRemoteRunner?.codexGoal,
     disableFileMention: Boolean(activeRemoteLaunch), isCurrentSessionRunning, store, isEn,
     writeDraft: writeSessionDraft,
+  });
+  const acCombobox = useComboboxAria({
+    open: Boolean(acMatch && acMatch.items.length > 0),
+    activeIndex: acIndex,
+    itemCount: acMatch?.items.length ?? 0,
   });
 
   if (collapsed) {
@@ -586,6 +592,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
             match={acMatch} activeIndex={acIndex} onHoverIndex={setAcIndex} onSelect={applyAutocompleteItem} isEn={isEn}
             agentId={activeRemoteLaunch ? activeRemoteAgentId : 'osmat'}
             agentLabel={activeRemoteLaunch ? activeRemoteAgentLabel : undefined}
+            listboxId={acCombobox.listboxId}
+            getOptionId={acCombobox.getOptionId}
           />
           <ComposerInput
             attachments={attachedImages.length > 0 && <ComposerImageTray images={attachedImages} onRemove={id => store.removeImageAttachment?.(id)} />}
@@ -599,6 +607,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               ref={textareaRef}
               id="osmat-remote-prompt"
               rows={1}
+              {...acCombobox.comboboxProps}
               placeholder={isCurrentSessionRunning ? queueDefault ? t.remoteQueuePlaceholder : t.remoteSteerPlaceholder : t.composerPlaceholder}
               value={composerText}
               onChange={(e) => { setAcIndex(0); store.setComposerText(e.target.value); syncCursorFromTextarea(e.target); }}

@@ -14,6 +14,7 @@ import { useCheckpointDiffs } from '../state/useCheckpointDiffs';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
+import { isImeComposingEvent, useComboboxAria } from '../utils/useAccessibleOverlay';
 import {
   IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
@@ -301,6 +302,24 @@ export function CommandPaletteModal({
   }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onSwitchStage]);
 
   const filtered = useMemo(() => filterPaletteEntries(allItems, query), [allItems, query]);
+  const combobox = useComboboxAria({
+    open: store.commandPaletteOpen && filtered.length > 0,
+    activeIndex: activeIdx,
+    itemCount: filtered.length,
+  });
+  const groupedFiltered = useMemo(() => {
+    const groups: Array<{ key: PaletteGroupKey; labelId: string; items: Array<{ item: PaletteEntry; idx: number }> }> = [];
+    for (let idx = 0; idx < filtered.length; idx += 1) {
+      const item = filtered[idx]!;
+      const last = groups[groups.length - 1];
+      if (last && last.key === item.group) {
+        last.items.push({ item, idx });
+      } else {
+        groups.push({ key: item.group, labelId: `${combobox.listboxId}-grp-${item.group}-${groups.length}`, items: [{ item, idx }] });
+      }
+    }
+    return groups;
+  }, [filtered, combobox.listboxId]);
 
   useEffect(() => { setActiveIdx(0); }, [query]);
 
@@ -309,6 +328,7 @@ export function CommandPaletteModal({
   }, [activeIdx]);
 
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingEvent(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (filtered.length > 0) setActiveIdx((p) => (p + 1) % filtered.length);
@@ -317,8 +337,7 @@ export function CommandPaletteModal({
       if (filtered.length > 0) setActiveIdx((p) => (p - 1 + filtered.length) % filtered.length);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
-      if (native.isComposing || native.keyCode === 229 || (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50)) return;
+      if (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50) return;
       filtered[activeIdx]?.run();
     }
   };
@@ -336,6 +355,7 @@ export function CommandPaletteModal({
           autoFocus
           placeholder={t.cmdkPlaceholder}
           aria-label={t.cmdkSearchAria}
+          {...combobox.comboboxProps}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
@@ -347,14 +367,14 @@ export function CommandPaletteModal({
       </div>
 
       {filtered.length > 0 ? (
-        <div ref={listRef} className="cmdk-list" role="listbox" aria-label={t.cmdkResultsAria}>
-          {filtered.map((item, idx) => {
-            const prev = idx > 0 ? filtered[idx - 1] : undefined;
-            const showGroup = !prev || prev.group !== item.group;
-            return (
-              <div key={item.id}>
-                {showGroup ? <div className="cmdk-group-label">{groupLabels[item.group]}</div> : null}
+        <div ref={listRef} id={combobox.listboxId} className="cmdk-list" role="listbox" aria-label={t.cmdkResultsAria}>
+          {groupedFiltered.map((group) => (
+            <div key={group.labelId} role="group" aria-labelledby={group.labelId} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <div id={group.labelId} className="cmdk-group-label" role="presentation">{groupLabels[group.key]}</div>
+              {group.items.map(({ item, idx }) => (
                 <button
+                  key={item.id}
+                  id={combobox.getOptionId(idx)}
                   type="button"
                   role="option"
                   aria-selected={idx === activeIdx}
@@ -379,9 +399,9 @@ export function CommandPaletteModal({
                   </span>
                   {item.badge ? <span className="pill tabular">{item.badge}</span> : null}
                 </button>
-              </div>
-            );
-          })}
+              ))}
+            </div>
+          ))}
         </div>
       ) : (
         <div className="cmdk-list">
@@ -428,10 +448,10 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
       <div className="remote-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {sessionId ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button type="button" className={`btn btn-compact ${scope === 'session' ? 'btn-primary' : 'btn-subtle'}`} onClick={() => setScope('session')}>
+            <button type="button" aria-pressed={scope === 'session'} className={`btn btn-compact ${scope === 'session' ? 'btn-primary' : 'btn-subtle'}`} onClick={() => setScope('session')}>
               {t.checkpointsScopeSession(sessionList.length)}
             </button>
-            <button type="button" className={`btn btn-compact ${scope === 'all' ? 'btn-primary' : 'btn-subtle'}`} onClick={() => setScope('all')}>
+            <button type="button" aria-pressed={scope === 'all'} className={`btn btn-compact ${scope === 'all' ? 'btn-primary' : 'btn-subtle'}`} onClick={() => setScope('all')}>
               {t.checkpointsScopeAll(store.checkpoints.length)}
             </button>
           </div>

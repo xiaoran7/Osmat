@@ -6,13 +6,14 @@
  * Author: Tanner
  */
 import type { ContextEditPayload, SessionTreeEntry, WireTokenUsage } from '@osmat/protocol';
-import { useEffect, useMemo, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { estimateTextTokens } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
 import { getSessionRunUsage, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
 import type { OsmatProductStore } from '../types/product';
+import { usePortaledPopoverFocus } from '../utils/useAccessibleOverlay';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { IconClose } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
@@ -257,14 +258,18 @@ export function ContextUsageButton({
   children: ReactNode;
 }) {
   const [hovered, setHovered] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const style = useComposerPopoverStyle({
     open, anchorRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
   });
+  usePortaledPopoverFocus({ open, ready: Boolean(open && style), panelRef, triggerRef });
   const title = isEn ? 'Context window' : '上下文占用';
   const percentage = pct === null ? '' : `${pct < 10 ? pct.toFixed(1) : Math.round(pct)}%`;
   return (
     <div className="ctx-ring-wrap">
       <button
+        ref={triggerRef}
         type="button" className="ctx-ring-btn" data-composer-popover="context-trigger"
         aria-haspopup="dialog" aria-expanded={open} aria-label={[title, value, percentage].filter(Boolean).join(' · ')}
         onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
@@ -292,7 +297,7 @@ export function ContextUsageButton({
         </div>
       )}
       {open && style && createPortal(
-        <div data-composer-popover="context" role="dialog" aria-label={title}
+        <div ref={panelRef} tabIndex={-1} data-composer-popover="context" role="dialog" aria-label={title}
           className="composer-model-popover is-portaled ctx-ring-popover" style={style}>
           <div className="ctx-ring-pop-head">
             <div className="ctx-ring-pop-title">
