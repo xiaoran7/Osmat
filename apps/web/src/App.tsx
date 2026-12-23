@@ -43,6 +43,7 @@ import {
   useTauriDesktopLifecycle,
 } from './utils/tauriHostBridge';
 import { MOBILE_LAYOUT_QUERY, useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
+import { resolveWorkspaceDocumentTitle, useDocumentMetadata } from './utils/useDocumentMetadata';
 import {
   isSettingsChunkReady,
   preloadAgentHubMain,
@@ -220,20 +221,17 @@ export function App() {
     });
   }, [primaryStage, agentHub.activeTarget]);
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (primaryStage === 'local' && agentHub.activeSession) {
-      document.title = `${agentHub.activeSession.title} | Osmat`;
-    } else if (primaryStage === 'dovet') {
-      document.title = 'Dovet 跨端互传 | Osmat';
-    } else if (primaryStage === 'magpie') {
-      document.title = 'Magpie 控制台 | Osmat';
-    } else if (store.activeSession) {
-      document.title = `${store.activeSession.title} | Osmat`;
-    } else {
-      document.title = store.connectionMode === 'platform-gateway' ? 'Osmat' : 'Osmat Agent';
-    }
-  }, [primaryStage, agentHub.activeSession, store.activeSession, store.connectionMode]);
+  useDocumentMetadata({
+    locale: prefs.locale,
+    title: resolveWorkspaceDocumentTitle({
+      locale: prefs.locale,
+      settingsOpen: store.settingsOpen,
+      primaryStage,
+      remoteSessionTitle: agentHub.activeSession?.title,
+      localSessionTitle: store.activeSession?.title,
+      connectionMode: store.connectionMode,
+    }),
+  });
 
   const openSettingsAt = useCallback(
     (category: SettingsCategoryId, subView?: string) => {

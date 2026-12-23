@@ -25,6 +25,12 @@ import {
 } from './notificationsBridge';
 
 import { triggerTactileFeedback as triggerOsmatHaptic } from '../utils/interactionPhysics';
+import {
+  LEGACY_GATEWAY_LOCALE_KEY,
+  UI_PREFS_STORAGE_KEY,
+  readStoredLocale,
+  syncDocumentLanguage,
+} from '../utils/useDocumentMetadata';
 
 export {
   dispatchOsmatNotification,
@@ -138,7 +144,7 @@ export interface OsmatUiPreferences {
   crossDevice?: OsmatCrossDevicePrefs;
 }
 
-const PREFS_STORAGE_KEY = 'osmat.v24.ui-prefs';
+const PREFS_STORAGE_KEY = UI_PREFS_STORAGE_KEY;
 const IDB_NAME = 'osmat_media_store_v1';
 const IDB_STORE = 'wallpapers';
 const IDB_KEY = 'custom_backdrop_blob';
@@ -310,7 +316,10 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
     if (!raw) {
       cachedHapticsEnabled = DEFAULT_UI_PREFS.notifications.haptics;
       setCachedHapticsEnabled(DEFAULT_UI_PREFS.notifications.haptics);
-      return DEFAULT_UI_PREFS;
+      const fallbackLocale = readStoredLocale();
+      return fallbackLocale === DEFAULT_UI_PREFS.locale
+        ? DEFAULT_UI_PREFS
+        : { ...DEFAULT_UI_PREFS, locale: fallbackLocale };
     }
     const parsed = JSON.parse(raw) as Partial<OsmatUiPreferences>;
     const rawBg: Partial<OsmatBackgroundPrefs> = parsed.background ?? {};
@@ -370,7 +379,7 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       chatSchemaVer: CURRENT_CHAT_SCHEMA_VER,
     };
     return {
-      locale: parsed.locale === 'en' ? 'en' : 'zh',
+      locale: parsed.locale === 'en' || parsed.locale === 'zh' ? parsed.locale : readStoredLocale(),
       surfaceStyle,
       accent: migratedAccent,
       paletteVer: CURRENT_PALETTE_VER,
@@ -403,6 +412,7 @@ function writeStoredUiPrefs(prefs: OsmatUiPreferences): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    window.localStorage.removeItem(LEGACY_GATEWAY_LOCALE_KEY);
   } catch { /* ignore */ }
 }
 
@@ -431,7 +441,7 @@ export function computeEffectiveGlassBlurPx(bg: Pick<OsmatUiPreferences['backgro
 export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  root.lang = prefs.locale === 'en' ? 'en' : 'zh-CN';
+  syncDocumentLanguage(prefs.locale);
   root.dataset.surface = prefs.surfaceStyle;
   root.dataset.glassActive = prefs.surfaceStyle !== 'solid' ? 'true' : 'false';
   root.dataset.pureBlack = prefs.pureBlack && prefs.background.mode === 'none' ? 'true' : 'false';

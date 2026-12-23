@@ -530,9 +530,9 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         aria-labelledby={discardTitleId}
         onClose={() => void handleDiscardDialogClose()}
       >
-        <h1 id={discardTitleId} className="ctx-collab-dialog-title">
+        <h2 id={discardTitleId} className="ctx-collab-dialog-title">
           确认放弃隔离槽位？
-        </h1>
+        </h2>
         <p className="ctx-collab-dialog-body">
           将删除临时工作树并清理分支 <code>{pendingDiscardSlot?.branchName ?? ''}</code>，槽位内未合并改动不可恢复（主仓库文件与主依赖不受影响）。
         </p>

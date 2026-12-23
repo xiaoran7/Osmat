@@ -119,7 +119,7 @@ export function RemoteDesktopStatusCard({
 }: RemoteDesktopStatusCardProps) {
   return (
     <div className="rd-connect-card" role="status" aria-live="polite">
-      <h3>{deviceName} · {isEn ? 'Remote Control' : '远程操控'}</h3>
+      <h2 className="rd-connect-card-title">{deviceName} · {isEn ? 'Remote Control' : '远程操控'}</h2>
       <p>
         {isEn
           ? 'Reusing your authenticated osmat-runner public gateway channel — zero device codes or extra credentials required.'

@@ -542,7 +542,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                 ) : null}
                 {groupedTools.map(([groupName, items]) => (
                   <section key={groupName} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <h3 style={{ margin: 0, fontSize: '0.84375rem', fontWeight: 600, color: 'var(--remote-secondary)' }}>{groupName}（{items.length}）</h3>
+                    <h2 style={{ margin: 0, fontSize: '0.84375rem', fontWeight: 600, color: 'var(--remote-secondary)' }}>{groupName}（{items.length}）</h2>
                     <div className="grid-2" style={{ gap: 10 }}>
                       {items.map((schema) => (
                         <div key={schema.name} className="stat-tile" style={{ gap: 4 }}>

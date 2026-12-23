@@ -561,7 +561,7 @@
   gap: 14px;
 }
 
-.rd-connect-card h3 {
+.rd-connect-card .rd-connect-card-title {
   margin: 0;
   font-size: 18px;
   font-weight: 600;

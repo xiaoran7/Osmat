@@ -6,7 +6,7 @@
  * - Full-screen & single-window selection, mouse/wheel/keyboard/CJK-IME input, clipboard push, and mobile dock.
  * Author: Tanner
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import '../styles/device-remote.css';
 import {
   captureRunnerDesktopFrame,
@@ -427,6 +427,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     }
   }, [isEn, onToast, runnerId]);
 
+  const stageTitleId = useId();
+  const stageTitle = isEn ? `${target.deviceName} Remote Control` : `${target.deviceName} 远程操控`;
   const activeWindow = activeHwnd ? windows.find((w) => w.hwnd === activeHwnd) : null;
   const activeTitle = activeWindow?.title || (isEn ? `${target.deviceName} · Full Desktop` : `${target.deviceName} · 整屏桌面`);
   const linkBadgeText = formatRunnerRemoteBadge(rttMs, hudFps, quality, isEn);
@@ -437,8 +439,9 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       className="rd-overlay"
       role="dialog"
       aria-modal="true"
-      aria-label={isEn ? `${target.deviceName} Remote Control` : `${target.deviceName} 远程操控`}
+      aria-labelledby={stageTitleId}
     >
+      <h1 id={stageTitleId} className="visually-hidden">{stageTitle}</h1>
       <RemoteDesktopTopbar
         activeTitle={activeTitle}
         linkBadgeText={linkBadgeText}

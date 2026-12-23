@@ -573,7 +573,7 @@ export function ModalDialog({
       <div className="dialog-inner">
         <div className="card-header-row" style={{ marginBottom: 0 }}>
           <div>
-            <h1 id={titleId} className="section-title" style={{ margin: 0 }}>{title}</h1>
+            <h2 id={titleId} className="section-title" style={{ margin: 0 }}>{title}</h2>
             {subtitle ? <div className="muted-text">{subtitle}</div> : null}
           </div>
           <button type="button" className="remote-modal-close" onClick={() => dialogRef.current?.close()} aria-label="关闭弹窗">

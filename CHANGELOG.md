@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-23 集中管理页面语言（`<html lang="en|zh-CN">`）与 `document.title`：在 `theme-boot.js` 首帧绘制前同步语言并统一收敛 `osmat.v24.ui-prefs` 与旧版 `osmat.v26.ui-prefs` 键值，通过共享 `useDocumentMetadata` 在网关认证页、工作区、Dovet/Magpie 与设置覆盖层按中英文动态更新标题；将 `ModalDialog` 与各自定义 `<dialog>` 弹窗标题统一为 `<h2>`，补齐移动端欢迎页、`RemoteDesktopStage` 与设置工具分组的顺序标题层级并改用类选择器保持视觉一致。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

@@ -23,6 +23,7 @@ export interface OsmatWelcomeProps {
 export const OsmatWelcome = memo(function OsmatWelcome({
   store,
   agentHub,
+  isMobile,
   onOpenRemoteSession,
   composerSlot,
 }: OsmatWelcomeProps) {
@@ -55,7 +56,11 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         <div className="welcome-brand-row">
           <BrandLogo size={50} variant="badge" />
         </div>
-        <h2>{greetingTitle}</h2>
+        {isMobile ? (
+          <h1 className="welcome-minimal-title">{greetingTitle}</h1>
+        ) : (
+          <h2 className="welcome-minimal-title">{greetingTitle}</h2>
+        )}
       </div>
 
       {needsConnectionSetup || needsWorkstationSetup ? (

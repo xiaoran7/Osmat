@@ -26,29 +26,13 @@ import {
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
-
-const LOCALE_STORAGE_KEY = 'osmat.v26.ui-prefs';
-
-function readInitialLocale(): 'zh' | 'en' {
-  if (typeof window === 'undefined') return 'zh';
-  try {
-    const raw = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { locale?: string };
-      if (parsed.locale === 'en' || parsed.locale === 'zh') return parsed.locale;
-    }
-  } catch { /* ignore */ }
-  return 'zh';
-}
-
-function persistLocale(next: 'zh' | 'en'): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const raw = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-    window.localStorage.setItem(LOCALE_STORAGE_KEY, JSON.stringify({ ...parsed, locale: next }));
-  } catch { /* ignore */ }
-}
+import {
+  persistStoredLocale,
+  readStoredLocale,
+  resolveGatewayDocumentTitle,
+  syncDocumentLanguage,
+  useDocumentMetadata,
+} from '../utils/useDocumentMetadata';
 
 function AuthTopBar({
   locale,
@@ -114,9 +98,10 @@ function VerifyEmailView({
   >(validToken ? { status: 'checking' } : { status: 'invalid' });
   const submittedRef = useRef(false);
 
-  useEffect(() => {
-    document.title = isEn ? 'Verify Email · Osmat' : '验证邮箱 · Osmat';
-  }, [isEn]);
+  useDocumentMetadata({
+    locale,
+    title: resolveGatewayDocumentTitle('verify-email', locale),
+  });
 
   useEffect(() => {
     if (!validToken || submittedRef.current) return;
@@ -186,9 +171,10 @@ function ResetPasswordView({
   const [phase, setPhase] = useState<'ready' | 'saving' | 'changed' | 'invalid'>(validToken ? 'ready' : 'invalid');
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    document.title = isEn ? 'Reset Password · Osmat' : '重置密码 · Osmat';
-  }, [isEn]);
+  useDocumentMetadata({
+    locale,
+    title: resolveGatewayDocumentTitle('reset-password', locale),
+  });
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -274,6 +260,10 @@ function ResetPasswordView({
 }
 
 function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
+  useDocumentMetadata({
+    locale,
+    title: resolveGatewayDocumentTitle('boot', locale),
+  });
   return (
     <div className="osmat-boot-shell" role="status" aria-label={locale === 'en' ? 'Connecting to Osmat' : '正在连接 Osmat'}>
       <aside className="osmat-boot-sidebar" aria-hidden="true">
@@ -327,9 +317,13 @@ function AccountGateView({
   const emailRef = useRef<HTMLInputElement | null>(null);
   const pwRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    document.title = isEn ? 'Sign in · Osmat' : '登录 · Osmat';
-  }, [isEn]);
+  useDocumentMetadata({
+    locale,
+    title: resolveGatewayDocumentTitle(
+      mode === 'forgot' ? 'forgot-password' : needsSetup ? 'setup' : 'signin',
+      locale,
+    ),
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -556,7 +550,7 @@ function AccountGateView({
 
 export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const enabled = isPlatformGatewayBuild();
-  const [locale, setLocaleState] = useState<'zh' | 'en'>(readInitialLocale);
+  const [locale, setLocaleState] = useState<'zh' | 'en'>(readStoredLocale);
   const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
   const [account, setAccount] = useState<PlatformAccountView | null | undefined>(enabled ? undefined : null);
   const [bootError, setBootError] = useState<unknown>(null);
@@ -566,7 +560,8 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const toggleLocale = useCallback(() => {
     setLocaleState((prev) => {
       const next = prev === 'en' ? 'zh' : 'en';
-      persistLocale(next);
+      persistStoredLocale(next);
+      syncDocumentLanguage(next);
       return next;
     });
   }, []);
@@ -587,6 +582,13 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
   const isVerifyEmailRoute = enabled && (pathname === '/verify-email' || pathname.startsWith('/verify-email/'));
   const isResetPasswordRoute = enabled && (pathname === '/reset-password' || pathname.startsWith('/reset-password/'));
+  const isGatewayErrorView = enabled && !isVerifyEmailRoute && !isResetPasswordRoute && bootError !== null && !account;
+
+  useDocumentMetadata({
+    locale,
+    title: resolveGatewayDocumentTitle('gateway-error', locale),
+    enabled: isGatewayErrorView,
+  });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
     setBootError(null);
@@ -607,6 +609,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     await logoutPlatformAccount().catch(() => {});
+    setLocaleState(readStoredLocale());
     setAuthNoticeKey('');
     setAccount(null);
   }, []);
@@ -617,6 +620,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     void fetchPlatformAccount()
       .then((acc) => {
         if (!acc) {
+          setLocaleState(readStoredLocale());
           setAuthNoticeKey('expired');
           setAccount(null);
         }

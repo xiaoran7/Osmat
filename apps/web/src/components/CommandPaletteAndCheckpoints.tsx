@@ -282,7 +282,7 @@ export function CommandPaletteModal({
 
   return (
     <dialog ref={dialogRef} className="v2-dialog cmdk-dialog" aria-labelledby="osmat-cmdk-title" {...({ closedby: 'any' } as Record<string, string>)}>
-      <h1 id="osmat-cmdk-title" className="visually-hidden">全局命令面板</h1>
+      <h2 id="osmat-cmdk-title" className="visually-hidden">全局命令面板</h2>
       <div className="cmdk-search-row">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ color: 'var(--remote-muted)' }}>
           <circle cx="11" cy="11" r="7.5" /><line x1="20" y1="20" x2="16.35" y2="16.35" />
@@ -370,7 +370,7 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
     <dialog ref={dialogRef} className="v2-dialog checkpoints-dialog" aria-labelledby="osmat-checkpoints-title" {...({ closedby: 'any' } as Record<string, string>)}>
       <div className="remote-modal-header">
         <div>
-          <h1 id="osmat-checkpoints-title" style={{ margin: 0, fontSize: 17, fontWeight: 600 }}>文件检查点与回滚</h1>
+          <h2 id="osmat-checkpoints-title" style={{ margin: 0, fontSize: 17, fontWeight: 600 }}>文件检查点与回滚</h2>
           <div className="muted-text" style={{ fontSize: 12 }}>每次修改工作区文件前自动生成的快照备份，支持对比补丁并一键无损还原</div>
         </div>
         <button type="button" className="remote-modal-close" aria-label="关闭文件检查点窗口" onClick={() => dialogRef.current?.close()}>
