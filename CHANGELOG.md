@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 远端多页历史加载在首页渐进渲染后、后续分页失败（如 HTTP 502）时提前写入已验证游标与缓存新鲜时间戳导致静默截断的问题：`onPage` 写入缓存改为 `preserveHttpCursor: true`，在未中止的后续分页失败时自动调度有界后台重试（最多 5 次，抽离 `planHistoryRetry` 保持 `useAgentHubStore.ts <= 800` 行），重试耗尽后转为 `historyFailed` 激活兜底轮询并保留已渲染首页内容。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

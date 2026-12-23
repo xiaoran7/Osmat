@@ -33,7 +33,7 @@ import {
   cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
 } from './agentHubPreload';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from './agentHubHistory';
+import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, planHistoryRetry, readRemoteHistory } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
@@ -375,16 +375,35 @@ export function useAgentHubStore(params: {
           return;
         }
       }
+      let partialPageDisplayed = false;
       const result = await readRemoteHistory(target, forceFull ? null : cachedHit, request.signal, historySource, (events, cursor) => {
-        if (activeTargetRef.current !== target || hasLoadedHistory(activeEventsRef.current) || !hasLoadedHistory(events)) return;
+        if (activeTargetRef.current !== target || !hasLoadedHistory(events)) return;
+        partialPageDisplayed = true;
+        if (hasLoadedHistory(activeEventsRef.current)) return;
         const partial = mergeTranscriptEvents(events, activeEventsRef.current, cursor);
         activeEventsRef.current = partial;
         setActiveEvents(partial);
-        setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor);
+        setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor, { preserveHttpCursor: true });
         setHistoryState('ready');
         outcome = 'ready';
       }, opts?.preferLocal, false, opts?.reconcileGap);
-      if (request.signal.aborted || activeTargetRef.current !== target || !result) return;
+      if (request.signal.aborted || activeTargetRef.current !== target) return;
+      const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
+      const scheduleRetry = () => {
+        const retry = planHistoryRetry(pendingHistoryRetryRef.current, targetKey);
+        if (!retry) return false;
+        pendingHistoryRetryRef.current = retry.next;
+        timersRef.current.schedule(`pending-hist:${targetKey}`, () => {
+          if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
+        }, retry.delayMs);
+        return true;
+      };
+      if (!result) {
+        if ((partialPageDisplayed || pendingHistoryRetryRef.current.key === targetKey) && !scheduleRetry()) {
+          outcome = 'failed';
+        }
+        return;
+      }
       const { detail, commands: nextCommands, cursorMeta } = result;
       const merged = mergeHistoryWithLiveEvents(result, cachedHit, activeEventsRef.current);
       outcome = 'ready';
@@ -404,7 +423,6 @@ export function useAgentHubStore(params: {
       setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, nextEvents, cursorMeta.cursor, {
         commands: nextCommands, cursorMeta, direct: result.direct,
       });
-      const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
       if (result.reconcile && streamStateRef.current === 'connected') {
         pendingRefresh.current ??= { background: true };
       }
@@ -414,14 +432,8 @@ export function useAgentHubStore(params: {
       const awaitingInitialSnapshot = !hasLoadedHistory(merged) &&
         Boolean(bound || targetRunnerOnline || detail?.binding?.control_connected || nextCommands.length);
       if (hasPendingCmd || awaitingInitialSnapshot) {
-        const prevRetry = pendingHistoryRetryRef.current;
-        const nextCount = prevRetry.key === targetKey ? prevRetry.count + 1 : 1;
-        if (nextCount <= 5) {
+        if (scheduleRetry()) {
           if (awaitingInitialSnapshot) outcome = 'loading';
-          pendingHistoryRetryRef.current = { key: targetKey, count: nextCount };
-          timersRef.current.schedule(`pending-hist:${targetKey}`, () => {
-            if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
-          }, nextCount === 1 ? 900 : 1_500);
         } else if (awaitingInitialSnapshot && bound) {
           outcome = 'failed';
         }

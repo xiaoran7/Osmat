@@ -24,6 +24,23 @@ export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
 
+interface PendingHistoryRetryState {
+  key: string;
+  count: number;
+}
+
+export function planHistoryRetry(
+  prev: PendingHistoryRetryState,
+  targetKey: string,
+): { next: PendingHistoryRetryState; delayMs: number } | null {
+  const count = prev.key === targetKey ? prev.count + 1 : 1;
+  if (count > 5) return null;
+  return {
+    next: { key: targetKey, count },
+    delayMs: count === 1 ? 900 : 1_500,
+  };
+}
+
 export async function readRemoteHistory(
   target: ActiveRemoteTarget,
   cached: CachedRemoteSessionEntry | null,
