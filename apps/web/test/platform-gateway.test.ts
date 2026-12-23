@@ -217,7 +217,10 @@ describe('Osmat platform-gateway helpers', () => {
       localStorage.setItem('osmat.v25.stage-state', '{"stage":"local","lastRemoteTarget":{"runnerId":"runner-alpha-1","hubSessionId":"sess-alpha-001"}}');
       localStorage.setItem('osmat.v25.session-drafts', '{"remote:runner-alpha-1:sess-alpha-001":"secret"}');
       localStorage.setItem('osmat.v26.remote-launch-agent', '{"runner-alpha-1":"codex"}');
+      localStorage.setItem('osmat.v26.remote-launch-agent.runner-alpha-1', 'codex');
+      localStorage.setItem('osmat.v26.remote-launch-agent.["https://gw::acct-a","runner-alpha-1"]', 'codex');
       localStorage.setItem('osmat.composer.["target"]', '{"runnerId":"runner-alpha-1"}');
+      localStorage.setItem('osmat.composer.["target","https://gw::acct-a"]', '{"runnerId":"runner-alpha-1"}');
       localStorage.setItem('osmat.composer.["pending"]', '{"k":{"effort":"high"}}');
       localStorage.setItem('osmat.composer.["session","runner-alpha-1","sess-alpha-001"]', '{"model":"gpt-5"}');
       localStorage.setItem('osmat.composer.["remote","runner-alpha-1","codex"]', '{"model":"gpt-5"}');
@@ -241,7 +244,10 @@ describe('Osmat platform-gateway helpers', () => {
       localStorage.setItem('osmat.composer.["workspace"]', '/local/repo');
 
       expect(isRemoteComposerStorageKey('osmat.composer.["target"]')).toBe(true);
+      expect(isRemoteComposerStorageKey('osmat.composer.["target","https://gw::acct-a"]')).toBe(true);
       expect(isRemoteComposerStorageKey('osmat.composer.["workspace"]')).toBe(false);
+      expect(isTenantScopedDynamicKey('osmat.v26.remote-launch-agent.runner-alpha-1')).toBe(true);
+      expect(isTenantScopedDynamicKey('osmat.v26.remote-launch-agent.["https://gw::acct-a","runner-alpha-1"]')).toBe(true);
       expect(isTenantScopedDynamicKey('osmat.draft-sync:/runners/r1/sessions/s1/queue')).toBe(true);
       expect(isTenantScopedDynamicKey('osmat.archivedRemoteSessions.v1.ws-alpha')).toBe(true);
       expect(isTenantScopedDynamicKey('osmat.v24.ui-prefs')).toBe(false);
@@ -252,7 +258,10 @@ describe('Osmat platform-gateway helpers', () => {
       expect(localStorage.getItem('osmat.v25.stage-state')).toBeNull();
       expect(localStorage.getItem('osmat.v25.session-drafts')).toBeNull();
       expect(localStorage.getItem('osmat.v26.remote-launch-agent')).toBeNull();
+      expect(localStorage.getItem('osmat.v26.remote-launch-agent.runner-alpha-1')).toBeNull();
+      expect(localStorage.getItem('osmat.v26.remote-launch-agent.["https://gw::acct-a","runner-alpha-1"]')).toBeNull();
       expect(localStorage.getItem('osmat.composer.["target"]')).toBeNull();
+      expect(localStorage.getItem('osmat.composer.["target","https://gw::acct-a"]')).toBeNull();
       expect(localStorage.getItem('osmat.composer.["pending"]')).toBeNull();
       expect(localStorage.getItem('osmat.composer.["session","runner-alpha-1","sess-alpha-001"]')).toBeNull();
       expect(localStorage.getItem('osmat.composer.["remote","runner-alpha-1","codex"]')).toBeNull();

@@ -9,6 +9,7 @@
  */
 import { supportedReasoningEffort } from '@osmat/protocol';
 import { MESSAGES } from '../i18n/messages';
+import { getRemotePreferenceScope, hasExplicitRemotePreferenceAccount } from '../state/remoteSessionPreferences';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import type { RemoteRunnerInfo } from './agenthubRemoteFold';
 import { getAgentBrandMeta, normalizeAgentProviderId } from './agenthubSessionTree';
@@ -243,15 +244,21 @@ export function formatRemoteAgentDisplayName(agentId: string | undefined, runner
   return getAgentBrandMeta(raw).label;
 }
 
+const scopedRemoteAgentKey = (runnerId: string) =>
+  `${LS_REMOTE_AGENT_KEY}.${JSON.stringify([getRemotePreferenceScope(), runnerId])}`;
+
 export function readRememberedRemoteAgent(runnerId: string): string {
-  const agent = safeGetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`)?.trim();
-  return agent && agent.toLowerCase() !== 'auto' ? agent : '';
+  const scoped = safeGetStorage('local', scopedRemoteAgentKey(runnerId))?.trim();
+  if (scoped && scoped.toLowerCase() !== 'auto') return scoped;
+  if (hasExplicitRemotePreferenceAccount()) return '';
+  const legacy = safeGetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`)?.trim();
+  return legacy && legacy.toLowerCase() !== 'auto' ? legacy : '';
 }
 
 export function writeRememberedRemoteAgent(runnerId: string, agentId: string): void {
   const clean = agentId.trim();
   if (!clean || clean.toLowerCase() === 'auto') return;
-  safeSetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`, clean);
+  safeSetStorage('local', scopedRemoteAgentKey(runnerId), clean);
 }
 
 /**

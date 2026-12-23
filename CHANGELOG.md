@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远端启动偏好按网关/账号作用域隔离与响应式重载
+
+- 按网关/账号作用域隔离远端启动目标（`target`）、预启动模型/推理强度（`remote`）、目录权限（`permission`）与记忆 Agent（`osmat.v26.remote-launch-agent.*`）存储键；仅匿名默认域（`explicitAccount === false`）保留旧无作用域键读取回退，所有写入统一落盘至作用域键。
+- `remoteSessionPreferences.ts` 新增 `explicitAccount` 追踪与 `useRemotePreferenceScope`（基于 `useSyncExternalStore`），`useRemoteLaunchTarget` 与 `useRemoteComposerPreferences` 在切换账号/网关时立即重载并清空 `pendingPermissionRef`；`platformCacheReset.ts` 同步清理全部 `osmat.v26.remote-launch-agent.*` 动态键。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

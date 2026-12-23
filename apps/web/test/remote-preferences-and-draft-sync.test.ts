@@ -7,11 +7,96 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+interface HookHarness {
+  cursor: number;
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  memos: Array<{ value: unknown; deps?: unknown[] }>;
+  effects: Array<{ deps?: unknown[]; cleanup?: () => void }>;
+  pendingEffects: Array<{ index: number; create: () => void | (() => void); deps?: unknown[] }>;
+  storeUnsubs: Map<number, { subscribe: (cb: () => void) => () => void; unsub: () => void }>;
+  onNotify: () => void;
+}
+
+let activeHarness: HookHarness | null = null;
+function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return next.some((v, i) => !Object.is(v, prev[i]));
+}
+
+vi.mock('react', async () => {
+  const actual = await vi.importActual<typeof import('react')>('react');
+  return {
+    ...actual,
+    useState<T>(initial: T | (() => T)) {
+      const h = activeHarness;
+      if (!h) return actual.useState(initial);
+      const idx = h.cursor++;
+      if (!(idx in h.states)) h.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      const setState = (next: T | ((prev: T) => T)) => {
+        h.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(h.states[idx] as T) : next;
+      };
+      return [h.states[idx] as T, setState] as const;
+    },
+    useRef<T>(initial: T) {
+      const h = activeHarness;
+      if (!h) return actual.useRef(initial);
+      const idx = h.cursor++;
+      if (!h.refs[idx]) h.refs[idx] = { current: initial };
+      return h.refs[idx] as { current: T };
+    },
+    useMemo<T>(factory: () => T, deps?: unknown[]) {
+      const h = activeHarness;
+      if (!h) return actual.useMemo(factory, deps);
+      const idx = h.cursor++;
+      const prev = h.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        const value = factory();
+        h.memos[idx] = { value, deps };
+        return value;
+      }
+      return prev.value as T;
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) {
+      const h = activeHarness;
+      if (!h) return actual.useCallback(fn, deps ?? []);
+      const idx = h.cursor++;
+      const prev = h.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        h.memos[idx] = { value: fn, deps };
+        return fn;
+      }
+      return prev.value as T;
+    },
+    useLayoutEffect(create: () => void | (() => void), deps?: unknown[]) {
+      const h = activeHarness;
+      if (!h) return actual.useLayoutEffect(create, deps);
+      const idx = h.cursor++;
+      h.pendingEffects.push({ index: idx, create, deps });
+    },
+    useSyncExternalStore<T>(subscribe: (cb: () => void) => () => void, getSnapshot: () => T, getServerSnapshot?: () => T) {
+      const h = activeHarness;
+      if (!h) return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+      const idx = h.cursor++;
+      const existing = h.storeUnsubs.get(idx);
+      if (!existing || existing.subscribe !== subscribe) {
+        existing?.unsub();
+        h.storeUnsubs.set(idx, { subscribe, unsub: subscribe(h.onNotify) });
+      }
+      return getSnapshot();
+    },
+  };
+});
+
 import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
-import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { readRememberedRemoteAgent, writeRememberedRemoteAgent } from '../src/lib/agenthubWorkspaceFormat';
+import { composerKey } from '../src/state/composerPreferences';
 import {
   getPendingPreferenceCount,
   getRemoteComposerSyncStatus,
+  hasExplicitRemotePreferenceAccount,
   isUnsupportedComposerGatewayError,
   rememberRemoteSession,
   resetRemotePreferenceStateForTest,
@@ -23,7 +108,14 @@ import {
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
 import { computeRemoteEndpointScope } from '../src/state/useAgentHubEndpoint';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
-import { readRemoteChoice } from '../src/state/useRemoteComposerPreferences';
+import {
+  readRemoteChoice,
+  readWelcomeTarget,
+  rememberedFolderLaunch,
+  restoreRemoteTarget,
+  useRemoteComposerPreferences,
+  useRemoteLaunchTarget,
+} from '../src/state/useRemoteComposerPreferences';
 import {
   buildDraftStorageKey,
   buildSessionDraftScopeKey,
@@ -198,6 +290,177 @@ describe('Remote preferences (#90) — partitioning, revision/ABA guards & 404 b
     expect(a.explicitAccount).toBe(true);
     expect(a.account).toBeTruthy();
     expect(a.account).not.toBe(b.account);
+  });
+
+  it('partitions launch target, remote model/effort, permission, and agent keys across accounts with anonymous-only legacy fallback', () => {
+    const scopeA = { endpoint: 'https://gw.example', account: 'acct-a', explicitAccount: true };
+    const scopeB = { endpoint: 'https://gw.example', account: 'acct-b', explicitAccount: true };
+    const scopeAnon = { endpoint: 'https://gw.example', account: 'hash-local', explicitAccount: false };
+    const runner: RemoteRunnerInfo = {
+      id: 'runner-a',
+      deviceName: 'Workstation-A',
+      online: true,
+      workspaces: ['/repo'],
+      workspaceLabels: { '/repo': '/repo' },
+      availableAgents: [
+        { id: 'codex', label: 'Codex', available: true, launchable: true },
+        { id: 'claude_code', label: 'Claude', available: true, launchable: true },
+      ],
+      models: {
+        agents: {
+          codex: [{ id: 'gpt-5.4-pro', displayName: 'GPT-5.4 Pro', reasoningEfforts: ['low', 'high', 'xhigh'] }],
+        },
+      },
+    };
+    const targetA = {
+      runnerId: 'runner-a', runnerName: 'Workstation-A', workspacePath: '/repo', label: 'repo', agentType: 'codex',
+    };
+
+    // Seed legacy unscoped keys
+    window.localStorage.setItem(composerKey('target'), JSON.stringify(targetA));
+    window.localStorage.setItem(composerKey('remote', 'runner-a', 'codex'), JSON.stringify({ model: 'gpt-5.4-pro', effort: 'xhigh' }));
+    window.localStorage.setItem(composerKey('permission', 'runner-a', 'codex', '/repo'), 'auto');
+    window.localStorage.setItem('osmat.v26.remote-launch-agent.runner-a', 'codex');
+
+    // Anonymous scope (`explicitAccount === false`) reads legacy unscoped keys as fallback
+    setRemotePreferenceScope(scopeAnon);
+    expect(hasExplicitRemotePreferenceAccount()).toBe(false);
+    expect(readWelcomeTarget()).toEqual(targetA);
+    expect(restoreRemoteTarget([runner], true)?.runnerId).toBe('runner-a');
+    expect(readRememberedRemoteAgent('runner-a')).toBe('codex');
+    expect(readRemoteChoice({ runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo' }))
+      .toMatchObject({ model: 'gpt-5.4-pro', effort: 'xhigh', permissionMode: 'auto' });
+    expect(rememberedFolderLaunch(runner, '/repo'))
+      .toEqual({ agentType: 'codex', model: 'gpt-5.4-pro', effort: 'xhigh', permissionMode: 'auto' });
+
+    // Writing a scoped null target in anonymous scope prevents legacy resurrection
+    window.localStorage.setItem(composerKey('target', 'https://gw.example::hash-local'), 'null');
+    expect(readWelcomeTarget()).toBeUndefined();
+
+    // Explicit Account B ignores legacy unscoped keys completely
+    setRemotePreferenceScope(scopeB);
+    expect(hasExplicitRemotePreferenceAccount()).toBe(true);
+    expect(readWelcomeTarget()).toBeUndefined();
+    expect(restoreRemoteTarget([runner], true)).toBeNull();
+    expect(readRememberedRemoteAgent('runner-a')).toBe('');
+    expect(readRemoteChoice({ runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo' }))
+      .toEqual({ model: '', custom: false, effort: '', permissionMode: 'bypassPermissions' });
+    expect(rememberedFolderLaunch(runner, '/repo')).toBeUndefined();
+
+    // Account A writes scoped keys; Account B sees zero leaks across all readers and unset session permissionMode
+    setRemotePreferenceScope(scopeA);
+    writeRememberedRemoteAgent('runner-a', 'codex');
+    window.localStorage.setItem(composerKey('target', 'https://gw.example::acct-a'), JSON.stringify(targetA));
+    window.localStorage.setItem(composerKey('remote', 'https://gw.example::acct-a', 'runner-a', 'codex'), JSON.stringify({ model: 'gpt-5.4-pro', effort: 'xhigh' }));
+    window.localStorage.setItem(composerKey('permission', 'https://gw.example::acct-a', 'runner-a', 'codex', '/repo'), 'auto');
+    expect(readWelcomeTarget()).toEqual(targetA);
+    expect(rememberedFolderLaunch(runner, '/repo')).toEqual({
+      agentType: 'codex', model: 'gpt-5.4-pro', effort: 'xhigh', permissionMode: 'auto',
+    });
+
+    setRemotePreferenceScope(scopeB);
+    expect(readWelcomeTarget()).toBeUndefined();
+    expect(restoreRemoteTarget([runner], true)).toBeNull();
+    expect(readRememberedRemoteAgent('runner-a')).toBe('');
+    expect(readRemoteChoice({ runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo' }))
+      .toEqual({ model: '', custom: false, effort: '', permissionMode: 'bypassPermissions' });
+    expect(readRemoteChoice({
+      runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo', hubSessionId: 'hub-b', composer: { revision: 1 },
+    })).toEqual({ model: '', custom: false, effort: '', permissionMode: 'bypassPermissions' });
+    expect(rememberedFolderLaunch(runner, '/repo')).toBeUndefined();
+  });
+
+  it('reactively reloads mounted useRemoteLaunchTarget and useRemoteComposerPreferences hooks on scope switch and clears pending permission', () => {
+    const scopeA = { endpoint: 'https://gw.example', account: 'acct-a', explicitAccount: true };
+    const scopeB = { endpoint: 'https://gw.example', account: 'acct-b', explicitAccount: true };
+    const targetA = {
+      runnerId: 'runner-a', runnerName: 'Workstation-A', workspacePath: '/repo', label: 'repo', agentType: 'codex',
+    };
+    const modelOptions = [{ id: 'gpt-5.4-pro', displayName: 'GPT-5.4 Pro', reasoningEfforts: ['low', 'xhigh'] }];
+
+    function mountHook<T>(renderFn: () => T) {
+      let latest!: T;
+      const harness: HookHarness = {
+        cursor: 0,
+        states: [],
+        refs: [],
+        memos: [],
+        effects: [],
+        pendingEffects: [],
+        storeUnsubs: new Map(),
+        onNotify: () => { render(); },
+      };
+      const render = () => {
+        for (let pass = 0; pass < 4; pass += 1) {
+          const prevStates = [...harness.states];
+          harness.cursor = 0;
+          harness.pendingEffects = [];
+          activeHarness = harness;
+          try {
+            latest = renderFn();
+          } finally {
+            activeHarness = null;
+          }
+          const effectsToRun = harness.pendingEffects;
+          for (const eff of effectsToRun) {
+            const prev = harness.effects[eff.index];
+            if (!prev || depsChanged(prev.deps, eff.deps)) {
+              prev?.cleanup?.();
+              const cleanup = eff.create();
+              harness.effects[eff.index] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+            }
+          }
+          const changed = harness.states.length !== prevStates.length || harness.states.some((v, i) => !Object.is(v, prevStates[i]));
+          if (!changed) break;
+        }
+        return latest;
+      };
+      const unmount = () => {
+        for (const eff of harness.effects) eff?.cleanup?.();
+        for (const sub of harness.storeUnsubs.values()) sub.unsub();
+        harness.storeUnsubs.clear();
+      };
+      render();
+      return { get: () => latest, render, unmount };
+    }
+
+    setRemotePreferenceScope(scopeA);
+    const targetHook = mountHook(() => useRemoteLaunchTarget(null, undefined, false, true));
+    let workspacePath = '';
+    const prefsHook = mountHook(() => useRemoteComposerPreferences(
+      { runnerId: 'runner-a', agent: 'codex', workspacePath },
+      modelOptions,
+      true,
+    ));
+
+    // Account A selects target, model, effort, and pending permission before folder is chosen
+    targetHook.get()[1](targetA);
+    targetHook.render();
+    prefsHook.get().setSelectedModel('gpt-5.4-pro');
+    prefsHook.get().setEffort('xhigh');
+    prefsHook.get().setPermissionMode('auto');
+    prefsHook.render();
+    expect(targetHook.get()[0]).toEqual(targetA);
+    expect(prefsHook.get()).toMatchObject({ selectedModel: 'gpt-5.4-pro', effectiveEffort: 'xhigh', permissionMode: 'auto' });
+
+    // Switching scope to Account B immediately reloads both mounted hooks and clears Account A's pending permission
+    setRemotePreferenceScope(scopeB);
+    expect(targetHook.get()[0]).toBeNull();
+    expect(prefsHook.get()).toMatchObject({ selectedModel: '', effectiveEffort: '', permissionMode: 'bypassPermissions' });
+
+    // Selecting a folder in Account B must NOT persist Account A's cleared pending permission
+    workspacePath = '/repo';
+    prefsHook.render();
+    expect(prefsHook.get().permissionMode).toBe('bypassPermissions');
+    expect(window.localStorage.getItem(composerKey('permission', 'https://gw.example::acct-b', 'runner-a', 'codex', '/repo'))).toBeNull();
+
+    // Switching back to Account A restores Account A's persisted target and model/effort
+    setRemotePreferenceScope(scopeA);
+    expect(targetHook.get()[0]).toEqual(targetA);
+    expect(prefsHook.get()).toMatchObject({ selectedModel: 'gpt-5.4-pro', effectiveEffort: 'xhigh' });
+
+    targetHook.unmount();
+    prefsHook.unmount();
   });
 });
 
