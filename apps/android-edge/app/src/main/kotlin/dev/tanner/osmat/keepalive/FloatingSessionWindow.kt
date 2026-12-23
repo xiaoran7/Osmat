@@ -126,10 +126,17 @@ internal class FloatingSessionWindow(
         }
     }
 
-    fun hideForCapture(hidden: Boolean) {
+    fun hideForCapture(hidden: Boolean, restoreFocus: Boolean = false) {
         root.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
         updateFocusFlags()
         if (root.isAttachedToWindow) manager.updateViewLayout(root, params)
+        if (!hidden && restoreFocus && expanded && root.isAttachedToWindow) {
+            runCatching {
+                browser.onResume()
+                browser.resumeTimers()
+                browser.requestFocus()
+            }
+        }
     }
 
     fun close() {
