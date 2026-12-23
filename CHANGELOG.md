@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 构建门禁：将前端产物新鲜度校验从 `syncWebWorkbenchAssets.doFirst` 拆分为独立任务 `verifyWebWorkbenchAssetsFresh`（仅打包构建与显式调用执行，`outputs.upToDateWhen { false }`），并将监听范围扩展至 `apps/web/{src,public,package.json,index.html,vite.config.ts}` 与 `packages/{protocol,harness,mobile-bridge,plugins}/src`，避免增量打包跳过校验或遗漏上游源码改动，报错输出仓库相对路径。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
