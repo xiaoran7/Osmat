@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 离线中文听写中断冲刷与有界 Vosk 模型复用
+
+- 修复 Android 离线中文听写（`MandarinDictation` / `OsmatDictation`）在来电抢占音频（`audio.read <= 0`）、`MainActivity.onPause()` 或 `AudioFocus` 丢失时直接丢弃已识别文本的问题：改为保留有界冲刷窗口并冲刷 `confirmed + recognizer.finalResult`，仅在无任何识别文本时上报 `audio-capture` 或超时 `aborted`，同时确保最终文本至多插入原草稿一次且音频全程仅驻留内存不落盘。
+- 引入单槽有界 `VoskModelCache` 与启动前置 `stopped` 检查：取消启动在分配 `Recognizer` 前即早退，连续重试直接复用缓存的 `vosk-model-small-cn-0.22` 模型避免撞上 30 秒超时；空闲超时、`MainActivity.onStop()`、`onDestroy()` 与 `onTrimMemory()` 确定性关闭并释放模型以控制峰值内存。
+- Web 端 `useComposerVoice` 在 `visibilitychange` 切后台且已有预览文本或具备 Android 原生冲刷桥接时触发优雅 `finish()` 而非硬取消，`startDictation` 在 `audio-capture` / `aborted` 中断时将非空 `preview` 抢救为单次 `final`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
