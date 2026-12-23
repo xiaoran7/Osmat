@@ -314,12 +314,31 @@ export async function stopDesktopOsmatRunner(): Promise<DesktopRunnerActionOutco
   }
 }
 
-export async function setDesktopRunnerAutoStart(enabled: boolean): Promise<DesktopOsmatRunnerStatus | null> {
-  if (!isTauriDesktopHost()) return null;
+export interface DesktopRunnerAutoStartResult {
+  ok: boolean;
+  status: DesktopOsmatRunnerStatus | null;
+  error?: string;
+}
+
+export interface DesktopLaunchAtLoginResult {
+  ok: boolean;
+  enabled: boolean;
+  error?: string;
+}
+
+export async function setDesktopRunnerAutoStart(enabled: boolean): Promise<DesktopRunnerAutoStartResult> {
+  if (!isTauriDesktopHost()) {
+    return { ok: false, status: null, error: 'Desktop host unavailable' };
+  }
   try {
-    return await invokeTauriCommand<DesktopOsmatRunnerStatus>('osmat_runner_set_auto_start', { enabled });
-  } catch {
-    return null;
+    const status = await invokeTauriCommand<DesktopOsmatRunnerStatus>('osmat_runner_set_auto_start', { enabled });
+    return { ok: true, status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: err instanceof Error ? err.message : String(err || 'IPC error'),
+    };
   }
 }
 
@@ -354,12 +373,19 @@ export async function getDesktopLaunchAtLogin(): Promise<boolean> {
   }
 }
 
-export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<boolean> {
-  if (!isTauriDesktopHost()) return false;
+export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<DesktopLaunchAtLoginResult> {
+  if (!isTauriDesktopHost()) {
+    return { ok: false, enabled: false, error: 'Desktop host unavailable' };
+  }
   try {
-    return await invokeTauriCommand<boolean>('osmat_set_launch_at_login', { enabled });
-  } catch {
-    return false;
+    const applied = await invokeTauriCommand<boolean>('osmat_set_launch_at_login', { enabled });
+    return { ok: true, enabled: Boolean(applied) };
+  } catch (err) {
+    return {
+      ok: false,
+      enabled: false,
+      error: err instanceof Error ? err.message : String(err || 'IPC error'),
+    };
   }
 }
 

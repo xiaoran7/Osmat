@@ -339,19 +339,25 @@ export class FcmPushService {
     }
   }
 
-  private isDuplicateDispatch(key: string, ttlMs = 15_000): boolean {
+  private hasRecentDispatch(key: string, ttlMs = 15_000): boolean {
     const now = Date.now();
     for (const [k, ts] of this.recentDispatches.entries()) {
       if (now - ts > ttlMs) this.recentDispatches.delete(k);
     }
     const prev = this.recentDispatches.get(key);
-    if (prev !== undefined && now - prev <= ttlMs) return true;
+    return prev !== undefined && now - prev <= ttlMs;
+  }
+
+  private recordRecentDispatch(key: string, ttlMs = 15_000): void {
+    const now = Date.now();
+    for (const [k, ts] of this.recentDispatches.entries()) {
+      if (now - ts > ttlMs) this.recentDispatches.delete(k);
+    }
     this.recentDispatches.set(key, now);
     if (this.recentDispatches.size > 128) {
       const oldest = this.recentDispatches.keys().next().value;
       if (oldest !== undefined) this.recentDispatches.delete(oldest);
     }
-    return false;
   }
 
   public async sendNotification(input: {
@@ -387,10 +393,11 @@ export class FcmPushService {
     if (!cleanBody) {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'EMPTY_BODY', message: '推送内容不能为空。' };
     }
+    let dedupKey: string | null = null;
     if (input.type !== 'test') {
       const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
-      const dedupKey = `${input.type ?? 'alert'}|${input.sessionId?.trim() || ''}|${input.runId?.trim() || ''}|${input.approvalId?.trim() || ''}|${cleanTitle}|${normalizedBody}`;
-      if (this.isDuplicateDispatch(dedupKey)) {
+      dedupKey = `${input.type ?? 'alert'}|${input.sessionId?.trim() || ''}|${input.runId?.trim() || ''}|${input.approvalId?.trim() || ''}|${cleanTitle}|${normalizedBody}`;
+      if (this.hasRecentDispatch(dedupKey)) {
         return {
           ok: true,
           sent: 0,
@@ -515,6 +522,7 @@ export class FcmPushService {
 
     if (pruned > 0) this.persistDevices();
     if (sent > 0) {
+      if (dedupKey) this.recordRecentDispatch(dedupKey);
       console.log(`[osmat-fcm] dispatched type=${input.type ?? 'alert'} sent=${sent} failed=${failed} pruned=${pruned}`);
     }
 
@@ -529,4 +537,11 @@ export class FcmPushService {
         : `Firebase 推送失败（${lastErr || '请检查网络与设备令牌'}）`,
     };
   }
+}
+
+export function isServerFcmPushEnabled(settings: {
+  notificationsEnabled?: boolean;
+  fcmEnabled?: boolean;
+}): boolean {
+  return settings.notificationsEnabled !== false && settings.fcmEnabled !== false;
 }

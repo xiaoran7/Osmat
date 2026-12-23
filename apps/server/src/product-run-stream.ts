@@ -13,6 +13,7 @@ import type {
   WireImageAttachment,
 } from '@osmat/protocol';
 import { createHardwareApprovalRequest, signHardwareApproval } from '@osmat/mobile-bridge';
+import { isServerFcmPushEnabled } from './fcm-push.js';
 import { hasProxyForwardingHeaders } from './http-security.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
@@ -261,7 +262,8 @@ export function createDetachedRunEventSink(params: {
           reason: req.reason,
         });
 
-        if (options.fcmPush) {
+        const approvalSettings = productStore.getSettings();
+        if (options.fcmPush && isServerFcmPushEnabled(approvalSettings)) {
           void options.fcmPush
             .sendNotification({
               title: `等待确认：${req.toolName}`,
@@ -270,7 +272,7 @@ export function createDetachedRunEventSink(params: {
               sessionId,
               runId,
               approvalId,
-              suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
+              suppressWhenPcActive: approvalSettings.smartPcActiveMute !== false,
             })
             .catch(() => {});
         }

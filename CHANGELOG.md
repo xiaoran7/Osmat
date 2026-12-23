@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 桌面启动开关、ntfy 校验与服务端 FCM 门控修复
+
+- 桌面启动开关与 IPC 回执：`setDesktopRunnerAutoStart` 与 `setDesktopLaunchAtLogin` 返回带 `ok`/`error` 的结构化结果；`SettingsSystemPanel` 为双开关新增独立 pending 禁用锁与单调请求序号，防止迟到状态加载或连续点击覆盖用户选择，IPC 失败时自动回滚状态并弹出错误提示（同步修复 `AgentHubRunnerSidecarCard` 失败误报）。
+- ntfy 校验、测试提醒与徽章门控：抽离 `notificationValidation.ts` 与 `SettingsNtfySubPanel.tsx`，在保存与 `dispatchOsmatNotification` 派发前严格校验 `http:`/`https:` 协议；`handleSendTestPush` 尊重 `ntfyEnabled` 且按桌面/Android/浏览器宿主输出准确回退文案；空 Topic 时阻止开启 ntfy 开关，保存提示与真实 `ntfyEnabled` 一致；总通知关闭时 ntfy/FCM 渠道徽章统一显示已暂停静音态。
+- 服务端 FCM 开关同步与送达后去重：`ProductSettings`（含 `osmat-home` `config.json` 与 `PATCH /v1/product/settings`）持久化 `fcmEnabled` 与 `notificationsEnabled`（默认 `true`），Web 在 `server-hub` 模式下同步写入；服务端回复、异常与审批推送统一受 `isServerFcmPushEnabled` 门控；`FcmPushService` 改为仅在 `sent > 0` 后写入 `recentDispatches`，避免 `FCM_OAUTH_FAILED` 污染 15 秒去重缓存。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

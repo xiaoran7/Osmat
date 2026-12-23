@@ -20,6 +20,7 @@ import {
 } from '@osmat/harness';
 import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
+import { isServerFcmPushEnabled } from './fcm-push.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
@@ -702,7 +703,8 @@ export async function handleProductRuntimeRoute(
       if (isRunStillAuthoritative()) {
         productStore.appendSessionEntriesFast(session.sessionId, deltaEntries, loopRes.todos, runEpoch);
       }
-      if (!runCtrl.abortController.signal.aborted && options.fcmPush) {
+      const replySettings = productStore.getSettings();
+      if (!runCtrl.abortController.signal.aborted && options.fcmPush && isServerFcmPushEnabled(replySettings)) {
         const lastAssistant = [...deltaEntries]
           .reverse()
           .find((e) => e.kind === 'assistant' && typeof e.content === 'string' && e.content.trim().length > 0);
@@ -717,7 +719,7 @@ export async function handleProductRuntimeRoute(
             type: 'reply',
             sessionId: session.sessionId,
             runId: runCtrl.runId,
-            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
+            suppressWhenPcActive: replySettings.smartPcActiveMute !== false,
           })
           .catch(() => {});
       }
@@ -749,7 +751,8 @@ export async function handleProductRuntimeRoute(
       }
       const errMsg = err instanceof Error ? err.message : String(err);
       writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg });
-      if (!runCtrl.abortController.signal.aborted && options.fcmPush) {
+      const errSettings = productStore.getSettings();
+      if (!runCtrl.abortController.signal.aborted && options.fcmPush && isServerFcmPushEnabled(errSettings)) {
         void options.fcmPush
           .sendNotification({
             title: `Osmat · ${session.title || '任务'} 执行异常`,
@@ -757,7 +760,7 @@ export async function handleProductRuntimeRoute(
             type: 'alert',
             sessionId: session.sessionId,
             runId: runCtrl.runId,
-            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
+            suppressWhenPcActive: errSettings.smartPcActiveMute !== false,
           })
           .catch(() => {});
       }

@@ -189,16 +189,17 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     expect(idleRes.suppressedByPcActive).toBeUndefined();
     expect(idleRes.error).toBe('FCM_NOT_CONFIGURED');
 
-    // Identical non-test dispatch within 15s is deduplicated before hitting FCM again
-    const dupRes = await fcm.sendNotification({
+    // Failed dispatches (sent === 0) must NOT poison the 15s dedup cache; retry still reaches credential check honestly
+    const retryRes = await fcm.sendNotification({
       title: '任务完成',
       body: '离开电脑后应恢复推送',
       type: 'reply',
       sessionId: 'sess-dedup-1',
       suppressWhenPcActive: true,
     });
-    expect(dupRes.ok).toBe(true);
-    expect(dupRes.skippedReason).toBe('deduplicated');
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.error).toBe('FCM_NOT_CONFIGURED');
+    expect(retryRes.skippedReason).toBeUndefined();
   });
 
   it('exposes /v1/desktop/osmat-runner/*, /v1/desktop/presence, and /v1/osmat-runner/local-sessions over HTTP', async () => {
