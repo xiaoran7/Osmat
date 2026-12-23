@@ -1,0 +1,306 @@
+package dev.tanner.osmat
+
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayView
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayView.Dock
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Unit tests for Home initial collapsed overlay state, physical edge-flush docking,
+ * gesture disambiguation, interruptible transitions, and IME/orientation clamping.
+ * Author: Tanner
+ */
+class WorkOverlayGesturesAndDockTest {
+
+    @Test
+    fun `home overlay only opens when enabled with an active session, permission, and unlocked screen`() {
+        assertTrue(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "local:s1",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+            ),
+        )
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+            ),
+        )
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "   ",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+            ),
+        )
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "ah:pc::s1",
+                enabled = false,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+            ),
+        )
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "ah:pc::s1",
+                enabled = true,
+                overlayPermissionGranted = false,
+                keyguardLocked = false,
+            ),
+        )
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = false,
+                floatingSessionKey = "ah:pc::s1",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = true,
+            ),
+        )
+        assertFalse(
+            OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                hasExistingWindow = true,
+                floatingSessionKey = "ah:pc::s1",
+                enabled = true,
+                overlayPermissionGranted = true,
+                keyguardLocked = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `tucked handle stays flush with physical left and right edges even under cutout insets with zero transparent slack`() {
+        // Simulate a 1080x2400 screen with panel inset inside safe area (e.g. ~14% left offset = 150px)
+        val leftTucked = OsmatWorkOverlayView.computeWindowFrame(
+            displayLeft = 0,
+            displayRight = 1080,
+            safeTop = 110,
+            safeBottom = 2280,
+            panelLeft = 150,
+            panelTop = 420,
+            panelWidth = 780,
+            panelHeight = 1200,
+            handleWidth = 108,
+            handleHeight = 180,
+            handleTop = 930,
+            dock = Dock.LEFT,
+            visualEdge = Dock.LEFT,
+            animating = false,
+        )
+        assertEquals(0, leftTucked.x)
+        assertEquals(930, leftTucked.y)
+        assertEquals(108, leftTucked.width)
+        assertEquals(180, leftTucked.height)
+        assertFalse(leftTucked.handleOnRight)
+        assertFalse(leftTucked.contentVisible)
+        assertTrue(leftTucked.handleVisible)
+
+        val rightTucked = OsmatWorkOverlayView.computeWindowFrame(
+            displayLeft = 0,
+            displayRight = 1080,
+            safeTop = 110,
+            safeBottom = 2280,
+            panelLeft = 150,
+            panelTop = 420,
+            panelWidth = 780,
+            panelHeight = 1200,
+            handleWidth = 108,
+            handleHeight = 180,
+            handleTop = 930,
+            dock = Dock.RIGHT,
+            visualEdge = Dock.RIGHT,
+            animating = false,
+        )
+        assertEquals(1080 - 108, rightTucked.x)
+        assertEquals(930, rightTucked.y)
+        assertEquals(108, rightTucked.width)
+        assertEquals(180, rightTucked.height)
+        assertTrue(rightTucked.handleOnRight)
+        assertFalse(rightTucked.contentVisible)
+        assertTrue(rightTucked.handleVisible)
+
+        // Settled expanded frame has exact panel dimensions and hides handle
+        val expanded = OsmatWorkOverlayView.computeWindowFrame(
+            displayLeft = 0,
+            displayRight = 1080,
+            safeTop = 110,
+            safeBottom = 2280,
+            panelLeft = 150,
+            panelTop = 420,
+            panelWidth = 780,
+            panelHeight = 1200,
+            handleWidth = 108,
+            handleHeight = 180,
+            handleTop = 930,
+            dock = Dock.NONE,
+            visualEdge = Dock.RIGHT,
+            animating = false,
+        )
+        assertEquals(150, expanded.x)
+        assertEquals(420, expanded.y)
+        assertEquals(780, expanded.width)
+        assertEquals(1200, expanded.height)
+        assertEquals(0, expanded.contentLeftMargin)
+        assertTrue(expanded.contentVisible)
+        assertFalse(expanded.handleVisible)
+    }
+
+    @Test
+    fun `animating frame aligns handle top margin without vertical jump at top or bottom edges`() {
+        val animatingLeft = OsmatWorkOverlayView.computeWindowFrame(
+            displayLeft = 0,
+            displayRight = 1080,
+            safeTop = 110,
+            safeBottom = 2280,
+            panelLeft = 150,
+            panelTop = 110,
+            panelWidth = 780,
+            panelHeight = 1200,
+            handleWidth = 108,
+            handleHeight = 180,
+            handleTop = 110,
+            dock = Dock.LEFT,
+            visualEdge = Dock.LEFT,
+            animating = true,
+        )
+        assertEquals(0, animatingLeft.x)
+        assertEquals(110, animatingLeft.y)
+        assertEquals(150 + 780, animatingLeft.width)
+        assertEquals(1200, animatingLeft.height)
+        assertEquals(150, animatingLeft.contentLeftMargin)
+        assertEquals(0, animatingLeft.handleTopMargin)
+        assertTrue(animatingLeft.contentVisible)
+        assertTrue(animatingLeft.handleVisible)
+        assertFalse(animatingLeft.handleOnRight)
+    }
+
+    @Test
+    fun `vertical and outward handle drags stay docked while inward horizontal drags expand`() {
+        // Vertical drag along left edge with slight inward drift must stay LEFT
+        assertEquals(Dock.LEFT, OsmatWorkOverlayView.resolveDock(0, 108, 1080, 16, dx = 24, current = Dock.LEFT, dy = 260))
+        // Outward drag on left edge must stay LEFT
+        assertEquals(Dock.LEFT, OsmatWorkOverlayView.resolveDock(0, 108, 1080, 16, dx = -40, current = Dock.LEFT, dy = 0))
+        // Intentional inward horizontal drag on left edge expands
+        assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(0, 108, 1080, 16, dx = 64, current = Dock.LEFT, dy = 12))
+
+        // Vertical drag along right edge with slight inward drift must stay RIGHT
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(972, 108, 1080, 16, dx = -24, current = Dock.RIGHT, dy = -260))
+        // Outward drag on right edge must stay RIGHT
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveDock(972, 108, 1080, 16, dx = 40, current = Dock.RIGHT, dy = 0))
+        // Intentional inward horizontal drag on right edge expands
+        assertEquals(Dock.NONE, OsmatWorkOverlayView.resolveDock(972, 108, 1080, 16, dx = -64, current = Dock.RIGHT, dy = 10))
+    }
+
+    @Test
+    fun `collapse target preserves preferred edge near center and picks nearest edge when dragged`() {
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveCollapseDock(539, 540, 16, Dock.RIGHT))
+        assertEquals(Dock.LEFT, OsmatWorkOverlayView.resolveCollapseDock(541, 540, 16, Dock.LEFT))
+        assertEquals(Dock.LEFT, OsmatWorkOverlayView.resolveCollapseDock(400, 540, 16, Dock.RIGHT))
+        assertEquals(Dock.RIGHT, OsmatWorkOverlayView.resolveCollapseDock(680, 540, 16, Dock.LEFT))
+    }
+
+    @Test
+    fun `interruptible transitions reverse smoothly from current progress without flash-back`() {
+        // Mid-collapse to RIGHT at 0.6 -> user taps handle to expand
+        val reverseExpand = OsmatWorkOverlayView.computeInterruptibleTransition(
+            currentDock = Dock.RIGHT,
+            nextDock = Dock.NONE,
+            currentEdge = Dock.RIGHT,
+            currentProgress = 0.6f,
+        )
+        assertNotNull(reverseExpand)
+        assertEquals(Dock.NONE, reverseExpand.nextDock)
+        assertEquals(Dock.RIGHT, reverseExpand.visualEdge)
+        assertTrue(reverseExpand.opening)
+        assertEquals(0.6f, reverseExpand.startProgress)
+        assertEquals(0f, reverseExpand.targetProgress)
+        assertEquals(156L, reverseExpand.durationMs)
+
+        // Mid-expand from LEFT at 0.35 -> user taps collapse
+        val reverseCollapse = OsmatWorkOverlayView.computeInterruptibleTransition(
+            currentDock = Dock.NONE,
+            nextDock = Dock.LEFT,
+            currentEdge = Dock.LEFT,
+            currentProgress = 0.35f,
+        )
+        assertNotNull(reverseCollapse)
+        assertEquals(Dock.LEFT, reverseCollapse.nextDock)
+        assertEquals(Dock.LEFT, reverseCollapse.visualEdge)
+        assertFalse(reverseCollapse.opening)
+        assertEquals(0.35f, reverseCollapse.startProgress)
+        assertEquals(1f, reverseCollapse.targetProgress)
+        assertEquals(169L, reverseCollapse.durationMs)
+
+        // Duplicate target is a no-op
+        assertNull(
+            OsmatWorkOverlayView.computeInterruptibleTransition(
+                currentDock = Dock.LEFT,
+                nextDock = Dock.LEFT,
+                currentEdge = Dock.LEFT,
+                currentProgress = 1f,
+            ),
+        )
+    }
+
+    @Test
+    fun `ime adjustment lifts expanded panel before padding and restores cleanly on dismiss`() {
+        // Panel at y=800..2000, IME overlaps bottom by 500px -> keyboardTop = 1500 -> lift to 300 with 0 overlap
+        val (liftedTop, liftedOverlap) = OsmatWorkOverlayView.computeImeAdjustment(
+            panelTop = 800,
+            panelHeight = 1200,
+            safeTop = 100,
+            safeBottom = 2280,
+            windowY = 800,
+            windowHeight = 1200,
+            imeBottomInset = 500,
+        )
+        assertEquals(300, liftedTop)
+        assertEquals(0, liftedOverlap)
+
+        // Landscape small height: keyboardTop = 700, safeTop = 80, panelHeight = 800 -> lift to 80, overlap = 180
+        val (clampedTop, clampedOverlap) = OsmatWorkOverlayView.computeImeAdjustment(
+            panelTop = 200,
+            panelHeight = 800,
+            safeTop = 80,
+            safeBottom = 1000,
+            windowY = 200,
+            windowHeight = 800,
+            imeBottomInset = 300,
+        )
+        assertEquals(80, clampedTop)
+        assertEquals(180, clampedOverlap)
+
+        // IME dismissed -> restores original panelTop and 0 overlap
+        val (restoredTop, restoredOverlap) = OsmatWorkOverlayView.computeImeAdjustment(
+            panelTop = 800,
+            panelHeight = 1200,
+            safeTop = 100,
+            safeBottom = 2280,
+            windowY = 300,
+            windowHeight = 1200,
+            imeBottomInset = 0,
+        )
+        assertEquals(800, restoredTop)
+        assertEquals(0, restoredOverlap)
+
+        // Landscape rotation clamps handle Y inside smaller vertical safe bounds
+        assertEquals(820, OsmatWorkOverlayView.clampHandleTop(1800, 180, safeTop = 80, safeBottom = 1000))
+        assertEquals(80, OsmatWorkOverlayView.clampHandleTop(10, 180, safeTop = 80, safeBottom = 1000))
+    }
+}

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 悬浮工作窗 Home 初态、双边贴边与触控手势
+
+- 修复 Android 悬浮工作窗 Home 初态、双边贴边与触控手势：仅在已启用且存在活动会话时切后台创建浮窗，首帧即收起隐藏正文仅留与物理屏边缘齐平的可恢复把手（显式配置 `fitInsetsTypes = 0` 与挖孔布局模式消除双重偏移）；展开时恢复 WebView 生命周期确保正文/工具输出/输入框可滚动，限定顶部拖柄与收起把手拖拽区分竖向调位与向内展开，并支持收起/展开动画连续可中断与 `ACTION_CANCEL` 复位。
+
 ### 2026-12-23 · 子代理会话树嵌套与主/子会话导航
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。

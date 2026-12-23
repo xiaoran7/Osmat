@@ -63,6 +63,7 @@ object OsmatWorkOverlayManager {
     private var colors: OverlayColors? = null
     @Volatile internal var showingSession = false
         private set
+    private var lastDockEdge = OsmatWorkOverlayView.Dock.RIGHT
     private var showTools = true
     private val localRuns = linkedMapOf<String, OverlaySnapshot>()
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -141,15 +142,50 @@ object OsmatWorkOverlayManager {
         activity.clear()
     }
 
+    internal fun shouldOpenSessionWindow(
+        hasExistingWindow: Boolean,
+        floatingSessionKey: String,
+        enabled: Boolean,
+        overlayPermissionGranted: Boolean,
+        keyguardLocked: Boolean,
+    ): Boolean = !hasExistingWindow &&
+        floatingSessionKey.isNotBlank() &&
+        enabled &&
+        overlayPermissionGranted &&
+        !keyguardLocked
+
     private fun openSessionWindow() {
         val owner = activity.get() ?: return
-        if (sessionWindow != null || owner.floatingSessionKey.isBlank() || !isEnabled(owner) ||
-            !isOverlayPermissionGranted(owner) || owner.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
+        val keyguardLocked = owner.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        if (!shouldOpenSessionWindow(
+                hasExistingWindow = sessionWindow != null,
+                floatingSessionKey = owner.floatingSessionKey,
+                enabled = isEnabled(owner),
+                overlayPermissionGranted = isOverlayPermissionGranted(owner),
+                keyguardLocked = keyguardLocked,
+            )
+        ) return
         val browser = owner.floatingBrowser() ?: return
-        val window = FloatingSessionWindow(owner, browser, colors ?: OverlayColors.system(owner),
-            onExpanded = { showingSession = it }, onClose = ::closeSessionWindow)
+        val initialDock = if (lastDockEdge == OsmatWorkOverlayView.Dock.LEFT) {
+            OsmatWorkOverlayView.Dock.LEFT
+        } else {
+            OsmatWorkOverlayView.Dock.RIGHT
+        }
+        val window = FloatingSessionWindow(
+            owner = owner,
+            browser = browser,
+            palette = colors ?: OverlayColors.system(owner),
+            initialDock = initialDock,
+            onExpanded = { showingSession = it },
+            onDockChanged = { edge ->
+                if (edge == OsmatWorkOverlayView.Dock.LEFT || edge == OsmatWorkOverlayView.Dock.RIGHT) {
+                    lastDockEdge = edge
+                }
+            },
+            onClose = ::closeSessionWindow,
+        )
         sessionWindow = window
-        showingSession = true
+        showingSession = false
         try {
             window.show(stealthHideDepth.get() > 0)
             updateHandle()
