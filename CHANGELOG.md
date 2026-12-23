@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 原生保活 SSE 策略抽离与断连收敛：新增 `NativeAgentHubStreamPolicy.kt` 承接查询解析、非 2xx 状态分类与共享 `Retry-After`（数字秒 + RFC-1123，上限 60 秒）解析；`setNetworkAvailable(false)` 及上游 3xx/429/5xx 即时断开回环客户端（3xx 暂停后台重试直至 `refreshConnection()`），并在短暂 EOF/网络抖动时保留单次约 4 秒宽限窗，避免 28 秒假在线状态。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
