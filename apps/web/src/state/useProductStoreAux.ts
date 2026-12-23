@@ -4,8 +4,9 @@
  * - Skills, Declarative Memory, Built-in Terminal & Android Privilege/Media sub-hook
  * Author: Tanner
  */
-import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
+import { clearSessionRunUsage } from './ephemeralStores';
 import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
   DeclarativeMemoryState,
@@ -24,6 +25,7 @@ import type {
 } from '@osmat/protocol';
 import type {
   ProductToast,
+  RightSidebarTabId,
   ScopedQueuedPrompt,
   ShizukuControlAction,
   TerminalHistoryItem,
@@ -169,6 +171,7 @@ export function mergeBootstrapSessionsPreservingEntries(
     if (
       existing &&
       existing.title === nextItem.title &&
+      existing.activeLeafId === nextItem.activeLeafId &&
       existing.updatedAt === nextItem.updatedAt &&
       existing.pinned === nextItem.pinned &&
       existing.archived === nextItem.archived &&
@@ -233,6 +236,31 @@ export function pruneCachedSessionEntries(
   return changed ? pruned : sessions;
 }
 
+// Serialize PATCH requests for each session so the last selection also wins on the server.
+export function createBranchSwitcher(
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>, pushToast: (message: string) => void,
+) {
+  const pending = new Map<string, Promise<void>>();
+  return async (sessionId: string, leafId: string) => {
+    const sid = sessionId.trim(), leaf = leafId.trim();
+    if (!sid || !leaf) return;
+    const save = async () => {
+      const updated = await updateProductSession(sid, { activeLeafId: leaf }).catch(() => null);
+      if (!updated || updated.sessionId !== sid || updated.activeLeafId !== leaf) {
+        pushToast('切换分支失败，请重试');
+        return;
+      }
+      clearSessionRunUsage(sid);
+      setSessions(prev => prev.map(s => s.sessionId === sid ? { ...s, activeLeafId: leaf } : s));
+    };
+    const previous = pending.get(sid);
+    const request = previous ? previous.then(save) : save();
+    pending.set(sid, request);
+    await request;
+    if (pending.get(sid) === request) pending.delete(sid);
+  };
+}
+
 export function useProductStoreAux(params: {
   selectedWorkspacePath: string;
   setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
@@ -249,6 +277,7 @@ export function useProductStoreAux(params: {
   } = params;
 
   const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
+  const switchSessionBranchLeaf = useMemo(() => createBranchSwitcher(setSessions, pushToast), [setSessions, pushToast]);
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
   const [skills, setSkills] = useState<SkillDocument[]>([]);
@@ -264,28 +293,34 @@ export function useProductStoreAux(params: {
     if (ov) { setAgents(ov.agents); setWorkspaces(ov.workspaces); }
   }, []);
 
-  const selectWorkspacePath = useCallback(async (path: string) => {
+  const selection = useRef(0);
+  const selectWorkspacePath = useCallback(async (path: string, signal?: AbortSignal) => {
+    const seq = ++selection.current;
+    const sid = activeSessionIdRef.current;
     const clean = path.trim();
     if (!clean) {
       if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
       setSelectedWorkspacePathState('');
       safeSetStorage('local', composerKey('workspace'), '');
-      const sid = activeSessionIdRef.current;
       if (sid) {
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
         void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' });
       }
       pushToast('已切换为不使用工作区');
-      return;
+      return { ok: true };
     }
-    const res = await selectProductWorkspace(clean);
-    if (!res.ok || !res.workspace) { pushToast(res.error ?? '目录不可用'); return; }
+    const res = await selectProductWorkspace(clean, signal);
+    if (seq !== selection.current || sid !== activeSessionIdRef.current || signal?.aborted) return { ok: false };
+    if (!res.ok || !res.workspace) {
+      const error = res.error ?? '目录不可用';
+      pushToast(error);
+      return { ok: false, error };
+    }
     if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
     setSelectedWorkspacePathState(res.workspace.path);
     safeSetStorage('local', composerKey('workspace'), res.workspace.path);
     setTerminalCwd(res.workspace.path);
     if (res.workspaces) setWorkspaces(res.workspaces);
-    const sid = activeSessionIdRef.current;
     if (sid) {
       setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
       void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label });
@@ -296,6 +331,7 @@ export function useProductStoreAux(params: {
         ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
         : `已切换工作区：${res.workspace.label}${gitSuffix}`,
     );
+    return { ok: true };
   }, [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
@@ -304,7 +340,9 @@ export function useProductStoreAux(params: {
     const updated = await fetchProductWorkspaceGit(target, true);
     if (updated) {
       setWorkspaces((prev) => {
-        const idx = prev.findIndex((w) => w.id === updated.id || w.path.toLowerCase() === updated.path.toLowerCase());
+        const windows = /^[a-z]:[/\\]/i.test(updated.path);
+        const idx = prev.findIndex((w) => w.id === updated.id ||
+          (windows ? w.path.toLowerCase() === updated.path.toLowerCase() : w.path === updated.path));
         if (idx === -1) return [updated, ...prev];
         return prev.map((w, i) => (i === idx ? updated : w));
       });
@@ -314,11 +352,12 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) =>
       fetchProductWorkspaceFiles(
         opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
         subPath,
         opts?.recursive,
+        opts?.onTruncated,
       ),
     [selectedWorkspacePath],
   );
@@ -341,9 +380,8 @@ export function useProductStoreAux(params: {
 
   const toggleSkill = useCallback(
     async (id: string, enabled: boolean) => {
-      setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, enabled } : s)));
       const res = await toggleProductSkill(id, enabled);
-      setSkills(res.skills);
+      if (res.ok) setSkills(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
     },
     [pushToast],
@@ -352,7 +390,7 @@ export function useProductStoreAux(params: {
   const createSkill = useCallback(
     async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
       const res = await createProductSkill(input);
-      setSkills(res.skills);
+      if (res.ok) setSkills(res.skills);
       pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
@@ -362,7 +400,7 @@ export function useProductStoreAux(params: {
   const patchSkill = useCallback(
     async (id: string, patch: Partial<SkillDocument>) => {
       const res = await patchProductSkill(id, patch);
-      setSkills(res.skills);
+      if (res.ok) setSkills(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
@@ -372,7 +410,7 @@ export function useProductStoreAux(params: {
   const deleteSkill = useCallback(
     async (id: string) => {
       const res = await deleteProductSkill(id);
-      setSkills(res.skills);
+      if (res.ok) setSkills(res.skills);
       pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
     },
     [pushToast],
@@ -469,11 +507,101 @@ export function useProductStoreAux(params: {
   const invokeMediaAction = useCallback(async (action: string) => invokeProductMedia(action), []);
 
   return {
-    agents, setAgents, workspaces, setWorkspaces,
+    agents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   };
+}
+
+export function useProductLayoutState() {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialSidebarCollapsed);
+  const [sidebarWidth, setSidebarWidthState] = useState<number>(readInitialSidebarWidth);
+  const [rightSidebarOpen, setRightSidebarOpenState] = useState<boolean>(readInitialRightSidebarOpen);
+  const [rightSidebarWidth, setRightSidebarWidthState] = useState<number>(readInitialRightSidebarWidth);
+  const [rightSidebarTab, setRightSidebarTab] = useState<RightSidebarTabId>('overview');
+  const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+
+  const setRightSidebarOpen = useCallback((open: boolean) => {
+    setRightSidebarOpenState(open);
+    try { localStorage.setItem(RIGHT_SIDEBAR_OPEN_KEY, String(open)); } catch { /* ignore */ }
+  }, []);
+  const openContextSidebar = useCallback((tab?: RightSidebarTabId) => {
+    if (tab) setRightSidebarTab(tab);
+    setRightSidebarOpen(true);
+  }, [setRightSidebarOpen]);
+  const setSidebarWidth = useCallback((width: number) => {
+    const clamped = Math.min(400, Math.max(248, Math.round(width)));
+    setSidebarWidthState(clamped);
+    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)); } catch { /* ignore */ }
+  }, []);
+  const setRightSidebarWidth = useCallback((width: number) => {
+    const clamped = clampRightSidebarWidth(width);
+    setRightSidebarWidthState(clamped);
+    try { localStorage.setItem(RIGHT_SIDEBAR_WIDTH_KEY, String(clamped)); } catch { /* ignore */ }
+  }, []);
+  const toggleSidebarCollapsed = useCallback(() => {
+    const next = !sidebarCollapsedRef.current;
+    sidebarCollapsedRef.current = next;
+    setSidebarCollapsed(next);
+    try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next)); } catch { /* ignore */ }
+  }, []);
+
+  return {
+    sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
+    rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
+    rightSidebarTab, setRightSidebarTab, openContextSidebar,
+  };
+}
+
+export function useProductToasts() {
+  const [toasts, setToasts] = useState<ProductToast[]>([]);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const liveToastIdsRef = useRef<Set<string>>(new Set());
+  const toastsRef = useRef<ProductToast[]>([]);
+  toastsRef.current = toasts;
+
+  const dismissToast = useCallback((id: string) => {
+    liveToastIdsRef.current.delete(id);
+    const t = toastTimersRef.current.get(id);
+    if (t) { clearTimeout(t); toastTimersRef.current.delete(id); }
+    const next = toastsRef.current.filter((item) => item.id !== id);
+    toastsRef.current = next;
+    setToasts(next);
+  }, []);
+  const pauseToast = useCallback((id: string) => {
+    const t = toastTimersRef.current.get(id);
+    if (t) { clearTimeout(t); toastTimersRef.current.delete(id); }
+  }, []);
+  const resumeToast = useCallback((id: string) => {
+    if (!liveToastIdsRef.current.has(id) || toastTimersRef.current.has(id)) return;
+    toastTimersRef.current.set(id, setTimeout(() => dismissToast(id), 1_800));
+  }, [dismissToast]);
+  const pushToast = useCallback((message: string, actionLabel?: string, onAction?: () => void) => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const incoming: ProductToast = { id, message, ...(actionLabel ? { actionLabel } : {}), ...(onAction ? { onAction } : {}) };
+    const { next, activeId, evictedIds } = upsertDeduplicatedToast(toastsRef.current, incoming, 3);
+    for (const evictedId of evictedIds) {
+      liveToastIdsRef.current.delete(evictedId);
+      const et = toastTimersRef.current.get(evictedId);
+      if (et) { clearTimeout(et); toastTimersRef.current.delete(evictedId); }
+    }
+    const existingTimer = toastTimersRef.current.get(activeId);
+    if (existingTimer) { clearTimeout(existingTimer); toastTimersRef.current.delete(activeId); }
+    liveToastIdsRef.current.add(activeId);
+    toastsRef.current = next;
+    setToasts(next);
+    toastTimersRef.current.set(activeId, setTimeout(() => dismissToast(activeId), actionLabel ? 5_500 : 3_400));
+  }, [dismissToast]);
+
+  useEffect(() => () => {
+    for (const timer of toastTimersRef.current.values()) clearTimeout(timer);
+    toastTimersRef.current.clear();
+    liveToastIdsRef.current.clear();
+  }, []);
+
+  return { toasts, pushToast, dismissToast, pauseToast, resumeToast };
 }

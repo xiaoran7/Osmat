@@ -277,7 +277,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         </div>
 
         {observed?.fenceBlocked ? (
-          <div className="gate-callout gate-callout-danger">
+          <div className="gate-callout gate-callout-danger" role="alert">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <IconCartFence size={16} />
               <strong>检测到支付或密码输入界面：自动点击已暂停，请在手机上亲自确认</strong>

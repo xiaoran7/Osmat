@@ -1,9 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient, validateAgentHubBaseUrl } from '../src/agenthub-client.js';
 import { createOsmatServer, ProductStore } from '../src/index.js';
+import { buildOsmatHomeLayout, readOsmatConfigOverrides } from '../src/osmat-home.js';
+import { loadPersistedSessions, safeFileSlug } from '../src/product-store-io.js';
 import { resolveEffectiveUpstreamBase } from '../src/routes-v2.js';
 
 describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardening', () => {
@@ -130,9 +132,9 @@ describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardeni
   });
 
   it('supports unsaved URL+key, saved-key fallback (blank & masked), clearApiKey opt-out, /v1 normalization, {models:[]} parsing, and non-200 error reporting', async () => {
-    expect(resolveEffectiveUpstreamBase('https://cpa.example.org/v1/')).toBe('https://cpa.example.org');
-    expect(resolveEffectiveUpstreamBase('https://cpa.example.org/v1/models')).toBe('https://cpa.example.org');
-    expect(resolveEffectiveUpstreamBase('https://cpa.example.org/v1/chat/completions/')).toBe('https://cpa.example.org');
+    expect(resolveEffectiveUpstreamBase('https://cpa.example.com/v1/')).toBe('https://cpa.example.com');
+    expect(resolveEffectiveUpstreamBase('https://cpa.example.com/v1/models')).toBe('https://cpa.example.com');
+    expect(resolveEffectiveUpstreamBase('https://cpa.example.com/v1/chat/completions/')).toBe('https://cpa.example.com');
     expect(resolveEffectiveUpstreamBase('https://gw.example.com/openai/v1///')).toBe('https://gw.example.com/openai');
 
     const seen: Array<{ url: string; auth: string | null; xApiKey: string | null }> = [];
@@ -360,5 +362,160 @@ describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardeni
     });
     expect(probeRes.status).toBe(200);
     expect(seenHeaders[0]?.authorization).toBe('Bearer sk-real-secret-9988');
+  });
+
+  it('validates config.json fields individually, preserves valid siblings, allows empty URLs, and never leaks embedded credentials', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-config-val-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    // 1. Missing config.json -> null with no warning
+    expect(readOsmatConfigOverrides(buildOsmatHomeLayout(join(tmpRoot, 'missing')))).toBeNull();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // 2. Malformed JSON & non-object root -> warns without crashing or overwriting user file
+    const malformedDir = join(tmpRoot, 'malformed');
+    mkdirSync(malformedDir, { recursive: true });
+    const malformedRaw = '{ "defaultModelId": "broken"';
+    writeFileSync(join(malformedDir, 'config.json'), malformedRaw, 'utf8');
+    const store = new ProductStore({ dataDir: malformedDir });
+    cleanups.push(() => store.close());
+    expect(readFileSync(join(malformedDir, 'config.json'), 'utf8')).toBe(malformedRaw);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('CONFIG_INVALID_JSON');
+
+    const arrayDir = join(tmpRoot, 'array-root');
+    mkdirSync(arrayDir, { recursive: true });
+    writeFileSync(join(arrayDir, 'config.json'), '["not-an-object"]', 'utf8');
+    warnSpy.mockClear();
+    expect(readOsmatConfigOverrides(buildOsmatHomeLayout(arrayDir))).toBeNull();
+    expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('CONFIG_INVALID_ROOT');
+
+    // 3. Invalid scheme ignored while valid sibling fields are preserved
+    const singleErrDir = join(tmpRoot, 'single-err');
+    mkdirSync(singleErrDir, { recursive: true });
+    writeFileSync(join(singleErrDir, 'config.json'), JSON.stringify({
+      defaultModelId: 'openai/gpt-5.4',
+      defaultHarnessMode: 'omo-guarded',
+      defaultExecutionPlane: 'cloud-hub',
+      upstreamBaseUrl: 'javascript:alert(1)',
+      agentHubBaseUrl: 'https://hub.example.com',
+    }), 'utf8');
+    warnSpy.mockClear();
+    expect(readOsmatConfigOverrides(buildOsmatHomeLayout(singleErrDir))).toEqual({
+      defaultModelId: 'openai/gpt-5.4',
+      defaultHarnessMode: 'omo-guarded',
+      defaultExecutionPlane: 'cloud-hub',
+      agentHubBaseUrl: 'https://hub.example.com',
+    });
+    expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('INVALID_URL_SCHEME');
+
+    // 4. Embedded credentials, control chars & bad enums omitted without leaking secrets
+    const multiErrDir = join(tmpRoot, 'multi-err');
+    mkdirSync(multiErrDir, { recursive: true });
+    writeFileSync(join(multiErrDir, 'config.json'), JSON.stringify({
+      defaultModelId: 'bad\nmodel',
+      defaultHarnessMode: 'unknown-mode',
+      defaultExecutionPlane: 'unknown-plane',
+      upstreamBaseUrl: 'https://api.example.com\r\nX-Inject: 1',
+      agentHubBaseUrl: 'https://alice:top-secret-password@hub.example.com',
+    }), 'utf8');
+    warnSpy.mockClear();
+    expect(readOsmatConfigOverrides(buildOsmatHomeLayout(multiErrDir))).toEqual({});
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warningMsg = String(warnSpy.mock.calls[0]?.[0] ?? '');
+    expect(warningMsg).not.toContain('top-secret-password');
+    expect(warningMsg).toContain('INVALID_URL_CREDENTIALS');
+    expect(warningMsg).toContain('INVALID_URL_CONTROL_CHARS');
+
+    // 5. Empty URL strings remain valid with zero warnings
+    const emptyUrlDir = join(tmpRoot, 'empty-urls');
+    mkdirSync(emptyUrlDir, { recursive: true });
+    writeFileSync(join(emptyUrlDir, 'config.json'), JSON.stringify({
+      defaultModelId: 'anthropic/claude-sonnet-4-5',
+      upstreamBaseUrl: '',
+      agentHubBaseUrl: '   ',
+    }), 'utf8');
+    warnSpy.mockClear();
+    expect(readOsmatConfigOverrides(buildOsmatHomeLayout(emptyUrlDir))).toEqual({
+      defaultModelId: 'anthropic/claude-sonnet-4-5',
+      upstreamBaseUrl: '',
+      agentHubBaseUrl: '',
+    });
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    // 6. Legacy product-settings.json precedence over config.json overrides
+    const legacyDir = join(tmpRoot, 'legacy-settings');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, 'product-settings.json'), JSON.stringify({
+      defaultModelId: 'legacy/model-v1',
+      defaultHarnessMode: 'omo-dag',
+      upstreamBaseUrl: 'https://legacy.example.com',
+    }), 'utf8');
+    writeFileSync(join(legacyDir, 'config.json'), JSON.stringify({
+      defaultModelId: 'config/model-v2',
+      defaultHarnessMode: 'pi-sovereign',
+      upstreamBaseUrl: 'https://config.example.com',
+    }), 'utf8');
+    const legacyStore = new ProductStore({ dataDir: legacyDir });
+    cleanups.push(() => legacyStore.close());
+    expect(legacyStore.getPublicSettings()).toMatchObject({
+      defaultModelId: 'legacy/model-v1',
+      defaultHarnessMode: 'omo-dag',
+      upstreamBaseUrl: 'https://legacy.example.com',
+    });
+  });
+
+  it('backs up corrupt or non-array legacy product-sessions.json to 0o600 .bak while migrating valid legacy arrays', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-legacy-sessions-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    // 1. Malformed JSON in product-sessions.json -> moved to .corrupt.<ts>.bak
+    const corruptDir = join(tmpRoot, 'corrupt-sqlite');
+    mkdirSync(corruptDir, { recursive: true });
+    const corruptPayload = '[{"sessionId":"sess_lost"';
+    writeFileSync(join(corruptDir, 'product-sessions.json'), corruptPayload, 'utf8');
+    const store = new ProductStore({ dataDir: corruptDir });
+    cleanups.push(() => store.close());
+
+    expect(existsSync(join(corruptDir, 'product-sessions.json'))).toBe(false);
+    const corruptBackups = readdirSync(corruptDir).filter((f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'));
+    expect(corruptBackups).toHaveLength(1);
+    const backupFile = join(corruptDir, corruptBackups[0]!);
+    expect(readFileSync(backupFile, 'utf8')).toBe(corruptPayload);
+    if (process.platform !== 'win32') expect(statSync(backupFile).mode & 0o777).toBe(0o600);
+    expect(warnSpy.mock.calls.some((args) => String(args[0]).includes(backupFile))).toBe(true);
+
+    // 2. Non-array JSON -> backed up instead of deleted
+    const nonArrayDir = join(tmpRoot, 'non-array');
+    mkdirSync(nonArrayDir, { recursive: true });
+    const nonArrayPayload = '{"sessions":[]}';
+    writeFileSync(join(nonArrayDir, 'product-sessions.json'), nonArrayPayload, 'utf8');
+    warnSpy.mockClear();
+    expect(loadPersistedSessions(nonArrayDir)).toEqual([]);
+    expect(existsSync(join(nonArrayDir, 'product-sessions.json'))).toBe(false);
+    const nonArrayBackups = readdirSync(nonArrayDir).filter((f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'));
+    expect(nonArrayBackups).toHaveLength(1);
+    expect(readFileSync(join(nonArrayDir, nonArrayBackups[0]!), 'utf8')).toBe(nonArrayPayload);
+
+    // 3. Valid legacy array migrates to sessions/<slug>.json and removes product-sessions.json with no .bak
+    const validDir = join(tmpRoot, 'valid-legacy');
+    mkdirSync(validDir, { recursive: true });
+    writeFileSync(join(validDir, 'product-sessions.json'), JSON.stringify([{
+      sessionId: 'sess_legacy_001', title: 'Legacy Session', pinned: false, archived: false,
+      workspaceLabel: 'ws', modelId: 'openai/gpt-5.4', harnessMode: 'pi-sovereign',
+      executionPlane: 'hybrid-auto', createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z', entries: [], todos: [],
+    }]), 'utf8');
+    warnSpy.mockClear();
+    const migrated = loadPersistedSessions(validDir);
+    expect(migrated).toHaveLength(1);
+    expect(existsSync(join(validDir, 'product-sessions.json'))).toBe(false);
+    expect(existsSync(join(validDir, 'sessions', `${safeFileSlug('sess_legacy_001')}.json`))).toBe(true);
+    expect(readdirSync(validDir).filter((f) => f.endsWith('.bak'))).toHaveLength(0);
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 });

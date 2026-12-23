@@ -16,10 +16,10 @@ import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { promptTitleFromEvents } from './remoteSessionTitles';
 import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
-import { hasTranscriptContent, shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
+import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
-import { mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export interface CachedRemoteSessionEntry {
@@ -224,6 +224,7 @@ type WarmSession = ReturnType<typeof recentSessions>[number] & {
   request?: AbortController;
   reconcile?: ReturnType<typeof setTimeout>;
   refreshPending?: boolean;
+  reconcileGapPending?: boolean;
 };
 
 function isSaveDataEnabled(): boolean {
@@ -240,14 +241,14 @@ export function createRemotePreloader(source: HistorySource) {
   let activeCount = 0;
   let lastActiveKey = '';
 
-  async function fetchAndCommit(target: ActiveRemoteTarget, turn: string | null, signal: AbortSignal): Promise<boolean> {
+  async function fetchAndCommit(target: ActiveRemoteTarget, turn: string | null, signal: AbortSignal, reconcileGap = false): Promise<boolean> {
     const epoch = cacheEpoch;
     const cached = peekRemoteSession(target) ?? null;
-    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true);
+    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap);
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
     const live = peekRemoteSession(target)?.events ?? [];
     const events = mergeHistoryWithLiveEvents(result, cached, live);
-    if (!events || shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct)) return false;
+    if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
     setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
       Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
     const entry = peekRemoteSession(target)!;
@@ -264,24 +265,30 @@ export function createRemotePreloader(source: HistorySource) {
     while (activeCount < MAX_PRELOAD_CONCURRENCY && queue.length > 0) {
       const nextKey = queue.shift()!;
       const nextTarget = targets.get(nextKey);
-      if (nextTarget && !nextTarget.request && !inFlight.has(nextKey)) startLoad(nextKey, nextTarget);
+      if (nextTarget && !nextTarget.request && !inFlight.has(nextKey)) {
+        const nextGap = Boolean(nextTarget.reconcileGapPending);
+        nextTarget.reconcileGapPending = false;
+        startLoad(nextKey, nextTarget, nextGap);
+      }
     }
   }
 
-  function startLoad(key: string, target: WarmSession) {
+  function startLoad(key: string, target: WarmSession, reconcileGap = false) {
     const epoch = cacheEpoch;
     const request = new AbortController();
     target.request = request;
     activeCount += 1;
-    const promise = scheduleBackgroundTask(() => fetchAndCommit(target, target.turn, request.signal), request.signal)
+    const promise = scheduleBackgroundTask(() => fetchAndCommit(target, target.turn, request.signal, reconcileGap), request.signal)
       .catch(() => { target.fingerprint = ''; return false; })
       .finally(() => {
         activeCount = Math.max(0, activeCount - 1);
         target.request = undefined;
         if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
         if (target.refreshPending && !request.signal.aborted && epoch === cacheEpoch && targets.get(key) === target) {
+          const nextGap = Boolean(target.reconcileGapPending);
           target.refreshPending = false;
-          load(target);
+          target.reconcileGapPending = false;
+          load(target, nextGap);
         } else {
           drain();
         }
@@ -289,18 +296,25 @@ export function createRemotePreloader(source: HistorySource) {
     inFlight.set(key, { promise, controller: request, kind: 'pool' });
   }
 
-  function load(target: WarmSession) {
+  function load(target: WarmSession, reconcileGap = false) {
     if (target.request) {
       target.refreshPending = true;
+      if (reconcileGap) target.reconcileGapPending = true;
       return;
     }
     const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
-    if (inFlight.has(key)) return;
+    if (inFlight.has(key)) {
+      if (reconcileGap) { target.refreshPending = true; target.reconcileGapPending = true; }
+      return;
+    }
     if (activeCount >= MAX_PRELOAD_CONCURRENCY) {
+      if (reconcileGap) target.reconcileGapPending = true;
       if (!queue.includes(key)) queue.push(key);
       return;
     }
-    startLoad(key, target);
+    const effectiveGap = reconcileGap || Boolean(target.reconcileGapPending);
+    target.reconcileGapPending = false;
+    startLoad(key, target, effectiveGap);
   }
 
   function update(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
@@ -334,7 +348,7 @@ export function createRemotePreloader(source: HistorySource) {
       const changed = prev?.fingerprint !== item.fingerprint;
       const target: WarmSession = prev ? Object.assign(prev, item) : item;
       targets.set(key, target);
-      const stale = !cached || Date.now() - cached.fetchedAt >= SESSION_PRELOAD_TTL_MS || !hasTranscriptContent(cached.events);
+      const stale = !cached || Date.now() - cached.fetchedAt >= SESSION_PRELOAD_TTL_MS || !hasLoadedHistory(cached.events);
       if (changed || (!target.request && stale)) load(target);
     }
   }
@@ -344,7 +358,7 @@ export function createRemotePreloader(source: HistorySource) {
     const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
     if (inFlight.has(key) || targets.get(key)?.request) return;
     const cached = peekRemoteSession(target);
-    if (cached && hasTranscriptContent(cached.events) && Date.now() - cached.fetchedAt < INTENT_PRELOAD_FRESH_MS) return;
+    if (cached && hasLoadedHistory(cached.events) && Date.now() - cached.fetchedAt < INTENT_PRELOAD_FRESH_MS) return;
     const session = source().sessions.find(s => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
     if (!session?.online || !session.providerSessionId) return;
     for (const [prevKey, prevEntry] of inFlight) {
@@ -353,10 +367,22 @@ export function createRemotePreloader(source: HistorySource) {
         inFlight.delete(prevKey);
       }
     }
+    const epoch = cacheEpoch;
     const request = new AbortController();
     const promise = fetchAndCommit(target, session.currentTurnId ?? null, request.signal)
       .catch(() => false)
-      .finally(() => { if (inFlight.get(key)?.promise === promise) inFlight.delete(key); });
+      .finally(() => {
+        if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
+        const pendingTarget = targets.get(key);
+        if (pendingTarget?.refreshPending && !request.signal.aborted && epoch === cacheEpoch) {
+          const nextGap = Boolean(pendingTarget.reconcileGapPending);
+          pendingTarget.refreshPending = false;
+          pendingTarget.reconcileGapPending = false;
+          load(pendingTarget, nextGap);
+        } else {
+          drain();
+        }
+      });
     inFlight.set(key, { promise, controller: request, kind: 'warm' });
   }
 
@@ -410,7 +436,7 @@ export function createRemotePreloader(source: HistorySource) {
       }
       if (batch.needsDetailReconcile) {
         clearTimeout(target.reconcile);
-        target.reconcile = setTimeout(() => load(target), 120);
+        target.reconcile = setTimeout(() => load(target, true), 120);
       }
     }
   }

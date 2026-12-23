@@ -1,9 +1,35 @@
-import type { MessageImage, RemoteCommandRecord, RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
+import { extractCommandAttachmentImages, type MessageImage, type RemoteCommandRecord, type RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import type { RemoteTranscriptItem } from './agenthubRemoteFold';
+import { isCodexInterruptContext } from './codexTranscript';
 
 export function commandPrompt(record: RemoteCommandRecord) {
   const action = record.command?.command;
   return action?.action === 'send_prompt' ? action : action?.action === 'connect' ? action.initial_prompt : undefined;
+}
+
+// Codex can persist only the abort marker when stopped before the first user message.
+export function interruptedTurnIds(event: RemoteEvent['payload']['event']): string[] {
+  const params = event?.raw?.params;
+  if (event?.kind === 'turn/completed') {
+    const turn = params?.turn as { id?: string; status?: string } | undefined;
+    if (turn?.status === 'interrupted' && turn.id) return [turn.id];
+  }
+  if (event?.kind !== 'history/snapshot' || !Array.isArray(params?.items)) return [];
+  return params.items.filter(item => item?.role === 'user' && item.turn_id && !item.images?.length &&
+    isCodexInterruptContext(item.text ?? item.content ?? '')).map(item => item.turn_id);
+}
+
+export function acceptedTurnPrompt(commands: readonly RemoteCommandRecord[], hub: string, turnId: string): RemoteTranscriptItem | undefined {
+  const accepted = commands.find(record => record.command.hub_session_id === hub &&
+    record.receipt?.status === 'accepted' && record.receipt.result?.turn?.id === turnId);
+  if (!accepted) return;
+  const prompt = commandPrompt(accepted);
+  if (!prompt) return;
+  const { images, nonImageLabels } = extractCommandAttachmentImages(prompt.attachments);
+  const text = [nonImageLabels.join(' '), prompt.text].filter(Boolean).join('\n');
+  if (images || (text && !isCodexInterruptContext(text))) {
+    return { id: accepted.command.client_cmd_id, turnId, kind: 'user', text, images };
+  }
 }
 
 export function sameTranscriptImages(left?: MessageImage[], right?: MessageImage[]): boolean {

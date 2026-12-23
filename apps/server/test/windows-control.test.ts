@@ -1,11 +1,12 @@
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { dispatchDesktopTool } from '@osmat/harness';
-import { ControlBrowser, findControlBrowser } from '../src/control-browser.js';
+import { ControlBrowser, ControlBrowserError, findControlBrowser } from '../src/control-browser.js';
+import { formatControlError, handleControlMcpLine } from '../src/control-mcp.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { createDesktopHandlers } from '../src/production-executors.js';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
@@ -94,11 +95,248 @@ it('rediscovers a repaired driver and checks the current lock state on every ret
 
 it('rejects local files and stale browser actions before starting a browser', async () => {
   const browser = new ControlBrowser();
+  await expect(browser.run({ action: 'open', url: 'file:///local' })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'INVALID_INPUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'none',
+  });
   await expect(browser.run({ action: 'open', url: 'file:///local' })).rejects.toThrow('HTTP');
-  for (const codePoints of [[], [0], ['U+0000'], ['U+D800'], ['U+110000'], ['oops']]) {
-    await expect(browser.run({ action: 'fill', codePoints })).rejects.toThrow();
+  for (const invalid of [
+    { action: 'unknown' },
+    { action: 'snapshot', offset: -1 },
+    { action: 'click', offset: 1, tabId: 1, ref: 'e1' },
+    { action: 'click', snapshotId: 0, tabId: 1, ref: 'e1' },
+  ]) {
+    await expect(browser.run(invalid)).rejects.toMatchObject({ code: 'INVALID_INPUT', retryAction: 'none' });
   }
-  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e1' })).rejects.toThrow('BROWSER_DISCONNECTED');
+  for (const codePoints of [[], [0], ['U+0000'], ['U+D800'], ['U+110000'], ['oops']]) {
+    await expect(browser.run({ action: 'fill', codePoints })).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+      retryAction: 'none',
+    });
+  }
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e1' })).rejects.toMatchObject({
+    code: 'BROWSER_DISCONNECTED',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'control_status',
+  });
+});
+
+function attachMockPage(page: Record<string, unknown>) {
+  const browser = new ControlBrowser();
+  const state = browser as unknown as {
+    context: unknown;
+    tabs: Map<number, unknown>;
+    snapshots: WeakMap<object, { id: number; text: string }>;
+  };
+  state.context = {
+    browser: () => ({ isConnected: () => true }),
+    pages: () => [page],
+  };
+  state.tabs.set(1, page);
+  state.snapshots.set(page, { id: 1, text: '- button "Submit" [ref=e4]' });
+  return browser;
+}
+
+it('classifies post-dispatch timeouts, page.goto timeouts, and post-action snapshot failures accurately', async () => {
+  const clickError = new Error([
+    'locator.click: Timeout 5000ms exceeded.',
+    'Call log:',
+    '  - performing click action',
+    '  - click action done',
+    '  - waiting for scheduled navigations to finish',
+  ].join('\n'));
+  const pressError = new Error([
+    'locator.press: Timeout 5000ms exceeded.',
+    'Call log:',
+    '  - waiting for locator(\'aria-ref=f2e3\')',
+    '  - elementHandle.press("Enter")',
+  ].join('\n'));
+  const preDispatchError = new Error([
+    'locator.click: Timeout 5000ms exceeded.',
+    'Call log:',
+    '  - waiting for locator(\'aria-ref=e999\')',
+  ].join('\n'));
+  const navTimeoutError = Object.assign(new Error('page.goto: Timeout 15000ms exceeded.'), { name: 'TimeoutError' });
+
+  let closed = false;
+  let clickBehavior: () => Promise<void> = async () => { throw clickError; };
+  let pressBehavior: () => Promise<void> = async () => { throw pressError; };
+  let gotoBehavior: () => Promise<void> = async () => { throw navTimeoutError; };
+  let snapshotBehavior: () => Promise<string> = async () => '- text "ok"';
+  let titleBehavior: () => Promise<string> = async () => 'Done';
+
+  const page = {
+    isClosed: () => closed,
+    url: () => 'http://127.0.0.1/form',
+    goto: () => gotoBehavior(),
+    getByRef: (ref: string) => ({
+      click: () => (ref === 'e999' ? Promise.reject(preDispatchError) : clickBehavior()),
+      press: () => pressBehavior(),
+      fill: async () => undefined,
+      scrollIntoViewIfNeeded: async () => undefined,
+    }),
+    ariaSnapshot: () => snapshotBehavior(),
+    title: () => titleBehavior(),
+  };
+  const browser = attachMockPage(page);
+
+  // Invalid click ref must NOT delete cached snapshot before failing validation
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'bad-ref' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e4', snapshotId: 1 })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    retryAction: 'snapshot',
+  });
+
+  await expect(browser.run({ action: 'navigate', tabId: 1, url: 'http://127.0.0.1/slow' })).rejects.toMatchObject({
+    code: 'ACTION_TIMEOUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'snapshot',
+  });
+
+  await expect(browser.run({ action: 'press', tabId: 1, ref: 'f2e3', text: 'Enter' })).rejects.toMatchObject({
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    retryAction: 'snapshot',
+  });
+
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e999' })).rejects.toMatchObject({
+    code: 'ACTION_TIMEOUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'snapshot',
+  });
+
+  clickBehavior = async () => undefined;
+  snapshotBehavior = async () => { throw new Error('Execution context was destroyed, most likely because of a navigation'); };
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e4' })).rejects.toMatchObject({
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    retryAction: 'snapshot',
+  });
+
+  snapshotBehavior = async () => '- text "ok"';
+  titleBehavior = async () => {
+    closed = true;
+    throw new Error('Target page, context or browser has been closed');
+  };
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e4' })).rejects.toMatchObject({
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    retryAction: 'tabs',
+  });
+
+  closed = false;
+  await expect(browser.run({ action: 'click', tabId: 1, ref: 'e4', snapshotId: 999 })).rejects.toMatchObject({
+    code: 'STALE_SNAPSHOT',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'snapshot',
+  });
+  await expect(browser.run({ action: 'click', tabId: 999, ref: 'e4' })).rejects.toMatchObject({
+    code: 'TAB_UNAVAILABLE',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'tabs',
+  });
+});
+
+it('formats structured ControlBrowserError responses in control-mcp and restricts retry: control_status', async () => {
+  const indeterminate = formatControlError(new ControlBrowserError('ACTION_RECEIPT_INDETERMINATE: line1\nline2', {
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    retryAction: 'snapshot',
+  }));
+  expect(indeterminate).toEqual({
+    ok: false,
+    error: 'ACTION_RECEIPT_INDETERMINATE: line1',
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    nextStep: 'snapshot',
+  });
+  expect('retry' in indeterminate).toBe(false);
+
+  const navTimeout = formatControlError(new ControlBrowserError('ACTION_TIMEOUT: nav', {
+    code: 'ACTION_TIMEOUT',
+    retryAction: 'snapshot',
+  }));
+  expect('retry' in navTimeout).toBe(false);
+
+  const disconnected = formatControlError(new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+    code: 'BROWSER_DISCONNECTED',
+    retryAction: 'control_status',
+  }));
+  expect(disconnected).toEqual({
+    ok: false,
+    error: 'BROWSER_DISCONNECTED: 请用 open 重新连接。',
+    code: 'BROWSER_DISCONNECTED',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'control_status',
+    retry: 'control_status',
+  });
+
+  const unclassified = formatControlError(new Error('unexpected driver crash\nstack'));
+  expect(unclassified).toEqual({
+    ok: false,
+    error: 'unexpected driver crash',
+    retry: 'control_status',
+  });
+
+  const invalidReply = await handleControlMcpLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'browser', arguments: { action: 'open', url: 'file:///etc/passwd' } },
+  }));
+  const invalidPayload = JSON.parse((invalidReply?.result as { content: { text: string }[] }).content[0]!.text);
+  expect(invalidPayload).toMatchObject({
+    ok: false,
+    code: 'INVALID_INPUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'none',
+  });
+  expect('retry' in invalidPayload).toBe(false);
+
+  const disconnectedReply = await handleControlMcpLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'browser', arguments: { action: 'click', tabId: 1, ref: 'e1' } },
+  }));
+  const disconnectedPayload = JSON.parse((disconnectedReply?.result as { content: { text: string }[] }).content[0]!.text);
+  expect(disconnectedPayload).toMatchObject({
+    ok: false,
+    code: 'BROWSER_DISCONNECTED',
+    nextStep: 'control_status',
+    retry: 'control_status',
+  });
+});
+
+it('releases the profile on disconnect but reports unrelated close failures', async () => {
+  const browser = new ControlBrowser();
+  const profile = mkdtempSync(join(tmpdir(), 'osmat-control-'));
+  const close = vi.fn().mockRejectedValueOnce(new Error('Browser disconnected')).mockRejectedValue(new Error('other failure'));
+  Object.assign(browser, { profile, context: { close } });
+  await browser.close();
+  expect(existsSync(profile)).toBe(false);
+  await browser.close();
+  expect(close).toHaveBeenCalledTimes(1);
+  Object.assign(browser, { context: { close } });
+  await expect(browser.close()).rejects.toThrow('other failure');
 });
 
 it.runIf(process.platform === 'win32' && findControlBrowser())(
@@ -106,6 +344,10 @@ it.runIf(process.platform === 'win32' && findControlBrowser())(
   async () => {
     const server = createServer((request, response) => {
       response.setHeader('Content-Type', 'text/html;charset=UTF-8');
+      if (request.url === '/redirect') {
+        response.writeHead(302, { Location: '/form/index.html' }).end();
+        return;
+      }
       if (request.url === '/long') {
         response.end('<div style="height:4200px;overflow-wrap:anywhere">' + '长'.repeat(36_500) +
           '</div><button onclick="document.body.textContent=\'完成\'">末尾</button>');
@@ -120,7 +362,8 @@ it.runIf(process.platform === 'win32' && findControlBrowser())(
       const address = server.address();
       if (!address || typeof address === 'string') throw new Error('Missing test address');
       const url = 'http://127.0.0.1:' + address.port;
-      const first = await browser.run({ action: 'open', url });
+      const first = await browser.run({ action: 'open', url: url + '/redirect' });
+      expect(first.url).toBe(url + '/form/index.html');
       const { tabId } = first;
       const ref = (snapshot: unknown, role: string) => String(snapshot).split('\n')
         .find(line => line.includes(role))?.match(/\[ref=(\w+)\]/)?.[1];
@@ -145,6 +388,12 @@ it.runIf(process.platform === 'win32' && findControlBrowser())(
       expect(part.total).toBeGreaterThan(36_500);
       const next = { action: 'snapshot', tabId: other, snapshotId: part.snapshotId, offset: part.nextOffset };
       await expect(browser.run({ ...next, tabId })).rejects.toThrow('STALE_SNAPSHOT');
+      for (const input of [
+        { action: 'invalid' }, { action: 'click', ref: 'bad' }, { action: 'press', ref: 'e1', text: '' },
+        { action: 'scroll', deltaY: 0 }, { action: 'navigate', url: 'file:///local' }, { action: 'snapshot', offset: -1 },
+      ]) {
+        await expect(browser.run({ tabId: other, ...input })).rejects.toThrow();
+      }
       let full = String(part.snapshot);
       while (part.nextOffset !== null) {
         expect(part.nextOffset).toBe(full.length);

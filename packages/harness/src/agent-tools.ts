@@ -614,10 +614,11 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
     if (call.name === 'codemode') {
       const code = String(input.code ?? '');
       const cmRes = codemodeRunner
-        ? await codemodeRunner(code, { signal, productionOnly: true })
+        ? await codemodeRunner(code, { signal, productionOnly: true, readTokensByPath })
         : await executeCustomCodemodeScript(code);
       lastKnownContentByPath?.clear();
       const modifiedPaths: string[] = [];
+      const diffStat = { additions: 0, deletions: 0 };
       for (const j of cmRes.journal) {
         if (
           (j.toolName === 'write_file' ||
@@ -627,6 +628,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
             j.toolName === 'workspace_edit_file') &&
           !j.resultPreview.includes('"ok":false')
         ) {
+          if (j.diffStat) {
+            diffStat.additions += j.diffStat.additions;
+            diffStat.deletions += j.diffStat.deletions;
+          }
           try {
             const parsedArgs = JSON.parse(j.argsPreview) as { path?: unknown };
             const p = typeof parsedArgs.path === 'string' ? normalizeWorkspacePath(parsedArgs.path) : '';
@@ -648,7 +653,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       return {
         toolStatus: cmRes.ok ? 'completed' : 'failed',
         isError: !cmRes.ok,
-        ...(modifiedPaths.length > 0 ? { modifiedPaths } : {}),
+        ...(modifiedPaths.length > 0 ? { modifiedPaths, diffStat } : {}),
         content: JSON.stringify(summary),
       };
     }

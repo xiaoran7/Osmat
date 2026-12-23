@@ -1,11 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { ControlProgress } from '../lib/codexTakeover';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import type { ComposerDraftHandoff } from './AgentHubComposerDock';
 
-export function useSessionControl(hub: AgentHubGlobalStore, session: RemoteSessionInfo, visible: boolean | undefined, isEn: boolean) {
+export function useSessionControl(
+  hub: AgentHubGlobalStore,
+  session: RemoteSessionInfo,
+  visible: boolean | undefined,
+  isEn: boolean,
+  draftHandoffRef?: MutableRefObject<ComposerDraftHandoff | null>,
+) {
   const request = useRef<AbortController | null>(null);
   const [progress, setProgress] = useState<ControlProgress | 'releaseQueued' | null>(null);
   const [notice, setNotice] = useState('');
@@ -41,13 +48,16 @@ export function useSessionControl(hub: AgentHubGlobalStore, session: RemoteSessi
     try {
       const hubId = await hub.changeSessionControl(mode, signal, phase => {
         if (!signal.aborted) setProgress(mode === 'release' && phase === 'queued' ? 'releaseQueued' : phase);
-      });
+      }, () => draftHandoffRef?.current?.flush());
       if (!hubId || signal.aborted) return;
       triggerTactileFeedback('confirm');
       setReleased(mode === 'release');
       hub.pushToast?.(mode === 'acquire' ? (isEn ? 'Session control acquired' : '已接管会话')
         : (isEn ? 'Control released' : '已释放控制权'));
-      if (hubId !== session.hubSessionId) hub.selectRemoteSession(session.runnerId, hubId);
+      if (hubId !== session.hubSessionId) {
+        draftHandoffRef?.current?.markMigrated();
+        hub.selectRemoteSession(session.runnerId, hubId);
+      }
     } catch (error) {
       if (request.current !== current) return;
       if (current.signal.aborted) {

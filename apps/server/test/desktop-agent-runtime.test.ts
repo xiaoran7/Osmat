@@ -1,9 +1,9 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { WireStreamFn } from '@osmat/protocol';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CompiledSystemPrompt, WireStreamFn, WireTurnRequest } from '@osmat/protocol';
 import {
   OsmatAcpServer,
   createOsmatServer,
@@ -13,7 +13,12 @@ import {
 import { applySmartEdit, checkPostEditSyntaxAndLines, extractCodeOutlineFromText, searchWorkspaceSymbols } from '../src/code-intel-and-edit.js';
 import { loadDiskSkillsFromOsmatHome, removeCustomSkillFromOsmatHome } from '../src/osmat-home.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
-import { sanitizeIncomingImages } from '../src/product-run-stream.js';
+import { executeInteractiveTerminal } from '../src/production-executors.js';
+import { createDetachedRunEventSink, sanitizeIncomingImages } from '../src/product-run-stream.js';
+import { ProductStore } from '../src/product-store.js';
+import { OsmatHubStore } from '../src/store.js';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
 
 const jsonHeaders = { 'Content-Type': 'application/json' };
 
@@ -39,6 +44,54 @@ describe('@osmat/server desktop agent runtime parity', () => {
     tempDirs.push(dir);
     return dir;
   }
+
+  it('keeps the session date and discovered tools consistent across previews, runs and compaction', async () => {
+    const dir = await makeTmp();
+    const requests: WireTurnRequest[] = [];
+    const srv = createOsmatServer({
+      port: 0, dataDir: join(dir, 'data'), workspaceDir: dir, skipAdbProbe: true,
+      streamTurnOverride: async req => {
+        requests.push(req);
+        const search = requests.length === 1;
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: search ? 'tool_use' : 'end_turn',
+          text: search ? '' : 'done', thinking: '', resolvedModel: req.model.id, resolvedProvider: req.model.provider,
+          toolCalls: search ? ['grep_search', 'bg_process'].map(query => ({
+            id: query, name: 'tool_search', input: { query }, inputJson: JSON.stringify({ query }),
+          })) : [],
+          ttftMs: 1, usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    const session = { sessionId: 'date-test', modelId: 'anthropic/claude-opus-4-6', harnessMode: 'pi-sovereign' as const };
+    const clock = vi.spyOn(Date.prototype, 'toISOString').mockReturnValueOnce('2026-01-01T17:00:00.000Z');
+    try {
+      srv.productStore.createSession({ ...session, title: 'Date test' });
+    } finally {
+      clock.mockRestore();
+    }
+    const post = (path: string, prompt: string) => fetch(url + path, {
+      method: 'POST', headers: jsonHeaders, body: JSON.stringify({ ...session, prompt }),
+    });
+    const preview = async () => (await (await post('/v1/prompt/compile', 'inspect')).json()) as CompiledSystemPrompt;
+    const before = await preview();
+    expect(before.activeToolNames).not.toContain('grep_search');
+    for (const prompt of ['inspect', '/compact', 'inspect again']) {
+      expect(await (await post('/v1/runs/stream', prompt)).text()).toContain('event: run_done');
+      const after = await preview();
+      expect(after.activeToolNames).toEqual(requests.at(-1)!.tools.map(tool => tool.name));
+      expect(after.activeToolNames).toEqual(expect.arrayContaining(['grep_search', 'bg_process']));
+      expect(after.stablePrefixHash).toBe(before.stablePrefixHash);
+      expect(after.systemBlocks[2]).toContain('Conversation started: 2026-01-02');
+    }
+    expect(requests).toHaveLength(3);
+    for (const req of requests) {
+      expect(req.systemBlocks.slice(0, 2)).toEqual(before.systemBlocks.slice(0, 2));
+      expect(req.systemBlocks[2]).toContain('Conversation started: 2026-01-02');
+    }
+  });
 
   it('keeps detached runs alive across SSE disconnect, replays /v1/runs/:id/events, supports /truncate & /internal/shutdown', async () => {
     const dir = await makeTmp();
@@ -114,6 +167,47 @@ describe('@osmat/server desktop agent runtime parity', () => {
     expect(shutdownCalled).toBe(true);
   });
 
+  it('queues approvals per run, refuses ambiguous tool ids and discards superseded requests', async () => {
+    const productStore = new ProductStore();
+    const store = new OsmatHubStore();
+    const request = { toolCallId: 'shared', toolName: 'write_file', input: {}, code: 'WRITE', reason: 'test', risk: 'high' } as const;
+    function start(runId: string) {
+      const ctrl = productStore.registerRun(runId, runId);
+      const sink = createDetachedRunEventSink({
+        runId, sessionId: runId, store,
+        res: new ServerResponse(new IncomingMessage(new Socket())),
+        options: { productStore } as Parameters<typeof createDetachedRunEventSink>[0]['options'],
+      });
+      return { sink, ask: sink.createApprovalWaiter(() => 1, ctrl.abortController.signal) };
+    }
+    const a = start('a');
+    const b = start('b');
+    try {
+      const first = a.ask(request);
+      const second = a.ask({ ...request, toolCallId: 'second' });
+      const other = b.ask(request);
+      await Promise.resolve();
+      const id = productStore.listActiveRuns('a')[0]!.pendingApproval!.approvalId;
+      expect(productStore.resolvePendingApproval('shared', { approved: true }).found).toBe(false);
+      expect(productStore.resolvePendingApproval(id, { approved: true }).found).toBe(true);
+      expect((await first).approved).toBe(true);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(productStore.listActiveRuns('a')[0]?.pendingApproval?.toolCallId).toBe('second');
+      expect(productStore.resolvePendingApproval(id, { approved: true }).found).toBe(false);
+      const third = a.ask({ ...request, toolCallId: 'third' });
+      productStore.registerRun('new', 'a');
+      expect((await second).approved).toBe(false);
+      expect((await third).approved).toBe(false);
+      expect(productStore.listActiveRuns('a')[0]?.pendingApproval).toBeNull();
+      expect(productStore.resolvePendingApproval('shared', { approved: false }).runId).toBe('b');
+      expect((await other).approved).toBe(false);
+    } finally {
+      a.sink.cleanup();
+      b.sink.cleanup();
+      productStore.close();
+    }
+  });
+
   it('pauses on strict permission approval_needed and resumes execution after POST /v1/approvals/:id', async () => {
     const dir = await makeTmp();
     const wsDir = join(dir, 'ws');
@@ -186,6 +280,10 @@ describe('@osmat/server desktop agent runtime parity', () => {
           body: JSON.stringify({ approved: true }),
         });
         expect(apprRes.status).toBe(200);
+        const duplicate = await fetch(apprRes.url, {
+          method: 'POST', headers: jsonHeaders, body: JSON.stringify({ approved: false }),
+        });
+        expect(duplicate.status).toBe(409);
       }
     }
     expect(approvedSent).toBe(true);
@@ -519,6 +617,64 @@ describe('@osmat/server desktop agent runtime parity', () => {
       expect(seenUserMsgCounts).toEqual([1, 1]);
     } finally {
       if (prevShut !== undefined) process.env.OSMAT_HOST_SHUTDOWN_TOKEN = prevShut;
+    }
+  });
+
+  it('short-circuits pre-aborted execShell and executeInteractiveTerminal without spawning or unhandled rejections', async () => {
+    const dir = await makeTmp();
+    const wsDir = join(dir, 'ws');
+    mkdirSync(wsDir, { recursive: true });
+    const ws = new NodeWorkspaceOperations(wsDir);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const shellAbort = new AbortController();
+      shellAbort.abort();
+      const shellMarker = join(wsDir, 'should-not-exist-shell.txt');
+      const shellCmd = `node -e "require('node:fs').writeFileSync(${JSON.stringify(shellMarker)}, 'leaked')"`;
+      const shellRes = await ws.execShell({ command: shellCmd, signal: shellAbort.signal });
+      expect(shellRes).toEqual({
+        ok: false,
+        command: shellCmd,
+        exitCode: 130,
+        stdout: '',
+        stderr: '',
+        truncated: false,
+        durationMs: 0,
+        timedOut: false,
+        treeKilled: false,
+        windowsHideApplied: true,
+        error: 'Aborted',
+      });
+      expect(existsSync(shellMarker)).toBe(false);
+
+      const termAbort = new AbortController();
+      termAbort.abort();
+      const termMarker = join(wsDir, 'should-not-exist-term.txt');
+      const termCmd = `node -e "require('node:fs').writeFileSync(${JSON.stringify(termMarker)}, 'leaked')"`;
+      const termRes = await executeInteractiveTerminal(
+        { command: termCmd, engine: 'host-shell' },
+        { workspace: ws, sessionCwds: new Map(), signal: termAbort.signal },
+      );
+      expect(termRes).toEqual({
+        ok: false,
+        engine: 'host-shell',
+        cwd: ws.rootDir,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted',
+        durationMs: 0,
+        timedOut: false,
+      });
+      expect(existsSync(termMarker)).toBe(false);
+
+      await new Promise((r) => setTimeout(r, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
     }
   });
 });

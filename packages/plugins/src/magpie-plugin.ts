@@ -65,11 +65,20 @@ function resolveWireProtocol(endpoints: string[] | undefined, provider: string, 
 
 function normalizePrice(rawPrice: RawMagpieModel['magpie_price']): ModelPricePerMillion | undefined {
   if (!rawPrice) return undefined;
+  const input = typeof rawPrice.input === 'number' && Number.isFinite(rawPrice.input) ? rawPrice.input : undefined;
+  const output = typeof rawPrice.output === 'number' && Number.isFinite(rawPrice.output) ? rawPrice.output : undefined;
+  const cacheRead =
+    typeof rawPrice.cache_read === 'number' && Number.isFinite(rawPrice.cache_read) ? rawPrice.cache_read : undefined;
+  const cacheWrite =
+    typeof rawPrice.cache_write === 'number' && Number.isFinite(rawPrice.cache_write) ? rawPrice.cache_write : undefined;
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) {
+    return undefined;
+  }
   return {
-    input: rawPrice.input ?? 0,
-    output: rawPrice.output ?? 0,
-    ...(rawPrice.cache_read !== undefined ? { cacheRead: rawPrice.cache_read } : {}),
-    ...(rawPrice.cache_write !== undefined ? { cacheWrite: rawPrice.cache_write } : {}),
+    input: input ?? 0,
+    output: output ?? 0,
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
   };
 }
 
@@ -158,8 +167,14 @@ export function classifyMagpieModel(
   }
 
   // Signal 4: Context window & max output token capacity
-  const contextWindow = raw.context_window ?? 128_000;
-  const maxOutputTokens = raw.max_output_tokens ?? 8_192;
+  const contextWindow =
+    typeof raw.context_window === 'number' && Number.isFinite(raw.context_window) && raw.context_window > 0
+      ? raw.context_window
+      : 128_000;
+  const maxOutputTokens =
+    typeof raw.max_output_tokens === 'number' && Number.isFinite(raw.max_output_tokens) && raw.max_output_tokens > 0
+      ? raw.max_output_tokens
+      : 8_192;
   if (contextWindow >= 300_000 && maxOutputTokens >= 32_000) {
     score += 10;
     reasons.push(`capacity:large-context(${Math.round(contextWindow / 1000)}k)`);

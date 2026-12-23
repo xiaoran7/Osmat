@@ -19,7 +19,7 @@ import {
 import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } from './http-resilience.js';
 
 /**
- * Multi-Protocol SSE Wire Client (`v2.10.5`):
+ * Multi-Protocol SSE Wire Client (`v2.10.7`):
  * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
  * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
  * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
@@ -29,10 +29,11 @@ import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } fr
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const DEFAULT_CALLER_KEY = 'magpie-osmat';
-const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.5';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.7';
 const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
+const WIRE_MAX_RETRY_AFTER_MS = 60_000;
 const WIRE_SSE_IDLE_TIMEOUT_MS = 90_000;
 const WIRE_HEADER_TIMEOUT_MS = 90_000;
 
@@ -525,12 +526,24 @@ function createErrorTurnResult(
   };
 }
 
-function parseRetryAfterMs(headerVal: string | null, fallbackMs: number): number {
-  if (!headerVal) return fallbackMs;
-  const secs = Number(headerVal.trim());
-  if (Number.isFinite(secs) && secs >= 0) return Math.min(5_000, Math.max(100, Math.round(secs * 1000)));
-  const dateMs = Date.parse(headerVal);
-  if (Number.isFinite(dateMs)) return Math.min(5_000, Math.max(100, dateMs - Date.now()));
+function parseRetryAfterMs(headers: Headers, fallbackMs: number): number {
+  const rawMs = headers.get('retry-after-ms')?.trim();
+  if (rawMs) {
+    const ms = Number(rawMs);
+    if (Number.isFinite(ms) && ms >= 0) {
+      return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(ms)));
+    }
+  }
+  const rawAfter = headers.get('retry-after')?.trim();
+  if (!rawAfter) return fallbackMs;
+  const secs = Number(rawAfter);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(secs * 1000)));
+  }
+  const dateMs = Date.parse(rawAfter);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(dateMs - Date.now())));
+  }
   return fallbackMs;
 }
 
@@ -631,13 +644,36 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
         if (RETRYABLE_WIRE_STATUS.has(res.status) && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
-          const delayMs = parseRetryAfterMs(res.headers.get('retry-after'), WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
+          const delayMs = parseRetryAfterMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
           const waited = await waitAbortable(delayMs, request.signal);
           if (waited) continue;
+          if (request.signal?.aborted) {
+            const msg = 'Wire request aborted during retry backoff';
+            request.onEvent?.({ type: 'error', message: msg });
+            return createErrorTurnResult(
+              protocol,
+              headerModel || request.model.id,
+              resolvedProvider,
+              msg,
+              firstDeltaMs ?? 0,
+            );
+          }
         }
         const errorMessage = `HTTP ${res.status} (${protocol}): ${extractHttpErrorDetail(rawErr, res.statusText)}`;
         request.onEvent?.({ type: 'error', message: errorMessage, statusCode: res.status });
         return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+      }
+
+      const rawContentType = res.headers.get('content-type');
+      if (rawContentType) {
+        const mediaType = rawContentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+        if (mediaType && mediaType !== 'text/event-stream') {
+          const rawBody = await res.text().catch(() => '');
+          const detail = extractHttpErrorDetail(rawBody, `Expected text/event-stream, received ${mediaType}`);
+          const errorMessage = `Unexpected HTTP 200 Content-Type (${mediaType}) for ${protocol}: ${detail}`;
+          request.onEvent?.({ type: 'error', message: errorMessage });
+          return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+        }
       }
 
       if (!res.body) {
@@ -647,7 +683,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       }
 
       const streamBody = res.body as ReadableStream<Uint8Array>;
-      const ctx = { markFirstDelta, onEvent: request.onEvent };
+      const ctx = { markFirstDelta, onEvent: request.onEvent, tools: request.tools };
       const outcome =
         protocol === 'anthropic-messages'
           ? await parseAnthropicMessagesSse(streamBody, ctx, request.signal, WIRE_SSE_IDLE_TIMEOUT_MS)

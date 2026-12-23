@@ -1,27 +1,86 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
+import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
 import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
+import { setRemotePreferenceScope } from './remoteSessionPreferences';
+import { normalizeDraftEndpoint, type DraftScopeIdentity } from './useSharedDraft';
 
 type Endpoint = NonNullable<CachedAgentHubSnapshot['endpoint']>;
+
+export interface AgentHubEndpointSettings {
+  gatewayBaseUrl?: string;
+  agentHubBaseUrl?: string;
+  hasAgentHubAuth?: boolean;
+  agentHubTokenMasked?: string;
+  agentHubAuthFingerprint?: string;
+}
+
+export interface AgentHubTenantScope {
+  enabled: boolean;
+  userId?: string;
+  workspaceOwnerId?: string;
+}
 
 export function changedEndpoint(previous: Endpoint, next: Endpoint) {
   return previous.hub !== next.hub ||
     (previous.account !== undefined && next.account !== undefined && previous.account !== next.account);
 }
 
-export function useAgentHubEndpoint(settings: {
-  gatewayBaseUrl?: string;
-  agentHubBaseUrl?: string;
-  hasAgentHubAuth?: boolean;
-  agentHubTokenMasked?: string;
-}) {
+export function computeAgentHubAccountIdentity(
+  settings: AgentHubEndpointSettings,
+  tenant?: AgentHubTenantScope,
+): string | undefined {
+  if (settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined) {
+    return undefined;
+  }
+  const authIdentity = settings.agentHubAuthFingerprint || settings.agentHubTokenMasked || '';
+  const parts: unknown[] = [
+    settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''),
+    !!settings.hasAgentHubAuth,
+    authIdentity,
+  ];
+  if (tenant?.enabled) {
+    parts.push(tenant.userId ?? '', tenant.workspaceOwnerId ?? '');
+  }
+  return computeDeterministicPrefixHash(JSON.stringify(parts));
+}
+
+export function computeAgentHubEndpoint(
+  settings: AgentHubEndpointSettings,
+  tenant?: AgentHubTenantScope,
+): Endpoint {
   const hub = computeDeterministicPrefixHash((settings.gatewayBaseUrl ?? getStoredGatewayBaseUrl()).trim());
-  const account = settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined
-    ? undefined
-    : computeDeterministicPrefixHash(JSON.stringify([
-        settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''), !!settings.hasAgentHubAuth, settings.agentHubTokenMasked ?? '',
-      ]));
+  const account = computeAgentHubAccountIdentity(settings, tenant);
+  return { hub, account };
+}
+
+export function computeRemoteEndpointScope(
+  settings: AgentHubEndpointSettings,
+  tenant?: AgentHubTenantScope,
+  accountOverride?: string,
+): DraftScopeIdentity {
+  const fallbackOrigin = typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '';
+  const rawEndpoint = settings.agentHubBaseUrl?.trim()
+    || settings.gatewayBaseUrl?.trim()
+    || getStoredGatewayBaseUrl()
+    || fallbackOrigin;
+  const endpoint = normalizeDraftEndpoint(rawEndpoint);
+  const account = accountOverride ?? computeAgentHubAccountIdentity(settings, tenant);
+  const explicitAccount = Boolean((tenant?.enabled && tenant.userId?.trim()) || settings.hasAgentHubAuth);
+  return { endpoint, account, explicitAccount };
+}
+
+export function useAgentHubEndpoint(settings: AgentHubEndpointSettings) {
+  const gateway = usePlatformGateway();
+  const tenant: AgentHubTenantScope = {
+    enabled: gateway.enabled,
+    userId: gateway.account?.user.user_id,
+    workspaceOwnerId: gateway.account?.workspace?.workspace_owner_id,
+  };
+  const { hub, account } = computeAgentHubEndpoint(settings, tenant);
   const [initial] = useState(() => {
     const cache = readCachedAgentHubSnapshot();
     const changed = cache?.endpoint && changedEndpoint(cache.endpoint, { hub, account });
@@ -32,12 +91,18 @@ export function useAgentHubEndpoint(settings: {
   const previous = useRef({ hub, account: account ?? initial.cache?.endpoint?.account, revision: 0 });
   const changed = changedEndpoint(previous.current, { hub, account });
   const revision = previous.current.revision + Number(changed);
+  const stableAccount = changed ? account : account ?? previous.current.account;
+  const draftScope = useMemo(
+    () => computeRemoteEndpointScope(settings, tenant, stableAccount),
+    [settings.agentHubBaseUrl, settings.gatewayBaseUrl, settings.hasAgentHubAuth, tenant.enabled, tenant.userId, stableAccount],
+  );
   useLayoutEffect(() => {
-    previous.current = { hub, account: changed ? account : account ?? previous.current.account, revision };
-  }, [hub, account, changed, revision]);
+    previous.current = { hub, account: stableAccount, revision };
+    setRemotePreferenceScope(draftScope);
+  }, [hub, stableAccount, revision, draftScope]);
   const writeCache = useCallback((snapshot: CachedAgentHubSnapshot) => {
     const { hub, account } = previous.current;
     writeCachedAgentHubSnapshot({ ...snapshot, endpoint: { hub, account } });
   }, []);
-  return { initial, endpointKey: String(revision), writeCache };
+  return { initial, endpointKey: String(revision), draftScope, writeCache };
 }

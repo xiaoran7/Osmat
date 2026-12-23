@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { useEffect, useLayoutEffect, useRef } from 'react';
+import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { registerAgentHubFcmToken } from '../lib/agenthubRemoteClient';
 import type { ConnectionRuntimeMode } from '../types/product';
 import { androidWorkBridge } from './notificationsBridge';
@@ -17,6 +18,25 @@ import {
   requestAndroidFcmTokenRefresh,
   type AndroidFcmBridgeStatus,
 } from './productConfigActions';
+
+export const DEFAULT_PENDING_DEEP_LINK_TIMEOUT_MS = 8_000;
+
+export interface AgentHubAccountScopeInput {
+  agentHubBaseUrl?: string;
+  hasAgentHubAuth?: boolean;
+  agentHubTokenMasked?: string;
+}
+
+export function buildAgentHubFcmAccountScope(scope?: AgentHubAccountScopeInput | string): string {
+  if (typeof scope === 'string') return scope.trim();
+  if (!scope) return '';
+  const normalizedBaseUrl = (scope.agentHubBaseUrl ?? '').trim().replace(/\/+$/, '');
+  const hasAuth = Boolean(scope.hasAgentHubAuth);
+  const tokenMasked = (scope.agentHubTokenMasked ?? '').trim();
+  if (!normalizedBaseUrl && !hasAuth && !tokenMasked) return '';
+  const identityHash = computeDeterministicPrefixHash(JSON.stringify([normalizedBaseUrl, hasAuth, tokenMasked]));
+  return `${normalizedBaseUrl}|${identityHash}`;
+}
 
 export type ParsedAndroidDeepLink =
   | { kind: 'agenthub'; runnerId: string; hubSessionId: string }
@@ -83,12 +103,16 @@ let lastAutoSyncedHubKey = '';
 let hubSyncInFlight: Promise<boolean> | null = null;
 let lastAutoSyncedAgentHubKey = '';
 let agentHubSyncInFlight: Promise<boolean> | null = null;
+let agentHubSyncInFlightKey = '';
+let agentHubSyncSeq = 0;
 
 export function resetAndroidPushSyncCacheForTest(): void {
   lastAutoSyncedHubKey = '';
   hubSyncInFlight = null;
   lastAutoSyncedAgentHubKey = '';
   agentHubSyncInFlight = null;
+  agentHubSyncInFlightKey = '';
+  agentHubSyncSeq = 0;
 }
 
 export async function syncAndroidFcmToHub(force = false): Promise<boolean> {
@@ -123,9 +147,10 @@ export async function syncAndroidAgentHubFcmIfEnabled(
   enabled: boolean,
   configured: boolean,
   force = false,
+  accountScope?: AgentHubAccountScopeInput | string,
 ): Promise<boolean> {
   if (!enabled || !configured) {
-    if (!enabled) lastAutoSyncedAgentHubKey = '';
+    lastAutoSyncedAgentHubKey = '';
     return false;
   }
   const conn = getActiveConnectionInfo();
@@ -135,9 +160,12 @@ export async function syncAndroidAgentHubFcmIfEnabled(
     if (androidFcm?.configured) requestAndroidFcmTokenRefresh();
     return false;
   }
-  const syncKey = `${conn.mode}|${conn.hubOrigin || ''}|${androidFcm.token}`;
+  const scopeKey = buildAgentHubFcmAccountScope(accountScope);
+  const syncKey = `${conn.mode}|${conn.hubOrigin || ''}|${scopeKey}|${androidFcm.token}`;
   if (!force && syncKey === lastAutoSyncedAgentHubKey) return true;
-  if (agentHubSyncInFlight) return agentHubSyncInFlight;
+  if (!force && agentHubSyncInFlight && agentHubSyncInFlightKey === syncKey) return agentHubSyncInFlight;
+  const seq = ++agentHubSyncSeq;
+  agentHubSyncInFlightKey = syncKey;
   agentHubSyncInFlight = (async () => {
     try {
       const res = await registerAgentHubFcmToken({
@@ -145,21 +173,35 @@ export async function syncAndroidAgentHubFcmIfEnabled(
         device_label: `Osmat · ${androidFcm.deviceName || 'Android'}`,
         platform: 'android',
       });
-      if (res.ok) lastAutoSyncedAgentHubKey = syncKey;
+      if (res.ok && seq === agentHubSyncSeq) lastAutoSyncedAgentHubKey = syncKey;
       return res.ok;
     } finally {
-      agentHubSyncInFlight = null;
+      if (seq === agentHubSyncSeq) {
+        agentHubSyncInFlight = null;
+        agentHubSyncInFlightKey = '';
+      }
     }
   })();
   return agentHubSyncInFlight;
+}
+
+interface PendingAgentHubDeepLink {
+  hubSessionId: string;
+  baselineSessionKey: string;
+  waitForHydration: boolean;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export function useAndroidPushAndDeepLink(params: {
   connectionMode: ConnectionRuntimeMode;
   agentHubConfigured: boolean;
   agentHubFcmEnabled: boolean;
+  agentHubAccountScope?: AgentHubAccountScopeInput | string;
+  agentHubHydrated?: boolean;
   floatingSessionKey: string;
+  activeSessionKey?: string;
   agentHubSessions: ReadonlyArray<{ runnerId: string; hubSessionId: string }>;
+  pendingDeepLinkTimeoutMs?: number;
   onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
   onOpenAgentHubLobby: () => void;
   onOpenLocalSession: (sessionId: string) => void;
@@ -167,6 +209,16 @@ export function useAndroidPushAndDeepLink(params: {
 }): void {
   const handlersRef = useRef(params);
   handlersRef.current = params;
+  const pendingDeepLinkRef = useRef<PendingAgentHubDeepLink | null>(null);
+  const accountScopeKey = buildAgentHubFcmAccountScope(params.agentHubAccountScope);
+  const observedSessionKey = params.activeSessionKey ?? params.floatingSessionKey;
+
+  const clearPendingDeepLink = () => {
+    const pending = pendingDeepLinkRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingDeepLinkRef.current = null;
+  };
 
   useLayoutEffect(() => {
     androidWorkBridge()?.setFloatingSessionKey?.(params.floatingSessionKey);
@@ -175,7 +227,12 @@ export function useAndroidPushAndDeepLink(params: {
   useEffect(() => {
     const syncAll = (force = false) => {
       if (params.connectionMode === 'server-hub') void syncAndroidFcmToHub(force);
-      void syncAndroidAgentHubFcmIfEnabled(params.agentHubFcmEnabled, params.agentHubConfigured, force);
+      void syncAndroidAgentHubFcmIfEnabled(
+        params.agentHubFcmEnabled,
+        params.agentHubConfigured,
+        force,
+        accountScopeKey,
+      );
     };
     syncAll(false);
     const onTokenReady = () => syncAll(false);
@@ -188,18 +245,34 @@ export function useAndroidPushAndDeepLink(params: {
       window.removeEventListener('osmat-fcm-token-ready', onTokenReady);
       window.removeEventListener('osmat-notif-permission-change', onPermChange);
     };
-  }, [params.connectionMode, params.agentHubConfigured, params.agentHubFcmEnabled]);
+  }, [params.connectionMode, params.agentHubConfigured, params.agentHubFcmEnabled, accountScopeKey]);
 
   useEffect(() => {
     const routeSessionKey = (rawKey: string | null | undefined) => {
       const target = parseAndroidDeepLinkSessionKey(rawKey);
       if (!target) return;
+      clearPendingDeepLink();
       const h = handlersRef.current;
       h.onCloseSettings();
       if (target.kind === 'agenthub') {
         const rid = target.runnerId || h.agentHubSessions.find((s) => s.hubSessionId === target.hubSessionId)?.runnerId || '';
-        if (rid) h.onOpenRemoteSession(rid, target.hubSessionId);
-        else h.onOpenAgentHubLobby();
+        if (rid) {
+          h.onOpenRemoteSession(rid, target.hubSessionId);
+          return;
+        }
+        const timeoutMs = Math.max(0, h.pendingDeepLinkTimeoutMs ?? DEFAULT_PENDING_DEEP_LINK_TIMEOUT_MS);
+        const baselineSessionKey = h.activeSessionKey ?? h.floatingSessionKey;
+        const timer = setTimeout(() => {
+          if (pendingDeepLinkRef.current?.hubSessionId !== target.hubSessionId) return;
+          pendingDeepLinkRef.current = null;
+          handlersRef.current.onOpenAgentHubLobby();
+        }, timeoutMs);
+        pendingDeepLinkRef.current = {
+          hubSessionId: target.hubSessionId,
+          baselineSessionKey,
+          waitForHydration: !h.agentHubHydrated,
+          timer,
+        };
       } else {
         h.onOpenLocalSession(target.sessionId);
       }
@@ -210,6 +283,32 @@ export function useAndroidPushAndDeepLink(params: {
       routeSessionKey((evt as CustomEvent<{ sessionKey?: string }>).detail?.sessionKey);
     };
     window.addEventListener('osmat-open-session', onOpenSession);
-    return () => window.removeEventListener('osmat-open-session', onOpenSession);
+    return () => {
+      window.removeEventListener('osmat-open-session', onOpenSession);
+      clearPendingDeepLink();
+    };
   }, []);
+
+  useEffect(() => {
+    const pending = pendingDeepLinkRef.current;
+    if (!pending) return;
+    if (observedSessionKey && observedSessionKey !== pending.baselineSessionKey) {
+      clearPendingDeepLink();
+    }
+  }, [observedSessionKey]);
+
+  useEffect(() => {
+    const pending = pendingDeepLinkRef.current;
+    if (!pending) return;
+    const match = params.agentHubSessions.find((s) => s.hubSessionId === pending.hubSessionId && Boolean(s.runnerId));
+    if (match) {
+      clearPendingDeepLink();
+      handlersRef.current.onOpenRemoteSession(match.runnerId, pending.hubSessionId);
+      return;
+    }
+    if (pending.waitForHydration && params.agentHubHydrated) {
+      clearPendingDeepLink();
+      handlersRef.current.onOpenAgentHubLobby();
+    }
+  }, [params.agentHubSessions, params.agentHubHydrated]);
 }

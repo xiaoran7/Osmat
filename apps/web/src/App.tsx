@@ -12,6 +12,7 @@ import { OsmatWelcome } from './components/OsmatWelcome';
 import { LocalIntegrationPromptDialog } from './components/LocalIntegrationPromptDialog';
 import { ProductToastViewport } from './components/ProductToastViewport';
 import { RemoteDesktopOverlayHost } from './components/RemoteDesktopOverlayHost';
+import { SettingsLoadingShell } from './components/SettingsLoadingShell';
 import {
   applyOsmatTheme,
   consumeTopOverlayBack,
@@ -23,6 +24,7 @@ import { I18nProvider, type OsmatLocale } from './i18n/messages';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
 import { applyUiPrefsToDom, dispatchOsmatNotification, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
+import { hasInitialRemoteDeepLink, useWebPushDeepLink } from './state/useWebPushDeepLink';
 import { useAppNotifications } from './state/useAppNotifications';
 import { useAgentHubStore } from './state/useAgentHubStore';
 import { useDovetPluginStore } from './state/useDovetPluginStore';
@@ -43,6 +45,7 @@ import {
   useTauriDesktopLifecycle,
 } from './utils/tauriHostBridge';
 import { MOBILE_LAYOUT_QUERY, useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
+import { resolveWorkspaceDocumentTitle, useDocumentMetadata } from './utils/useDocumentMetadata';
 import {
   isSettingsChunkReady,
   preloadAgentHubMain,
@@ -77,27 +80,6 @@ const OsmatSettingsPage = lazy(() =>
   preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })),
 );
 
-function SettingsLoadingShell({ open }: { open: boolean }) {
-  if (!open) return null;
-  return (
-    <div className="settings-page" role="status" aria-busy="true" aria-label="Loading settings">
-      <header className="ht-settings-header">
-        <div className="ht-settings-header-inner">
-          <div className="osmat-skeleton-card" style={{ width: 120, height: 28, borderRadius: 10 }} />
-          <div className="osmat-skeleton-card" style={{ width: 180, height: 34, borderRadius: 999 }} />
-        </div>
-      </header>
-      <div className="ht-settings-scroll">
-        <div className="ht-settings-column">
-          <div className="osmat-skeleton-card" style={{ height: 78 }} />
-          <div className="osmat-skeleton-card" style={{ height: 220 }} />
-          <div className="osmat-skeleton-card" style={{ height: 180 }} />
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function App() {
   const [initialStage] = useState(readPersistedStageState);
   const [primaryStage, setPrimaryStage] = useState<PrimaryStageId>(initialStage.stage);
@@ -112,8 +94,8 @@ export function App() {
     gatewayBaseUrl: store.gatewayBaseUrl,
     agentHubBaseUrl: store.settings.agentHubBaseUrl,
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
-    agentHubTokenMasked: store.settings.agentHubTokenMasked,
-    initialTarget: initialStage.lastRemoteTarget,
+    agentHubTokenMasked: store.settings.agentHubTokenMasked, agentHubAuthFingerprint: store.settings.agentHubAuthFingerprint,
+    initialTarget: hasInitialRemoteDeepLink() ? null : initialStage.lastRemoteTarget,
     onToast: store.pushToast,
   });
   const magpiePlugin = useMagpiePluginStore({
@@ -220,20 +202,17 @@ export function App() {
     });
   }, [primaryStage, agentHub.activeTarget]);
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (primaryStage === 'local' && agentHub.activeSession) {
-      document.title = `${agentHub.activeSession.title} | Osmat`;
-    } else if (primaryStage === 'dovet') {
-      document.title = 'Dovet 跨端互传 | Osmat';
-    } else if (primaryStage === 'magpie') {
-      document.title = 'Magpie 控制台 | Osmat';
-    } else if (store.activeSession) {
-      document.title = `${store.activeSession.title} | Osmat`;
-    } else {
-      document.title = store.connectionMode === 'platform-gateway' ? 'Osmat' : 'Osmat Agent';
-    }
-  }, [primaryStage, agentHub.activeSession, store.activeSession, store.connectionMode]);
+  useDocumentMetadata({
+    locale: prefs.locale,
+    title: resolveWorkspaceDocumentTitle({
+      locale: prefs.locale,
+      settingsOpen: store.settingsOpen,
+      primaryStage,
+      remoteSessionTitle: agentHub.activeSession?.title,
+      localSessionTitle: store.activeSession?.title,
+      connectionMode: store.connectionMode,
+    }),
+  });
 
   const openSettingsAt = useCallback(
     (category: SettingsCategoryId, subView?: string) => {
@@ -513,7 +492,7 @@ export function App() {
   const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
   const showRemoteSession = primaryStage === 'local' && agentHub.activeSession !== null;
   const showDovetStage = !showRemoteSession && primaryStage === 'dovet' && dovetPlugin.config.enabled;
-  const showMagpieStage = !showRemoteSession && primaryStage === 'magpie';
+  const showMagpieStage = !showRemoteSession && primaryStage === 'magpie' && magpiePlugin.config.enabled;
   const isLocalStageVisible = !showRemoteSession && !showDovetStage && !showMagpieStage && !store.settingsOpen;
   const handleBringDovetToChat = useCallback((label: string, text: string) => {
     store.addQuote(label, text);
@@ -523,17 +502,27 @@ export function App() {
   const chatVisible = primaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
     !store.checkpointsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
+  const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
   useAndroidPushAndDeepLink({
-    floatingSessionKey: !chatVisible ? '' : agentHub.activeSession
-      ? 'ah:' + agentHub.activeSession.runnerId + '::' + agentHub.activeSession.hubSessionId
-      : localChatId ?? '',
-    connectionMode: store.connectionMode,
-    agentHubConfigured: agentHub.configured,
-    agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
-    agentHubSessions: agentHub.sessions,
-    onOpenRemoteSession: openRemoteSessionWithTransition,
-    onOpenAgentHubLobby: openAgentHubSidebar,
+    floatingSessionKey: chatVisible ? activeKey : '', activeSessionKey: activeKey,
+    connectionMode: store.connectionMode, agentHubAccountScope: store.settings,
+    agentHubConfigured: agentHub.configured, agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
+    agentHubSessions: agentHub.sessions, agentHubHydrated: agentHub.lastSyncedAt !== null && !agentHub.loading && !agentHub.fromCache,
+    onOpenRemoteSession: openRemoteSessionWithTransition, onOpenAgentHubLobby: openAgentHubSidebar,
     onOpenLocalSession: (sid) => { switchStageRef.current('local', { clearRemote: true }); storeRef.current.selectSession(sid); },
+    onCloseSettings: () => storeRef.current.setSettingsOpen(false),
+  });
+  useWebPushDeepLink({
+    connectionMode: store.connectionMode,
+    primaryStage,
+    activeTarget: agentHub.activeTarget,
+    configured: agentHub.configured,
+    fromCache: agentHub.fromCache,
+    lastSyncedAt: agentHub.lastSyncedAt,
+    sessions: agentHub.sessions,
+    onRefreshSnapshot: agentHub.refreshSnapshot,
+    onOpenRemoteSession: openRemoteSessionWithTransition,
+    onClearRemoteTarget: agentHub.clearRemoteTarget,
     onCloseSettings: () => storeRef.current.setSettingsOpen(false),
   });
 
@@ -646,7 +635,7 @@ export function App() {
                 </div>
               ) : null}
 
-              {magpieStageMounted ? (
+              {magpieStageMounted && magpiePlugin.config.enabled ? (
                 <div
                   className={`osmat-stage-pane${showMagpieStage ? '' : ' is-cached-hidden'}`}
                   aria-hidden={!showMagpieStage ? true : undefined}
@@ -654,10 +643,8 @@ export function App() {
                 >
                   <Suspense fallback={null}>
                     <MagpieStage
-                      store={store}
-                      magpiePlugin={magpiePlugin}
-                      onBackToChat={backStage}
-                      onScroll={handleChatScroll}
+                      store={store} magpiePlugin={magpiePlugin} visible={showMagpieStage}
+                      onBackToChat={backStage} onScroll={handleChatScroll}
                     />
                   </Suspense>
                 </div>
@@ -676,6 +663,7 @@ export function App() {
                         agentHub={agentHub}
                         isMobile={isMobile}
                         onOpenRemoteSession={openRemoteSessionWithTransition}
+                        onOpenWorkstationSettings={() => openSettingsAt('plugins')}
                         composerSlot={
                           <OsmatRemoteComposer
                             store={store}
@@ -683,7 +671,7 @@ export function App() {
                             magpiePlugin={magpiePlugin}
                             dovetPlugin={dovetPlugin}
                             onOpenDovetStage={() => switchPrimaryStage('dovet')}
-                            onOpenGatewaySettings={() => openSettingsAt('connection', 'agenthub')}
+                            onOpenGatewaySettings={() => (store.connectionMode === 'platform-gateway' ? openSettingsAt('plugins') : openSettingsAt('connection', 'agenthub'))}
                             onOpenRemoteSession={openRemoteSessionWithTransition}
                             isMobile={isMobile}
                             stageVisible={isLocalStageVisible}
@@ -706,7 +694,7 @@ export function App() {
                       magpiePlugin={magpiePlugin}
                       dovetPlugin={dovetPlugin}
                       onOpenDovetStage={() => switchPrimaryStage('dovet')}
-                      onOpenGatewaySettings={() => openSettingsAt('connection', 'agenthub')}
+                      onOpenGatewaySettings={() => (store.connectionMode === 'platform-gateway' ? openSettingsAt('plugins') : openSettingsAt('connection', 'agenthub'))}
                       onOpenRemoteSession={openRemoteSessionWithTransition}
                       isMobile={isMobile}
                       stageVisible={isLocalStageVisible}
@@ -761,7 +749,7 @@ export function App() {
       </div>
 
       {settingsWarmed || store.settingsOpen ? (
-        <Suspense fallback={<SettingsLoadingShell open={store.settingsOpen} />}>
+        <Suspense fallback={<SettingsLoadingShell open={store.settingsOpen} isMobile={isMobile} />}>
           <OsmatSettingsPage
             open={store.settingsOpen}
             store={store}
@@ -788,6 +776,7 @@ export function App() {
       ) : null}
       <RemoteDesktopOverlayHost
         remoteDesktop={remoteDesktop}
+        agentHub={agentHub}
         isMobile={isMobile}
         onToast={store.pushToast}
         onViewTasks={openAgentHubSidebar}

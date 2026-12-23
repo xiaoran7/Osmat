@@ -3,45 +3,43 @@
  * Author: Tanner
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { supportedReasoningEffort } from '@osmat/protocol';
+import { supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
+import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
-  ModelStrengthProfile, PermissionPolicy, PersistentChatSession, ProductHostCapabilities,
-  ResolvedHarnessMode, SessionTreeEntry, TodoChecklistItem, WireImageAttachment,
+  ModelStrengthProfile, PersistentChatSession, ProductHostCapabilities,
+  ResolvedHarnessMode, SessionTreeEntry, WireImageAttachment,
 } from '@osmat/protocol';
 import type {
   ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId,
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
-import { lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
   resolveAttachmentScopeKey, settleSessionQueue,
 } from './productSessionTree';
 import {
   createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
-  resolveHubApiUrl, resolveProductApproval, sortSessionsList,
+  resolveHubApiUrl, resolveProductApprovalDetailed, sortSessionsList,
 } from './productApiClient';
 import {
   abortActiveProductRun, attachActiveProductRunStream, fetchActiveProductRuns,
   steerActiveProductRun, streamProductRun, syncAndroidSessionOverlay, truncateProductSessionEntries,
-  type NormalizedRunStreamEvent,
 } from './productSseClient';
-import { summarizeToolArgs } from './useProductStoreAux';
+import {
+  createRunStreamEventProcessor, mapHarnessToPermissionPolicy, toResolvedMode,
+  type StreamEventProcessorContext,
+} from './productRunStreamProcessor';
 
-const mapHarnessToPermissionPolicy = (mode: HarnessMode): PermissionPolicy =>
-  mode === 'omo-guarded' ? 'strict' : mode === 'pi-sovereign' ? 'full' : 'auto';
-
-const toResolvedMode = (mode: HarnessMode, profile?: ModelStrengthProfile): ResolvedHarnessMode =>
-  mode === 'omo-guarded' || mode === 'omo-dag' || mode === 'pi-sovereign'
-    ? mode
-    : profile === 'weak-omo' ? 'omo-guarded' : 'pi-sovereign';
-
-function extractLastOutputLine(raw: string): string {
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return (lines.at(-1) ?? '').slice(0, 120);
+export interface SendPromptOptions {
+  queuedId?: string;
+  images?: WireImageAttachment[];
+  truncateBeforeEntryId?: string;
+  branchParentId?: string | null;
+  onAccepted?: () => void;
 }
 
 export interface ProductRunActionsDeps {
@@ -86,11 +84,12 @@ export interface ProductRunActionsDeps {
   activeRunSettledRef: MutableRefObject<Promise<void> | null>;
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   sendPromptRef: MutableRefObject<
-    (overrideText?: string, targetSessionId?: string, opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null }) => Promise<void>
+    (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >;
 }
 
 export function useProductRunActions(deps: ProductRunActionsDeps) {
+  const liveEntriesRef = useRef<SessionTreeEntry[]>([]);
   const {
     connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
     strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
@@ -103,254 +102,18 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     deletedSessionIdsRef, sendPromptRef,
   } = deps;
 
-  const createStreamEventProcessor = useCallback((ctx: {
-    sid: string;
-    initialRunId: string;
-    myEpoch: number;
-    initialModel: string;
-    initialMode: ResolvedHarnessMode;
-    initialEntries: SessionTreeEntry[];
-  }) => {
-    let effectiveRunId = ctx.initialRunId;
-    let accThinking = '';
-    let accText = '';
-    let accToolSummaries: Record<string, string> = {};
-    let accTodos: TodoChecklistItem[] | undefined;
-    let resolvedModel = ctx.initialModel;
-    let resolvedMode: ResolvedHarnessMode = ctx.initialMode;
-    let mutatedStateTools = false;
-    let sawRunError = false;
-    let assistantSegmentSeq = 0;
-    let deltaRafId: number | null = null;
-    let dirtyDelta = false;
-
-    const liveEntries: SessionTreeEntry[] = [...ctx.initialEntries];
-    const knownEntryIds = new Set(
-      (sessionsRef.current.find((s) => s.sessionId === ctx.sid)?.entries ?? []).map((e) => e.id),
-    );
-    for (const e of liveEntries) knownEntryIds.add(e.id);
-
-    const updateRun = (fn: (prev: ActiveStreamingRun) => ActiveStreamingRun) => {
-      if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
-      const prev = streamingRunRef.current;
-      if (!prev || prev.sessionId !== ctx.sid) return;
-      const next = fn(prev);
-      streamingRunRef.current = next;
-      setStreamingRun(next);
-    };
-
-    const buildDeltaSnapshot = () => ({
-      runId: effectiveRunId, sessionId: ctx.sid, thinkingText: accThinking, assistantText: accText,
-      ...(Object.keys(accToolSummaries).length > 0 ? { toolSummaries: { ...accToolSummaries } } : {}),
-    });
-    const resetToolSummaries = () => { if (Object.keys(accToolSummaries).length > 0) { accToolSummaries = {}; dirtyDelta = true; } };
-
-    const flushStreamDelta = () => {
-      if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
-      if (!dirtyDelta) return;
-      dirtyDelta = false;
-      if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
-      if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
-        streamingRunRef.current = { ...streamingRunRef.current, thinkingText: accThinking, assistantText: accText };
-      }
-      setStreamingDeltaSnapshot(buildDeltaSnapshot());
-    };
-
-    const scheduleStreamDelta = () => {
-      dirtyDelta = true;
-      if (deltaRafId !== null) return;
-      deltaRafId = window.requestAnimationFrame(() => { deltaRafId = null; flushStreamDelta(); });
-    };
-
-    const pushEntry = (entry: SessionTreeEntry) => {
-      if (deletedSessionIdsRef.current.has(ctx.sid) || knownEntryIds.has(entry.id)) return;
-      knownEntryIds.add(entry.id);
-      liveEntries.push(entry);
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.sessionId === ctx.sid && !s.entries.some((x) => x.id === entry.id)
-            ? { ...s, activeLeafId: entry.id, entries: [...s.entries, entry], updatedAt: entry.timestamp }
-            : s,
-        ),
-      );
-    };
-
-    const flushCompletedAssistantSegment = () => {
-      flushStreamDelta();
-      if (!accText.trim() && !accThinking.trim()) return;
-      assistantSegmentSeq += 1;
-      pushEntry({
-        id: `${effectiveRunId}_assistant_t${assistantSegmentSeq}`,
-        parentId: liveEntries.at(-1)?.id ?? null,
-        timestamp: new Date().toISOString(),
-        kind: 'assistant',
-        harnessMode: resolvedMode,
-        modelId: resolvedModel,
-        ...(accThinking ? { thinking: accThinking } : {}),
-        content: accText,
-      });
-      accText = '';
-      accThinking = '';
-      if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
-        streamingRunRef.current = { ...streamingRunRef.current, thinkingText: '', assistantText: '' };
-      }
-      setStreamingDeltaSnapshot(buildDeltaSnapshot());
-    };
-
-    const handleEvent = (ev: NormalizedRunStreamEvent) => {
-      if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
-      if (ev.runId && ev.runId !== effectiveRunId) {
-        effectiveRunId = ev.runId;
-        updateRun((p) => ({ ...p, runId: effectiveRunId }));
-      }
-      if (ev.type === 'run_start') {
-        resolvedMode = ev.resolvedMode;
-        resolvedModel = ev.modelId || resolvedModel;
-        resetToolSummaries();
-        flushStreamDelta();
-      } else if (ev.type === 'turn_start') {
-        if (ev.turn > 1) flushCompletedAssistantSegment();
-      } else if (ev.type === 'prompt_compiled') {
-        setCompiledPrompt(ev.prompt);
-      } else if (ev.type === 'thinking_delta') {
-        accThinking += ev.delta;
-        scheduleStreamDelta();
-      } else if (ev.type === 'text_delta') {
-        accText += ev.delta;
-        scheduleStreamDelta();
-      } else if (ev.type === 'tool_start') {
-        flushCompletedAssistantSegment();
-        if (ev.toolName === 'memory_manage' || ev.toolName === 'skill_manage') mutatedStateTools = true;
-        const summary = summarizeToolArgs(ev.input);
-        updateRun((p) => ({
-          ...p,
-          activeTools: p.activeTools.some((t) => t.id === ev.toolCallId)
-            ? p.activeTools
-            : [...p.activeTools, { id: ev.toolCallId, name: ev.toolName, status: 'running', ...(summary ? { summary } : {}) }],
-        }));
-        pushEntry({
-          id: ev.toolCallId,
-          parentId: liveEntries.at(-1)?.id ?? null,
-          timestamp: new Date().toISOString(),
-          kind: 'tool_call',
-          harnessMode: resolvedMode,
-          toolCallId: ev.toolCallId,
-          toolName: ev.toolName,
-          toolInput: ev.input,
-          toolStatus: 'running',
-        });
-      } else if (ev.type === 'tool_output_delta') {
-        const tail = extractLastOutputLine(ev.delta);
-        if (tail && accToolSummaries[ev.toolCallId] !== tail) {
-          accToolSummaries[ev.toolCallId] = tail;
-          scheduleStreamDelta();
-        }
-      } else if (ev.type === 'tool_end') {
-        if (ev.toolCallId in accToolSummaries) { delete accToolSummaries[ev.toolCallId]; dirtyDelta = true; }
-        flushStreamDelta();
-        updateRun((p) => ({
-          ...p,
-          activeTools: p.activeTools.map((t) =>
-            t.id === ev.toolCallId ? { ...t, status: ev.status, summary: ev.outputPreview.slice(0, 120) } : t,
-          ),
-        }));
-        pushEntry({
-          id: `${ev.toolCallId}_res`,
-          parentId: liveEntries.at(-1)?.id ?? ev.toolCallId,
-          timestamp: new Date().toISOString(),
-          kind: 'tool_result',
-          harnessMode: resolvedMode,
-          toolCallId: ev.toolCallId,
-          toolName: ev.toolName,
-          toolStatus: ev.status,
-          isError: ev.isError,
-          content: ev.outputPreview,
-        });
-      } else if (ev.type === 'todo_update') {
-        accTodos = ev.todos;
-        updateRun((p) => ({ ...p, todos: ev.todos }));
-        setSessions((prev) => prev.map((s) => (s.sessionId === ctx.sid ? { ...s, todos: ev.todos } : s)));
-      } else if (ev.type === 'checkpoint_created') {
-        setCheckpoints((prev) => [ev.checkpoint, ...prev.filter((c) => c.checkpointId !== ev.checkpoint.checkpointId)]);
-      } else if (ev.type === 'compaction_done') {
-        flushStreamDelta();
-        pushEntry({
-          id: `${effectiveRunId}_compact_${Date.now()}`,
-          parentId: liveEntries.at(-1)?.id ?? null,
-          timestamp: new Date().toISOString(),
-          kind: 'compaction',
-          harnessMode: resolvedMode,
-          content: ev.summary,
-        });
-        pushToast('已保存上下文检查点');
-      } else if (ev.type === 'approval_needed') {
-        flushStreamDelta();
-        setPendingApproval({
-          id: ev.approvalId || ev.toolCallId,
-          approvalId: ev.approvalId,
-          runId: effectiveRunId,
-          sessionId: ctx.sid,
-          toolName: ev.toolName,
-          title: `${ev.toolName} 需要你的确认`,
-          detail: ev.reason,
-          risk: ev.risk || ev.code,
-          code: ev.code,
-          ...(ev.input ? { input: ev.input } : {}),
-        });
-      } else if (ev.type === 'approval_resolved') {
-        setPendingApproval((prev) =>
-          prev && (prev.id === ev.approvalId || prev.approvalId === ev.approvalId || prev.id === ev.toolCallId)
-            ? null
-            : prev,
-        );
-      } else if (ev.type === 'steer_applied') {
-        pushToast('已按你的补充要求调整方向');
-      } else if (ev.type === 'dag_update') {
-        updateRun((p) => ({ ...p, liveDagNodes: ev.nodes }));
-      } else if (ev.type === 'run_done') {
-        resetToolSummaries();
-        flushStreamDelta();
-        resolvedModel = ev.resolvedModel || resolvedModel;
-        if (!accText && ev.finalText) accText = ev.finalText;
-        if (ev.turnsExecuted > 0) lastUsageBySession.set(ctx.sid, ev.usage);
-      } else if (ev.type === 'run_error') {
-        resetToolSummaries();
-        flushStreamDelta();
-        if (ev.aborted) {
-          manualAbortedRef.current = true;
-          return setLastRunAborted(true);
-        }
-        sawRunError = true;
-        pushToast(`执行未完成：${ev.message}`);
-        if (!accText) accText = `执行遇到问题：${ev.message}`;
-      }
-    };
-
-    return {
-      handleEvent,
-      finalizeTail: () => {
-        if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
-        resetToolSummaries();
-        flushStreamDelta();
-        if (!deletedSessionIdsRef.current.has(ctx.sid) && ctx.myEpoch === runEpochRef.current && (accText.trim() || accThinking.trim())) {
-          const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
-          pushEntry({
-            id: `${effectiveRunId}_assistant`,
-            parentId: liveEntries.at(-1)?.id ?? null,
-            timestamp: new Date().toISOString(),
-            kind: 'assistant',
-            harnessMode: resolvedMode,
-            modelId: resolvedModel,
-            ...(accThinking ? { thinking: accThinking } : {}),
-            ...(liveDag && liveDag.length > 0 ? { dagSnapshot: liveDag } : {}),
-            content: accText,
-          });
-        }
-      },
-      appendErrorTextIfEmpty: (msg: string) => { sawRunError = true; if (!accText) accText = msg; },
-      getState: () => ({ effectiveRunId, liveEntries, accTodos, mutatedStateTools, sawRunError }),
-    };
-  }, [deletedSessionIdsRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setPendingApproval, setSessions, setStreamingRun, streamingRunRef]);
+  const createStreamEventProcessor = useCallback(
+    (ctx: StreamEventProcessorContext) =>
+      createRunStreamEventProcessor(
+        {
+          liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+          deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
+          setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast,
+        },
+        ctx,
+      ),
+    [deletedSessionIdsRef, manualAbortedRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApproval, setSessions, setStreamingRun, streamingRunRef],
+  );
 
   const promoting = useRef<Promise<boolean> | null>(null);
   const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number) => {
@@ -365,8 +128,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   const sendPrompt = useCallback(async (
     overrideText?: string,
     targetSessionId?: string,
-    opts?: { queuedId?: string; images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
-  ) => {
+    opts?: SendPromptOptions,
+  ): Promise<boolean> => {
     const initialSid = targetSessionId ?? activeSessionIdRef.current;
     const attachScope = resolveAttachmentScopeKey(initialSid);
     const scopedQuotes = !targetSessionId ? (quotesByScopeRef.current[attachScope] ?? []) : [];
@@ -374,26 +137,30 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const useImages: WireImageAttachment[] = opts?.images
       ? opts.images
       : scopedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }));
-    const rawBody = (overrideText ?? getComposerText()).trim();
-    if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0) return;
-    const quotePrefix = scopedQuotes.length > 0
-      ? `${scopedQuotes.map((q) => `> **[${q.label}]**\n> ${q.text.replace(/\n/g, '\n> ')}`).join('\n\n')}\n\n`
-      : '';
-    const fullPrompt = `${quotePrefix}${rawBody}`.trim() || (useImages.length > 0 ? '请分析附带的图片。' : '');
-    if (!fullPrompt || startingRunRef.current) return;
+    const submittedDraft = overrideText === undefined ? getComposerText() : '';
+    const rawBody = (overrideText ?? submittedDraft).trim();
+    if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0) return false;
+    const fullPrompt = formatQuotedPrompt(rawBody, scopedQuotes) || (useImages.length > 0 ? '请分析附带的图片。' : '');
+    if (!fullPrompt || startingRunRef.current) return false;
 
-    if (initialSid && deletedSessionIdsRef.current.has(initialSid)) return;
+    if (initialSid && deletedSessionIdsRef.current.has(initialSid)) return false;
     if (streamingRunRef.current && !initialSid) {
       pushToast('另一条对话正在回复中，请先停止或等待完成后再发起新对话');
-      return;
+      return false;
     }
-    if (overrideText === undefined) setComposerTextValue('');
-    if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
-    if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
+    const acceptSubmittedInputs = () => {
+      if (overrideText === undefined && shouldClearSubmittedDraft(getComposerText(), submittedDraft)) {
+        setComposerTextValue('');
+      }
+      if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
+      if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
+      opts?.onAccepted?.();
+    };
     if (streamingRunRef.current) {
+      acceptSubmittedInputs();
       enqueuePrompt(fullPrompt, initialSid, useImages);
       pushToast('当前正在回复，已排入下一条自动发送');
-      return;
+      return true;
     }
 
     const autoTitle = firstPromptTitle(rawBody || fullPrompt) || '新建对话';
@@ -420,12 +187,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         setActiveSessionId(sid);
       }
-      if (deletedSessionIdsRef.current.has(sid)) return;
+      if (deletedSessionIdsRef.current.has(sid)) return false;
+      acceptSubmittedInputs();
       if (!targetSessionId) setActivePageState('chat');
       if (streamingRunRef.current) {
         enqueuePrompt(fullPrompt, sid, useImages.length > 0 ? useImages : undefined);
         pushToast('当前正在回复，已排入下一条自动发送');
-        return;
+        return true;
       }
 
       if (opts?.truncateBeforeEntryId) {
@@ -437,8 +205,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setSessions((prev) =>
           prev.map((s) => {
             if (s.sessionId !== sid) return s;
-            const cutIdx = s.entries.findIndex((e) => e.id === opts.truncateBeforeEntryId);
-            return cutIdx >= 0 ? { ...s, entries: s.entries.slice(0, cutIdx) } : s;
+            const pruned = truncateSessionTreeEntries(s.entries, { beforeEntryId: opts.truncateBeforeEntryId });
+            return pruned ? { ...s, entries: pruned.entries, activeLeafId: pruned.activeLeafId } : s;
           }),
         );
       }
@@ -453,8 +221,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (!opts?.truncateBeforeEntryId) return rawBranch;
         const bCut = rawBranch.findIndex((e) => e.id === opts.truncateBeforeEntryId);
         if (bCut >= 0) return rawBranch.slice(0, bCut);
-        const eCut = baseEntries.findIndex((e) => e.id === opts.truncateBeforeEntryId);
-        return eCut >= 0 ? baseEntries.slice(0, eCut) : rawBranch;
+        const pruned = truncateSessionTreeEntries(baseEntries, { beforeEntryId: opts.truncateBeforeEntryId });
+        return pruned ? getSessionActiveBranchEntries(pruned.entries, pruned.activeLeafId) : rawBranch;
       })();
       fallbackMode = toResolvedMode(harnessMode, strengthProfile);
       userEntry = {
@@ -496,6 +264,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       streamingRunRef.current = initRun;
       setStreamingDeltaSnapshot({ runId, sessionId: sid, thinkingText: '', assistantText: '' });
       setStreamingRun(initRun);
+    } catch (err) {
+      pushToast(err instanceof Error && err.message ? `新建对话失败：${err.message}` : '新建对话失败，请稍后重试');
+      return false;
     } finally {
       startingRunRef.current = false;
     }
@@ -585,6 +356,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
       await dequeueAndSendNext(sid, paused, myEpoch);
     }
+    return true;
   }, [
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath,
     selectedAgentId, strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
@@ -615,8 +387,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
 
     const curSession = sessionsRef.current.find((s) => s.sessionId === cleanId);
     const initRun: ActiveStreamingRun = {
-      runId: live.runId, sessionId: cleanId, startedAtMs: Date.parse(live.startedAt) || Date.now(),
-      thinkingText: '', assistantText: '', activeTools: [], todos: curSession?.todos ?? [],
+      runId: live.runId,
+      sessionId: cleanId,
+      startedAtMs: Date.parse(live.startedAt) || Date.now(),
+      thinkingText: '',
+      assistantText: '',
+      activeTools: [],
+      todos: curSession?.todos ?? [],
     };
     streamingRunRef.current = initRun;
     setStreamingDeltaSnapshot({ runId: live.runId, sessionId: cleanId, thinkingText: '', assistantText: '' });
@@ -720,13 +497,25 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     await settling;
   }, [activeRunSettledRef, connectionMode, manualAbortedRef, pushToast, queuedBySessionRef, runAbortRef, setLastRunAborted, setPendingApproval, setQueuedBySession, streamingRunRef]);
 
+  const submittingApprovalIdRef = useRef<string | null>(null);
   const resolvePendingApproval = useCallback(async (approved: boolean, allowInSession = false) => {
     const cur = pendingApproval;
-    if (!cur || cur.submitting) return;
+    if (!cur || cur.submitting || submittingApprovalIdRef.current === cur.id) return;
+    submittingApprovalIdRef.current = cur.id;
     const submitting = !approved ? 'decline' : allowInSession ? 'session' : 'allow';
     setPendingApproval(prev => prev?.id === cur.id ? { ...cur, submitting, failed: false } : prev);
-    const ok = await resolveProductApproval(cur.approvalId ?? cur.id, approved, allowInSession).catch(() => false);
-    setPendingApproval(prev => prev?.id !== cur.id ? prev : ok ? null : { ...cur, failed: true });
+    try {
+      const res = await resolveProductApprovalDetailed(
+        cur.approvalId ?? cur.id,
+        approved,
+        allowInSession,
+        { sessionId: cur.sessionId, runId: cur.runId },
+      ).catch(() => ({ ok: false, status: 0 }));
+      const clear = res.ok || res.status === 404 || res.status === 409;
+      setPendingApproval(prev => prev?.id !== cur.id ? prev : clear ? null : { ...cur, failed: true });
+    } finally {
+      if (submittingApprovalIdRef.current === cur.id) submittingApprovalIdRef.current = null;
+    }
   }, [pendingApproval, setPendingApproval]);
 
   const regenerateFromEntry = useCallback(async (assistantEntryId: string) => {
@@ -789,7 +578,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   }, [activeSessionIdRef, connectionMode, sendPromptRef, sessionsRef, streamingRunRef]);
 
   return {
-    sendPrompt, reattachActiveSessionRun, steerActiveRun, abortRun,
-    resolvePendingApproval, regenerateFromEntry, editUserEntryAndRerun, retryLastTurn,
+    liveEntriesRef,
+    sendPrompt,
+    reattachActiveSessionRun,
+    steerActiveRun,
+    abortRun,
+    resolvePendingApproval,
+    regenerateFromEntry,
+    editUserEntryAndRerun,
+    retryLastTurn,
   };
 }

@@ -97,7 +97,7 @@
   margin-bottom: 0;
   justify-content: center;
 }
-.welcome-minimal-hero h2 {
+.welcome-minimal-hero .welcome-minimal-title {
   margin: 0;
   font-size: clamp(1.5rem, 3vw, 2rem);
   font-weight: 600;
@@ -501,6 +501,7 @@
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 20px calc(28px + var(--safe-right)) calc(44px + var(--safe-bottom)) 28px;
 }
 .settings-md-detail-inner {
@@ -598,7 +599,8 @@
   flex-direction: column;
   gap: 6px;
 }
-.settings-form-field label {
+.settings-form-field label,
+.settings-form-field[role="group"] > span {
   font-size: 0.8125rem;
   font-weight: 500;
   color: var(--remote-secondary);

@@ -6,8 +6,13 @@
  * 3. `yieldToMain` resolves cleanly & `renderInlineMarkdown` avoids redundant `<span>` wrappers when not searching
  * Author: Tanner
  */
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { mergeTranscriptEvents } from '../src/lib/agenthubRemoteClient';
+import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
+import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
+import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import {
   createTimerBag,
   getComposerText,
@@ -138,5 +143,39 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
       '# Title\n\nFirst paragraph settled.\n\nSecond streaming more tokens',
     );
     expect(step2.blocks).toEqual(['# Title', 'First paragraph settled.', 'Second streaming more tokens']);
+  });
+
+  it('preserves unchanged user item references in buildTurnRenderBlocks across streaming tokens and keeps remote cards memoized', () => {
+    const userItem = { id: 'u-stream-1', kind: 'user' as const, text: 'Explain the rendering pipeline', turnId: 't-1' };
+    const blocks1 = buildTurnRenderBlocks([
+      userItem,
+      { id: 'a-stream-1', kind: 'assistant' as const, text: 'First token', turnId: 't-1' },
+    ]);
+    const blocks2 = buildTurnRenderBlocks([
+      userItem,
+      { id: 'a-stream-1', kind: 'assistant' as const, text: 'First token + second token', turnId: 't-1' },
+    ]);
+
+    expect(blocks1[0]?.kind).toBe('message');
+    expect(blocks2[0]?.kind).toBe('message');
+    if (blocks1[0]?.kind === 'message' && blocks2[0]?.kind === 'message') {
+      // Exact object identity prevents React.memo invalidation on the active turn's user card
+      expect(blocks1[0].item).toBe(userItem);
+      expect(blocks2[0].item).toBe(userItem);
+    }
+
+    expect((AgentHubMessageCard as unknown as { $$typeof?: symbol }).$$typeof).toBe(Symbol.for('react.memo'));
+    expect((AgentHubActivityGroup as unknown as { $$typeof?: symbol }).$$typeof).toBe(Symbol.for('react.memo'));
+
+    const activityHtml = renderToStaticMarkup(
+      createElement(AgentHubActivityGroup, {
+        entries: [
+          { type: 'tool', item: { id: 'tool-1', kind: 'tool', title: 'read_file', description: 'src/app.ts', text: '', status: 'completed' } },
+        ],
+        isEn: true,
+        defaultExpanded: true,
+      }),
+    );
+    expect(activityHtml).toContain('src/app.ts');
   });
 });

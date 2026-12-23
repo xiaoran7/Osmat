@@ -1,6 +1,6 @@
 /**
  * Regression tests for client-side `tool_output_delta` ephemeral store isolation (`ephemeralStores.ts`,
- * `productRunActions.ts`, `TimelineMessageActions.tsx`).
+ * `productRunStreamProcessor.ts`, `productRunActions.ts`, `TimelineMessageActions.tsx`).
  * Author: Tanner
  */
 import { createElement } from 'react';
@@ -69,7 +69,7 @@ function createTestDeps(sessionId: string) {
   const runEpochRef = { current: 0 };
   const activeRunSettledRef = { current: null as Promise<void> | null };
   const deletedSessionIdsRef = { current: new Set<string>() };
-  const sendPromptRef = { current: vi.fn(async () => {}) };
+  const sendPromptRef = { current: vi.fn(async () => true) };
 
   const deps: ProductRunActionsDeps = {
     connectionMode: 'server-hub',
@@ -211,6 +211,9 @@ describe('tool_output_delta ephemeral store isolation', () => {
         resolvedMode: 'pi-sovereign',
         modelId: 'anthropic/claude-opus-4-6',
       } as NormalizedRunStreamEvent);
+      // Verify effectiveRunId switch updated ephemeral delta snapshot immediately on run_start
+      expect(getStreamingDeltaSnapshot()?.runId).toBe('run_shell_1');
+
       onEvent({
         type: 'tool_start',
         sessionId: 'sess_shell_1',
@@ -321,16 +324,16 @@ describe('tool_output_delta ephemeral store isolation', () => {
     expect(runningTools[0]?.summary).toBe('npm test');
 
     const liveHtml = renderToStaticMarkup(
-      createElement(
-        I18nProvider,
-        { locale: 'en', setLocale: () => {} },
-        createElement(LiveTurnProgress, {
+      createElement(I18nProvider, {
+        locale: 'en',
+        setLocale: () => {},
+        children: createElement(LiveTurnProgress, {
           items: liveItems,
           activeTurnKey: 'run_1',
           startedAtMs: Date.now(),
           isTurnExecuting: true,
         }),
-      ),
+      }),
     );
     expect(liveHtml).toContain('remote-live-progress');
     expect(liveHtml).toContain('Running exec_shell');

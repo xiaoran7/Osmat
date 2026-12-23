@@ -4,6 +4,7 @@
  * Gitea, Cloud `osmat-hub`, Windows Desktop, and Android Dual-ABI APKs.
  *
  * Usage:
+ *   Add --windows-only to --verify-all or --build-all for a local Windows release.
  *   node scripts/release-sync.mjs --bump <X.Y.Z>      Bump all monorepo version files (UTF-8 LF)
  *   node scripts/release-sync.mjs --check             Verify version sync & clean git/origin alignment
  *   node scripts/release-sync.mjs --verify-all        Run verify + real-browser viewport smoke + Android tests
@@ -17,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
+const windowsOnly = args.includes('--windows-only');
 
 function run(cmd, cmdArgs, cwd = ROOT) {
   const res = spawnSync(cmd, cmdArgs, {
@@ -44,8 +46,11 @@ function bumpAllVersions(nextVersion) {
   const major = Number(majS);
   const minor = Number(minS);
   const patch = Number(patS);
+  if (minor > 99) {
+    throw new Error(`Minor ${minor} > 99 collides with Android versionCode formula (major*10000 + minor*100 + patch*10 + abi). Bump major instead.`);
+  }
   if (patch > 9) {
-    throw new Error(`Patch ${patch} > 9 collides with Android versionCode formula. Bump minor instead.`);
+    throw new Error(`Patch ${patch} > 9 collides with Android versionCode formula (major*10000 + minor*100 + patch*10 + abi). Bump minor instead.`);
   }
   const arm64Code = major * 10000 + minor * 100 + patch * 10;
   const x86Code = arm64Code + 1;
@@ -65,8 +70,12 @@ function bumpAllVersions(nextVersion) {
     'apps/android-edge/package.json',
   ];
   for (const rel of [...jsonFiles, 'apps/desktop-win/src-tauri/tauri.conf.json']) {
-    const updated = readLf(rel).replace(/"version": "\d+\.\d+\.\d+"/, `"version": "${nextVersion}"`);
-    writeLf(rel, updated);
+    const parsed = JSON.parse(readLf(rel));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.version !== 'string') {
+      throw new Error(`${rel}: expected top-level string "version" field.`);
+    }
+    parsed.version = nextVersion;
+    writeLf(rel, `${JSON.stringify(parsed, null, 2)}\n`);
   }
 
   const lock = JSON.parse(readLf('package-lock.json'));
@@ -148,6 +157,7 @@ function checkAlignment() {
 function verifyAll() {
   run('npm', ['run', 'verify']);
   run('npm', ['run', 'smoke:viewport']);
+  if (windowsOnly) return;
   const gradlew = process.platform === 'win32' ? '.\\gradlew.bat' : './gradlew';
   try {
     run(gradlew, [':app:testArm64DebugUnitTest', '--no-daemon'], join(ROOT, 'apps/android-edge'));
@@ -163,9 +173,12 @@ function archiveDeliverables() {
   const deliverablesDir = resolve(ROOT, '../../Deliverables/osmat');
   mkdirSync(deliverablesDir, { recursive: true });
 
-  const copied = [
+  const androidFiles = [
     [join(androidDir, 'app/build/outputs/apk/arm64/release/app-arm64-release.apk'), `Osmat-v${version}-android-arm64-release.apk`],
     [join(androidDir, 'app/build/outputs/apk/x86_64/release/app-x86_64-release.apk'), `Osmat-v${version}-android-x86_64-release.apk`],
+  ];
+  const copied = [
+    ...(windowsOnly ? [] : androidFiles),
     [join(winDir, 'target/release/osmat-desktop.exe'), `Osmat-v${version}-windows-x64-desktop.exe`],
     [join(winDir, 'target/release/osmat-win-driver.exe'), `Osmat-v${version}-windows-x64-win-driver.exe`],
   ];
@@ -178,7 +191,7 @@ function archiveDeliverables() {
   const zipPath = join(deliverablesDir, zipName);
   if (existsSync(zipPath)) rmSync(zipPath, { force: true });
   const archiveFiles = [
-    'osmat-desktop.exe', 'osmat-runner-native.exe', 'osmat-win-driver.exe',
+    'osmat-desktop.exe', 'osmat-runner-native.exe', 'osmat-win-driver.exe', 'icon.ico',
     'hub/osmat-hub.mjs', 'hub/osmat-control.mjs', 'hub/quickjs.wasm', 'hub/node.exe', 'hub/NODE-LICENSE.txt',
     'runner/osmat-runner.exe', 'runner/AGENTHUB-LICENSE.txt',
   ].map(name => {
@@ -213,11 +226,12 @@ function archiveDeliverables() {
     if (!existsSync(p) || statSync(p).size <= 0) throw new Error(`Deliverable verification failed: ${name}`);
   }
   for (const existing of readdirSync(deliverablesDir)) {
+    if (windowsOnly && !/^Osmat-v\d+\.\d+\.\d+-windows-x64(?:-desktop\.exe|-win-driver\.exe|\.zip)$/.test(existing)) continue;
     if (/^Osmat-v\d+\.\d+\.\d+-/.test(existing) && !keepSet.has(existing)) {
       rmSync(join(deliverablesDir, existing), { force: true });
     }
   }
-  console.log(`[OK] Archived 5 verified v${version} deliverables to ${deliverablesDir} and cleaned prior versions.`);
+  console.log(`[OK] Archived ${keepSet.size} verified v${version} deliverables to ${deliverablesDir} and cleaned prior versions.`);
 }
 
 function readConfiguredReleaseBase() {
@@ -275,6 +289,7 @@ function buildAllAndArchive() {
   // Sequential build (respects 15.3G RAM limit: never overlap Rust & Gradle)
   run('cargo', ['build', '--release', '--manifest-path', 'Cargo.toml', '-p', 'osmat-runner'], winDir);
   run('npm', ['run', 'build:host'], winDir);
+  if (windowsOnly) return archiveDeliverables();
 
   const gradlew = process.platform === 'win32' ? '.\\gradlew.bat' : './gradlew';
   try {

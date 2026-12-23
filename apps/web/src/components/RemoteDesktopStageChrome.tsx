@@ -3,10 +3,15 @@
  * Zero Tailnet configuration, zero device code / PIN forms — auto-connects over the authenticated `osmat-runner` channel.
  * Author: Tanner
  */
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Keyboard, Mouse, RotateCw, Touchpad } from 'lucide-react';
 import type { RunnerDesktopInputPayload, RunnerDesktopWindow } from '../lib/remoteDesktopClient';
-import type { RemoteQualityPreset, TouchGestureMode, VirtualMouseAction } from '../lib/remoteDesktopInput';
+import {
+  isImeComposingEnterEvent,
+  type RemoteQualityPreset,
+  type TouchGestureMode,
+  type VirtualMouseAction,
+} from '../lib/remoteDesktopInput';
 import { IconClose, IconCopy, IconMonitor, IconRefresh } from './Icons';
 
 export interface RemoteDesktopTopbarProps {
@@ -246,6 +251,8 @@ export function RemoteDesktopMobileDock({
 }: RemoteDesktopMobileDockProps) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const composingRef = useRef(false);
+  const lastCompEndRef = useRef<number | null>(null);
   const gesture = isEn ? { scroll: 'Scroll', direct: 'Touch', trackpad: 'Pad' } : { scroll: '滚动', direct: '直触', trackpad: '触控板' };
   return (
     <div className="rd-mobile-tools">
@@ -253,7 +260,7 @@ export function RemoteDesktopMobileDock({
         <div className="rd-keyboard">
           <form className="rd-text-form" onSubmit={async (event) => {
             event.preventDefault();
-            if (!text || sending) return;
+            if (composingRef.current || !text || sending) return;
             setSending(true);
             try {
               if (await onSendInput({ kind: 'text', text })) setText(current => current === text ? '' : current);
@@ -265,7 +272,31 @@ export function RemoteDesktopMobileDock({
               aria-label={isEn ? 'Remote text input' : '远端文本输入'}
               placeholder={isEn ? 'Type text for PC' : '输入文字后发送到电脑'}
               maxLength={2048}
-              value={text} onChange={(event) => setText(event.target.value)}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={(event) => {
+                composingRef.current = false;
+                lastCompEndRef.current = event.timeStamp;
+              }}
+              onKeyDown={(event) => {
+                if (
+                  isImeComposingEnterEvent(
+                    {
+                      key: event.key,
+                      isComposing: event.nativeEvent.isComposing,
+                      keyCode: event.nativeEvent.keyCode,
+                      timeStamp: event.timeStamp,
+                    },
+                    composingRef.current,
+                    lastCompEndRef.current,
+                  )
+                ) {
+                  event.preventDefault();
+                }
+              }}
             />
             <button className="rd-dock-btn" type="submit" disabled={!text || sending}>{sending ? (isEn ? 'Sending' : '发送中') : (isEn ? 'Send' : '发送')}</button>
             <button className="rd-dock-btn" type="button" onClick={onSyncClipboard} aria-label={isEn ? 'Send clipboard to PC' : '同步剪贴板到电脑'}><IconCopy size={16} /></button>

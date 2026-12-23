@@ -92,10 +92,10 @@ export function isTerminalExecutionState(state: string): boolean {
 }
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
-  if (previous?.agent !== 'codex' || !previous.controlConnected || !incoming.controlConnected ||
+  if (!previous || !previous.controlConnected || !incoming.controlConnected ||
       previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
       previous.currentTurnId !== null || incoming.currentTurnId !== null ||
-      !isTerminalExecutionState(previous.executionState) || incoming.executionState !== 'running') return incoming;
+      !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
 }
 
@@ -429,7 +429,8 @@ export function enrichSessionsWithRunners(
       (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
     // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
     const idlePreview = rawState === 'unknown' && !controlConnected && currentTurnId === null && !sess.desktopActive &&
-      cand?.provider === 'codex' && cand.desktopActive === false && candState === 'idle';
+      cand?.provider === 'codex' && cand.desktopActive === false &&
+      (candState === '' || candState === 'idle' || candIsTerminal);
     if (finishedControlledTurn || idlePreview) {
       resolvedState = 'idle';
     } else if (candCanDriveStatus && candExplicitlySettled
@@ -485,7 +486,6 @@ export function buildAgentHubSidebarModel(params: {
   selectedAgentId: string;
   searchQuery: string;
   pendingCountForSession: (runnerId: string, hubSessionId: string) => number;
-  activeTarget?: { runnerId: string; hubSessionId: string } | null;
   isEn?: boolean;
 }): {
   effectiveRunnerId: string;
@@ -502,7 +502,6 @@ export function buildAgentHubSidebarModel(params: {
     selectedAgentId,
     searchQuery,
     pendingCountForSession,
-    activeTarget = null,
     isEn = false,
   } = params;
   const onlineRunners = runners.filter((r) => r.online);
@@ -532,23 +531,12 @@ export function buildAgentHubSidebarModel(params: {
   }
 
   const isBetterBoundItem = (candidateItem: AgentHubSidebarItem, existingItem: AgentHubSidebarItem): boolean => {
-    const candIsActive = Boolean(
-      activeTarget &&
-        candidateItem.runnerId === activeTarget.runnerId &&
-        candidateItem.hubSessionId === activeTarget.hubSessionId,
-    );
-    const existIsActive = Boolean(
-      activeTarget &&
-        existingItem.runnerId === activeTarget.runnerId &&
-        existingItem.hubSessionId === activeTarget.hubSessionId,
-    );
-    if (candIsActive !== existIsActive) return candIsActive;
     const activityDiff = (candidateItem.lastActivityAtMs ?? 0) - (existingItem.lastActivityAtMs ?? 0);
     if (activityDiff !== 0) return activityDiff > 0;
     const priDiff = statusPriority(candidateItem) - statusPriority(existingItem);
     if (priDiff !== 0) return priDiff > 0;
     if (candidateItem.controlConnected !== existingItem.controlConnected) return candidateItem.controlConnected;
-    return (candidateItem.lastActivityAtMs ?? 0) > (existingItem.lastActivityAtMs ?? 0);
+    return false;
   };
 
   for (const sess of sessions) {
@@ -685,7 +673,7 @@ export function buildAgentHubSidebarModel(params: {
     const actDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
     if (actDiff !== 0) return actDiff;
     if (a.kind !== b.kind) return a.kind === 'bound' ? -1 : 1;
-    return a.title.localeCompare(b.title);
+    return (a.title ?? '').localeCompare(b.title ?? '') || a.key.localeCompare(b.key);
   });
 
   // Build available Agent dropdown options with counts

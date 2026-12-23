@@ -17,6 +17,7 @@ import {
 } from '../src/state/productAndroidBridge';
 import {
   DEFAULT_PRODUCT_SETTINGS,
+  branchProductSession,
   createProductSession,
   fetchProductBootstrap,
   readCachedProductBootstrap,
@@ -102,6 +103,16 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     list = makeJsonResponse({ ok: true, sessions: [] });
     expect(await fetchProductBootstrap()).toMatchObject({ sessionsUnavailable: false, sessions: [] });
     expect(readCachedProductBootstrap()?.sessions).toEqual([]);
+  });
+
+  it('keeps the Android view selection only after a successful linear-session PATCH', async () => {
+    (globalThis as { window?: unknown }).window = { location: new URL('http://127.0.0.1:4391/'), localStorage: createMockStorage() };
+    globalThis.fetch = async () => makeJsonResponse({ ok: true, sessions: [], skills: [], config: {} });
+    expect((await fetchProductBootstrap()).connectionMode).toBe('android-standalone');
+    globalThis.fetch = async () => makeJsonResponse({ ok: true, session: { id: 's' } });
+    expect(await updateProductSession('s', { activeLeafId: 'a' })).toMatchObject({ sessionId: 's', activeLeafId: 'a' });
+    globalThis.fetch = async () => makeJsonResponse({ ok: false }, 503);
+    expect(await updateProductSession('s', { activeLeafId: 'b' })).toBeNull();
   });
 
   it('caches OsmatAndroidBridge & URL token, scrubs ?osmat_token= preserving other query/hash, and scopes header injection', () => {
@@ -334,10 +345,12 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
 
     const refreshBootstrap = vi.fn(async () => {});
     const setPendingApproval = vi.fn();
+    let toolParent: string | null | undefined;
     let sessionsState: PersistentChatSession[] = [{
       sessionId: 'sess_re_1', title: 'Old', agentId: 'osmat', modelId: 'cloud/group/codex-business-fast',
       harnessMode: 'auto', executionPlane: 'phone-direct-api', createdAt: '2026-12-10T00:00:00Z', updatedAt: '2026-12-10T00:00:00Z',
-      pinned: false, archived: false, workspaceLabel: '', todos: [], entries: [],
+      pinned: false, archived: false, workspaceLabel: '', todos: [], activeLeafId: 'u1',
+      entries: [{ id: 'u1', parentId: null, kind: 'user', timestamp: '2026-12-10T00:00:00Z', harnessMode: 'pi-sovereign' }],
     }];
     const deps: ProductRunActionsDeps = {
       connectionMode: 'android-standalone',
@@ -347,15 +360,18 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
       selectedModelId: 'cloud/group/codex-business-fast', harnessMode: 'auto', executionPlane: 'phone-direct-api', effortLevel: 'medium',
       quotesByScopeRef: { current: {} }, imagesByScopeRef: { current: {} }, clearQuotes: vi.fn(), clearImageAttachments: vi.fn(),
       pendingApproval: null, setPendingApproval, setActivePageState: vi.fn(),
-      setSessions: (updater) => { sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater; },
+      setSessions: (updater) => {
+        sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater;
+        toolParent ??= sessionsState[0]?.entries.find(e => e.id === 'tc_m')?.parentId;
+      },
       setStreamingRun: vi.fn(), setLastRunAborted: vi.fn(), setQueuedBySession: vi.fn(),
       setCheckpoints: vi.fn(), setCompiledPrompt: vi.fn(), setActiveSessionId: vi.fn(),
-      enqueuePrompt: vi.fn(), pushToast: vi.fn(), refreshAgentHub: vi.fn(async () => {}), refreshBootstrap,
+      enqueuePrompt: vi.fn(), removeQueuedPrompt: vi.fn(), pushToast: vi.fn(), refreshAgentHub: vi.fn(async () => {}), refreshBootstrap,
       activeSessionIdRef: { current: 'sess_re_1' }, sessionsRef: { current: sessionsState },
       streamingRunRef: { current: null }, queuedBySessionRef: { current: {} }, runAbortRef: { current: null },
       manualAbortedRef: { current: false }, startingRunRef: { current: false }, runEpochRef: { current: 0 },
       activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
-      sendPromptRef: { current: async () => {} },
+      sendPromptRef: { current: async () => false },
     };
 
     let capturedReattach: ((sid: string) => Promise<void>) | null = null;
@@ -368,6 +384,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     expect(capturedReattach).toBeTypeOf('function');
 
     await capturedReattach!('sess_re_1');
+    expect(toolParent).toBe('u1');
     expect(setPendingApproval).toHaveBeenCalledWith(expect.objectContaining({ approvalId: 'appr_live_1', toolName: 'exec_shell' }));
     expect(refreshBootstrap).toHaveBeenCalledTimes(1);
     expect(sessionsState[0]?.entries.some((e) => e.content === 'Saved!')).toBe(true);
@@ -429,7 +446,11 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     expect(toolsHtml).toContain('read_file');
     expect(toolsHtml).toContain('grep_search');
     expect(toolsHtml).toContain('web_fetch');
+    expect(toolsHtml).toContain('抓取公开网页正文');
+    expect(toolsHtml).toContain('skill_view');
+    expect(toolsHtml).toContain('按需读取已启用技能');
     expect(toolsHtml).toContain('web_search');
+    expect(toolsHtml).not.toContain('>undefined<');
     expect(toolsHtml).toContain('phone_assist_read');
     expect(toolsHtml).toContain('android_notifications_read');
     expect(toolsHtml).toContain('phone_screen_observe');
@@ -507,12 +528,12 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
       },
       setStreamingRun: vi.fn(), setLastRunAborted: vi.fn(), setQueuedBySession: vi.fn(),
       setCheckpoints: vi.fn(), setCompiledPrompt: vi.fn(), setActiveSessionId: vi.fn(),
-      enqueuePrompt: vi.fn(), pushToast: vi.fn(), refreshAgentHub: vi.fn(async () => {}), refreshBootstrap: vi.fn(async () => {}),
+      enqueuePrompt: vi.fn(), removeQueuedPrompt: vi.fn(), pushToast: vi.fn(), refreshAgentHub: vi.fn(async () => {}), refreshBootstrap: vi.fn(async () => {}),
       activeSessionIdRef: { current: 'sess_tr_1' }, sessionsRef: { current: sessionsState },
       streamingRunRef: { current: null }, queuedBySessionRef: { current: {} }, runAbortRef: { current: null },
       manualAbortedRef: { current: false }, startingRunRef: { current: false }, runEpochRef: { current: 0 },
       activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
-      sendPromptRef: { current: async () => {} },
+      sendPromptRef: { current: async () => false },
     };
 
     let capturedSend: ProductRunActionsDeps['sendPromptRef']['current'] | null = null;
@@ -532,5 +553,85 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     expect(liveBranchDuringStream).toContain('tc_2_res');
     const finalBranch = getSessionActiveBranchEntries(sessionsState[0]!.entries, sessionsState[0]!.activeLeafId);
     expect(finalBranch.some((e) => e.kind === 'assistant' && e.content === 'Edited reply')).toBe(true);
+  });
+
+  it('preserves allowedTools & activeLeafId on browser-local branch, keeps sibling branches on tree truncation, and renders server-hub Active/Deferred tool badges', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: 'localhost', protocol: 'http:', port: '5173', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+    };
+    globalThis.fetch = vi.fn(async () => makeJsonResponse({ ok: false }, 503)) as unknown as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    const now = '2026-12-22T00:00:00Z';
+    const treeSession: PersistentChatSession = {
+      sessionId: 'sess_local_tree', title: 'Local Tree', agentId: 'osmat', modelId: 'm1',
+      harnessMode: 'pi-sovereign', executionPlane: 'phone-direct-api',
+      createdAt: now, updatedAt: now, pinned: false, archived: false, workspaceLabel: '', todos: [],
+      allowedTools: ['read_file', 'grep_search'], activeLeafId: 'e5',
+      entries: [
+        { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+        { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'A1' },
+        { id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'A2' },
+        { id: 'e4', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'B1' },
+        { id: 'e5', parentId: 'e4', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'B2' },
+      ],
+    };
+    storage.setItem(LS_PRODUCT_KEYS.sessions, JSON.stringify([treeSession]));
+
+    const branched = await branchProductSession('sess_local_tree', 'e4', treeSession);
+    expect(branched?.entries.map((e) => e.id)).toEqual(['e1', 'e4']);
+    expect(branched?.allowedTools).toEqual(['read_file', 'grep_search']);
+    expect(branched?.activeLeafId).toBe('e4');
+
+    const afterE2 = await truncateProductSessionEntries('', 'browser-local', 'sess_local_tree', { afterEntryId: 'e2' });
+    expect(afterE2?.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e4', 'e5']);
+    expect(afterE2?.activeLeafId).toBe('e2');
+
+    const beforeE4 = await truncateProductSessionEntries('', 'browser-local', 'sess_local_tree', { beforeEntryId: 'e4' });
+    expect(beforeE4?.entries.map((e) => e.id)).toEqual(['e1', 'e2']);
+    expect(beforeE4?.activeLeafId).toBe('e1');
+
+    // PromptSkillsMemoryPage in server-hub mode renders server registeredTools with Active & Deferred badges
+    const serverStore = {
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'windows', workspaceRoot: 'D:/repo', adbDevicesCount: 0 },
+      models: [], selectedModelId: 'gpt-5.4', skills: [],
+      compiledPrompt: {
+        layers: [], combinedText: '', systemBlocks: [], totalTokens: 1200, stablePrefixHash: 'p1',
+        cachePrefixPreserved: true, compiledAt: now, activeSkillIds: [],
+        activeToolNames: ['read_file', 'tool_search'],
+        deferredToolNames: ['local_mcp', 'bg_process'],
+        registeredTools: [
+          { name: 'read_file', description: 'Read workspace file' },
+          { name: 'tool_search', description: 'Search deferred tools' },
+          { name: 'local_mcp', description: 'Call local MCP server' },
+          { name: 'bg_process', description: 'Manage background process' },
+        ],
+      },
+      refreshCompiledPrompt: vi.fn(async () => {}),
+      refreshBootstrap: vi.fn(async () => {}),
+      toggleSkill: vi.fn(async () => {}),
+      createSkill: vi.fn(async () => ({ ok: true })),
+      patchSkill: vi.fn(async () => ({ ok: true })),
+      deleteSkill: vi.fn(async () => ({ ok: true })),
+    } as unknown as OsmatProductStore;
+    const hubHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        locale: 'zh', setLocale: () => {},
+        children: createElement(PromptSkillsMemoryPage, { store: serverStore, isMobile: false, initialTab: 'tools' }),
+      }),
+    );
+    expect(hubHtml).toContain('已注册工具集（共 4 项）');
+    expect(hubHtml).toContain('当前分层已启用 2 项');
+    expect(hubHtml).toContain('按需加载 2 项');
+    expect(hubHtml).toContain('local_mcp');
+    expect(hubHtml).toContain('bg_process');
+    expect(hubHtml).toContain('已启用');
+    expect(hubHtml).toContain('按需加载');
+    expect(hubHtml).not.toContain('undefined');
   });
 });
