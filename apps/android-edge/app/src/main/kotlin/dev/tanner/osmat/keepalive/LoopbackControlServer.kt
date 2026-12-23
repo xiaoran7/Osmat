@@ -38,7 +38,6 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Local-only HTTP/1.1 + SSE v2.0.0 control server bound strictly to `127.0.0.1` (`port = 4391` or `0`).
@@ -108,7 +107,6 @@ class LoopbackControlServer(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val running = AtomicBoolean(false)
-    private val runCounter = AtomicLong(1L)
     private val runs: MutableMap<String, String> = Collections.synchronizedMap(
         object : LinkedHashMap<String, String>(64, 0.75f, false) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
@@ -159,7 +157,7 @@ class LoopbackControlServer(
     )
     private val sessionAndRunRoutes = LoopbackSessionAndRunRoutes(
         json = json, configStore = configStore, agentRunner = agentRunner,
-        runRegistry = runRegistry, runCounter = runCounter,
+        runRegistry = runRegistry,
         onRunWakeAcquire = onRunWakeAcquire, onRunWakeRelease = onRunWakeRelease,
         onInlineApprovalNeeded = onInlineApprovalNeeded,
     )
@@ -609,7 +607,7 @@ class LoopbackControlServer(
         val asyncBackground = payloadObj["async"].boolOrNull() == true ||
             payloadObj["async"].strOrNull() == "true"
 
-        val runId = "run-${runCounter.getAndIncrement()}"
+        val runId = LoopbackSessionAndRunRoutes.generateRunId()
         val startSeq = streamHub.publish(
             "run.started",
             buildJsonObject {

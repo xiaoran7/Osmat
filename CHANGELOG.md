@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 会话持久化加固：移除 `LoopbackControlServer`/`LoopbackSessionAndRunRoutes` 内存自增 `runCounter`，改用时间戳加随机 UUID 后缀生成默认 `runId`/`sessionId`；新增 `SecureConfigStore.createSessionIfAbsent` 并在 `POST /v1/sessions` 重复创建时返回 `409 SESSION_ALREADY_EXISTS` 保留既有记录；`OnDeviceAgentRunner.flushPersistedMessages` 改为落盘成功后再清理已提交批次，最终落盘失败时显式派发 `run_error`（`SESSION_PERSIST_FAILED`）并返回 `ok: false`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
