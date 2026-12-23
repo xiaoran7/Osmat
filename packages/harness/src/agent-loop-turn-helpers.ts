@@ -242,7 +242,7 @@ export function skipRemainingBatchToolCalls(params: {
 }
 
 export interface PostTurnGuardState {
-  receiptNudgeSent: boolean;
+  lastReceiptNudgeKey: string | null;
   activeRunTodosUpdated: boolean;
   todoContinuationNudgesUsed: number;
   lastIncompleteTodoCount: number;
@@ -270,12 +270,14 @@ export function evaluatePostTurnCompletionGuards(params: {
     const branchEntries = leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
     const receipt = verifyClaimReceipt(turnText, branchEntries);
     assistantEntry.receiptCheck = receipt;
-    if (!state.receiptNudgeSent && receipt.claimDetected && !receipt.passed && turn < maxTurns) {
-      state.receiptNudgeSent = true;
+    const receiptNudgeKey = receipt.lastEditEntryId ?? 'no-edit';
+    if (state.lastReceiptNudgeKey !== receiptNudgeKey && receipt.claimDetected && !receipt.passed && turn < maxTurns) {
+      state.lastReceiptNudgeKey = receiptNudgeKey;
       recordGuard('claim-receipt-verifier');
-      const nudge = workspaceFilesModified.length > 0
-        ? `[GUARD:claim-receipt-verifier] Files were modified (${workspaceFilesModified.join(', ')}), but no verification command or readback ran after the last edit. Run a quick verification check before concluding.`
-        : `[GUARD:claim-receipt-verifier] ${receipt.message} Run an actual verification command before claiming tests or checks passed.`;
+      const modifiedFilesNote = workspaceFilesModified.length > 0
+        ? ` Modified files: ${workspaceFilesModified.join(', ')}.`
+        : '';
+      const nudge = `[GUARD:claim-receipt-verifier] ${receipt.message}${modifiedFilesNote} Run a passing verification command before concluding.`;
       appendEntry({ kind: 'user', title: 'Claim-Receipt Verification Gate', content: nudge, toolStatus: 'blocked', receiptCheck: receipt });
       messages.push({ role: 'user', content: nudge });
       return true;

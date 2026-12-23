@@ -252,6 +252,64 @@ describe('@osmat/harness — Clean-room Hashline, Guards & Claim-Receipt', () =>
     expect(verified.verificationRanAfterLastEdit).toBe(true);
     expect(verified.lastEditEntryId).toBe('e2');
   });
+
+  it('pairs non-adjacent/interleaved shell receipts, rejects unpaired/running calls, and treats isError as exit 1', () => {
+    const editEntry: SessionTreeEntry = {
+      id: 'ed1', parentId: null, timestamp: '2026-12-23T00:00:00Z', harnessMode: 'omo-guarded',
+      kind: 'tool_result', toolName: 'edit_file', toolStatus: 'completed', diffStat: { additions: 1, deletions: 1 }
+    };
+
+    // 1. Interleaved failed verification paired by toolCallId (followed by a passing non-verify shell call)
+    const interleavedById = verifyClaimReceipt('修复完毕，测试通过！', [
+      editEntry,
+      { id: 'c1', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-test', toolName: 'exec_shell', toolInput: { command: 'npm test' } },
+      { id: 'c2', parentId: 'c1', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-status', toolName: 'exec_shell', toolInput: { command: 'git status' } },
+      { id: 'r1', parentId: 'c2', timestamp: '2026-12-23T00:00:03Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-test', toolName: 'exec_shell', toolStatus: 'failed', content: '1 spec failed' },
+      { id: 'r2', parentId: 'r1', timestamp: '2026-12-23T00:00:04Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-status', toolName: 'exec_shell', toolStatus: 'completed', content: 'clean' }
+    ]);
+    expect(interleavedById.passed).toBe(false);
+    expect(interleavedById.lastVerifyCommand).toBe('npm test');
+    expect(interleavedById.lastVerifyExitCode).toBe(1);
+
+    // 2. Non-adjacent failed verification without toolCallId paired by most recent compatible toolName
+    const interleavedNoId = verifyClaimReceipt('全部通过！', [
+      editEntry,
+      { id: 'c3', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolName: 'bash', toolInput: { command: 'npx vitest run' } },
+      { id: 'rd', parentId: 'c3', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolName: 'read_file', toolStatus: 'completed', content: 'file text' },
+      { id: 'r3', parentId: 'rd', timestamp: '2026-12-23T00:00:03Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolName: 'bash', toolStatus: 'failed', content: 'AssertionError' }
+    ]);
+    expect(interleavedNoId.passed).toBe(false);
+    expect(interleavedNoId.lastVerifyCommand).toBe('npx vitest run');
+    expect(interleavedNoId.lastVerifyExitCode).toBe(1);
+
+    // 3. Unpaired tool_call or running-only tool_result cannot prove verification passed
+    const unpaired = verifyClaimReceipt('验证通过！', [
+      editEntry,
+      { id: 'c4', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-unpaired', toolName: 'bash', toolInput: { command: 'npm test' }, toolStatus: 'completed' }
+    ]);
+    expect(unpaired.passed).toBe(false);
+    expect(unpaired.verificationRanAfterLastEdit).toBe(false);
+    expect(unpaired.lastVerifyCommand).toBeUndefined();
+
+    const runningOnly = verifyClaimReceipt('验证通过！', [
+      editEntry,
+      { id: 'c5', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-run', toolName: 'bash', toolInput: { command: 'npm test' } },
+      { id: 'r5', parentId: 'c5', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-run', toolName: 'bash', toolStatus: 'running', content: 'running...' }
+    ]);
+    expect(runningOnly.passed).toBe(false);
+    expect(runningOnly.verificationRanAfterLastEdit).toBe(false);
+    expect(runningOnly.lastVerifyCommand).toBeUndefined();
+
+    // 4. isError === true infers exit code 1 even without failed toolStatus or exitCode text
+    const isErrorOnly = verifyClaimReceipt('All tests pass.', [
+      editEntry,
+      { id: 'c6', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-err', toolName: 'exec_shell', toolInput: { command: 'npm run typecheck' } },
+      { id: 'r6', parentId: 'c6', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-err', toolName: 'exec_shell', toolStatus: 'completed', isError: true, content: 'TS2322 type mismatch' }
+    ]);
+    expect(isErrorOnly.passed).toBe(false);
+    expect(isErrorOnly.lastVerifyCommand).toBe('npm run typecheck');
+    expect(isErrorOnly.lastVerifyExitCode).toBe(1);
+  });
 });
 
 describe('@osmat/harness — Pi SystemDelta, Session Branch Projection & Frontier DAG', () => {
