@@ -286,6 +286,9 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
+        floatingSessionKey.trim().takeIf { it.isNotEmpty() }?.let {
+            OsmatNotificationHelper.cancelSessionNotifications(applicationContext, it)
+        }
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
         dictation.onResume()
         backPressedCallback?.isEnabled = true

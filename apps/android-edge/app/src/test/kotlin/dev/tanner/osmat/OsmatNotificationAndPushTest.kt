@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.SharedPreferences
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
 import dev.tanner.osmat.keepalive.ManualNotificationPermissionAction
+import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.OsmatProactivePermissionStep
 import dev.tanner.osmat.keepalive.evaluateOsmatAlertChannelReady
@@ -14,6 +15,7 @@ import dev.tanner.osmat.keepalive.StartupNotificationPromptAction
 import dev.tanner.osmat.keepalive.VivoPowerGuide
 import dev.tanner.osmat.keepalive.resolveManualNotificationPermissionAction
 import dev.tanner.osmat.keepalive.resolveStartupNotificationPromptAction
+import dev.tanner.osmat.keepalive.shouldCancelSessionNotification
 import dev.tanner.osmat.keepalive.shouldMarkPermanentlyDeniedAfterDenial
 import dev.tanner.osmat.privilege.TwinNotificationListener
 import dev.tanner.osmat.push.OsmatPushManager
@@ -592,6 +594,62 @@ class OsmatNotificationAndPushTest {
             "Persistent foreground keepalive notification must default to false (WeChat-style transient heads-up alerts).",
         )
         assertEquals("osmat_alerts_v3", OsmatNotificationHelper.ALERT_CHANNEL_ID)
+    }
+
+    @Test
+    fun `local alert request codes isolate sessions and foreground detection suppresses active session`() {
+        val base = OsmatNotificationHelper.LOCAL_ALERT_PI_BASE
+        assertEquals(base, OsmatNotificationHelper.localAlertRequestCode(null))
+        assertEquals(base, OsmatNotificationHelper.localAlertRequestCode("   "))
+
+        val codeLocalA = OsmatNotificationHelper.localAlertRequestCode("sess_alpha")
+        val codeLocalATrimmed = OsmatNotificationHelper.localAlertRequestCode("  sess_alpha  ")
+        val codeRemoteB = OsmatNotificationHelper.localAlertRequestCode("ah:pc-1::hub-99")
+        assertEquals(codeLocalA, codeLocalATrimmed)
+        assertTrue(codeLocalA > base)
+        assertTrue(codeRemoteB > base)
+        assertTrue(codeLocalA != codeRemoteB)
+
+        val prevVisible = OsmatNotificationHelper.isForegroundVisible
+        val prevSession = OsmatNotificationHelper.activeSessionKey
+        try {
+            OsmatNotificationHelper.isForegroundVisible = false
+            OsmatNotificationHelper.activeSessionKey = "sess_alpha"
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("sess_alpha"))
+
+            OsmatNotificationHelper.isForegroundVisible = true
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("sess_alpha"))
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("  sess_alpha  "))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-99"))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("   "))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground(null))
+        } finally {
+            OsmatNotificationHelper.isForegroundVisible = prevVisible
+            OsmatNotificationHelper.activeSessionKey = prevSession
+        }
+    }
+
+    @Test
+    fun `session shade cleanup matcher cancels only matching session and spares other sessions and keepalive`() {
+        val alertId = OsmatNotificationHelper.LOCAL_ALERT_NOTIF_ID_BASE + 7
+        assertTrue(shouldCancelSessionNotification(alertId, "sess_alpha", "sess_alpha"))
+        assertTrue(shouldCancelSessionNotification(alertId, "  ah:pc-1::hub-99  ", "ah:pc-1::hub-99"))
+
+        // Other sessions, untagged notifications, and blank targets must be spared
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_beta", "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, null, "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, "   ", "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_alpha", "   "))
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_alpha", null))
+
+        // Keepalive foreground service notification must never be canceled
+        assertFalse(
+            shouldCancelSessionNotification(
+                OsmatKeepAliveService.NOTIFICATION_ID,
+                "sess_alpha",
+                "sess_alpha",
+            ),
+        )
     }
 
     private class TestPrefsActivity(

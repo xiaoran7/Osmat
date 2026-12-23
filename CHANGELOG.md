@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 经 `OsmatAndroidBridge.postAlertNotification` 触发 Android 通知时丢弃 `meta.sessionId` 的问题：新增向后兼容的三参 `@JavascriptInterface` 重载与前端两参回退，使本地与 AgentHub 提醒按会话隔离 `PendingIntent`、命中当前前台会话改播提示音，并在通知 `extras` 写入 `osmat_session_id`；进入会话（`setFloatingSessionKey`）或恢复前台（`MainActivity.onResume`）时自动按会话清理活跃通知栏提醒（保护其他会话与常驻保活通知）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
