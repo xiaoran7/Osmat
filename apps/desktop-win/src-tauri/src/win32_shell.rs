@@ -21,12 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClientRect, IsIconic, IsZoomed, SetForegroundWindow, ShowWindow,
     HTCAPTION, HTCLIENT, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WM_DPICHANGED,
     LoadIconW, SendMessageW, ICON_BIG, IDI_APPLICATION, WM_SETICON,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
 };
 
 const OSMAT_SUBCLASS_ID: usize = 0x054D_4154;
-const PBT_APMRESUMESUSPEND: usize = 0x0007;
-const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const MAX_TOP_BAR_CSS_HEIGHT: f64 = 120.0;
 const MAX_INTERACTIVE_RECTS: usize = 64;
 const MAX_CSS_COORD: f64 = 16_384.0;
@@ -41,34 +39,6 @@ static CACHED_DPI: AtomicU32 = AtomicU32::new(96);
 static CACHED_ZOOM_MILLIS: AtomicU32 = AtomicU32::new(1000);
 static TOP_BAR_PX: AtomicI32 = AtomicI32::new(28);
 static THEME_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-type ResumeCallback = Box<dyn Fn() + Send + Sync>;
-
-fn system_resume_callback() -> &'static Mutex<Option<ResumeCallback>> {
-    static CB: OnceLock<Mutex<Option<ResumeCallback>>> = OnceLock::new();
-    CB.get_or_init(|| Mutex::new(None))
-}
-
-pub fn set_system_resume_callback<F>(cb: F)
-where
-    F: Fn() + Send + Sync + 'static,
-{
-    if let Ok(mut guard) = system_resume_callback().lock() {
-        *guard = Some(Box::new(cb));
-    }
-}
-
-fn dispatch_system_resume_callback() {
-    if let Ok(guard) = system_resume_callback().lock() {
-        if let Some(cb) = guard.as_ref() {
-            cb();
-        }
-    }
-}
-
-fn is_power_resume_wparam(wparam: usize) -> bool {
-    matches!(wparam, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
-}
 
 const fn win32_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -548,11 +518,6 @@ unsafe extern "system" fn osmat_subclass_proc(
                 }
                 return base;
             }
-            WM_POWERBROADCAST => {
-                if is_power_resume_wparam(wparam.0) && crate::power_wake::notify_system_resumed() {
-                    dispatch_system_resume_callback();
-                }
-            }
             WM_NCDESTROY => {
                 unsafe {
                     let _ = RemoveWindowSubclass(hwnd, Some(osmat_subclass_proc), uidsubclass);
@@ -712,13 +677,5 @@ mod tests {
 
         assert_eq!(sync_window_dpi(0), 96);
         assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 52);
-    }
-
-    #[test]
-    fn power_broadcast_filter_matches_only_resume_events() {
-        assert!(is_power_resume_wparam(PBT_APMRESUMESUSPEND));
-        assert!(is_power_resume_wparam(PBT_APMRESUMEAUTOMATIC));
-        assert!(!is_power_resume_wparam(0x0004)); // PBT_APMSUSPEND
-        assert!(!is_power_resume_wparam(0x000A)); // PBT_APMPOWERSTATUSCHANGE
     }
 }

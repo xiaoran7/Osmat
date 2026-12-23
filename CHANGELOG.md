@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Windows 宿主改用进程级 `PowerRegisterSuspendResumeNotification`（`DEVICE_NOTIFY_CALLBACK`）监听系统休眠恢复，替代依赖主窗口子类的 `WM_POWERBROADCAST`，确保托盘模式（零 WebView2 进程）与 `--headless-tray` 模式休眠唤醒后立即唤醒 `osmat-hub-watchdog`（退出时幂等注销句柄）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
