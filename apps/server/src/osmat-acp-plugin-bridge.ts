@@ -240,6 +240,45 @@ function formatToolContentForAcp(toolName, rawText) {
   return JSON.stringify({ redacted: true, name, summary, view });
 }
 
+function normalizeHistoryStatus(status, isError) {
+  if (isError === true) return 'failed';
+  const s = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  if (s === 'failed' || s === 'blocked' || s === 'error') return 'failed';
+  if (s === 'running' || s === 'in_progress' || s === 'pending') return 'running';
+  return 'completed';
+}
+
+function formatToolEntryContent(entry) {
+  const rawContent = typeof entry?.content === 'string' ? entry.content : '';
+  if (entry?.kind === 'tool_call' && !rawContent.trim() && entry?.toolInput !== undefined) {
+    const serialized = typeof entry.toolInput === 'string' ? entry.toolInput : JSON.stringify(entry.toolInput);
+    return formatToolContentForAcp(entry.toolName, serialized);
+  }
+  return formatToolContentForAcp(entry?.toolName, rawContent);
+}
+
+async function abortActiveRunsForSession(sid, rec) {
+  if (!sid) return;
+  try {
+    const r = await hubFetch('/v1/runs/active?sessionId=' + encodeURIComponent(sid), { method: 'GET' }, 2000);
+    if (!r.ok) return;
+    const data = await r.json().catch(() => null);
+    const list = Array.isArray(data?.runs) ? data.runs : (data?.active ? [data.active] : []);
+    const seen = new Set();
+    for (const item of list) {
+      const runId = typeof item?.runId === 'string' && item.runId.trim()
+        ? item.runId.trim()
+        : (typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : '');
+      if (!runId || seen.has(runId)) continue;
+      seen.add(runId);
+      if (rec?.abortedRunIds?.has(runId)) continue;
+      rec?.abortedRunIds?.add(runId);
+      if (rec && rec.runId === runId) rec.abortSent = true;
+      await hubFetch('/v1/runs/' + encodeURIComponent(runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+    }
+  } catch { /* ignore */ }
+}
+
 async function registerSessionWorkspace(cwd) {
   const r = await hubFetch('/v1/workspaces/register', {
     method: 'POST',
@@ -332,15 +371,38 @@ async function handleRequest(req) {
       for (const entry of entries) {
         if (!entry) continue;
         const role = entry.kind === 'message' ? entry.role : entry.kind;
-        if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
-          items.push({ role, kind: 'message', title: '', text: entry.content, status: 'completed' });
-        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+        if (role === 'assistant' && typeof entry.thinking === 'string' && entry.thinking) {
           items.push({
+            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id + '_th' } : {}),
+            role: 'assistant',
+            kind: 'thinking',
+            text: entry.thinking,
+            content: entry.thinking,
+            status: 'completed',
+          });
+        }
+        if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
+          items.push({
+            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
+            role,
+            kind: 'message',
+            text: entry.content,
+            content: entry.content,
+            status: 'completed',
+          });
+        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+          const text = formatToolEntryContent(entry);
+          const toolLabel = entry.toolName || 'tool';
+          items.push({
+            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
             role: 'tool',
-            kind: entry.kind,
-            title: entry.toolName || 'tool',
-            text: formatToolContentForAcp(entry.toolName, entry.content || ''),
-            status: entry.toolStatus || 'completed',
+            kind: 'tool',
+            label: toolLabel,
+            title: toolLabel,
+            toolName: entry.toolName,
+            text,
+            content: text,
+            status: normalizeHistoryStatus(entry.toolStatus, entry.isError),
           });
         }
       }
@@ -384,23 +446,37 @@ async function handleRequest(req) {
     if (rec) {
       rec.cancelled = true;
       if (rec.runId) {
-        if (!rec.abortSent) {
+        if (!rec.abortSent && !rec.abortedRunIds.has(rec.runId)) {
           rec.abortSent = true;
+          rec.abortedRunIds.add(rec.runId);
           await hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
         }
         rec.ac.abort();
-      } else if (!rec.headerAbortTimer) {
-        rec.headerAbortTimer = setTimeout(() => {
-          if (!rec.runId) rec.ac.abort();
-        }, 1500);
-        rec.headerAbortTimer.unref?.();
+      } else {
+        await abortActiveRunsForSession(sid, rec);
+        if (!rec.headerAbortTimer) {
+          rec.headerAbortTimer = setTimeout(() => {
+            if (!rec.runId) {
+              void abortActiveRunsForSession(sid, rec).finally(() => {
+                rec.ac.abort();
+              });
+            }
+          }, 1500);
+          rec.headerAbortTimer.unref?.();
+        }
       }
+    } else if (sid) {
+      await abortActiveRunsForSession(sid, null);
     }
     if (req.id !== undefined) sendRes(id, { cancelled: true, stopReason: 'cancelled', sessionId: addPrefix(sid) });
     return;
   }
   if (method === 'session/prompt') {
-    const sid = stripPrefix(params.sessionId || params.session_id || '');
+    const rawWireSid = typeof params.sessionId === 'string' && params.sessionId.trim()
+      ? params.sessionId.trim()
+      : (typeof params.session_id === 'string' && params.session_id.trim() ? params.session_id.trim() : '');
+    const sid = stripPrefix(rawWireSid);
+    const wireSid = rawWireSid || addPrefix(sid);
     const prompt = extractPromptText(params);
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
@@ -421,10 +497,10 @@ async function handleRequest(req) {
       return;
     }
     const ac = new AbortController();
-    const runState = { ac, runId: '', cancelled: false, abortSent: false, headerAbortTimer: null };
+    const runState = { ac, runId: '', cancelled: false, abortSent: false, abortedRunIds: new Set(), headerAbortTimer: null };
     activeRuns.set(sid, runState);
     const toolNamesByCallId = new Map();
-    const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: addPrefix(sid), update: { sessionUpdate, ...extra } } });
+    const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: wireSid, update: { sessionUpdate, ...extra } } });
     try {
       const r = await hubFetch('/v1/runs/stream', {
         method: 'POST',
@@ -445,8 +521,9 @@ async function handleRequest(req) {
       runState.runId = (r.headers.get('x-osmat-run-id') || '').trim();
       if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
       if (runState.cancelled || ac.signal.aborted || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
-        if (runState.runId && !runState.abortSent) {
+        if (runState.runId && !runState.abortSent && !runState.abortedRunIds.has(runState.runId)) {
           runState.abortSent = true;
+          runState.abortedRunIds.add(runState.runId);
           await hubFetch('/v1/runs/' + encodeURIComponent(runState.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
         }
         try { await r.body?.cancel(); } catch {}
@@ -459,57 +536,73 @@ async function handleRequest(req) {
       let buf = '';
       let evName = '';
       let abortedExternally = false;
+      const processSseLine = (rawLine) => {
+        const line = rawLine.trimEnd();
+        if (!line) { evName = ''; return; }
+        if (line.startsWith('event:')) { evName = line.slice(6).trim(); return; }
+        if (!line.startsWith('data:')) return;
+        let payload = null;
+        try { payload = JSON.parse(line.slice(5).trim()); } catch { return; }
+        const evType = evName || String(payload?.type || '');
+        if (evType === 'text_delta' || evType === 'delta') {
+          const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
+          if (text) pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
+        } else if (evType === 'thinking_delta' || evType === 'thinking') {
+          const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
+          if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
+        } else if (evType === 'tool_start' || evType === 'tool_end') {
+          const toolCallId = payload.toolCallId || payload.callId || payload.id || 'tool';
+          if (evType === 'tool_start') {
+            if (typeof payload.toolName === 'string' && payload.toolName.trim()) {
+              toolNamesByCallId.set(toolCallId, payload.toolName.trim());
+            }
+            pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
+          } else {
+            const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
+              ? payload.toolName.trim()
+              : (toolNamesByCallId.get(toolCallId) || '');
+            toolNamesByCallId.delete(toolCallId);
+            const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
+            const text = formatToolContentForAcp(resolvedToolName, rawText);
+            pushUpdate('tool_call_update', {
+              toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
+              content: [{ type: 'content', content: { type: 'text', text } }],
+            });
+          }
+        } else if (evType === 'run_error') {
+          if (payload?.aborted === true) {
+            abortedExternally = true;
+            runState.cancelled = true;
+            return;
+          }
+          const errMsg = (typeof payload?.message === 'string' && payload.message.trim())
+            ? payload.message.trim()
+            : (typeof payload?.error === 'string' && payload.error.trim())
+              ? payload.error.trim()
+              : 'Osmat run failed';
+          throw new Error(errMsg);
+        }
+      };
       for await (const chunk of r.body) {
         buf += decoder.decode(chunk, { stream: true });
         const lines = buf.split('\\n');
         buf = lines.pop() || '';
         for (const rawLine of lines) {
-          const line = rawLine.trimEnd();
-          if (!line) { evName = ''; continue; }
-          if (line.startsWith('event:')) { evName = line.slice(6).trim(); continue; }
-          if (!line.startsWith('data:')) continue;
-          let payload = null;
-          try { payload = JSON.parse(line.slice(5).trim()); } catch { continue; }
-          const evType = evName || String(payload?.type || '');
-          if (evType === 'text_delta' || evType === 'delta') {
-            const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-            if (text) pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
-          } else if (evType === 'thinking_delta' || evType === 'thinking') {
-            const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-            if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
-          } else if (evType === 'tool_start' || evType === 'tool_end') {
-            const toolCallId = payload.toolCallId || payload.callId || payload.id || 'tool';
-            if (evType === 'tool_start') {
-              if (typeof payload.toolName === 'string' && payload.toolName.trim()) {
-                toolNamesByCallId.set(toolCallId, payload.toolName.trim());
-              }
-              pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
-            } else {
-              const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
-                ? payload.toolName.trim()
-                : (toolNamesByCallId.get(toolCallId) || '');
-              toolNamesByCallId.delete(toolCallId);
-              const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
-              const text = formatToolContentForAcp(resolvedToolName, rawText);
-              pushUpdate('tool_call_update', {
-                toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
-                content: [{ type: 'content', content: { type: 'text', text } }],
-              });
-            }
-          } else if (evType === 'run_error') {
-            if (payload?.aborted === true) {
-              abortedExternally = true;
-              runState.cancelled = true;
-              break;
-            }
-            if (typeof payload?.message === 'string') {
-              throw new Error(payload.message);
-            }
-          }
+          processSseLine(rawLine);
+          if (abortedExternally) break;
         }
         if (abortedExternally) {
           try { await r.body.cancel(); } catch {}
           break;
+        }
+      }
+      if (!abortedExternally) {
+        buf += decoder.decode();
+        if (buf.trim()) {
+          for (const rawLine of buf.split('\\n')) {
+            processSseLine(rawLine);
+            if (abortedExternally) break;
+          }
         }
       }
       sendRes(id, { stopReason: (ac.signal.aborted || runState.cancelled || abortedExternally) ? 'cancelled' : 'end_turn', sessionId: addPrefix(sid) });

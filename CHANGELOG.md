@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
+
+- 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
+- 对齐 `agenthub/history` 与 `remote-core` 历史折叠协议：统一输出 `thinking` / `message` / `tool` 类型、保留 `label`、规范化 `status`（`completed` / `failed` / `running`）、同时填充 `text` 与 `content`，并为无 `content` 的 `tool_call` 条目序列化经隐私脱敏的 `toolInput`。
+- 修复 ACP CLI 排队提示的取消竞态（在 `rl.on('line')` 入队前同步捕获 `cancelGenerations`），并在插件桥接预响应头取消或 1500 ms 超时时查询 `GET /v1/runs/active?sessionId=` 并调用 `POST /v1/runs/:runId/abort` 终止孤儿运行。
+- 补齐插件桥接 EOF 尾部 SSE 行刷新与无 `message` 的非中止 `run_error` 错误透出；补齐 `OsmatAcpServer` 的 `_meta.model`/`_meta.effort` 覆盖、前置工作区/协作租约校验失败不污染历史、以及中段错误前同步部分历史，同时将纯辅助逻辑抽离至 `acp-session-helpers.ts` 保持单文件 `<= 800` 行。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
