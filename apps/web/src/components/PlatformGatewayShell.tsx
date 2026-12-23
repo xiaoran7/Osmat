@@ -24,6 +24,7 @@ import {
   type PlatformAccountView,
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
+import { disablePlatformWebPush } from '../lib/platformPush';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
@@ -34,6 +35,20 @@ import {
   syncDocumentLanguage,
   useDocumentMetadata,
 } from '../utils/useDocumentMetadata';
+
+export async function performPlatformSignOut(): Promise<void> {
+  await disablePlatformWebPush().catch(() => {});
+  await logoutPlatformAccount().catch(() => {});
+  clearPlatformTenantCaches();
+}
+
+export async function recheckPlatformAuthSession(): Promise<boolean> {
+  const acc = await fetchPlatformAccount();
+  if (acc) return false;
+  await disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
+  clearPlatformTenantCaches();
+  return true;
+}
 
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -643,8 +658,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   }, [enabled, isResetPasswordRoute, isVerifyEmailRoute, refreshAccount]);
 
   const signOut = useCallback(async () => {
-    await logoutPlatformAccount().catch(() => {});
-    clearPlatformTenantCaches();
+    await performPlatformSignOut();
     setLocaleState(readStoredLocale());
     setAuthNoticeKey('');
     setAccount(null);
@@ -653,10 +667,9 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const notifyAuthExpired = useCallback(() => {
     if (recheckingRef.current) return;
     recheckingRef.current = true;
-    void fetchPlatformAccount()
-      .then((acc) => {
-        if (!acc) {
-          clearPlatformTenantCaches();
+    void recheckPlatformAuthSession()
+      .then((expired) => {
+        if (expired) {
           setLocaleState(readStoredLocale());
           setAuthNoticeKey('expired');
           setAccount(null);
