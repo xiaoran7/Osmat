@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端共享草稿在活跃输入（CJK IME 组合、语音听写、非空选区）期间被拉取覆盖的问题，改为延后至输入结束后再对账；修复发送途中切会话卸载 `AgentHubComposerDock` 后 `sharedDraft.clear()` 漏写 `dirty: true` 导致已发提示复活，以及匿名/本机作用域清空草稿时遗留旧键（`ah:<runnerId>::<hubSessionId>`）的问题。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
