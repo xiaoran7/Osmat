@@ -14,6 +14,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
+import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
@@ -768,5 +769,28 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(stripHtml).toContain('Active in Codex Desktop');
     expect(stripHtml).not.toContain('Take over');
     expect(stripHtml).not.toContain('Release control');
+
+    // Idle desktop-occupied Codex session blocks all remote writes while keeping draft editable with Chinese feedback
+    const idleOccupied = resolveCodexControlView({
+      session: { ...syncedDesktop[0]!, executionState: 'idle', desktopActive: true, controlConnected: false },
+      runner: desktopRunner, sessions: syncedDesktop, controlPhase: 'readonly', browserOnline: true, fromCache: false,
+      isEn: false, waiting: false, isRemoteRunning: false, releasing: false, hasQueued: false,
+      hasPendingOptimisticPrompt: false, cmdBusy: false, controlPending: false, controlNotice: '', controlReleased: false,
+    });
+    expect(idleOccupied).toMatchObject({
+      desktopOccupied: true, canDeliverNow: false, canEnqueuePrompt: false, retryBlocked: true, canContinueStep: false, interventionsBlocked: true,
+    });
+    const composerHtml = renderToStaticMarkup(createElement(AgentHubComposer, {
+      session: { ...syncedDesktop[0]!, executionState: 'idle', desktopActive: true, controlConnected: false },
+      runnerLabel: 'demo-pc', isMobile: false, isEn: false, isRemoteRunning: false, cmdBusy: false, browserOnline: true,
+      desktopOccupied: idleOccupied.desktopOccupied, canDeliverNow: idleOccupied.canDeliverNow,
+      canEnqueuePrompt: idleOccupied.canEnqueuePrompt, writeBlockedReason: idleOccupied.writeBlockedReason,
+      promptDraft: '草稿保留测试', queuedPrompt: '', attachments: [], setAttachments: () => {},
+      onPromptDraftChange: () => {}, onSubmitPrompt: async () => {}, onInterrupt: () => {},
+      onFlushQueuedNow: () => {}, onEditQueued: () => {}, onCancelQueued: () => {},
+    }));
+    expect(composerHtml).toContain('草稿保留测试');
+    expect(composerHtml).toContain('Codex 桌面端');
+    expect(composerHtml).toMatch(/<button[^>]*class="remote-send-btn"[^>]*disabled=""/);
   });
 });

@@ -40,7 +40,10 @@ export interface AgentHubComposerDockProps {
   cmdBusy: boolean;
   controlPending: boolean;
   browserOnline: boolean;
+  desktopOccupied?: boolean;
   canDeliverNow: boolean;
+  canEnqueuePrompt?: boolean;
+  writeBlockedReason?: string;
   canSteer: boolean;
   runningSend?: OsmatChatUiPrefs['runningSend'];
   syncDrafts: boolean;
@@ -66,7 +69,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   cmdBusy,
   controlPending,
   browserOnline,
+  desktopOccupied = false,
   canDeliverNow,
+  canEnqueuePrompt = !controlPending && !desktopOccupied,
+  writeBlockedReason = '',
   canSteer,
   runningSend,
   syncDrafts,
@@ -109,7 +115,12 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
       const original = draftRef.current;
       const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
-      const defer = !goal && !canDeliverNow && (!canSteer || queue || payload.prompt.startsWith('/'));
+      const allowSteerNow = !goal && canSteer && !queue && !payload.prompt.startsWith('/');
+      if (desktopOccupied || (!goal && !canDeliverNow && !allowSteerNow && !canEnqueuePrompt)) {
+        if (writeBlockedReason) agentHub.pushToast?.(writeBlockedReason);
+        return;
+      }
+      const defer = !goal && !canDeliverNow && !allowSteerNow;
       const accepted = defer ? await agentHub.queue.enqueue(payload) : await onDispatchPayload(payload, !goal && canSteer);
       if (!accepted) return;
       if (defer) triggerTactileFeedback('confirm');
@@ -121,7 +132,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       }
       if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
-    [agentHub.queue, canDeliverNow, canSendGoalNow, canSteer, onDispatchPayload, sessionScopeKey, sharedDraft],
+    [agentHub, canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, desktopOccupied, onDispatchPayload, sessionScopeKey, sharedDraft, writeBlockedReason],
   );
 
   const handleInterrupt = useCallback(() => {
@@ -181,7 +192,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         cmdBusy={cmdBusy}
         controlPending={controlPending}
         browserOnline={browserOnline}
+        desktopOccupied={desktopOccupied}
         canDeliverNow={canDeliverNow}
+        canEnqueuePrompt={canEnqueuePrompt}
+        writeBlockedReason={writeBlockedReason}
         canSteer={canSteer}
         runningSend={runningSend}
         queueLength={queued.length}

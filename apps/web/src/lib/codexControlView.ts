@@ -29,8 +29,17 @@ export interface CodexControlViewInput {
   controlReleased: boolean;
 }
 
-export interface CodexControlView {
+export interface CodexWriterGate {
   desktopOccupied: boolean;
+  canDeliverNow: boolean;
+  canEnqueuePrompt: boolean;
+  retryBlocked: boolean;
+  canContinueStep: boolean;
+  interventionsBlocked: boolean;
+  writeBlockedReason: string;
+}
+
+export interface CodexControlView extends CodexWriterGate {
   slimStatusNote: string;
   canRelease: boolean;
   canTakeoverIdleCodex: boolean;
@@ -100,6 +109,16 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     controlReleased,
   } = input;
 
+  const effectiveReleasing = releasing || session.executionState === 'releasing_control';
+  const effectiveCmdBusy = cmdBusy || controlPending;
+  const resolvedHostGen = runner?.hostGeneration || session.hostGeneration || '';
+  const canSendToRunner = Boolean(
+    browserOnline &&
+      session.online &&
+      resolvedHostGen &&
+      !effectiveCmdBusy,
+  );
+
   const isControlled = session.controlConnected;
   const pid = session.providerSessionId?.trim().toLowerCase();
   const sameGeneration = !runner?.hostGeneration || !session.hostGeneration || runner.hostGeneration === session.hostGeneration;
@@ -117,8 +136,49 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     session.agent === 'codex' &&
     !isControlled &&
     session.online &&
-    !releasing &&
+    !effectiveReleasing &&
     (Boolean(session.desktopActive) || candidateDesktopActive);
+
+  const canDeliverNow =
+    !desktopOccupied &&
+    !hasQueued &&
+    canSendToRunner &&
+    !isRemoteRunning &&
+    !waiting &&
+    !effectiveReleasing &&
+    !hasPendingOptimisticPrompt;
+  const canEnqueuePrompt = !desktopOccupied && !effectiveReleasing && !controlPending;
+  const retryBlocked =
+    desktopOccupied ||
+    !canSendToRunner ||
+    isRemoteRunning ||
+    effectiveReleasing ||
+    waiting ||
+    hasPendingOptimisticPrompt;
+  const canContinueStep =
+    canDeliverNow &&
+    !desktopOccupied &&
+    session.online &&
+    !waiting &&
+    !hasQueued &&
+    !hasPendingOptimisticPrompt &&
+    !isRemoteRunning &&
+    !effectiveReleasing &&
+    !effectiveCmdBusy;
+  const interventionsBlocked = effectiveCmdBusy || effectiveReleasing || desktopOccupied;
+  const writeBlockedReason = desktopOccupied
+    ? (isEn
+      ? 'Active in Codex Desktop. Close or release it on desktop before sending.'
+      : 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送')
+    : effectiveReleasing
+      ? (isEn
+        ? 'Releasing session control. Wait until release finishes.'
+        : '正在释放控制权，请等待释放完成后再发送')
+      : controlPending
+        ? (isEn
+          ? 'Wait for session control to finish before sending.'
+          : '请等控制权切换完成后再发送')
+        : '';
 
   const idle = !waiting && !session.currentTurnId && !isRemoteRunning;
   const canRelease =
@@ -140,6 +200,7 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     launchingKey !== session.providerSessionId &&
     controlPhase !== 'interrupting' &&
     controlPhase !== 'releasing' &&
+    !effectiveReleasing &&
     !hasQueued &&
     !hasPendingOptimisticPrompt &&
     !cmdBusy &&
@@ -152,7 +213,7 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
       ? (isEn ? 'Workstation offline' : '工作站离线')
       : controlPhase === 'interrupting'
         ? (isEn ? 'Stopping…' : '中断中…')
-        : releasing
+        : effectiveReleasing
           ? (isEn ? 'Releasing…' : '正在释放…')
           : desktopOccupied
             ? (isEn ? 'Active in Codex Desktop' : 'Codex 桌面端运行中')
@@ -170,6 +231,12 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
 
   return {
     desktopOccupied,
+    canDeliverNow,
+    canEnqueuePrompt,
+    retryBlocked,
+    canContinueStep,
+    interventionsBlocked,
+    writeBlockedReason,
     slimStatusNote,
     canRelease,
     canTakeoverIdleCodex,

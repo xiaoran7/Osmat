@@ -88,7 +88,10 @@ export interface AgentHubComposerProps {
   cmdBusy: boolean;
   controlPending?: boolean;
   browserOnline: boolean;
+  desktopOccupied?: boolean;
   canDeliverNow?: boolean;
+  canEnqueuePrompt?: boolean;
+  writeBlockedReason?: string;
   canSteer?: boolean;
   runningSend?: RunningSendMode;
   queueLength?: number;
@@ -252,7 +255,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   cmdBusy,
   controlPending = false,
   browserOnline,
-  canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning,
+  desktopOccupied = false,
+  canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning && !desktopOccupied,
+  canEnqueuePrompt = !controlPending && !desktopOccupied,
+  writeBlockedReason = '',
   canSendGoalNow = false,
   contextUsage,
   canSteer = false,
@@ -325,6 +331,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const allowSteer = canSteer && !promptDraft.trimStart().startsWith('/');
   const queueDefault = runningSendIntent(runningSend) === 'queue';
   const willSendNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueDefault);
+  const writeBlocked = desktopOccupied || controlPending || (!willSendNow && !canEnqueuePrompt);
   const attachmentPreviews = useMemo(() => attachments.flatMap((attachment, index) => (
     isRasterImageAttachment(attachment)
       ? [{ index, media_type: attachment.media_type, data: attachment.data }]
@@ -454,8 +461,15 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   const submit = (alternate = false) => {
     if (voice.active || submitting.current) return;
-    if (controlPending) {
-      onToast?.(isEn ? 'Wait for session control to finish before sending.' : '请等控制权切换完成后再发送');
+    const queueIntent = runningSendIntent(runningSend, alternate) === 'queue';
+    const canDirectNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueIntent);
+    if (desktopOccupied || controlPending || (!canDirectNow && !canEnqueuePrompt)) {
+      onToast?.(
+        writeBlockedReason ||
+          (desktopOccupied
+            ? (isEn ? 'Active in Codex Desktop. Close or release it on desktop before sending.' : 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送')
+            : (isEn ? 'Wait for session control to finish before sending.' : '请等控制权切换完成后再发送')),
+      );
       return;
     }
     const text = promptDraft.trim();
@@ -473,7 +487,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       permissionMode,
       effort: effectiveEffort || undefined,
       attachments: attachments.length > 0 ? attachments : undefined,
-    }, runningSendIntent(runningSend, alternate) === 'queue').finally(() => { submitting.current = false; });
+    }, queueIntent).finally(() => { submitting.current = false; });
   };
 
   const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
@@ -640,11 +654,13 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             id={inputId}
             rows={1}
             placeholder={
-              isRemoteRunning
-                ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
-                : !browserOnline || !session.online
-                  ? copy.remoteOfflinePlaceholder
-                  : copy.composerPlaceholder
+              desktopOccupied && writeBlockedReason
+                ? writeBlockedReason
+                : isRemoteRunning
+                  ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
+                  : !browserOnline || !session.online
+                    ? copy.remoteOfflinePlaceholder
+                    : copy.composerPlaceholder
             }
             title={runnerLabel}
             value={promptDraft}
@@ -667,8 +683,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} canSend={canSend && !controlPending && !turnTransition}
-          sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
+        <ComposerToolbar voice={voice} canSend={canSend && !writeBlocked && !turnTransition}
+          sendLabel={writeBlocked && writeBlockedReason ? writeBlockedReason : willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
           onStop={canInterruptTurn ? onInterrupt : undefined}
           stopDisabled={turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting')}
           stopLabel={copy.stopBtn}>

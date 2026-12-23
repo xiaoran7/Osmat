@@ -1,6 +1,9 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AgentHubApprovalCard } from '../src/components/AgentHubApprovalCard';
+import { AgentHubComposer } from '../src/components/AgentHubComposer';
+import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
@@ -254,6 +257,12 @@ describe('Codex handoff', () => {
     });
     expect(occupiedView).toEqual({
       desktopOccupied: true,
+      canDeliverNow: false,
+      canEnqueuePrompt: false,
+      retryBlocked: true,
+      canContinueStep: false,
+      interventionsBlocked: true,
+      writeBlockedReason: 'Active in Codex Desktop. Close or release it on desktop before sending.',
       slimStatusNote: 'Active in Codex Desktop',
       canRelease: false,
       canTakeoverIdleCodex: false,
@@ -273,6 +282,12 @@ describe('Codex handoff', () => {
     });
     expect(takeoverView).toEqual({
       desktopOccupied: false,
+      canDeliverNow: true,
+      canEnqueuePrompt: true,
+      retryBlocked: false,
+      canContinueStep: true,
+      interventionsBlocked: false,
+      writeBlockedReason: '',
       slimStatusNote: '',
       canRelease: false,
       canTakeoverIdleCodex: true,
@@ -495,5 +510,215 @@ describe('Codex handoff', () => {
     expect(readSessionDraft(fromKey)).toBe('');
     expect(migrateAttachments).toHaveBeenCalledTimes(1);
     expect(migrateAttachments).toHaveBeenCalledWith(fromTarget, toTarget);
+  });
+
+  it('blocks all remote writes on idle desktop-occupied and releasing Codex sessions while preserving composer draft', () => {
+    const idleDesktopSession: RemoteSessionInfo = {
+      ...session,
+      executionState: 'idle',
+      controlConnected: false,
+      desktopActive: true,
+    };
+    const idleDesktopRunner: RemoteRunnerInfo = {
+      ...runner,
+      candidates: [{ ...candidate, executionState: 'idle', desktopActive: true }],
+    };
+    const gateZh = resolveCodexControlView({
+      session: idleDesktopSession,
+      runner: idleDesktopRunner,
+      sessions: [idleDesktopSession],
+      controlPhase: 'readonly',
+      browserOnline: true,
+      fromCache: false,
+      isEn: false,
+      waiting: false,
+      isRemoteRunning: false,
+      releasing: false,
+      hasQueued: false,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: false,
+      controlNotice: '',
+      controlReleased: false,
+    });
+    expect(gateZh).toMatchObject({
+      desktopOccupied: true,
+      canDeliverNow: false,
+      canEnqueuePrompt: false,
+      retryBlocked: true,
+      canContinueStep: false,
+      interventionsBlocked: true,
+    });
+    expect(gateZh.writeBlockedReason).toContain('Codex 桌面端');
+
+    const releasingGate = resolveCodexControlView({
+      session: { ...session, controlConnected: true, executionState: 'releasing_control' },
+      runner,
+      sessions: [{ ...session, controlConnected: true, executionState: 'releasing_control' }],
+      controlPhase: 'releasing',
+      browserOnline: true,
+      fromCache: false,
+      isEn: false,
+      waiting: false,
+      isRemoteRunning: false,
+      releasing: true,
+      hasQueued: false,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: true,
+      controlNotice: '',
+      controlReleased: false,
+    });
+    expect(releasingGate).toMatchObject({
+      desktopOccupied: false,
+      canDeliverNow: false,
+      canEnqueuePrompt: false,
+      retryBlocked: true,
+      canContinueStep: false,
+      interventionsBlocked: true,
+    });
+    expect(releasingGate.writeBlockedReason).toContain('释放控制权');
+
+    const composerHtml = renderToStaticMarkup(
+      createElement(AgentHubComposer, {
+        session: idleDesktopSession,
+        runnerLabel: 'demo-pc',
+        isMobile: false,
+        isEn: false,
+        isRemoteRunning: false,
+        cmdBusy: false,
+        controlPending: false,
+        browserOnline: true,
+        desktopOccupied: gateZh.desktopOccupied,
+        canDeliverNow: gateZh.canDeliverNow,
+        canEnqueuePrompt: gateZh.canEnqueuePrompt,
+        writeBlockedReason: gateZh.writeBlockedReason,
+        promptDraft: '保留未发送的草稿',
+        queuedPrompt: '',
+        attachments: [],
+        setAttachments: () => {},
+        onPromptDraftChange: () => {},
+        onSubmitPrompt: async () => {},
+        onInterrupt: () => {},
+        onFlushQueuedNow: () => {},
+        onEditQueued: () => {},
+        onCancelQueued: () => {},
+      }),
+    );
+    expect(composerHtml).toContain('保留未发送的草稿');
+    expect(composerHtml).not.toMatch(/<textarea[^>]*\sdisabled\b/);
+    expect(composerHtml).toMatch(/<button[^>]*class="remote-send-btn"[^>]*disabled=""/);
+    expect(composerHtml).toContain('Codex 桌面端');
+
+    const dockHtml = renderToStaticMarkup(
+      createElement(AgentHubComposerDock, {
+        agentHub: {
+          queue: { items: [], attachments: [], busy: false, enqueue: vi.fn(), remove: vi.fn(), steer: vi.fn(), setAttachments: vi.fn() },
+          activeItems: [],
+          startingTurn: false,
+          controlPhase: 'readonly',
+          pushToast: vi.fn(),
+        } as unknown as Parameters<typeof AgentHubComposerDock>[0]['agentHub'],
+        session: idleDesktopSession,
+        sessionScopeKey: 'ah:pc::hub',
+        runnerLabel: 'demo-pc',
+        modelOptions: [],
+        codexGoal: false,
+        canSendGoalNow: false,
+        isMobile: false,
+        isEn: false,
+        isRemoteRunning: false,
+        cmdBusy: false,
+        controlPending: false,
+        browserOnline: true,
+        desktopOccupied: gateZh.desktopOccupied,
+        canDeliverNow: gateZh.canDeliverNow,
+        canEnqueuePrompt: gateZh.canEnqueuePrompt,
+        writeBlockedReason: gateZh.writeBlockedReason,
+        canSteer: false,
+        syncDrafts: false,
+        onDispatchPayload: vi.fn(async () => true),
+      }),
+    );
+    expect(dockHtml).toContain('Codex 桌面端');
+    expect(dockHtml).toMatch(/<button[^>]*class="remote-send-btn"[^>]*disabled=""/);
+  });
+
+  it('disables AgentHubApprovalCard actions while control.pending, releasing, or desktopOccupied is true and re-enables once idle and controlled', () => {
+    const approval = {
+      approvalId: 'ap_1',
+      hubSessionId: 'hub',
+      toolName: 'Bash',
+      commandPreview: 'npm test',
+      canApprove: true,
+      canDecline: true,
+    };
+    const stubHub = {
+      cmdBusy: false,
+      browserOnline: true,
+      resolvingIds: new Set<string>(),
+      resolveApproval: vi.fn(async () => 'confirmed' as const),
+      sendSessionCommand: vi.fn(async () => true),
+      refreshSnapshot: vi.fn(async () => {}),
+      refreshActiveHistory: vi.fn(async () => {}),
+    } as unknown as Parameters<typeof AgentHubApprovalCard>[0]['agentHub'];
+
+    const baseInput = {
+      session,
+      runner,
+      sessions: [session],
+      controlPhase: 'readonly' as const,
+      browserOnline: true,
+      fromCache: false,
+      isEn: false,
+      waiting: true,
+      isRemoteRunning: false,
+      releasing: false,
+      hasQueued: false,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: false,
+      controlNotice: '',
+      controlReleased: false,
+    };
+
+    const pendingGate = resolveCodexControlView({ ...baseInput, controlPending: true });
+    const releasingGate = resolveCodexControlView({ ...baseInput, releasing: true });
+    const occupiedGate = resolveCodexControlView({
+      ...baseInput,
+      session: { ...session, desktopActive: true },
+      runner: { ...runner, candidates: [{ ...candidate, desktopActive: true }] },
+    });
+    const controlledIdleGate = resolveCodexControlView({
+      ...baseInput,
+      session: { ...session, controlConnected: true, desktopActive: false },
+      waiting: false,
+    });
+
+    for (const gate of [pendingGate, releasingGate, occupiedGate]) {
+      expect(gate.interventionsBlocked).toBe(true);
+      const blockedHtml = renderToStaticMarkup(
+        createElement(AgentHubApprovalCard, {
+          approval,
+          session,
+          agentHub: stubHub,
+          isEn: false,
+          busy: gate.interventionsBlocked,
+        }),
+      );
+      expect(blockedHtml.match(/<button[^>]*disabled=""/g)?.length).toBe(2);
+    }
+
+    expect(controlledIdleGate.interventionsBlocked).toBe(false);
+    const enabledHtml = renderToStaticMarkup(
+      createElement(AgentHubApprovalCard, {
+        approval,
+        session: { ...session, controlConnected: true },
+        agentHub: stubHub,
+        isEn: false,
+        busy: controlledIdleGate.interventionsBlocked,
+      }),
+    );
+    expect(enabledHtml).not.toMatch(/<button[^>]*disabled=""/);
   });
 });

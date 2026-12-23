@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Codex 单写入互斥门控：在 `codexControlView.ts` 集中计算 `desktopOccupied`、`canDeliverNow`、`canEnqueuePrompt`、`retryBlocked`、`canContinueStep`、`interventionsBlocked` 与中英文 `writeBlockedReason`，并贯通至 `AgentHubMainStage`、`AgentHubComposerDock`、`AgentHubComposer`、`AgentHubApprovalCard` 与 `AgentHubQuestionCard`；桌面端占用或释放控制权期间统一阻断直发、入队、重试、继续这一步与审批/提问提交，同时保持输入框可编辑并完整保留草稿与附件。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
