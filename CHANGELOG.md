@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Windows `win-driver` 拖拽执行（`drag_window_point`）补齐全路径 fail-closed 守卫：在 `MOUSEEVENTF_LEFTDOWN` 前预检全部中间路点，8 步拖拽循环内逐步复检窗口安全门禁/会话就绪状态与 `SetCursorPos` 错误，中途失败即中止并补发补偿 `MOUSEEVENTF_LEFTUP`（若释放受阻则透出错误），并校验最终 `SendInput(LEFTUP)` 派发计数；抽离纯逻辑至 `drag.rs` 并补齐单元测试。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

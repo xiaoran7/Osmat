@@ -3,6 +3,7 @@
 
 pub mod actuation;
 pub mod desktop_session;
+mod drag;
 pub mod floor_job;
 pub mod safety_gate;
 pub mod system_telemetry;
