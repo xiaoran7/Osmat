@@ -419,7 +419,6 @@ export async function dispatchRemoteCommand(
     command,
     hubSessionId,
     clientCmdId,
-    aborted: Boolean(signal?.aborted),
     deliveredQuestionId,
   });
 }

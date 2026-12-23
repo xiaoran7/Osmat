@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { dispatchRemoteCommand } from '../src/lib/agenthubRemoteClient';
 import { deriveAgentHubSessionStatus } from '../src/lib/agenthubSessionTree';
 import {
+  applyDispatchOutcomeToOptimisticPrompt,
   executeUnknownOutcomeRetry,
   reconcileUnknownCandidateConnect,
 } from '../src/lib/remoteCommandRetry';
@@ -115,6 +116,114 @@ describe('Remote connecting stall & workstation receipt convergence', () => {
       errorCode: 'unsupported_host_rpc_action',
       outcome: 'failed',
       clientCmdId: 'cmd-501',
+    });
+  });
+
+  it('distinguishes pre-send offline from post-POST mid-flight offline, abort, timeout, and receipt ID mismatch', async () => {
+    // Group A: Pre-send offline -> fetch never issued -> not_delivered
+    const navState = { onLine: false };
+    vi.stubGlobal('navigator', navState);
+    const preOfflineFetch = vi.fn(async () => Response.json({ receipt: { status: 'accepted' } }));
+    vi.stubGlobal('fetch', preOfflineFetch);
+    const preOfflineRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '发送前离线' }, 'cmd-pre-off');
+    expect(preOfflineFetch).not.toHaveBeenCalled();
+    expect(preOfflineRes).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'network_offline',
+      outcome: 'not_delivered',
+      clientCmdId: 'cmd-pre-off',
+    });
+
+    // Group B1: Post-POST mid-flight offline -> fetch already issued -> MUST be indeterminate (ok: false, keep clientCmdId)
+    navState.onLine = true;
+    const midOfflineFetch = vi.fn(async () => {
+      navState.onLine = false;
+      throw new TypeError('Failed to fetch');
+    });
+    vi.stubGlobal('fetch', midOfflineFetch);
+    const midOfflineRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '中途断网' }, 'cmd-mid-off');
+    expect(midOfflineFetch).toHaveBeenCalledTimes(1);
+    expect(midOfflineRes).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-mid-off',
+    });
+
+    // Group B2: Post-POST mid-flight abort -> fetch already issued -> MUST be indeterminate (ok: false, keep clientCmdId)
+    navState.onLine = true;
+    const controller = new AbortController();
+    const midAbortFetch = vi.fn(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+    vi.stubGlobal('fetch', midAbortFetch);
+    const midAbortRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '中途取消' }, 'cmd-mid-abort', controller.signal);
+    expect(midAbortFetch).toHaveBeenCalledTimes(1);
+    expect(midAbortRes).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-mid-abort',
+    });
+
+    // Group B3: Post-POST timeout -> fetch rejects with TimeoutError -> MUST be indeterminate (ok: false, keep clientCmdId)
+    const timeoutFetch = vi.fn(async () => {
+      throw new DOMException('The operation timed out', 'TimeoutError');
+    });
+    vi.stubGlobal('fetch', timeoutFetch);
+    const timeoutRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '请求超时' }, 'cmd-timeout');
+    expect(timeoutFetch).toHaveBeenCalledTimes(1);
+    expect(timeoutRes).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-timeout',
+    });
+
+    // Group B4: Receipt / payload client_cmd_id mismatch -> MUST be indeterminate (ok: false, never executed, keep original clientCmdId)
+    vi.stubGlobal('fetch', async () => Response.json({
+      receipt: { client_cmd_id: 'cmd-other-999', status: 'accepted', result: { turn: { id: 'turn-other' } } },
+    }));
+    const receiptMismatchRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '回执ID不匹配' }, 'cmd-orig-1');
+    expect(receiptMismatchRes).toMatchObject({
+      ok: false,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-orig-1',
+    });
+
+    vi.stubGlobal('fetch', async () => Response.json({ status: 'queued', client_cmd_id: 'cmd-other-202' }, { status: 202 }));
+    const queuedMismatchRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '队列ID不匹配' }, 'cmd-orig-2');
+    expect(queuedMismatchRes).toMatchObject({
+      ok: false,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-orig-2',
+    });
+
+    // Verify indeterminate outcomes preserve retryCommand + original clientCmdId for lookup-before-resend reconciliation
+    const retryCmd = { hostGeneration: 'gen-1', command: { action: 'send_prompt', text: '中途断网' } };
+    const sendingPrompt: OptimisticRemotePrompt = {
+      id: 'opt-mid-off',
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-1',
+      text: '中途断网',
+      clientCmdId: 'cmd-mid-off',
+      createdAt: 1000,
+      status: 'sending',
+      retryCommand: retryCmd,
+    };
+    const afterMidOffline = applyDispatchOutcomeToOptimisticPrompt([sendingPrompt], p => p.id === 'opt-mid-off', midOfflineRes, retryCmd);
+    expect(afterMidOffline[0]).toMatchObject({
+      status: 'failed',
+      clientCmdId: 'cmd-mid-off',
+      errorCode: 'command_outcome_unknown',
+      retryCommand: retryCmd,
     });
   });
 

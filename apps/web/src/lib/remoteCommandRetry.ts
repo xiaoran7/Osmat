@@ -20,6 +20,7 @@ import type { OptimisticRemotePrompt } from '../state/agentHubFsm';
 export type RemoteCommandDeliveryOutcome = 'executed' | 'not_delivered' | 'indeterminate' | 'failed';
 
 const PRE_DELIVERY_5XX_CODES = new Set(['runner_offline', 'agenthub_not_configured']);
+const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
 
 export function isBrowserOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -60,18 +61,21 @@ export function classifyRemoteCommandResult<TData extends {
   command: Record<string, unknown>;
   hubSessionId: string;
   clientCmdId: string;
-  aborted?: boolean;
   deliveredQuestionId: (status: unknown, result?: Record<string, unknown>) => string | undefined;
 }): RemoteCommandDispatchResult<TData> {
-  const { result, command, hubSessionId, clientCmdId, aborted, deliveredQuestionId } = params;
+  const { result, command, hubSessionId, clientCmdId, deliveredQuestionId } = params;
+  // Once POST has been issued, a null result (mid-flight offline, abort, timeout, or transport error)
+  // cannot prove non-delivery; it must be treated as indeterminate so callers reconcile by clientCmdId.
   if (!result) {
-    if (isBrowserOffline()) {
-      return { ok: false, status: 0, data: null, errorCode: 'network_offline', errorMessage: formatRemoteErrorCode('network_offline'), outcome: 'not_delivered', clientCmdId };
-    }
-    if (aborted) {
-      return { ok: false, status: 0, data: null, errorCode: 'request_aborted', errorMessage: formatRemoteErrorCode('request_aborted'), outcome: 'not_delivered', clientCmdId };
-    }
-    return { ok: false, status: 0, data: null, errorCode: 'command_outcome_unknown', errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。', outcome: 'indeterminate', clientCmdId };
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      errorCode: 'command_outcome_unknown',
+      errorMessage: UNKNOWN_OUTCOME_MESSAGE,
+      outcome: 'indeterminate',
+      clientCmdId,
+    };
   }
   if (!result.ok) {
     const lowerCode = (result.errorCode ?? '').trim().toLowerCase();
@@ -87,7 +91,7 @@ export function classifyRemoteCommandResult<TData extends {
         status: result.status,
         data: null,
         errorCode: 'command_outcome_unknown',
-        errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。',
+        errorMessage: UNKNOWN_OUTCOME_MESSAGE,
         outcome: 'indeterminate',
         clientCmdId,
       };
@@ -95,6 +99,17 @@ export function classifyRemoteCommandResult<TData extends {
     return { ...result, ok: false, outcome: result.status === 413 ? 'not_delivered' : 'failed', clientCmdId };
   }
   const receipt = result.data?.receipt;
+  if ((receipt?.client_cmd_id && receipt.client_cmd_id !== clientCmdId) ||
+      (result.data?.client_cmd_id && result.data.client_cmd_id !== clientCmdId)) {
+    return {
+      ...result,
+      ok: false,
+      errorCode: 'command_outcome_unknown',
+      errorMessage: UNKNOWN_OUTCOME_MESSAGE,
+      outcome: 'indeterminate',
+      clientCmdId,
+    };
+  }
   if (receipt?.status === 'indeterminate' || result.data?.indeterminate === true || result.data?.error === 'indeterminate') {
     return { ...result, ok: false, errorCode: 'indeterminate', errorMessage: formatRemoteErrorCode('indeterminate'), outcome: 'indeterminate', clientCmdId };
   }
@@ -105,8 +120,7 @@ export function classifyRemoteCommandResult<TData extends {
   }
   if (command.action === 'answer_question' &&
       (!command.question_id || deliveredQuestionId(receipt?.status, receipt?.result) !== command.question_id ||
-       (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||
-       (receipt?.client_cmd_id && receipt.client_cmd_id !== clientCmdId))) {
+       (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId))) {
     return { ...result, ok: false, errorCode: 'question_unconfirmed', errorMessage: '工作站尚未确认回复送达', outcome: 'failed', clientCmdId };
   }
   return { ...result, ok: true, outcome: 'executed', clientCmdId };
