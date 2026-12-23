@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 本机 Agent 运行注册表与 SSE 重放加固：为 `ProductRunRegistry` 的 `pushRunEvent`、`setPendingApproval` 与 `drainSteer` 及 `ProductStore`/`createDetachedRunEventSink`/`routes-product-runtime.ts` 补齐 `expectedCtrl` 控制器身份围栏，阻止被替代旧运行在清理期污染同名 `runId` 新运行；移除重放缓冲区内对 `tool_output_delta` 的原地 `seq` 改写并改为增量优先淘汰（保留 `run_start`/`tool_start`/`approval_needed` 等生命周期帧），修复断线按 `after`/`Last-Event-ID` 续传时的壳输出重复问题。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
