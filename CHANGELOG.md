@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `SessionPromptCache` 在 `gitDirtyCount` 或活跃护栏变更触发尾层重编译时意外解冻 `<frozen_declarative_memory>` 的问题：在 `CompiledSystemPrompt` 上持久化防篡改拷贝的 `frozenMemorySnapshot`，尾层软刷新与只读预览（`previewSessionPrompt` / `resolvePreviewPrompt`）复用会话代次记忆快照，仅在首轮或显式压缩/失效后重新采样，同时保持 `stable + context` 前缀稳定与 `PromptCachePort` 向后兼容。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
