@@ -65,8 +65,57 @@
 }
 .remote-sidebar-resizer:hover,
 .remote-sidebar-resizer:focus-visible,
-.remote-sidebar-resizer:active { background: var(--cds-clay); }
+.remote-sidebar-resizer:active,
+.remote-sidebar-resizer.is-controls-open { background: var(--cds-clay); }
+.context-sidebar-resizer.is-controls-open::after { background: var(--cds-clay); }
 .remote-sidebar-resizer:focus-visible { outline-offset: -2px; }
+
+.sidebar-resizer-popover {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 46;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--remote-line-strong, var(--remote-line));
+  background: var(--cds-surface-popover, var(--remote-surface));
+  color: var(--remote-ink);
+  box-shadow: var(--cds-shadow-popover, var(--cds-shadow-md));
+}
+.sidebar-resizer-popover.is-left { right: 10px; }
+.sidebar-resizer-popover.is-right { left: 10px; }
+
+.sidebar-resizer-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--remote-ink);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.sidebar-resizer-step-btn:hover:not(:disabled) {
+  background: var(--remote-hover);
+  border-color: var(--remote-line);
+}
+.sidebar-resizer-step-btn:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 1px;
+}
+.sidebar-resizer-step-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
 
 /* Sidebar Brand & Ghost Actions */
 .remote-sidebar-header { display: flex; align-items: center; justify-content: space-between; min-height: 38px; gap: 8px; padding: 0 2px; }
