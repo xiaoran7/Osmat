@@ -300,7 +300,7 @@ export async function handleOsmatProductRoute(
     const msgBody = typeof body.body === 'string' && body.body.trim()
       ? body.body.trim()
       : (isTest ? 'Firebase Cloud Messaging 推送通道已就绪（非驻留微信式提醒）。' : '');
-    const type = body.type === 'reply' || body.type === 'approval' || body.type === 'test' || body.type === 'alert'
+    const type = body.type === 'reply' || body.type === 'approval' || body.type === 'cancel_approval' || body.type === 'test' || body.type === 'alert'
       ? body.type
       : (isTest ? 'test' : 'alert');
     const outcome = await options.fcmPush.sendNotification({

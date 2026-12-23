@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 服务端 FCM 推送与 Android 解析契约对齐：非测试推送统一补充确定性 `event_id` 与 `turn_id`（源自 `runId`），审批推送同时下发规范 `approval_id` 与兼容 `approvalId`；新增绕过桌面活跃静默的 `cancel_approval` 推送，并在 `POST /v1/approvals/:id` 处理完成或审批等待被中止时自动派发，同时在 Android `AgentHubFcmPayloadHandler` 中补充 `approvalId`/`runId` 兼容回退。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
