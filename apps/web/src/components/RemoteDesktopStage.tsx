@@ -118,6 +118,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const surfaceControlRef = useRef<RemoteDesktopSurfaceHandle | null>(null);
   const activeHwndRef = useRef<number | null>(null);
   const qualityRef = useRef<RemoteQualityPreset>(quality);
@@ -666,6 +667,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           releaseCanvasBacking();
           onClose();
         }}
+        closeButtonRef={closeButtonRef}
       />
 
       <div className="rd-stage-body">
@@ -705,6 +707,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
               gestureMode={gestureMode}
               isEn={isEn}
               onSendInput={handleSendInput}
+              onReleaseFocus={() => closeButtonRef.current?.focus()}
             />
           </>
         )}
