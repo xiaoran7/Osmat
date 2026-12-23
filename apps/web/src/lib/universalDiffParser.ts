@@ -597,10 +597,9 @@ function extractDiffsFromTextBlob(raw: string | undefined, toolTitle = ''): Pars
   return [];
 }
 
-/**
- * Extracts all file diffs from any AgentHub or Osmat tool item across ALL supported agents.
- */
-export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffResult | null {
+const toolDiffCache = new WeakMap<DiffableToolItem, ExtractedToolDiffResult | null>();
+
+function computeAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffResult | null {
   const title = item.title || item.toolName || '';
 
   if (item.diffStat?.patch) {
@@ -641,6 +640,19 @@ export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffRe
   }
 
   return null;
+}
+
+/**
+ * Extracts all file diffs from any AgentHub or Osmat tool item across ALL supported agents.
+ * Results (including `null` for non-diff items) are cached per immutable `DiffableToolItem` reference.
+ */
+export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffResult | null {
+  if (toolDiffCache.has(item)) {
+    return toolDiffCache.get(item) ?? null;
+  }
+  const result = computeAllToolDiffs(item);
+  toolDiffCache.set(item, result);
+  return result;
 }
 
 /**

@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 工具 Diff 缓存与折叠 DOM 按需挂载优化
+
+- 为 `extractAllToolDiffs` 增加按不可变 `DiffableToolItem` 引用的 `WeakMap` 缓存，消除长工具轮次中 `ToolActivityPanel`、`ToolGroupCard` 与 `AgentHubToolCard` 的 `O(N^2)` 重复 diff 解析。
+- `ToolActivityPanel` 在默认「执行步骤」页签下保持「文件变更」计数与 `+N / -M` 徽标可见，同时延后挂载 `.ah-diff-file-list` 面板及折叠态 `<details class="ah-diff-file-item">` 内的 `UnifiedDiffViewer`。
+- 原生 `ToolGroupCard` 抽离记忆化 `NativeToolRow`，对齐 `AgentHubToolCard` 的 `open || hasOpened` 懒展开与收起过渡卸载模式，折叠态不再提前执行 `JSON.stringify` 或挂载 `.ah-tool-body`、`ToolCodeSection` 与 `UnifiedDiffViewer`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
