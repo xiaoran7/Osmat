@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 遥测取消穿透与强制采样隔离：为 `routes-agenthub-v3.ts` 非合并远端 GET 代理接入客户端断连 `AbortSignal` 与 `!res.writableEnded` 守卫（保留 `/v3/remote/sessions`、`/hello` 单飞去重与 `DELETE` 行为），分离 `DesktopSystemTelemetryService` 的 `forcedInFlight`/`inFlight` 并按单调序号防旧样本覆盖新缓存，为 `ContextHostTelemetryCard` 的 `probeRunner` 补齐卸载中止与 10s 超时。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

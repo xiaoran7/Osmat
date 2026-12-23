@@ -260,6 +260,7 @@ export function ContextHostTelemetryCard({
   useEffect(() => {
     if (!canQueryLocalHost) return;
     let alive = true;
+    const controller = new AbortController();
     const probeRunner = async () => {
       try {
         if (isTauriDesktopHost()) {
@@ -270,12 +271,14 @@ export function ContextHostTelemetryCard({
             return;
           }
         }
+        if (!alive || controller.signal.aborted) return;
         const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
-        const res = await fetch(url, withAndroidLoopbackAuth(url));
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+        const res = await fetch(url, withAndroidLoopbackAuth(url, { signal }));
         const data = (await res.json().catch(() => null)) as {
           runner?: { running?: boolean; deviceId?: string | null };
         } | null;
-        if (alive && res.ok && data?.runner) {
+        if (alive && !controller.signal.aborted && res.ok && data?.runner) {
           setLocalRunnerOnline(Boolean(data.runner.running));
           if (data.runner.deviceId?.trim()) setLocalRunnerId(data.runner.deviceId.trim());
         }
@@ -284,7 +287,10 @@ export function ContextHostTelemetryCard({
       }
     };
     void probeRunner();
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      controller.abort();
+    };
   }, [canQueryLocalHost]);
 
   const loadSnapshot = useCallback(
