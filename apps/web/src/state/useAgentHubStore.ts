@@ -13,8 +13,7 @@ import {
   applyTitlesToRunners, buildConnectingSessionPlaceholder, buildSessionTitleMap, computeAgentHubBackoffMs,
   includePendingLaunches, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
   finalAnswerTurn, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
-  shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeEvents, stabilizeRecordMap,
-  stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems, resolveEffectiveBindingStateAtMs,
+  stabilizeCommands, stabilizeEvents, stabilizeRecordMap, stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems,
   type AgentHubGlobalStore,
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
@@ -33,7 +32,7 @@ import {
   cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
 } from './agentHubPreload';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from './agentHubHistory';
+import { hasLoadedHistory, mergeStreamFrames, readRemoteHistory, reconcileHistoryRefresh } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
@@ -386,14 +385,13 @@ export function useAgentHubStore(params: {
       }, opts?.preferLocal, false, opts?.reconcileGap);
       if (request.signal.aborted || activeTargetRef.current !== target || !result) return;
       const { detail, commands: nextCommands, cursorMeta } = result;
-      const merged = mergeHistoryWithLiveEvents(result, cachedHit, activeEventsRef.current);
+      const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
+      const { bindingUpdate, nextEvents: merged } = reconcileHistoryRefresh({
+        result, cachedHit, liveEvents: activeEventsRef.current, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
+      });
+      if (bindingUpdate) applyBindings([bindingUpdate], detailRequestedAt);
       outcome = 'ready';
       if (!merged) return;
-      if (isBackground && !result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
-      const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
-      if (detail?.binding && resolveEffectiveBindingStateAtMs(current) <= detailRequestedAt) {
-        applyBindings([{ runnerId: target.runnerId, binding: detail.binding, provider: detail.provider }], detailRequestedAt);
-      }
 
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
       const nextEvents = stabilizeEvents(activeEventsRef.current, merged);

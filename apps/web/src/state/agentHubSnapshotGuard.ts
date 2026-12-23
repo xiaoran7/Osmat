@@ -11,6 +11,13 @@ export type HistoryItem = {
   role?: string;
   kind?: string;
   output?: string;
+  label?: string;
+  title?: string;
+  command?: string;
+  name?: string;
+  tool?: string;
+  toolName?: string;
+  status?: string;
 };
 
 export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined): HistoryItem[] | null {
@@ -35,6 +42,15 @@ export function hasTranscriptContent(events: readonly RemoteEventEnvelope[]): bo
   });
 }
 
+const TOOL_ITEM_TYPES = new Set([
+  'commandExecution', 'fileChange', 'fileChangeStart',
+  'toolCall', 'functionCall', 'mcpToolCall', 'customToolCall',
+]);
+
+export function isToolItemPayload(value: Record<string, unknown>): boolean {
+  return value.kind === 'tool' || (typeof value.type === 'string' && TOOL_ITEM_TYPES.has(value.type));
+}
+
 function hasMessageBody(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const item = value as Record<string, unknown>;
@@ -44,7 +60,7 @@ function hasMessageBody(value: unknown): boolean {
     const text = item.text || content;
     if (typeof text === 'string' && isCodexInterruptContext(text)) return false;
   }
-  return item.kind === 'tool' || Boolean(
+  return isToolItemPayload(item) || Boolean(
     (typeof item.text === 'string' && item.text.trim()) ||
     (typeof item.content === 'string' && item.content.trim()) ||
     (Array.isArray(item.content) && item.content.length),

@@ -7,8 +7,9 @@ import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
-  shouldRejectRegressiveBackgroundSnapshot, type AutoPreviewPlan, type HistoryItem,
+  resolveEffectiveBindingStateAtMs, shouldRejectRegressiveBackgroundSnapshot, type AutoPreviewPlan, type HistoryItem,
 } from './agentHubDiff';
+import { isToolItemPayload } from './agentHubSnapshotGuard';
 import { sameEventValue } from './agentHubEventCompare';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
@@ -153,27 +154,70 @@ function keepVisibleWindow(frame: RemoteEventEnvelope, items: HistoryItem[]) {
   return { ...frame, payload: { ...frame.payload, event: { ...event, raw } } };
 }
 
-// Legacy snapshots may omit message IDs. Match only within the same turn so identical
-// replies to different prompts remain distinct.
+function isCompletedMessageItem(item: Record<string, unknown> | undefined): boolean {
+  return Boolean(item && (item.type === 'agentMessage' || item.type === 'userMessage'));
+}
+
+function toolIdentityTokens(value: Record<string, unknown>, includeText = false): string[] {
+  const tokens: string[] = [];
+  const push = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) tokens.push(v.trim());
+  };
+  push(value.command);
+  if (value.input && typeof value.input === 'object') {
+    push((value.input as { command?: unknown }).command);
+  }
+  push(value.label);
+  push(value.title);
+  push(value.toolName);
+  push(value.name);
+  push(value.tool);
+  const server = typeof value.server === 'string' && value.server.trim() ? value.server.trim() : '';
+  const toolPart = [value.tool, value.name, value.toolName].find(
+    (part): part is string => typeof part === 'string' && part.trim().length > 0,
+  )?.trim();
+  if (server && toolPart) tokens.push(`${server} · ${toolPart}`);
+  if (includeText) push(value.text);
+  return tokens;
+}
+
+// Legacy snapshots may omit message/tool IDs. Match only within the same turn so identical
+// replies or tool invocations across different prompts remain distinct.
 function confirmedMessageIndex(events: RemoteEventEnvelope[], items: HistoryItem[]) {
   return events.findLastIndex(frame => {
     const event = toCoreRemoteEvent(frame).payload.event;
     if (event?.kind !== 'item/completed') return false;
     const params = event.raw?.params;
-    const item = params?.item as { id?: string; type?: string; text?: string } | undefined;
-    if (!params || !item || (item.type !== 'agentMessage' && item.type !== 'userMessage')) return false;
+    const item = params?.item as Record<string, unknown> | undefined;
+    if (!params || !item) return false;
     const turn = extractEventTurnId(params);
-    const role = item.type === 'agentMessage' ? 'assistant' : 'user';
-    return items.some(entry => (item.id && entry.id === item.id) ||
-      (turn && entry.turn_id === turn && entry.role === role && item.text && entry.text === item.text));
+    const itemId =
+      (typeof item.id === 'string' && item.id ? item.id : undefined)
+      ?? (typeof params.itemId === 'string' && params.itemId ? params.itemId : undefined)
+      ?? (typeof params.item_id === 'string' && params.item_id ? params.item_id : undefined);
+    if (isCompletedMessageItem(item)) {
+      const role = item.type === 'agentMessage' ? 'assistant' : 'user';
+      const text = typeof item.text === 'string' ? item.text : '';
+      return items.some(entry => (itemId && entry.id === itemId) ||
+        (turn && entry.turn_id === turn && entry.role === role && text && entry.text === text));
+    }
+    if (!isToolItemPayload(item)) return false;
+    const itemTokens = turn ? toolIdentityTokens(item) : [];
+    return items.some(entry => {
+      if (entry.kind !== 'tool') return false;
+      if (itemId && entry.id === itemId) return true;
+      if (!turn || entry.turn_id !== turn || !itemTokens.length) return false;
+      const entryTokens = toolIdentityTokens(entry as Record<string, unknown>, true);
+      return itemTokens.some(token => entryTokens.includes(token));
+    });
   });
 }
 
-function hasNonEmptyBody(entry: HistoryItem, expectTextOrOutput: boolean): boolean {
+function hasNonEmptyBody(entry: HistoryItem): boolean {
+  if (entry.kind === 'tool') return true;
   const hasText = typeof entry.text === 'string' && entry.text.trim().length > 0;
   const hasOutput = typeof entry.output === 'string' && entry.output.trim().length > 0;
-  if (hasText || hasOutput) return true;
-  return !expectTextOrOutput && entry.kind === 'tool';
+  return hasText || hasOutput;
 }
 
 function snapshotConfirmsStreamingTail(
@@ -196,13 +240,12 @@ function snapshotConfirmsStreamingTail(
     if (itemId) streamItemIds.add(itemId);
     if (typeof params.delta === 'string') streamDeltaText += params.delta;
   }
-  const hasDelta = streamDeltaText.trim().length > 0;
 
   if (streamItemIds.size > 0) {
     for (const entry of after) {
       if (!entry.id || !streamItemIds.has(entry.id)) continue;
       const prior = before?.find(item => item.id === entry.id);
-      if (!prior && hasNonEmptyBody(entry, hasDelta)) return true;
+      if (!prior && hasNonEmptyBody(entry)) return true;
       if (prior && !sameEventValue(entry, prior)) return true;
     }
   }
@@ -222,7 +265,7 @@ function snapshotConfirmsStreamingTail(
         const beforeTurnTools = before?.filter(item => item.turn_id === turnId && item.kind === 'tool') ?? [];
         const lastAfterTool = afterTurnTools.at(-1)!;
         const lastBeforeTool = beforeTurnTools.at(-1);
-        if (afterTurnTools.length > beforeTurnTools.length && hasNonEmptyBody(lastAfterTool, hasDelta)) return true;
+        if (afterTurnTools.length > beforeTurnTools.length && hasNonEmptyBody(lastAfterTool)) return true;
         if (lastBeforeTool && !sameEventValue(lastAfterTool, lastBeforeTool)) return true;
       }
     }
@@ -238,7 +281,7 @@ function snapshotConfirmsStreamingTail(
     if (before) {
       const beforeIds = new Set(before.map(item => item.id).filter((id): id is string => Boolean(id)));
       const lastAfterMsg = after.findLast(item =>
-        (item.role === 'assistant' && item.text?.trim()) || (item.kind === 'tool' && hasNonEmptyBody(item, hasDelta)),
+        (item.role === 'assistant' && item.text?.trim()) || (item.kind === 'tool' && hasNonEmptyBody(item)),
       );
       if (lastAfterMsg?.id && !beforeIds.has(lastAfterMsg.id)) return true;
     }
@@ -260,6 +303,10 @@ function snapshotConfirmsStreamingTail(
   return Boolean(lastAfter && (!lastBefore || !sameEventValue(lastAfter, lastBefore)));
 }
 
+function historyEntryKey(item: HistoryItem): string {
+  return item.id || `${item.kind ?? ''}:${item.role ?? ''}:${item.label ?? item.title ?? item.command ?? ''}:${item.text ?? ''}`;
+}
+
 function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEventEnvelope) {
   const after = extractSnapshotItemsArray(snapshot);
   if (!after) return false;
@@ -277,9 +324,15 @@ function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEve
   const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
   if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
   if (!lastTurn) {
-    const beforeKeys = new Set(before.map(item => item.id || `${item.role ?? ''}:${item.text ?? ''}`));
-    const hasNewMessage = after.some(item => item.kind !== 'tool' && !beforeKeys.has(item.id || `${item.role ?? ''}:${item.text ?? ''}`));
-    if (!hasNewMessage) return true;
+    const hasCompletedMessage = missing.some(frame => {
+      const event = toCoreRemoteEvent(frame).payload.event;
+      return event?.kind === 'item/completed' && isCompletedMessageItem(event.raw?.params?.item as Record<string, unknown> | undefined);
+    });
+    const beforeKeys = new Set(before.map(historyEntryKey));
+    const hasNewEntry = after.some(item =>
+      (!hasCompletedMessage || item.kind !== 'tool') && !beforeKeys.has(historyEntryKey(item)),
+    );
+    if (!hasNewEntry) return true;
   }
   return false;
 }
@@ -338,4 +391,26 @@ export function mergeHistoryWithLiveEvents(
   const merged = mergeTranscriptEvents(history, live, cursorMeta.cursor);
   const last = merged.at(-1);
   return last && missingStreamContent(live, last) ? null : merged;
+}
+
+export function reconcileHistoryRefresh(params: {
+  result: NonNullable<Awaited<ReturnType<typeof readRemoteHistory>>>;
+  cachedHit: CachedRemoteSessionEntry | null;
+  liveEvents: RemoteEventEnvelope[];
+  isBackground: boolean;
+  currentSession: RemoteSessionInfo | undefined;
+  detailRequestedAt: number;
+  runnerId: string;
+}) {
+  const { result, cachedHit, liveEvents, isBackground, currentSession, detailRequestedAt, runnerId } = params;
+  const bindingUpdate =
+    result.detail?.binding && resolveEffectiveBindingStateAtMs(currentSession) <= detailRequestedAt
+      ? { runnerId, binding: result.detail.binding, provider: result.detail.provider }
+      : null;
+  const merged = mergeHistoryWithLiveEvents(result, cachedHit, liveEvents);
+  const nextEvents =
+    merged && !(isBackground && !result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(liveEvents, merged, result.direct || cachedHit?.direct))
+      ? merged
+      : null;
+  return { bindingUpdate, nextEvents };
 }
