@@ -599,7 +599,7 @@ class LoopbackControlServer(
 
         val canReuseStoredKey = explicitBaseUrl == null ||
             HttpOriginGuard.isSameOrigin(explicitBaseUrl, storedCfg.apiBaseUrl)
-        val wireName = payloadObj["wireProtocol"].strOrNull() ?: storedCfg.wireProtocol
+        val wireName = payloadObj["wireProtocol"].strOrNull()?.takeIf { it.isNotBlank() } ?: storedCfg.wireProtocol.takeIf { canReuseStoredKey }
         val bearer = headers.entries.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
             ?.value?.removePrefix("Bearer ")?.trim()
             ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
@@ -627,7 +627,7 @@ class LoopbackControlServer(
                         apiKey = bearer,
                         modelId = modelId,
                         prompt = prompt,
-                        protocol = PhoneDirectWireClient.WireProtocol.fromWireName(wireName),
+                        protocol = PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol(wireName, magpieUrl, modelId),
                     ),
                 ) { delta ->
                     streamHub.publish(

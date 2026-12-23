@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 线协议按模型推断与切源重置
+
+- Android 独立运行协议解析加固：`SecureConfigStore.saveGatewayConfig` 在 `apiBaseUrl` 切换源且未显式传入 `wireProtocol` 时重置 `KEY_WIRE_PROTOCOL` 为默认值；`PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol` 扩展可选 `modelId` 参数，在保留显式协议覆盖、`/openai` 兼容后缀及直连域名规则的前提下按模型家族（Claude/Anthropic → `MESSAGES`、Gemini/Google → `GEMINI`、GPT-5/o1/o3/o4/codex → `RESPONSES`）选择原生线协议；`OnDeviceAgentRunner.runStreaming` 与 `LoopbackControlServer` `/v1/runs` 统一按 `canReuseStoredKey` 隔离跨源存储协议并传入 `modelId` 解析。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

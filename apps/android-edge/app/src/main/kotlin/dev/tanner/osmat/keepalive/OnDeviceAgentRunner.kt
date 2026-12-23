@@ -108,8 +108,9 @@ class OnDeviceAgentRunner(
         } ?: if (canReuseStoredKey) storedCfg.apiKey else ""
         val resolvedModel = params.modelId?.trim()?.takeIf { it.isNotEmpty() } ?: storedCfg.defaultModel
         val resolvedProtocol = PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol(
-            params.wireProtocol?.takeIf { it.isNotBlank() } ?: storedCfg.wireProtocol,
+            params.wireProtocol?.takeIf { it.isNotBlank() } ?: if (canReuseStoredKey) storedCfg.wireProtocol else null,
             resolvedBaseUrl,
+            resolvedModel,
         )
         val boundedTurns = params.maxTurns.coerceIn(1, MAX_ALLOWED_TURNS)
         val resolvedMode = when (params.harnessMode.trim().lowercase()) {
