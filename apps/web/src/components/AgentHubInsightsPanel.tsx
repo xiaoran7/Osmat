@@ -14,7 +14,9 @@ import {
   getCachedRunnerCapabilitiesMeta,
   getCachedRunnerUsageMeta,
   getCachedUsageSummaryMeta,
+  INSIGHTS_FRESH_TTL_MS,
 } from '../lib/agenthubInsightsCache';
+import { collectDuplicateRunnerNames, formatRunnerDisplayLabel } from '../lib/agenthubRunnerLabels';
 import {
   formatCacheHitRate,
   formatCompactTokens,
@@ -132,11 +134,13 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     // Hydrate immediately from SWR cache (AgentHub v2.8.37 zero-wait switching)
     let hadCached = false;
     let cachedFresh = false;
+    let cachedFetchedAt: number | null = null;
     const markCached = (fetchedAt: number, fresh: boolean) => {
       setLastFetchedAt(fetchedAt);
       setIsStale(!fresh);
       hadCached = true;
       cachedFresh = fresh;
+      cachedFetchedAt = fetchedAt;
     };
     if (subTab === 'usage') {
       if (scopeRunnerId === 'all') {
@@ -179,7 +183,10 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
 
     const handleFailure = (fallback: string, res: { errorMessage?: string; errorCode?: string }) => {
       setErrorMsg(res.errorMessage ?? res.errorCode ?? fallback);
-      if (hadCached) setIsStale(!cachedFresh);
+      if (hadCached) {
+        const expired = cachedFetchedAt !== null && Date.now() - cachedFetchedAt > INSIGHTS_FRESH_TTL_MS;
+        setIsStale(!cachedFresh || expired);
+      }
     };
     const markLoaded = (res: { fetchedAt?: number; fresh?: boolean }) => {
       setLastFetchedAt(res.fetchedAt ?? Date.now());
@@ -223,6 +230,10 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
         setPlugins(flattenRemotePlugins(res.data));
         markLoaded(res);
       }
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : '拉取洞察数据失败，请稍后重试';
+      handleFailure('拉取洞察数据失败', { errorMessage: message });
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -231,6 +242,39 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (lastFetchedAt === null || isStale) return;
+    const checkStale = () => {
+      if (Date.now() - lastFetchedAt > INSIGHTS_FRESH_TTL_MS) {
+        setIsStale(true);
+      }
+    };
+    const remainingMs = lastFetchedAt + INSIGHTS_FRESH_TTL_MS - Date.now();
+    if (remainingMs < 0) {
+      setIsStale(true);
+      return;
+    }
+    const timer = setTimeout(checkStale, remainingMs + 1);
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') checkStale();
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', checkStale);
+    }
+    return () => {
+      clearTimeout(timer);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', checkStale);
+      }
+    };
+  }, [lastFetchedAt, isStale]);
 
   useEffect(() => () => { loadSeqRef.current += 1; }, []);
 
@@ -245,6 +289,9 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       } else {
         onToast(res.errorMessage ?? '切换插件状态失败');
       }
+    } catch (err) {
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : '切换插件状态失败';
+      onToast(message);
     } finally {
       setPluginBusyId(null);
     }
@@ -261,6 +308,9 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       } else {
         onToast(res.errorMessage ?? '同步插件失败');
       }
+    } catch (err) {
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : '同步插件失败';
+      onToast(message);
     } finally {
       setPluginBusyId(null);
     }
@@ -296,11 +346,22 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     () => (usageDigest ? resolveInsightsOutputSpeed(usageDigest) : null),
     [usageDigest],
   );
+  const duplicateRunnerNames = useMemo(
+    () => collectDuplicateRunnerNames(runners.map((r) => (r.deviceName ?? '').trim() || r.id)),
+    [runners],
+  );
+  const duplicateSummaryRunnerNames = useMemo(() => {
+    const merged = new Set(duplicateRunnerNames);
+    for (const norm of collectDuplicateRunnerNames(summaryRunners.map((r) => (r.device_name ?? '').trim() || r.runner))) {
+      merged.add(norm);
+    }
+    return merged;
+  }, [duplicateRunnerNames, summaryRunners]);
   const capFallbackLabel = useMemo(() => {
     if (subTab !== 'capabilities' || scopeRunnerId !== 'all' || !selectedCapRunner) return null;
     const matched = runners.find((r) => r.id === selectedCapRunner);
-    return matched ? (matched.deviceName || matched.id) : selectedCapRunner;
-  }, [subTab, scopeRunnerId, selectedCapRunner, runners]);
+    return matched ? formatRunnerDisplayLabel(matched.deviceName, matched.id, duplicateRunnerNames) : selectedCapRunner;
+  }, [subTab, scopeRunnerId, selectedCapRunner, runners, duplicateRunnerNames]);
   const fetchedAtText = useMemo(() => formatInsightsFetchedAt(lastFetchedAt), [lastFetchedAt]);
   const showStaleBadge = lastFetchedAt !== null && isStale;
   const hasActiveData =
@@ -334,7 +395,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
               <option value="all">全部工作站聚合</option>
               {runners.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {(r.deviceName || r.id) + (r.online ? ' (在线)' : ' (离线)')}
+                  {formatRunnerDisplayLabel(r.deviceName, r.id, duplicateRunnerNames) + (r.online ? ' (在线)' : ' (离线)')}
                 </option>
               ))}
             </select>
@@ -574,7 +635,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                   <div key={r.runner} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5 }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <span className={`remote-status-dot ${r.online ? 'online' : ''}`} />
-                      <span>{r.device_name || r.runner}</span>
+                      <span>{formatRunnerDisplayLabel(r.device_name, r.runner, duplicateSummaryRunnerNames)}</span>
                     </span>
                     <span className="muted-text tabular mono">
                       {r.usage ? `${formatCompactTokens(r.usage.tokens)} · ${formatUsd(r.usage.cost)}` : r.stale_reason || '无缓存'}

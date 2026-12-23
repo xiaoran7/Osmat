@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端洞察面板稳健性与标签区分：抽离 `agenthubRemoteFetch.ts` 将网络错误与 30s 超时归一为结构化结果（保留调用方 `AbortSignal` 取消语义与 `dispatchRemoteCommand` `command_outcome_unknown` 映射）；为 `AgentHubInsightsPanel` 补齐 `loadData` 与插件操作 `catch` 保护、60s 实时过期计时与 `visibilitychange`/`online` 重检，并抽离 `agenthubRunnerLabels.ts` 在范围选择器、默认能力目标与各工作站贡献行中为重名工作站追加 6 位短 ID 后缀。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

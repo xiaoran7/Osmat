@@ -30,8 +30,8 @@ import {
 import {
   resolveHubApiUrl,
   resolveLoopbackStreamAuthHeaders,
-  withAndroidLoopbackAuth,
 } from '../state/productApiClient';
+import { fetchRemoteJson } from './agenthubRemoteFetch';
 import {
   formatRemoteErrorCode,
   parseRunnerHelloData,
@@ -90,27 +90,6 @@ export function makeClientCmdId(): string {
     return crypto.randomUUID();
   }
   return `osmat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-async function fetchRemoteJson<T>(
-  path: string,
-  init: RequestInit = {},
-): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string; errorPayload?: Record<string, unknown> }> {
-  const url = resolveHubApiUrl(path);
-  const reqInit: RequestInit = { credentials: init.credentials ?? 'same-origin', ...(init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) }) };
-  const res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
-  if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
-  if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
-    return { ok: false, status: res.status, data: null, errorCode: `HTTP_${res.status}`, errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})` };
-  }
-  const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!raw) return { ok: false, status: res.status, data: null, errorCode: 'INVALID_JSON', errorMessage: '解析网关响应失败' };
-  if (!res.ok) {
-    const code = String(raw.error ?? raw.code ?? `HTTP_${res.status}`);
-    const fallback = typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim() : code;
-    return { ok: false, status: res.status, data: null, errorCode: code, errorMessage: formatRemoteErrorCode(code, fallback), errorPayload: raw };
-  }
-  return { ok: true, status: res.status, data: raw as unknown as T };
 }
 
 export async function requestRemoteV3Json<T>(
