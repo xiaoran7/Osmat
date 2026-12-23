@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `resumeCandidate` 乐观打开候选会话时提前自增 `navigationEpochRef` 与未同步 `sessionsRef.current` 导致 `connect` 完成后跳过权威 `hub_session_id` 重绑、`refreshActiveHistory` 刷新及失败回滚的问题，并补充回归测试（`apps/web/test/candidate-resume-epoch.test.ts`）。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

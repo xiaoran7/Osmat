@@ -105,6 +105,44 @@ export function upsertCandidateSession(
   return [session, ...cleaned];
 }
 
+export function buildCandidateConnectCommand(
+  runner: RemoteRunnerInfo,
+  cand: RemoteDiscoveryCandidate,
+  planCommand?: Record<string, unknown>,
+): Record<string, unknown> {
+  return planCommand ?? {
+    action: 'connect',
+    mode: 'preview',
+    workspace_path: resolveWireWorkspaceId(cand.workspacePath, runner),
+    provider_session_id: cand.providerSessionId,
+    sandbox: 'read-only',
+    approval_policy: 'untrusted',
+  };
+}
+
+export function resolveConnectedCandidateSession(
+  runner: RemoteRunnerInfo,
+  cand: RemoteDiscoveryCandidate,
+  initialSession: RemoteSessionInfo,
+  resData: Awaited<ReturnType<typeof dispatchRemoteCommand>>['data'],
+): { authoritativeHubId: string; resolvedSession: RemoteSessionInfo } {
+  const receiptBinding = resData?.receipt?.result?.binding;
+  const authoritativeHubId =
+    (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
+    (typeof resData?.hub_session_id === 'string' && resData.hub_session_id) ||
+    initialSession.hubSessionId;
+  return {
+    authoritativeHubId,
+    resolvedSession: {
+      ...initialSession,
+      hubSessionId: authoritativeHubId,
+      workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
+      executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
+      controlConnected: Boolean(receiptBinding?.control_connected),
+    },
+  };
+}
+
 export function applyAcceptedTurnStartToSessions(
   sessions: RemoteSessionInfo[],
   runnerId: string,

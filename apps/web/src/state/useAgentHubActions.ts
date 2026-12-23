@@ -20,12 +20,14 @@ import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
+  buildCandidateConnectCommand,
   buildLaunchWorkspaceCommands,
   buildSendPromptCommand,
   canApplyTurnStart,
   createOptimisticCandidateSession,
   executeUnknownOutcomeRetry,
   isUnknownOutcomeError,
+  resolveConnectedCandidateSession,
   retainUnreconciled,
   upsertCandidateSession,
 } from '../lib/remoteCommandRetry';
@@ -306,16 +308,25 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `resume:${runner.id}:${cand.providerSessionId}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return null;
       const connEpoch = activeConnectionEpochRef.current;
-      const navEpoch = ++navigationEpochRef.current;
       const targetHubId = plan.hubSessionId;
       const candPidLower = cand.providerSessionId.trim().toLowerCase();
+      const updateSessions = (fn: (prev: RemoteSessionInfo[]) => RemoteSessionInfo[]) => {
+        sessionsRef.current = fn(sessionsRef.current);
+        setSessions((prev) => {
+          const next = fn(prev);
+          sessionsRef.current = next;
+          return next;
+        });
+      };
       setLaunchingKey(cand.providerSessionId);
 
       // Immediately switch main stage into loading state (zero sidebar "正在打开…" delay)
       const initialOptimisticSession = createOptimisticCandidateSession(runner, cand, targetHubId);
-      setSessions((prev) => upsertCandidateSession(prev, initialOptimisticSession, targetHubId, candPidLower));
+      updateSessions((prev) => upsertCandidateSession(prev, initialOptimisticSession, targetHubId, candPidLower));
+      const prevEpoch = navigationEpochRef.current;
       setActiveTarget({ runnerId: runner.id, hubSessionId: targetHubId });
       opts?.onOptimisticOpen?.(runner.id, targetHubId);
+      const navEpoch = navigationEpochRef.current === prevEpoch ? ++navigationEpochRef.current : navigationEpochRef.current;
 
       let succeeded = false;
       try {
@@ -323,32 +334,19 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           runner.id,
           targetHubId,
           runner.hostGeneration,
-          plan.command ?? {
-            action: 'connect',
-            mode: 'preview',
-            workspace_path: resolveWireWorkspaceId(cand.workspacePath, runner),
-            provider_session_id: cand.providerSessionId,
-            sandbox: 'read-only',
-            approval_policy: 'untrusted',
-          },
+          buildCandidateConnectCommand(runner, cand, plan.command),
         );
         if (connEpoch !== activeConnectionEpochRef.current) return null;
         if (res.ok) {
           succeeded = true;
           triggerTactileFeedback('confirm');
-          const receiptBinding = res.data?.receipt?.result?.binding;
-          const authoritativeHubId =
-            (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
-            (typeof res.data?.hub_session_id === 'string' && res.data.hub_session_id) ||
-            targetHubId;
-          const resolvedSession: RemoteSessionInfo = {
-            ...initialOptimisticSession,
-            hubSessionId: authoritativeHubId,
-            workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
-            executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
-            controlConnected: Boolean(receiptBinding?.control_connected),
-          };
-          setSessions((prev) => upsertCandidateSession(prev, resolvedSession, targetHubId, candPidLower));
+          const { authoritativeHubId, resolvedSession } = resolveConnectedCandidateSession(
+            runner,
+            cand,
+            initialOptimisticSession,
+            res.data,
+          );
+          updateSessions((prev) => upsertCandidateSession(prev, resolvedSession, targetHubId, candPidLower));
           // Guard against rapid-click races: only navigate if user hasn't clicked another session meanwhile
           if (navEpoch !== navigationEpochRef.current) {
             timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
@@ -364,7 +362,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           return authoritativeHubId;
         }
         // Roll back temporary optimistic entry on failure
-        setSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
+        updateSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
         if (navEpoch === navigationEpochRef.current) {
           setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
         }
