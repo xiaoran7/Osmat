@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 工作区隔离、错误透出与目录浏览加固
+
+- 隔离空工作区与本机文件错误透出：修复 `useProductStoreAux` 清空工作区后将空路径强转为 `undefined` 导致回落 `defaultWorkspaceRoot` 的泄漏；`OsmatContextSidebar` 与 `ContextWorkspaceFilesPanel` 不再回落显示 `hostCapabilities.workspaceRoot` 并提供明确未选择态；抽离 `productWorkspaceApi.ts` 与 `ContextWorkspaceFilesPanel.tsx`（满足 800 行门禁），使 `/v1/workspaces/files` 真实透出非 2xx/超时/断网错误且保持 `@` 补全与文件选择菜单容错。
+- 远端超时、预览取消与目录导航恢复：为远端 `fetchSessionFiles` 补齐 `remoteRequestSignal(signal)` 30s 超时组合；文件预览支持加载占位与关闭/切目录即时中止本机及远端请求；`AgentHubRemoteFolderModal` 进入受限子目录失败时保留父目录可交互列表并接入 `useImeCompositionGuard` 防 CJK IME Enter 误提交；`browseProductDirectory` 遇 `permission_denied` 保留服务端 `parentPath`；抽离 `composerWorkspaceSelection.ts`，仅在 `selectWorkspacePath` 返回 `ok: true` 后清理 `remoteLaunchTarget` 并关闭菜单。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
