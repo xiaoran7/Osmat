@@ -135,6 +135,22 @@ describe('Remote connecting stall & workstation receipt convergence', () => {
       clientCmdId: 'cmd-pre-off',
     });
 
+    // Group A2: Pre-send already-aborted signal -> fetch never issued -> not_delivered
+    navState.onLine = true;
+    const preAbortedController = new AbortController();
+    preAbortedController.abort();
+    const preAbortedFetch = vi.fn(async () => Response.json({ receipt: { status: 'accepted' } }));
+    vi.stubGlobal('fetch', preAbortedFetch);
+    const preAbortedRes = await dispatchRemoteCommand('pc-1', 'hub-1', 'gen-1', { action: 'send_prompt', text: '发送前已取消' }, 'cmd-pre-abort', preAbortedController.signal);
+    expect(preAbortedFetch).not.toHaveBeenCalled();
+    expect(preAbortedRes).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'request_aborted',
+      outcome: 'not_delivered',
+      clientCmdId: 'cmd-pre-abort',
+    });
+
     // Group B1: Post-POST mid-flight offline -> fetch already issued -> MUST be indeterminate (ok: false, keep clientCmdId)
     navState.onLine = true;
     const midOfflineFetch = vi.fn(async () => {

@@ -400,6 +400,9 @@ export async function dispatchRemoteCommand(
   if (isBrowserOffline()) {
     return { ok: false, status: 0, data: null, errorCode: 'network_offline', errorMessage: formatRemoteErrorCode('network_offline'), outcome: 'not_delivered' as const, clientCmdId };
   }
+  if (signal?.aborted) {
+    return { ok: false, status: 0, data: null, errorCode: 'request_aborted', errorMessage: formatRemoteErrorCode('request_aborted'), outcome: 'not_delivered' as const, clientCmdId };
+  }
   const result = await fetchRemoteJson<{
     receipt?: RemoteEvent['payload']['receipt'];
     hub_session_id?: string;
