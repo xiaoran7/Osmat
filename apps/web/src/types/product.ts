@@ -228,11 +228,11 @@ export interface OsmatProductStore {
   quotes: QuotedSnippet[];
   addQuote: (label: string, text: string) => void;
   removeQuote: (id: string) => void;
-  clearQuotes: () => void;
+  clearQuotes: (scopeSessionId?: string) => void;
   attachedImages?: ComposerImageAttachment[];
   addImageAttachments?: (images: ComposerImageAttachment[]) => void;
   removeImageAttachment?: (id: string) => void;
-  clearImageAttachments?: () => void;
+  clearImageAttachments?: (scopeSessionId?: string) => void;
   streamingRun: ActiveStreamingRun | null;
   lastRunAborted?: boolean;
   queuedPrompt: string | null;
@@ -248,7 +248,11 @@ export interface OsmatProductStore {
       onAccepted?: () => void;
     },
   ) => Promise<boolean>;
-  steerActiveRun: (text: string, images?: WireImageAttachment[]) => Promise<void>;
+  steerActiveRun: (
+    text: string,
+    images?: WireImageAttachment[],
+    opts?: { queuedId?: string; targetSessionId?: string; onAccepted?: () => void },
+  ) => Promise<boolean>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;

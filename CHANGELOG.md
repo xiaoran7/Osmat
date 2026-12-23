@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机流式插话（`steerActiveRun`）受理前误清草稿/引用/图片及流结算竞态丢消息问题；补齐远端 `AgentHubComposer` 发送前 10 MiB 信封预算预检；按提交作用域隔离远端工作区启动 `onOpen` 清理，避免跨会话误清引用与草稿。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

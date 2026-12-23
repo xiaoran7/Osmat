@@ -422,10 +422,14 @@ export function submitRemoteWorkspaceLaunch(params: {
   desktop: boolean;
   isPlatformGateway?: boolean;
   isEn: boolean;
-  store: Pick<OsmatProductStore, 'quotes' | 'pushToast' | 'setComposerText' | 'clearQuotes' | 'removeImageAttachment'>;
+  store: Pick<
+    OsmatProductStore,
+    'quotes' | 'pushToast' | 'setComposerText' | 'clearQuotes' | 'clearImageAttachments' | 'removeImageAttachment'
+  >;
   composerText: string;
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
+  draftScopeKeyRef?: MutableRefObject<string>;
   attachedImages: ReadonlyArray<ComposerImageAttachment>;
   remoteModelId: string;
   effectiveRemoteEffort: string;
@@ -437,7 +441,7 @@ export function submitRemoteWorkspaceLaunch(params: {
 }): void {
   const {
     activeRemoteLaunch, activeRemoteAgentId, agentHub, desktop, isPlatformGateway = false, isEn, store, composerText,
-    composerTextRef, draftScopeKey, attachedImages, remoteModelId, effectiveRemoteEffort,
+    composerTextRef, draftScopeKey, draftScopeKeyRef, attachedImages, remoteModelId, effectiveRemoteEffort,
     remotePermissionMode, launchingRemoteRef, setLaunchingRemote, setOpenMenu, onOpenRemoteSession,
   } = params;
   if (launchingRemoteRef.current) return;
@@ -481,6 +485,10 @@ export function submitRemoteWorkspaceLaunch(params: {
   }
   const submittedDraft = composerTextRef.current;
   const submittedScopeKey = draftScopeKey;
+  const submittedScopeSessionId = submittedScopeKey.startsWith('local:')
+    ? (submittedScopeKey.slice(6) === 'welcome' ? '' : submittedScopeKey.slice(6))
+    : '';
+  const hasQuotes = store.quotes.length > 0;
   launchingRemoteRef.current = true;
   setLaunchingRemote(true);
   void Promise.resolve()
@@ -488,13 +496,18 @@ export function submitRemoteWorkspaceLaunch(params: {
       agentHub.launchWorkspaceSession(runner, activeRemoteLaunch.workspacePath, activeRemoteLaunch.label, {
         agentType: activeRemoteAgentId,
         onOpen: (runnerId, hubId) => {
-          if (shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
-            composerTextRef.current = '';
-            writeSessionDraft(submittedScopeKey, '');
-            store.setComposerText('');
+          const currentScopeKey = draftScopeKeyRef?.current ?? submittedScopeKey;
+          const clearLiveText = currentScopeKey === submittedScopeKey
+            && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
+          clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, currentScopeKey, composerTextRef);
+          if (clearLiveText) store.setComposerText('');
+          if (hasQuotes) store.clearQuotes(submittedScopeSessionId);
+          if (attachedImages.length > 0) {
+            if (store.clearImageAttachments) store.clearImageAttachments(submittedScopeSessionId);
+            else if (currentScopeKey === submittedScopeKey) {
+              for (const image of attachedImages) store.removeImageAttachment?.(image.id);
+            }
           }
-          if (store.quotes.length > 0) store.clearQuotes();
-          for (const image of attachedImages) store.removeImageAttachment?.(image.id);
           (onOpenRemoteSession ?? agentHub.selectRemoteSession)(runnerId, hubId);
         },
         initialPrompt: preflight.initialPrompt,
