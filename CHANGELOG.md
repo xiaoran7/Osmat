@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 2026-12-23 在 `Primitives.tsx` 新增共享表单提示与错误关联原语（`useFieldErrorIds`、`FormFieldHint`、`FormFieldError`）并扩展 `SettingsFieldRow` 支持可选 `hint`/`error` 属性；登录、找回密码、重置密码、账号改密与新建 Dovet 频道表单统一接入 `aria-invalid`、`aria-describedby` 与 `role="alert"`，编辑出错字段时立即清除错误状态。
 - 公开版云端控制台的桌面端与 Android 下载入口指向 GitHub Releases。
 - 2026-12-22 隔离浏览器接受 `codePoints` 数组，在本机按 Unicode 码点组装文本，填写后从页面读回并返回 `exactMatch`。浏览器与桌面输入均拒绝空字符，避免错误工具参数破坏已有内容。
 - 2026-12-22 Windows 本机执行器增加 Codex CLI 用户级注册、修复和移除。启动时按版本更新已启用的控制组件。Runner 按工作目录读取生效配置，尊重同名 HTTP 服务和禁用设置，支持相同 Codex 主目录的本机共享连接。检测连接时读取选中会话实际加载的工具，分项显示本机桌面和浏览器状态。

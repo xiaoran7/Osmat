@@ -176,6 +176,17 @@
   background: var(--remote-surface);
 }
 
+.osmat-auth-input[aria-invalid="true"] {
+  border-color: rgba(220, 38, 38, 0.72);
+}
+
+.osmat-field-hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--remote-muted);
+}
+
 .osmat-auth-pw-wrap {
   position: relative;
   display: flex;

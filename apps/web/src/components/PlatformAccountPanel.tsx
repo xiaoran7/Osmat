@@ -18,7 +18,7 @@ import {
 } from '../lib/platformGateway';
 import type { OsmatProductStore } from '../types/product';
 import { IconLogOut } from './Icons';
-import { SettingsDivider, SettingsInfoRow, SettingsSection } from './Primitives';
+import { FormFieldError, SettingsDivider, SettingsInfoRow, SettingsSection, useFieldErrorIds } from './Primitives';
 
 export function formatPlatformShortTime(iso: string, isEn: boolean): string {
   const ts = Date.parse(iso);
@@ -71,7 +71,26 @@ export function PlatformAccountPanel({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [pwError, setPwError] = useState('');
+  const [pwErrorField, setPwErrorField] = useState<'current' | 'new' | 'form' | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const curPwRef = useRef<HTMLInputElement | null>(null);
+  const newPwRef = useRef<HTMLInputElement | null>(null);
+
+  const pwFormError = useFieldErrorIds({ idPrefix: `${baseId}-pw`, hasError: Boolean(pwError) });
+  const curPwField = useFieldErrorIds({
+    idPrefix: `${baseId}-cur-pw`,
+    errorId: pwFormError.errorId,
+    hasError: Boolean(pwError) && (pwErrorField === 'current' || pwErrorField === 'form'),
+  });
+  const newPwField = useFieldErrorIds({
+    idPrefix: `${baseId}-new-pw`,
+    errorId: pwFormError.errorId,
+    hasError: Boolean(pwError) && (pwErrorField === 'new' || pwErrorField === 'form'),
+  });
+  const clearPwError = () => {
+    setPwError('');
+    setPwErrorField(null);
+  };
 
   const loadSessions = useCallback(async () => {
     try {
@@ -141,9 +160,17 @@ export function PlatformAccountPanel({
 
   const handleChangePassword = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    setPwError('');
+    clearPwError();
+    if (!currentPassword) {
+      setPwError(isEn ? 'Enter your current password.' : '请输入当前密码');
+      setPwErrorField('current');
+      curPwRef.current?.focus();
+      return;
+    }
     if (newPassword.length < 10) {
       setPwError(isEn ? 'New password must be at least 10 characters.' : '新密码至少需要 10 个字符');
+      setPwErrorField('new');
+      newPwRef.current?.focus();
       return;
     }
     setBusyKey('password');
@@ -160,6 +187,7 @@ export function PlatformAccountPanel({
       void loadSessions();
     } catch (err) {
       setPwError(platformAccountErrorMessage(err, isEn));
+      setPwErrorField('form');
     } finally {
       setBusyKey('');
     }
@@ -283,15 +311,16 @@ export function PlatformAccountPanel({
           <div className="platform-list-copy">
             <span className="platform-list-title">{isEn ? 'Account Password' : '登录密码'}</span>
           </div>
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => { setPwOpen((v) => !v); setPwError(''); }}>
+          <button type="button" className="btn btn-compact btn-subtle" onClick={() => { setPwOpen((v) => !v); clearPwError(); }}>
             {pwOpen ? (isEn ? 'Cancel' : '收起') : (isEn ? 'Change password' : '修改密码')}
           </button>
         </div>
         {pwOpen ? (
-          <form className="platform-binding-box" method="post" onSubmit={(e) => void handleChangePassword(e)}>
+          <form className="platform-binding-box" method="post" noValidate onSubmit={(e) => void handleChangePassword(e)}>
             <div className="osmat-auth-field">
               <label htmlFor={`${baseId}-cur-pw`}>{isEn ? 'Current password' : '当前密码'}</label>
               <input
+                ref={curPwRef}
                 id={`${baseId}-cur-pw`}
                 name="current_password"
                 type="password"
@@ -299,12 +328,17 @@ export function PlatformAccountPanel({
                 autoComplete="current-password"
                 required
                 value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
+                onChange={(e) => {
+                  setCurrentPassword(e.target.value);
+                  if (pwError && (pwErrorField === 'current' || pwErrorField === 'form')) clearPwError();
+                }}
+                {...curPwField.inputProps}
               />
             </div>
             <div className="osmat-auth-field">
               <label htmlFor={`${baseId}-new-pw`}>{isEn ? 'New password (10+ characters)' : '新密码（至少 10 位）'}</label>
               <input
+                ref={newPwRef}
                 id={`${baseId}-new-pw`}
                 name="new_password"
                 type="password"
@@ -313,10 +347,14 @@ export function PlatformAccountPanel({
                 minLength={10}
                 required
                 value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  if (pwError && (pwErrorField === 'new' || pwErrorField === 'form')) clearPwError();
+                }}
+                {...newPwField.inputProps}
               />
             </div>
-            {pwError ? <p className="osmat-auth-alert is-error" role="alert">{pwError}</p> : null}
+            <FormFieldError id={pwFormError.errorId} message={pwError} />
             <div className="platform-inline-actions">
               <button type="submit" className="btn btn-compact btn-primary" disabled={busyKey === 'password'}>
                 {busyKey === 'password' ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Update password' : '更新密码')}

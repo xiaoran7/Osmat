@@ -23,7 +23,14 @@ import {
   setupPlatformAdmin,
   type PlatformAccountView,
 } from '../lib/platformGateway';
-import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import {
+  FormFieldError,
+  applyOsmatTheme,
+  readStoredOsmatTheme,
+  resolveOsmatTheme,
+  useFieldErrorIds,
+  type OsmatThemeMode,
+} from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
 
@@ -167,7 +174,7 @@ function VerifyEmailView({
   );
 }
 
-function ResetPasswordView({
+export function ResetPasswordView({
   locale,
   onToggleLocale,
   themeMode,
@@ -185,6 +192,8 @@ function ResetPasswordView({
   const [showPw, setShowPw] = useState(false);
   const [phase, setPhase] = useState<'ready' | 'saving' | 'changed' | 'invalid'>(validToken ? 'ready' : 'invalid');
   const [error, setError] = useState('');
+  const pwRef = useRef<HTMLInputElement | null>(null);
+  const pwField = useFieldErrorIds({ idPrefix: 'osmat-reset-pw', hasError: Boolean(error) });
 
   useEffect(() => {
     document.title = isEn ? 'Reset Password · Osmat' : '重置密码 · Osmat';
@@ -196,6 +205,7 @@ function ResetPasswordView({
     setError('');
     if (password.length < 10) {
       setError(isEn ? 'Password must be at least 10 characters.' : '新密码至少需要 10 个字符');
+      pwRef.current?.focus();
       return;
     }
     setPhase('saving');
@@ -212,7 +222,10 @@ function ResetPasswordView({
     <div className="osmat-auth-page">
       <AuthTopBar locale={locale} onToggleLocale={onToggleLocale} themeMode={themeMode} onToggleTheme={onToggleTheme} />
       <main className="osmat-auth-main">
-        <section className="osmat-auth-card" aria-live="polite">
+        <section
+          className="osmat-auth-card"
+          aria-live={phase === 'ready' || phase === 'saving' ? undefined : 'polite'}
+        >
           <div className="osmat-auth-head">
             <BrandLogo size={42} variant="badge" />
             <h1>
@@ -230,11 +243,12 @@ function ResetPasswordView({
           </div>
 
           {phase === 'ready' || phase === 'saving' ? (
-            <form className="osmat-auth-form" method="post" onSubmit={(e) => void onSubmit(e)}>
+            <form className="osmat-auth-form" method="post" noValidate onSubmit={(e) => void onSubmit(e)}>
               <div className="osmat-auth-field">
                 <label htmlFor="osmat-reset-pw">{isEn ? 'New password (10+ characters)' : '新密码（至少 10 位）'}</label>
                 <div className="osmat-auth-pw-wrap">
                   <input
+                    ref={pwRef}
                     id="osmat-reset-pw"
                     name="password"
                     type={showPw ? 'text' : 'password'}
@@ -245,6 +259,7 @@ function ResetPasswordView({
                     required
                     value={password}
                     onChange={(e) => { setPassword(e.target.value); if (error) setError(''); }}
+                    {...pwField.inputProps}
                   />
                   <button
                     type="button"
@@ -257,7 +272,7 @@ function ResetPasswordView({
                   </button>
                 </div>
               </div>
-              {error ? <p className="osmat-auth-alert is-error" role="alert">{error}</p> : null}
+              <FormFieldError id={pwField.errorId} message={error} />
               <button type="submit" className="osmat-auth-submit" disabled={phase === 'saving'}>
                 {phase === 'saving' ? (isEn ? 'Updating…' : '正在更新…') : (isEn ? 'Update password' : '更新密码')}
               </button>
@@ -299,7 +314,7 @@ function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
   );
 }
 
-function AccountGateView({
+export function AccountGateView({
   locale,
   onToggleLocale,
   themeMode,
@@ -323,9 +338,33 @@ function AccountGateView({
   const [showPw, setShowPw] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [errorField, setErrorField] = useState<'email' | 'password' | 'form' | null>(null);
   const [resetSent, setResetSent] = useState('');
   const emailRef = useRef<HTMLInputElement | null>(null);
   const pwRef = useRef<HTMLInputElement | null>(null);
+
+  const clearError = () => {
+    setError('');
+    setErrorField(null);
+  };
+  const forgotEmailField = useFieldErrorIds({
+    idPrefix: 'osmat-forgot-email',
+    hasError: mode === 'forgot' && Boolean(error),
+  });
+  const signInErrorField = useFieldErrorIds({
+    idPrefix: 'osmat-login',
+    hasError: mode === 'signin' && Boolean(error),
+  });
+  const loginEmailField = useFieldErrorIds({
+    idPrefix: 'osmat-login-email',
+    errorId: signInErrorField.errorId,
+    hasError: mode === 'signin' && Boolean(error) && (errorField === 'email' || errorField === 'form'),
+  });
+  const loginPwField = useFieldErrorIds({
+    idPrefix: 'osmat-login-password',
+    errorId: signInErrorField.errorId,
+    hasError: mode === 'signin' && Boolean(error) && (errorField === 'password' || errorField === 'form'),
+  });
 
   useEffect(() => {
     document.title = isEn ? 'Sign in · Osmat' : '登录 · Osmat';
@@ -342,16 +381,24 @@ function AccountGateView({
   const submitSignIn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (busy) return;
-    setError('');
+    clearError();
     setResetSent('');
     const cleanEmail = email.trim();
     if (!cleanEmail) {
       setError(isEn ? 'Enter your email address.' : '请输入邮箱地址');
+      setErrorField('email');
       emailRef.current?.focus();
       return;
     }
     if (needsSetup && password.length < 10) {
       setError(isEn ? 'Password must be at least 10 characters.' : '密码至少需要 10 个字符');
+      setErrorField('password');
+      pwRef.current?.focus();
+      return;
+    }
+    if (!needsSetup && !password) {
+      setError(isEn ? 'Enter your password.' : '请输入密码');
+      setErrorField('password');
       pwRef.current?.focus();
       return;
     }
@@ -367,6 +414,7 @@ function AccountGateView({
       onAuthenticated(acc);
     } catch (err) {
       setError(platformAccountErrorMessage(err, isEn));
+      setErrorField('form');
     } finally {
       setBusy(false);
     }
@@ -375,11 +423,12 @@ function AccountGateView({
   const submitForgot = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (busy) return;
-    setError('');
+    clearError();
     setResetSent('');
     const cleanEmail = email.trim();
     if (!cleanEmail) {
       setError(isEn ? 'Enter your account email.' : '请输入账号邮箱');
+      setErrorField('email');
       emailRef.current?.focus();
       return;
     }
@@ -389,6 +438,7 @@ function AccountGateView({
       setResetSent(isEn ? 'If this email exists, a reset link has been sent.' : '若该邮箱已注册，重置邮件已发送，请查收收件箱。');
     } catch (err) {
       setError(platformAccountErrorMessage(err, isEn));
+      setErrorField('email');
     } finally {
       setBusy(false);
     }
@@ -421,7 +471,7 @@ function AccountGateView({
               <div className="osmat-skeleton-card" style={{ height: 46 }} />
             </div>
           ) : mode === 'forgot' ? (
-            <form className="osmat-auth-form" method="post" onSubmit={(e) => void submitForgot(e)}>
+            <form className="osmat-auth-form" method="post" noValidate onSubmit={(e) => void submitForgot(e)}>
               <div className="osmat-auth-field">
                 <label htmlFor="osmat-forgot-email">{isEn ? 'Email' : '邮箱'}</label>
                 <input
@@ -436,10 +486,11 @@ function AccountGateView({
                   enterKeyHint="done"
                   required
                   value={email}
-                  onChange={(e) => { setEmail(e.target.value); if (error) setError(''); }}
+                  onChange={(e) => { setEmail(e.target.value); if (error) clearError(); }}
+                  {...forgotEmailField.inputProps}
                 />
               </div>
-              {error ? <p className="osmat-auth-alert is-error" role="alert">{error}</p> : null}
+              <FormFieldError id={forgotEmailField.errorId} message={error} />
               {resetSent ? <p className="osmat-auth-alert is-ok" role="status">{resetSent}</p> : null}
               <button type="submit" className="osmat-auth-submit" disabled={busy}>
                 {busy ? (isEn ? 'Sending…' : '正在发送…') : (isEn ? 'Send reset link' : '发送重置邮件')}
@@ -448,14 +499,14 @@ function AccountGateView({
                 <button
                   type="button"
                   className="osmat-auth-link-btn"
-                  onClick={() => { setMode('signin'); setError(''); setResetSent(''); }}
+                  onClick={() => { setMode('signin'); clearError(); setResetSent(''); }}
                 >
                   {isEn ? 'Back to sign in' : '返回登录'}
                 </button>
               </div>
             </form>
           ) : (
-            <form className="osmat-auth-form" method="post" onSubmit={(e) => void submitSignIn(e)}>
+            <form className="osmat-auth-form" method="post" noValidate onSubmit={(e) => void submitSignIn(e)}>
               {needsSetup ? (
                 <div className="osmat-auth-field">
                   <label htmlFor="osmat-setup-name">{isEn ? 'Display name' : '显示名称'}</label>
@@ -486,7 +537,8 @@ function AccountGateView({
                   enterKeyHint="next"
                   required
                   value={email}
-                  onChange={(e) => { setEmail(e.target.value); if (error) setError(''); }}
+                  onChange={(e) => { setEmail(e.target.value); if (error && (errorField === 'email' || errorField === 'form')) clearError(); }}
+                  {...loginEmailField.inputProps}
                 />
               </div>
 
@@ -499,7 +551,7 @@ function AccountGateView({
                     <button
                       type="button"
                       className="osmat-auth-link-btn"
-                      onClick={() => { setMode('forgot'); setError(''); setResetSent(''); }}
+                      onClick={() => { setMode('forgot'); clearError(); setResetSent(''); }}
                     >
                       {isEn ? 'Forgot password?' : '忘记密码？'}
                     </button>
@@ -517,7 +569,8 @@ function AccountGateView({
                     minLength={needsSetup ? 10 : undefined}
                     required
                     value={password}
-                    onChange={(e) => { setPassword(e.target.value); if (error) setError(''); }}
+                    onChange={(e) => { setPassword(e.target.value); if (error && (errorField === 'password' || errorField === 'form')) clearError(); }}
+                    {...loginPwField.inputProps}
                   />
                   <button
                     type="button"
@@ -531,7 +584,7 @@ function AccountGateView({
                 </div>
               </div>
 
-              {error ? <p className="osmat-auth-alert is-error" role="alert">{error}</p> : null}
+              <FormFieldError id={signInErrorField.errorId} message={error} />
 
               <button type="submit" className="osmat-auth-submit" disabled={busy}>
                 {busy

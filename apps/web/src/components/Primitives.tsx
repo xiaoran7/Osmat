@@ -382,22 +382,112 @@ export function SettingsSwitchRow({
   );
 }
 
+export interface FieldErrorIdsOptions {
+  idPrefix?: string;
+  hintId?: string;
+  errorId?: string;
+  hasHint?: boolean;
+  hasError?: boolean;
+  extraDescribedBy?: string;
+}
+
+export interface FieldErrorIdsResult {
+  hintId: string;
+  errorId: string;
+  inputProps: {
+    'aria-invalid'?: true;
+    'aria-describedby'?: string;
+  };
+}
+
+export function useFieldErrorIds(options: FieldErrorIdsOptions = {}): FieldErrorIdsResult {
+  const generatedId = useId().replace(/:/g, '');
+  const baseId = options.idPrefix ?? generatedId;
+  const hintId = options.hintId ?? `${baseId}-hint`;
+  const errorId = options.errorId ?? `${baseId}-error`;
+  const describedByParts: string[] = [];
+  if (options.hasHint) describedByParts.push(hintId);
+  if (options.hasError) describedByParts.push(errorId);
+  if (options.extraDescribedBy?.trim()) describedByParts.push(options.extraDescribedBy.trim());
+  const describedBy = describedByParts.length > 0 ? describedByParts.join(' ') : undefined;
+  return {
+    hintId,
+    errorId,
+    inputProps: {
+      ...(options.hasError ? { 'aria-invalid': true as const } : {}),
+      ...(describedBy ? { 'aria-describedby': describedBy } : {}),
+    },
+  };
+}
+
+export function FormFieldHint({
+  id,
+  children,
+  className,
+}: {
+  id: string;
+  children?: ReactNode;
+  className?: string;
+}) {
+  if (children === undefined || children === null || children === '') return null;
+  return (
+    <p id={id} className={className ? `osmat-field-hint ${className}` : 'osmat-field-hint'}>
+      {children}
+    </p>
+  );
+}
+
+export function FormFieldError({
+  id,
+  message,
+  className,
+}: {
+  id: string;
+  message?: string | null;
+  className?: string;
+}) {
+  if (!message) return null;
+  return (
+    <p id={id} role="alert" className={className ? `osmat-auth-alert is-error ${className}` : 'osmat-auth-alert is-error'}>
+      {message}
+    </p>
+  );
+}
+
 export function SettingsFieldRow({
   title,
   detail,
+  hint,
+  error,
+  hintId: externalHintId,
+  errorId: externalErrorId,
   children,
 }: {
   title: string;
   detail?: string;
-  children: ReactNode;
+  hint?: ReactNode;
+  error?: string | null;
+  hintId?: string;
+  errorId?: string;
+  children: ReactNode | ((field: FieldErrorIdsResult) => ReactNode);
 }) {
+  const hasHint = hint !== undefined && hint !== null && hint !== '';
+  const hasError = Boolean(error);
+  const field = useFieldErrorIds({
+    hasHint,
+    hasError,
+    ...(externalHintId ? { hintId: externalHintId } : {}),
+    ...(externalErrorId ? { errorId: externalErrorId } : {}),
+  });
   return (
     <div className="ht-field-row">
       <div className="ht-field-head">
         <span className="ht-row-title">{title}</span>
         {detail && <DetailHelpToggletip title={title} detail={detail} />}
       </div>
-      {children}
+      {typeof children === 'function' ? children(field) : children}
+      <FormFieldHint id={field.hintId}>{hint}</FormFieldHint>
+      <FormFieldError id={field.errorId} message={error} />
     </div>
   );
 }
