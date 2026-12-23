@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 交互终端取消穿透、工作区 CWD 清理与滚动锚定
+
+- 服务端 `POST /v1/terminal/exec` 绑定响应关闭（`!res.writableEnded`）`AbortController` 穿透至 `executeInteractiveTerminal`，客户端取消或断连时即时清理子进程与孙进程树，消除残留孤儿进程。
+- Web 终端接入 `AbortSignal` 取消控制与运行态停止按钮（`IconStop`），中断后直接记录退出码 `130` 而不回退离线/回环路径；切换或清空工作区时取消在途终端命令并重置 `terminalCwd`，历史达 100 条裁剪时保持上翻阅读锚点不跳动。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

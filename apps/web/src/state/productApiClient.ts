@@ -8,19 +8,20 @@ import type {
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
   ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, NativeTermuxLiveStatus,
   PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillCategory, SkillDocument,
-  TerminalEngineKind, TerminalExecResult, TodoChecklistItem, WorkspaceBrowseResult,
+  TerminalExecResult, TodoChecklistItem, WorkspaceBrowseResult,
   WorkspaceDirectoryEntry, WorkspaceTreeFileItem,
 } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
 import {
-  LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload,
-  buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, formatAndroidTerminalExecResult,
+  LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
+  buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
-  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, syncAndroidSessionOverlay,
+  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, runProductTerminalExec,
+  setDesktopHubToken, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
@@ -716,26 +717,8 @@ export async function compileProductPrompt(params: {
   return compileStandalonePrompt(params);
 }
 
-export async function execProductTerminal(params: {
-  engine: TerminalEngineKind; command: string; cwd?: string; workspacePath?: string; sessionId?: string; timeoutMs?: number;
-}): Promise<TerminalExecResult> {
-  if (activeConn.mode === 'server-hub') {
-    const res = await fetchJson(resolveHubApiUrl('/v1/terminal/exec'), jsonPost('POST', params), params.timeoutMs ?? 25_000);
-    if (res.data && typeof res.data.exitCode === 'number') return res.data as unknown as TerminalExecResult;
-  }
-  const androidTarget = resolveAndroidNativeUrl(params.engine === 'termux' ? '/v1/android/termux/exec' : '/v1/android/terminal/exec');
-  if (androidTarget) {
-    const body = params.engine === 'termux'
-      ? { command: params.command, workdir: params.cwd, timeoutMs: params.timeoutMs }
-      : { command: params.command, sessionId: params.sessionId ?? 'default', engine: params.engine === 'shizuku-shell' ? 'shizuku-shell' : 'posix', timeoutMs: params.timeoutMs };
-    const res = await fetchJson(androidTarget, jsonPost('POST', body), params.timeoutMs ?? 25_000);
-    if (res.data) return formatAndroidTerminalExecResult(params.engine, params.cwd ?? '', res.data);
-  }
-  return {
-    ok: false, engine: params.engine, cwd: params.cwd || '', exitCode: 127, stdout: '',
-    stderr: '尚未连接本机服务或手机端服务，无法执行命令。', durationMs: 0, timedOut: false,
-  };
-}
+export const execProductTerminal = (params: ProductTerminalExecParams): Promise<TerminalExecResult> =>
+  runProductTerminalExec(params, { mode: activeConn.mode, resolveHubApiUrl, resolveAndroidNativeUrl, fetchJson, jsonPost });
 
 export async function fetchProductAndroidStatus(): Promise<Record<string, unknown> | null> {
   const nativeUrl = resolveAndroidNativeUrl('/v1/android/status');

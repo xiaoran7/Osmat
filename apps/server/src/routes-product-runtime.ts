@@ -313,11 +313,27 @@ export async function handleProductRuntimeRoute(
     }
     const effectiveTermWorkspace = getOrCreateWorkspaceOps(resolvedTermRoot, workspace, productStore.dataDir);
 
-    const result = await executeInteractiveTerminal(
-      { engine, command, cwd, timeoutMs, sessionId },
-      { workspace: effectiveTermWorkspace, sessionCwds: options.sessionCwds, skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner },
-    );
-    sendJson(res, 200, { ...result, result });
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    if (res.destroyed && !res.writableEnded) controller.abort();
+    else res.once('close', onClose);
+    try {
+      const result = await executeInteractiveTerminal(
+        { engine, command, cwd, timeoutMs, sessionId },
+        {
+          workspace: effectiveTermWorkspace, sessionCwds: options.sessionCwds,
+          skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath,
+          adbRunner: options.adbRunner, signal: controller.signal,
+        },
+      );
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 200, { ...result, result });
+      }
+    } finally {
+      res.off('close', onClose);
+    }
     return true;
   }
 
