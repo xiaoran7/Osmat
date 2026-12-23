@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复旧版数据目录升级时的技能迁移与记忆回退问题：`ProductStore` 首次启动迁移旧版自定义技能后同步落盘至 `skills/` 再初始化磁盘同步器，防止二次启动或对账误删；`ProductStore` 与 `bootstrapScopedAgentContext` 改为按规范路径 `memory/MEMORY.md`、`memory/USER.md` 是否存在决定是否回退旧根目录文件，避免清空后的 0 字节记忆文件被旧文件复活。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
