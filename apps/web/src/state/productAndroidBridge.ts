@@ -441,17 +441,25 @@ export function mapAndroidRecordToSession(
   const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
   const metaTitle = typeof meta.title === 'string' ? meta.title.trim() : '';
   const isDefaultTitle = (t: string) => !t || t === '新建对话' || t === 'New Session';
-  const title = !isDefaultTitle(rawTitle) && isDefaultTitle(metaTitle)
+  const title = !isDefaultTitle(rawTitle)
     ? rawTitle
-    : (metaTitle || rawTitle || '新建对话');
+    : (!isDefaultTitle(metaTitle) ? metaTitle : (rawTitle || metaTitle || '新建对话'));
 
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
-  const modelId = (typeof meta.modelId === 'string' && meta.modelId.trim()) || rawModelId;
+  const metaModelId = typeof meta.modelId === 'string' ? meta.modelId.trim() : '';
+  const modelId = rawModelId || metaModelId;
   const rawHarness = isHarnessMode(raw.harnessMode) ? raw.harnessMode : undefined;
   const rawPlane = typeof raw.executionPlane === 'string' && VALID_EXEC_PLANES.has(raw.executionPlane as ExecutionPlane)
     ? (raw.executionPlane as ExecutionPlane) : undefined;
   const rawProfile = isModelStrengthProfile(raw.strengthProfile) ? raw.strengthProfile : undefined;
   const strengthProfile = rawProfile ?? meta.strengthProfile;
+  const agentId =
+    (typeof raw.agentId === 'string' && raw.agentId.trim()) ||
+    (typeof meta.agentId === 'string' && meta.agentId.trim()) ||
+    undefined;
+  const activeLeafId = raw.activeLeafId === null
+    ? null
+    : (typeof raw.activeLeafId === 'string' && raw.activeLeafId.trim() ? raw.activeLeafId.trim() : undefined);
   const workspacePath =
     (typeof raw.workspacePath === 'string' && raw.workspacePath.trim()) ||
     (typeof meta.workspacePath === 'string' && meta.workspacePath.trim()) ||
@@ -464,7 +472,9 @@ export function mapAndroidRecordToSession(
     archived: typeof raw.archived === 'boolean' ? raw.archived : Boolean(meta.archived),
     workspaceLabel: (typeof raw.workspaceLabel === 'string' && raw.workspaceLabel) || (meta.workspaceLabel ?? ''),
     ...(workspacePath ? { workspacePath } : {}),
+    ...(agentId ? { agentId } : {}),
     ...(strengthProfile ? { strengthProfile } : {}),
+    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
     ...(typeof raw.parentSessionId === 'string' && raw.parentSessionId ? { parentSessionId: raw.parentSessionId } : {}),
     ...(typeof raw.branchedFromEntryId === 'string' && raw.branchedFromEntryId ? { branchedFromEntryId: raw.branchedFromEntryId } : {}),
     modelId,
@@ -486,6 +496,7 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     title: session.title,
     pinned: session.pinned,
     archived: session.archived,
+    ...(session.agentId ? { agentId: session.agentId } : {}),
     ...(session.modelId ? { modelId: session.modelId } : {}),
     harnessMode: session.harnessMode,
     executionPlane: session.executionPlane,

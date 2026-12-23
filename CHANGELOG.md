@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 单机模式（`android-standalone`）会话覆盖层同步竞态与陈旧覆盖：`createProductSession`、`updateProductSession`、`deleteProductSession` 与 `truncateProductSessionEntries` 改为仅在服务端确认后更新 `localStorage` 覆盖层，移除 `PATCH` 失败时回退 `fetchProductSession` 的静默兜底以确保失败即回滚并提示；`mapAndroidRecordToSession` 改为以服务端 `title`、`modelId`、`activeLeafId`（区分显式 `null` 与缺省）及 `agentId` 为准，并在 `syncAndroidSessionOverlay` 中持久化 `agentId`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

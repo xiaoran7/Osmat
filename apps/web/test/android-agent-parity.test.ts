@@ -19,6 +19,7 @@ import {
   DEFAULT_PRODUCT_SETTINGS,
   branchProductSession,
   createProductSession,
+  deleteProductSession,
   fetchProductBootstrap,
   readCachedProductBootstrap,
   resolveProductApproval,
@@ -189,16 +190,48 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
 
     expect(mapped.sessionId).toBe('sess_struct_1');
     expect(mapped.pinned).toBe(true);
-    expect(mapped.modelId).toBe('override/model-v2');
+    expect(mapped.modelId).toBe('cloud/group/codex-business-fast');
     expect(mapped.entries.map((e) => e.kind)).toEqual(['user', 'tool_call', 'tool_result', 'assistant']);
     expect(mapped.todos).toEqual([{ id: 't1', title: 'Probe kernel', status: 'completed' }]);
 
-    // Without overlay modelId, backend modelId is preserved
-    const mappedNoOverlay = mapAndroidRecordToSession(
-      { id: 'sess_struct_2', title: 'S2', modelId: 'google/gemini-2.5-pro', entries: [] },
+    // Overlay modelId fallback applies only when server raw.modelId is empty
+    const mappedFallback = mapAndroidRecordToSession(
+      { id: 'sess_struct_fallback', title: '新建对话', modelId: '', entries: [] },
+      { sess_struct_fallback: { title: 'Overlay Title', modelId: 'override/model-v2', agentId: 'codex' } },
+    );
+    expect(mappedFallback.title).toBe('Overlay Title');
+    expect(mappedFallback.modelId).toBe('override/model-v2');
+    expect(mappedFallback.agentId).toBe('codex');
+
+    // Server title, modelId, activeLeafId (string & explicit null), and agentId take precedence over stale overlay
+    const mappedServerWins = mapAndroidRecordToSession(
+      {
+        id: 'sess_struct_2',
+        title: 'Fresh Server Title',
+        modelId: 'google/gemini-2.5-pro',
+        activeLeafId: 'leaf_9',
+        agentId: 'claude',
+        entries: [],
+      },
+      { sess_struct_2: { title: 'Stale Overlay Title', modelId: 'stale/model', agentId: 'osmat' } },
+    );
+    expect(mappedServerWins.title).toBe('Fresh Server Title');
+    expect(mappedServerWins.modelId).toBe('google/gemini-2.5-pro');
+    expect(mappedServerWins.activeLeafId).toBe('leaf_9');
+    expect(mappedServerWins.agentId).toBe('claude');
+
+    const mappedNullLeaf = mapAndroidRecordToSession(
+      { id: 'sess_null_leaf', title: 'Null Leaf', modelId: 'm1', activeLeafId: null, entries: [] },
       {},
     );
-    expect(mappedNoOverlay.modelId).toBe('google/gemini-2.5-pro');
+    expect(mappedNullLeaf.activeLeafId).toBeNull();
+    expect('activeLeafId' in mappedNullLeaf).toBe(true);
+
+    const mappedUndefinedLeaf = mapAndroidRecordToSession(
+      { id: 'sess_no_leaf', title: 'No Leaf', modelId: 'm1', entries: [] },
+      {},
+    );
+    expect(mappedUndefinedLeaf.activeLeafId).toBeUndefined();
 
     // CASHIER_HARD_FENCE_BLOCKED must stay a blocked tool_end and NOT emit a synthetic approval_needed
     const events: NormalizedRunStreamEvent[] = [];
@@ -633,5 +666,83 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     expect(hubHtml).toContain('已启用');
     expect(hubHtml).toContain('按需加载');
     expect(hubHtml).not.toContain('undefined');
+  });
+
+  it('defers Android overlay mutations until server confirmation and propagates HTTP 500 failures without fallback', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: '127.0.0.1', protocol: 'http:', port: '4391', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+      OsmatAndroidBridge: { getLoopbackToken: () => 'tok_err_500' },
+    };
+
+    const requests: Array<{ url: string; method: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      requests.push({ url, method });
+
+      if (url.endsWith('/v1/android/status')) {
+        return makeJsonResponse({
+          ok: true, version: '2.6.5',
+          terminal: { ready: true, engine: 'posix', workspaceRoot: '/ws' },
+          config: { apiBaseUrl: 'http://127.0.0.1:3425', defaultModel: 'm_default' },
+        });
+      }
+      if (url.endsWith('/v1/sessions') && method === 'GET') return makeJsonResponse({ ok: true, sessions: [] });
+      if (url.endsWith('/v1/memory')) return makeJsonResponse({ ok: true, memoryMd: '', userMd: '' });
+      if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [] });
+      if (url.endsWith('/v1/sessions') && method === 'POST') return makeJsonResponse({ ok: false, error: 'db_write_failed' }, 500);
+      if (url.endsWith('/v1/sessions/s_err') && method === 'PATCH') return makeJsonResponse({ ok: false, error: 'internal_error' }, 500);
+      if (url.endsWith('/v1/sessions/s_err') && method === 'DELETE') return makeJsonResponse({ ok: false, error: 'delete_failed' }, 500);
+      if (url.endsWith('/v1/sessions/s_err/truncate') && method === 'POST') return makeJsonResponse({ ok: false, error: 'truncate_failed' }, 500);
+      if (url.endsWith('/v1/sessions/s_ok') && method === 'PATCH') {
+        return makeJsonResponse({ ok: true, session: { id: 's_ok', title: 'Server Title', modelId: 'm_server', agentId: 'codex', entries: [] } });
+      }
+      return makeJsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch;
+
+    const boot = await fetchProductBootstrap();
+    expect(boot.connectionMode).toBe('android-standalone');
+
+    const seedEntries = [
+      { id: 'e1', parentId: null, timestamp: '2026-12-10T00:00:00Z', kind: 'user' as const, harnessMode: 'pi-sovereign' as const, content: 'one' },
+      { id: 'e2', parentId: 'e1', timestamp: '2026-12-10T00:00:01Z', kind: 'assistant' as const, harnessMode: 'pi-sovereign' as const, content: 'two' },
+    ];
+    storage.setItem(LS_PRODUCT_KEYS.androidOverlay, JSON.stringify({
+      s_err: { title: 'Original Title', pinned: false, modelId: 'm_orig', agentId: 'osmat', entries: seedEntries },
+    }));
+    const snapshotBefore = storage.getItem(LS_PRODUCT_KEYS.androidOverlay);
+
+    // Failed PATCH returns null, skips GET fallback, and leaves localStorage untouched
+    const patchRes = await updateProductSession('s_err', { title: 'Should Not Persist', pinned: true });
+    expect(patchRes).toBeNull();
+    expect(storage.getItem(LS_PRODUCT_KEYS.androidOverlay)).toBe(snapshotBefore);
+    expect(requests.some((r) => r.url.endsWith('/v1/sessions/s_err') && r.method === 'GET')).toBe(false);
+
+    // Failed POST truncate returns null and preserves prior overlay entries
+    const truncRes = await truncateProductSessionEntries('http://127.0.0.1:4391', 'android-standalone', 's_err', { beforeEntryId: 'e2' });
+    expect(truncRes).toBeNull();
+    const overlayAfterTruncFail = readLocalJson<Record<string, { entries?: Array<{ id: string }> }>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    expect(overlayAfterTruncFail.s_err?.entries?.map((e) => e.id)).toEqual(['e1', 'e2']);
+
+    // Failed POST create and DELETE do not mutate overlay
+    await createProductSession({ sessionId: 's_create_fail', title: 'Fail Create', modelId: 'm_fail' });
+    expect(readLocalJson<Record<string, unknown>>(LS_PRODUCT_KEYS.androidOverlay, {}).s_create_fail).toBeUndefined();
+    expect(await deleteProductSession('s_err')).toBe(false);
+    expect(readLocalJson<Record<string, unknown>>(LS_PRODUCT_KEYS.androidOverlay, {}).s_err).toBeDefined();
+
+    // Confirmed PATCH syncs server-authoritative fields + agentId and preserves explicit activeLeafId: null
+    const confirmed = await updateProductSession('s_ok', { title: 'Client Title', workspacePath: '/ws/proj', activeLeafId: null });
+    expect(confirmed?.title).toBe('Server Title');
+    expect(confirmed?.modelId).toBe('m_server');
+    expect(confirmed?.agentId).toBe('codex');
+    expect(confirmed?.workspacePath).toBe('/ws/proj');
+    expect(confirmed?.activeLeafId).toBeNull();
+    const overlayAfterOk = readLocalJson<Record<string, { title?: string; agentId?: string; workspacePath?: string }>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    expect(overlayAfterOk.s_ok?.title).toBe('Server Title');
+    expect(overlayAfterOk.s_ok?.agentId).toBe('codex');
+    expect(overlayAfterOk.s_ok?.workspacePath).toBe('/ws/proj');
   });
 });
