@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 跨会话全文检索与安卓回环对齐：新增 `sessionSearchClient.ts` 与 `SidebarSearchHits.tsx`，在 `server-hub`/`android-standalone` 模式下为侧边栏与 `Ctrl+K` 命令面板接入 `GET /v1/sessions/search` 防抖分页检索，支持跳转非活跃分支（自动定位最深叶节点、展开折叠历史并高亮滚入视口）；Android 回环路由补齐 `GET /v1/sessions/search` 大小写不敏感标题/正文检索与分页响应。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

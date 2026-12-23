@@ -15,12 +15,12 @@ import type {
 import type {
   ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId, OsmatHomeMetadata, OsmatProductStore,
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
-  QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SessionFilterKind,
+  QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SearchJumpTarget, SessionFilterKind,
 } from '../types/product';
 import {
   appendQueuedItemToRecord, clearSessionQueueInRecord, createQueuedFollowUpItem,
   mergeStreamingSessionHistory, removeQueuedItemFromRecord, resolveAttachmentScopeKey,
-  WELCOME_ATTACHMENT_SCOPE,
+  resolveLeafIdContainingEntry, WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import {
@@ -102,6 +102,8 @@ export function useProductStore(): OsmatProductStore {
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
+  const [searchJumpTarget, setSearchJumpTarget] = useState<SearchJumpTarget | null>(null);
+  const clearSearchJumpTarget = useCallback(() => setSearchJumpTarget(null), []);
   const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? DEFAULT_PRODUCT_SETTINGS);
   const [selectedModelId, setSelectedModelIdState] = useState(initialComposer?.modelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId);
   const [strengthProfile, setStrengthProfileState] = useState<ModelStrengthProfile>(initialComposer?.strengthProfile ?? 'auto');
@@ -212,7 +214,7 @@ export function useProductStore(): OsmatProductStore {
 
   const selectSessionAbortRef = useRef<AbortController | null>(null);
   const hydratedSessionLruRef = useRef<string[]>([]);
-  const loadHistory = useCallback(async (id: string) => {
+  const loadHistory = useCallback(async (id: string): Promise<PersistentChatSession | null> => {
     const seq = ++selectSessionSeqRef.current;
     selectSessionAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -220,24 +222,33 @@ export function useProductStore(): OsmatProductStore {
     setHistory({ id, state: 'loading' });
     const before = sessionsRef.current.find(s => s.sessionId === id);
     const fresh = await fetchProductSession(id, ctrl.signal).catch(() => null);
-    if (seq !== selectSessionSeqRef.current || activeSessionIdRef.current !== id || deletedSessionIdsRef.current.has(id)) return;
+    if (seq !== selectSessionSeqRef.current || activeSessionIdRef.current !== id || deletedSessionIdsRef.current.has(id)) return null;
     if (!fresh || fresh.sessionId !== id || !Array.isArray(fresh.entries)) {
       setHistory({ id, state: 'failed' });
-      return;
+      return null;
     }
     setHistory(null);
     recordHydratedSession(hydratedSessionLruRef.current, id);
     const live = streamingRunRef.current?.sessionId === id ? liveEntriesRef.current : null;
-    setSessions(previous => pruneCachedSessionEntries(hydratedSessionLruRef.current, sortSessionsList(previous.map(session => {
-      if (session.sessionId !== id) return session;
-      if (live) return mergeStreamingSessionHistory(fresh, session, live);
-      if (session.activeLeafId !== before?.activeLeafId && session.entries.length) {
-        // A reattached run may already have ended while the first history request was pending.
-        if (!before?.entries.length && session.entries[0]?.kind !== 'user') return mergeStreamingSessionHistory(fresh, session, session.entries);
-        return session;
-      }
-      return fresh;
-    })), id, streamingRunRef.current?.sessionId ?? null, getActiveConnectionInfo().mode !== 'browser-local'));
+    let resolvedSession: PersistentChatSession = fresh;
+    setSessions(previous => {
+      const exists = previous.some(session => session.sessionId === id);
+      const mapped = exists ? previous.map(session => {
+        if (session.sessionId !== id) return session;
+        if (live) { resolvedSession = mergeStreamingSessionHistory(fresh, session, live); return resolvedSession; }
+        if (session.activeLeafId !== before?.activeLeafId && session.entries.length) {
+          if (!before?.entries.length && session.entries[0]?.kind !== 'user') {
+            resolvedSession = mergeStreamingSessionHistory(fresh, session, session.entries);
+            return resolvedSession;
+          }
+          resolvedSession = session;
+          return session;
+        }
+        return fresh;
+      }) : [fresh, ...previous];
+      return pruneCachedSessionEntries(hydratedSessionLruRef.current, sortSessionsList(mapped), id, streamingRunRef.current?.sessionId ?? null, getActiveConnectionInfo().mode !== 'browser-local');
+    });
+    return resolvedSession;
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
@@ -367,8 +378,7 @@ export function useProductStore(): OsmatProductStore {
 
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 
-  const selectSession = useCallback((id: string) => {
-    const alreadyActive = activeSessionIdRef.current === id;
+  const applySessionSelection = useCallback((id: string) => {
     setActiveSessionId(id); setActivePageState('chat'); setDrawerOpen(false);
     const found = sessionsRef.current.find((s) => s.sessionId === id);
     if (found) {
@@ -387,12 +397,37 @@ export function useProductStore(): OsmatProductStore {
         setSelectedWorkspacePathState('');
       }
     }
+  }, [setActiveSessionId, setDrawerOpen]);
+
+  const selectSession = useCallback((id: string) => {
+    const alreadyActive = activeSessionIdRef.current === id;
+    if (!alreadyActive) setSearchJumpTarget(null);
+    applySessionSelection(id);
     void loadHistory(id);
     if (alreadyActive) void reattachActiveSessionRunRef.current(id);
-  }, [loadHistory, setActiveSessionId, setDrawerOpen]);
+  }, [applySessionSelection, loadHistory]);
+
+  const jumpToSessionEntry = useCallback(async (sessionId: string, entryId?: string, query?: string) => {
+    const sid = sessionId.trim();
+    if (!sid) return;
+    const cleanEntryId = entryId?.trim() ?? '';
+    const cleanQuery = query?.trim() ?? '';
+    setSearchJumpTarget(null);
+    applySessionSelection(sid);
+    const loaded = (await loadHistory(sid)) ?? sessionsRef.current.find((s) => s.sessionId === sid) ?? null;
+    if (!cleanEntryId || !loaded || activeSessionIdRef.current !== sid) return;
+    const resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, loaded.activeLeafId);
+    if (resolved.found && !resolved.onActiveBranch && resolved.targetLeafId) {
+      await switchSessionBranchLeaf(sid, resolved.targetLeafId);
+    }
+    if (activeSessionIdRef.current === sid) {
+      setSearchJumpTarget({ sessionId: sid, entryId: cleanEntryId, ...(cleanQuery ? { query: cleanQuery } : {}) });
+    }
+  }, [applySessionSelection, loadHistory, switchSessionBranchLeaf]);
 
   const openWelcome = useCallback(() => {
     selectSessionSeqRef.current += 1;
+    setSearchJumpTarget(null);
     const defaults = localComposerDefaults({ agents, models, workspaces, hostCapabilities, settings });
     restoreComposer(defaults);
     setExecutionPlaneState(settings.defaultExecutionPlane);
@@ -717,7 +752,8 @@ export function useProductStore(): OsmatProductStore {
     sessions, sessionsUnavailable, activeSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
     sessionHistory: history?.id === activeSessionId ? history.state : undefined,
     setSessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession,
-    archiveSession, deleteSession, branchFromEntry, switchSessionBranchLeaf, exportSessionMarkdown, selectedModelId, setSelectedModelId,
+    archiveSession, deleteSession, branchFromEntry, switchSessionBranchLeaf,
+    searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, selectedModelId, setSelectedModelId,
     strengthProfile, setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane,
     effortLevel, setEffortLevel,
     get composerText() { return getComposerText(); },
@@ -741,7 +777,8 @@ export function useProductStore(): OsmatProductStore {
     browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
     sessions, sessionsUnavailable, activeSessionId, activeSession, sessionFilter, history,
     sessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession, archiveSession,
-    deleteSession, branchFromEntry, switchSessionBranchLeaf, exportSessionMarkdown, selectedModelId, setSelectedModelId, strengthProfile,
+    deleteSession, branchFromEntry, switchSessionBranchLeaf,
+    searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, selectedModelId, setSelectedModelId, strengthProfile,
     setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane, effortLevel,
     quotes, addQuote, removeQuote, clearQuotes, attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts,

@@ -653,4 +653,92 @@ internal object SessionStoreSupport {
             },
         )
     }
+
+    data class SessionSearchHit(
+        val sessionId: String,
+        val title: String,
+        val updatedAt: String,
+        val snippet: String,
+        val entryId: String? = null,
+    ) {
+        fun toJson(): JsonObject = buildJsonObject {
+            put("sessionId", sessionId)
+            put("title", title)
+            put("updatedAt", updatedAt)
+            put("snippet", snippet)
+            if (!entryId.isNullOrBlank()) put("entryId", entryId)
+        }
+    }
+
+    fun extractSearchSnippet(raw: String, query: String, maxLen: Int = 180): String {
+        val cleaned = raw.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.length <= maxLen) return cleaned
+        val idx = cleaned.indexOf(query, ignoreCase = true)
+        if (idx < 0) return cleaned.take(maxLen - 1).trimEnd() + "…"
+        val halfBefore = (maxLen - query.length).coerceAtLeast(0) / 3
+        val start = (idx - halfBefore).coerceAtLeast(0)
+        val end = (start + maxLen).coerceAtMost(cleaned.length)
+        val adjustedStart = (end - maxLen).coerceAtLeast(0)
+        val prefix = if (adjustedStart > 0) "…" else ""
+        val suffix = if (end < cleaned.length) "…" else ""
+        return prefix + cleaned.substring(adjustedStart, end).trim() + suffix
+    }
+
+    fun searchSessions(
+        sessions: List<SecureConfigStore.StoredSessionRecord>,
+        query: String,
+        limit: Int = 20,
+        offset: Int = 0,
+    ): List<SessionSearchHit> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return emptyList()
+        val capped = limit.coerceIn(1, 100)
+        val safeOffset = offset.coerceAtLeast(0)
+        val allHits = ArrayList<SessionSearchHit>()
+
+        for (record in sessions) {
+            val updatedIso = Instant.ofEpochMilli(record.updatedAt).toString()
+            var matchedMessage = false
+            var projectedByMsgIdx: Map<Int, String>? = null
+            for (idx in record.messages.indices.reversed()) {
+                val msg = record.messages[idx]
+                val body = when {
+                    msg.content.contains(clean, ignoreCase = true) -> msg.content
+                    extractEffectiveThinking(msg).contains(clean, ignoreCase = true) -> extractEffectiveThinking(msg)
+                    else -> null
+                } ?: continue
+                if (projectedByMsgIdx == null) {
+                    val refs = projectEntries(record)
+                    projectedByMsgIdx = refs
+                        .groupBy { it.messageIndex }
+                        .mapValues { (_, list) ->
+                            list.firstOrNull { it.kind != "tool_call" }?.entryId ?: list.first().entryId
+                        }
+                }
+                val entryId = projectedByMsgIdx[idx] ?: msg.entryId.ifBlank { "${record.id}_msg_$idx" }
+                allHits.add(
+                    SessionSearchHit(
+                        sessionId = record.id,
+                        title = record.title,
+                        updatedAt = updatedIso,
+                        snippet = extractSearchSnippet(body, clean),
+                        entryId = entryId,
+                    ),
+                )
+                matchedMessage = true
+            }
+            if (!matchedMessage && record.title.contains(clean, ignoreCase = true)) {
+                allHits.add(
+                    SessionSearchHit(
+                        sessionId = record.id,
+                        title = record.title,
+                        updatedAt = updatedIso,
+                        snippet = extractSearchSnippet(record.title, clean),
+                        entryId = null,
+                    ),
+                )
+            }
+        }
+        return allHits.drop(safeOffset).take(capped)
+    }
 }

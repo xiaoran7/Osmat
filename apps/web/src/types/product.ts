@@ -129,6 +129,12 @@ export interface ScopedQueuedPrompt {
   text: string;
 }
 
+export interface SearchJumpTarget {
+  sessionId: string;
+  entryId: string;
+  query?: string;
+}
+
 export interface OsmatProductStore {
   // Navigation & Chrome
   activePage: MainPageId;
@@ -210,6 +216,9 @@ export interface OsmatProductStore {
   deleteSession: (id: string) => Promise<void>;
   branchFromEntry: (sessionId: string, entryId: string) => Promise<void>;
   switchSessionBranchLeaf?: (sessionId: string, leafId: string) => Promise<void>;
+  searchJumpTarget?: SearchJumpTarget | null;
+  clearSearchJumpTarget?: () => void;
+  jumpToSessionEntry?: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
 
   // Composer, Tiering, Streaming, Steer & Quotes

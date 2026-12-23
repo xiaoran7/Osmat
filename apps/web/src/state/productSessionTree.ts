@@ -122,6 +122,47 @@ export function buildSiblingBranchIndex(
   return index;
 }
 
+export interface EntryBranchResolution {
+  found: boolean;
+  onActiveBranch: boolean;
+  targetLeafId: string | null;
+}
+
+/**
+ * Resolves whether `entryId` is already on the active branch or lives on an inactive branch,
+ * returning the deepest descendant leaf ID so jumping to `entryId` preserves downstream turns.
+ */
+export function resolveLeafIdContainingEntry(
+  entries: ReadonlyArray<SessionTreeEntry>,
+  entryId: string,
+  activeLeafId?: string | null,
+): EntryBranchResolution {
+  const target = entryId.trim();
+  if (!target || entries.length === 0) {
+    return { found: false, onActiveBranch: false, targetLeafId: null };
+  }
+  if (!entries.some((e) => e.id === target)) {
+    return { found: false, onActiveBranch: false, targetLeafId: null };
+  }
+  const activeBranch = getSessionActiveBranchEntries(entries, activeLeafId);
+  if (activeBranch.some((e) => e.id === target)) {
+    return { found: true, onActiveBranch: true, targetLeafId: null };
+  }
+  const lastChild = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.parentId) lastChild.set(entry.parentId, entry.id);
+  }
+  let current = target;
+  const seen = new Set<string>();
+  while (lastChild.has(current)) {
+    seen.add(current);
+    const next = lastChild.get(current)!;
+    if (seen.has(next)) break;
+    current = next;
+  }
+  return { found: true, onActiveBranch: false, targetLeafId: current };
+}
+
 function activeLeaf(session: PersistentChatSession): string | null {
   const { entries, activeLeafId } = session;
   if (activeLeafId === null) return null;

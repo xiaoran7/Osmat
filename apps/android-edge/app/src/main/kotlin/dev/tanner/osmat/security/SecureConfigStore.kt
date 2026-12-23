@@ -433,6 +433,9 @@ class SecureConfigStore private constructor(
 
     fun getSession(sessionId: String): StoredSessionRecord? = listSessions().firstOrNull { it.id == sessionId }
 
+    internal fun searchSessions(query: String, limit: Int = 20, offset: Int = 0): List<SessionStoreSupport.SessionSearchHit> =
+        SessionStoreSupport.searchSessions(listSessions(), query, limit, offset)
+
     fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(fileLock) {
         val existing = listSessions().toMutableList()
         val idx = existing.indexOfFirst { it.id == session.id }

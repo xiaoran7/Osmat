@@ -61,6 +61,24 @@
 .remote-message.assistant, .ah-assistant-body {
   font-size: 1rem; line-height: 1.65; color: var(--remote-ink); overflow-wrap: anywhere;
 }
+.remote-message.assistant.search-hit-target,
+.remote-message.user.search-hit-target,
+.search-hit-tool-wrap.search-hit-target {
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--amber-border, rgba(217, 155, 38, 0.55));
+  background: color-mix(in oklab, var(--warn-tint, rgba(246, 200, 95, 0.18)) 65%, var(--remote-surface));
+  box-shadow: var(--cds-shadow-sm);
+}
+.search-hit-badge {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--warn-ink, #8a5600);
+}
+:root[data-theme="dark"] .search-hit-badge {
+  color: #f6cb6b;
+}
 .remote-turn-tag { margin-bottom: 4px; font-size: 0.8125rem; font-weight: 500; color: var(--remote-muted); }
 .remote-turn-marker { width: 6px; height: 6px; border-radius: 50%; background: var(--cds-clay); flex-shrink: 0; }
 .remote-msg-copy-btn, .remote-card-mini-copy {
