@@ -228,4 +228,48 @@ describe('Sidebar selection decoupling & row memoization', () => {
     );
     expect(memoBlock).not.toContain('activeTarget');
   });
+
+  it('scopes rendered agent dropdown options to the selected tab (Active vs Archived)', () => {
+    const runners = [makeRunner('ws-a', 'Workstation A')];
+    const activeCodex = makeSession({ runnerId: 'ws-a', hubSessionId: 'hub-1', providerSessionId: 'p1', agent: 'codex', title: 'Active Codex' });
+    const localArchivedClaude = {
+      sessionId: 'loc-arch',
+      title: 'Archived Local Claude',
+      agentId: 'claude',
+      archived: true,
+      updatedAt: '2026-12-23T00:00:00.000Z',
+    };
+    const stubHub = {
+      configured: true,
+      loading: false,
+      error: '',
+      runners,
+      onlineRunners: runners,
+      sessions: [activeCodex],
+      activeTarget: null,
+      activeSession: null,
+      allPendingApprovals: [],
+      allPendingQuestions: [],
+      pendingCountForSession: () => 0,
+      selectRemoteSession: () => {},
+      resumeCandidate: async () => {},
+    } as unknown as AgentHubGlobalStore;
+
+    const activeStore = { ...makeStubStore(), sessions: [localArchivedClaude], sessionFilter: 'all' } as unknown as OsmatProductStore;
+    const archivedStore = { ...makeStubStore(), sessions: [localArchivedClaude], sessionFilter: 'archived' } as unknown as OsmatProductStore;
+
+    const activeHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, { store: activeStore, agentHub: stubHub, isMobile: false })),
+    );
+    const archivedHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, { store: archivedStore, agentHub: stubHub, isMobile: false })),
+    );
+
+    // Only one agent (codex) is active; archived-only claude must not inflate active agentOptions or trigger the agent dropdown.
+    expect(activeHtml).not.toContain('ah-sb-agent-select');
+    expect(activeHtml).not.toContain('Archived Local Claude');
+    expect(archivedHtml).toContain('Archived Local Claude');
+  });
 });

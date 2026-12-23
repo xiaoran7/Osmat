@@ -5,7 +5,16 @@ import {
   type AgentHubSidebarItem,
 } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
-import { combineConversations, filterConversations, LOCAL_DEVICE, resolveDeviceFilter, type Conversation } from '../lib/conversationList';
+import {
+  combineConversations,
+  conversationSelectionKey,
+  filterConversations,
+  LOCAL_DEVICE,
+  partitionConversationsByTab,
+  pickVisibleBatchItems,
+  resolveDeviceFilter,
+  type Conversation,
+} from '../lib/conversationList';
 import {
   buildRemoteArchiveKeys,
   getActiveArchiveScope,
@@ -140,20 +149,32 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     if (immediate) run();
     else warmTimerRef.current = window.setTimeout(run, 70);
   }, [warmRemoteSession, cancelWarm]);
-  const model = useMemo(() => filterConversations(conversations, device, selectedAgentId, deferredSearchQuery, isEn),
-    [conversations, device, selectedAgentId, deferredSearchQuery, isEn]);
   const isRemoteArchived = archiveStore.isArchived;
-  const { activeItemsList, archivedItemsList, pinnedItems } = useMemo(() => {
-    const active: Conversation[] = [];
-    const archived: Conversation[] = [];
-    for (const item of model.items) {
-      if (item.kind === 'local' ? item.session.archived : isRemoteArchived(item)) archived.push(item);
-      else active.push(item);
-    }
-    return { activeItemsList: active, archivedItemsList: archived, pinnedItems: active.filter(item => item.kind === 'local' && item.session.pinned) };
-  }, [isRemoteArchived, model.items]);
-
-  const displayedPool = showArchived ? archivedItemsList : showPinned ? pinnedItems : activeItemsList;
+  const partitioned = useMemo(
+    () => partitionConversationsByTab(conversations, isRemoteArchived),
+    [conversations, isRemoteArchived],
+  );
+  const tabPool = showArchived ? partitioned.archived : showPinned ? partitioned.pinned : partitioned.active;
+  const model = useMemo(
+    () => filterConversations(tabPool, device, selectedAgentId, deferredSearchQuery, isEn),
+    [tabPool, device, selectedAgentId, deferredSearchQuery, isEn],
+  );
+  const displayedPool = model.items;
+  const activeFiltered = useMemo(
+    () => (!showArchived && !showPinned
+      ? model.items
+      : filterConversations(partitioned.active, device, selectedAgentId, deferredSearchQuery, isEn).items),
+    [showArchived, showPinned, model.items, partitioned.active, device, selectedAgentId, deferredSearchQuery, isEn],
+  );
+  const hasPinnedItems = useMemo(
+    () => activeFiltered.some((item) => item.kind === 'local' && item.session.pinned),
+    [activeFiltered],
+  );
+  const visibleItems = useMemo(() => displayedPool.slice(0, visibleCount), [displayedPool, visibleCount]);
+  const selectedVisibleItems = useMemo(
+    () => (batchMode ? pickVisibleBatchItems(visibleItems, batchSelectedKeys) : []),
+    [batchMode, visibleItems, batchSelectedKeys],
+  );
 
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
@@ -240,7 +261,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     const deps = openDepsRef.current;
     if (deps.batchMode) {
       triggerTactileFeedback('tick');
-      toggleBatchKey(item.key);
+      toggleBatchKey(conversationSelectionKey(item));
       return;
     }
     if (!item.canOpen) return;
@@ -348,7 +369,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   );
 
   const handleApplyBatchArchive = async () => {
-    const picked = displayedPool.filter((it) => batchSelectedKeys.has(it.key));
+    const picked = selectedVisibleItems;
     if (picked.length === 0) return;
     triggerTactileFeedback('confirm');
     setBatchSelectedKeys(new Set());
@@ -389,11 +410,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   };
 
-  const visibleItems = displayedPool.slice(0, visibleCount);
   const remaining = Math.max(0, displayedPool.length - visibleItems.length);
   const firstPendingApproval = agentHub.allPendingApprovals?.[0] ?? null;
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
-  const selectedBatchCount = visibleItems.reduce((acc, it) => acc + (batchSelectedKeys.has(it.key) ? 1 : 0), 0);
+  const selectedBatchCount = selectedVisibleItems.length;
   const allVisibleSelected = visibleItems.length > 0 && selectedBatchCount === visibleItems.length;
 
   return (
@@ -477,9 +497,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
               }}
             >
               <span>{t.filterAll}</span>
-              <span className="tabular">{activeItemsList.length}</span>
+              <span className="tabular">{activeFiltered.length}</span>
             </button>
-            {pinnedItems.length || showPinned ? (
+            {hasPinnedItems || showPinned ? (
               <button type="button" role="tab" aria-selected={showPinned}
                 className={`ah-sb-archive-tab${showPinned ? ' active' : ''}`}
                 onClick={() => { store.setSessionFilter('pinned'); resetPagination(); setBatchSelectedKeys(new Set()); }}>
@@ -526,7 +546,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 if (allVisibleSelected) {
                   setBatchSelectedKeys(new Set());
                 } else {
-                  setBatchSelectedKeys(new Set(visibleItems.map((it) => it.key)));
+                  setBatchSelectedKeys(new Set(visibleItems.map(conversationSelectionKey)));
                 }
               }}
             >
@@ -607,13 +627,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     (source.hubSessionId === activeTarget.hubSessionId ||
                       (!!source.providerSessionId && activeProviderKey === source.providerSessionId.toLowerCase()))
                   : item.kind === 'local' && item.session.sessionId === store.activeSessionId);
-                const isChecked = batchMode && batchSelectedKeys.has(item.key);
+                const selectionKey = conversationSelectionKey(item);
+                const isChecked = batchMode && batchSelectedKeys.has(selectionKey);
                 const reconnecting = isSelected && item.status.dotClass === 'running' && hasActiveRetry;
                 const isRenaming = item.kind === 'local' && renamingId === item.session.sessionId;
                 return (
                   <SidebarSessionRow
-                    key={item.kind !== 'local' && item.providerSessionId
-                      ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/') : item.key}
+                    key={selectionKey}
                     item={item}
                     isSelected={isSelected}
                     isChecked={isChecked}

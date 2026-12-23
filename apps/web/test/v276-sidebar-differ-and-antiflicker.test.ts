@@ -7,7 +7,13 @@ import {
   extractSessionDiffsFromItems,
 } from '../src/lib/universalDiffParser';
 import { computeStatusLabelTransitionDelayMs } from '../src/components/LiveTurnProgress';
-import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { enrichSessionsWithRunners, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import {
+  conversationSelectionKey,
+  filterConversations,
+  partitionConversationsByTab,
+  pickVisibleBatchItems,
+} from '../src/lib/conversationList';
 import {
   buildConnectingSessionPlaceholder,
   mergeSlimRunnersWithoutFlash,
@@ -722,5 +728,68 @@ describe('Discovery metadata preservation, offline badge clearing, and hello TTL
     expect(tracker.finishAttempt('r3', fast2.token, true, t0 + 30)).toBe(true);
     expect(tracker.finishAttempt('r3', slow2.token, true, t0 + 10_000)).toBe(false);
     expect(tracker.isStale('r3', t0 + 30 + HELLO_TTL_MS)).toBe(true);
+  });
+});
+
+describe('Sidebar tab-scoped agent counts, visible batch actions & promotion-stable keys', () => {
+  const makeRemoteItem = (
+    idx: number,
+    agent: string,
+    kind: 'bound' | 'candidate' = 'bound',
+    providerSessionId: string | undefined = `Prov-${idx}`,
+  ): AgentHubSidebarItem => ({
+    key: kind === 'candidate' ? `cand:r1:${providerSessionId ?? idx}` : `bound:r1:hub-${idx}`,
+    kind,
+    runnerId: 'r1',
+    runnerLabel: 'Studio',
+    hubSessionId: kind === 'bound' ? `hub-${idx}` : undefined,
+    providerSessionId,
+    title: `Session ${idx}`,
+    agent,
+    normalizedAgent: agent,
+    workspacePath: '/repo',
+    workspaceLeaf: 'repo',
+    lastActivityAtMs: 10_000 - idx,
+    status: { dotClass: 'idle', badgeKind: 'none', badgeLabel: '' },
+    pendingCount: 0,
+    canOpen: true,
+  });
+
+  it('scopes agent dropdown counts to the active tab and retains 0 only for an explicitly selected absent agent', () => {
+    const items = [makeRemoteItem(1, 'codex'), makeRemoteItem(2, 'osmat'), makeRemoteItem(3, 'claude'), makeRemoteItem(4, 'claude')];
+    const archived = new Set(['bound:r1:hub-3', 'bound:r1:hub-4']);
+    const partitioned = partitionConversationsByTab(items, (it) => archived.has(it.key));
+
+    const activeAll = filterConversations(partitioned.active, 'all', 'all', '', true);
+    expect(activeAll.agentOptions.map((o) => [o.id, o.count])).toEqual([['all', 2], ['codex', 1], ['osmat', 1]]);
+
+    const activeSelectedClaude = filterConversations(partitioned.active, 'all', 'claude', '', true);
+    expect(activeSelectedClaude.agentOptions.find((o) => o.id === 'claude')?.count).toBe(0);
+    expect(activeSelectedClaude.items).toHaveLength(0);
+
+    const archivedAll = filterConversations(partitioned.archived, 'all', 'all', '', true);
+    expect(archivedAll.agentOptions.map((o) => [o.id, o.count])).toEqual([['all', 2], ['claude', 2]]);
+  });
+
+  it('excludes off-page checked rows pushed past PAGE_SIZE = 24 from batch execution', () => {
+    const pool = Array.from({ length: 26 }, (_, i) => makeRemoteItem(i, 'codex'));
+    const selected = new Set([conversationSelectionKey(pool[0]!), conversationSelectionKey(pool[23]!)]);
+    const shifted = [makeRemoteItem(99, 'codex'), ...pool];
+    const visible = shifted.slice(0, 24);
+    const picked = pickVisibleBatchItems(visible, selected);
+    expect(picked.map((it) => it.key)).toEqual([pool[0]!.key]);
+  });
+
+  it('preserves batch checked state across candidate-to-bound promotion and falls back to item.key when providerSessionId is absent', () => {
+    const cand = makeRemoteItem(7, 'codex', 'candidate', 'PROV-7');
+    const promoted = makeRemoteItem(7, 'codex', 'bound', 'prov-7');
+    const noProvider: AgentHubSidebarItem = { ...makeRemoteItem(8, 'codex', 'candidate'), providerSessionId: undefined };
+    expect(conversationSelectionKey(cand)).toBe('r1/prov-7');
+    expect(conversationSelectionKey(promoted)).toBe('r1/prov-7');
+    expect(conversationSelectionKey(noProvider)).toBe(noProvider.key);
+
+    const selected = new Set([conversationSelectionKey(cand), conversationSelectionKey(noProvider)]);
+    const picked = pickVisibleBatchItems([promoted, noProvider], selected);
+    expect(picked.map((it) => it.key)).toEqual([promoted.key, noProvider.key]);
   });
 });
