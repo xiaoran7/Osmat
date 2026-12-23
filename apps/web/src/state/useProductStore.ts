@@ -147,6 +147,7 @@ export function useProductStore(): OsmatProductStore {
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >(async () => false);
   const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
+  const refreshCompiledPromptRef = useRef<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>(async () => {});
   const composerRef = useRef({ agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models });
 
   composerRef.current = { agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models };
@@ -200,7 +201,7 @@ export function useProductStore(): OsmatProductStore {
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
   useEffect(() => {
@@ -344,15 +345,21 @@ export function useProductStore(): OsmatProductStore {
     };
   }, [connectionMode, refreshBootstrap]);
 
-  const refreshCompiledPrompt = useCallback(async (invalidate = false) => {
+  const refreshCompiledPrompt = useCallback(async (invalidate = false, overrideLeafId?: string | null) => {
     const seq = ++promptCompileSeqRef.current;
+    const targetLeafId = overrideLeafId !== undefined
+      ? overrideLeafId
+      : sessionsRef.current.find((s) => s.sessionId === activeSessionId)?.activeLeafId;
     const compiled = await compileProductPrompt({
-      sessionId: activeSessionId || undefined, modelId: selectedModelId, strengthProfile,
+      sessionId: activeSessionId || undefined,
+      ...(targetLeafId !== undefined ? { activeLeafId: targetLeafId } : {}),
+      modelId: selectedModelId, strengthProfile,
       workspacePath: selectedWorkspacePath || undefined, harnessMode, executionPlane,
       startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models, invalidate,
     });
     if (seq === promptCompileSeqRef.current) setCompiledPrompt(compiled);
   }, [activeSessionId, selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane, settings.startInstruction, memory, skills, hostCapabilities, models]);
+  refreshCompiledPromptRef.current = refreshCompiledPrompt;
   useEffect(() => {
     if ((!rightSidebarOpen || rightSidebarTab !== 'prompts') && !modals.settings) return;
     const timer = setTimeout(() => { void refreshCompiledPrompt(false); }, 180);

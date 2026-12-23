@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 分支谱系 Prompt 缓存与树派生分支待办隔离
+
+- 分支隔离与缓存复用：`@osmat/protocol` 新增纯函数 `resolveBranchTodos` 与 `deriveBranchPromptKey`，`ProductStore`（`getSession`/`getSessionPage`/`updateSession`/`branchSession`/`truncateSessionEntries`）按活动分支投影待办并仅在会话树无 `todo_write` 记录时回退兼容旧 SQLite `todos_json`；`SessionPromptCache` 升级为按 `(sessionId, branchKey)` 隔离的每会话有界 LRU 槽位并保持单参调用兼容，压缩与工具发现不再污染兄弟分支或祖先分叉点，B→A 切回直接命中分支缓存；Web 端 `createBranchSwitcher` 同步服务端返回的分支 `todos`、立即清空陈旧 `compiledPrompt` 并携带 `activeLeafId` 刷新，使 `ComposerContextRing` 无需打开 Prompts 侧栏即可反映目标分支 Token 用量。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

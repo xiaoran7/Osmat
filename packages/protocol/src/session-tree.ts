@@ -1,4 +1,110 @@
 import type { SessionTreeEntry } from './harness.js';
+import type { TodoChecklistItem, TodoChecklistStatus } from './v2-product.js';
+
+export const ROOT_BRANCH_PROMPT_KEY = '__root__';
+
+export function resolveEffectiveSessionLeafId(
+  entries?: readonly SessionTreeEntry[],
+  activeLeafId?: string | null,
+): string | null {
+  if (!entries || entries.length === 0) return null;
+  if (activeLeafId === undefined) return entries[entries.length - 1]?.id ?? null;
+  if (activeLeafId === null) return null;
+  const trimmed = activeLeafId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function deriveBranchPromptKey(
+  entries?: readonly SessionTreeEntry[],
+  activeLeafId?: string | null,
+): string {
+  const leafId = resolveEffectiveSessionLeafId(entries, activeLeafId);
+  return leafId ?? ROOT_BRANCH_PROMPT_KEY;
+}
+
+function parseTodoWriteToolResult(content: string | undefined): TodoChecklistItem[] | null {
+  if (!content) return null;
+  try {
+    const parsed = JSON.parse(content) as { ok?: boolean; todos?: unknown };
+    if (!parsed || typeof parsed !== 'object' || parsed.ok === false || !Array.isArray(parsed.todos)) {
+      return null;
+    }
+    return parsed.todos.map((item, idx) => {
+      const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const rawStatus = String(rec.status ?? 'pending');
+      const status: TodoChecklistStatus =
+        rawStatus === 'in_progress' || rawStatus === 'completed' ? rawStatus : 'pending';
+      return {
+        id: String(rec.id ?? `todo-${idx + 1}`).trim() || `todo-${idx + 1}`,
+        title: String(rec.title ?? `Step ${idx + 1}`).trim(),
+        status,
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+function isTodoWriteResultEntry(entry: SessionTreeEntry): boolean {
+  return (
+    entry.kind === 'tool_result' &&
+    entry.toolName === 'todo_write' &&
+    !entry.isError &&
+    entry.toolStatus !== 'blocked' &&
+    entry.toolStatus !== 'failed'
+  );
+}
+
+export function hasTodoWriteEntries(entries?: readonly SessionTreeEntry[]): boolean {
+  if (!entries || entries.length === 0) return false;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (isTodoWriteResultEntry(entry) && parseTodoWriteToolResult(entry.content) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure branch-scoped todo resolver:
+ * - Walks the active branch from `effectiveLeafId` to root and extracts the latest valid `todo_write` snapshot.
+ * - Falls back to `fallbackTodos` (`sessions.todos_json`) ONLY when the session tree contains zero `todo_write`
+ *   entries, preserving legacy sessions while keeping sibling branches without `todo_write` strictly empty.
+ */
+export function resolveBranchTodos(
+  entries: readonly SessionTreeEntry[],
+  activeLeafId?: string | null,
+  fallbackTodos?: readonly TodoChecklistItem[],
+): TodoChecklistItem[] {
+  if (!hasTodoWriteEntries(entries)) {
+    return (fallbackTodos ?? []).map((t) => ({ ...t }));
+  }
+  const leafId = resolveEffectiveSessionLeafId(entries, activeLeafId);
+  if (!leafId) return [];
+
+  const byId = new Map<string, SessionTreeEntry>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    byId.set(entry.id, entry);
+  }
+  if (!byId.has(leafId)) return [];
+
+  const visited = new Set<string>();
+  let cursorId: string | null = leafId;
+  while (cursorId !== null) {
+    if (visited.has(cursorId)) break;
+    const node = byId.get(cursorId);
+    if (!node) break;
+    visited.add(cursorId);
+    if (isTodoWriteResultEntry(node)) {
+      const parsed = parseTodoWriteToolResult(node.content);
+      if (parsed !== null) return parsed;
+    }
+    cursorId = node.parentId;
+  }
+  return [];
+}
 
 export interface TruncateSessionEntriesOptions {
   keepCount?: number;

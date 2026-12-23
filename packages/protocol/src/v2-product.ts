@@ -354,12 +354,18 @@ export interface WebFetchResult {
 }
 
 export interface PromptCachePort {
-  get(sessionId: string): CompiledSystemPrompt | undefined;
-  set(sessionId: string, prompt: CompiledSystemPrompt): void;
-  has(sessionId: string): boolean;
-  invalidate(sessionId: string): boolean;
+  get(sessionId: string, branchKey?: string): CompiledSystemPrompt | undefined;
+  set(sessionId: string, prompt: CompiledSystemPrompt, branchKey?: string): void;
+  has(sessionId: string, branchKey?: string): boolean;
+  invalidate(sessionId: string, branchKey?: string): boolean;
   invalidateAll?(): void;
-  getLastPrefixHash?(sessionId: string): string | undefined;
+  getLastPrefixHash?(sessionId: string, branchKey?: string): string | undefined;
+  advanceBranchKey?(
+    sessionId: string,
+    fromBranchKey: string,
+    toBranchKey: string,
+    opts?: { keepFrom?: boolean },
+  ): boolean;
 }
 
 export interface DeclarativeMemoryStorePort {

@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
@@ -292,6 +292,12 @@ export class ProductStore {
     return out.map((m) => summaryRowToSession(m, [], true));
   }
 
+  private cloneSessionWithBranchTodos(session: PersistentChatSession): PersistentChatSession {
+    const cloned = cloneSession(session);
+    cloned.todos = resolveBranchTodos(session.entries, session.activeLeafId, session.todos);
+    return cloned;
+  }
+
   listSessions(includeArchived = false): PersistentChatSession[] {
     const out: SessionSummaryRow[] = [];
     for (const meta of this.sessionMeta.values()) {
@@ -300,13 +306,13 @@ export class ProductStore {
     out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
     return out.map((m) => {
       const full = this.getOrLoadSessionRef(m.sessionId);
-      return full ? cloneSession(full) : summaryRowToSession(m, [], false);
+      return full ? this.cloneSessionWithBranchTodos(full) : summaryRowToSession(m, [], false);
     });
   }
 
   getSession(id: string): PersistentChatSession | undefined {
     const found = this.getOrLoadSessionRef(id.trim());
-    return found ? cloneSession(found) : undefined;
+    return found ? this.cloneSessionWithBranchTodos(found) : undefined;
   }
 
   /** Paginated window access for very long sessions. */
@@ -324,7 +330,7 @@ export class ProductStore {
     const offset = Math.max(0, opts?.offset ?? 0);
     const slice = opts?.limit !== undefined ? full.entries.slice(offset, offset + Math.max(1, opts.limit)) : full.entries;
     return {
-      session: { ...full, entries: slice.map(cloneEntry), todos: full.todos.map((t) => ({ ...t })) },
+      session: { ...full, entries: slice.map(cloneEntry), todos: resolveBranchTodos(full.entries, full.activeLeafId, full.todos) },
       totalEntries,
     };
   }
@@ -368,16 +374,22 @@ export class ProductStore {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
+    const prevLeafId = meta.activeLeafId;
     const hot = this.hotSessions.get(cleanId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
+    const full = hot ?? this.getOrLoadSessionRef(cleanId);
+    if (full && meta.activeLeafId !== prevLeafId && !Array.isArray(patch.todos)) {
+      const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
+      meta.todos = projected;
+      full.todos = projected.map((t) => ({ ...t }));
+    }
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
       this.bumpSessionRevision(cleanId);
       if (this.sqlite) this.sqlite.scheduleUpdateSessionMeta(meta);
       else this.writer?.markSessionDirty(cleanId);
     }
-    const full = hot ?? this.getOrLoadSessionRef(cleanId);
-    return full ? cloneSession(full) : undefined;
+    return full ? this.cloneSessionWithBranchTodos(full) : undefined;
   }
 
   /** Zero-copy hot-path todos update for streaming tool callbacks. */
@@ -472,6 +484,7 @@ export class ProductStore {
     const sliced = sliceEntriesUpToBranch(source.entries, entryId);
     if (sliced === null) return undefined;
     const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, source.todos);
     return this.createSession({
       title: newTitle?.trim() || `${source.title} (分支)`,
       workspaceLabel: source.workspaceLabel,
@@ -483,7 +496,7 @@ export class ProductStore {
       harnessMode: source.harnessMode,
       executionPlane: source.executionPlane,
       entries: sliced,
-      todos: source.todos,
+      todos: branchTodos,
       parentSessionId: source.sessionId,
       ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
       ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
@@ -500,6 +513,7 @@ export class ProductStore {
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
+    const hadTodoWrites = hasTodoWriteEntries(existing.entries);
     const pruned = truncateSessionTreeEntries(existing.entries, opts);
     if (!pruned) return undefined;
     existing.entries = pruned.entries;
@@ -509,6 +523,11 @@ export class ProductStore {
     } else {
       delete existing.activeLeafId;
       delete meta.activeLeafId;
+    }
+    if (hadTodoWrites) {
+      const projected = resolveBranchTodos(existing.entries, existing.activeLeafId, []);
+      existing.todos = projected;
+      meta.todos = projected.map((t) => ({ ...t }));
     }
     this.buildEntryIndex(cleanId, existing.entries);
     const now = new Date().toISOString();

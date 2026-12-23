@@ -9,6 +9,7 @@ import { composerKey } from './composerPreferences';
 import { clearSessionRunUsage } from './ephemeralStores';
 import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
+  CompiledSystemPrompt,
   DeclarativeMemoryState,
   EmbeddedAgentDescriptor,
   MemoryMutationResult,
@@ -236,9 +237,17 @@ export function pruneCachedSessionEntries(
   return changed ? pruned : sessions;
 }
 
+export interface BranchSwitcherHooks {
+  activeSessionIdRef?: MutableRefObject<string>;
+  setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  refreshCompiledPrompt?: (invalidate?: boolean, overrideLeafId?: string | null) => Promise<void> | void;
+}
+
 // Serialize PATCH requests for each session so the last selection also wins on the server.
 export function createBranchSwitcher(
-  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>, pushToast: (message: string) => void,
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>,
+  pushToast: (message: string) => void,
+  hooks?: BranchSwitcherHooks,
 ) {
   const pending = new Map<string, Promise<void>>();
   return async (sessionId: string, leafId: string) => {
@@ -251,7 +260,17 @@ export function createBranchSwitcher(
         return;
       }
       clearSessionRunUsage(sid);
-      setSessions(prev => prev.map(s => s.sessionId === sid ? { ...s, activeLeafId: leaf } : s));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.sessionId === sid
+            ? { ...s, activeLeafId: leaf, ...(Array.isArray(updated.todos) ? { todos: updated.todos } : {}) }
+            : s,
+        ),
+      );
+      if (!hooks?.activeSessionIdRef || hooks.activeSessionIdRef.current === sid) {
+        hooks?.setCompiledPrompt?.(null);
+        void hooks?.refreshCompiledPrompt?.(false, leaf);
+      }
     };
     const previous = pending.get(sid);
     const request = previous ? previous.then(save) : save();
@@ -267,17 +286,28 @@ export function useProductStoreAux(params: {
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
   setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
   addQuote: (label: string, text: string) => void;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }) {
   const {
     selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setHostCapabilities, addQuote, pushToast,
   } = params;
 
   const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
-  const switchSessionBranchLeaf = useMemo(() => createBranchSwitcher(setSessions, pushToast), [setSessions, pushToast]);
+  const switchSessionBranchLeaf = useMemo(
+    () =>
+      createBranchSwitcher(setSessions, pushToast, {
+        activeSessionIdRef,
+        setCompiledPrompt,
+        refreshCompiledPrompt: (invalidate, overrideLeafId) => refreshCompiledPromptRef?.current(invalidate, overrideLeafId),
+      }),
+    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef],
+  );
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
   const [skills, setSkills] = useState<SkillDocument[]>([]);
