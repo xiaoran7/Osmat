@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 浮窗选图防遮挡与小窗长输入多图自适应
+
+- Android 浮窗选图生命周期：新增 `FloatingFileChooserCoordinator` 并在 `OsmatWorkOverlayManager` 增加独立的 `fileChooserHidden` 通道，选图期间自动隐藏浮窗让出全部触摸与可视区域并阻止 `onStop()` 误弹浮窗；覆盖选图完成、取消、异常、重入、`onResume` 兜底与 `onDestroy` 路径，保证 `ValueCallback` 恰好回调一次并在退出后恢复先前浮窗状态与 WebView 焦点。
+- 小窗长输入与多图自适应布局：将欢迎页居中容器改为 `justify-content: safe center` 防止顶部裁切，并在 `remote-timeline-composer.css` 中为 `:root[data-osmat-floating]` 与矮窄视口约束输入底座最大高度、紧凑化缩略图与输入区滚动上限、锁定发送栏 `flex-shrink: 0`，确保 312×468dp 及软键盘/125% 字号下顶部不裁切、多图横滑与删图按钮/发送栏始终可达。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

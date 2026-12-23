@@ -493,7 +493,7 @@
 
 /* 4. Minimalist AgentHub Welcome Canvas (replaces bloated dashboard wall) */
 .ah-stage-scroll.is-ah-minimal-centered {
-  justify-content: center;
+  justify-content: safe center;
 }
 .ah-minimal-welcome-wrap {
   width: 100%;
