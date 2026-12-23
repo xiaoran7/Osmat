@@ -31,7 +31,7 @@ import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
-import type { PrepareRunWorkspaceResult } from './routes-collab.js';
+import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { readWorkspaceAgentsMd } from './context-bootstrap.js';
 import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
@@ -459,8 +459,17 @@ export async function handleProductRuntimeRoute(
 
     try {
       const requestedSlotId = typeof body.slotId === 'string' && body.slotId.trim() ? body.slotId.trim() : undefined;
-      const slotRecord = requestedSlotId ? options.collabRuntime?.slots.getSlot(requestedSlotId) : null;
-      const effectiveWsRoot = slotRecord?.worktreePath ?? requestedWsPath ?? workspace.rootDir;
+      const requestedCollabMode = parseDispatchMode(body.collabMode);
+      const slotResolution = options.collabRuntime?.resolveRunWorkspaceTarget({
+        workspaceRoot: requestedWsPath ?? workspace.rootDir,
+        slotId: requestedSlotId,
+        collabMode: requestedCollabMode,
+      });
+      if (slotResolution && !slotResolution.ok) {
+        writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: slotResolution.error });
+        return true;
+      }
+      const effectiveWsRoot = slotResolution?.effectiveRoot ?? requestedWsPath ?? workspace.rootDir;
       const baseWorkspace = getOrCreateWorkspaceOps(effectiveWsRoot, workspace, productStore.dataDir);
       const collabPrep = options.collabRuntime?.prepareRunWorkspace({
         runId: runCtrl.runId,
@@ -470,7 +479,7 @@ export async function handleProductRuntimeRoute(
         agentLabel: requestedAgentId,
         taskTitle: session.title || effectivePrompt.slice(0, 80),
         intentSummary: typeof body.intentSummary === 'string' && body.intentSummary.trim() ? body.intentSummary.trim() : effectivePrompt.slice(0, 200),
-        collabMode: body.collabMode === 'readonly' || body.collabMode === 'scoped_shared' || body.collabMode === 'isolated_worktree' ? body.collabMode : undefined,
+        collabMode: requestedCollabMode,
         writeScope: body.writeScope && typeof body.writeScope === 'object' && !Array.isArray(body.writeScope) ? (body.writeScope as { allowGlobs: string[]; protectedHotspots?: string[]; allowHotspots?: boolean }) : undefined,
         slotId: requestedSlotId,
       });

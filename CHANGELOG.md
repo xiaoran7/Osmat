@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复工作树槽位校验与租约守卫：新增 `WorktreeSlotManager.getActiveSlot` 校验可运行状态（`active`/`conflict`）及磁盘 `.git` 存在性（保持 `getSlot` 查询语义不变）；`CollabRuntime` 与 `/v1/runs/stream`、ACP `session/prompt` 在工作区初始化前快速拒绝失效/未知 `slotId` 及无活跃槽位支撑的 `isolated_worktree` 请求（返回 `INVALID_WORKTREE_SLOT` / JSON-RPC `-32602`），杜绝已删目录复活与主仓 `LEASE_SCOPE_OVERLAP`/`HOTSPOT_PROTECTED` 绕过；`RepoArbiter.acquireLease` 同步增加缺 `slotId` 拒绝兜底。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
