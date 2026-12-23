@@ -348,12 +348,16 @@ open class PhoneDirectWireClient(
         }
         var currentEvent: String? = null
         val dataLines = ArrayList<String>(4)
+        var sawAnthropicEvent = false
 
         fun processParsedPayload(payload: JsonObject, frameEvent: String?) {
             val evType = payload["type"].strOrNull() ?: frameEvent.orEmpty()
 
             when (protocol) {
-                WireProtocol.MESSAGES -> when (evType) {
+                WireProtocol.MESSAGES -> {
+                    if (evType == "ping") return
+                    sawAnthropicEvent = true
+                    when (evType) {
                     "message_start" -> {
                         st.sawAnthropicStart = true
                         val u = payload["message"].objOrNull()?.get("usage").objOrNull()
@@ -414,7 +418,16 @@ open class PhoneDirectWireClient(
                     "message_delta" -> {
                         payload["delta"].objOrNull()?.get("stop_reason").strOrNull()?.let { sr ->
                             st.sawAnthropicTerminal = true
-                            st.explicitStopReason = when (sr) { "max_tokens" -> "length"; "tool_use" -> "tool_use"; else -> "end_turn" }
+                            if (sr == "refusal") {
+                                if (st.streamError == null) st.streamError = "Anthropic stream refused response (stop_reason: refusal)"
+                                st.explicitStopReason = "error"
+                            } else {
+                                st.explicitStopReason = when (sr) {
+                                    "max_tokens", "model_context_window_exceeded" -> "length"
+                                    "tool_use" -> "tool_use"
+                                    else -> "end_turn"
+                                }
+                            }
                         }
                         val u = payload["usage"].objOrNull()
                         u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
@@ -425,6 +438,7 @@ open class PhoneDirectWireClient(
                     "message_stop" -> st.sawAnthropicTerminal = true
                     "error" -> st.streamError = payload["error"].objOrNull()?.get("message").strOrNull()
                         ?: payload["error"].strOrNull() ?: payload["message"].strOrNull() ?: "Anthropic stream error"
+                    }
                 }
 
                 WireProtocol.RESPONSES -> processResponsesEvent(st, evType, payload)
@@ -439,6 +453,7 @@ open class PhoneDirectWireClient(
                     if (delta != null) {
                         (delta["reasoning_content"].strOrNull() ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
                         delta["content"].strOrNull()?.let(st::emitText)
+                        delta["refusal"].strOrNull()?.let(st::emitText)
                         val calls = delta["tool_calls"].arrOrNull()
                         calls?.forEachIndexed { arrPos, tcEl ->
                             val tcObj = tcEl.objOrNull() ?: return@forEachIndexed
@@ -478,10 +493,15 @@ open class PhoneDirectWireClient(
                     }
                     firstChoice?.get("finish_reason").strOrNull()?.takeIf { it.isNotEmpty() }?.let { fr ->
                         st.sawChatFinishOrDone = true
-                        st.explicitStopReason = when (fr) {
-                            "length" -> "length"
-                            "tool_calls", "function_call" -> "tool_use"
-                            else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                        if (fr == "content_filter") {
+                            if (st.streamError == null) st.streamError = "Chat Completions stream blocked by content_filter"
+                            st.explicitStopReason = "error"
+                        } else {
+                            st.explicitStopReason = when (fr) {
+                                "length" -> "length"
+                                "tool_calls", "function_call" -> "tool_use"
+                                else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                            }
                         }
                     }
                     val u = payload["usage"].objOrNull()
@@ -553,16 +573,23 @@ open class PhoneDirectWireClient(
         val remainingResponses = st.pendingResponses.values.distinct()
         if (st.streamError == null) {
             st.streamError = when (protocol) {
-                WireProtocol.MESSAGES -> if (st.toolAccumulators.isNotEmpty() || (st.sawAnthropicStart && !st.sawAnthropicTerminal)) "Unexpected EOF: Anthropic SSE stream closed before terminal event" else null
+                WireProtocol.MESSAGES -> when {
+                    !sawAnthropicEvent -> "Unexpected EOF: Anthropic SSE stream closed with no events"
+                    st.toolAccumulators.isNotEmpty() || (st.sawAnthropicStart && !st.sawAnthropicTerminal) ->
+                        "Unexpected EOF: Anthropic SSE stream closed before terminal event"
+                    else -> null
+                }
                 WireProtocol.RESPONSES -> if (remainingResponses.isNotEmpty() || (st.sawResponsesStart && !st.sawResponsesTerminal)) "Unexpected EOF: OpenAI Responses SSE stream closed before terminal event" else null
                 WireProtocol.CHAT_COMPLETIONS -> if (st.sawAnyChatChoice && !st.sawChatFinishOrDone) "Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]" else null
                 WireProtocol.GEMINI -> if (st.sawAnyGeminiCandidate && !st.sawGeminiFinish) "Unexpected EOF: Gemini SSE stream closed before finishReason" else null
             }
         }
-        st.toolAccumulators.entries
-            .sortedWith(compareBy<Map.Entry<String, PhoneWireGeminiAndPayloads.ToolAccumulator>> { it.key.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it.key })
-            .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
-        remainingResponses.forEach { finalizeCall(it.id, it.name, it.args.toString().ifEmpty { it.initialArgs }, it.fallbackObj) }
+        if (st.streamError == null) {
+            st.toolAccumulators.entries
+                .sortedWith(compareBy<Map.Entry<String, PhoneWireGeminiAndPayloads.ToolAccumulator>> { it.key.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it.key })
+                .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
+            remainingResponses.forEach { finalizeCall(it.id, it.name, it.args.toString().ifEmpty { it.initialArgs }, it.fallbackObj) }
+        }
 
         val cacheInput = when {
             !st.cacheReported -> null
@@ -581,7 +608,7 @@ open class PhoneDirectWireClient(
     private fun processResponsesEvent(st: PhoneWireGeminiAndPayloads.SseParseState, evType: String, payload: JsonObject) {
         when (evType) {
             "response.created", "response.in_progress" -> st.sawResponsesStart = true
-            "response.output_text.delta" -> payload["delta"].strOrNull()?.let(st::emitText)
+            "response.output_text.delta", "response.refusal.delta" -> payload["delta"].strOrNull()?.let(st::emitText)
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
                 payload["delta"].strOrNull()?.let { st.emitThinking(it, trackReasoning = true) }
             "response.output_item.added" -> {
@@ -643,6 +670,7 @@ open class PhoneDirectWireClient(
                             val p = pEl.objOrNull() ?: return@forEach
                             val pt = p["type"].strOrNull()
                             if (pt == "output_text" || pt == "text") p["text"].strOrNull()?.let(st::emitText)
+                            else if (pt == "refusal") (p["refusal"].strOrNull() ?: p["text"].strOrNull())?.let(st::emitText)
                         }
                     }
                 }
@@ -654,7 +682,13 @@ open class PhoneDirectWireClient(
                 details?.get("cached_tokens").intOrNull()?.let { st.cacheReadTokens = it }
                 details?.get("cache_write_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
                 val status = resp["status"].strOrNull() ?: if (evType == "response.incomplete") "incomplete" else "completed"
-                st.explicitStopReason = if (status == "incomplete") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                val incompleteReason = resp["incomplete_details"].objOrNull()?.get("reason").strOrNull()
+                if (status == "incomplete" && incompleteReason == "content_filter") {
+                    if (st.streamError == null) st.streamError = "OpenAI Responses stream blocked by content_filter"
+                    st.explicitStopReason = "error"
+                } else {
+                    st.explicitStopReason = if (status == "incomplete") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                }
             }
             "response.failed", "error" -> {
                 val rErr = payload["response"].objOrNull()?.get("error")

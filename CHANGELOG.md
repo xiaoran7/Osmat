@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 多协议 SSE 异常流与 Gemini 预算加固：TS 与 Android SSE 解析器在 `streamError`/意外 EOF 后不再冲刷未完成工具调用，修复 Anthropic 纯 `ping` 空流漏判与 Chat Completions 字符串 `error` 字段，准确透出 `model_context_window_exceeded`/`refusal`/`content_filter` 终止原因与拒答文本，并确保 TS Gemini `maxOutputTokens` 严格高于 `thinkingBudget`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
