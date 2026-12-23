@@ -51,6 +51,7 @@ import {
   type UsagePeriod,
 } from './agenthubRemoteFold';
 import { sanitizeSessionTitle } from './agenthubSessionTree';
+import { parseParentProviderSessionId } from './agenthubSubagentTree';
 import { createGuardedStreamFetch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import {
@@ -277,6 +278,7 @@ export async function fetchRemoteSessionsSnapshot(
           : typeof s.provider_session_id === 'string'
             ? s.provider_session_id
             : undefined,
+      parentProviderSessionId: parseParentProviderSessionId(binding) ?? parseParentProviderSessionId(s),
       currentTurnId:
         typeof binding?.current_turn_id === 'string' || binding?.current_turn_id === null
           ? (binding.current_turn_id as string | null)

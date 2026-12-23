@@ -577,3 +577,15 @@
 .ah-swarm-board-item:first-child { padding-top: 0; border-top: 0; }
 .ah-swarm-board-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--remote-ink); }
 .ah-swarm-board-text { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--remote-secondary); white-space: pre-wrap; word-break: break-word; }
+.ah-swarm-head-row { display: flex; align-items: center; gap: 6px; padding-right: 8px; }
+.ah-swarm-head-row > .ah-swarm-head { flex: 1; min-width: 0; }
+.ah-swarm-return-bar { display: flex; justify-content: flex-start; }
+.ah-swarm-back-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px;
+  border-radius: 8px; border: 1px solid var(--remote-line); background: var(--remote-surface);
+  color: var(--remote-ink); font-size: 11.5px; font-weight: 500; white-space: nowrap;
+  cursor: pointer; flex-shrink: 0;
+}
+.ah-swarm-back-btn:hover:not(:disabled) { border-color: var(--cds-clay); background: var(--remote-hover); }
+.ah-swarm-back-btn:disabled { opacity: 0.55; cursor: default; }
+
