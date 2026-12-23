@@ -784,4 +784,3 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   .remote-composer-card textarea { max-height: clamp(36px, 20dvh, 60px); }
   .remote-composer-card:has(.composer-attachment-row) textarea { max-height: clamp(36px, 16dvh, 48px); }
 }
-

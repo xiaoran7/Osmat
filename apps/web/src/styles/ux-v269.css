@@ -588,4 +588,3 @@
 }
 .ah-swarm-back-btn:hover:not(:disabled) { border-color: var(--cds-clay); background: var(--remote-hover); }
 .ah-swarm-back-btn:disabled { opacity: 0.55; cursor: default; }
-
