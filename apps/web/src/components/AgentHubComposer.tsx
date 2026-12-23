@@ -705,7 +705,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         permissionMode={permissionMode}
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
-        onStop={canInterruptTurn && turnTransition !== 'stopping' && canSend && !cmdBusy ? onInterrupt : undefined}
+        onStop={canInterruptTurn && turnTransition !== 'stopping' && canSend && (!cmdBusy || turnTransition === 'starting') ? onInterrupt : undefined}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}
