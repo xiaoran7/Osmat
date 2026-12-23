@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 编排器无障碍悬浮提示原语（WCAG 2.2 SC 1.4.13）
+
+- 抽离共用 `HoverTooltip` / `useHoverTooltip` 原语（`apps/web/src/components/HoverTooltip.tsx`），复用 `useHoverIntent` 与 `registerOverlayBackHandler`，提供捕获阶段 `Escape` 独立关闭（含 IME 守卫且不关闭父级浮层）、200ms 移出宽限期、透明悬停桥接与触屏指针忽略；同步接入 `ContextUsageButton`（覆盖原生与 AgentHub 远端上下文用量环）与 `ComposerEffortOptions` 持续档按钮，并移除 `.ah-effort-infinity::after` 伪元素提示规则。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

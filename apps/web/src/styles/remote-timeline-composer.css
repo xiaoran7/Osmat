@@ -615,15 +615,14 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 }
 .ah-effort-picker:is([data-level="ultra"], [data-level="persistent"]) .ah-effort-infinity::before { box-shadow: none; }
 .ah-effort-infinity[aria-pressed="true"] svg { stroke-width: 2.6; }
-.ah-effort-infinity::after {
-  content: attr(aria-label); position: absolute; bottom: 100%; right: 0; pointer-events: none;
+.ah-effort-infinity-tip {
+  position: absolute; bottom: 100%; right: -5px; z-index: 2; pointer-events: auto;
   border-radius: var(--radius-pill); padding: 6px 11px; background: #191b20; color: white;
-  font-size: .8125rem; white-space: nowrap; box-shadow: 0 4px 14px #0002; opacity: 0;
+  font-size: .8125rem; white-space: nowrap; box-shadow: 0 4px 14px #0002;
 }
-@media (hover: hover) {
-  .ah-effort-infinity:hover::after { opacity: 1; }
+.ah-effort-infinity-tip::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 10px;
 }
-.ah-effort-infinity:focus-visible::after { opacity: 1; }
 .ah-effort-thumb {
   position: absolute;
   left: calc(var(--effort-progress) + var(--extension));
@@ -676,8 +675,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
     position: absolute; display: block; width: 60px; height: 60px; fill: #af7df4;
     pointer-events: none; animation: effort-burst 420ms cubic-bezier(.2,.67,.33,1) both;
   }
-  .ah-effort-infinity::after { transition: opacity 100ms ease-out; }
-  .ah-effort-infinity:is(:hover, :focus-visible)::after { transition-delay: 350ms; }
+  .ah-effort-infinity-tip { animation: osmat-fade-in 100ms ease-out both; }
   .ah-effort-infinity svg { transition: scale 145ms ease-out; }
   .ah-effort-infinity:active svg { scale: .83; }
   .ah-effort-thumb { transition: scale 150ms ease-out, box-shadow 150ms ease-out; transform-origin: left center; }
