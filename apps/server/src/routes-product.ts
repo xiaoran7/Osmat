@@ -56,6 +56,7 @@ export interface OsmatProductRouteOptions {
   adbRunner?: AdbCommandRunner;
   streamTurnOverride?: WireStreamFn;
   fetchImpl?: typeof fetch;
+  onAgentHubAccountChanged?: () => void;
   onShutdownRequested?: () => void;
 }
 
@@ -454,6 +455,14 @@ export async function handleOsmatProductRoute(
       ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
     };
     productStore.updateSettings(patch);
+    const updated = productStore.getSettings();
+    const agentHubAccountChanged =
+      updated.agentHubBaseUrl !== current.agentHubBaseUrl ||
+      updated.agentHubToken !== current.agentHubToken ||
+      updated.agentHubCookie !== current.agentHubCookie;
+    if (agentHubAccountChanged) {
+      options.onAgentHubAccountChanged?.();
+    }
     invalidateMagpieDiscoveryCache();
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });

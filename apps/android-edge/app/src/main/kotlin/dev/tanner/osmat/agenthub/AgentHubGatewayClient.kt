@@ -232,6 +232,7 @@ class AgentHubGatewayClient(
         requestBody: String?,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
         isCancelled: (() -> Boolean)? = null,
+        onConnectionOpened: ((HttpURLConnection?) -> Unit)? = null,
     ): GatewayCallResult {
         if (isRequestCancelled(isCancelled)) return clientAbortedResult()
         val cfg = configStore.getAgentHubConfig()
@@ -273,9 +274,9 @@ class AgentHubGatewayClient(
         }
         val isLongPoll = querySuffix.contains("wait_ms=", ignoreCase = true)
         val allowRetry = upperMethod == "GET" && !isLongPoll
-        val coalesce = allowRetry && isCancelled == null && isCoalesceableReadPath(normalizedPath)
+        val coalesce = allowRetry && isCancelled == null && onConnectionOpened == null && isCoalesceableReadPath(normalizedPath)
         if (!coalesce) {
-            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled)
+            return executeProxyJson(upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg, effectiveReadTimeout, allowRetry, isCancelled, onConnectionOpened)
         }
 
         val flightKey = buildFlightKey(targetUrl, cfg)
@@ -333,6 +334,7 @@ class AgentHubGatewayClient(
         effectiveReadTimeout: Int,
         allowRetry: Boolean,
         isCancelled: (() -> Boolean)? = null,
+        onConnectionOpened: ((HttpURLConnection?) -> Unit)? = null,
     ): GatewayCallResult {
         val maxAttempts = if (allowRetry) MAX_IDEMPOTENT_GET_ATTEMPTS else 1
         var lastResult: GatewayCallResult? = null
@@ -360,6 +362,11 @@ class AgentHubGatewayClient(
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
+                }
+                onConnectionOpened?.invoke(conn)
+                if (onConnectionOpened != null && isRequestCancelled(isCancelled)) {
+                    shouldDisconnect = true
+                    return clientAbortedResult()
                 }
                 if (conn.doOutput && requestBody != null) {
                     conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
@@ -410,6 +417,7 @@ class AgentHubGatewayClient(
                 lastError = e
                 break
             } finally {
+                runCatching { onConnectionOpened?.invoke(null) }
                 if (shouldDisconnect) runCatching { conn?.disconnect() }
             }
         }

@@ -277,7 +277,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     fetchImpl: options.fetchImpl,
   });
   const agentHubClient = new AgentHubGatewayClient(productStore, options.fetchImpl,
-    baseUrl => runnerSidecar.hasConfirmedBindingFor(baseUrl).routes);
+    (baseUrl, authFingerprint) => (authFingerprint ? runnerSidecar.hasConfirmedBindingFor(baseUrl, authFingerprint).routes : []));
   const localRunnerDirect = new LocalOsmatRunnerDirectClient({ runnerSidecar, productStore, fetchImpl: options.fetchImpl });
   const sessionCwds = new Map<string, string>();
   const adbCrossDeviceHandlers = createServerHostToolHandlers({
@@ -367,6 +367,10 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     adbRunner: options.adbRunner,
     streamTurnOverride: options.streamTurnOverride,
     fetchImpl: options.fetchImpl,
+    onAgentHubAccountChanged: () => {
+      localRunnerDirect.invalidateAccountCaches();
+      runnerSidecar.invalidateStatusCache();
+    },
     ...(options.onShutdownRequested || process.env.OSMAT_HOST_SHUTDOWN_TOKEN?.trim() ? { onShutdownRequested: () => { options.onShutdownRequested?.(); if (shutdownHubFn) shutdownAndExit(shutdownHubFn); } } : {}),
   };
   const m1Options = {

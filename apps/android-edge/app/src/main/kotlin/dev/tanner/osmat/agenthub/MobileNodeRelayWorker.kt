@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
@@ -40,12 +41,16 @@ internal class MobileNodeRelayWorker(
     private val authPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
     private val resetGeneration = AtomicLong(0L)
+    private val seenCommandIds = LinkedHashSet<String>()
     private val wakeLock = ReentrantLock()
     private val wakeCondition = wakeLock.newCondition()
     private var wakeSeq: Long = 0L
 
     @Volatile
     private var relayThread: Thread? = null
+
+    @Volatile
+    private var activePollConnection: HttpURLConnection? = null
 
     @Volatile
     private var commandExecutor: ExecutorService? = null
@@ -71,6 +76,8 @@ internal class MobileNodeRelayWorker(
     @Synchronized
     fun stop() {
         if (!relayRunning.compareAndSet(true, false)) return
+        runCatching { activePollConnection?.disconnect() }
+        activePollConnection = null
         signalWake()
         relayThread?.interrupt()
         relayThread = null
@@ -84,8 +91,12 @@ internal class MobileNodeRelayWorker(
     }
 
     fun resetForAccountChange() {
-        resetGeneration.incrementAndGet()
+        synchronized(seenCommandIds) {
+            resetGeneration.incrementAndGet()
+            seenCommandIds.clear()
+        }
         authPaused.set(false)
+        runCatching { activePollConnection?.disconnect() }
         signalWake()
         if (relayRunning.get()) {
             relayThread?.interrupt()
@@ -195,6 +206,13 @@ internal class MobileNodeRelayWorker(
                 pathWithQuery = "/v3/remote/mobile-nodes/$encodedNode/poll?wait_ms=$LONG_POLL_WAIT_MS",
                 requestBody = null,
                 readTimeoutMs = LONG_POLL_READ_TIMEOUT_MS,
+                isCancelled = { !relayRunning.get() || resetGeneration.get() != pollGen },
+                onConnectionOpened = { conn ->
+                    activePollConnection = conn
+                    if (conn != null && (!relayRunning.get() || resetGeneration.get() != pollGen)) {
+                        runCatching { conn.disconnect() }
+                    }
+                },
             )
             if (resetGeneration.get() != pollGen) {
                 Thread.interrupted()
@@ -220,7 +238,7 @@ internal class MobileNodeRelayWorker(
 
             errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
             unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
-            val dispatched = handlePollBody(pollRes.bodyJson, encodedNode, inline = false)
+            val dispatched = handlePollBody(pollRes.bodyJson, encodedNode, inline = false, expectedGeneration = pollGen)
             if (!dispatched) {
                 val elapsed = System.currentTimeMillis() - pollStart
                 if (elapsed < FAST_POLL_FLOOR_MS) {
@@ -234,15 +252,19 @@ internal class MobileNodeRelayWorker(
         pollBodyJson: String,
         encodedNode: String = encodeSegment(nodeId),
         inline: Boolean = true,
+        expectedGeneration: Long = resetGeneration.get(),
     ): Boolean {
+        if (resetGeneration.get() != expectedGeneration) return false
         val obj = runCatching { json.parseToJsonElement(pollBodyJson).asJsonObjectOrNull() }.getOrNull() ?: return false
         val pending = obj["command"].asJsonObjectOrNull() ?: return false
         val commandId = pending["command_id"].asStringOrNull()?.trim().orEmpty()
         if (commandId.isEmpty()) return false
+        if (!tryClaimCommandId(commandId, expectedGeneration)) return false
         val action = pending["action"].asStringOrNull()?.trim().orEmpty()
         val params = pending["params"].asJsonObjectOrNull() ?: buildJsonObject {}
 
         val task = Runnable {
+            if (resetGeneration.get() != expectedGeneration) return@Runnable
             val outcome = if (action.isEmpty()) {
                 buildJsonObject {
                     put("ok", false)
@@ -258,7 +280,8 @@ internal class MobileNodeRelayWorker(
                     }
                 }
             }
-            postCommandResult(encodedNode, commandId, outcome)
+            if (resetGeneration.get() != expectedGeneration) return@Runnable
+            postCommandResult(encodedNode, commandId, outcome, expectedGeneration)
         }
 
         if (inline) {
@@ -278,12 +301,28 @@ internal class MobileNodeRelayWorker(
                 put("code", "COMMAND_QUEUE_FULL")
                 put("message", "Mobile node command queue is full; retry later.")
             }
-            postCommandResult(encodedNode, commandId, busy)
+            postCommandResult(encodedNode, commandId, busy, expectedGeneration)
         }
         return true
     }
 
-    private fun postCommandResult(encodedNode: String, commandId: String, outcome: JsonObject) {
+    private fun tryClaimCommandId(commandId: String, expectedGeneration: Long): Boolean = synchronized(seenCommandIds) {
+        if (resetGeneration.get() != expectedGeneration) return false
+        if (!seenCommandIds.add(commandId)) return false
+        while (seenCommandIds.size > MAX_SEEN_COMMAND_IDS) {
+            val oldest = seenCommandIds.iterator().next()
+            seenCommandIds.remove(oldest)
+        }
+        true
+    }
+
+    private fun postCommandResult(
+        encodedNode: String,
+        commandId: String,
+        outcome: JsonObject,
+        expectedGeneration: Long,
+    ) {
+        if (resetGeneration.get() != expectedGeneration) return
         val replyBody = buildJsonObject {
             put("command_id", commandId)
             put("result", outcome)
@@ -315,6 +354,7 @@ internal class MobileNodeRelayWorker(
         private const val MAX_UNSUPPORTED_BACKOFF_MS = 300_000L
         private const val FAST_POLL_FLOOR_MS = 1_000L
         private const val FAST_POLL_SLEEP_MS = 2_000L
+        private const val MAX_SEEN_COMMAND_IDS = 128
 
         internal fun encodeSegment(raw: String): String =
             URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")

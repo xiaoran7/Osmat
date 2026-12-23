@@ -147,7 +147,12 @@ class OnDeviceAgentRunner(
         }
 
         val existingSession = configStore.getSession(params.sessionId)
-        val rehydrated = OnDeviceAgentHelpers.rehydrateConversation(existingSession?.messages.orEmpty())
+        fun activeAgentHubAccount(): AgentHubAccountScope =
+            AgentHubAccountScope.fromConfig(configStore.getAgentHubConfig())
+        val rehydrated = OnDeviceAgentHelpers.rehydrateConversation(
+            existingSession?.messages.orEmpty(),
+            activeAgentHubAccount = activeAgentHubAccount(),
+        )
         val conversation = rehydrated.messages
         val usedToolCallIds = rehydrated.usedToolCallIds
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
@@ -175,10 +180,14 @@ class OnDeviceAgentRunner(
         var systemPrompt = buildPrompt()
         var checkpointNumber = 0
         fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
-            val snapshot = sessionContext(configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist)
+            val accountScope = activeAgentHubAccount()
+            val snapshot = sessionContext(
+                configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist,
+                activeAccount = accountScope,
+            )
             val result = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, keep, !foldOnly,
                 focus = note, onlyIfSmaller = trigger == "threshold" || trigger == "overflow-recovery",
-                protocol = resolvedProtocol, context = snapshot)
+                protocol = resolvedProtocol, context = snapshot, activeAgentHubAccount = accountScope)
             if (result.compacted) {
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                     role = "compaction", content = result.summary, entryId = "${params.runId}_cp${++checkpointNumber}",
@@ -213,7 +222,9 @@ class OnDeviceAgentRunner(
             OnDeviceAgentHelpers.buildToolSpecs(enabledMcpServers, dovetEnabled) + (crossDeviceBridge?.buildPcControlToolSpecs() ?: emptyList()),
             minimal = resolvedMode == "pi-sovereign", keepRecentTurns = params.keepRecentTurns,
         )
-        contextTools.restoreTools(sessionContext(existingSession?.messages.orEmpty()).tools)
+        contextTools.restoreTools(
+            sessionContext(existingSession?.messages.orEmpty(), activeAccount = activeAgentHubAccount()).tools,
+        )
         fun estimateTokens() = OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation, resolvedProtocol) +
             contextTools.active.sumOf { it.description.length + it.inputSchema.toString().length } / 4
         var lastCheckSize = 0

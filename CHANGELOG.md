@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · AgentHub 跨账号隔离加固（代次守卫、长轮询即时中断与指纹校验）
+
+- Android `MobileNodeRelayWorker` 接入 `resetGeneration` 执行前/上报前双重代次守卫、`AgentHubGatewayClient.proxyJson()` 活跃 `HttpURLConnection` 回调及切号/停止即时 `disconnect()` 中断，并新增有界 `command_id` 去重缓存（切号原子清空）。
+- Android `OnDeviceContextTools`、`OnDeviceAgentHelpers` 与 `OnDeviceAgentRunner` 为 `StoredContext.pcSessions` 写入 AgentHub `origin` 与 `authFingerprint` 标签，在压缩与检查点重放时过滤跨账号或无标签条目（兼容旧会话 JSON 反序列化）。
+- Desktop `/v1/product/settings` 在 AgentHub 网关地址或凭据变更时同步失效 `localRunnerDirect` 与 `runnerSidecar` 缓存；`index.ts` Tailnet 路由查询与 `routes-agenthub-v3.ts` `/hello` 绑定校验统一传入 `expectedAuthFingerprint`。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。

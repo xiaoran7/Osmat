@@ -3,11 +3,13 @@ package dev.tanner.osmat.keepalive
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentTokenUsage
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentToolCall
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentToolSpec
+import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SecureConfigStore.StoredContext
 import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -15,6 +17,43 @@ import kotlinx.serialization.json.put
 
 private val UNRESOLVED_COMMAND_STATUSES = setOf("queued", "indeterminate", "pending")
 private val PC_CONTROL_PERSIST_KEYS = listOf("ok", "runnerId", "hubSessionId", "cursor", "commandId", "status", "state", "code", "local")
+internal const val PC_SESSION_ORIGIN_KEY = "agentHubOrigin"
+internal const val PC_SESSION_AUTH_FP_KEY = "agentHubAuthFingerprint"
+
+internal data class AgentHubAccountScope(
+    val origin: String,
+    val authFingerprint: String,
+) {
+    val isConfigured: Boolean get() = origin.isNotEmpty() && authFingerprint.isNotEmpty()
+
+    companion object {
+        fun fromConfig(cfg: SecureConfigStore.AgentHubGatewayConfig): AgentHubAccountScope =
+            AgentHubAccountScope(
+                origin = HttpOriginGuard.normalizeOrigin(cfg.baseUrl),
+                authFingerprint = SecureConfigStore.computeAgentHubAuthFingerprint(cfg.token, cfg.cookie),
+            )
+    }
+}
+
+internal fun pcSessionHasAccountTag(entry: JsonObject): Boolean =
+    entry.containsKey(PC_SESSION_ORIGIN_KEY) || entry.containsKey(PC_SESSION_AUTH_FP_KEY)
+
+internal fun pcSessionMatchesAccount(entry: JsonObject, activeAccount: AgentHubAccountScope): Boolean {
+    if (!activeAccount.isConfigured) return false
+    val savedOrigin = HttpOriginGuard.normalizeOrigin(entry[PC_SESSION_ORIGIN_KEY].strOrNull())
+    val savedFp = entry[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim().orEmpty()
+    return savedOrigin.isNotEmpty() && savedOrigin == activeAccount.origin &&
+        savedFp.isNotEmpty() && savedFp == activeAccount.authFingerprint
+}
+
+internal fun filterPcSessionsForAccount(
+    pcSessions: List<JsonObject>,
+    activeAccount: AgentHubAccountScope?,
+): List<JsonObject> {
+    if (activeAccount == null) return pcSessions
+    if (!activeAccount.isConfigured) return pcSessions.filterNot { pcSessionHasAccountTag(it) }
+    return pcSessions.filter { pcSessionMatchesAccount(it, activeAccount) }
+}
 
 private fun isUnresolvedCommandStatus(status: String?): Boolean =
     status.isNullOrBlank() || status.lowercase() in UNRESOLVED_COMMAND_STATUSES
@@ -73,7 +112,10 @@ internal fun compactPcControlForPersistence(rawJson: String, maxChars: Int = 16_
     return if (effectiveMessage != null) buildPayload(effectiveMessage, null) else baseNoMsg
 }
 
-internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext {
+internal fun sessionContext(
+    history: List<StoredSessionMessage>,
+    activeAccount: AgentHubAccountScope? = null,
+): StoredContext {
     val last = history.indexOfLast { it.role == "compaction" && it.checkpointContext != null }
     val previous = history.getOrNull(last)?.checkpointContext
     val first = previous?.initialRequest?.takeIf { it.isNotEmpty() }
@@ -81,7 +123,7 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
     val tools = previous?.tools.orEmpty().toMutableSet()
     val sessionMap = LinkedHashMap<Pair<String, String>, PcSessionMergeState>()
 
-    for (saved in previous?.pcSessions.orEmpty()) {
+    for (saved in filterPcSessionsForAccount(previous?.pcSessions.orEmpty(), activeAccount)) {
         val runner = saved["runnerId"].strOrNull()?.trim().orEmpty()
         val hub = saved["hubSessionId"].strOrNull()?.trim().orEmpty()
         val cursor = (saved["after"] ?: saved["cursor"]).longOrNull() ?: continue
@@ -108,6 +150,9 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
         }
         if (entry.toolName != "pc_control") continue
         val page = Json.parseObjectOrNull(entry.content) ?: continue
+        if (activeAccount != null && pcSessionHasAccountTag(page)) {
+            if (!activeAccount.isConfigured || !pcSessionMatchesAccount(page, activeAccount)) continue
+        }
         val runner = page["runnerId"].strOrNull()?.trim().orEmpty()
         val hub = page["hubSessionId"].strOrNull()?.trim().orEmpty()
         val rawCursor = page["cursor"].longOrNull() ?: continue
@@ -176,6 +221,10 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
             s.status?.let { put("status", it) }
             s.state?.let { put("state", it) }
             s.code?.let { put("code", it) }
+            if (activeAccount != null && activeAccount.isConfigured) {
+                put(PC_SESSION_ORIGIN_KEY, activeAccount.origin)
+                put(PC_SESSION_AUTH_FP_KEY, activeAccount.authFingerprint)
+            }
         }
     }
     return StoredContext(first, tools.toList(), sessions)

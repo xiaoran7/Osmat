@@ -40,6 +40,7 @@ describe('AgentHub multi-route reads', () => {
       skipAdbProbe: true, autoStartRunner: false, fetchImpl,
     });
     server.productStore.updateSettings(settings);
+    server.runnerSidecar.syncGatewayHint(gateway, server.productStore.getPublicSettings().agentHubAuthFingerprint);
     return (await server.start(0)).url + '/v3/remote';
   }
 
