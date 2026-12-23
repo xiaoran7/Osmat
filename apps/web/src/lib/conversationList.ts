@@ -67,8 +67,34 @@ export function combineConversations(
     match.pendingCount = Math.max(match.pendingCount, item.pendingCount);
     match.lastActivityAtMs = Math.max(match.lastActivityAtMs ?? 0, item.lastActivityAtMs ?? 0);
   }
-  return items.sort((left, right) => priority(right) - priority(left) ||
-    (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0));
+  return items.sort(
+    (left, right) =>
+      priority(right) - priority(left) ||
+      (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0) ||
+      (left.title ?? '').localeCompare(right.title ?? '') ||
+      left.key.localeCompare(right.key),
+  );
+}
+
+export function resolveDeviceFilter(params: {
+  selectedRunnerId: string;
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[];
+  hasSeparateLocal: boolean;
+  lastLocalRunnerId?: string;
+}): string {
+  const { selectedRunnerId, runners, hasSeparateLocal, lastLocalRunnerId } = params;
+  if (!selectedRunnerId || selectedRunnerId === 'all') return 'all';
+  const localRunner = runners.find(runner => runner.localDirect);
+  if (selectedRunnerId === LOCAL_DEVICE) {
+    return localRunner?.id ?? LOCAL_DEVICE;
+  }
+  if (runners.some(runner => runner.id === selectedRunnerId)) {
+    return selectedRunnerId;
+  }
+  if (!localRunner && hasSeparateLocal && lastLocalRunnerId && selectedRunnerId === lastLocalRunnerId) {
+    return LOCAL_DEVICE;
+  }
+  return selectedRunnerId;
 }
 
 export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {

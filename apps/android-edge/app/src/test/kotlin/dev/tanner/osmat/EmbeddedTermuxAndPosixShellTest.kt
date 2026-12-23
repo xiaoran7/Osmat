@@ -2,8 +2,14 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
+import dev.tanner.osmat.privilege.ProcessTreeReaper
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -341,6 +347,236 @@ class EmbeddedTermuxAndPosixShellTest {
             assertTrue(mutArmed.ok)
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_preservesCwdAcrossLargeStdoutAndCjkSpacesWhileCappingStdoutAndCleaningTmpFiles() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-posix-large-cwd-").toFile()
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+            val relTarget = "中文 目录/sub'dir test"
+            val targetDir = File(tempRoot, relTarget).apply { mkdirs() }
+            val escapedRel = relTarget.replace("'", "'\"'\"'")
+
+            // Emit > 140 KB of stdout after cd into CJK + space + single-quote directory
+            val cmd = "cd '$escapedRel' && awk 'BEGIN{for(i=0;i<2400;i++) printf \"%063d\\n\", i}'"
+            val res = shell.execute(cmd, sessionId = "large-cwd")
+            assertTrue("Expected command success, stderr=${res.stderr}", res.ok)
+            assertTrue(
+                "Expected stdout <= 128 KB, got ${res.stdout.toByteArray(StandardCharsets.UTF_8).size}",
+                res.stdout.toByteArray(StandardCharsets.UTF_8).size <= EmbeddedPosixShell.MAX_OUTPUT_BYTES,
+            )
+            assertFalse("Stdout must not leak PWD sentinel", res.stdout.contains("__OSMAT_PWD__:"))
+            assertEquals(targetDir.canonicalPath, File(res.cwd).canonicalPath)
+
+            // Follow-up command must still run inside targetDir
+            val followUp = shell.execute("printf 'ok' > marker.txt && (pwd -W 2>/dev/null || pwd)", sessionId = "large-cwd")
+            assertTrue("Expected follow-up pwd success, stderr=${followUp.stderr}", followUp.ok)
+            assertTrue("Expected marker.txt inside targetDir", File(targetDir, "marker.txt").isFile)
+            assertEquals(
+                targetDir.canonicalPath,
+                EmbeddedPosixShell.resolvePlatformPath(followUp.stdout.trim(), tempRoot).canonicalPath,
+            )
+            assertEquals(targetDir.canonicalPath, File(followUp.cwd).canonicalPath)
+
+            val leftoverPwdFiles = File(tempRoot, ".tmp")
+                .listFiles { f -> f.name.startsWith("osmat-pwd-") }
+                .orEmpty()
+            assertEquals("Expected zero leftover osmat-pwd-* temp files", 0, leftoverPwdFiles.size)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_timeoutTerminatesDescendantProcessTreeWithoutTouchingUnrelatedProcesses() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-posix-timeout-tree-").toFile()
+        val isWindows = File.separatorChar == '\\'
+        val unrelated = if (isWindows) {
+            ProcessBuilder("cmd.exe", "/c", "ping -n 16 127.0.0.1 >nul").start()
+        } else {
+            ProcessBuilder(EmbeddedPosixShell.resolvePosixShellBinary(), "-c", "sleep 15").start()
+        }
+        val childPidFile = File(tempRoot, "child.pid")
+        val grandchildPidFile = File(tempRoot, "grandchild.pid")
+        var winTreeProc: Process? = null
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+            if (isWindows) {
+                val startedAt = System.currentTimeMillis()
+                val res = shell.execute("exec sleep 15", sessionId = "timeout-tree", timeoutMs = 600L)
+                val elapsed = System.currentTimeMillis() - startedAt
+                assertFalse("Expected timeout failure", res.ok)
+                assertTrue("Expected timedOut=true", res.timedOut)
+                assertEquals("COMMAND_TIMEOUT", res.errorCode)
+                assertTrue("Timeout should return promptly (< 3000ms), got ${elapsed}ms", elapsed < 3_000L)
+
+                // Verify recursive ProcessTreeReaper against a real 3-level Win32 process tree (cmd -> cmd -> ping)
+                winTreeProc = ProcessBuilder("cmd.exe", "/c", "cmd.exe /c ping -n 16 127.0.0.1 >nul").start()
+                val waitEnd = System.nanoTime() + 3_000_000_000L
+                var descendants = emptyList<ProcessHandle>()
+                while (System.nanoTime() < waitEnd) {
+                    val rootPid = Process::class.java.getMethod("pid").invoke(winTreeProc) as Long
+                    descendants = ProcessHandle.of(rootPid).map { it.descendants().collect(java.util.stream.Collectors.toList()) }.orElse(emptyList())
+                    if (descendants.any { it.info().command().orElse("").endsWith("PING.EXE", ignoreCase = true) }) break
+                    delay(30)
+                }
+                assertTrue("Expected nested cmd/ping descendants", descendants.size >= 2)
+                ProcessTreeReaper.terminateProcessTree(winTreeProc)
+                val reapEnd = System.nanoTime() + 1_500_000_000L
+                while (System.nanoTime() < reapEnd && descendants.any { it.isAlive }) delay(20)
+                assertTrue("All Win32 descendants should be terminated", descendants.none { it.isAlive })
+                assertTrue("Unrelated process must remain alive", unrelated.isAlive)
+            } else {
+                writeTreeTestScripts(tempRoot)
+                val res = shell.execute("sh ./run_child.sh & wait", sessionId = "timeout-tree", timeoutMs = 800L)
+                assertFalse("Expected timeout failure", res.ok)
+                assertTrue("Expected timedOut=true", res.timedOut)
+                assertEquals("COMMAND_TIMEOUT", res.errorCode)
+
+                val childPid = childPidFile.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+                val grandchildPid = grandchildPidFile.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+                assertNotNull("Expected child PID recorded", childPid)
+                assertNotNull("Expected grandchild PID recorded", grandchildPid)
+
+                val deadline = System.nanoTime() + 1_500_000_000L
+                while (System.nanoTime() < deadline &&
+                    (isProcessAlive(childPid!!) || isProcessAlive(grandchildPid!!))
+                ) {
+                    delay(20)
+                }
+                assertFalse("Child PID $childPid should be terminated on timeout", isProcessAlive(childPid!!))
+                assertFalse("Grandchild PID $grandchildPid should be terminated on timeout", isProcessAlive(grandchildPid!!))
+                assertTrue("Unrelated process must remain alive", unrelated.isAlive)
+            }
+
+            val leftoverTmpFiles = File(tempRoot, ".tmp")
+                .listFiles { f -> f.name.startsWith("osmat-pwd-") || f.name.startsWith("osmat-cmd-") }
+                .orEmpty()
+            assertEquals("Expected zero leftover osmat temp files", 0, leftoverTmpFiles.size)
+        } finally {
+            winTreeProc?.let { ProcessTreeReaper.terminateProcessTree(it) }
+            ProcessTreeReaper.terminateProcessTree(unrelated)
+            cleanupRecordedPid(childPidFile)
+            cleanupRecordedPid(grandchildPidFile)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun posixShell_cancellationTerminatesDescendantProcessTreePromptly() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-posix-cancel-tree-").toFile()
+        val isWindows = File.separatorChar == '\\'
+        val childPidFile = File(tempRoot, "child.pid")
+        val grandchildPidFile = File(tempRoot, "grandchild.pid")
+        try {
+            val shell = EmbeddedPosixShell(workspaceRoot = tempRoot)
+            val cmd = if (isWindows) {
+                "exec sleep 15"
+            } else {
+                writeTreeTestScripts(tempRoot)
+                "sh ./run_child.sh & wait"
+            }
+            var activeProc: Process? = null
+            val deferred = async(Dispatchers.IO) {
+                shell.execute(cmd, sessionId = "cancel-tree", timeoutMs = 15_000L, onActiveProcess = { activeProc = it })
+            }
+            val waitStart = System.nanoTime()
+            if (isWindows) {
+                while (System.nanoTime() - waitStart < 3_000_000_000L && activeProc == null) delay(20)
+                delay(250)
+            } else {
+                while (System.nanoTime() - waitStart < 4_000_000_000L &&
+                    (!childPidFile.isFile || childPidFile.length() == 0L ||
+                        !grandchildPidFile.isFile || grandchildPidFile.length() == 0L)
+                ) {
+                    delay(20)
+                }
+            }
+            val spawnedProc = activeProc
+            assertNotNull("Expected active process before cancel", spawnedProc)
+            val winDescs = if (isWindows) {
+                val rootPid = Process::class.java.getMethod("pid").invoke(spawnedProc!!) as Long
+                ProcessHandle.of(rootPid).map { it.descendants().collect(java.util.stream.Collectors.toList()) }.orElse(emptyList())
+            } else {
+                emptyList()
+            }
+            val childPid = if (isWindows) null else childPidFile.readText().trim().toLong()
+            val grandchildPid = if (isWindows) null else grandchildPidFile.readText().trim().toLong()
+            if (!isWindows) {
+                assertTrue("Expected child alive before cancel", isProcessAlive(childPid!!))
+                assertTrue("Expected grandchild alive before cancel", isProcessAlive(grandchildPid!!))
+            }
+
+            val cancelStartMs = System.currentTimeMillis()
+            deferred.cancel()
+            val cancelCallMs = System.currentTimeMillis() - cancelStartMs
+            assertTrue("cancel() must not block caller thread, took ${cancelCallMs}ms", cancelCallMs < 200L)
+            var cancelled = false
+            try {
+                deferred.await()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            val cancelElapsedMs = System.currentTimeMillis() - cancelStartMs
+            assertTrue("Expected CancellationException", cancelled)
+            assertTrue("Expected prompt cancellation (< 2000ms), got ${cancelElapsedMs}ms", cancelElapsedMs < 2000L)
+
+            val deadline = System.nanoTime() + 1_500_000_000L
+            if (isWindows) {
+                while (System.nanoTime() < deadline && (spawnedProc!!.isAlive || winDescs.any { it.isAlive })) delay(20)
+                assertFalse("Spawned shell should be terminated on cancel", spawnedProc!!.isAlive)
+                assertTrue("All descendants should be terminated on cancel", winDescs.none { it.isAlive })
+            } else {
+                while (System.nanoTime() < deadline &&
+                    (isProcessAlive(childPid!!) || isProcessAlive(grandchildPid!!))
+                ) {
+                    delay(20)
+                }
+                assertFalse("Child PID $childPid should be terminated on cancel", isProcessAlive(childPid!!))
+                assertFalse("Grandchild PID $grandchildPid should be terminated on cancel", isProcessAlive(grandchildPid!!))
+            }
+
+            val leftoverTmpFiles = File(tempRoot, ".tmp")
+                .listFiles { f -> f.name.startsWith("osmat-pwd-") || f.name.startsWith("osmat-cmd-") }
+                .orEmpty()
+            assertEquals("Expected zero leftover osmat temp files", 0, leftoverTmpFiles.size)
+        } finally {
+            cleanupRecordedPid(childPidFile)
+            cleanupRecordedPid(grandchildPidFile)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun processTreeReaper_parsesProcStatPpidSafelyWithSpacesAndParens() {
+        assertEquals(567L, ProcessTreeReaper.parsePpidFromProcStat("1234 (sh) S 567 1234 1234 0 -1"))
+        assertEquals(890L, ProcessTreeReaper.parsePpidFromProcStat("2345 (my (weird) proc 1) R 890 2345 1 0 -1"))
+        assertNull(ProcessTreeReaper.parsePpidFromProcStat("malformed-stat-line"))
+    }
+
+    private fun writeTreeTestScripts(root: File) {
+        File(root, "run_child.sh").writeText(
+            "#!/bin/sh\n(cat /proc/\$\$/winpid 2>/dev/null || echo \$\$) > child.pid\nsh ./run_grandchild.sh &\nwait\n",
+            StandardCharsets.UTF_8,
+        )
+        File(root, "run_grandchild.sh").writeText(
+            "#!/bin/sh\n(cat /proc/\$\$/winpid 2>/dev/null || echo \$\$) > grandchild.pid\nsleep 15\n",
+            StandardCharsets.UTF_8,
+        )
+    }
+
+    private fun isProcessAlive(pid: Long): Boolean {
+        val handle = ProcessHandle.of(pid)
+        return handle.isPresent && handle.get().isAlive
+    }
+
+    private fun cleanupRecordedPid(file: File) {
+        val pid = file.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull() ?: return
+        ProcessHandle.of(pid).ifPresent { h ->
+            h.descendants().forEach { runCatching { it.destroyForcibly() } }
+            runCatching { h.destroyForcibly() }
         }
     }
 }

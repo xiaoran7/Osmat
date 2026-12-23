@@ -119,6 +119,8 @@
   min-width: 0;
 }
 
+.dev-detail-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
 .dev-detail-title {
   margin: 0;
   font-size: 20px;
@@ -128,6 +130,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dev-detail-tag {
+  flex-shrink: 0; font-size: 11px; font-weight: 600; padding: 2px 7px;
+  border-radius: 999px; background: var(--cds-clay-soft); color: var(--cds-clay-ink);
 }
 
 .dev-detail-sub {
@@ -198,6 +205,18 @@
   font-weight: 500;
   color: var(--ink-secondary);
 }
+
+.dev-telemetry-freshness {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  font-size: 12px; font-weight: 400; color: var(--ink-secondary); min-height: 22px;
+}
+.dev-telemetry-source { font-weight: 500; color: var(--ink-primary); }
+.dev-telemetry-dot { color: var(--ink-muted); }
+.dev-telemetry-pill {
+  display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 500; background: var(--bg-subtle); color: var(--ink-secondary);
+}
+.dev-telemetry-pill.is-stale { background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600; }
 
 .dev-metric-card {
   border: 1px solid var(--border-subtle);
@@ -304,6 +323,8 @@
 .dev-meter.is-high {
   --dev-meter-fill: var(--remote-amber);
 }
+
+.dev-meter.is-unknown { --dev-meter-fill: transparent; }
 
 .dev-meter::-webkit-progress-bar {
   background: transparent;
@@ -545,7 +566,16 @@
   object-fit: contain;
   transform-origin: center center;
   background: #000000;
-  outline: none;
+}
+.rd-canvas:focus-visible { outline-offset: -2px; }
+.rd-surface:has(.rd-canvas:focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  outline: 2px solid white;
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 2px black;
 }
 
 .rd-connect-card {

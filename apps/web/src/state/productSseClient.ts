@@ -4,15 +4,15 @@
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import { readStoredUiPrefs } from './uiPreferences';
-import { isHarnessMode, parseContextPolicy } from '@osmat/protocol';
+import { isHarnessMode, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
 import type {
-  CompiledSystemPrompt, DagNodeState, DeclarativeMemoryState, ExecutionPlane, FileCheckpointRecord,
+  CompactionPayload, CompiledSystemPrompt, ContextEditPayload, DagNodeState, DeclarativeMemoryState, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, MemoryMutationResult, MemoryTargetFile, ModelDescriptor, ModelStrengthProfile,
   PermissionPolicy, PersistentChatSession, ProductHostCapabilities, RunStreamSseEvent, SessionTreeEntry,
-  SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WireImageAttachment,
+  SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WireImageAttachment, WireTokenUsage,
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
@@ -64,6 +64,7 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   defaultExecutionPlane: 'hybrid-auto', upstreamBaseUrl: '', upstreamApiKey: '',
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
+  smartPcActiveMute: true,
 };
 
 export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; finalText?: string };
@@ -182,6 +183,14 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       : hasAgentHubAuth
         ? (saved.agentHubTokenMasked ?? '')
         : '';
+  const agentHubAuthFingerprint =
+    typeof src.agentHubAuthFingerprint === 'string'
+      ? src.agentHubAuthFingerprint
+      : typeof src.agentHubTokenMasked === 'string'
+        ? ''
+        : hasAgentHubAuth
+          ? (saved.agentHubAuthFingerprint ?? '')
+          : '';
   return {
     startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : (saved.startInstruction ?? ''),
     defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, saved.defaultModelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId),
@@ -197,7 +206,11 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     agentHubToken,
     hasAgentHubAuth,
     agentHubTokenMasked,
+    agentHubAuthFingerprint,
     sidebarPages: pages.length > 0 ? pages : [...DEFAULT_PRODUCT_SETTINGS.sidebarPages],
+    smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean'
+      ? src.smartPcActiveMute
+      : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
   };
 }
 
@@ -347,7 +360,15 @@ export function normalizeIncomingFrame(
   } else if (type === 'checkpoint_created' && raw.checkpoint) {
     emit({ type: 'checkpoint_created', runId, sessionId, checkpoint: raw.checkpoint as FileCheckpointRecord });
   } else if (type === 'compaction_done') {
-    emit({ type: 'compaction_done', runId, sessionId, trigger: (raw.trigger as 'model-self-checkpoint' | 'threshold-78pct' | 'threshold' | 'overflow-recovery' | 'manual') ?? 'manual', tokensBefore: Number(raw.tokensBefore ?? 0), tokensAfter: Number(raw.tokensAfter ?? 0), summary: String(raw.summary ?? '') });
+    emit({
+      type: 'compaction_done', runId, sessionId,
+      trigger: (raw.trigger as CompactionPayload['trigger']) ?? 'manual',
+      tokensBefore: Number(raw.tokensBefore ?? 0),
+      tokensAfter: Number(raw.tokensAfter ?? 0),
+      summary: String(raw.summary ?? ''),
+      ...(raw.compaction && typeof raw.compaction === 'object' ? { compaction: raw.compaction as CompactionPayload } : {}),
+      ...(Array.isArray(raw.edits) ? { edits: raw.edits as ContextEditPayload[] } : {}),
+    });
   } else if (type === 'approval_needed') {
     const riskRaw = raw.risk;
     const risk = riskRaw === 'medium' || riskRaw === 'high' || riskRaw === 'critical' ? riskRaw : undefined;
@@ -374,11 +395,34 @@ export function normalizeIncomingFrame(
   } else if (type === 'dag_update' && Array.isArray(raw.nodes)) {
     emit({ type: 'dag_update', runId, sessionId, nodes: raw.nodes as DagNodeState[] });
   } else if (type === 'run_done') {
-    const rawUsage = (raw.usage ?? {}) as Partial<import("@osmat/protocol").WireTokenUsage>;
+    const normalizeUsage = (u: Partial<WireTokenUsage>, inferUnreported: boolean): WireTokenUsage => {
+      const inferredUnreported =
+        inferUnreported &&
+        u.reported === undefined &&
+        typeof u.inputTokens !== 'number' &&
+        typeof u.outputTokens !== 'number' &&
+        typeof u.totalInputTokens !== 'number' &&
+        typeof u.cacheInputTokens !== 'number';
+      const reported =
+        typeof u.reported === 'boolean' ? u.reported : inferredUnreported ? false : undefined;
+      return {
+        inputTokens: u.inputTokens ?? 0,
+        outputTokens: u.outputTokens ?? 0,
+        ...(typeof u.totalInputTokens === 'number' ? { totalInputTokens: u.totalInputTokens } : {}),
+        cacheInputTokens: u.cacheInputTokens,
+        cacheReadTokens: u.cacheReadTokens ?? 0,
+        cacheWriteTokens: u.cacheWriteTokens ?? 0,
+        ...(reported !== undefined ? { reported } : {}),
+      };
+    };
+    const rawUsage = (raw.usage ?? {}) as Partial<WireTokenUsage>;
+    const rawLastTurn = raw.lastTurnUsage && typeof raw.lastTurnUsage === 'object'
+      ? normalizeUsage(raw.lastTurnUsage as Partial<WireTokenUsage>, false) : undefined;
     emit({
       type: 'run_done', runId, sessionId, turnsExecuted: Number(raw.turnsExecuted ?? raw.turns ?? 1),
       resolvedModel: String(raw.resolvedModel ?? raw.modelId ?? fallbackModel),
-      usage: { inputTokens: rawUsage.inputTokens ?? 0, outputTokens: rawUsage.outputTokens ?? 0, cacheInputTokens: rawUsage.cacheInputTokens, cacheReadTokens: rawUsage.cacheReadTokens ?? 0, cacheWriteTokens: rawUsage.cacheWriteTokens ?? 0 },
+      usage: normalizeUsage(rawUsage, true),
+      ...(rawLastTurn ? { lastTurnUsage: rawLastTurn } : {}),
       finalText: typeof raw.text === 'string' ? raw.text : undefined,
     });
   } else if (type === 'run_error') {
@@ -657,11 +701,15 @@ export async function truncateProductSessionEntries(
     const idx = sessions.findIndex((s) => s.sessionId === sessionId);
     if (idx === -1) return null;
     const cur = sessions[idx]!;
+    const pruned = truncateSessionTreeEntries(cur.entries, opts);
+    if (!pruned) return null;
     const updated: PersistentChatSession = {
       ...cur,
-      entries: sliceEntriesByTruncateOpts(cur.entries, opts),
+      entries: pruned.entries,
       updatedAt: new Date().toISOString(),
     };
+    if (pruned.activeLeafId !== undefined) updated.activeLeafId = pruned.activeLeafId;
+    else delete updated.activeLeafId;
     sessions[idx] = updated;
     writeLocalJson(LS_PRODUCT_KEYS.sessions, sessions);
     return updated;

@@ -18,8 +18,24 @@ import {
   buildAgentHubSidebarModel,
   enrichSessionsWithRunners,
 } from '../src/lib/agenthubSessionTree';
+import {
+  DEFAULT_MAGPIE_PUBLIC_CONFIG,
+  fetchMagpieDashboard,
+  fetchMagpieModelsRemote,
+  fetchMagpieStatusline,
+  probeMagpiePlugin,
+} from '../src/lib/magpiePluginClient';
+import {
+  formatMagpieHttpStatus,
+  getMagpieQuotaScaleX,
+  getMagpieQuotaWidthPct,
+  resolveMagpieQuotaRemainingPct,
+} from '../src/lib/magpieStageHelpers';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
+import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
 import { MagpieStage } from '../src/components/MagpieStage';
+import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
+import { OsmatRemoteHeader } from '../src/components/OsmatRemoteHeader';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { I18nProvider } from '../src/i18n/messages';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
@@ -298,57 +314,82 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
     expect(agg24h?.totalTokens).toBe(10_000);
     expect(agg24h?.costUsd).toBe(0.5);
 
-    const stubMagpie = {
+    const stubMagpie: MagpiePluginStore = {
       config: {
+        ...DEFAULT_MAGPIE_PUBLIC_CONFIG,
         enabled: true,
+        reusePrimaryEndpoint: false,
         baseUrl: 'http://127.0.0.1:3425',
-        hasApiKey: false,
-        hasCfAccess: false,
-        pollIntervalSec: 30,
+        effectiveBaseUrl: 'http://127.0.0.1:3425',
+      },
+      statusline: {
+        ok: true,
+        text: 'Codex 65% · $0.42',
+        compact: '65% · $0.42',
+        activeRequests: 1,
+        todayCostUsd: 0.42,
+        lowestQuotaPct: 65,
       },
       dashboard: {
-        fetchedAt: new Date().toISOString(),
-        window: '24h',
-        health: { ok: true, status: 'ok', version: '2.9.0' },
-        models: [{ id: 'gpt-5', displayName: 'GPT-5', provider: 'OpenAI' }],
+        ok: true,
+        configured: true,
+        enabled: true,
+        probedAt: '2026-12-22T09:00:00.000Z',
+        effectiveBaseUrl: 'http://127.0.0.1:3425',
+        heldKeyMode: false,
+        degradedEndpoints: [],
+        hello: { ok: true, service: 'magpie', version: '2.9.0', modelsCount: 1 },
+        statusline: { ok: true, text: 'Codex 65%', compact: '65%' },
+        limit: null,
         usage: {
+          ok: true,
           window: '24h',
-          totalRequests: 12,
+          requests: 12,
           totalTokens: 50_000,
           inputTokens: 30_000,
           outputTokens: 20_000,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
-          totalCostUsd: 0.42,
-          errorCount: 0,
+          costUsd: 0.42,
+          errors: 0,
           byModel: [],
           byProvider: [],
-          byAgent: [],
+          byAccount: [],
         },
         recentRequests: [row],
         concurrency: {
-          inFlight: 1,
-          queueDepth: 0,
-          requests: [{ id: 'inflight-1', model: 'gpt-5', provider: 'OpenAI', agent: 'Codex', phase: 'streaming', elapsedMs: 1200 }],
+          ok: true,
+          active: 1,
+          waiting: 0,
+          requests: [{ id: 'inflight-1', model: 'gpt-5', provider: 'OpenAI', agent: 'Codex', phase: 'streaming', ms: 1200 }],
+          keys: [],
+          tools: [],
         },
         quotas: {
           ok: true,
           cards: [{ id: 'q1', provider: 'OpenAI', label: 'Primary', usedPct: 35, remainingPct: 65, status: 'ok', windows: [] }],
         },
-        providers: [],
+        accounts: [],
         trace: [],
-        notifications: [],
-        unreadCount: 0,
+        mcpServers: [],
       },
       window: '24h',
-      loading: false,
-      refreshing: false,
-      error: '',
       setWindow: () => {},
+      sheetOpen: false,
+      setSheetOpen: () => {},
+      loadingDashboard: false,
+      refreshingQuotas: false,
+      savingConfig: false,
+      reloadConfig: async () => {},
+      saveConfig: async () => true,
+      probeConnection: async () => ({ ok: true }),
       refreshDashboard: async () => {},
-      refreshConfig: async () => {},
-      saveConfig: async () => ({ ok: true }),
-    } as unknown as MagpiePluginStore;
+      refreshQuotas: async () => {},
+      toggleMcpServer: async () => {},
+      listMcpTools: async () => ({ ok: true, server: '', tools: [] }),
+      invokeMcpTool: async () => ({ ok: true, server: '', tool: '', contentText: '' }),
+      fetchSessionRoute: async () => null,
+    };
 
     const magpieHtml = renderToStaticMarkup(
       createElement(
@@ -435,5 +476,237 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
     const composerCss = readFileSync(resolve(process.cwd(), 'apps/web/src/styles/remote-timeline-composer.css'), 'utf8');
     expect(composerCss).toMatch(/\.ah-effort-strip input\s*\{[^}]*touch-action:\s*pan-y;/);
     expect(gestureSrc).toContain('node.scrollWidth > node.clientWidth + 2');
+  });
+
+  it('propagates honest ok flags, AbortSignal, raw-count quota normalization, and reusePrimary in magpiePluginClient', async () => {
+    const origFetch = globalThis.fetch;
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let abortObserved = false;
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (init?.signal?.aborted) {
+        abortObserved = true;
+        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      }
+      if (u.includes('/v1/plugins/magpie/statusline')) {
+        return new Response(JSON.stringify({ ok: false, statusline: { ok: false, text: 'degraded' } }), { status: 200 });
+      }
+      if (u.includes('/v1/plugins/magpie/dashboard')) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            configured: true,
+            enabled: true,
+            probedAt: '2026-12-22T09:30:00.000Z',
+            effectiveBaseUrl: 'http://127.0.0.1:3425',
+            heldKeyMode: false,
+            degradedEndpoints: ['quotas', 'usage', 'trace'],
+            error: 'HTTP 429 rate limited',
+            statusline: { ok: false, text: '' },
+            quotas: {
+              ok: false,
+              cards: [
+                {
+                  id: 'raw-count',
+                  provider: 'openai',
+                  label: 'Raw Count Card',
+                  windows: [{ label: 'Daily', used: 100, limit: 500, resets_at: '2026-12-23T00:00:00Z' }],
+                },
+              ],
+            },
+            usage: { ok: false, window: '7d', requests: '', input_tokens: 1000, output_tokens: 200, cache_read_tokens: 800 },
+          }),
+          { status: 429 },
+        );
+      }
+      if (u.includes('/v1/plugins/magpie/probe')) {
+        seenBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true, baseUrl: 'http://127.0.0.1:3425', modelsCount: 2 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, models: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const st = await fetchMagpieStatusline();
+      expect(st?.ok).toBe(false);
+
+      const dash = await fetchMagpieDashboard('7d');
+      expect(dash?.ok).toBe(false);
+      expect(dash?.statusline?.ok).toBe(false);
+      expect(dash?.quotas?.ok).toBe(false);
+      expect(dash?.quotas?.cards[0]?.windows[0]?.usedPct).toBe(20);
+      expect(dash?.quotas?.cards[0]?.windows[0]?.remainingPct).toBe(80);
+      expect(dash?.usage?.ok).toBe(false);
+      expect(dash?.usage?.totalTokens).toBe(1200);
+      expect(dash?.degradedEndpoints).toEqual(['quotas', 'usage', 'trace']);
+      expect(dash?.error).toContain('429');
+
+      const ac = new AbortController();
+      ac.abort();
+      const abortedModels = await fetchMagpieModelsRemote({ signal: ac.signal });
+      expect(abortedModels).toEqual([]);
+      expect(abortObserved).toBe(true);
+
+      const probe = await probeMagpiePlugin({ reusePrimaryEndpoint: true });
+      expect(probe.ok).toBe(true);
+      expect(seenBodies[0]?.reusePrimaryEndpoint).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('renders unknown, zero, stale, degraded, probedAt, and missing-status telemetry honestly and gates header/stage visibility', () => {
+    expect(resolveMagpieQuotaRemainingPct(undefined, undefined)).toBeNull();
+    expect(resolveMagpieQuotaRemainingPct(0, 100)).toBe(0);
+    expect(getMagpieQuotaScaleX(null)).toBe(0);
+    expect(getMagpieQuotaScaleX(0)).toBe(0);
+    expect(getMagpieQuotaWidthPct(null)).toBe(0);
+    expect(getMagpieQuotaWidthPct(0)).toBe(0);
+    expect(formatMagpieHttpStatus(undefined)).toEqual({ label: '--', pillClass: 'pill-muted' });
+    expect(formatMagpieHttpStatus(502, 'HTTP ')).toEqual({ label: 'HTTP 502', pillClass: 'pill-danger' });
+
+    const honestMagpie: MagpiePluginStore = {
+      config: {
+        ...DEFAULT_MAGPIE_PUBLIC_CONFIG,
+        enabled: true,
+        reusePrimaryEndpoint: false,
+        baseUrl: 'http://127.0.0.1:3425',
+        effectiveBaseUrl: 'http://127.0.0.1:3425',
+      },
+      statusline: { ok: false, text: '', compact: 'Magpie' },
+      dashboard: {
+        ok: false,
+        configured: true,
+        enabled: true,
+        probedAt: '2026-12-22T09:15:00.000Z',
+        effectiveBaseUrl: 'http://127.0.0.1:3425',
+        heldKeyMode: false,
+        degradedEndpoints: ['trace', 'usage'],
+        error: 'Upstream timeout',
+        hello: null,
+        statusline: { ok: false, text: '', compact: 'Magpie' },
+        limit: null,
+        quotas: {
+          ok: true,
+          cards: [
+            { id: 'c-unk', provider: 'openai', label: 'Unknown Card', stale: true, windows: [{ label: '5h' }] },
+            { id: 'c-zero', provider: 'anthropic', label: 'Zero Card', windows: [{ label: 'Daily', remainingPct: 0, usedPct: 100 }] },
+          ],
+        },
+        accounts: [],
+        usage: null,
+        recentRequests: [{ id: 'r-nostatus', timestamp: '', model: 'gpt-5', inputTokens: 10, outputTokens: 5 }],
+        concurrency: null,
+        trace: [{ id: 't-nostatus', timestamp: '', model: 'gpt-5' }],
+        mcpServers: [],
+      },
+      window: '24h',
+      setWindow: () => {},
+      sheetOpen: false,
+      setSheetOpen: () => {},
+      loadingDashboard: false,
+      refreshingQuotas: false,
+      savingConfig: false,
+      reloadConfig: async () => {},
+      saveConfig: async () => true,
+      probeConnection: async () => ({ ok: true }),
+      refreshDashboard: async () => {},
+      refreshQuotas: async () => {},
+      toggleMcpServer: async () => {},
+      listMcpTools: async () => ({ ok: true, server: '', tools: [] }),
+      invokeMcpTool: async () => ({ ok: true, server: '', tool: '', contentText: '' }),
+      fetchSessionRoute: async () => null,
+    };
+
+    const stageHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieStage, { store: createStubStore(), magpiePlugin: honestMagpie, visible: true, onBackToChat: () => {} }),
+      ),
+    );
+    expect(stageHtml).toContain('数据过期');
+    expect(stageHtml).toContain('部分只读接口降级：trace, usage');
+    expect(stageHtml).toContain('Upstream timeout');
+    expect(stageHtml).toContain('同步于');
+    expect(stageHtml).toContain('scaleX(0)');
+    expect(stageHtml).not.toContain('余 100%');
+
+    const sheetHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieTelemetrySheet, { inline: true, magpiePlugin: honestMagpie, onOpenSettings: () => {} }),
+      ),
+    );
+    expect(sheetHtml).toContain('数据过期');
+    expect(sheetHtml).toContain('部分只读接口降级：trace, usage');
+    expect(sheetHtml).toContain('Upstream timeout');
+    expect(sheetHtml).toContain('width:0%');
+    expect(sheetHtml).not.toContain('width:2%');
+
+    // Header must hide Magpie button when config.enabled === false even if store.magpieConnected === true
+    const disabledStore = { ...createStubStore(), magpieConnected: true } as unknown as OsmatProductStore;
+    const disabledPlugin: MagpiePluginStore = { ...honestMagpie, config: { ...honestMagpie.config, enabled: false } };
+    const headerDisabledHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(OsmatRemoteHeader, {
+          store: disabledStore,
+          magpiePlugin: disabledPlugin,
+          isMobile: false,
+          primaryStage: 'local',
+          onSwitchStage: () => {},
+          onOpenSettings: () => {},
+        }),
+      ),
+    );
+    expect(headerDisabledHtml).not.toContain('打开 Magpie 控制台');
+    expect(headerDisabledHtml).not.toContain('mp-header-status-dot');
+
+    // Enabled with statusline.ok === false shows button without online dot
+    const headerUnhealthyHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(OsmatRemoteHeader, {
+          store: disabledStore,
+          magpiePlugin: honestMagpie,
+          isMobile: false,
+          primaryStage: 'local',
+          onSwitchStage: () => {},
+          onOpenSettings: () => {},
+        }),
+      ),
+    );
+    expect(headerUnhealthyHtml).toContain('打开 Magpie 控制台');
+    expect(headerUnhealthyHtml).not.toContain('mp-header-status-dot');
+
+    // MagpiePluginSheet uses noValidate so disabling with a scheme-less URL is never blocked
+    const pluginSheetHtml = renderToStaticMarkup(
+      createElement(MagpiePluginSheet, {
+        open: true,
+        inline: true,
+        onClose: () => {},
+        magpiePlugin: { ...honestMagpie, config: { ...honestMagpie.config, baseUrl: 'magpie.local:3425' } },
+        onToast: () => {},
+        onOpenTelemetry: () => {},
+      }),
+    );
+    expect(pluginSheetHtml).toContain('noValidate=""');
+
+    // Verify store/App/sheet abort & visibility guards remain intact
+    const storeSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/state/useMagpiePluginStore.ts'), 'utf8');
+    expect(storeSrc).toContain('dashboardGenRef');
+    expect(storeSrc).toContain('dashboardAbortRef');
+    expect(storeSrc).toContain('quotasGenRef');
+    expect(storeSrc).toContain('statuslineAbortRef');
+    const appSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/App.tsx'), 'utf8');
+    expect(appSrc).toContain('magpieStageMounted && magpiePlugin.config.enabled');
+    expect(appSrc).toContain('visible={showMagpieStage}');
+    const telSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/MagpieTelemetrySheet.tsx'), 'utf8');
+    expect(telSrc).toContain('if (!inline || !config.enabled) return;');
   });
 });

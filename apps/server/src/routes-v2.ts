@@ -41,6 +41,8 @@ import {
   classifyMagpieModel,
   evaluateKibitzerMemoryNudge,
   getBuiltinModelCatalog,
+  redactUrlSecretsInMessage,
+  sanitizeUrlForError,
   validateMagpieEndpoint,
   type RawMagpieModel,
 } from '@osmat/plugins';
@@ -160,6 +162,14 @@ function extractRawModelsPayload(payload: unknown): unknown[] | null {
   return null;
 }
 
+function redactSensitiveErrorText(raw: string, secretToRedact?: string): string {
+  let out = redactUrlSecretsInMessage(raw).replace(/\b(Bearer\s+)[^\s'",;)}\]]+/gi, '$1***');
+  if (secretToRedact && secretToRedact.length >= 6) {
+    out = out.split(secretToRedact).join('***');
+  }
+  return out;
+}
+
 function extractUpstreamErrorMessage(rawText: string, secretToRedact?: string): string {
   const trimmed = rawText.trim();
   if (!trimmed) return '';
@@ -179,21 +189,19 @@ function extractUpstreamErrorMessage(rawText: string, secretToRedact?: string): 
   if (!detail) {
     detail = trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   }
-  if (secretToRedact && secretToRedact.length >= 6) {
-    detail = detail.split(secretToRedact).join('***');
-  }
-  return detail.slice(0, 180);
+  return redactSensitiveErrorText(detail, secretToRedact).slice(0, 180);
 }
 
-function formatModelDiscoveryNetworkError(endpoint: string, err: unknown): { code: string; message: string } {
+function formatModelDiscoveryNetworkError(endpoint: string, err: unknown, secretToRedact?: string): { code: string; message: string } {
   const errObj = err instanceof Error ? err : null;
   const cause = (errObj as { cause?: unknown } | null)?.cause as { code?: unknown; message?: unknown; name?: unknown } | undefined;
   const name = String(errObj?.name ?? cause?.name ?? '');
   const causeCode = typeof cause?.code === 'string' ? cause.code : '';
-  const causeMsg = typeof cause?.message === 'string' ? cause.message : '';
-  const baseMsg = errObj?.message ?? String(err ?? 'unreachable');
-  let host = endpoint;
-  try { host = new URL(endpoint).host || endpoint; } catch { /* ignore */ }
+  const causeMsg = typeof cause?.message === 'string' ? redactSensitiveErrorText(cause.message, secretToRedact) : '';
+  const baseMsg = redactSensitiveErrorText(errObj?.message ?? String(err ?? 'unreachable'), secretToRedact);
+  const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
+  let host = safeEndpoint;
+  try { host = new URL(endpoint).host || safeEndpoint; } catch { /* ignore */ }
 
   if (
     name === 'AbortError' ||
@@ -214,7 +222,7 @@ function formatModelDiscoveryNetworkError(endpoint: string, err: unknown): { cod
     return { code: 'UPSTREAM_TLS_ERROR', message: `模型网关 TLS 证书校验失败（${causeCode || causeMsg || baseMsg}）。` };
   }
   const detail = [causeCode, causeMsg || baseMsg].filter(Boolean).join(': ').slice(0, 160);
-  return { code: 'UPSTREAM_UNREACHABLE', message: `无法连接模型网关（${endpoint}）：${detail || 'unreachable'}。` };
+  return { code: 'UPSTREAM_UNREACHABLE', message: `无法连接模型网关（${safeEndpoint}）：${detail || 'unreachable'}。` };
 }
 
 export function isMaskedApiKeyPlaceholder(rawKey: string | undefined, savedMasked?: string): boolean {
@@ -246,11 +254,14 @@ export type MagpieDiscoveryOutcome = MagpieDiscoveryResult & {
 
 const MAGPIE_DISCOVERY_TTL_MS = 15_000;
 const MAGPIE_DISCOVERY_STALE_MS = 120_000;
+let magpieDiscoveryEpoch = 0;
 const magpieDiscoveryCache = new Map<string, { result: MagpieDiscoveryOutcome; freshUntil: number; staleUntil: number }>();
 const magpieDiscoveryInFlight = new Map<string, Promise<MagpieDiscoveryOutcome>>();
 
 export function invalidateMagpieDiscoveryCache(): void {
+  magpieDiscoveryEpoch += 1;
   magpieDiscoveryCache.clear();
+  magpieDiscoveryInFlight.clear();
 }
 
 export async function discoverMagpieModelsReadOnly(
@@ -280,18 +291,20 @@ export async function discoverMagpieModelsReadOnly(
   }
   const endpointValidation = validateMagpieEndpoint(magpieBase);
   if (!endpointValidation.ok) {
+    const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(`${magpieBase}/v1/models`));
     return {
       connected: false,
-      endpoint: `${magpieBase}/v1/models`,
+      endpoint: safeEndpoint,
       discoveredCount: 0,
       fallbackUsed: false,
       invalidEndpoint: true,
       errorCode: endpointValidation.code,
-      note: `Blocked unsafe model endpoint (${endpointValidation.code}): ${endpointValidation.message}`,
+      note: `Blocked unsafe model endpoint (${endpointValidation.code}): ${redactSensitiveErrorText(endpointValidation.message)}`,
       models: [],
     };
   }
   const endpoint = `${endpointValidation.normalizedBaseUrl}/v1/models`;
+  const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
   const diyProfile = store.getDiyProfile();
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
   const bearerKey = explicitKey || (cacheOptions?.omitDefaultPlaceholderKey ? '' : 'magpie-osmat');
@@ -332,7 +345,7 @@ export async function discoverMagpieModelsReadOnly(
           fallbackUsed: false,
           upstreamStatus: response.status,
           errorCode: 'MAGPIE_REDIRECT_BLOCKED',
-          note: `Redirect blocked (HTTP ${response.status}): ${endpoint}`,
+          note: `Redirect blocked (HTTP ${response.status}): ${safeEndpoint}`,
           models: [],
         };
       }
@@ -343,7 +356,7 @@ export async function discoverMagpieModelsReadOnly(
           response.status === 401 || response.status === 403
             ? `模型网关鉴权失败 (HTTP ${response.status})${detail ? `：${detail}` : ''}，请检查访问密钥 (API Key)。`
             : response.status === 404
-              ? `模型列表接口不存在 (HTTP 404)：${endpoint}，请检查模型接口地址。`
+              ? `模型列表接口不存在 (HTTP 404)：${safeEndpoint}，请检查模型接口地址。`
               : response.status === 429
                 ? `模型网关请求受限 (HTTP 429)${detail ? `：${detail}` : ''}，请稍后重试。`
                 : `模型网关返回错误 (HTTP ${response.status})${detail ? `：${detail}` : ''}。`;
@@ -417,10 +430,10 @@ export async function discoverMagpieModelsReadOnly(
         models,
       };
     } catch (err) {
-      const formatted = formatModelDiscoveryNetworkError(endpoint, err);
+      const formatted = formatModelDiscoveryNetworkError(endpoint, err, explicitKey);
       return {
         connected: false,
-        endpoint,
+        endpoint: safeEndpoint,
         discoveredCount: 0,
         fallbackUsed: false,
         errorCode: formatted.code,
@@ -433,17 +446,20 @@ export async function discoverMagpieModelsReadOnly(
   const launchCachedProbe = (): Promise<MagpieDiscoveryOutcome> => {
     const existing = magpieDiscoveryInFlight.get(cacheKey);
     if (existing) return existing;
+    const epoch = magpieDiscoveryEpoch;
     const promise = runProbe()
       .then((result) => {
-        const now = Date.now();
-        magpieDiscoveryCache.set(cacheKey, {
-          result,
-          freshUntil: now + (result.connected ? MAGPIE_DISCOVERY_TTL_MS : 4_000),
-          staleUntil: now + (result.connected ? MAGPIE_DISCOVERY_STALE_MS : 10_000),
-        });
-        if (magpieDiscoveryCache.size > 16) {
-          const oldest = magpieDiscoveryCache.keys().next().value;
-          if (oldest !== undefined) magpieDiscoveryCache.delete(oldest);
+        if (epoch === magpieDiscoveryEpoch) {
+          const now = Date.now();
+          magpieDiscoveryCache.set(cacheKey, {
+            result,
+            freshUntil: now + (result.connected ? MAGPIE_DISCOVERY_TTL_MS : 4_000),
+            staleUntil: now + (result.connected ? MAGPIE_DISCOVERY_STALE_MS : 10_000),
+          });
+          if (magpieDiscoveryCache.size > 16) {
+            const oldest = magpieDiscoveryCache.keys().next().value;
+            if (oldest !== undefined) magpieDiscoveryCache.delete(oldest);
+          }
         }
         return result;
       })

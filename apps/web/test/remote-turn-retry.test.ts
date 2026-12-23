@@ -1,13 +1,24 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { I18nProvider } from '../src/i18n/messages';
+import { requestRemoteV3Json } from '../src/lib/agenthubRemoteClient';
 import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
 import { firstPromptTitle } from '../src/lib/codexTranscript';
+import { executeUnknownOutcomeRetry, isUnknownOutcomeError, resolveRemoteCommandRetryStatus } from '../src/lib/remoteCommandRetry';
 import { collectTurnRetries, reconnectLabel } from '../src/lib/remoteTurnRetry';
+import { applyPromptReceipt, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { promptTitleFromEvents } from '../src/state/remoteSessionTitles';
+import {
+  enqueueRemoteQueueDraft,
+  executeRemoteQueueRequest,
+  remoteQueuePath,
+  type RemoteQueueEntry,
+  type RemoteQueueScope,
+} from '../src/state/useRemotePromptQueue';
+import { draftAction } from '../src/state/useSharedDraft';
 
 const target = { runnerId: 'pc', hubSessionId: 'hub' };
 const frame = (cursor: number, kind: string, params: object, hub = 'hub') => ({
@@ -82,5 +93,423 @@ describe('First prompt titles', () => {
     expect(promptTitleFromEvents([frame(2, 'item/completed', { item: { type: 'userMessage', content: [{ text }] } })])).toBe(title);
     expect(firstPromptTitle('[附件 secret.jpg: image/jpeg')).toBe('');
     expect(firstPromptTitle('请帮我优化图库滚动。还有别的事情')).toBe('优化图库滚动');
+  });
+});
+
+describe('Remote prompt queue conflict refresh and keepalive', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function jsonResponse(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+
+  it('(a) refreshes queue list and revision immediately on queue_conflict without auto-resubmitting remove/steer', async () => {
+    const path = remoteQueuePath(target);
+    const key = JSON.stringify(['ep', path]);
+    const scope: RemoteQueueScope = { key, revision: 'rev-1', loading: false, writing: false };
+    let items: RemoteQueueEntry[] = [{ id: 'old-1', state: 'waiting', command: { text: 'old' } }];
+    const retryMap = new Map<string, { body: string; id: string }>();
+    const toasts: string[] = [];
+    const calls: Array<{ action: string; revision?: string; id?: string; keepalive?: boolean }> = [];
+
+    let serverRev = 'rev-2';
+    let serverItems: RemoteQueueEntry[] = [{ id: 'other-1', state: 'waiting', command: { text: 'from-other-device' } }];
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        action: string; revision?: string; id?: string; command?: { text: string };
+      };
+      calls.push({ action: payload.action, revision: payload.revision, id: payload.id, keepalive: init?.keepalive });
+      if (payload.action === 'list') {
+        return jsonResponse({ revision: serverRev, items: serverItems });
+      }
+      if (payload.revision !== serverRev) {
+        return jsonResponse({ error: 'queue_conflict' }, 409);
+      }
+      if (payload.action === 'enqueue' && payload.id && payload.command) {
+        serverRev = 'rev-3';
+        serverItems = [...serverItems, { id: payload.id, state: 'waiting', command: { text: payload.command.text } }];
+        return jsonResponse({ revision: serverRev, items: serverItems });
+      }
+      return jsonResponse({ revision: serverRev, items: serverItems });
+    }));
+
+    const submit = (body: Parameters<typeof executeRemoteQueueRequest>[2]) =>
+      executeRemoteQueueRequest(path, scope, body, {
+        isCurrentScope: () => true,
+        onSnapshot: (next) => { items = next; },
+        toast: (msg) => { toasts.push(msg); },
+      });
+
+    const first = await enqueueRemoteQueueDraft({ prompt: 'follow up' }, key, retryMap, submit, () => 'cmd-1');
+    expect(first.ok).toBe(false);
+    expect(scope.revision).toBe('rev-2');
+    expect(items.map(i => i.id)).toEqual(['other-1']);
+    expect(retryMap.get(key)?.id).toBe('cmd-1');
+    expect(toasts).toEqual(['队列已变化，请刷新后重试']);
+    expect(calls.map(c => [c.action, c.revision, c.keepalive])).toEqual([
+      ['enqueue', 'rev-1', true],
+      ['list', undefined, undefined],
+    ]);
+
+    const second = await enqueueRemoteQueueDraft({ prompt: 'follow up' }, key, retryMap, submit, () => 'cmd-unused');
+    expect(second.ok).toBe(true);
+    expect(second.id).toBe('cmd-1');
+    expect(scope.revision).toBe('rev-3');
+    expect(retryMap.size).toBe(0);
+    expect(items.map(i => i.id)).toEqual(['other-1', 'cmd-1']);
+
+    serverRev = 'rev-4';
+    calls.length = 0;
+    expect(await submit({ action: 'remove', id: 'other-1' })).toBe(false);
+    expect(scope.revision).toBe('rev-4');
+    expect(calls.map(c => c.action)).toEqual(['remove', 'list']);
+
+    serverRev = 'rev-5';
+    calls.length = 0;
+    expect(await submit({ action: 'steer', id: 'cmd-1', turn: 'turn-1' })).toBe(false);
+    expect(scope.revision).toBe('rev-5');
+    expect(calls.map(c => c.action)).toEqual(['steer', 'list']);
+  });
+
+  it('(b) reconciles already-queued enqueue id after lost HTTP response with 0 duplicate writes', async () => {
+    const path = remoteQueuePath(target);
+    const key = JSON.stringify(['ep', path]);
+    const scope: RemoteQueueScope = { key, revision: 'rev-1', loading: false, writing: false };
+    let items: RemoteQueueEntry[] = [];
+    const retryMap = new Map<string, { body: string; id: string }>();
+    const toasts: string[] = [];
+    const writeActions: string[] = [];
+
+    let serverItems: RemoteQueueEntry[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        action: string; id?: string; command?: { text: string };
+      };
+      if (payload.action === 'enqueue' && payload.id && payload.command) {
+        writeActions.push(payload.action);
+        if (payload.id === 'cmd-committed') {
+          serverItems = [{ id: payload.id, state: 'waiting', command: { text: payload.command.text } }];
+        }
+        throw new TypeError('network connection lost');
+      }
+      if (payload.action === 'list') {
+        return jsonResponse({ revision: serverItems.length ? 'rev-2' : 'rev-1', items: serverItems });
+      }
+      return jsonResponse({ revision: 'rev-1', items: serverItems });
+    }));
+
+    const submit = (body: Parameters<typeof executeRemoteQueueRequest>[2]) =>
+      executeRemoteQueueRequest(path, scope, body, {
+        isCurrentScope: () => true,
+        onSnapshot: (next) => { items = next; },
+        toast: (msg) => { toasts.push(msg); },
+      });
+
+    const committed = await enqueueRemoteQueueDraft({ prompt: 'persisted' }, key, retryMap, submit, () => 'cmd-committed');
+    expect(committed).toEqual({ ok: true, id: 'cmd-committed' });
+    expect(retryMap.size).toBe(0);
+    expect(scope.revision).toBe('rev-2');
+    expect(items.map(i => i.id)).toEqual(['cmd-committed']);
+    expect(toasts).toEqual([]);
+    expect(writeActions).toEqual(['enqueue']);
+
+    serverItems = [];
+    const notCommitted = await enqueueRemoteQueueDraft({ prompt: 'dropped' }, key, retryMap, submit, () => 'cmd-missing');
+    expect(notCommitted).toEqual({ ok: false, id: 'cmd-missing' });
+    expect(retryMap.get(key)?.id).toBe('cmd-missing');
+    expect(toasts).toEqual(['未能确认队列变更，请检查连接后重试']);
+  });
+
+  it('(c) attaches keepalive: true when explicitly enabled <= 60 KiB UTF-8, omits it > 60 KiB, and preserves AbortSignal', async () => {
+    const captured: Array<{ keepalive?: boolean; hasSignal: boolean; signalAborted: boolean }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      captured.push({
+        keepalive: init?.keepalive,
+        hasSignal: Boolean(init?.signal),
+        signalAborted: Boolean(init?.signal?.aborted),
+      });
+      return jsonResponse({ revision: 'rev-1', items: [] });
+    }));
+
+    const path = remoteQueuePath(target);
+    const controller = new AbortController();
+
+    await requestRemoteV3Json(path, { action: 'enqueue', id: 'k1', command: { text: 'hello' } }, 5000, undefined, controller.signal, true);
+    await requestRemoteV3Json(path, { action: 'list' }, undefined, undefined, controller.signal, false);
+    const cjkOver60KiB = '中'.repeat(21_000);
+    await requestRemoteV3Json(path, { action: 'enqueue', id: 'k2', command: { text: cjkOver60KiB } }, 5000, undefined, controller.signal, true);
+
+    expect(captured).toEqual([
+      { keepalive: true, hasSignal: true, signalAborted: false },
+      { keepalive: undefined, hasSignal: true, signalAborted: false },
+      { keepalive: undefined, hasSignal: true, signalAborted: false },
+    ]);
+  });
+
+  it('(d) preserves FIFO order on recovery, respects queue_full capacity bounds, and isolates shared draft state', async () => {
+    const path = remoteQueuePath(target);
+    const key = JSON.stringify(['ep', path]);
+    const scope: RemoteQueueScope = { key, revision: 'rev-1', loading: false, writing: false };
+    let items: RemoteQueueEntry[] = [];
+    const retryMap = new Map<string, { body: string; id: string }>();
+    const toasts: string[] = [];
+    const actions: string[] = [];
+
+    const maxCapacity = 2;
+    let rev = 1;
+    let serverItems: RemoteQueueEntry[] = [];
+    let dropSecondResponseOnce = true;
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        action: string; id?: string; command?: { text: string };
+      };
+      actions.push(payload.action);
+      if (payload.action === 'list') {
+        return jsonResponse({ revision: `rev-${rev}`, items: serverItems });
+      }
+      if (payload.action === 'enqueue' && payload.id && payload.command) {
+        if (serverItems.length >= maxCapacity) {
+          return jsonResponse({ error: 'queue_full' }, 409);
+        }
+        rev++;
+        serverItems = [...serverItems, { id: payload.id, state: 'waiting', command: { text: payload.command.text } }];
+        if (payload.id === 'fifo-2' && dropSecondResponseOnce) {
+          dropSecondResponseOnce = false;
+          throw new TypeError('timeout');
+        }
+        return jsonResponse({ revision: `rev-${rev}`, items: serverItems });
+      }
+      return jsonResponse({ revision: `rev-${rev}`, items: serverItems });
+    }));
+
+    const submit = (body: Parameters<typeof executeRemoteQueueRequest>[2]) =>
+      executeRemoteQueueRequest(path, scope, body, {
+        isCurrentScope: () => true,
+        onSnapshot: (next) => { items = next; },
+        toast: (msg) => { toasts.push(msg); },
+      });
+
+    expect((await enqueueRemoteQueueDraft({ prompt: 'first' }, key, retryMap, submit, () => 'fifo-1')).ok).toBe(true);
+    expect((await enqueueRemoteQueueDraft({ prompt: 'second' }, key, retryMap, submit, () => 'fifo-2')).ok).toBe(true);
+    expect(items.map(i => i.id)).toEqual(['fifo-1', 'fifo-2']);
+
+    actions.length = 0;
+    const full = await enqueueRemoteQueueDraft({ prompt: 'third' }, key, retryMap, submit, () => 'fifo-3');
+    expect(full.ok).toBe(false);
+    expect(actions).toEqual(['enqueue']);
+    expect(toasts).toEqual(['队列已满，请先处理排队消息']);
+
+    expect(draftAction('unsent draft', { revision: 1, text: 'remote draft' }, { revision: 1, dirty: true })).toBe('push');
+    expect(draftAction('unsent draft', { revision: 2, text: 'remote draft' }, { revision: 1, dirty: true })).toBe('conflict');
+    expect(items.map(i => i.id)).toEqual(['fifo-1', 'fifo-2']);
+  });
+});
+
+describe('Remote v3 command status check before retry', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves retryCommand and clientCmdId on indeterminate receipt and ignores stale receipts on turn-bound prompts', () => {
+    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '继续执行' } };
+    const sending: OptimisticRemotePrompt = {
+      id: 'opt_1', runnerId: 'pc', hubSessionId: 'hub', text: '继续执行',
+      clientCmdId: 'cmd_ind_1', createdAt: 1, status: 'sending', retryCommand,
+    };
+    const indeterminate = applyPromptReceipt([sending], 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'indeterminate', code: 'host_lost',
+    });
+    expect(indeterminate[0]).toMatchObject({
+      status: 'failed',
+      errorCode: 'indeterminate',
+      clientCmdId: 'cmd_ind_1',
+      retryCommand,
+    });
+    expect(isUnknownOutcomeError(indeterminate[0]?.errorCode)).toBe(true);
+
+    const rejected = applyPromptReceipt([sending], 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'rejected', code: 'turn_changed',
+    });
+    expect(rejected[0]?.retryCommand).toBeUndefined();
+
+    const confirmed = applyPromptReceipt(indeterminate, 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'accepted', result: { turn: { id: 'turn_99' } },
+    });
+    expect(confirmed[0]).toMatchObject({ status: 'sent', turnId: 'turn_99', retryCommand: undefined });
+    expect(applyPromptReceipt(confirmed, 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'failed', code: 'host_lost',
+    })).toBe(confirmed);
+    expect(applyPromptReceipt(confirmed, 'pc', {
+      client_cmd_id: 'cmd_ind_1', status: 'indeterminate',
+    })).toBe(confirmed);
+  });
+
+  it('resolves already-succeeded/accepted/running commands via detail lookup with zero extra POST writes', async () => {
+    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '修复重试' } };
+    const failedPrompt: OptimisticRemotePrompt = {
+      id: 'opt_ok', runnerId: 'pc', hubSessionId: 'hub', text: '修复重试',
+      clientCmdId: 'cmd_done_1', createdAt: 1, status: 'failed', errorCode: 'indeterminate', retryCommand,
+    };
+    let prompts = [failedPrompt];
+    const postBodies: unknown[] = [];
+    const detailUrls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        postBodies.push(JSON.parse(String(init.body)));
+        return Response.json({ receipt: { status: 'accepted' } });
+      }
+      detailUrls.push(url);
+      return Response.json({
+        binding: null,
+        cursor: 12,
+        commands: [{
+          command: { client_cmd_id: 'cmd_done_1', hub_session_id: 'hub', host_generation: 'g1', command: retryCommand.command },
+          receipt: { status: 'succeeded', result: { turn: { id: 'turn_42' } } },
+        }],
+      });
+    });
+
+    const refreshed = vi.fn(async () => {});
+    const outcome = await executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: refreshed,
+    });
+    expect(outcome).toBe('reconciled');
+    expect(detailUrls).toHaveLength(1);
+    expect(detailUrls[0]).toContain('/v3/remote/sessions/pc/hub?osmat_gateway=1');
+    expect(postBodies).toHaveLength(0);
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_42', errorCode: undefined, retryCommand: undefined });
+    expect(refreshed).toHaveBeenCalledWith(true);
+
+    expect(resolveRemoteCommandRetryStatus({
+      commands: [{ command: { client_cmd_id: 'c1', hub_session_id: 'hub', host_generation: 'g1', command: { action: 'interrupt' } }, receipt: null }],
+    }, 'c1', 'hub')).toMatchObject({ action: 'reconcile', reason: 'in_flight' });
+    expect(resolveRemoteCommandRetryStatus({
+      commands: [{ command: { client_cmd_id: 'c2', hub_session_id: 'hub', host_generation: 'g1', command: { action: 'interrupt' } }, receipt: { status: 'failed', code: 'runner_offline' } }],
+    }, 'c2', 'hub')).toMatchObject({ action: 'resend', reason: 'terminal_failure' });
+  });
+
+  it('replays with exact original clientCmdId, triggers accepted callback, and surfaces failure toast', async () => {
+    const launchCmd = { action: 'connect', mode: 'create', workspace_path: 'ws-1', initial_prompt: { text: '启动任务' } };
+    const failedLaunch: OptimisticRemotePrompt = {
+      id: 'opt_launch', runnerId: 'pc', hubSessionId: 'hub_new', text: '启动任务',
+      clientCmdId: 'cmd_launch_1', createdAt: 1, status: 'failed', errorCode: 'command_outcome_unknown',
+      retryCommand: { hostGeneration: 'g1', command: launchCmd },
+      launch: { workspacePath: 'ws-1', label: 'Repo' },
+    };
+    let prompts = [failedLaunch];
+    const postBodies: Array<Record<string, unknown>> = [];
+    const onResentAccepted = vi.fn();
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        postBodies.push(body);
+        return Response.json({ receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted', result: { turn: { id: 'turn_new' } } } });
+      }
+      return Response.json({ binding: null, cursor: 0, commands: [] });
+    });
+
+    const outcome = await executeUnknownOutcomeRetry({
+      prompt: failedLaunch,
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+      onResentAccepted,
+    });
+    expect(outcome).toBe('resent_ok');
+    expect(onResentAccepted).toHaveBeenCalledWith('turn_new');
+    expect(postBodies).toHaveLength(1);
+    expect(postBodies[0]).toMatchObject({
+      client_cmd_id: 'cmd_launch_1',
+      hub_session_id: 'hub_new',
+      host_generation: 'g1',
+      command: launchCmd,
+    });
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_new', retryCommand: undefined });
+
+    // Failure toast on rejected resend
+    const toasts: string[] = [];
+    let failedList = [failedLaunch];
+    const failedOutcome = await executeUnknownOutcomeRetry({
+      prompt: failedLaunch,
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (updater) => { failedList = updater(failedList); },
+      refreshActiveHistory: async () => {},
+      onToast: (msg) => toasts.push(msg),
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
+      dispatchCommand: async () => ({ ok: false, status: 400, data: null, errorCode: 'runner_offline', errorMessage: '工作站离线' }),
+    });
+    expect(failedOutcome).toBe('resent_failed');
+    expect(toasts).toEqual(['工作站离线']);
+  });
+
+  it('locks rapid double-click Retry in flight, transitions to sending immediately, and fires at most one request', async () => {
+    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '双击重试' } };
+    const failedPrompt: OptimisticRemotePrompt = {
+      id: 'opt_dbl',
+      runnerId: 'pc',
+      hubSessionId: 'hub_dbl',
+      text: '双击重试',
+      clientCmdId: 'cmd_dbl_1',
+      createdAt: 1,
+      status: 'failed',
+      errorCode: 'indeterminate',
+      retryCommand,
+    };
+    let prompts = [failedPrompt];
+    const inFlightIds = new Set<string>();
+    let resolveDetail!: (value: { ok: boolean; status: number; data: { binding: null; cursor: number; commands: [] } }) => void;
+    let detailCalls = 0;
+    let dispatchCalls = 0;
+
+    const firstAttempt = executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      inFlightIds,
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => {
+        detailCalls += 1;
+        return new Promise((resolve) => { resolveDetail = resolve; });
+      },
+      dispatchCommand: async () => {
+        dispatchCalls += 1;
+        return { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn_dbl' } } } } };
+      },
+    });
+
+    expect(prompts[0]?.status).toBe('sending');
+    expect(inFlightIds.has('opt_dbl')).toBe(true);
+
+    const secondAttempt = await executeUnknownOutcomeRetry({
+      prompt: failedPrompt,
+      inFlightIds,
+      setOptimisticPrompts: (updater) => { prompts = updater(prompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => { detailCalls += 1; return { ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }; },
+      dispatchCommand: async () => { dispatchCalls += 1; return { ok: true, status: 200, data: null }; },
+    });
+    expect(secondAttempt).toBe('locked');
+    expect(detailCalls).toBe(1);
+    expect(dispatchCalls).toBe(0);
+
+    resolveDetail({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } });
+    expect(await firstAttempt).toBe('resent_ok');
+    expect(detailCalls).toBe(1);
+    expect(dispatchCalls).toBe(1);
+    expect(inFlightIds.has('opt_dbl')).toBe(false);
+    expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_dbl' });
+    expect(resolveRemoteCommandRetryStatus(null, 'cmd_dbl_1', 'hub_dbl')).toEqual({
+      action: 'resend',
+      reason: 'detail_unavailable',
+    });
   });
 });

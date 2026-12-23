@@ -185,6 +185,7 @@ export function SettingsChatPanel({
             <textarea
               className="settings-input"
               rows={3}
+              aria-label={isEn ? 'Global System Instruction' : '全局系统指令'}
               value={instructionDraft}
               onChange={(e) => setInstructionDraft(e.target.value)}
               placeholder={isEn ? 'e.g. Answer concisely in Chinese, verify edits with tests...' : '例如：默认用中文简洁回答，修改代码后自动运行测试验证…'}

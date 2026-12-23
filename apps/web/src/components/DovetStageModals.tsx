@@ -103,6 +103,19 @@ const ACCENTS: ReadonlyArray<{ id: DovetChannelAccent; label: string; color: str
   { id: 'amber', label: '暖琥', color: '#f59e0b' },
 ];
 
+export const DOVET_ROOM_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+
+export function validateDovetRoomSlug(raw: string, isEn: boolean): string {
+  const cleanSlug = raw.trim().toLowerCase();
+  if (!cleanSlug) return isEn ? 'Enter a room slug.' : '请输入频道标识 (Slug)';
+  if (!DOVET_ROOM_SLUG_PATTERN.test(cleanSlug)) {
+    return isEn
+      ? 'Start with a letter or number, then use up to 48 letters, numbers, ".", "_" or "-".'
+      : '需以字母或数字开头，长度 1–48 位，仅支持字母、数字及 . _ -';
+  }
+  return '';
+}
+
 export function DovetCreateChannelDialog({
   open,
   onClose,
@@ -115,16 +128,21 @@ export function DovetCreateChannelDialog({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const titleId = useId();
+  const slugInputId = `${titleId.replace(/:/g, '')}-slug`;
+  const slugErrorId = `${slugInputId}-error`;
   const [slug, setSlug] = useState('');
+  const [slugError, setSlugError] = useState('');
   const [title, setTitle] = useState('');
   const [kind, setKind] = useState<DovetChannelKind>('meeting');
   const [subtitle, setSubtitle] = useState('');
   const [accent, setAccent] = useState<DovetChannelAccent>('emerald');
   const [submitting, setSubmitting] = useState(false);
+  const slugRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setSlug('');
+    setSlugError('');
     setTitle('');
     setKind('meeting');
     setSubtitle('');
@@ -133,8 +151,14 @@ export function DovetCreateChannelDialog({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    const validationError = validateDovetRoomSlug(slug, isEn);
+    if (validationError) {
+      setSlugError(validationError);
+      slugRef.current?.focus();
+      return;
+    }
     const cleanSlug = slug.trim().toLowerCase();
-    if (!cleanSlug) return;
+    setSlugError('');
     setSubmitting(true);
     try {
       const ok = await onCreate(cleanSlug, {
@@ -158,18 +182,23 @@ export function DovetCreateChannelDialog({
             <IconClose size={16} />
           </button>
         </header>
-        <form className="dovet-dialog-body" onSubmit={(e) => void handleSubmit(e)}>
-          <label className="dovet-field">
-            <span className="dovet-field-label">{isEn ? 'Room Slug' : '频道标识 (Slug)'}</span>
+        <form className="dovet-dialog-body" noValidate onSubmit={(e) => void handleSubmit(e)}>
+          <div className="dovet-field">
+            <label htmlFor={slugInputId} className="dovet-field-label">{isEn ? 'Room Slug' : '频道标识 (Slug)'}</label>
             <input
+              ref={slugRef}
+              id={slugInputId}
               type="text"
               required
               pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,47}"
               value={slug}
-              onChange={(e) => setSlug(e.target.value)}
+              onChange={(e) => { setSlug(e.target.value); if (slugError) setSlugError(''); }}
               placeholder="meeting-arch"
+              aria-invalid={slugError ? true : undefined}
+              aria-describedby={slugError ? slugErrorId : undefined}
             />
-          </label>
+            {slugError ? <p id={slugErrorId} className="osmat-auth-alert is-error" role="alert">{slugError}</p> : null}
+          </div>
           <label className="dovet-field">
             <span className="dovet-field-label">{isEn ? 'Display Title' : '显示名称'}</span>
             <input
@@ -225,7 +254,7 @@ export function DovetCreateChannelDialog({
           </div>
           <footer className="dovet-dialog-foot">
             <button type="button" className="btn btn-subtle" onClick={onClose}>{isEn ? 'Cancel' : '取消'}</button>
-            <button type="submit" className="btn btn-primary" disabled={submitting || !slug.trim()}>
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
               <IconPlus size={14} />
               <span>{submitting ? (isEn ? 'Creating…' : '创建中…') : (isEn ? 'Create Channel' : '创建频道')}</span>
             </button>
@@ -270,7 +299,7 @@ export function DovetConfirmDialog({
             <button type="button" className="btn btn-subtle" onClick={onCancel}>{isEn ? 'Cancel' : '取消'}</button>
             <button
               type="button"
-              className="btn dovet-btn-danger"
+              className="btn btn-danger dovet-btn-danger"
               disabled={busy}
               onClick={async () => {
                 setBusy(true);

@@ -118,6 +118,7 @@ internal object OsmatNotificationHelper {
     private const val KEY_OEM_FLOAT_CONFIRMED_V3 = "oem_float_confirmed_v3"
     const val OSMA_ACCENT_COLOR = 0xFFD99A3B.toInt()
     @Volatile var isForegroundVisible: Boolean = false
+    @Volatile var activeSessionKey: String = ""
     @Volatile private var lastPermRequestAtMs: Long = 0L
     @Volatile private var lastPermRequestUserInitiated: Boolean = false
     @Volatile private var lastPermPromptedBefore: Boolean = false
@@ -149,10 +150,17 @@ internal object OsmatNotificationHelper {
         next
     }.getOrDefault(1)
 
-    private fun isPermanentlyDenied(context: Context): Boolean = runCatching {
+    fun isPermanentlyDenied(context: Context): Boolean = runCatching {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_NOTIF_PERM_PERMANENTLY_DENIED, false)
     }.getOrDefault(false)
+
+    fun prepareRuntimePermissionLaunch(activity: Activity, userInitiated: Boolean = false) {
+        lastPermRequestUserInitiated = userInitiated
+        lastPermPromptedBefore = hasPromptedBefore(activity)
+        lastPermRequestAtMs = System.currentTimeMillis()
+        recordPromptAttempt(activity)
+    }
 
     private fun setPermanentlyDenied(context: Context, denied: Boolean) {
         runCatching {
@@ -182,6 +190,14 @@ internal object OsmatNotificationHelper {
     }
 
     val taskInForeground: Boolean get() = isForegroundVisible || OsmatWorkOverlayManager.showingSession
+
+    fun isSessionInForeground(sessionKey: String?): Boolean {
+        if (!taskInForeground) return false
+        val target = sessionKey?.trim().orEmpty()
+        if (target.isEmpty()) return false
+        val visible = activeSessionKey.trim()
+        return visible.isNotEmpty() && visible == target
+    }
 
     fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
         isAlertsEnabled(context) &&
@@ -342,10 +358,7 @@ internal object OsmatNotificationHelper {
             StartupNotificationPromptAction.NONE -> return false
             StartupNotificationPromptAction.RUNTIME_DIALOG -> {
                 onMarkRequestedThisLaunch()
-                lastPermRequestUserInitiated = false
-                lastPermPromptedBefore = hasPromptedBefore(activity)
-                lastPermRequestAtMs = System.currentTimeMillis()
-                recordPromptAttempt(activity)
+                prepareRuntimePermissionLaunch(activity, userInitiated = false)
                 runCatching { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 return true
             }
@@ -414,10 +427,7 @@ internal object OsmatNotificationHelper {
                 true
             }
             ManualNotificationPermissionAction.RUNTIME_DIALOG -> {
-                lastPermRequestUserInitiated = true
-                lastPermPromptedBefore = hasPromptedBefore(activity)
-                lastPermRequestAtMs = System.currentTimeMillis()
-                recordPromptAttempt(activity)
+                prepareRuntimePermissionLaunch(activity, userInitiated = true)
                 launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 false
             }
@@ -428,7 +438,18 @@ internal object OsmatNotificationHelper {
         }
     }
 
-    fun onPermissionResult(activity: Activity, granted: Boolean): Boolean {
+    fun onPermissionResult(
+        activity: Activity,
+        granted: Boolean,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        canAskAgainProvider: () -> Boolean = {
+            sdkInt >= Build.VERSION_CODES.TIRAMISU &&
+                ActivityCompat.shouldShowRequestPermissionRationale(
+                    activity,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                )
+        },
+    ): Boolean {
         val wasUserInitiated = lastPermRequestUserInitiated
         val promptedBefore = lastPermPromptedBefore
         val elapsedMs = System.currentTimeMillis() - lastPermRequestAtMs
@@ -439,9 +460,8 @@ internal object OsmatNotificationHelper {
             OsmatPushManager.syncAfterPermissionGrantedAsync(activity)
             return true
         }
-        val canAskAgain = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS)
-        if (shouldMarkPermanentlyDeniedAfterDenial(Build.VERSION.SDK_INT, promptedBefore, canAskAgain)) {
+        val canAskAgain = canAskAgainProvider()
+        if (shouldMarkPermanentlyDeniedAfterDenial(sdkInt, promptedBefore, canAskAgain)) {
             setPermanentlyDenied(activity, true)
         }
         if (wasUserInitiated && elapsedMs < 350L) {
@@ -629,7 +649,20 @@ internal object OsmatNotificationHelper {
     }
 
     const val EXTRA_SESSION_ID = "osmat_session_id"
-    private val alertSequence = AtomicInteger((System.currentTimeMillis() % 100_000).toInt())
+    internal const val LOCAL_ALERT_NOTIF_ID_BASE = 100_000
+    internal const val LOCAL_ALERT_NOTIF_ID_RANGE = 100_000
+    internal const val LOCAL_ALERT_PI_BASE = 1_100_000
+    internal const val LOCAL_ALERT_PI_RANGE = 100_000
+    private val alertSequence = AtomicInteger((System.currentTimeMillis() % LOCAL_ALERT_NOTIF_ID_RANGE).toInt())
+
+    internal fun nextLocalAlertNotifId(): Int =
+        LOCAL_ALERT_NOTIF_ID_BASE + ((alertSequence.incrementAndGet() and 0x7FFF_FFFF) % LOCAL_ALERT_NOTIF_ID_RANGE)
+
+    internal fun localAlertRequestCode(sessionId: String?): Int {
+        val clean = sessionId?.trim().orEmpty()
+        if (clean.isEmpty()) return LOCAL_ALERT_PI_BASE
+        return LOCAL_ALERT_PI_BASE + 1 + ((clean.hashCode() and 0x7FFF_FFFF) % (LOCAL_ALERT_PI_RANGE - 1))
+    }
 
     fun postAlertNotification(
         context: Context,
@@ -638,13 +671,13 @@ internal object OsmatNotificationHelper {
         sessionId: String? = null,
     ): Boolean = runCatching {
         if (!isAlertsEnabled(context) || !isNotificationPermissionGranted(context)) return false
-        if (sessionId != null && taskInForeground) return playAlertSound(context)
+        if (isSessionInForeground(sessionId)) return playAlertSound(context)
         val nm = ensureAlertChannel(context) ?: return false
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (!sessionId.isNullOrBlank()) putExtra(EXTRA_SESSION_ID, sessionId.trim())
         }
-        val requestCode = if (!sessionId.isNullOrBlank()) (sessionId.hashCode() and 0x7FFF) else 0
+        val requestCode = localAlertRequestCode(sessionId)
         val pending = PendingIntent.getActivity(
             context,
             requestCode,
@@ -671,7 +704,7 @@ internal object OsmatNotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()
-        nm.notify(alertSequence.incrementAndGet() + 4000, notification)
+        nm.notify(nextLocalAlertNotifId(), notification)
         playFallbackSoundIfChannelMuted(context, nm)
         true
     }.getOrDefault(false)

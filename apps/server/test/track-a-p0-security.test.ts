@@ -90,7 +90,7 @@ describe('Track A P0 security, auth, host/origin/CORS, workspace jail, remote pr
       expect(preview.status).toBe(403);
     }
     for (const sensitive of ['.env', 'id_ed25519', 'server.pem', '.git./config', 'readme.md:ads']) {
-      const prev = srv.workspaceBrowser.readWorkspaceFilePreview(wsRoot, sensitive);
+      const prev = await srv.workspaceBrowser.readWorkspaceFilePreview(wsRoot, sensitive);
       expect(prev.ok).toBe(false);
       expect(prev.status).toBe(403);
     }

@@ -35,6 +35,7 @@ export interface CodemodeJournalEntry {
   replaySafety: 'safe' | 'unsafe';
   durationMs: number;
   resultPreview: string;
+  diffStat?: { additions: number; deletions: number };
 }
 
 export type CodemodePresetId = 'sku_unit_price_compare' | 'vscreen_scroll_anchor' | 'typo_proxy_guard';
@@ -142,6 +143,7 @@ export interface AndroidDoctorReport {
 export interface PiiFinding {
   field: string;
   category: 'phone_cn' | 'email' | 'url_secret_token' | 'contact_handle' | 'private_package' | 'address_or_id';
+  /** Kept empty on export so diagnostics cannot restore redacted data. */
   originalSnippet: string;
   replacement: string;
 }

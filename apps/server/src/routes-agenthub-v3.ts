@@ -8,21 +8,24 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayClient } from './agenthub-client.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
+import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
+import { handleDesktopPresenceRoute, type DesktopActivityTracker } from './desktop-activity-tracker.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
+import { handleWorkspaceRoute } from './routes-workspaces.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
-import { collectWorkspaceGitDiff } from './workspace-git-diff.js';
 
 export interface AgentHubRouteContext {
   workspaceBrowser: RegisteredWorkspaceBrowser;
@@ -30,6 +33,7 @@ export interface AgentHubRouteContext {
   runnerSidecar: AgentHubRunnerSidecarManager;
   localRunnerDirect?: LocalOsmatRunnerDirectClient;
   systemTelemetry?: DesktopSystemTelemetryService;
+  desktopActivity?: DesktopActivityTracker;
   crossDeviceBridge?: CrossDeviceBridge;
   productStore: ProductStore;
   store?: OsmatHubStore;
@@ -90,29 +94,7 @@ export async function handleEmbeddedAgentHubRoute(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/v1/desktop/presence') {
-    if (!ctx.systemTelemetry) {
-      sendJson(res, 200, {
-        ok: true,
-        hostname: '',
-        activityState: 'unknown',
-        idleSeconds: null,
-        shouldSuppressMobilePush: false,
-        sampledAt: new Date().toISOString(),
-      });
-      return true;
-    }
-    const snap = await ctx.systemTelemetry.getSnapshot(false);
-    sendJson(res, 200, {
-      ok: snap.ok,
-      hostname: snap.hostname,
-      activityState: snap.activityState,
-      idleSeconds: snap.idleSeconds,
-      shouldSuppressMobilePush: snap.activityState === 'active',
-      sampledAt: snap.sampledAt,
-    });
-    return true;
-  }
+  if (await handleDesktopPresenceRoute(req, res, pathname, method, ctx)) return true;
 
   if (method === 'GET' && pathname === '/v1/antigravity/swarms') {
     const swarms = await listAntigravitySwarms();
@@ -216,10 +198,10 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     if (!forceRebind) {
-      const confirmed = runnerSidecar.hasConfirmedBindingFor(summary.baseUrl);
+      const confirmed = runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint);
       if (confirmed.bound && confirmed.deviceId) {
         const st = await runnerSidecar.getStatus(false);
-        runnerSidecar.syncGatewayHint(summary.baseUrl);
+        runnerSidecar.syncGatewayHint(summary.baseUrl, summary.authFingerprint);
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
         sendJson(res, 200, {
           ok: true,
@@ -254,9 +236,11 @@ export async function handleEmbeddedAgentHubRoute(
     const targetGateway = codeRes.baseUrl || summary.baseUrl;
     const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, {
       forceRebind,
+      authFingerprint: summary.authFingerprint,
     });
     if (bindRes.ok) {
-      runnerSidecar.syncGatewayHint(targetGateway);
+      runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
+      ctx.localRunnerDirect?.invalidateAccountCaches();
       if (bindRes.deviceId) {
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
       }
@@ -317,22 +301,7 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     const result = await ctx.crossDeviceBridge.executeTool(toolName, input);
-    const errStatus =
-      result.ok
-        ? 200
-        : result.code === 'CROSS_DEVICE_TOOL_DISABLED'
-          ? 403
-          : result.code === 'MISSING_RUNNER_ID' ||
-              result.code === 'PROMPT_REQUIRED' ||
-              result.code === 'INVALID_WORKSPACE_ID' ||
-              result.code === 'INVALID_MEDIA_ACTION' ||
-              result.code === 'UNSUPPORTED_ACTION' ||
-              result.code === 'UNKNOWN_CROSS_DEVICE_TOOL'
-            ? 400
-            : result.code === 'RUNNER_OFFLINE' || result.code === 'NO_ONLINE_PHONE_NODE'
-              ? 404
-              : 502;
-    sendJson(res, errStatus, result);
+    sendJson(res, crossDeviceToolErrorStatus(result), result);
     return true;
   }
 
@@ -409,14 +378,16 @@ export async function handleEmbeddedAgentHubRoute(
       cfClientSecret: typeof body.cfClientSecret === 'string' ? body.cfClientSecret : undefined,
     });
     if (outcome.status >= 200 && outcome.status < 300) {
-      const boundBaseUrl = ctx.productStore.getSettings().agentHubBaseUrl;
+      ctx.localRunnerDirect?.invalidateAccountCaches();
+      const summary = agentHubClient.getStatusSummary();
+      const boundBaseUrl = summary.baseUrl;
       if (boundBaseUrl) {
         // Best-effort single-sign-on auto-bind of local osmat-runner when installed on desktop
         try {
-          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl);
+          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl, summary.authFingerprint);
           if (confirmed.bound) {
             outcome.body.runnerBinding = { attempted: false, bound: true, alreadyBound: true, deviceId: confirmed.deviceId };
-            runnerSidecar.syncGatewayHint(boundBaseUrl);
+            runnerSidecar.syncGatewayHint(boundBaseUrl, summary.authFingerprint);
             if (confirmed.deviceId) {
               await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
             }
@@ -426,7 +397,7 @@ export async function handleEmbeddedAgentHubRoute(
               const codeRes = await agentHubClient.createDeviceBindingCode(300);
               if (codeRes.ok && codeRes.bindingCode) {
                 const targetGateway = codeRes.baseUrl || boundBaseUrl;
-                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode);
+                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, { authFingerprint: summary.authFingerprint });
                 outcome.body.runnerBinding = {
                   attempted: true,
                   bound: bindRes.ok,
@@ -435,7 +406,8 @@ export async function handleEmbeddedAgentHubRoute(
                   ...(bindRes.error ? { reason: bindRes.error } : {}),
                 };
                 if (bindRes.ok) {
-                  runnerSidecar.syncGatewayHint(targetGateway);
+                  runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
+                  ctx.localRunnerDirect?.invalidateAccountCaches();
                   if (bindRes.deviceId) {
                     await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
                   }
@@ -454,6 +426,7 @@ export async function handleEmbeddedAgentHubRoute(
 
   if (method === 'POST' && pathname === '/v1/agenthub/logout') {
     agentHubClient.logout();
+    ctx.localRunnerDirect?.invalidateAccountCaches();
     sendJson(res, 200, { ok: true, authenticated: false });
     return true;
   }
@@ -489,100 +462,11 @@ export async function handleEmbeddedAgentHubRoute(
   }
 
   // =========================================================================
-  // 2. Local Workspace Switcher, Folder Browser & File Tree Preview Routes
+  // 2. Local Workspace Switcher, Scoped Registration & File Tree Routes
   // =========================================================================
 
-  if (method === 'GET' && pathname === '/v1/workspaces') {
-    const refresh = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('refresh') === 'true';
-    const workspaces = await workspaceBrowser.listWorkspaces(refresh);
-    sendJson(res, 200, { ok: true, workspaces });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/git') {
-    const targetPath = reqUrl.searchParams.get('path') ?? undefined;
-    const refresh = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('refresh') === 'true';
-    const workspace = await workspaceBrowser.getWorkspaceGitInfo(targetPath, refresh);
-    if (!workspace) {
-      sendJson(res, 404, { ok: false, error: 'workspace_not_found', message: 'Workspace is not registered or unavailable.' });
-      return true;
-    }
-    sendJson(res, 200, { ok: true, workspace });
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/v1/workspaces/select') {
-    const body = await readJsonBody(req);
-    const rawPath = typeof body.path === 'string' ? body.path : '';
-    const outcome = await workspaceBrowser.selectWorkspaceDetailed(rawPath);
-    if (!outcome.ok || !outcome.workspace) {
-      sendJson(res, 400, {
-        ok: false,
-        error: outcome.error ?? 'invalid_workspace_path',
-        message: outcome.message ?? 'Selected directory could not be opened or created.',
-      });
-      return true;
-    }
-    sendJson(res, 200, {
-      ok: true,
-      created: outcome.created,
-      workspace: outcome.workspace,
-      workspaces: await workspaceBrowser.listWorkspaces(),
-    });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/browse') {
-    const pathParam = reqUrl.searchParams.get('path') ?? undefined;
-    sendJson(res, 200, workspaceBrowser.browseDirectory(pathParam));
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/files') {
-    const workspacePath = reqUrl.searchParams.get('workspacePath') ?? undefined;
-    const readFile = reqUrl.searchParams.get('readFile');
-    if (readFile) {
-      const preview = workspaceBrowser.readWorkspaceFilePreview(workspacePath, readFile);
-      sendJson(res, preview.status, preview);
-      return true;
-    }
-    const subPath = reqUrl.searchParams.get('subPath') ?? undefined;
-    const recursive = reqUrl.searchParams.get('recursive') === '1' || reqUrl.searchParams.get('recursive') === 'true';
-    const listed = workspaceBrowser.listWorkspaceFiles(workspacePath, subPath, recursive);
-    if (!listed.ok) {
-      sendJson(res, 403, { ok: false, error: listed.error ?? 'workspace_not_registered', files: [] });
-      return true;
-    }
-    sendJson(res, 200, { ok: true, workspacePath: listed.workspacePath, files: listed.files });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/diff') {
-    const rawWs = reqUrl.searchParams.get('workspacePath') ?? undefined;
-    let resolvedRoot = workspaceBrowser.resolveRegisteredWorkspacePath(rawWs);
-    if (!resolvedRoot && rawWs?.trim() && ctx.localRunnerDirect) {
-      const liveSnap = await ctx.localRunnerDirect.fetchLiveSnapshot().catch(() => null);
-      const absReq = resolve(rawWs.trim());
-      const normReq = absReq.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-      if (liveSnap) {
-        for (const ws of [...liveSnap.workspaces, ...Object.values(liveSnap.workspaceLabels)]) {
-          const cleanWs = ws.trim();
-          if (!cleanWs || isRemoteWorkspaceId(cleanWs)) continue;
-          const normWs = resolve(cleanWs).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-          if (normWs && (normReq === normWs || normReq.startsWith(`${normWs}/`))) {
-            resolvedRoot = absReq;
-            break;
-          }
-        }
-      }
-    }
-    if (!resolvedRoot) {
-      sendJson(res, 403, { ok: false, error: 'workspace_not_registered', isGitRepo: false, totalAdded: 0, totalRemoved: 0, files: [] });
-      return true;
-    }
-    const result = await collectWorkspaceGitDiff(resolvedRoot);
-    sendJson(res, 200, result);
-    return true;
+  if (pathname === '/v1/workspaces' || pathname.startsWith('/v1/workspaces/')) {
+    if (await handleWorkspaceRoute(req, res, reqUrl, ctx)) return true;
   }
 
   // =========================================================================
@@ -624,6 +508,10 @@ export async function handleEmbeddedAgentHubRoute(
     }
     if (!localDirect && safePath === '/v3/remote/events' && reqUrl.searchParams.get('osmat_snapshot') === '1') {
       sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
+      return true;
+    }
+
+    if (localDirect && await tryHandleLocalRunnerFsRoute(req, res, method, safePath, reqUrl, localDirect, workspaceBrowser)) {
       return true;
     }
 

@@ -42,7 +42,7 @@ function createMinimalLocalStore(entries: SessionTreeEntry[]): OsmatProductStore
     addQuote: () => {},
     branchFromEntry: async () => {},
     pushToast: () => {},
-    sendPrompt: async () => {},
+    sendPrompt: async () => true,
     setFindInChatOpen: () => {},
     setFindInChatQuery: () => {},
   } as unknown as OsmatProductStore;
@@ -205,6 +205,13 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
       { ...answer, turnId: 'one' },
     ] });
     expect(steered.match(/message-footer/g)).toHaveLength(1);
+    const starting = { cmdBusy: true, startingTurn: true };
+    const stopButton = /<button[^>]*class="remote-interrupt-btn"[^>]*>/;
+    const beforeReceipt = renderHistory(starting, 'connecting').match(stopButton)?.[0];
+    expect(beforeReceipt).toContain('aria-label="停止"');
+    expect(beforeReceipt).not.toContain('disabled');
+    expect(renderHistory({ ...starting, controlPhase: 'interrupting' }, 'connecting').match(stopButton)?.[0]).toContain('disabled');
+    expect(renderHistory({ loadingHistory: false })).not.toMatch(stopButton);
     const waiting = renderHistory({ activeItems: feedback }, 'awaiting_permission');
     expect(waiting).toContain('等待你确认');
     expect(waiting).not.toContain('message-footer');
@@ -246,7 +253,7 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
       }),
     );
     const buttons = composerHtml.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
-    expect(buttons.find(button => button.includes('title="跳过审批"'))).toContain('>跳过审批<');
+    expect(buttons.find(button => button.includes('aria-label="权限 · 跳过审批"'))).toContain('>跳过审批<');
     expect(buttons.some(button => button.includes('上下文占用'))).toBe(true);
     expect(composerHtml).toMatch(/remote-composer-input-wrapper[\s\S]*<\/textarea>[\s\S]*ctx-ring-btn[\s\S]*remote-composer-toolbar/);
     expect(composerHtml).toContain('工作站暂未返回用量');
@@ -257,9 +264,10 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     const partial = renderHistory({ activeContext: { used: 42, window: 0, source: 'usage_only' } });
     expect(partial).toContain('aria-label="上下文占用 · 42"');
     expect(partial).not.toContain('ctx-ring-fill');
-    const model = buttons.filter(button => button.includes('aria-label="选择模型 · 思考强度"'));
+    const model = buttons.filter(button => button.includes('aria-label="选择模型 · 思考强度 · '));
     expect(model).toHaveLength(1);
     expect(model[0]).toContain('composer-model-label');
+    expect(model[0]).not.toContain('aria-description=');
     expect(composerHtml).not.toContain('aria-label="思考强度"');
   });
 

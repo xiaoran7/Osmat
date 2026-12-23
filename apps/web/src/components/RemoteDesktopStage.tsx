@@ -19,7 +19,9 @@ import {
   type RunnerDesktopWindow,
 } from '../lib/remoteDesktopClient';
 import {
+  computeIdleBackoffMs,
   formatRunnerRemoteBadge,
+  pruneAndComputeHudFps,
   type RemoteQualityPreset,
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
@@ -41,7 +43,11 @@ export interface RemoteDesktopStageProps {
   onToast: (msg: string) => void;
 }
 
-async function drawJpegBase64ToCanvas(canvas: HTMLCanvasElement, jpegBase64: string): Promise<void> {
+export async function drawJpegBase64ToCanvas(
+  canvas: HTMLCanvasElement,
+  jpegBase64: string,
+  shouldCommit?: () => boolean,
+): Promise<boolean> {
   const draw = (source: ImageBitmap | HTMLImageElement, width: number, height: number) => {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
@@ -59,19 +65,24 @@ async function drawJpegBase64ToCanvas(canvas: HTMLCanvasElement, jpegBase64: str
   if (typeof createImageBitmap === 'function') {
     const bmp = await createImageBitmap(blob);
     try {
+      if (shouldCommit && !shouldCommit()) return false;
       draw(bmp, bmp.width, bmp.height);
+      return true;
     } finally {
       bmp.close();
     }
-    return;
   }
   const url = URL.createObjectURL(blob);
   try {
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<boolean>((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
+        if (shouldCommit && !shouldCommit()) {
+          resolve(false);
+          return;
+        }
         draw(img, img.naturalWidth, img.naturalHeight);
-        resolve();
+        resolve(true);
       };
       img.onerror = () => reject(new Error('image_decode_failed'));
       img.src = url;
@@ -93,6 +104,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const [errorText, setErrorText] = useState('');
   const [inputError, setInputError] = useState('');
   const inputQueue = useRef(Promise.resolve(true));
+  const inputEpochRef = useRef(0);
+  const inputAbortRef = useRef<AbortController | null>(null);
   const latestMove = useRef<RunnerDesktopInputPayload | null>(null);
   const [windows, setWindows] = useState<RunnerDesktopWindow[]>([]);
   const [activeHwnd, setActiveHwnd] = useState<number | null>(null);
@@ -109,7 +122,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const activeHwndRef = useRef<number | null>(null);
   const qualityRef = useRef<RemoteQualityPreset>(quality);
   const lastHashRef = useRef<string>('');
-  const pendingFirstFrameRef = useRef<string | null>(null);
+  const pendingFirstFrameRef = useRef<{ jpegBase64: string; hash: string; epoch: number; seq: number } | null>(null);
+  const frameEpochRef = useRef(0);
+  const drawSeqRef = useRef(0);
+  const captureAbortRef = useRef<AbortController | null>(null);
+  const idleStreakRef = useRef(0);
+  const frameTimestampsRef = useRef<number[]>([]);
   const wakeTimerRef = useRef<number | null>(null);
   const wakeResolverRef = useRef<(() => void) | null>(null);
 
@@ -174,6 +192,52 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     resolve?.();
   }, []);
 
+  const cancelPendingInputs = useCallback(() => {
+    inputEpochRef.current += 1;
+    latestMove.current = null;
+    inputAbortRef.current?.abort();
+    inputAbortRef.current = null;
+  }, []);
+
+  const syncHudFps = useCallback((now: number, didDraw: boolean) => {
+    const next = pruneAndComputeHudFps(frameTimestampsRef.current, now, didDraw);
+    frameTimestampsRef.current = next.timestamps;
+    setHudFps(next.fps);
+  }, []);
+
+  const releaseCanvasBacking = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }, []);
+
+  const interruptCapture = useCallback(() => {
+    frameEpochRef.current += 1;
+    pendingFirstFrameRef.current = null;
+    lastHashRef.current = '';
+    idleStreakRef.current = 0;
+    captureAbortRef.current?.abort();
+    captureAbortRef.current = null;
+    wakeCaptureLoop();
+  }, [wakeCaptureLoop]);
+
+  useEffect(() => {
+    const onBlur = () => cancelPendingInputs();
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        cancelPendingInputs();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [cancelPendingInputs]);
+
   const refreshWindows = useCallback(async () => {
     if (!runnerId) return;
     const res = await fetchRunnerDesktopWindows(runnerId);
@@ -182,13 +246,37 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     }
   }, [runnerId]);
 
-  // Draw buffered first frame as soon as `<canvas>` mounts.
+  // Release canvas backing memory whenever the stage disconnects or unmounts.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, [connected]);
+
+  // Draw buffered first frame as soon as `<canvas>` mounts, guarded by epoch & sequence.
   useEffect(() => {
     if (!connected || !pendingFirstFrameRef.current || !canvasRef.current) return;
-    const b64 = pendingFirstFrameRef.current;
+    const pending = pendingFirstFrameRef.current;
     pendingFirstFrameRef.current = null;
-    void drawJpegBase64ToCanvas(canvasRef.current, b64).catch(() => {});
-  }, [connected]);
+    if (pending.epoch !== frameEpochRef.current || pending.seq !== drawSeqRef.current) return;
+    const isCurrent = () => pending.epoch === frameEpochRef.current && pending.seq === drawSeqRef.current;
+    void drawJpegBase64ToCanvas(canvasRef.current, pending.jpegBase64, isCurrent)
+      .then((drawn) => {
+        if (!drawn || !isCurrent()) return;
+        if (pending.hash) lastHashRef.current = pending.hash;
+        syncHudFps(performance.now(), true);
+      })
+      .catch(() => {
+        if (!isCurrent()) return;
+        lastHashRef.current = '';
+        idleStreakRef.current = 0;
+        wakeCaptureLoop();
+      });
+  }, [connected, syncHudFps, wakeCaptureLoop]);
 
   useEffect(() => {
     return registerOverlayBackHandler(() => {
@@ -200,10 +288,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         setPanel(null);
         return;
       }
+      cancelPendingInputs();
       surfaceControlRef.current?.releaseAllInputs();
+      releaseCanvasBacking();
       onClose();
     });
-  }, [onClose, panel, windowsDrawerOpen]);
+  }, [cancelPendingInputs, onClose, panel, releaseCanvasBacking, windowsDrawerOpen]);
 
   // Zero-config auto-connect + adaptive capture loop over authenticated Runner WS tunnel.
   useEffect(() => {
@@ -216,7 +306,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
     const ctrl = new AbortController();
     let cancelled = false;
+    frameEpochRef.current += 1;
+    pendingFirstFrameRef.current = null;
     lastHashRef.current = '';
+    idleStreakRef.current = 0;
+    frameTimestampsRef.current = [];
+    setHudFps(0);
     setConnecting(true);
     setConnected(false);
     setErrorText('');
@@ -237,6 +332,37 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         }, ms);
       });
 
+    const waitUntilVisible = () =>
+      new Promise<void>((resolve) => {
+        if (cancelled || typeof document === 'undefined' || !document.hidden) {
+          resolve();
+          return;
+        }
+        const done = () => {
+          document.removeEventListener('visibilitychange', onVisible);
+          ctrl.signal.removeEventListener('abort', done);
+          resolve();
+        };
+        const onVisible = () => {
+          if (!document.hidden) done();
+        };
+        document.addEventListener('visibilitychange', onVisible);
+        ctrl.signal.addEventListener('abort', done, { once: true });
+      });
+
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        wakeCaptureLoop();
+      } else {
+        idleStreakRef.current = 0;
+        wakeCaptureLoop();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
     const runLoop = async () => {
       const infoRes = await fetchRunnerDesktopScreenInfo(runnerId, ctrl.signal);
       if (cancelled) return;
@@ -253,14 +379,15 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       });
 
       let consecutiveErrors = 0;
-      let frameTimestamps: number[] = [];
       let didOpen = false;
       let emaRttMs = 0;
       let autoDownscaled = false;
 
       while (!cancelled) {
         if (typeof document !== 'undefined' && document.hidden) {
-          await sleepInterruptible(600);
+          await waitUntilVisible();
+          if (cancelled) break;
+          idleStreakRef.current = 0;
           continue;
         }
         const preset = qualityRef.current;
@@ -272,18 +399,30 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           : (preset === 'hd' ? 74 : 58);
         const started = performance.now();
         const capturedWindow = activeHwndRef.current;
-        const frameRes = await captureRunnerDesktopFrame(
-          runnerId,
-          {
-            maxWidth,
-            quality: jpegQuality,
-            hwnd: capturedWindow ?? undefined,
-            lastHash: lastHashRef.current || undefined,
-          },
-          ctrl.signal,
-        );
+        const requestEpoch = frameEpochRef.current;
+        const reqCtrl = new AbortController();
+        captureAbortRef.current = reqCtrl;
+        let frameRes;
+        try {
+          frameRes = await captureRunnerDesktopFrame(
+            runnerId,
+            {
+              maxWidth,
+              quality: jpegQuality,
+              hwnd: capturedWindow ?? undefined,
+              lastHash: lastHashRef.current || undefined,
+            },
+            AbortSignal.any([ctrl.signal, reqCtrl.signal]),
+          );
+        } finally {
+          if (captureAbortRef.current === reqCtrl) {
+            captureAbortRef.current = null;
+          }
+        }
         if (cancelled) break;
-        if (capturedWindow !== activeHwndRef.current) continue;
+        if (reqCtrl.signal.aborted || requestEpoch !== frameEpochRef.current || capturedWindow !== activeHwndRef.current) {
+          continue;
+        }
 
         if (!frameRes.ok || !frameRes.data) {
           consecutiveErrors += 1;
@@ -316,31 +455,65 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         }
         setRttMs(elapsed);
 
-        if (frame.hash) lastHashRef.current = frame.hash;
+        let didDraw = false;
+        let decodeFailed = false;
+        const decodeAndCommit = async (canvas: HTMLCanvasElement, jpegBase64: string, hash: string, seq: number) => {
+          try {
+            const drawn = await drawJpegBase64ToCanvas(
+              canvas,
+              jpegBase64,
+              () => !cancelled && requestEpoch === frameEpochRef.current && seq === drawSeqRef.current,
+            );
+            if (drawn) {
+              didDraw = true;
+              if (hash) lastHashRef.current = hash;
+            }
+          } catch {
+            decodeFailed = true;
+            if (requestEpoch === frameEpochRef.current) lastHashRef.current = '';
+          }
+        };
 
         if (!didOpen) {
           didOpen = true;
           if (frame.jpegBase64) {
+            const seq = ++drawSeqRef.current;
             if (canvasRef.current) {
-              await drawJpegBase64ToCanvas(canvasRef.current, frame.jpegBase64).catch(() => {});
+              await decodeAndCommit(canvasRef.current, frame.jpegBase64, frame.hash, seq);
             } else {
-              pendingFirstFrameRef.current = frame.jpegBase64;
+              pendingFirstFrameRef.current = { jpegBase64: frame.jpegBase64, hash: frame.hash, epoch: requestEpoch, seq };
             }
+          } else if (!frame.unchanged) {
+            decodeFailed = true;
+            if (requestEpoch === frameEpochRef.current) lastHashRef.current = '';
           }
           setConnecting(false);
           setConnected(true);
           setStatusText('');
-        } else if (!frame.unchanged && frame.jpegBase64 && canvasRef.current) {
-          await drawJpegBase64ToCanvas(canvasRef.current, frame.jpegBase64).catch(() => {});
+        } else if (!frame.unchanged) {
+          if (frame.jpegBase64 && canvasRef.current) {
+            await decodeAndCommit(canvasRef.current, frame.jpegBase64, frame.hash, ++drawSeqRef.current);
+          } else {
+            decodeFailed = true;
+            if (requestEpoch === frameEpochRef.current) lastHashRef.current = '';
+          }
         }
 
-        const now = performance.now();
-        frameTimestamps.push(now);
-        frameTimestamps = frameTimestamps.filter((t) => now - t <= 2000);
-        setHudFps(Math.max(1, Math.round(frameTimestamps.length / 2)));
+        if (cancelled) break;
+        if (requestEpoch !== frameEpochRef.current) continue;
 
-        // Fast cadence while screen is actively changing; low-bandwidth pause when idle.
-        const nextDelayMs = frame.unchanged ? 340 : Math.max(60, Math.min(220, Math.round(elapsed * 0.45)));
+        syncHudFps(performance.now(), didDraw);
+
+        // Fast cadence while screen is actively changing; progressive backoff when idle.
+        let nextDelayMs: number;
+        if (frame.unchanged && !decodeFailed) {
+          idleStreakRef.current += 1;
+          nextDelayMs = computeIdleBackoffMs(idleStreakRef.current);
+        } else {
+          idleStreakRef.current = 0;
+          nextDelayMs = decodeFailed ? 60 : Math.max(60, Math.min(220, Math.round(elapsed * 0.45)));
+        }
+        if (typeof document !== 'undefined' && document.hidden) continue;
         await sleepInterruptible(nextDelayMs);
       }
     };
@@ -349,26 +522,57 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
     return () => {
       cancelled = true;
+      frameEpochRef.current += 1;
+      pendingFirstFrameRef.current = null;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      captureAbortRef.current?.abort();
+      captureAbortRef.current = null;
       ctrl.abort();
       wakeCaptureLoop();
+      cancelPendingInputs();
       surfaceControlRef.current?.releaseAllInputs();
     };
-  }, [isEn, mobileControls, runnerId, sessionNonce, wakeCaptureLoop]);
+  }, [cancelPendingInputs, isEn, mobileControls, runnerId, sessionNonce, syncHudFps, wakeCaptureLoop]);
 
   const handleSendInput = useCallback(
     (input: RunnerDesktopInputPayload) => {
+      idleStreakRef.current = 0;
       const hwnd = activeHwndRef.current;
+      const isRelease = input.kind === 'mouseup';
+      const epoch = inputEpochRef.current;
       if (input.kind === 'move') latestMove.current = input;
       inputQueue.current = inputQueue.current.then(async () => {
-        if (!runnerId || hwnd !== activeHwndRef.current || (!overlayRef.current && input.kind !== 'mouseup')) return false;
-        if (input.kind === 'move' && input !== latestMove.current) return false;
-        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...input, hwnd } : input);
-        if (!result.ok || !result.data?.applied) {
-          setInputError(result.error || (isEn ? 'Remote input failed' : '远端输入失败'));
+        if (!runnerId || hwnd !== activeHwndRef.current || (!overlayRef.current && !isRelease)) return false;
+        if (!isRelease && (epoch !== inputEpochRef.current || (typeof document !== 'undefined' && document.hidden))) {
           return false;
         }
-        if (input.kind !== 'move') setInputError('');
-        wakeCaptureLoop();
+        if (input.kind === 'move' && input !== latestMove.current) return false;
+        let signal: AbortSignal | undefined;
+        if (!isRelease) {
+          let controller = inputAbortRef.current;
+          if (!controller || controller.signal.aborted) {
+            controller = new AbortController();
+            inputAbortRef.current = controller;
+          }
+          signal = controller.signal;
+        }
+        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...input, hwnd } : input, signal);
+        if (!isRelease && (result.error === 'aborted' || epoch !== inputEpochRef.current)) {
+          return false;
+        }
+        if (!result.ok || !result.data?.applied) {
+          if (overlayRef.current) {
+            setInputError(result.error || (isEn ? 'Remote input failed' : '远端输入失败'));
+          }
+          return false;
+        }
+        if (overlayRef.current) {
+          if (input.kind !== 'move') setInputError('');
+          idleStreakRef.current = 0;
+          wakeCaptureLoop();
+        }
         return true;
       });
       return inputQueue.current;
@@ -377,12 +581,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   );
 
   const handleSelectFullScreen = useCallback(() => {
+    activeHwndRef.current = null;
     setActiveHwnd(null);
     setInputError('');
-    lastHashRef.current = '';
     setWindowsDrawerOpen(false);
-    wakeCaptureLoop();
-  }, [wakeCaptureLoop]);
+    interruptCapture();
+  }, [interruptCapture]);
 
   const toggleWindows = () => {
     setPanel(null);
@@ -399,13 +603,13 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         setInputError(result.error || (isEn ? 'Cannot focus window' : '无法切换到该窗口'));
         return;
       }
+      activeHwndRef.current = win.hwnd;
       setActiveHwnd(win.hwnd);
       setInputError('');
-      lastHashRef.current = '';
       setWindowsDrawerOpen(false);
-      wakeCaptureLoop();
+      interruptCapture();
     },
-    [isEn, runnerId, wakeCaptureLoop],
+    [interruptCapture, isEn, runnerId],
   );
 
   const handleSyncClipboard = useCallback(async () => {
@@ -449,14 +653,17 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         onToggleWindows={toggleWindows}
         onFullScreen={handleSelectFullScreen}
         onToggleQuality={() => {
-          setQuality((q) => (q === 'hd' ? 'smooth' : 'hd'));
-          lastHashRef.current = '';
-          wakeCaptureLoop();
+          const nextQuality: RemoteQualityPreset = qualityRef.current === 'hd' ? 'smooth' : 'hd';
+          qualityRef.current = nextQuality;
+          setQuality(nextQuality);
+          interruptCapture();
         }}
         onSendShortcut={shortcut => handleSendInput({ kind: 'key', key: shortcut === 'esc' ? 'Escape' : 'Meta', state: 'press' })}
         onSyncClipboard={() => void handleSyncClipboard()}
         onClose={() => {
+          cancelPendingInputs();
           surfaceControlRef.current?.releaseAllInputs();
+          releaseCanvasBacking();
           onClose();
         }}
       />
@@ -470,7 +677,10 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
             errorText={errorText}
             isEn={isEn}
             onRetry={() => setSessionNonce((n) => n + 1)}
-            onClose={onClose}
+            onClose={() => {
+              cancelPendingInputs();
+              onClose();
+            }}
           />
         ) : (
           <>

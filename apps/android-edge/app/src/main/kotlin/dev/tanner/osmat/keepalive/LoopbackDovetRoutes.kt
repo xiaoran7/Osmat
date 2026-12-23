@@ -158,6 +158,9 @@ internal class LoopbackDovetRoutes(
 
         if (req.method == "POST" && req.path == "/v1/plugins/dovet/text") {
             val body = parseBody(req.body) ?: return reply(400, """{"ok":false,"error":"invalid_json"}""")
+            val clientMsgId = body["clientMessageId"].strOrNull()
+                ?: body["meta"].objOrNull()?.get("clientMessageId").strOrNull()
+                ?: headerDecoded(req.rawHeaders, "x-dovet-idempotency-key")
             val res = dovetClient.deliver(
                 workspaceRoot = workspaceRootProvider(),
                 relPath = null,
@@ -165,6 +168,7 @@ internal class LoopbackDovetRoutes(
                 summary = body["summary"].strOrNull(),
                 room = body["room"].strOrNull(),
                 senderNameOverride = body["senderName"].strOrNull(),
+                clientMessageId = clientMsgId,
             )
             return reply(res.status, res.bodyJson)
         }
@@ -176,6 +180,7 @@ internal class LoopbackDovetRoutes(
             val sender = headerDecoded(req.rawHeaders, "x-dovet-sender")
             val senderName = headerDecoded(req.rawHeaders, "x-dovet-sender-name")
             val allowSidecar = headerDecoded(req.rawHeaders, "x-dovet-allow-sidecar") == "true"
+            val clientMsgId = headerDecoded(req.rawHeaders, "x-dovet-idempotency-key") ?: req.query["clientMessageId"]
             val res = dovetClient.uploadBytes(
                 fileName = fileName,
                 bytes = req.bodyBytes,
@@ -184,12 +189,16 @@ internal class LoopbackDovetRoutes(
                 senderOverride = sender,
                 senderNameOverride = senderName,
                 allowSidecar = allowSidecar,
+                clientMessageId = clientMsgId,
             )
             return reply(res.status, res.bodyJson)
         }
 
         if (req.method == "POST" && (req.path == "/v1/plugins/dovet/deliver-workspace-file" || req.path == "/v1/plugins/dovet/deliver")) {
             val body = parseBody(req.body) ?: return reply(400, """{"ok":false,"error":"invalid_json"}""")
+            val clientMsgId = body["clientMessageId"].strOrNull()
+                ?: body["meta"].objOrNull()?.get("clientMessageId").strOrNull()
+                ?: headerDecoded(req.rawHeaders, "x-dovet-idempotency-key")
             val res = dovetClient.deliver(
                 workspaceRoot = workspaceRootProvider(),
                 relPath = body["path"].strOrNull(),
@@ -198,6 +207,7 @@ internal class LoopbackDovetRoutes(
                 room = body["room"].strOrNull(),
                 senderNameOverride = body["senderName"].strOrNull(),
                 allowSidecar = body["allowSidecar"].boolOrNull() == true,
+                clientMessageId = clientMsgId,
             )
             return reply(res.status, res.bodyJson)
         }

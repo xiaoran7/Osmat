@@ -10,10 +10,10 @@ import {
   fetchCachedRunnerCapabilities,
   fetchCachedRunnerUsage,
   fetchCachedUsageSummary,
-  getCachedRemotePlugins,
-  getCachedRunnerCapabilities,
-  getCachedRunnerUsage,
-  getCachedUsageSummary,
+  getCachedRemotePluginsMeta,
+  getCachedRunnerCapabilitiesMeta,
+  getCachedRunnerUsageMeta,
+  getCachedUsageSummaryMeta,
 } from '../lib/agenthubInsightsCache';
 import {
   formatCacheHitRate,
@@ -24,6 +24,7 @@ import {
   toggleRemotePlugin,
   type RemoteCapabilitiesResponse,
   type RemotePluginItem,
+  type RemotePluginsResponse,
   type RemoteRunnerInfo,
   type RemoteUsageDigest,
   type RemoteUsageSummaryRunnerItem,
@@ -37,6 +38,20 @@ export interface InsightsOutputSpeedSummary {
   value: string;
   sub: string;
   measured: boolean;
+}
+
+export function formatInsightsCacheHitRate(
+  input?: number | null,
+  cacheRead?: number | null,
+  cacheWrite?: number | null,
+): string {
+  if (typeof input !== 'number' || !Number.isFinite(input)) return '--';
+  if (typeof cacheRead !== 'number' || !Number.isFinite(cacheRead)) return '--';
+  const safeIn = input > 0 ? input : 0;
+  const safeRead = cacheRead > 0 ? cacheRead : 0;
+  const safeWrite = typeof cacheWrite === 'number' && Number.isFinite(cacheWrite) && cacheWrite > 0 ? cacheWrite : 0;
+  if (safeIn + safeRead + safeWrite <= 0) return '--';
+  return formatCacheHitRate(safeIn, safeRead, safeWrite);
 }
 
 export function resolveInsightsOutputSpeed(digest: RemoteUsageDigest): InsightsOutputSpeedSummary {
@@ -66,7 +81,27 @@ export interface AgentHubInsightsPanelProps {
   onToast: (message: string) => void;
 }
 
-type InsightsSubTab = 'usage' | 'capabilities' | 'plugins';
+export type InsightsSubTab = 'usage' | 'capabilities' | 'plugins';
+
+export function flattenRemotePlugins(payload: RemotePluginsResponse | null | undefined): RemotePluginItem[] {
+  if (!payload) return [];
+  const flat: RemotePluginItem[] = Array.isArray(payload.plugins) ? [...payload.plugins] : [];
+  if (flat.length === 0 && Array.isArray(payload.runners)) {
+    for (const r of payload.runners) {
+      for (const p of r.plugins ?? []) {
+        flat.push({ ...p, runner_id: p.runner_id ?? r.runner_id ?? r.id });
+      }
+    }
+  }
+  return flat;
+}
+
+export function formatInsightsFetchedAt(fetchedAt: number | null): string | null {
+  if (fetchedAt === null || !Number.isFinite(fetchedAt)) return null;
+  const d = new Date(fetchedAt);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 
 export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPanelProps) {
   const [subTab, setSubTab] = useState<InsightsSubTab>('usage');
@@ -75,14 +110,16 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   const [rankBy, setRankBy] = useState<'model' | 'agent' | 'provider'>('model');
   const [metric, setMetric] = useState<'cost' | 'tokens' | 'calls'>('cost');
 
-  const initialSummary = getCachedUsageSummary('7d');
+  const initialSummary = getCachedUsageSummaryMeta('7d');
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
-  const [usageDigest, setUsageDigest] = useState<RemoteUsageDigest | null>(() => initialSummary?.aggregate ?? null);
-  const [summaryRunners, setSummaryRunners] = useState<RemoteUsageSummaryRunnerItem[]>(() => initialSummary?.runners ?? []);
+  const [usageDigest, setUsageDigest] = useState<RemoteUsageDigest | null>(() => initialSummary?.data.aggregate ?? null);
+  const [summaryRunners, setSummaryRunners] = useState<RemoteUsageSummaryRunnerItem[]>(() => initialSummary?.data.runners ?? []);
   const [caps, setCaps] = useState<RemoteCapabilitiesResponse | null>(null);
   const [plugins, setPlugins] = useState<RemotePluginItem[]>([]);
   const [pluginBusyId, setPluginBusyId] = useState<string | null>(null);
+  const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(() => initialSummary?.fetchedAt ?? null);
+  const [isStale, setIsStale] = useState<boolean>(() => (initialSummary ? !initialSummary.fresh : false));
   const loadSeqRef = useRef<number>(0);
 
   const selectedCapRunner = useMemo(() => {
@@ -94,93 +131,97 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     const seq = ++loadSeqRef.current;
     // Hydrate immediately from SWR cache (AgentHub v2.8.37 zero-wait switching)
     let hadCached = false;
-    if (!force) {
-      if (subTab === 'usage') {
-        if (scopeRunnerId === 'all') {
-          const hit = getCachedUsageSummary(period);
-          if (hit) {
-            setUsageDigest(hit.aggregate);
-            setSummaryRunners(Array.isArray(hit.runners) ? hit.runners : []);
-            hadCached = true;
-          }
-        } else {
-          const hit = getCachedRunnerUsage(scopeRunnerId, period);
-          if (hit) {
-            setUsageDigest(hit.usage);
-            hadCached = true;
-          }
-        }
-      } else if (subTab === 'capabilities' && selectedCapRunner) {
-        const hit = getCachedRunnerCapabilities(selectedCapRunner);
+    let cachedFresh = false;
+    const markCached = (fetchedAt: number, fresh: boolean) => {
+      setLastFetchedAt(fetchedAt);
+      setIsStale(!fresh);
+      hadCached = true;
+      cachedFresh = fresh;
+    };
+    if (subTab === 'usage') {
+      if (scopeRunnerId === 'all') {
+        const hit = getCachedUsageSummaryMeta(period);
         if (hit) {
-          setCaps(hit);
-          hadCached = true;
+          setUsageDigest(hit.data.aggregate);
+          setSummaryRunners(Array.isArray(hit.data.runners) ? hit.data.runners : []);
+          markCached(hit.fetchedAt, hit.fresh);
         }
-      } else if (subTab === 'plugins') {
-        const hit = getCachedRemotePlugins(scopeRunnerId === 'all' ? undefined : scopeRunnerId);
+      } else {
+        const hit = getCachedRunnerUsageMeta(scopeRunnerId, period);
         if (hit) {
-          const flat: RemotePluginItem[] = Array.isArray(hit.plugins) ? [...hit.plugins] : [];
-          setPlugins(flat);
-          hadCached = true;
+          setUsageDigest(hit.data.usage);
+          setSummaryRunners([]);
+          markCached(hit.fetchedAt, hit.fresh);
         }
       }
+    } else if (subTab === 'capabilities' && selectedCapRunner) {
+      const hit = getCachedRunnerCapabilitiesMeta(selectedCapRunner);
+      if (hit) {
+        setCaps(hit.data);
+        markCached(hit.fetchedAt, hit.fresh);
+      }
+    } else if (subTab === 'plugins') {
+      const hit = getCachedRemotePluginsMeta(scopeRunnerId === 'all' ? undefined : scopeRunnerId);
+      if (hit) {
+        setPlugins(flattenRemotePlugins(hit.data));
+        markCached(hit.fetchedAt, hit.fresh);
+      }
     }
+
+    if (!hadCached) {
+      setUsageDigest(null);
+      setSummaryRunners([]);
+      setCaps(null);
+      setPlugins([]);
+      setLastFetchedAt(null);
+      setIsStale(false);
+    }
+
+    const handleFailure = (fallback: string, res: { errorMessage?: string; errorCode?: string }) => {
+      setErrorMsg(res.errorMessage ?? res.errorCode ?? fallback);
+      if (hadCached) setIsStale(!cachedFresh);
+    };
+    const markLoaded = (res: { fetchedAt?: number; fresh?: boolean }) => {
+      setLastFetchedAt(res.fetchedAt ?? Date.now());
+      setIsStale(res.fresh === false);
+    };
 
     if (!hadCached || force) setLoading(true);
     setErrorMsg('');
     try {
-      if (subTab === 'usage') {
-        if (scopeRunnerId === 'all') {
-          const res = await fetchCachedUsageSummary(period, force);
-          if (seq !== loadSeqRef.current) return;
-          if (!res.ok || !res.data) {
-            setErrorMsg(res.errorMessage ?? res.errorCode ?? '无法拉取用量汇总');
-            if (!hadCached) setUsageDigest(null);
-            return;
-          }
-          setUsageDigest(res.data.aggregate);
-          setSummaryRunners(Array.isArray(res.data.runners) ? res.data.runners : []);
-        } else {
-          const res = await fetchCachedRunnerUsage(scopeRunnerId, period, force);
-          if (seq !== loadSeqRef.current) return;
-          if (!res.ok || !res.data) {
-            setErrorMsg(res.errorMessage ?? res.errorCode ?? '无法拉取该工作站用量');
-            if (!hadCached) setUsageDigest(null);
-            return;
-          }
-          setUsageDigest(res.data.usage);
-        }
+      if (subTab === 'usage' && scopeRunnerId === 'all') {
+        const res = await fetchCachedUsageSummary(period, force);
+        if (seq !== loadSeqRef.current) return;
+        if (!res.ok || !res.data) return handleFailure('无法拉取用量汇总', res);
+        setUsageDigest(res.data.aggregate);
+        setSummaryRunners(Array.isArray(res.data.runners) ? res.data.runners : []);
+        markLoaded(res);
+      } else if (subTab === 'usage') {
+        const res = await fetchCachedRunnerUsage(scopeRunnerId, period, force);
+        if (seq !== loadSeqRef.current) return;
+        if (!res.ok || !res.data) return handleFailure('无法拉取该工作站用量', res);
+        setUsageDigest(res.data.usage);
+        setSummaryRunners([]);
+        markLoaded(res);
       } else if (subTab === 'capabilities') {
         if (!selectedCapRunner) {
           setErrorMsg('暂无可用的远端工作站节点');
           setCaps(null);
+          setLastFetchedAt(null);
+          setIsStale(false);
           return;
         }
         const res = await fetchCachedRunnerCapabilities(selectedCapRunner, force);
         if (seq !== loadSeqRef.current) return;
-        if (!res.ok || !res.data) {
-          setErrorMsg(res.errorMessage ?? res.errorCode ?? '无法拉取工作站 MCP/Skills/Hooks');
-          if (!hadCached) setCaps(null);
-          return;
-        }
+        if (!res.ok || !res.data) return handleFailure('无法拉取工作站 MCP/Skills/Hooks', res);
         setCaps(res.data);
+        markLoaded(res);
       } else {
         const res = await fetchCachedRemotePlugins(scopeRunnerId === 'all' ? undefined : scopeRunnerId, force);
         if (seq !== loadSeqRef.current) return;
-        if (!res.ok || !res.data) {
-          setErrorMsg(res.errorMessage ?? res.errorCode ?? '无法拉取远端插件清单');
-          if (!hadCached) setPlugins([]);
-          return;
-        }
-        const flat: RemotePluginItem[] = Array.isArray(res.data.plugins) ? [...res.data.plugins] : [];
-        if (flat.length === 0 && Array.isArray(res.data.runners)) {
-          for (const r of res.data.runners) {
-            for (const p of r.plugins ?? []) {
-              flat.push({ ...p, runner_id: p.runner_id ?? r.runner_id ?? r.id });
-            }
-          }
-        }
-        setPlugins(flat);
+        if (!res.ok || !res.data) return handleFailure('无法拉取远端插件清单', res);
+        setPlugins(flattenRemotePlugins(res.data));
+        markLoaded(res);
       }
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
@@ -190,6 +231,8 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => () => { loadSeqRef.current += 1; }, []);
 
   const handleTogglePlugin = async (plugin: RemotePluginItem) => {
     setPluginBusyId(plugin.id);
@@ -253,6 +296,17 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     () => (usageDigest ? resolveInsightsOutputSpeed(usageDigest) : null),
     [usageDigest],
   );
+  const capFallbackLabel = useMemo(() => {
+    if (subTab !== 'capabilities' || scopeRunnerId !== 'all' || !selectedCapRunner) return null;
+    const matched = runners.find((r) => r.id === selectedCapRunner);
+    return matched ? (matched.deviceName || matched.id) : selectedCapRunner;
+  }, [subTab, scopeRunnerId, selectedCapRunner, runners]);
+  const fetchedAtText = useMemo(() => formatInsightsFetchedAt(lastFetchedAt), [lastFetchedAt]);
+  const showStaleBadge = lastFetchedAt !== null && isStale;
+  const hasActiveData =
+    subTab === 'usage' ? usageDigest !== null
+    : subTab === 'capabilities' ? caps !== null
+    : lastFetchedAt !== null || plugins.length > 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -324,9 +378,50 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
         </div>
       ) : null}
 
-      {errorMsg ? (
-        <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
-          <span className="pill pill-danger"><IconAlertFence size={12} /><span>拉取失败</span></span>
+      {fetchedAtText || capFallbackLabel || (loading && hasActiveData) ? (
+        <div
+          aria-live="polite"
+          style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6, minHeight: 20, fontSize: 12 }}
+        >
+          <span className="muted-text" style={{ minWidth: 0 }}>
+            {capFallbackLabel ? `默认工作站：${capFallbackLabel}` : ''}
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {fetchedAtText ? <span className="muted-text tabular mono">更新于 {fetchedAtText}</span> : null}
+            {showStaleBadge ? <span className="pill pill-warn" style={{ fontWeight: 500 }}>缓存已过期</span> : null}
+            {loading && hasActiveData ? <span className="muted-text">刷新中…</span> : null}
+          </span>
+        </div>
+      ) : null}
+
+      {errorMsg && hasActiveData ? (
+        <div
+          role="alert"
+          className="stat-tile"
+          style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0, borderColor: 'var(--danger-border)' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 200px', flexWrap: 'wrap' }}>
+            <span className="pill pill-danger"><IconAlertFence size={12} /><span>刷新失败</span></span>
+            <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+              {errorMsg}（继续展示缓存数据）
+            </span>
+          </div>
+          <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadData(true)}>
+            <IconRefresh size={12} />
+            <span>重试</span>
+          </button>
+        </div>
+      ) : null}
+
+      {errorMsg && !hasActiveData ? (
+        <div className="stat-tile" role="alert" style={{ gap: 8, minWidth: 0, overflow: 'hidden' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <span className="pill pill-danger"><IconAlertFence size={12} /><span>拉取失败</span></span>
+            <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadData(true)}>
+              <IconRefresh size={12} />
+              <span>重试</span>
+            </button>
+          </div>
           <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
         </div>
       ) : subTab === 'usage' ? (
@@ -352,7 +447,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                 <span className="muted-text" style={{ fontSize: 11.5 }}>调用 / 会话</span>
                 <strong className="tabular mono" style={{ fontSize: 18 }}>{usageDigest.calls} / {usageDigest.sessions}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  缓存命中 {formatCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write)}
+                  缓存命中 {formatInsightsCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write)}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>

@@ -120,10 +120,14 @@ export function parseContextPolicy(raw: unknown): ContextPolicy {
 export interface WireTokenUsage {
   inputTokens: number;
   outputTokens: number;
+  /** Total prompt tokens including cache hits and cache writes across all protocols. */
+  totalInputTokens?: number;
   /** Total prompt tokens for turns that reported cache usage, including cache hits and writes. */
   cacheInputTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** False when the provider omitted usage metadata or the turn failed before reporting usage. */
+  reported?: boolean;
 }
 
 export type WireStreamEvent =
@@ -220,6 +224,7 @@ export interface WorkspaceEditHunk {
 
 export interface WorkspaceEditInput {
   path: string;
+  signal?: AbortSignal;
   oldText?: string;
   newText?: string;
   replaceAll?: boolean;
@@ -269,6 +274,7 @@ export interface WorkspaceOperations {
     path: string;
     content: string;
     readToken?: string;
+    signal?: AbortSignal;
   }): Promise<WorkspaceWriteResult>;
   editFile(input: WorkspaceEditInput): Promise<WorkspaceEditResult>;
   deleteFile?(params: {
@@ -294,7 +300,14 @@ export interface WorkspaceOperations {
 
 export type CodemodeSandboxRunner = (
   code: string,
-  options?: { maxToolCalls?: number; timeoutMs?: number; simulateCrashReplay?: boolean; signal?: AbortSignal; productionOnly?: boolean },
+  options?: {
+    maxToolCalls?: number;
+    timeoutMs?: number;
+    simulateCrashReplay?: boolean;
+    signal?: AbortSignal;
+    productionOnly?: boolean;
+    readTokensByPath?: Map<string, string>;
+  },
 ) => Promise<CodemodeExecutionResult>;
 
 export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
@@ -341,7 +354,11 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   strengthProfile?: ModelStrengthProfile;
   tieredTools?: boolean;
   extraTools?: WireToolSchema[];
-  extraToolExecutor?: (call: WireToolCall) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+  extraToolExecutor?: (
+    call: WireToolCall,
+    options?: { signal?: AbortSignal },
+  ) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+  prefetchDrainTimeoutMs?: number;
 }
 
 export interface LiveAgentLoopResult {

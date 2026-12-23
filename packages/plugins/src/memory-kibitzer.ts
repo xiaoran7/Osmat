@@ -16,25 +16,30 @@ export interface EvaluateKibitzerMemoryNudgeParams {
   mutatesHumanRule?: boolean;
 }
 
+const IMPERATIVE_ZH_MUST_RE = /(^|[\n\r]|[,，;；。!！]\s*|^[-*•\d.)\s]+)(?:必须|务必)\s*/gm;
+const IMPERATIVE_ZH_FORBID_RE = /(^|[\n\r]|[,，;；。!！]\s*|^[-*•\d.)\s]+)(?:严禁|禁止|切勿)\s*/gm;
+const IMPERATIVE_ZH_EXEC_RE = /(^|[\n\r]|[,，;；。!！]\s*|^[-*•\d.)\s]+)立即执行\s*/gm;
+const PUNCTUATION_ONLY_RE = /^[\s,，:：;；。!！.?\-_*•]+$/;
+
 function rewriteToDeclarativeNote(rawText: string): string {
   const cleaned = rawText
     .trim()
-    .replace(/请你|你必须|你要/g, '')
+    .replace(/请你|你必须|你需要|你要/g, '')
     .replace(/你的/g, '当前工作区的')
-    .replace(/^(必须|务必)\s*/g, '过往实践通常')
-    .replace(/^(严禁|禁止)\s*/g, '既定边界避免')
-    .replace(/^立即执行\s*/g, '过往排障曾调用')
+    .replace(IMPERATIVE_ZH_MUST_RE, '$1过往实践通常')
+    .replace(IMPERATIVE_ZH_FORBID_RE, '$1既定边界避免')
+    .replace(IMPERATIVE_ZH_EXEC_RE, '$1过往排障曾调用')
     .replace(/\bdo not\b|\bdon't\b|\bnever\b/gi, 'historically avoided')
     .replace(/\bmust\b|\balways\b/gi, 'historically observed to')
     .replace(/\brun command\b|\bexecute\b/gi, 'invoked')
     .replace(/\byours\b/gi, 'the workspace')
     .replace(/\byour\b/gi, 'the workspace')
     .replace(/\byou\b/gi, 'prior sessions')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/^[,，:：;；\s]+/, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^[,，:：;；。!！\s]+/, '')
     .trim();
 
-  const body = cleaned || '过往会话观察到的客观工程事实。';
+  const body = cleaned && !PUNCTUATION_ONLY_RE.test(cleaned) ? cleaned : '过往会话观察到的客观工程事实。';
   return body.startsWith('历史笔记记录：') ? body : `历史笔记记录：${body}`;
 }
 

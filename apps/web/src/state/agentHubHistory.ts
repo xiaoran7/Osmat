@@ -4,10 +4,12 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
   shouldRejectRegressiveBackgroundSnapshot, type AutoPreviewPlan, type HistoryItem,
 } from './agentHubDiff';
+import { sameEventValue } from './agentHubEventCompare';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
@@ -18,6 +20,10 @@ export type HistorySource = () => {
   alreadyPreviewed: Set<string>;
 };
 
+export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
+  return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
+}
+
 export async function readRemoteHistory(
   target: ActiveRemoteTarget,
   cached: CachedRemoteSessionEntry | null,
@@ -26,20 +32,22 @@ export async function readRemoteHistory(
   onPage?: (events: RemoteEventEnvelope[], cursor: number) => void,
   preferLocal = false,
   backgroundPreload = false,
+  reconcileGap = false,
 ) {
   const { runnerId, hubSessionId } = target;
   const context = source();
   const session = context.sessions.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   let local = context.runners.some(runner => runner.id === runnerId && runner.localDirect);
   let gateway = Boolean(local && session?.gatewayHistory && context.streamConnected);
-  const skipLocalBounce = Boolean(gateway && cached && !cached.direct && hasTranscriptContent(cached.events) && Date.now() - cached.fetchedAt < 15_000);
-  if (local && session?.providerSessionId && !skipLocalBounce && (preferLocal || !hasTranscriptContent(cached?.events ?? []))) {
+  const hasHistory = hasLoadedHistory(cached?.events ?? []);
+  const skipLocalBounce = gateway && cached && !cached.direct && hasHistory && Date.now() - cached.fetchedAt < 15_000;
+  if (local && session?.providerSessionId && !skipLocalBounce && (preferLocal || !hasHistory)) {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
       provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
     }, false, backgroundPreload).catch(() => null);
     if (signal.aborted) return null;
     const snapshot = page?.data?.local_direct && page.data.events?.[0];
-    if (snapshot && hasTranscriptContent([snapshot])) {
+    if (snapshot && hasLoadedHistory([snapshot])) {
       return {
         detail: null, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: gateway,
         commands: cached?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
@@ -68,7 +76,7 @@ export async function readRemoteHistory(
     return result.ok;
   };
   const plan = backgroundPreload || detail?.commands?.some(command => !command.receipt) ? null : resolveAutoPreviewPlan({
-    ...context, target, detail, mergedCount: cached && hasTranscriptContent(cached.events) ? cached.events.length : 0,
+    ...context, target, detail, mergedCount: hasHistory ? 1 : 0,
   });
   const missingSnapshot = detail?.binding && detail.resume?.transcript === null;
   if (plan && missingSnapshot && await preview(plan) && !signal.aborted) {
@@ -80,11 +88,12 @@ export async function readRemoteHistory(
   let range = historyFetchWindow(cached, detail);
   const resumeTranscript = detail?.resume?.transcript;
   if (
+    !reconcileGap &&
     cached && !cached.direct && detail && typeof detail.cursor === 'number' &&
     detail.cursor > 0 && detail.cursor === cached.cursorMeta.lastPolledGlobalCursor &&
     cached.cursorMeta.replayEpoch === detail.replay_epoch &&
     range.existingEvents === cached.events && range.startCursor === cached.cursorMeta.cursor &&
-    hasTranscriptContent(cached.events) &&
+    hasHistory &&
     !(typeof resumeTranscript === 'number' && resumeTranscript > cached.cursorMeta.cursor) &&
     (cached.events.at(-1)?.cursor ?? 0) <= cached.cursorMeta.cursor
   ) {
@@ -105,14 +114,14 @@ export async function readRemoteHistory(
     providerSessionId: detail?.binding?.provider_session_id || session?.providerSessionId,
   });
   let result = await readEvents();
-  if (gateway && !signal.aborted && !hasTranscriptContent(result.data?.events ?? [])) {
+  if (gateway && !signal.aborted && !hasLoadedHistory(result.data?.events ?? [])) {
     gateway = false;
     detail = await readDetail();
     range = historyFetchWindow(null, detail);
     result = await readEvents();
   }
   if (!result.data || signal.aborted) return null;
-  if (plan && !missingSnapshot && detail?.binding && !hasTranscriptContent(result.data.events)) void preview(plan);
+  if (plan && !missingSnapshot && detail?.binding && !hasLoadedHistory(result.data.events)) void preview(plan);
   const { cursor, truncatedReset } = result.data;
   const events = gateway && visibleItems && !truncatedReset
     ? result.data.events.map(event => keepVisibleWindow(event, visibleItems))
@@ -160,22 +169,119 @@ function confirmedMessageIndex(events: RemoteEventEnvelope[], items: HistoryItem
   });
 }
 
+function hasNonEmptyBody(entry: HistoryItem, expectTextOrOutput: boolean): boolean {
+  const hasText = typeof entry.text === 'string' && entry.text.trim().length > 0;
+  const hasOutput = typeof entry.output === 'string' && entry.output.trim().length > 0;
+  if (hasText || hasOutput) return true;
+  return !expectTextOrOutput && entry.kind === 'tool';
+}
+
+function snapshotConfirmsStreamingTail(
+  before: HistoryItem[] | null,
+  after: HistoryItem[],
+  missing: RemoteEventEnvelope[],
+): boolean {
+  const streamTurns = new Set<string>();
+  const streamItemIds = new Set<string>();
+  let streamDeltaText = '';
+  for (const frame of missing) {
+    const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
+    if (!params) continue;
+    const turnId = extractEventTurnId(params);
+    if (turnId) streamTurns.add(turnId);
+    const item = params.item as { id?: string } | undefined;
+    const itemId = item?.id
+      ?? (typeof params.itemId === 'string' ? params.itemId : undefined)
+      ?? (typeof params.item_id === 'string' ? params.item_id : undefined);
+    if (itemId) streamItemIds.add(itemId);
+    if (typeof params.delta === 'string') streamDeltaText += params.delta;
+  }
+  const hasDelta = streamDeltaText.trim().length > 0;
+
+  if (streamItemIds.size > 0) {
+    for (const entry of after) {
+      if (!entry.id || !streamItemIds.has(entry.id)) continue;
+      const prior = before?.find(item => item.id === entry.id);
+      if (!prior && hasNonEmptyBody(entry, hasDelta)) return true;
+      if (prior && !sameEventValue(entry, prior)) return true;
+    }
+  }
+
+  if (streamTurns.size > 0) {
+    for (const turnId of streamTurns) {
+      const afterTurnAssistants = after.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim());
+      if (afterTurnAssistants.length) {
+        const beforeTurnAssistants = before?.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim()) ?? [];
+        if (afterTurnAssistants.length > beforeTurnAssistants.length) return true;
+        const lastAfter = afterTurnAssistants.at(-1);
+        const lastBefore = beforeTurnAssistants.at(-1);
+        if (lastAfter && lastBefore && !sameEventValue(lastAfter, lastBefore)) return true;
+      }
+      const afterTurnTools = after.filter(item => item.turn_id === turnId && item.kind === 'tool');
+      if (afterTurnTools.length) {
+        const beforeTurnTools = before?.filter(item => item.turn_id === turnId && item.kind === 'tool') ?? [];
+        const lastAfterTool = afterTurnTools.at(-1)!;
+        const lastBeforeTool = beforeTurnTools.at(-1);
+        if (afterTurnTools.length > beforeTurnTools.length && hasNonEmptyBody(lastAfterTool, hasDelta)) return true;
+        if (lastBeforeTool && !sameEventValue(lastAfterTool, lastBeforeTool)) return true;
+      }
+    }
+    if (before) {
+      const beforeTurns = new Set(before.map(item => item.turn_id).filter((id): id is string => Boolean(id)));
+      const lastAfterTurn = after.findLast(item => item.turn_id)?.turn_id;
+      if (lastAfterTurn && !beforeTurns.has(lastAfterTurn) && !streamTurns.has(lastAfterTurn)) return true;
+    }
+    return false;
+  }
+
+  if (streamItemIds.size > 0) {
+    if (before) {
+      const beforeIds = new Set(before.map(item => item.id).filter((id): id is string => Boolean(id)));
+      const lastAfterMsg = after.findLast(item =>
+        (item.role === 'assistant' && item.text?.trim()) || (item.kind === 'tool' && hasNonEmptyBody(item, hasDelta)),
+      );
+      if (lastAfterMsg?.id && !beforeIds.has(lastAfterMsg.id)) return true;
+    }
+    return false;
+  }
+
+  const trimmedDelta = streamDeltaText.trim();
+  if (!before) {
+    return Boolean(trimmedDelta && after.some(item =>
+      (item.role === 'assistant' && item.text?.includes(trimmedDelta)) ||
+      (item.kind === 'tool' && (item.output?.includes(trimmedDelta) || item.text?.includes(trimmedDelta))),
+    ));
+  }
+  const beforeOutputs = before.filter(item => (item.role === 'assistant' && item.text?.trim()) || item.kind === 'tool');
+  const afterOutputs = after.filter(item => (item.role === 'assistant' && item.text?.trim()) || item.kind === 'tool');
+  if (afterOutputs.length > beforeOutputs.length) return true;
+  const lastBefore = beforeOutputs.at(-1);
+  const lastAfter = afterOutputs.at(-1);
+  return Boolean(lastAfter && (!lastBefore || !sameEventValue(lastAfter, lastBefore)));
+}
+
 function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEventEnvelope) {
   const after = extractSnapshotItemsArray(snapshot);
   if (!after) return false;
   const index = events.findLastIndex(event => extractSnapshotItemsArray(event));
-  if (index < 0 || index === events.length - 1) return false;
-  const tail = events.slice(index + 1);
+  if (index >= 0 && index === events.length - 1) return false;
+  const tail = index < 0 ? events : events.slice(index + 1);
   if (!hasTranscriptContent(tail)) return false;
   const missing = tail.slice(confirmedMessageIndex(tail, after) + 1);
   if (!hasTranscriptContent(missing)) return false;
+  const before = index >= 0 ? extractSnapshotItemsArray(events[index]) : null;
+  if (before && sameEventValue(before, after)) return true;
   const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
-  // An HTTP-verified gateway cursor can acknowledge earlier deltas during compaction.
-  if (!completed && snapshot.cursor > 0) return false;
-  const before = extractSnapshotItemsArray(events[index]);
+  if (!completed) return !snapshotConfirmsStreamingTail(before, after, missing);
+  if (!before) return true;
   const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
-  if (completed && lastTurn && before?.some(item => item.turn_id === lastTurn)) return true;
-  return !!before && JSON.stringify(before) === JSON.stringify(after);
+  if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
+  if (!lastTurn) {
+    const beforeKeys = new Set(before.map(item => item.id || `${item.role ?? ''}:${item.text ?? ''}`));
+    const hasNewMessage = after.some(item => item.kind !== 'tool' && !beforeKeys.has(item.id || `${item.role ?? ''}:${item.text ?? ''}`));
+    if (!hasNewMessage) return true;
+  }
+  return false;
 }
 
 export function mergeStreamFrames(

@@ -353,7 +353,7 @@ export async function fetchProductWorkspaceGit(
   return res.ok && res.data?.workspace ? (res.data.workspace as WorkspaceDirectoryEntry) : null;
 }
 
-export async function selectProductWorkspace(path: string): Promise<{ ok: boolean; created?: boolean; workspace?: WorkspaceDirectoryEntry; workspaces?: WorkspaceDirectoryEntry[]; error?: string }> {
+export async function selectProductWorkspace(path: string, signal?: AbortSignal): Promise<{ ok: boolean; created?: boolean; workspace?: WorkspaceDirectoryEntry; workspaces?: WorkspaceDirectoryEntry[]; error?: string }> {
   if (activeConn.mode === 'android-standalone') {
     const clean = path.trim();
     if (!clean) return { ok: false, error: '工作区路径不能为空' };
@@ -363,7 +363,7 @@ export async function selectProductWorkspace(path: string): Promise<{ ok: boolea
   if (activeConn.mode !== 'server-hub') {
     return { ok: false, error: '连接本机服务后可切换工作目录' };
   }
-  const res = await fetchJson(resolveHubApiUrl('/v1/workspaces/select'), jsonPost('POST', { path }));
+  const res = await fetchJson(resolveHubApiUrl('/v1/workspaces/select'), { ...jsonPost('POST', { path }), signal }, 15_000);
   if (res.ok && res.data?.workspace) {
     return {
       ok: true,
@@ -378,8 +378,13 @@ export async function selectProductWorkspace(path: string): Promise<{ ok: boolea
 export async function browseProductDirectory(path?: string): Promise<WorkspaceBrowseResult> {
   if (activeConn.mode === 'server-hub') {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-    const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/browse${qs}`), {}, 3_000);
+    const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/browse${qs}`), {}, 8_000);
     if (res.ok && res.data?.ok) return res.data as unknown as WorkspaceBrowseResult;
+    return {
+      ok: false, currentPath: path || '', parentPath: null, entries: [],
+      message: String(res.data?.message ?? '目录读取失败，请重试'),
+      roots: Array.isArray(res.data?.roots) ? res.data.roots as string[] : [],
+    };
   }
   return { ok: false, currentPath: path || '', parentPath: null, roots: [], entries: [] };
 }
@@ -388,15 +393,23 @@ export async function fetchProductWorkspaceFiles(
   workspacePath?: string,
   subPath?: string,
   recursive = false,
+  onTruncated?: (truncated: boolean) => void,
 ): Promise<WorkspaceTreeFileItem[]> {
-  if (workspacePath === '') return [];
-  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return [];
+  if (workspacePath === '' || (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone')) {
+    onTruncated?.(false);
+    return [];
+  }
   const params = new URLSearchParams();
   if (workspacePath && activeConn.mode === 'server-hub') params.set('workspacePath', workspacePath);
   if (subPath) params.set('subPath', subPath);
   if (recursive) params.set('recursive', '1');
   const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/files?${params.toString()}`), {}, 3_000);
-  return res.ok && Array.isArray(res.data?.files) ? (res.data.files as WorkspaceTreeFileItem[]) : [];
+  if (res.ok && Array.isArray(res.data?.files)) {
+    onTruncated?.(Boolean(res.data.truncated));
+    return res.data.files as WorkspaceTreeFileItem[];
+  }
+  onTruncated?.(false);
+  return [];
 }
 
 export async function readProductWorkspaceFile(workspacePath: string | undefined, relFile: string): Promise<{ ok: boolean; path: string; content: string; truncated: boolean }> {
@@ -422,7 +435,7 @@ export async function updateProductSettings(
     ...base,
     ...restPatch,
     ...(clearUpstreamApiKey ? { upstreamApiKey: '', hasUpstreamApiKey: false, upstreamApiKeyMasked: '' } : {}),
-    ...(clearAgentHubToken || clearAgentHubCookie ? { agentHubToken: '', hasAgentHubAuth: false, agentHubTokenMasked: '' } : {}),
+    ...(clearAgentHubToken || clearAgentHubCookie ? { agentHubToken: '', hasAgentHubAuth: false, agentHubTokenMasked: '', agentHubAuthFingerprint: '' } : {}),
   });
 
   if (activeConn.mode === 'server-hub') {
@@ -486,6 +499,7 @@ export async function createProductSession(opts?: {
   sessionId?: string; title?: string; workspacePath?: string; agentId?: string;
   effort?: PersistentChatSession['effort'];
   strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
+  allowedTools?: string[]; activeLeafId?: string | null; parentSessionId?: string; branchedFromEntryId?: string;
 }): Promise<PersistentChatSession> {
   const cfg = normalizeProductSettings(null);
   const sessionId = opts?.sessionId?.trim() || `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -518,10 +532,17 @@ export async function createProductSession(opts?: {
   }
   const now = new Date().toISOString();
   const wsLabel = workspacePath ? workspacePath.split(/[/\\]/).pop() || workspacePath : '';
+  const allowedTools = Array.isArray(opts?.allowedTools)
+    ? Array.from(new Set(opts.allowedTools.map((t) => String(t).trim()).filter(Boolean)))
+    : [];
   const created: PersistentChatSession = {
     sessionId, title, pinned: false, archived: false, workspaceLabel: wsLabel,
     ...(workspacePath ? { workspacePath } : {}), agentId, strengthProfile,
     modelId, effort, harnessMode, executionPlane, createdAt: now, updatedAt: now, entries: [], todos: [],
+    ...(opts?.parentSessionId ? { parentSessionId: opts.parentSessionId } : {}),
+    ...(opts?.branchedFromEntryId ? { branchedFromEntryId: opts.branchedFromEntryId } : {}),
+    ...(opts?.activeLeafId !== undefined ? { activeLeafId: opts.activeLeafId } : {}),
+    ...(allowedTools.length > 0 ? { allowedTools } : {}),
   };
   writeLocalJson(LS_PRODUCT_KEYS.sessions, [created, ...readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId)]);
   return created;
@@ -536,12 +557,15 @@ export async function updateProductSession(
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
   if (activeConn.mode === 'android-standalone') {
-    const overlay = patchAndroidSessionOverlay(sessionId, patch);
+    // Android stores a linear transcript. Branch selection is local to the Web view.
+    const overlay = patch.activeLeafId === undefined ? patchAndroidSessionOverlay(sessionId, patch)
+      : readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
+    if (patch.activeLeafId !== undefined && (!res.ok || !res.data?.session)) return null;
     if (res.ok && res.data?.session) {
       const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
       syncAndroidSessionOverlay(mapped);
-      return mapped;
+      return patch.activeLeafId !== undefined ? { ...mapped, activeLeafId: patch.activeLeafId } : mapped;
     }
     return fetchProductSession(sessionId);
   }
@@ -579,8 +603,23 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
-  const created = await createProductSession({ title: `${src.title} (分支)`, modelId: src.modelId, effort: src.effort, harnessMode: src.harnessMode, executionPlane: src.executionPlane });
-  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? { ...created, entries: sliced, todos: src.todos };
+  const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+  const created = await createProductSession({
+    title: `${src.title} (分支)`,
+    modelId: src.modelId,
+    effort: src.effort,
+    harnessMode: src.harnessMode,
+    executionPlane: src.executionPlane,
+    parentSessionId: src.sessionId,
+    ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
+    ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
+  });
+  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
+    ...created,
+    entries: sliced,
+    todos: src.todos,
+    ...(resolvedEntryId ? { activeLeafId: resolvedEntryId } : {}),
+  };
 }
 
 export async function exportProductSessionMarkdown(sessionId: string, fallbackSession?: PersistentChatSession | null): Promise<{ markdown: string; filename: string } | null> {
@@ -592,6 +631,16 @@ export async function exportProductSessionMarkdown(sessionId: string, fallbackSe
   }
   const target = fallbackSession ?? (await fetchProductSession(sessionId));
   return target ? formatSessionMarkdown(target) : null;
+}
+
+export async function fetchCheckpointDiffs(sessionId: string, signal: AbortSignal) {
+  if (activeConn.mode !== 'server-hub') return null;
+  const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const res = await fetchJson(resolveHubApiUrl(`/v1/checkpoints${query}`), { signal }, 8_000);
+  if (!res.ok || signal.aborted || !Array.isArray(res.data?.checkpoints)) return null;
+  const rows = res.data.checkpoints as FileCheckpointRecord[];
+  return new Map(rows.filter(cp => typeof cp?.diffPatch === 'string' && (!sessionId || cp.sessionId === sessionId))
+    .map(cp => [cp.checkpointId, cp.diffPatch]));
 }
 
 export async function rollbackProductCheckpoint(checkpointId: string): Promise<{ ok: boolean; checkpoint?: FileCheckpointRecord; error?: string }> {
@@ -617,11 +666,23 @@ export async function mutateProductMemory(params: {
   return result;
 }
 
+export async function loadSkillForEdit(skill: SkillDocument, signal: AbortSignal): Promise<SkillDocument | null> {
+  if (skill.content?.trim()) return skill;
+  if (activeConn.mode !== 'server-hub') return null;
+  const res = await fetchJson(resolveHubApiUrl('/v1/skills'), { signal }, 8_000);
+  if (!res.ok || signal.aborted || !Array.isArray(res.data?.skills)) return null;
+  return (res.data.skills as SkillDocument[]).find(item =>
+    item?.id === skill.id && !item.builtin && typeof item.content === 'string' && item.content.trim()) ?? null;
+}
+
 async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ ok: boolean; skills: SkillDocument[]; error?: string } | null> {
   if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return null;
   const res = await fetchJson(resolveHubApiUrl(path), init);
-  if (!res.data || !Array.isArray(res.data.skills)) return null;
-  return { ok: Boolean(res.data.ok), skills: res.data.skills as SkillDocument[], ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}) };
+  if (!res.data || !Array.isArray(res.data.skills)) {
+    if (activeConn.mode !== 'server-hub') return null;
+    return { ok: false, error: '技能更新失败，请检查服务连接', skills: [] };
+  }
+  return { ok: res.ok && res.data.ok === true, skills: res.data.skills as SkillDocument[], ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}) };
 }
 
 export const toggleProductSkill = async (id: string, enabled: boolean) =>
@@ -638,7 +699,7 @@ export async function compileProductPrompt(params: {
   harnessMode: HarnessMode; executionPlane: ExecutionPlane; startInstruction: string;
   memory: DeclarativeMemoryState; skills: SkillDocument[]; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; invalidate?: boolean;
-}): Promise<CompiledSystemPrompt> {
+}): Promise<CompiledSystemPrompt | null> {
   if (activeConn.mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/prompt/compile'), jsonPost('POST', {
       sessionId: params.sessionId, modelId: params.modelId, strengthProfile: params.strengthProfile,
@@ -647,6 +708,10 @@ export async function compileProductPrompt(params: {
       startInstruction: params.startInstruction, invalidate: params.invalidate,
     }));
     if (res.ok && res.data?.prompt) return res.data.prompt as CompiledSystemPrompt;
+    // A summary cannot be compiled locally without the memory and skill bodies.
+    if (params.skills.some(s => s.contentTokenEstimate !== undefined) ||
+        (params.memory.memoryChars && !params.memory.memoryEntries.length) ||
+        (params.memory.userChars && !params.memory.userEntries.length)) return null;
   }
   return compileStandalonePrompt(params);
 }
@@ -701,18 +766,31 @@ export const bootstrapProductEmbeddedTermux = () =>
 export const invokeProductMedia = (action: string) =>
   callAndroidNative(action === 'status' ? '/v1/android/media/status' : '/v1/android/media/action', action === 'status' ? { method: 'GET' } : jsonPost('POST', { action }), 5_000);
 
+export async function resolveProductApprovalDetailed(
+  approvalId: string,
+  approved: boolean,
+  allowInSession = false,
+  scope?: { sessionId?: string; runId?: string },
+): Promise<{ ok: boolean; status: number }> {
+  const cleanId = approvalId.trim();
+  if (!cleanId || (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone')) {
+    return { ok: false, status: 0 };
+  }
+  const payload: Record<string, unknown> = {
+    approved,
+    ...(allowInSession ? { allowInSession: true } : {}),
+    ...(scope?.sessionId?.trim() ? { sessionId: scope.sessionId.trim() } : {}),
+    ...(scope?.runId?.trim() ? { runId: scope.runId.trim() } : {}),
+  };
+  const res = await fetchJson(resolveHubApiUrl(`/v1/approvals/${encodeURIComponent(cleanId)}`), jsonPost('POST', payload));
+  return { ok: res.ok, status: res.status };
+}
+
 export async function resolveProductApproval(
   approvalId: string,
   approved: boolean,
   allowInSession = false,
+  scope?: { sessionId?: string; runId?: string },
 ): Promise<boolean> {
-  const cleanId = approvalId.trim();
-  if (!cleanId) return false;
-  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return false;
-  return (
-    await fetchJson(
-      resolveHubApiUrl(`/v1/approvals/${encodeURIComponent(cleanId)}`),
-      jsonPost('POST', { approved, ...(allowInSession ? { allowInSession: true } : {}) }),
-    )
-  ).ok;
+  return (await resolveProductApprovalDetailed(approvalId, approved, allowInSession, scope)).ok;
 }

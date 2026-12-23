@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useI18n } from '../i18n/messages';
+import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import {
   changePlatformPassword,
   fetchPlatformWebSessions,
@@ -29,6 +30,45 @@ export function formatPlatformShortTime(iso: string, isEn: boolean): string {
     hour: '2-digit',
     minute: '2-digit',
   }).format(new Date(ts));
+}
+
+export function PlatformInlineErrorBanner({
+  message,
+  isEn,
+  retrying = false,
+  onRetry,
+}: {
+  message: string;
+  isEn: boolean;
+  retrying?: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="platform-list-row">
+      <div
+        className="osmat-auth-alert is-error"
+        role="alert"
+        style={{
+          flex: '1 1 auto',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span>{message}</span>
+        <button
+          type="button"
+          className="btn btn-compact btn-subtle"
+          disabled={retrying}
+          onClick={onRetry}
+        >
+          {retrying ? (isEn ? 'Retrying…' : '重试中…') : (isEn ? 'Retry' : '重试')}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 async function resizeAvatarToDataUrl(file: File): Promise<string> {
@@ -66,20 +106,36 @@ export function PlatformAccountPanel({
   const baseId = useId().replace(/:/g, '');
   const { account, setAccount, refreshAccount, signOut } = usePlatformGateway();
   const [sessions, setSessions] = useState<PlatformWebSession[] | null>(null);
+  const [sessionsError, setSessionsError] = useState('');
+  const [sessionsLoading, setSessionsLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string>('');
   const [pwOpen, setPwOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [pwError, setPwError] = useState('');
+  const [pwErrorField, setPwErrorField] = useState<'current' | 'new' | 'form' | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const curPwRef = useRef<HTMLInputElement | null>(null);
+  const newPwRef = useRef<HTMLInputElement | null>(null);
+  const pwErrorId = `${baseId}-pw-error`;
+  const curPwInvalid = Boolean(pwError) && (pwErrorField === 'current' || pwErrorField === 'form');
+  const newPwInvalid = Boolean(pwError) && (pwErrorField === 'new' || pwErrorField === 'form');
+  const clearPwError = () => {
+    setPwError('');
+    setPwErrorField(null);
+  };
 
   const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
     try {
       setSessions(await fetchPlatformWebSessions());
-    } catch {
-      setSessions([]);
+      setSessionsError('');
+    } catch (err) {
+      setSessionsError(platformAccountErrorMessage(err, isEn));
+    } finally {
+      setSessionsLoading(false);
     }
-  }, []);
+  }, [isEn]);
 
   useEffect(() => {
     void loadSessions();
@@ -141,9 +197,17 @@ export function PlatformAccountPanel({
 
   const handleChangePassword = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    setPwError('');
+    clearPwError();
+    if (!currentPassword) {
+      setPwError(isEn ? 'Enter your current password.' : '请输入当前密码');
+      setPwErrorField('current');
+      curPwRef.current?.focus();
+      return;
+    }
     if (newPassword.length < 10) {
       setPwError(isEn ? 'New password must be at least 10 characters.' : '新密码至少需要 10 个字符');
+      setPwErrorField('new');
+      newPwRef.current?.focus();
       return;
     }
     setBusyKey('password');
@@ -160,6 +224,7 @@ export function PlatformAccountPanel({
       void loadSessions();
     } catch (err) {
       setPwError(platformAccountErrorMessage(err, isEn));
+      setPwErrorField('form');
     } finally {
       setBusyKey('');
     }
@@ -169,6 +234,7 @@ export function PlatformAccountPanel({
     setBusyKey(`ws:${ownerId}`);
     try {
       await switchPlatformWorkspace(ownerId);
+      clearPlatformTenantCaches();
       await refreshAccount();
       onWorkspaceSwitched?.();
       store.pushToast(isEn ? 'Workspace switched' : '已切换工作区');
@@ -195,7 +261,7 @@ export function PlatformAccountPanel({
               ref={avatarInputRef}
               type="file"
               accept="image/png,image/jpeg,image/webp,image/gif"
-              className="visually-hidden"
+              hidden
               onChange={(e) => void handleAvatarFile(e)}
             />
             <button
@@ -283,15 +349,16 @@ export function PlatformAccountPanel({
           <div className="platform-list-copy">
             <span className="platform-list-title">{isEn ? 'Account Password' : '登录密码'}</span>
           </div>
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => { setPwOpen((v) => !v); setPwError(''); }}>
+          <button type="button" className="btn btn-compact btn-subtle" onClick={() => { setPwOpen((v) => !v); clearPwError(); }}>
             {pwOpen ? (isEn ? 'Cancel' : '收起') : (isEn ? 'Change password' : '修改密码')}
           </button>
         </div>
         {pwOpen ? (
-          <form className="platform-binding-box" method="post" onSubmit={(e) => void handleChangePassword(e)}>
+          <form className="platform-binding-box" method="post" noValidate onSubmit={(e) => void handleChangePassword(e)}>
             <div className="osmat-auth-field">
               <label htmlFor={`${baseId}-cur-pw`}>{isEn ? 'Current password' : '当前密码'}</label>
               <input
+                ref={curPwRef}
                 id={`${baseId}-cur-pw`}
                 name="current_password"
                 type="password"
@@ -299,12 +366,18 @@ export function PlatformAccountPanel({
                 autoComplete="current-password"
                 required
                 value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
+                onChange={(e) => {
+                  setCurrentPassword(e.target.value);
+                  if (pwError && (pwErrorField === 'current' || pwErrorField === 'form')) clearPwError();
+                }}
+                aria-invalid={curPwInvalid || undefined}
+                aria-describedby={curPwInvalid ? pwErrorId : undefined}
               />
             </div>
             <div className="osmat-auth-field">
               <label htmlFor={`${baseId}-new-pw`}>{isEn ? 'New password (10+ characters)' : '新密码（至少 10 位）'}</label>
               <input
+                ref={newPwRef}
                 id={`${baseId}-new-pw`}
                 name="new_password"
                 type="password"
@@ -313,10 +386,15 @@ export function PlatformAccountPanel({
                 minLength={10}
                 required
                 value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  if (pwError && (pwErrorField === 'new' || pwErrorField === 'form')) clearPwError();
+                }}
+                aria-invalid={newPwInvalid || undefined}
+                aria-describedby={newPwInvalid ? pwErrorId : undefined}
               />
             </div>
-            {pwError ? <p className="osmat-auth-alert is-error" role="alert">{pwError}</p> : null}
+            {pwError ? <p id={pwErrorId} className="osmat-auth-alert is-error" role="alert">{pwError}</p> : null}
             <div className="platform-inline-actions">
               <button type="submit" className="btn btn-compact btn-primary" disabled={busyKey === 'password'}>
                 {busyKey === 'password' ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Update password' : '更新密码')}
@@ -355,6 +433,17 @@ export function PlatformAccountPanel({
             </button>
           </div>
         </div>
+        {sessionsError ? (
+          <>
+            <SettingsDivider />
+            <PlatformInlineErrorBanner
+              message={sessionsError}
+              isEn={isEn}
+              retrying={sessionsLoading}
+              onRetry={() => void loadSessions()}
+            />
+          </>
+        ) : null}
         {sessions && sessions.length > 0
           ? sessions.map((sess) => (
               <div key={sess.session_id}>

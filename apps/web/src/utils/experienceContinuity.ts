@@ -23,13 +23,75 @@ type ScrollPosition = number | { top: number; historyStart?: number; anchor?: Me
 const memoryScrollMap = new Map<string, ScrollPosition>();
 let scrollPersistTimer: number | null = null;
 let scrollFlushBound = false;
+let scrollDirty = false;
+
+export type PreReleaseFlushHandler = () => void | Promise<void>;
+const preReleaseFlushHandlers = new Set<PreReleaseFlushHandler>();
+
+export function registerPreReleaseFlushHandler(handler: PreReleaseFlushHandler): () => void {
+  preReleaseFlushHandlers.add(handler);
+  return () => {
+    preReleaseFlushHandlers.delete(handler);
+  };
+}
+
+export function flushPreReleaseSync(): void {
+  flushPendingScrollPersistence();
+  for (const handler of Array.from(preReleaseFlushHandlers)) {
+    try {
+      const maybePromise = handler();
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+        void (maybePromise as Promise<unknown>).catch(() => undefined);
+      }
+    } catch {
+      /* best-effort flush must never block window release */
+    }
+  }
+}
+
+export async function runPreReleaseFlush(timeoutMs = 180): Promise<void> {
+  flushPendingScrollPersistence();
+  const pending: Promise<unknown>[] = [];
+  for (const handler of Array.from(preReleaseFlushHandlers)) {
+    try {
+      const result = handler();
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        pending.push(Promise.resolve(result).catch(() => undefined));
+      }
+    } catch {
+      /* best-effort flush must never throw */
+    }
+  }
+  if (pending.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        timer = globalThis.setTimeout(resolve, Math.max(0, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+  }
+}
 
 export function flushPendingScrollPersistence(): void {
   if (scrollPersistTimer !== null) {
     globalThis.clearTimeout(scrollPersistTimer);
     scrollPersistTimer = null;
   }
-  safeSetStorage('session', SCROLL_STORAGE_KEY, JSON.stringify(Object.fromEntries(memoryScrollMap)));
+  if (!scrollDirty) {
+    if (!scrollMapHydrated && safeGetStorage('local', SCROLL_STORAGE_KEY) !== null) {
+      return;
+    }
+    safeSetStorage('session', SCROLL_STORAGE_KEY, JSON.stringify(Object.fromEntries(memoryScrollMap)));
+    return;
+  }
+  scrollDirty = false;
+  const serialized = JSON.stringify(Object.fromEntries(memoryScrollMap));
+  safeSetStorage('local', SCROLL_STORAGE_KEY, serialized);
+  safeSetStorage('session', SCROLL_STORAGE_KEY, serialized);
 }
 
 function scheduleScrollPersistence(): void {
@@ -164,17 +226,38 @@ export function writeSessionDraft(scopeKey: string, text: string): void {
   safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
 }
 
+export function migrateSessionDraft(fromKey: string, toKey: string): boolean {
+  if (!fromKey || !toKey || fromKey === toKey) return false;
+  const map = readDraftMap();
+  const source = typeof map[fromKey] === 'string' ? map[fromKey]! : '';
+  if (!source) return false;
+  const target = typeof map[toKey] === 'string' ? map[toKey]! : '';
+  if (target) return false;
+  map[toKey] = source;
+  delete map[fromKey];
+  const keys = Object.keys(map);
+  if (keys.length > MAX_STORED_DRAFTS) {
+    for (const oldKey of keys.slice(0, keys.length - MAX_STORED_DRAFTS)) {
+      delete map[oldKey];
+    }
+  }
+  safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  return true;
+}
+
 export function useDraftPersistence(scopeKey: string, text: string, latest: { current: string }) {
   useEffect(() => {
     const flush = () => {
-      cancel();
+      window.clearTimeout(timer);
       writeSessionDraft(scopeKey, latest.current);
     };
     const onVisibility = () => { if (document.hidden) flush(); };
+    const unregisterPreRelease = registerPreReleaseFlushHandler(flush);
     const cancel = () => {
       window.clearTimeout(timer);
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', onVisibility);
+      unregisterPreRelease();
     };
     const timer = window.setTimeout(flush, 180);
     window.addEventListener('pagehide', flush);
@@ -184,14 +267,24 @@ export function useDraftPersistence(scopeKey: string, text: string, latest: { cu
 }
 
 /* ==========================================================================
-   3. Scroll Position Memory + SessionStorage Restoration
+   3. Scroll Position Memory + LocalStorage / SessionStorage Restoration
    ========================================================================== */
 let scrollMapHydrated = false;
+
+export function resetScrollMapCacheForTest(): void {
+  if (scrollPersistTimer !== null) {
+    globalThis.clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = null;
+  }
+  memoryScrollMap.clear();
+  scrollMapHydrated = false;
+  scrollDirty = false;
+}
 
 function hydrateScrollMap(): void {
   if (scrollMapHydrated) return;
   scrollMapHydrated = true;
-  const raw = safeGetStorage('session', SCROLL_STORAGE_KEY);
+  const raw = safeGetStorage('local', SCROLL_STORAGE_KEY) ?? safeGetStorage('session', SCROLL_STORAGE_KEY);
   if (!raw) return;
   try {
     const parsed = JSON.parse(raw) as Record<string, ScrollPosition>;
@@ -208,6 +301,11 @@ function hydrateScrollMap(): void {
         });
       }
     }
+    while (memoryScrollMap.size > MAX_SCROLL_ENTRIES) {
+      const first = memoryScrollMap.keys().next().value;
+      if (first !== undefined) memoryScrollMap.delete(first);
+      else break;
+    }
   } catch { /* ignore */ }
 }
 
@@ -216,7 +314,10 @@ export function saveScrollPosition(scopeKey: string, scrollTop: number | null, h
   hydrateScrollMap();
   const removed = memoryScrollMap.delete(scopeKey);
   if (scrollTop === null) {
-    if (removed) scheduleScrollPersistence();
+    if (removed) {
+      scrollDirty = true;
+      scheduleScrollPersistence();
+    }
     return;
   }
   const top = Math.max(0, Math.round(scrollTop));
@@ -226,6 +327,7 @@ export function saveScrollPosition(scopeKey: string, scrollTop: number | null, h
     if (first !== undefined) memoryScrollMap.delete(first);
     else break;
   }
+  scrollDirty = true;
   scheduleScrollPersistence();
 }
 
@@ -252,6 +354,22 @@ export function clearScrollPositions(prefix: string): void {
   hydrateScrollMap();
   for (const key of memoryScrollMap.keys()) {
     if (key.startsWith(prefix)) saveScrollPosition(key, null);
+  }
+}
+
+export function resetScrollPositionMemory(): void {
+  if (scrollPersistTimer !== null) {
+    globalThis.clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = null;
+  }
+  memoryScrollMap.clear();
+  scrollMapHydrated = false;
+  scrollDirty = false;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage?.removeItem(SCROLL_STORAGE_KEY);
+      window.sessionStorage?.removeItem(SCROLL_STORAGE_KEY);
+    } catch { /* ignore */ }
   }
 }
 
@@ -283,6 +401,10 @@ export function createIdempotencyGuard(cooldownMs = 1200) {
     },
     isBusy(key: string): boolean {
       return inFlight.has(key);
+    },
+    clear(): void {
+      inFlight.clear();
+      recentCompleted.clear();
     },
   };
 }

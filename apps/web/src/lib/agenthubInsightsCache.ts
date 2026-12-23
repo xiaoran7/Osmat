@@ -2,8 +2,8 @@
  * Osmat v2.5.0 — AgentHub-Style Module SWR Cache & Low-Priority Background Preloader (`agenthubInsightsCache.ts`).
  * Mirrors AgentHub v2.8.37 `remote-insights-client.ts`:
  * - 60s fresh cache + 10m stale-while-revalidate + single-flight request coalescing
+ * - Monotonic per-key generations + cacheEpoch so slow non-force or pre-clear requests never overwrite newer data
  * - Low-priority background preload (`preloadRemoteUsageSummary`) triggered on online runners
- * - Zero-wait cache hydration when switching to AgentHub Insights or changing period back
  * Author: Tanner
  */
 import {
@@ -22,8 +22,16 @@ export interface InsightsApiResult<T> {
   ok: boolean;
   status: number;
   data: T | null;
+  fetchedAt?: number;
+  fresh?: boolean;
   errorCode?: string;
   errorMessage?: string;
+}
+
+export interface CachedInsightsMeta<T> {
+  data: T;
+  fetchedAt: number;
+  fresh: boolean;
 }
 
 interface CacheEntry<T> {
@@ -31,7 +39,7 @@ interface CacheEntry<T> {
   fetchedAt: number;
 }
 
-const FRESH_TTL_MS = 60_000;
+export const INSIGHTS_FRESH_TTL_MS = 60_000;
 const STALE_MAX_MS = 10 * 60_000;
 
 const summaryCache = new Map<UsagePeriod, CacheEntry<RemoteUsageSummaryResponse>>();
@@ -39,8 +47,11 @@ const runnerUsageCache = new Map<string, CacheEntry<RemoteRunnerUsageResponse>>(
 const capsCache = new Map<string, CacheEntry<RemoteCapabilitiesResponse>>();
 const pluginsCache = new Map<string, CacheEntry<RemotePluginsResponse>>();
 const inFlight = new Map<string, Promise<InsightsApiResult<unknown>>>();
+const nextGeneration = new Map<string, number>();
+const committedGeneration = new Map<string, number>();
+let cacheEpoch = 0;
 
-function readCache<T>(map: Map<string, CacheEntry<T>>, key: string): { data: T; fresh: boolean } | null {
+function readCache<T>(map: Map<string, CacheEntry<T>>, key: string): CachedInsightsMeta<T> | null {
   const hit = map.get(key);
   if (!hit) return null;
   const age = Date.now() - hit.fetchedAt;
@@ -48,7 +59,31 @@ function readCache<T>(map: Map<string, CacheEntry<T>>, key: string): { data: T; 
     map.delete(key);
     return null;
   }
-  return { data: hit.data, fresh: age <= FRESH_TTL_MS };
+  return { data: hit.data, fetchedAt: hit.fetchedAt, fresh: age <= INSIGHTS_FRESH_TTL_MS };
+}
+
+function allocateGeneration(logicalKey: string): { epoch: number; gen: number } {
+  const gen = (nextGeneration.get(logicalKey) ?? 0) + 1;
+  nextGeneration.set(logicalKey, gen);
+  return { epoch: cacheEpoch, gen };
+}
+
+function commitIfLatest<T>(
+  logicalKey: string,
+  token: { epoch: number; gen: number },
+  map: Map<string, CacheEntry<T>>,
+  cacheKey: string,
+  res: InsightsApiResult<T>,
+): InsightsApiResult<T> {
+  if (!res.ok || !res.data) return { ...res, fresh: false };
+  const latestCommitted = committedGeneration.get(logicalKey) ?? 0;
+  if (token.epoch !== cacheEpoch || token.gen < latestCommitted) {
+    return { ...res, fresh: false };
+  }
+  const fetchedAt = Date.now();
+  committedGeneration.set(logicalKey, token.gen);
+  map.set(cacheKey, { data: res.data, fetchedAt });
+  return { ...res, fetchedAt, fresh: true };
 }
 
 function coalesce<T>(key: string, run: () => Promise<InsightsApiResult<T>>): Promise<InsightsApiResult<T>> {
@@ -61,36 +96,52 @@ function coalesce<T>(key: string, run: () => Promise<InsightsApiResult<T>>): Pro
   return p;
 }
 
+export function getCachedUsageSummaryMeta(period: UsagePeriod): CachedInsightsMeta<RemoteUsageSummaryResponse> | null {
+  return readCache(summaryCache as unknown as Map<string, CacheEntry<RemoteUsageSummaryResponse>>, period);
+}
+
+export function getCachedRunnerUsageMeta(runnerId: string, period: UsagePeriod): CachedInsightsMeta<RemoteRunnerUsageResponse> | null {
+  return readCache(runnerUsageCache, `${runnerId}::${period}`);
+}
+
+export function getCachedRunnerCapabilitiesMeta(runnerId: string): CachedInsightsMeta<RemoteCapabilitiesResponse> | null {
+  return readCache(capsCache, runnerId);
+}
+
+export function getCachedRemotePluginsMeta(runnerId?: string): CachedInsightsMeta<RemotePluginsResponse> | null {
+  return readCache(pluginsCache, runnerId || '__all__');
+}
+
 export function getCachedUsageSummary(period: UsagePeriod): RemoteUsageSummaryResponse | null {
-  return readCache(summaryCache as unknown as Map<string, CacheEntry<RemoteUsageSummaryResponse>>, period)?.data ?? null;
+  return getCachedUsageSummaryMeta(period)?.data ?? null;
 }
 
 export function getCachedRunnerUsage(runnerId: string, period: UsagePeriod): RemoteRunnerUsageResponse | null {
-  return readCache(runnerUsageCache, `${runnerId}::${period}`)?.data ?? null;
+  return getCachedRunnerUsageMeta(runnerId, period)?.data ?? null;
 }
 
 export function getCachedRunnerCapabilities(runnerId: string): RemoteCapabilitiesResponse | null {
-  return readCache(capsCache, runnerId)?.data ?? null;
+  return getCachedRunnerCapabilitiesMeta(runnerId)?.data ?? null;
 }
 
 export function getCachedRemotePlugins(runnerId?: string): RemotePluginsResponse | null {
-  return readCache(pluginsCache, runnerId || '__all__')?.data ?? null;
+  return getCachedRemotePluginsMeta(runnerId)?.data ?? null;
 }
 
 export async function fetchCachedUsageSummary(
   period: UsagePeriod,
   force = false,
 ): Promise<InsightsApiResult<RemoteUsageSummaryResponse>> {
+  const summaryMap = summaryCache as unknown as Map<string, CacheEntry<RemoteUsageSummaryResponse>>;
   if (!force) {
-    const hit = readCache(summaryCache as unknown as Map<string, CacheEntry<RemoteUsageSummaryResponse>>, period);
-    if (hit?.fresh) return { ok: true, status: 200, data: hit.data };
+    const hit = readCache(summaryMap, period);
+    if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
-  return coalesce(`summary:${period}:${force ? '1' : '0'}`, async () => {
+  const logicalKey = `summary:${period}`;
+  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
+    const token = allocateGeneration(logicalKey);
     const res = await fetchRemoteUsageSummary(period, force);
-    if (res.ok && res.data) {
-      summaryCache.set(period, { data: res.data, fetchedAt: Date.now() });
-    }
-    return res;
+    return commitIfLatest(logicalKey, token, summaryMap, period, res);
   });
 }
 
@@ -102,14 +153,13 @@ export async function fetchCachedRunnerUsage(
   const key = `${runnerId}::${period}`;
   if (!force) {
     const hit = readCache(runnerUsageCache, key);
-    if (hit?.fresh) return { ok: true, status: 200, data: hit.data };
+    if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
-  return coalesce(`runnerUsage:${key}:${force ? '1' : '0'}`, async () => {
+  const logicalKey = `runnerUsage:${key}`;
+  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
+    const token = allocateGeneration(logicalKey);
     const res = await fetchRemoteRunnerUsage(runnerId, period, force);
-    if (res.ok && res.data) {
-      runnerUsageCache.set(key, { data: res.data, fetchedAt: Date.now() });
-    }
-    return res;
+    return commitIfLatest(logicalKey, token, runnerUsageCache, key, res);
   });
 }
 
@@ -119,14 +169,13 @@ export async function fetchCachedRunnerCapabilities(
 ): Promise<InsightsApiResult<RemoteCapabilitiesResponse>> {
   if (!force) {
     const hit = readCache(capsCache, runnerId);
-    if (hit?.fresh) return { ok: true, status: 200, data: hit.data };
+    if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
-  return coalesce(`caps:${runnerId}:${force ? '1' : '0'}`, async () => {
+  const logicalKey = `caps:${runnerId}`;
+  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
+    const token = allocateGeneration(logicalKey);
     const res = await fetchRemoteRunnerCapabilities(runnerId, force);
-    if (res.ok && res.data) {
-      capsCache.set(runnerId, { data: res.data, fetchedAt: Date.now() });
-    }
-    return res;
+    return commitIfLatest(logicalKey, token, capsCache, runnerId, res);
   });
 }
 
@@ -137,14 +186,13 @@ export async function fetchCachedRemotePlugins(
   const key = runnerId || '__all__';
   if (!force) {
     const hit = readCache(pluginsCache, key);
-    if (hit?.fresh) return { ok: true, status: 200, data: hit.data };
+    if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
-  return coalesce(`plugins:${key}:${force ? '1' : '0'}`, async () => {
-    const res = await fetchRemotePlugins(runnerId);
-    if (res.ok && res.data) {
-      pluginsCache.set(key, { data: res.data, fetchedAt: Date.now() });
-    }
-    return res;
+  const logicalKey = `plugins:${key}`;
+  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
+    const token = allocateGeneration(logicalKey);
+    const res = await fetchRemotePlugins(runnerId, force);
+    return commitIfLatest(logicalKey, token, pluginsCache, key, res);
   });
 }
 
@@ -153,15 +201,18 @@ export async function fetchCachedRemotePlugins(
  * so switching to Insights is instant with zero spinner stall.
  */
 export function preloadRemoteUsageSummary(period: UsagePeriod = '7d'): void {
-  const hit = readCache(summaryCache as unknown as Map<string, CacheEntry<RemoteUsageSummaryResponse>>, period);
+  const hit = getCachedUsageSummaryMeta(period);
   if (hit?.fresh) return;
   void fetchCachedUsageSummary(period, false).catch(() => { /* silent background warm */ });
 }
 
 export function clearAgentHubInsightsCache(): void {
+  cacheEpoch += 1;
   summaryCache.clear();
   runnerUsageCache.clear();
   capsCache.clear();
   pluginsCache.clear();
   inFlight.clear();
+  nextGeneration.clear();
+  committedGeneration.clear();
 }

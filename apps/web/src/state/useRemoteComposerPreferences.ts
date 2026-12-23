@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { supportedReasoningEffort } from '@osmat/protocol';
 import type { RemoteLaunchTarget } from '../components/ComposerRemoteTargetPicker';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
@@ -62,23 +62,66 @@ export function pickDefaultRemoteTarget(runners: readonly RemoteRunnerInfo[], de
   return null;
 }
 
+export function reconcileRemoteTarget(
+  target: RemoteLaunchTarget | null | undefined,
+  runners: readonly RemoteRunnerInfo[],
+  desktop: boolean,
+  requireRemote: boolean,
+  allowInvalidateStale = true,
+): { next: RemoteLaunchTarget | null; persist: boolean } | null {
+  if (target === undefined) {
+    const restored = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
+    return restored ? { next: restored, persist: false } : null;
+  }
+  if (target === null) {
+    if (!requireRemote) return null;
+    const fallback = restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
+    return fallback ? { next: fallback, persist: false } : null;
+  }
+  const runner = runners.find(item => item.id === target.runnerId);
+  if (!runner || (requireRemote && !runner.online)) {
+    if (!allowInvalidateStale) return null;
+    const fallback = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
+    return { next: fallback, persist: true };
+  }
+  if (!runner.online) return null;
+  if (!allowInvalidateStale) return null;
+  // Preserve user-browsed custom directories (from AgentHubRemoteFolderModal) across 20s snapshot refreshes;
+  // only invalidate when the runner reports its agent catalog and no longer supports the selected agent.
+  const options = { excludeOsmat: desktop && runner.localDirect };
+  const reportedAgents = resolveRunnerRemoteAgents(runner, { ...options, includeUnavailable: true });
+  const agentValid = reportedAgents.length === 0 || reportedAgents.some(agent => agent.id === target.agentType);
+  if (agentValid) return null;
+  return { next: requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null, persist: true };
+}
+
+export function resolveRemoteLaunchTarget(
+  target: RemoteLaunchTarget | null | undefined,
+  runners: readonly RemoteRunnerInfo[],
+  desktop: boolean,
+  requireRemote: boolean,
+  allowInvalidateStale = true,
+): RemoteLaunchTarget | null | undefined {
+  const reconciled = reconcileRemoteTarget(target, runners, desktop, requireRemote, allowInvalidateStale);
+  return reconciled ? reconciled.next : target;
+}
+
 export function useRemoteLaunchTarget(
   initial: RemoteLaunchTarget | null, runners: readonly RemoteRunnerInfo[] | undefined,
-  canRestore: boolean, desktop: boolean, requireRemote = false,
+  canRestore: boolean, desktop: boolean, requireRemote = false, canReconcile = false,
 ) {
   const [target, setTarget] = useState<RemoteLaunchTarget | null | undefined>(() => initial ?? readWelcomeTarget());
   useLayoutEffect(() => {
-    if (!canRestore || !runners?.length) return;
-    if (target === undefined) {
-      const restored = restoreRemoteTarget(runners, desktop) ?? (requireRemote ? pickDefaultRemoteTarget(runners, desktop) : null);
-      if (restored) setTarget(restored);
-      return;
+    if (!canRestore || !runners) return;
+    if (!canReconcile && runners.length === 0) return;
+    const reconciled = reconcileRemoteTarget(target, runners, desktop, requireRemote, canReconcile);
+    if (!reconciled) return;
+    setTarget(reconciled.next);
+    if (reconciled.persist) {
+      if (reconciled.next) writeRememberedRemoteAgent(reconciled.next.runnerId, reconciled.next.agentType);
+      writeLocalJson(targetKey, reconciled.next);
     }
-    if (requireRemote && target === null) {
-      const fallback = restoreRemoteTarget(runners, desktop) ?? pickDefaultRemoteTarget(runners, desktop);
-      if (fallback) setTarget(fallback);
-    }
-  }, [canRestore, desktop, requireRemote, runners, target]);
+  }, [canReconcile, canRestore, desktop, requireRemote, runners, target]);
 
   const selectTarget = useCallback((next: RemoteLaunchTarget | null) => {
     setTarget(next);
@@ -126,13 +169,50 @@ export function rememberedFolderLaunch(runner: RemoteRunnerInfo, workspacePath: 
   return { agentType, model: selectedModel, effort: effectiveEffort, permissionMode: choice.permissionMode };
 }
 
+export interface PendingRemotePermission {
+  runnerId: string;
+  agent: string;
+  permissionMode: ComposerPermission;
+}
+
+export function reconcilePendingRemotePermission(
+  scope: RemoteScope,
+  prevWorkspacePath: string,
+  pending: PendingRemotePermission | null,
+): { choice: RemoteChoice; nextPending: PendingRemotePermission | null } {
+  const base = readRemoteChoice(scope);
+  if (scope.hubSessionId || !pending) return { choice: base, nextPending: pending };
+  if (pending.runnerId !== scope.runnerId || pending.agent !== scope.agent) {
+    return { choice: base, nextPending: null };
+  }
+  const hasFolder = Boolean(scope.workspacePath && scope.workspacePath !== '.');
+  const hadFolder = Boolean(prevWorkspacePath && prevWorkspacePath !== '.');
+  if (!hasFolder) return { choice: { ...base, permissionMode: pending.permissionMode }, nextPending: pending };
+  if (!hadFolder) {
+    safeSetStorage('local', composerKey('permission', scope.runnerId, scope.agent, scope.workspacePath), pending.permissionMode);
+    return { choice: { ...base, permissionMode: pending.permissionMode }, nextPending: null };
+  }
+  return { choice: base, nextPending: null };
+}
+
 export function useRemoteComposerPreferences(
   scope: RemoteScope, options: readonly RemoteAgentModelChoice[], visible = true, onSyncFailure?: () => void,
 ) {
   const { runnerId, agent, workspacePath, hubSessionId, composer } = scope;
   const [choice, setChoice] = useState(() => readRemoteChoice(scope));
+  const pendingPermissionRef = useRef<PendingRemotePermission | null>(null);
+  const prevWorkspaceRef = useRef<string>(workspacePath);
   useLayoutEffect(() => {
-    if (visible) setChoice(readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer }));
+    if (!visible) return;
+    const prevWs = prevWorkspaceRef.current;
+    prevWorkspaceRef.current = workspacePath;
+    const { choice: nextChoice, nextPending } = reconcilePendingRemotePermission(
+      { runnerId, agent, workspacePath, hubSessionId, composer },
+      prevWs,
+      pendingPermissionRef.current,
+    );
+    pendingPermissionRef.current = nextPending;
+    setChoice(nextChoice);
   }, [runnerId, agent, workspacePath, hubSessionId, visible, composer]);
 
   const { selectedModel, supportedEfforts, effectiveEffort } = resolveRemoteChoice(choice, options, scope.model);
@@ -141,27 +221,37 @@ export function useRemoteComposerPreferences(
       ? [...options, { id: selectedModel, displayName: selectedModel }] : options,
   [options, selectedModel]);
 
-  const update = (patch: Partial<RemoteChoice>) => {
-    const next = { ...choice, ...patch };
-    setChoice(next);
+  const update = useCallback((patchOrFn: Partial<RemoteChoice> | ((current: RemoteChoice) => Partial<RemoteChoice>)) => {
+    const current = readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer });
+    const patch = typeof patchOrFn === 'function' ? patchOrFn(current) : patchOrFn;
+    const next: RemoteChoice = { ...current, ...patch };
+    setChoice((prev) => ({ ...prev, ...next }));
     if (hubSessionId) {
-      rememberRemoteSession(runnerId, hubSessionId, next, patch);
-      void syncSessionChoice({ runnerId, hubSessionId, composer }, onSyncFailure);
+      rememberRemoteSession(runnerId, hubSessionId, next, patch, { composer, observeCapability: true });
+      if (composer !== undefined) {
+        void syncSessionChoice({ runnerId, hubSessionId, composer }, onSyncFailure);
+      }
     } else if (patch.permissionMode) {
       if (workspacePath && workspacePath !== '.') {
+        pendingPermissionRef.current = null;
         safeSetStorage('local', composerKey('permission', runnerId, agent, workspacePath), patch.permissionMode);
+      } else {
+        pendingPermissionRef.current = { runnerId, agent, permissionMode: patch.permissionMode };
       }
     } else {
       writeLocalJson(composerKey('remote', runnerId, agent), { model: next.model, custom: next.custom, effort: next.effort });
     }
-  };
+  }, [runnerId, agent, workspacePath, hubSessionId, composer, onSyncFailure]);
 
   return {
     selectedModel, modelOptions, supportedEfforts, effectiveEffort, permissionMode: choice.permissionMode,
     setSelectedModel: (model: string) => {
-      const selected = findRemoteModel(options, model || scope.model);
-      const effort = supportedReasoningEffort(effectiveEffort, selected?.reasoningEfforts);
-      update({ model, custom: Boolean(model && !selected), ...(effort !== choice.effort ? { effort } : {}) });
+      update((current) => {
+        const selected = findRemoteModel(options, model || scope.model);
+        const currentResolved = resolveRemoteChoice(current, options, scope.model);
+        const effort = supportedReasoningEffort(currentResolved.effectiveEffort, selected?.reasoningEfforts);
+        return { model, custom: Boolean(model && !selected), ...(effort !== current.effort ? { effort } : {}) };
+      });
     },
     setPermissionMode: (permissionMode: ComposerPermission) => update({ permissionMode }),
     setEffort: (effort: string) => update({ effort }),

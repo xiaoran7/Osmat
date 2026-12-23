@@ -24,19 +24,25 @@ try {
     meta.setAttribute("content", mode === "system" ? "light dark" : resolved);
   }
 
-  // Pre-paint backdrop, glass & font-scale boot so first frame never flashes
+  // Pre-paint language, backdrop, glass & font-scale boot so first frame never flashes
   var bgMode = "none";
   var surfaceStyle = "solid";
   var fontScaleMap = { small: "0.8750", default: "1.0000", large: "1.1250", largest: "1.2500" };
   var fontScale = "1.0000";
+  var bootLocale = "zh";
   try {
+    var qLang = new URLSearchParams(window.location.search).get("lang");
+    if (qLang === "en" || qLang === "zh") bootLocale = qLang;
     var rawPrefs = localStorage.getItem("osmat.v24.ui-prefs");
-    if (rawPrefs) {
-      var parsed = JSON.parse(rawPrefs);
-      if (parsed && parsed.textSize && fontScaleMap[parsed.textSize]) {
+    var parsed = rawPrefs ? JSON.parse(rawPrefs) : null;
+    if (parsed) {
+      if (qLang !== "en" && qLang !== "zh" && (parsed.locale === "en" || parsed.locale === "zh")) {
+        bootLocale = parsed.locale;
+      }
+      if (parsed.textSize && fontScaleMap[parsed.textSize]) {
         fontScale = fontScaleMap[parsed.textSize];
       }
-      var bg = parsed && parsed.background ? parsed.background : {};
+      var bg = parsed.background ? parsed.background : {};
       var ver = typeof bg.glassSchemaVer === "number" ? bg.glassSchemaVer : 0;
       var oldDefault = ver < 7 && bg.mode === "default" && parsed.surfaceStyle === "acrylic"
         && (bg.glassAlpha ?? 0.72) === 0.72 && (bg.acrylicBlurPx ?? 22) === 22
@@ -47,7 +53,15 @@ try {
       }
       root.dataset.pureBlack = parsed.pureBlack && bgMode === "none" ? "true" : "false";
     }
+    if (qLang !== "en" && qLang !== "zh" && !(parsed && (parsed.locale === "en" || parsed.locale === "zh"))) {
+      var rawLegacyPrefs = localStorage.getItem("osmat.v26.ui-prefs");
+      var parsedLegacy = rawLegacyPrefs ? JSON.parse(rawLegacyPrefs) : null;
+      if (parsedLegacy && (parsedLegacy.locale === "en" || parsedLegacy.locale === "zh")) {
+        bootLocale = parsedLegacy.locale;
+      }
+    }
   } catch {}
+  root.lang = bootLocale === "en" ? "en" : "zh-CN";
   root.style.setProperty("--osmat-font-scale", fontScale);
   root.dataset.surface = surfaceStyle;
   root.dataset.glassActive = surfaceStyle !== "solid" ? "true" : "false";
