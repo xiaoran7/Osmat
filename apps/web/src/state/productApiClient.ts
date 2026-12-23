@@ -20,7 +20,7 @@ import {
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
-  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, syncAndroidSessionOverlay,
+  resetAndroidLoopbackTokenCacheForTest, resolveBootstrapSwrScopeKey, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
@@ -70,6 +70,7 @@ export function getStoredGatewayBaseUrl(): string {
 }
 
 export function setStoredGatewayBaseUrl(url: string): void {
+  bootstrapInFlight = null;
   if (typeof window === 'undefined') return;
   const cleaned = url.trim().replace(/\/+$/, '');
   try { if (!cleaned) window.localStorage.removeItem(GATEWAY_BASE_STORAGE_KEY); else window.localStorage.setItem(GATEWAY_BASE_STORAGE_KEY, cleaned); }
@@ -160,8 +161,8 @@ export function readCachedProductBootstrap(): ProductBootstrapPayload | null {
   });
 }
 
-function writeCachedProductBootstrap(payload: ProductBootstrapPayload): void {
-  writeBootstrapSwrSnapshot(payload, sanitizeSettingsForStorage);
+function writeCachedProductBootstrap(payload: ProductBootstrapPayload, expectedScope?: string): void {
+  writeBootstrapSwrSnapshot(payload, sanitizeSettingsForStorage, expectedScope);
 }
 
 let bootstrapInFlight: Promise<ProductBootstrapPayload> | null = null;
@@ -201,6 +202,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
       workspaces: [],
     };
   }
+  const requestScope = resolveBootstrapSwrScopeKey();
   const customBase = getStoredGatewayBaseUrl();
   const onAndroid = isAndroidOrigin();
   if (!onAndroid && isTauriOrigin() && isTauriDesktopHost() && !getDesktopHubToken()) {
@@ -246,7 +248,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
           agents: DEFAULT_BUILTIN_AGENTS,
           workspaces: wsRoot ? [{ id: 'ws-android', path: wsRoot, label: wsRoot.split('/').pop() || 'workspace', exists: true }] : [],
         };
-        if (rawList) writeCachedProductBootstrap(androidPayload);
+        if (rawList) writeCachedProductBootstrap(androidPayload, requestScope);
         return androidPayload;
       }
     }
@@ -297,7 +299,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
         workspaces: rawWorkspaces,
         osmatHome: (res.data.osmatHome as OsmatHomeMetadata | undefined) ?? null,
       };
-      writeCachedProductBootstrap(hubPayload);
+      writeCachedProductBootstrap(hubPayload, requestScope);
       return hubPayload;
     }
   }

@@ -36,7 +36,8 @@ export interface ProductBootstrapPayload {
   osmatHome?: OsmatHomeMetadata | null;
 }
 
-const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
+export const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
+const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
 
 export const LS_PRODUCT_KEYS = {
   settings: 'osmat.v2.settings',
@@ -601,6 +602,38 @@ export function formatAndroidTerminalExecResult(
   };
 }
 
+let activeBootstrapTenantScope = '';
+
+export function setBootstrapSwrTenantScope(scope: string | null | undefined): void {
+  activeBootstrapTenantScope = typeof scope === 'string' ? scope.trim() : '';
+}
+
+function normalizeScopeOrigin(raw: string | null | undefined): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return !trimmed || trimmed === 'null' ? '' : trimmed.replace(/\/+$/, '');
+}
+
+export function resolveBootstrapSwrScopeKey(overrides?: {
+  gatewayBaseUrl?: string;
+  origin?: string;
+  tenantScope?: string;
+}): string {
+  let gateway = overrides?.gatewayBaseUrl;
+  if (gateway === undefined && typeof window !== 'undefined') {
+    try {
+      gateway = window.localStorage.getItem(GATEWAY_BASE_STORAGE_KEY) ?? '';
+    } catch {
+      gateway = '';
+    }
+  }
+  const normalizedGateway = (gateway ?? '').trim().replace(/\/+$/, '');
+  const normalizedOrigin = normalizeScopeOrigin(
+    overrides?.origin ?? (typeof window !== 'undefined' ? window.location?.origin : ''),
+  );
+  const normalizedTenant = (overrides?.tenantScope ?? activeBootstrapTenantScope).trim();
+  return JSON.stringify([normalizedGateway, normalizedOrigin, normalizedTenant]);
+}
+
 export function readBootstrapSwrSnapshot(deps: {
   normalizeSettings: (raw: Partial<ProductSettingsState>) => ProductSettingsState;
   defaultCaps: ProductHostCapabilities;
@@ -610,8 +643,9 @@ export function readBootstrapSwrSnapshot(deps: {
   try {
     const raw = window.localStorage.getItem(BOOTSTRAP_SWR_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ProductBootstrapPayload> & { cachedAt?: number };
+    const parsed = JSON.parse(raw) as Partial<ProductBootstrapPayload> & { cachedAt?: number; scopeKey?: unknown };
     if (!parsed || !Array.isArray(parsed.sessions) || !parsed.settings) return null;
+    if (typeof parsed.scopeKey !== 'string' || parsed.scopeKey !== resolveBootstrapSwrScopeKey()) return null;
     if (typeof parsed.cachedAt === 'number' && Date.now() - parsed.cachedAt > 86_400_000) return null;
     return {
       serverVersion: typeof parsed.serverVersion === 'string' ? parsed.serverVersion : '',
@@ -640,17 +674,30 @@ let lastBootstrapSwrBody = '';
 let lastBootstrapSwrAt = 0;
 const BOOTSTRAP_SWR_REFRESH_MS = 60 * 60 * 1000;
 
+export function clearBootstrapSwrSnapshot(): void {
+  lastBootstrapSwrBody = '';
+  lastBootstrapSwrAt = 0;
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(BOOTSTRAP_SWR_KEY);
+  } catch { /* ignore storage restrictions */ }
+}
+
 export function writeBootstrapSwrSnapshot(
   payload: ProductBootstrapPayload,
   sanitizeSettings: (settings: ProductSettingsState) => ProductSettingsState,
+  expectedScopeKey?: string,
 ): void {
   if (typeof window === 'undefined') return;
   try {
+    const scopeKey = resolveBootstrapSwrScopeKey();
+    if (expectedScopeKey !== undefined && expectedScopeKey !== scopeKey) return;
     const slimSessions = payload.sessions.slice(0, 64).map((s) => ({ ...s, entries: [] }));
     const slimCheckpoints = payload.checkpoints.slice(0, 32).map((c) => ({
       ...c, beforeContent: '', afterContent: '', diffPatch: '',
     }));
     const body = JSON.stringify({
+      scopeKey,
       serverVersion: payload.serverVersion,
       connectionMode: payload.connectionMode,
       connectionLabel: payload.connectionLabel,

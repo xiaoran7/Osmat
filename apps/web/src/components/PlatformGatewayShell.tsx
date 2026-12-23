@@ -24,6 +24,7 @@ import {
   type PlatformAccountView,
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
+import { setBootstrapSwrTenantScope } from '../state/productAndroidBridge';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
@@ -641,6 +642,12 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     if (!enabled || isVerifyEmailRoute || isResetPasswordRoute) return;
     void refreshAccount();
   }, [enabled, isResetPasswordRoute, isVerifyEmailRoute, refreshAccount]);
+
+  useEffect(() => {
+    setBootstrapSwrTenantScope(
+      account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '',
+    );
+  }, [account]);
 
   const signOut = useCallback(async () => {
     await logoutPlatformAccount().catch(() => {});

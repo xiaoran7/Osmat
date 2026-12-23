@@ -23,6 +23,7 @@ import {
   WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
+import { clearBootstrapSwrSnapshot } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
@@ -141,6 +142,7 @@ export function useProductStore(): OsmatProductStore {
   const bootstrappedOnceRef = useRef<boolean>(false);
   const promptCompileSeqRef = useRef<number>(0);
   const selectSessionSeqRef = useRef<number>(0);
+  const bootstrapSeqRef = useRef<number>(0);
   const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
@@ -241,7 +243,9 @@ export function useProductStore(): OsmatProductStore {
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
+    const seq = ++bootstrapSeqRef.current;
     const boot = await fetchProductBootstrap();
+    if (seq !== bootstrapSeqRef.current) return;
     setServerVersion(boot.serverVersion);
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
@@ -360,10 +364,22 @@ export function useProductStore(): OsmatProductStore {
   }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
 
   const saveGatewayBaseUrl = useCallback(async (url: string) => {
-    setPendingApproval(null); setStoredGatewayBaseUrl(url); setGatewayBaseUrl(getStoredGatewayBaseUrl());
+    setPendingApproval(null);
+    selectSessionAbortRef.current?.abort();
+    selectSessionAbortRef.current = null;
+    selectSessionSeqRef.current += 1;
+    setStoredGatewayBaseUrl(url);
+    clearBootstrapSwrSnapshot();
+    setGatewayBaseUrl(getStoredGatewayBaseUrl());
+    setActiveSessionId('');
+    sessionsRef.current = [];
+    setSessions([]);
+    setHistory(null);
+    hydratedSessionLruRef.current = [];
+    deletedSessionIdsRef.current.clear();
     await refreshBootstrap();
     pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
-  }, [refreshBootstrap, pushToast]);
+  }, [refreshBootstrap, pushToast, setActiveSessionId]);
 
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 
