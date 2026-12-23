@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `WindowsLiveDriverCard` 与 `desktopDriverClient` 桌面协同回执状态门控：保留 HTTP 400/403/500/503、非 JSON、超时与网络错误的结构化失败回执，严格以 `ok === true` 门控窗口元素读取、后台截图与 `FloorJob` 自检的成功徽标，失败时展示 `pill-danger` 状态与 `role="alert"` 明确错误详情，并在刷新窗口时自动清理已消失窗口或驱动断连后的陈旧回执。
+
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
 - 新增 `.agents/skills/osmat-stitch-standards/SKILL.md`，沉淀 Osmat 编码减法纪律、800 行门禁、产品不变量、界面偏好与 PR 自查红线。
