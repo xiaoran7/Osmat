@@ -25,6 +25,10 @@ function getIsolatedPreviewCache(liveCache: PromptCachePort): SessionPromptCache
   return previewCache;
 }
 
+export function invalidatePreviewPromptCache(liveCache: PromptCachePort): void {
+  isolatedPreviewCaches.get(liveCache)?.invalidateAll();
+}
+
 export function resolvePreviewPrompt(params: {
   liveCache: PromptCachePort;
   sessionId?: string;
