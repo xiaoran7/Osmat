@@ -581,7 +581,14 @@ export function SettingsSystemPanel({
                 } catch { /* fallback to loopback arm */ }
               }
               void store.invokeShizukuAction('arm').then((res) => {
-                store.pushToast(res.ok ? (isEn ? 'Shizuku screen control enabled' : '已开启 Shizuku 供 Agent 控屏') : String(res.message ?? (isEn ? 'Start & authorize Shizuku first' : '请先启动并授权 Shizuku 服务')));
+                const isArmed = Boolean(
+                  res.ok && res.armed !== false && (res.shizuku as { armed?: boolean } | undefined)?.armed !== false,
+                );
+                store.pushToast(
+                  isArmed
+                    ? (isEn ? 'Shizuku screen control enabled' : '已开启 Shizuku 供 Agent 控屏')
+                    : String(res.message ?? res.error ?? (isEn ? 'Start & authorize Shizuku first' : '请先启动并授权 Shizuku 服务')),
+                );
                 void store.refreshAndroidStatus();
               });
             }}

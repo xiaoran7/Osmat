@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Shizuku 控屏武装就绪门控与剪贴板 IPC 故障熔断：`ShizukuBinderManager.setClipboardText` 遇 `DeadObjectException`/`RemoteException` 立即触发 `disarmOnPrivilegeLoss(..., unbind = true)` 且不重试；新增 `ShizukuBinderManager.armWithSignature` 在武装前校验 `binderAlive`、`permissionGranted` 与锁屏状态，`POST /v1/android/shizuku/arm` 未就绪返回 HTTP `409` 且与 `shizuku.armed` 一致，`OsmatAndroidBridge.requestBiometricApproval` 与 Web 端权限面板同步对齐真实武装状态。
+
 ### 2026-12-23 · 路由宿主面严格门控与统一工具面过滤
 
 - 修复 `resolveExecutionPlane`（`packages/harness/src/adaptive-router.ts`）在 `hybrid-auto` 下未校验 `profile.targetSurface === 'android'` 导致桌面与 ACP 含常见 UI/媒体词（如"购物车""暂停""播放""deeplink"）的提示误路由至 `phone-direct-api` 的问题；保留显式 `diy.defaultExecutionPlane === 'phone-direct-api'` 与 Android 端路由行为。
