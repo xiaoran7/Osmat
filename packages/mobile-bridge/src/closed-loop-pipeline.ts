@@ -173,7 +173,7 @@ export function replaySkillWithBoundedRepair(
   let abortReason: CrossResolutionReplayReport['abortReason'];
 
   const recordStep = (
-    step: InducedMobileSkill['steps'][number],
+    step: Pick<InducedMobileSkill['steps'][number], 'index' | 'op' | 'target'>,
     status: ReplayStepExecution['status'],
     detail: string,
     extra?: Partial<Pick<ReplayStepExecution, 'scaledX' | 'scaledY' | 'repairAttempted' | 'repairedAnchor'>>,
@@ -181,14 +181,32 @@ export function replaySkillWithBoundedRepair(
     steps.push({ stepIndex: step.index, op: step.op, target: step.target, status, repairAttempted: false, ...(extra ?? {}), detail });
   };
 
+  if (actualForegroundPackage !== undefined && actualForegroundPackage !== skill.targetPackage) {
+    const firstStep = skill.steps[0];
+    const guardStep: Pick<InducedMobileSkill['steps'][number], 'index' | 'op' | 'target'> =
+      firstStep?.op === 'assert_app_state'
+        ? firstStep
+        : { index: 0, op: 'assert_app_state', target: skill.targetPackage };
+    recordStep(
+      guardStep,
+      'aborted_fail_closed',
+      `Foreground package mismatch (${actualForegroundPackage} !== ${skill.targetPackage}); aborted fail-closed.`,
+    );
+    return {
+      ok: false,
+      sourceResolution,
+      targetResolution,
+      repairBudgetMax: 1,
+      repairsUsed,
+      cashierHandoffTriggered,
+      failClosedAborted: true,
+      abortReason: 'PACKAGE_MISMATCH_FAIL_CLOSED',
+      steps,
+    };
+  }
+
   for (const step of skill.steps) {
     if (step.op === 'assert_app_state') {
-      if (actualForegroundPackage !== undefined && actualForegroundPackage !== skill.targetPackage) {
-        recordStep(step, 'aborted_fail_closed', `Foreground package mismatch (${actualForegroundPackage} !== ${skill.targetPackage}); aborted fail-closed.`);
-        failClosedAborted = true;
-        abortReason = 'PACKAGE_MISMATCH_FAIL_CLOSED';
-        break;
-      }
       recordStep(step, 'executed_fast_path', `Verified foreground package ${skill.targetPackage} (${sourceResolution} -> ${targetResolution}).`);
       continue;
     }
