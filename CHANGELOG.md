@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Android `OsmatAssistSession` 密码捕获期脱敏（`apps/android-edge`）：在 `walkViewNode` 中联合 `isPasswordInputType` 与新增的 `isHtmlPasswordInput`（大小写与空白无关地识别 WebView `<input type="password">`），命中密码节点时跳过收集 `text`/`contentDescription`，并在 `onHandleAssist` 经 `buildSnapshot` 落盘 `HeraldAssistService.latestSnapshot` 时对 `passwordDetected` 页面清空 `visibleTexts`（保留 `hasPasswordNode` 与包名/页面元信息，维持 `CashierHardFence` `CASHIER_HARD_FENCE_BLOCKED` 阻断）。
 - 修复 `ProductStore.branchSession` 在省略或空白 `entryId` 时忽略 `source.activeLeafId`、复制全部兄弟分支条目并将 `branchedFromEntryId`/`activeLeafId` 错设为数组末项的问题（显式 `activeLeafId: null` 分支返回空记录且保持 `activeLeafId: null`，失效叶节点平滑回退为空分支）；同时收紧 `branchSession` 的 `resolveBranchTodos` 回退守卫（仅在 `source.activeLeafId !== null` 且分叉目标等价于当前有效叶节点时才透传 `source.todos`，避免空根分支、历史节点或失效叶节点分叉泄漏主干待办），并为 `ProductStore.getSessionPage` 与 `GET /v1/sessions/:id?branch=active&limit=...` 补齐 `activeBranchOnly` 过滤（含冷 SQLite 会话按父指针解析活跃分支与准确 `totalEntries`），消除分页响应中的兄弟分支泄漏。
 - 加固 `NodeWorkspaceOperations`（`apps/server/src/workspace-ops.ts`）：抽离共享 `isBinaryBuffer`（检查前 8192 字节 NUL 字节）统一覆盖 `readFile({ forCheckpoint: true })`、常规 `readFile`、`editFile` 与 `deleteFile`，二进制检查点改为返回 `truncated: true` 哨兵以保留 `read-before-write-lock` 存在性语义并避免 U+FFFD 损坏；`editFile` 补齐 `stat` 常规文件与 16 MiB 上限校验；修复 `startAnchor`..`endAnchor` 传入空 `newText` 时多插入空行的问题；`execShell` 在 `finish` 所有退出/超时/中止/异常路径无条件失效 `filePathsCache`，确保紧随其后的 `listFilePaths()` 立即反映文件变更。
 
