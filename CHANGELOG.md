@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 私密记忆召回排除与 Android SSE 脱敏：`packages/harness` 的 `recallSession` 与 Android `OnDeviceContextTools` 的 `recall` 均跳过 `memory_manage`（含 `extra__memory_manage` 与 `memory_manage__*` 变体）工具历史；Android `OnDeviceAgentRunner` 在 `tool_start`、`tool_end`（`output` 与 `outputPreview`）及会话持久化 `pendingPersist` 中统一输出与桌面端一致的 `RedactedMemoryEnvelope`（`redacted` / `name` / `summary` / `view`），同时保持当前回合内模型上下文 `cleanedForModel` 完整可读。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
