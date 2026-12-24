@@ -34,6 +34,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
+import { InsightsActivityHeatmap, InsightsTrendChart } from './AgentHubInsightsCharts';
 import { SegmentedControl } from './Primitives';
 
 export interface InsightsOutputSpeedSummary {
@@ -529,57 +530,19 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             </div>
 
             {/* Trend Series Mini Bar Chart */}
-            {usageDigest.series.length > 0 ? (
-              <div className="stat-tile" style={{ gap: 8 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600 }}>{m.ahInsightsTrendTitle}</span>
-                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 3, height: 64, paddingTop: 4 }} aria-label={m.ahInsightsTrendAria}>
-                  {usageDigest.series.slice(-28).map((pt, idx) => {
-                    const val = metricValue(pt);
-                    const hPct = Math.max(6, Math.round((val / seriesMaxVal) * 100));
-                    const d = pt.t ? new Date(pt.t) : null;
-                    const tip = `${d ? `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:00` : `#${idx + 1}`}: ${formatCompactTokens(pt.tokens)} tok · ${formatUsd(pt.cost)}`;
-                    return (
-                      <div
-                        key={`${pt.t}-${idx}`}
-                        title={tip}
-                        style={{
-                          flex: '1 1 0',
-                          height: `${hPct}%`,
-                          minWidth: 4,
-                          borderRadius: '4px 4px 1px 1px',
-                          background: pt.errors > 0 ? 'var(--remote-amber)' : 'var(--cds-clay)',
-                          opacity: pt.tokens > 0 ? 0.86 : 0.18,
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
+            <InsightsTrendChart
+              series={usageDigest.series}
+              metric={metric}
+              seriesMaxVal={seriesMaxVal}
+              resetKey={`${period}:${metric}:${scopeRunnerId}`}
+            />
 
             {/* Activity Heatmap */}
-            {usageDigest.heat.length > 0 ? (
-              <div className="stat-tile" style={{ gap: 8 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600 }}>{m.ahInsightsHeatmapTitle(usageDigest.heat.length)}</span>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(12px, 1fr))', gap: 3 }}>
-                  {usageDigest.heat.slice(-90).map((day) => {
-                    const ratio = day.tokens / heatMaxTokens;
-                    const alpha = day.tokens <= 0 ? 0.08 : ratio > 0.65 ? 0.92 : ratio > 0.3 ? 0.62 : 0.34;
-                    return (
-                      <div
-                        key={day.date}
-                        title={m.ahInsightsHeatmapTip(day.date, day.calls, formatCompactTokens(day.tokens), formatUsd(day.cost))}
-                        style={{
-                          aspectRatio: '1 / 1',
-                          borderRadius: 3,
-                          background: `color-mix(in srgb, var(--cds-clay) ${Math.round(alpha * 100)}%, var(--remote-line))`,
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
+            <InsightsActivityHeatmap
+              heat={usageDigest.heat}
+              heatMaxTokens={heatMaxTokens}
+              resetKey={`${period}:${scopeRunnerId}`}
+            />
 
             {/* Breakdown Ranking */}
             <div className="stat-tile" style={{ gap: 8 }}>

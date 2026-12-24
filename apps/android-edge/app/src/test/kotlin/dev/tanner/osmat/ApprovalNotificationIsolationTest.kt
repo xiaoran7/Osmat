@@ -1,5 +1,6 @@
 package dev.tanner.osmat
 
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.keepalive.AndroidRunRegistry
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
@@ -8,13 +9,20 @@ import dev.tanner.osmat.keepalive.RemoteWork
 import dev.tanner.osmat.keepalive.RemoteWorkMonitor
 import dev.tanner.osmat.keepalive.WorkApproval
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Test
+import java.nio.file.Files
+import javax.crypto.KeyGenerator
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -296,5 +304,205 @@ class ApprovalNotificationIsolationTest {
         monitor.applyPollUpdates(requested, listOf(newerApproval))
         assertEquals("waiting", current?.state)
         assertEquals("ap-2", current?.approval?.id)
+    }
+
+    @Test
+    fun `WorkApproval remote extracts first single-turn approval on blank turn and rejects multi-item blank turn_id`() {
+        val singleTurnHello = Json.parseToJsonElement(
+            """{"pending_approvals":[
+                {"hub_session_id":"hub-b","turn_id":"t-same","host_generation":"g1","approval_id":"ap-1","tool_name":"bash"},
+                {"hub_session_id":"hub-b","turn_id":"t-same","host_generation":"g1","approval_id":"ap-2","tool_name":"edit_file"}
+            ]}""",
+        ) as JsonObject
+        val extracted = WorkApproval.remote(singleTurnHello, "hub-b", "", "g1")
+        assertEquals("ap-1", extracted?.id)
+        assertEquals("t-same", extracted?.turnId)
+
+        // Explicit turn selects first matching candidate while respecting generation & session
+        assertEquals("ap-1", WorkApproval.remote(singleTurnHello, "hub-b", "t-same", "g1")?.id)
+        assertNull(WorkApproval.remote(singleTurnHello, "hub-b", "t-other", "g1"))
+        assertNull(WorkApproval.remote(singleTurnHello, "hub-b", "t-same", "g2"))
+
+        // Multiple items with any blank turn_id remain ambiguous and must return null
+        val mixedBlankHello = Json.parseToJsonElement(
+            """{"pending_approvals":[
+                {"hub_session_id":"hub-b","turn_id":"t-same","host_generation":"g1","approval_id":"ap-1"},
+                {"hub_session_id":"hub-b","turn_id":"","host_generation":"g1","approval_id":"ap-2"}
+            ]}""",
+        ) as JsonObject
+        assertNull(WorkApproval.remote(mixedBlankHello, "hub-b", "", "g1"))
+
+        val allBlankHello = Json.parseToJsonElement(
+            """{"pending_approvals":[
+                {"hub_session_id":"hub-b","turn_id":"","host_generation":"g1","approval_id":"ap-1"},
+                {"hub_session_id":"hub-b","turn_id":"","host_generation":"g1","approval_id":"ap-2"}
+            ]}""",
+        ) as JsonObject
+        assertNull(WorkApproval.remote(allBlankHello, "hub-b", "", "g1"))
+    }
+
+    @Test
+    fun `RemoteWorkMonitor cancelQuestionFromPush matches exact questionId and ignores out-of-order same-turn cancels`() {
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, {})
+        val questionWork = RemoteWork("pc-1", "hub-q", "turn-q", 1_000L, state = "waiting_input", start = true, questionId = "q-A")
+        val approvalWork = RemoteWork("pc-1", "hub-a", "turn-a", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-1"))
+        val mixedWork = RemoteWork("pc-2", "hub-m", "turn-m", 1_000L, state = "waiting_input", start = true, approval = WorkApproval("ap-2"), questionId = "q-m")
+        monitor.update(questionWork)
+        monitor.update(approvalWork)
+        monitor.update(mixedWork)
+
+        // Blank sessionKey, wrong runner, and wrong turn must be ignored
+        monitor.cancelQuestionFromPush("q-A", null, "turn-q")
+        monitor.cancelQuestionFromPush("q-A", "   ", "turn-q")
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-2::hub-q", "turn-q")
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q", "turn-other")
+        assertEquals("waiting_input", monitor.visibleWork().first { it.key == questionWork.key }.state)
+
+        // Active approval entries (waiting or waiting_input with approval != null) must never be cleared
+        monitor.cancelQuestionFromPush("ap-1", "ah:pc-1::hub-a", "turn-a")
+        monitor.cancelQuestionFromPush("q-m", "ah:pc-2::hub-m", "turn-m")
+        assertEquals("waiting", monitor.visibleWork().first { it.key == approvalWork.key }.state)
+        assertEquals("ap-1", monitor.visibleWork().first { it.key == approvalWork.key }.approval?.id)
+        assertEquals("waiting_input", monitor.visibleWork().first { it.key == mixedWork.key }.state)
+        assertEquals("ap-2", monitor.visibleWork().first { it.key == mixedWork.key }.approval?.id)
+
+        // Same-turn sequential questions A -> B: late cancel for A after B arrives must NOT clear B
+        monitor.update(questionWork.copy(start = false, state = "waiting_input", questionId = "q-B"))
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q", "turn-q")
+        monitor.cancelQuestionFromPush("q-A", "ah::hub-q", "")
+        val afterStaleCancel = monitor.visibleWork().first { it.key == questionWork.key }
+        assertEquals("waiting_input", afterStaleCancel.state)
+        assertEquals("q-B", afterStaleCancel.questionId)
+
+        // Exact sessionKey + matching questionId transitions waiting_input -> running and clears questionId
+        monitor.cancelQuestionFromPush("q-B", "ah:pc-1::hub-q", "turn-q")
+        val afterExactCancel = monitor.visibleWork().first { it.key == questionWork.key }
+        assertEquals("running", afterExactCancel.state)
+        assertEquals("", afterExactCancel.questionId)
+
+        // Runnerless ah::hub suffix match clears waiting_input only when questionId matches
+        monitor.update(questionWork.copy(start = false, state = "waiting_input", questionId = "q-C"))
+        monitor.cancelQuestionFromPush("q-C", "ah::hub-q", "")
+        assertEquals("running", monitor.visibleWork().first { it.key == questionWork.key }.state)
+        assertEquals("ap-1", current?.approval?.id)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `RemoteWorkMonitor cancelQuestionFromPush refreshes authoritative state instead of blindly clearing when questionId is missing`() = runTest {
+        val tempDir = Files.createTempDirectory("osmat-question-refresh").toFile()
+        try {
+            val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val gateway = AgentHubGatewayClient(SecureConfigStore(key, storageDir = tempDir))
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = RemoteWorkMonitor.defaultScope(dispatcher) {}
+            var pollCount = 0
+            var nextSnapshot = """{"runners":[{"runner_id":"pc-1","hello":{"host_generation":"g1","pending_questions":[
+                {"hub_session_id":"hub-q","turn_id":"turn-q","host_generation":"g1","question_id":"q-B"}]}}],
+                "sessions":[{"runner_id":"pc-1","binding":{"hub_session_id":"hub-q","current_turn_id":"turn-q",
+                "host_generation":"g1","execution_state":"awaiting_input"}}]}"""
+
+            val monitor = RemoteWorkMonitor(
+                onChange = {},
+                onFinish = {},
+                scope = scope,
+                ioDispatcher = dispatcher,
+                pollGateway = { _, requested ->
+                    pollCount++
+                    200 to RemoteWorkMonitor.reconcile(requested, nextSnapshot)
+                },
+            )
+            monitor.bind(gateway)
+            val workWithoutId = RemoteWork("pc-1", "hub-q", "turn-q", 1_000L, state = "waiting_input", start = true)
+            monitor.update(workWithoutId)
+
+            // Missing questionId + blank turnId must NOT flip to running immediately; it schedules an authoritative poll
+            monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q", "")
+            assertEquals("waiting_input", monitor.visibleWork().first { it.key == workWithoutId.key }.state)
+            assertEquals(0, pollCount)
+
+            // Authoritative poll confirms newer question q-B is still awaiting_input -> stays waiting_input with q-B
+            runCurrent()
+            assertEquals(1, pollCount)
+            val refreshed = monitor.visibleWork().first { it.key == workWithoutId.key }
+            assertEquals("waiting_input", refreshed.state)
+            assertEquals("q-B", refreshed.questionId)
+
+            // Now a second missing-ID entry where authoritative poll confirms session resumed running
+            monitor.update(workWithoutId.copy(start = false, state = "waiting_input", questionId = ""))
+            nextSnapshot = """{"runners":[{"runner_id":"pc-1","hello":{"host_generation":"g1","pending_questions":[]}}],
+                "sessions":[{"runner_id":"pc-1","binding":{"hub_session_id":"hub-q","current_turn_id":"turn-q",
+                "host_generation":"g1","execution_state":"running"}}]}"""
+            monitor.cancelQuestionFromPush("q-B", "ah:pc-1::hub-q", "turn-q")
+            assertEquals("waiting_input", monitor.visibleWork().first { it.key == workWithoutId.key }.state)
+            runCurrent()
+            assertEquals(2, pollCount)
+            assertEquals("running", monitor.visibleWork().first { it.key == workWithoutId.key }.state)
+            assertEquals("", monitor.visibleWork().first { it.key == workWithoutId.key }.questionId)
+
+            // Multiple concurrent pending_questions in reconcile leaves questionId blank so cancel triggers refresh
+            val multiQuestionHello = Json.parseToJsonElement(
+                """{"pending_questions":[
+                    {"hub_session_id":"hub-q","turn_id":"turn-q","host_generation":"g1","question_id":"q-1"},
+                    {"hub_session_id":"hub-q","turn_id":"turn-q","host_generation":"g1","question_id":"q-2"}
+                ]}""",
+            ) as JsonObject
+            assertEquals("", RemoteWorkMonitor.remoteQuestionId(multiQuestionHello, "hub-q", "turn-q", "g1"))
+            monitor.bind(null)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `RemoteWorkMonitor applyPollUpdates preserves newer questionId and cancelled question state against stale in-flight polls`() {
+        val monitor = RemoteWorkMonitor({}, {})
+
+        // Case 1: In-flight poll starts on waiting_input/q-A, Web updates to waiting_input/q-B, stale poll returns q-A
+        val workA = RemoteWork("pc-1", "hub-q1", "turn-q", 1_000L, state = "waiting_input", start = true, questionId = "q-A")
+        monitor.update(workA)
+        val requestedA = mapOf(workA.key to workA)
+        monitor.update(workA.copy(start = false, state = "waiting_input", questionId = "q-B"))
+
+        // Stale poll returning q-A must not overwrite q-B
+        monitor.applyPollUpdates(requestedA, listOf(workA.copy(start = false, activityAtMs = 2_000L)))
+        val afterStalePoll = monitor.visibleWork().first { it.key == workA.key }
+        assertEquals("waiting_input", afterStalePoll.state)
+        assertEquals("q-B", afterStalePoll.questionId)
+
+        // Stale poll returning running/"" must also not clear newer q-B
+        monitor.applyPollUpdates(requestedA, listOf(workA.copy(start = false, state = "running", questionId = "", activityAtMs = 2_100L)))
+        val afterStaleRunning = monitor.visibleWork().first { it.key == workA.key }
+        assertEquals("waiting_input", afterStaleRunning.state)
+        assertEquals("q-B", afterStaleRunning.questionId)
+
+        // Subsequent late cancel for q-A still must not flip q-B to running
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q1", "turn-q")
+        val afterLateCancel = monitor.visibleWork().first { it.key == workA.key }
+        assertEquals("waiting_input", afterLateCancel.state)
+        assertEquals("q-B", afterLateCancel.questionId)
+
+        // Case 2: In-flight poll starts on waiting_input/q-A, push cancels q-A -> running/"", stale poll returns q-A
+        val workCancelled = RemoteWork("pc-1", "hub-q2", "turn-q2", 1_000L, state = "waiting_input", start = true, questionId = "q-A")
+        monitor.update(workCancelled)
+        val requestedCancelled = mapOf(workCancelled.key to workCancelled)
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q2", "turn-q2")
+        assertEquals("running", monitor.visibleWork().first { it.key == workCancelled.key }.state)
+
+        // Stale poll returning cancelled q-A must not revert running back to waiting_input/q-A
+        monitor.applyPollUpdates(requestedCancelled, listOf(workCancelled.copy(start = false, activityAtMs = 2_000L)))
+        val afterStaleCancelledPoll = monitor.visibleWork().first { it.key == workCancelled.key }
+        assertEquals("running", afterStaleCancelledPoll.state)
+        assertEquals("", afterStaleCancelledPoll.questionId)
+
+        // A genuinely newer question q-C discovered by poll after q-A was cancelled is still applied
+        monitor.applyPollUpdates(
+            requestedCancelled,
+            listOf(workCancelled.copy(start = false, state = "waiting_input", questionId = "q-C", activityAtMs = 2_200L)),
+        )
+        val afterNewQuestionPoll = monitor.visibleWork().first { it.key == workCancelled.key }
+        assertEquals("waiting_input", afterNewQuestionPoll.state)
+        assertEquals("q-C", afterNewQuestionPoll.questionId)
     }
 }

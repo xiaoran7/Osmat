@@ -15,6 +15,7 @@ import type {
   MagpieUsageRequestRow,
   MagpieUsageSummaryResponse,
 } from '@osmat/protocol';
+import { InsightsActivityHeatmap, InsightsTrendChart } from '../src/components/AgentHubInsightsCharts';
 import { AgentHubInsightsPanel, resolveInsightsOutputSpeed } from '../src/components/AgentHubInsightsPanel';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
 import { AgentHubRunnerSidecarCard } from '../src/components/AgentHubRunnerSidecarCard';
@@ -369,6 +370,39 @@ describe('Secondary panels English render guard (locale="en")', () => {
     assertNoUnexpectedCjk(`${speedEn.label} ${speedEn.sub}`, 'resolveInsightsOutputSpeed(en)');
     const speedZh = resolveInsightsOutputSpeed(digest, 'zh');
     expect(speedZh.label).toMatch(CJK_RE);
+
+    const trendEn = renderInLocale(
+      'en',
+      createElement(InsightsTrendChart, {
+        series: [
+          {
+            t: Date.UTC(2026, 11, 24, 10, 0, 0),
+            calls: 4,
+            input: 800,
+            output: 400,
+            cache_read: 100,
+            cache_write: 0,
+            tokens: 1200,
+            cost: 0.12,
+            errors: 1,
+            floor_out: 400,
+            floor_ms: 1000,
+          },
+        ],
+        metric: 'cost',
+        seriesMaxVal: 1,
+      }),
+    );
+    assertNoUnexpectedCjk(trendEn, 'InsightsTrendChart(en)');
+
+    const heatEn = renderInLocale(
+      'en',
+      createElement(InsightsActivityHeatmap, {
+        heat: [{ date: '2026-12-24', calls: 4, tokens: 1200, cost: 0.12, errors: 1 }],
+        heatMaxTokens: 1200,
+      }),
+    );
+    assertNoUnexpectedCjk(heatEn, 'InsightsActivityHeatmap(en)');
   });
 
   it('renders Magpie plugin sheet, telemetry sheet, stage tabs, and MCP helper cleanly in English', () => {

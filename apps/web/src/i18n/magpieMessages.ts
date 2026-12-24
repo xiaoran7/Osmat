@@ -136,6 +136,7 @@ export const MAGPIE_MESSAGES_ZH = {
   mpListToolsBtn: '列出工具',
   mpDisableBtn: '关闭',
   mpEnableBtn: '启用',
+  mpMcpTestOutputAria: 'MCP 测试输出',
   mpTelemetrySheetTitle: 'Magpie 云端遥测',
 } as const;
 
@@ -271,5 +272,6 @@ export const MAGPIE_MESSAGES_EN = {
   mpListToolsBtn: 'List Tools',
   mpDisableBtn: 'Disable',
   mpEnableBtn: 'Enable',
+  mpMcpTestOutputAria: 'MCP test output',
   mpTelemetrySheetTitle: 'Magpie Cloud Telemetry',
 } as const;

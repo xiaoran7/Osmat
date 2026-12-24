@@ -16,6 +16,7 @@ import {
   IconFileText,
   IconSend,
 } from './Icons';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 export function ContextWorkspaceFilesPanel({
   store,
@@ -194,7 +195,7 @@ export function ContextWorkspaceFilesPanel({
           </div>
           {preview ? (
             <>
-              <pre className="ctx-file-preview">{preview.content}</pre>
+              <ScrollableCodeRegion className="ctx-file-preview" aria-label={t.wsPreviewAria(preview.path)}>{preview.content}</ScrollableCodeRegion>
               {preview.truncated ? <span className="ctx-muted-meta">{t.wsPreviewTruncated}</span> : null}
             </>
           ) : (

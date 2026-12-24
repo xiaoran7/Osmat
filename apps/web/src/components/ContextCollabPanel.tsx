@@ -25,6 +25,7 @@ import {
   IconShieldKey,
   IconTopology,
 } from './Icons';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 async function collabFetchJson<T>(
   path: string,
@@ -518,7 +519,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                     {diffState === 'loading' ? (
                       <span className="ctx-muted-meta">{t.collabDiffLoading}</span>
                     ) : diffState && diffState.patch ? (
-                      <pre className="ctx-diff-pre">{diffState.patch.slice(0, 12_000)}</pre>
+                      <ScrollableCodeRegion className="ctx-diff-pre" aria-label={t.collabDiffPreviewAria}>{diffState.patch.slice(0, 12_000)}</ScrollableCodeRegion>
                     ) : (
                       <span className="ctx-muted-meta">{t.collabDiffEmpty}</span>
                     )}
