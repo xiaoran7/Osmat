@@ -144,8 +144,8 @@ object OsmatWorkOverlayManager {
         return PolledApprovalResult.NOTIFIED
     }
 
-    private fun isScreenInteractiveNow(): Boolean {
-        val ctx = appContext ?: return true
+    internal fun isScreenInteractiveNow(): Boolean {
+        val ctx = appContext ?: activity.get()?.applicationContext ?: return true
         val pm = ctx.getSystemService(PowerManager::class.java) ?: return true
         return runCatching { pm.isInteractive }.getOrDefault(true)
     }
@@ -162,6 +162,20 @@ object OsmatWorkOverlayManager {
         return OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx)
     }
 
+    internal fun onScreenInteractiveChanged(
+        interactive: Boolean,
+        hasOverlay: () -> Boolean = ::hasSessionWindow,
+        closeOverlay: () -> Unit = ::closeSessionWindow,
+        pauseStoppedWebView: () -> Unit = { activity.get()?.pauseWebViewIfStopped() },
+        notifyRemote: (Boolean) -> Unit = remote::onScreenInteractiveChanged,
+    ) {
+        if (!interactive && hasOverlay()) {
+            closeOverlay()
+            pauseStoppedWebView()
+        }
+        notifyRemote(interactive)
+    }
+
     private fun registerScreenStateReceiver(context: Context) {
         if (screenStateReceiver != null) return
         val receiver = object : BroadcastReceiver() {
@@ -171,7 +185,7 @@ object OsmatWorkOverlayManager {
                     Intent.ACTION_SCREEN_OFF -> false
                     else -> return
                 }
-                mainHandler?.post { remote.onScreenInteractiveChanged(interactive) }
+                mainHandler?.post { onScreenInteractiveChanged(interactive) }
             }
         }
         val filter = IntentFilter().apply {
@@ -207,12 +221,14 @@ object OsmatWorkOverlayManager {
         overlayPermissionGranted: Boolean,
         keyguardLocked: Boolean,
         fileChooserHidden: Boolean = false,
+        screenInteractive: Boolean = true,
     ): Boolean = !fileChooserHidden &&
         !hasExistingWindow &&
         floatingSessionKey.isNotBlank() &&
         enabled &&
         overlayPermissionGranted &&
-        !keyguardLocked
+        !keyguardLocked &&
+        screenInteractive
 
     internal fun resolveInitialDockEdge(dock: OsmatWorkOverlayView.Dock = lastDockEdge): OsmatWorkOverlayView.Dock =
         if (dock == OsmatWorkOverlayView.Dock.LEFT) {
@@ -231,6 +247,7 @@ object OsmatWorkOverlayManager {
                 overlayPermissionGranted = isOverlayPermissionGranted(owner),
                 keyguardLocked = keyguardLocked,
                 fileChooserHidden = fileChooserHidden,
+                screenInteractive = isScreenInteractiveNow(),
             )
         ) return
         val browser = owner.floatingBrowser() ?: return

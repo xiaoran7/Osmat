@@ -20,8 +20,8 @@ pub use config::{
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
-    probe_local_osmat_hub_sessions, DiscoveredProviderSummary, LocalOsmatHubSessionsProbe,
-    RunnerDiscoveryReport,
+    probe_local_osmat_hub_sessions, probe_local_osmat_hub_sessions_for_home,
+    DiscoveredProviderSummary, LocalOsmatHubSessionsProbe, RunnerDiscoveryReport,
 };
 pub use osmat_win_driver::{
     build_doctor_report, collect_system_snapshot, DesktopHostDoctorReport, DeviceSystemSnapshot,
@@ -66,7 +66,7 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
     let port = configured_runner_port();
     let meta = inspect_runner_meta(&osmat_runner, &legacy_dir);
     let live = probe_local_runner_live(port, &osmat_runner, &legacy_dir);
-    let osmat_hub_sessions = probe_local_osmat_hub_sessions(4390, 1500);
+    let osmat_hub_sessions = probe_local_osmat_hub_sessions_for_home(&osmat_home, 1500);
     let discovery = discover_local_agent_providers(&user_home, &osmat_home);
     let system = collect_system_snapshot();
     let host_doctor = build_doctor_report(None);
@@ -277,6 +277,292 @@ mod tests {
         let rc = collect_remote_control_status();
         assert!(rc.ok);
         assert!(!rc.hostname.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_local_hub_runtime_endpoint_and_validates_loopback_and_tokens() {
+        let base = env::temp_dir().join(format!("osmat-hub-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let osmat_home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&osmat_home).unwrap();
+
+        // Missing runtime files with no explicit OSMAT_DATA_DIR fall back to 127.0.0.1:4390.
+        let fallback = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &osmat_home)
+            .expect("default home should fall back to 4390");
+        assert_eq!(fallback.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4390)));
+        assert_eq!(fallback.host_header, "127.0.0.1:4390");
+        assert_eq!(fallback.token, None);
+
+        // Runtime file in osmat_home is discovered when OSMAT_DATA_DIR is not set.
+        fs::write(
+            osmat_home.join("local-hub-runtime.json"),
+            r#"{"url":"http://127.0.0.1:4411/","token":"home-tok"}"#,
+        )
+        .unwrap();
+        let from_home = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &osmat_home)
+            .expect("home runtime file should resolve");
+        assert_eq!(from_home.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
+        assert_eq!(from_home.token.as_deref(), Some("home-tok"));
+
+        // Explicit OSMAT_DATA_DIR with no runtime file must NOT fall back to osmat_home or 4390.
+        let isolated_missing =
+            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home);
+        assert_eq!(isolated_missing, None);
+
+        // OSMAT_DATA_DIR is read when present, and IPv6 loopback [::1] is allowed.
+        fs::write(
+            data_dir.join("local-hub-runtime.json"),
+            r#"{"url":"http://[::1]:4422","token":"data-tok"}"#,
+        )
+        .unwrap();
+        let from_data =
+            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home)
+                .expect("data dir runtime file should resolve");
+        assert_eq!(
+            from_data.addr,
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4422))
+        );
+        assert_eq!(from_data.host_header, "[::1]:4422");
+        assert_eq!(from_data.token.as_deref(), Some("data-tok"));
+
+        // Explicit OSMAT_LOCAL_HUB_URL pointing to a different port/origin must NOT carry file_token.
+        let cross_port = discovery::resolve_local_hub_endpoint_with(
+            Some("http://127.0.0.1:4599"),
+            None,
+            None,
+            None,
+            &osmat_home,
+        )
+        .expect("explicit loopback URL should resolve");
+        assert_eq!(cross_port.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4599)));
+        assert_eq!(cross_port.token, None);
+
+        let cross_host = discovery::resolve_local_hub_endpoint_with(
+            Some("http://localhost:4411"),
+            None,
+            None,
+            None,
+            &osmat_home,
+        )
+        .expect("explicit localhost URL should resolve");
+        assert_eq!(cross_host.host_header, "localhost:4411");
+        assert_eq!(cross_host.token, None);
+
+        // Same-origin OSMAT_LOCAL_HUB_URL reuses matching runtime file token.
+        let same_origin = discovery::resolve_local_hub_endpoint_with(
+            Some("http://127.0.0.1:4411"),
+            None,
+            None,
+            None,
+            &osmat_home,
+        )
+        .expect("same-origin URL should resolve");
+        assert_eq!(same_origin.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
+        assert_eq!(same_origin.token.as_deref(), Some("home-tok"));
+
+        // Env overrides URL/token; OSMAT_LOCAL_HUB_TOKEN beats OSMAT_API_TOKEN.
+        let from_env = discovery::resolve_local_hub_endpoint_with(
+            Some("http://localhost:4433/"),
+            Some("env-hub-tok"),
+            Some("env-api-tok"),
+            Some(&data_dir),
+            &osmat_home,
+        )
+        .expect("env URL + token should resolve");
+        assert_eq!(from_env.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4433)));
+        assert_eq!(from_env.host_header, "localhost:4433");
+        assert_eq!(from_env.token.as_deref(), Some("env-hub-tok"));
+
+        // Non-loopback URLs and CR/LF tokens are rejected safely; explicit OSMAT_DATA_DIR stays isolated.
+        fs::write(
+            data_dir.join("local-hub-runtime.json"),
+            r#"{"url":"http://192.168.1.50:4390","token":"leaked-tok"}"#,
+        )
+        .unwrap();
+        let rejected_isolated = discovery::resolve_local_hub_endpoint_with(
+            Some("http://example.com:4390"),
+            Some("bad\r\nX-Injected: 1"),
+            Some("api-tok-ok"),
+            Some(&data_dir),
+            &osmat_home,
+        );
+        assert_eq!(rejected_isolated, None);
+
+        let rejected_home = discovery::resolve_local_hub_endpoint_with(
+            Some("http://example.com:4390"),
+            Some("bad\r\nX-Injected: 1"),
+            Some("api-tok-ok"),
+            None,
+            &osmat_home,
+        )
+        .expect("home runtime file should resolve when env URL is non-loopback");
+        assert_eq!(rejected_home.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
+        assert_eq!(rejected_home.token.as_deref(), Some("api-tok-ok"));
+
+        // Malformed runtime file falls back cleanly without panicking.
+        fs::write(osmat_home.join("local-hub-runtime.json"), "{not-json").unwrap();
+        let malformed =
+            discovery::resolve_local_hub_endpoint_with(None, None, None, None, &osmat_home)
+                .expect("malformed default home file should fall back to 4390");
+        assert_eq!(malformed.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4390)));
+        assert_eq!(malformed.token, None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probes_local_hub_sessions_with_auth_chunked_non_200_and_large_payload() {
+        let base = env::temp_dir().join(format!("osmat-hub-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Authenticated chunked response discovered via local-hub-runtime.json
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            base.join("local-hub-runtime.json"),
+            format!(r#"{{"url":"http://127.0.0.1:{port}","token":"hub-secret-99"}}"#),
+        )
+        .unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                assert!(req_str.starts_with("GET /v1/osmat-runner/local-sessions HTTP/1.1\r\n"));
+                assert!(req_str.contains("X-Osmat-Token: hub-secret-99\r\n"));
+                let payload = r#"{"ok":true,"provider":"osmat","count":3,"sessions":[{"title":"中文会话"}]}"#.as_bytes();
+                let split_at = payload.len() - 12;
+                let (c1, c2) = payload.split_at(split_at);
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                    c1.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(c1);
+                resp.extend_from_slice(format!("\r\n{:x}\r\n", c2.len()).as_bytes());
+                resp.extend_from_slice(c2);
+                resp.extend_from_slice(b"\r\n0\r\n\r\n");
+                let _ = stream.write_all(&resp);
+            }
+        });
+        let ep = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &base)
+            .expect("runtime file endpoint should resolve");
+        let probe = discovery::probe_local_osmat_hub_sessions_at(&ep, 500);
+        let _ = srv.join();
+        assert!(probe.hub_reachable);
+        assert_eq!(probe.session_count, 3);
+
+        // 1b. Explicit OSMAT_LOCAL_HUB_URL on another port must NOT send runtime file token
+        let listener_other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_other = listener_other.local_addr().unwrap().port();
+        let srv_other = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_other.accept() {
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                assert!(!req_str.contains("X-Osmat-Token:"));
+                let body = r#"{"ok":true,"count":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let ep_other = discovery::resolve_local_hub_endpoint_with(
+            Some(&format!("http://127.0.0.1:{port_other}")),
+            None,
+            None,
+            None,
+            &base,
+        )
+        .expect("explicit other port should resolve");
+        assert_eq!(ep_other.token, None);
+        let probe_other = discovery::probe_local_osmat_hub_sessions_at(&ep_other, 500);
+        let _ = srv_other.join();
+        assert!(probe_other.hub_reachable);
+        assert_eq!(probe_other.session_count, 1);
+
+        // 1c. localhost URL falls back to [::1] when Hub only listens on IPv6 loopback
+        if let Ok(listener_v6) = TcpListener::bind("[::1]:0") {
+            let port_v6 = listener_v6.local_addr().unwrap().port();
+            let srv_v6 = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener_v6.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let body = r#"{"ok":true,"count":2}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let ep_v6 = discovery::resolve_local_hub_endpoint_with(
+                Some(&format!("http://localhost:{port_v6}")),
+                None,
+                None,
+                None,
+                &base,
+            )
+            .expect("localhost URL should resolve");
+            let probe_v6 = discovery::probe_local_osmat_hub_sessions_at(&ep_v6, 500);
+            let _ = srv_v6.join();
+            assert!(probe_v6.hub_reachable);
+            assert_eq!(probe_v6.session_count, 2);
+        }
+
+        // 2. Non-200 response (HTTP 401) is rejected even if JSON has ok:true
+        let listener_401 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_401 = listener_401.local_addr().unwrap().port();
+        let srv_401 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_401.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let body = r#"{"ok":true,"count":5,"error":"unauthorized"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let probe_401 = probe_local_osmat_hub_sessions(port_401, 500);
+        let _ = srv_401.join();
+        assert!(!probe_401.hub_reachable);
+        assert_eq!(probe_401.session_count, 0);
+
+        // 3. Payload larger than 64 KiB succeeds under the 1 MiB read cap
+        let listener_big = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_big = listener_big.local_addr().unwrap().port();
+        let srv_big = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_big.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let pad = "a".repeat(72 * 1024);
+                let body = format!(
+                    r#"{{"ok":true,"count":7,"sessions":[{{"id":"s1","title":"{pad}"}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let probe_big = probe_local_osmat_hub_sessions(port_big, 1000);
+        let _ = srv_big.join();
+        assert!(probe_big.hub_reachable);
+        assert_eq!(probe_big.session_count, 7);
 
         let _ = fs::remove_dir_all(&base);
     }

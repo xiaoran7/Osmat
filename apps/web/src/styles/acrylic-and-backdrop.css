@@ -739,5 +739,6 @@ input[type="range"].ht-range-input:focus-visible { outline: 2px solid var(--cds-
   color: var(--remote-secondary); font: inherit; font-size: 13px; cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
-.timeline-followup-chip:hover { border-color: var(--cds-clay); color: var(--cds-clay-ink); }
-.timeline-followup-chip:active { transform: scale(0.97); }
+.timeline-followup-chip:hover:not(:disabled) { border-color: var(--cds-clay); color: var(--cds-clay-ink); }
+.timeline-followup-chip:active:not(:disabled) { transform: scale(0.97); }
+.timeline-followup-chip:disabled { opacity: 0.5; cursor: not-allowed; }

@@ -94,6 +94,8 @@ export function buildPiSystemDelta(
   };
 }
 
+export const ESTIMATED_TOKENS_PER_IMAGE = 1024;
+
 export function estimateEntryTokens(entry: SessionTreeEntry): number {
   if (typeof entry.tokenEstimate === 'number' && entry.tokenEstimate >= 0) {
     return entry.tokenEstimate;
@@ -103,7 +105,9 @@ export function estimateEntryTokens(entry: SessionTreeEntry): number {
     (entry.thinking?.length ?? 0) +
     (entry.title?.length ?? 0) +
     (entry.toolInput ? JSON.stringify(entry.toolInput).length : 0);
-  return Math.max(12, Math.ceil(textLen / 4) + 12);
+  const imageTokens =
+    entry.kind !== 'assistant' ? (entry.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE : 0;
+  return Math.max(12, Math.ceil(textLen / 4) + 12) + imageTokens;
 }
 
 /**

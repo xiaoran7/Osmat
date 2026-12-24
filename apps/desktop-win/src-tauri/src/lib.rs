@@ -625,6 +625,18 @@ pub fn run_desktop_host() {
                         window_state::record_window_event(window);
                         handle_main_window_metric_event(window, event);
                     }
+                    WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                        new_inner_size,
+                        ..
+                    } => {
+                        window_state::record_window_scale_factor_changed(
+                            window,
+                            *scale_factor,
+                            *new_inner_size,
+                        );
+                        handle_main_window_metric_event(window, event);
+                    }
                     WindowEvent::Destroyed => {
                         reset_emitted_maximized_state();
                         window.state::<dictation::Dictation>().cancel();

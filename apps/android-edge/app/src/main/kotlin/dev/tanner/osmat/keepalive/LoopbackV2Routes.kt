@@ -11,6 +11,7 @@ import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.BiometricGuard
 import dev.tanner.osmat.security.NotificationOwnerHandoff
 import dev.tanner.osmat.security.SecureConfigStore
@@ -45,7 +46,21 @@ internal class LoopbackV2Routes(
     private val magpieClient: MagpieCloudGatewayClient? = null,
 ) {
 
-    private fun cleanupAgentHubAccountState() {
+    private fun hasAgentHubAuthOrOriginChanged(
+        previous: SecureConfigStore.AgentHubGatewayConfig,
+        next: SecureConfigStore.AgentHubGatewayConfig,
+    ): Boolean =
+        previous.baseUrl != next.baseUrl ||
+            previous.token != next.token ||
+            previous.cookie != next.cookie
+
+    private fun cleanupAgentHubAccountState(
+        previousHubConfig: SecureConfigStore.AgentHubGatewayConfig? = null,
+    ) {
+        if (previousHubConfig != null) {
+            OsmatPushManager.unregisterCachedTokenBestEffort(context, previousHubConfig)
+        }
+        OsmatPushManager.resetAgentHubSyncState()
         OsmatWorkOverlayManager.resetRemoteAccountState()
         AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
         crossDeviceBridge?.resetRelayForAccountChange()
@@ -180,14 +195,20 @@ internal class LoopbackV2Routes(
                     respond(403, """{"ok":false,"code":"HARDWARE_SIGNATURE_REQUIRED","error":"StrongBox/TEE EC P-256 biometric signatureHex over issued challenge is required."}""")
                     return true
                 }
-                val armed = shizukuManager.controller.armWithSignature(ecdsaSignatureHex = sigHex)
-                if (!armed) {
-                    respond(403, """{"ok":false,"code":"INVALID_ECDSA_SIGNATURE","error":"Cryptographic SHA256withECDSA signature verification failed or challenge expired/missing."}""")
-                } else {
-                    respond(200, buildJsonObject {
-                        put("ok", true); put("armed", true); put("armMode", shizukuManager.controller.armMode); put("shizuku", shizukuManager.refreshState().toJson())
-                    }.toString())
+                val result = shizukuManager.armWithSignature(ecdsaSignatureHex = sigHex)
+                val status = when {
+                    result.ok && result.armed -> 200
+                    result.code == "INVALID_ECDSA_SIGNATURE" -> 403
+                    else -> 409
                 }
+                respond(status, buildJsonObject {
+                    put("ok", result.ok)
+                    put("armed", result.armed)
+                    put("armMode", result.armMode)
+                    if (!result.code.isNullOrBlank()) put("code", result.code)
+                    if (!result.error.isNullOrBlank()) put("error", result.error)
+                    put("shizuku", result.snapshot.toJson())
+                }.toString())
                 return true
             }
 
@@ -446,11 +467,9 @@ internal class LoopbackV2Routes(
                         clearAuth = body["clearAgentHubAuth"].boolOrNull() == true,
                     )
                     val authOrOriginChanged = body["clearAgentHubAuth"].boolOrNull() == true ||
-                        prevHub.baseUrl != nextHub.baseUrl ||
-                        prevHub.token != nextHub.token ||
-                        prevHub.cookie != nextHub.cookie
+                        hasAgentHubAuthOrOriginChanged(prevHub, nextHub)
                     if (authOrOriginChanged) {
-                        cleanupAgentHubAccountState()
+                        cleanupAgentHubAccountState(prevHub)
                     } else {
                         crossDeviceBridge?.wakeRelay()
                     }
@@ -479,6 +498,7 @@ internal class LoopbackV2Routes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
+                val prevHub = configStore.getAgentHubConfig()
                 val res = agentHubClient.login(
                     baseUrlOverride = body["baseUrl"].strOrNull(),
                     email = body["email"].strOrNull().orEmpty(),
@@ -487,7 +507,9 @@ internal class LoopbackV2Routes(
                     cfClientSecret = body["cfClientSecret"].strOrNull(),
                 )
                 if (res.ok) {
-                    cleanupAgentHubAccountState()
+                    val nextHub = configStore.getAgentHubConfig()
+                    val prevToUnregister = if (hasAgentHubAuthOrOriginChanged(prevHub, nextHub)) prevHub else null
+                    cleanupAgentHubAccountState(prevToUnregister)
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
                 respond(res.status, res.bodyJson)
@@ -503,8 +525,9 @@ internal class LoopbackV2Routes(
             }
 
             method == "POST" && path == "/v1/agenthub/logout" -> {
+                val prevHub = configStore.getAgentHubConfig()
                 agentHubClient.logout()
-                cleanupAgentHubAccountState()
+                cleanupAgentHubAccountState(prevHub)
                 nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 respond(200, """{"ok":true,"authenticated":false}""")
                 return true

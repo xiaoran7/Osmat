@@ -11,7 +11,7 @@ import type {
   WireToolCall,
   WireToolSchema,
 } from '@osmat/protocol';
-import { projectSessionBranch } from './pi-sovereign.js';
+import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
 
 /**
  * Pure isomorphic helper routines for `runAdaptiveAgentLoop`:
@@ -59,7 +59,7 @@ export function estimateTranscriptTokens(
   for (const msg of messages) {
     chars += msg.content.length + 16;
     if (msg.role !== 'assistant') {
-      chars += (msg.images?.length ?? 0) * 4096;
+      chars += (msg.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE * 4;
       continue;
     }
     const signed = protocol === 'anthropic-messages' || protocol === 'gemini-generate-content';
@@ -617,7 +617,7 @@ export function findFirstKeptEntryId(
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
     if (isManualCompactMetaEntry(e)) continue;
-    accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : Math.max(12, Math.ceil((e.content?.length ?? 0) / 4));
+    accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : estimateEntryTokens(e);
     if (e.kind === 'assistant' && e.toolStatus !== 'failed' && (e.content || e.toolCalls?.length)) {
       if (assistantCut) hasOlderAssistant = true;
       keptAssistants++;
