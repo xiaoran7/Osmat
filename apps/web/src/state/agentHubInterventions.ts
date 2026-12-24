@@ -16,6 +16,7 @@ import {
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
+import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
 
 export interface GlobalRemoteApproval extends RemotePendingApproval {
   runnerId: string;
@@ -301,6 +302,13 @@ export function applyGlobalStreamFrameToInterventions(
       const turn = receiptBinding?.current_turn_id ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id;
       setQuestions(prev => removeQuestion(prev, frameRunner, id, q => isRemoteFrameForSession(frame, q) &&
         (!generation || generation === q.hostGeneration) && (!turn || turn === q.turnId)));
+      clearQuestionDraftsForResolved(
+        frameRunner,
+        receiptHubSid,
+        id,
+        typeof generation === 'string' ? generation : undefined,
+        typeof turn === 'string' ? turn : undefined,
+      );
     }
   }
 
@@ -332,9 +340,22 @@ export function applyGlobalStreamFrameToInterventions(
     setQuestions(prev => removeQuestion(prev, evRunnerId, id, q => (!hubSid || q.hubSessionId === hubSid) &&
       (!binding?.host_generation || binding.host_generation === q.hostGeneration) &&
       (!binding?.current_turn_id || binding.current_turn_id === q.turnId)));
+    clearQuestionDraftsForResolved(
+      evRunnerId,
+      hubSid,
+      id,
+      typeof binding?.host_generation === 'string' ? binding.host_generation : undefined,
+      typeof binding?.current_turn_id === 'string' ? binding.current_turn_id : undefined,
+    );
   } else if (kind === 'turn/completed' && hubSid) {
     const raw = native.raw as { params?: { turn?: { id?: string } } } | undefined;
     const turn = raw?.params?.turn?.id ?? native.turn_id;
+    clearQuestionDraftsForTurn(
+      evRunnerId,
+      hubSid,
+      typeof turn === 'string' ? turn : undefined,
+      typeof binding?.host_generation === 'string' ? binding.host_generation : undefined,
+    );
     setApprovals((prev) => {
       const next: Record<string, GlobalRemoteApproval> = {};
       let changed = false;

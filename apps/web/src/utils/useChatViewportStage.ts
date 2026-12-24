@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   computeAwayFromBottomState,
   DETAIL_SCROLL_SELECTOR,
+  isBrowserShrinkClamp,
   prefersReducedMotion,
   resolveBottomEpsilon,
   resolveReadingTop,
@@ -60,15 +61,20 @@ export function useOsmatChatViewportStage({
     // Layout and stream callbacks can run before the pending native scroll event.
     const top = host.scrollTop;
     const maxTop = host.scrollHeight - host.clientHeight;
-    const epsilon = resolveBottomEpsilon(getActiveCssZoom());
+    const zoom = getActiveCssZoom();
+    const epsilon = resolveBottomEpsilon(zoom);
+    const shrinkClamped = isBrowserShrinkClamp(lastTop.current, top, maxTop, epsilon);
     let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop, epsilon);
-    // A snapshot or a width change can move a row even when scrollTop stays put.
-    if (saved !== null && top === lastTop.current) {
+    // A snapshot, width change, or shrink clamp can move a row without user scroll.
+    if (saved !== null && (top === lastTop.current || shrinkClamped)) {
       const anchor = readMessageAnchor(sessionScopeKey);
       const card = anchor && host.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(String(anchor.id))}"]`);
       if (anchor && card?.offsetHeight) {
         const offset = card.getBoundingClientRect().top - host.getBoundingClientRect().top;
-        saved = Math.max(0, top + offset / getActiveCssZoom() - anchor.offset);
+        const restoredTop = Math.max(0, top + offset / zoom - anchor.offset);
+        saved = shrinkClamped && restoredTop >= maxTop - epsilon ? null : restoredTop;
+      } else if (shrinkClamped && saved > maxTop && host.querySelector('[data-message-id]')) {
+        saved = null;
       }
     }
     const target = saved === null ? maxTop : Math.min(saved, maxTop);
@@ -151,7 +157,7 @@ export function useOsmatChatViewportStage({
   }, [contentVersion, getScrollHost, historyStart, notifyStreamingFrame, ready, remember, sessionScopeKey, submission]);
 
   // Capture the visible row before mounting earlier turns, including short conversations at the live edge.
-  const keepHistoryPosition = (start: number) => {
+  const keepHistoryPosition = (start?: number) => {
     const host = getScrollHost();
     if (!host) return;
     lastTop.current = host.scrollTop;

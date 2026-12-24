@@ -13,6 +13,7 @@ import {
   renderInlineMarkdown,
 } from './MarkdownCodeAndBlocks';
 import {
+  normalizeMarkdownLineEndings,
   splitMarkdownBlocks,
   splitMarkdownBlocksWithSettleOffset,
   type MarkdownBlockSplitResult,
@@ -31,10 +32,9 @@ export function stepStreamingMarkdownCache(
   cache: { settledPrefix: string; settledBlocks: string[] },
   rawContent: string,
 ): { nextCache: { settledPrefix: string; settledBlocks: string[] }; blocks: string[] } {
-  // Always normalize CRLF and LaTeX delimiters (`\(...\)`, `\[...\]`) into the same
+  // Always normalize CR/CRLF and LaTeX delimiters (`\(...\)`, `\[...\]`) into the same
   // coordinate space before prefix slicing so offset lengths never drift during streaming.
-  const crNormalized = rawContent.indexOf('\r') === -1 ? rawContent : rawContent.replace(/\r\n/g, '\n');
-  const normalized = normalizeLatexDelimiters(crNormalized);
+  const normalized = normalizeLatexDelimiters(normalizeMarkdownLineEndings(rawContent));
 
   if (cache.settledPrefix && normalized.startsWith(cache.settledPrefix)) {
     const tailRaw = normalized.slice(cache.settledPrefix.length);

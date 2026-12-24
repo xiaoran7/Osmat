@@ -14,6 +14,7 @@ import {
   type RemoteSessionInfo,
 } from './agenthubRemoteClient';
 import type { OptimisticRemotePrompt } from '../state/agentHubFsm';
+import { resolveEffectiveBindingStateAtMs } from '../state/sessionStateFence';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 
 export type RemoteCommandDeliveryOutcome = 'executed' | 'not_delivered' | 'indeterminate' | 'failed';
@@ -215,15 +216,22 @@ export function applyAcceptedTurnStartToSessions(
   turnId: string | undefined,
   canApply: (session: RemoteSessionInfo, generation: string, startedAt: number, turnId?: string) => boolean,
 ): RemoteSessionInfo[] {
-  return sessions.map((s) =>
-    s.runnerId === runnerId && s.hubSessionId === hubSessionId && canApply(s, hostGen, startedAt, turnId)
-      ? {
-          ...s,
-          controlConnected: true,
-          ...(turnId && !s.currentTurnId ? { executionState: 'running', currentTurnId: turnId, bindingStateAtMs: Date.now() } : {}),
-        }
-      : s,
-  );
+  return sessions.map((s) => {
+    if (s.runnerId !== runnerId || s.hubSessionId !== hubSessionId || !canApply(s, hostGen, startedAt, turnId)) {
+      return s;
+    }
+    const nextTurn = Boolean(turnId && !s.currentTurnId);
+    const shouldStamp = !s.controlConnected || Boolean(turnId);
+    const nextBindingStateAtMs = shouldStamp
+      ? Math.max(resolveEffectiveBindingStateAtMs(s), Date.now())
+      : s.bindingStateAtMs;
+    return {
+      ...s,
+      controlConnected: true,
+      ...(nextTurn ? { executionState: 'running', currentTurnId: turnId } : {}),
+      ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
+    };
+  });
 }
 
 export function buildLaunchWorkspaceCommands(opts: {

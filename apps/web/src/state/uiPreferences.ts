@@ -25,7 +25,7 @@ import {
 } from './notificationsBridge';
 
 import { triggerTactileFeedback as triggerOsmatHaptic } from '../utils/interactionPhysics';
-import { LEGACY_GATEWAY_LOCALE_KEY, UI_PREFS_STORAGE_KEY, readStoredLocale, syncDocumentLanguage } from '../utils/useDocumentMetadata';
+import { LEGACY_GATEWAY_LOCALE_KEY, UI_PREFS_STORAGE_KEY, isPlainObject, readStoredLocale, syncDocumentLanguage } from '../utils/useDocumentMetadata';
 
 export {
   dispatchOsmatNotification,
@@ -315,18 +315,25 @@ export function getCachedHapticsEnabled(): boolean {
   return enabled;
 }
 
+function readFallbackUiPrefs(): OsmatUiPreferences {
+  cachedHapticsEnabled = DEFAULT_UI_PREFS.notifications.haptics;
+  setCachedHapticsEnabled(DEFAULT_UI_PREFS.notifications.haptics);
+  const fallbackLocale = readStoredLocale();
+  return fallbackLocale === DEFAULT_UI_PREFS.locale ? DEFAULT_UI_PREFS : { ...DEFAULT_UI_PREFS, locale: fallbackLocale };
+}
+
 export function readStoredUiPrefs(): OsmatUiPreferences {
   if (typeof window === 'undefined') return DEFAULT_UI_PREFS;
+  let parsedRaw: unknown = null;
   try {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) {
-      cachedHapticsEnabled = DEFAULT_UI_PREFS.notifications.haptics;
-      setCachedHapticsEnabled(DEFAULT_UI_PREFS.notifications.haptics);
-      const fallbackLocale = readStoredLocale();
-      return fallbackLocale === DEFAULT_UI_PREFS.locale ? DEFAULT_UI_PREFS : { ...DEFAULT_UI_PREFS, locale: fallbackLocale };
-    }
-    const parsed = JSON.parse(raw) as Partial<OsmatUiPreferences>;
-    const rawBg: Partial<OsmatBackgroundPrefs> = parsed.background ?? {};
+    parsedRaw = raw ? JSON.parse(raw) : null;
+  } catch {
+    return readFallbackUiPrefs();
+  }
+  if (!isPlainObject(parsedRaw)) return readFallbackUiPrefs();
+  const parsed = parsedRaw as Partial<OsmatUiPreferences>;
+  const rawBg: Partial<OsmatBackgroundPrefs> = isPlainObject(parsed.background) ? parsed.background : {};
     const schemaVer = typeof rawBg.glassSchemaVer === 'number' ? rawBg.glassSchemaVer : 0;
     const cleanMediaUrl =
       typeof rawBg.mediaExternalUrl === 'string' && isValidExternalMediaUrl(rawBg.mediaExternalUrl)
@@ -349,7 +356,7 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       schemaVer < 6 && surfaceStyle !== 'solid' && (typeof rawBg.acrylicBlurPx !== 'number' || rawBg.acrylicBlurPx < 18)
         ? (surfaceStyle === 'liquid' ? 20 : DEFAULT_UI_PREFS.background.acrylicBlurPx)
         : (typeof rawBg.acrylicBlurPx === 'number' ? rawBg.acrylicBlurPx : DEFAULT_UI_PREFS.background.acrylicBlurPx);
-    const rawNotif: Partial<OsmatNotificationPrefs> = parsed.notifications ?? {};
+    const rawNotif: Partial<OsmatNotificationPrefs> = isPlainObject(parsed.notifications) ? parsed.notifications : {};
     const prevNotifVer = typeof rawNotif.notifSchemaVer === 'number' ? rawNotif.notifSchemaVer : 0;
     const mergedNotif: OsmatNotificationPrefs = {
       ...DEFAULT_UI_PREFS.notifications,
@@ -368,10 +375,10 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
     const migratedAccent: AccentPresetId =
       prevPaletteVer < CURRENT_PALETTE_VER && (!parsed.accent || parsed.accent === 'forest')
         ? 'osmanthus'
-        : parsed.accent && parsed.accent in ACCENT_PALETTES
-          ? parsed.accent
+        : typeof parsed.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, parsed.accent)
+          ? (parsed.accent as AccentPresetId)
           : 'osmanthus';
-    const rawChat: Partial<OsmatChatUiPrefs> = parsed.chat ?? {};
+    const rawChat: Partial<OsmatChatUiPrefs> = isPlainObject(parsed.chat) ? parsed.chat : {};
     const wrapCode: unknown = rawChat.wrapCode;
     const prevChatVer = typeof rawChat.chatSchemaVer === 'number' ? rawChat.chatSchemaVer : 0;
     const chat: OsmatChatUiPrefs = {
@@ -403,11 +410,8 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       },
       notifications,
       chat,
-      crossDevice: { ...DEFAULT_UI_PREFS.crossDevice!, ...(parsed.crossDevice ?? {}) },
+      crossDevice: { ...DEFAULT_UI_PREFS.crossDevice!, ...(isPlainObject(parsed.crossDevice) ? parsed.crossDevice : {}) },
     };
-  } catch {
-    return DEFAULT_UI_PREFS;
-  }
 }
 
 function writeStoredUiPrefs(prefs: OsmatUiPreferences): void {
@@ -526,7 +530,9 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
     prefs.background.mode === 'default' &&
     clampedAlpha < 0.36 &&
     clampedVeil < 0.35;
-  const pal = ACCENT_PALETTES[prefs.accent] ?? ACCENT_PALETTES.osmanthus;
+  const pal = typeof prefs.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, prefs.accent)
+    ? ACCENT_PALETTES[prefs.accent]
+    : ACCENT_PALETTES.osmanthus;
   root.style.setProperty('--osmat-light-clay-ink', pal.lightInk);
   root.style.setProperty('--osmat-light-clay-soft', pal.lightSoft);
   root.style.setProperty('--cds-clay', isDark ? pal.darkFill : pal.lightFill);
@@ -542,7 +548,9 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
 
   // Respect OS text-scale (`<meta name="text-scale" content="scale">`): never lock `:root` font-size in px
   // Do NOT multiply by `zoomPct` here — zoom is applied once via WebView2 `set_zoom` or `html.style.zoom`
-  const scaleRatio = TEXT_SCALE_RATIO[prefs.textSize] ?? 1;
+  const scaleRatio = typeof prefs.textSize === 'string' && Object.prototype.hasOwnProperty.call(TEXT_SCALE_RATIO, prefs.textSize)
+    ? TEXT_SCALE_RATIO[prefs.textSize]
+    : 1;
   root.style.setProperty('--osmat-font-scale', scaleRatio.toFixed(4));
   root.dataset.ultraGlass = isUltraGlass ? 'true' : 'false';
   root.dataset.glassBlurZero = effectiveBlur <= 0 ? 'true' : 'false';
