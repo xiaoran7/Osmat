@@ -38,20 +38,21 @@ export function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
   const amount = asOptNum(o.amount);
   const limit = asOptNum(o.limit ?? o.total);
   const display = asStr(o.display) || undefined;
-  const resetsAt = asStr(o.resets_at ?? o.resetsAt ?? o.reset_at) || undefined;
+  const resetsAt = nonEmptyStr(o.resets_at) || nonEmptyStr(o.resetsAt) || nonEmptyStr(o.reset_at) || undefined;
   const resetInSec = asOptNum(o.reset_in_sec ?? o.resetInSec ?? o.resetSecs);
   const explicitUsedPct = asOptNum(o.used_pct ?? o.usedPct ?? o.percent_used);
   const explicitRemPct = asOptNum(o.remaining_pct ?? o.remainingPct ?? o.percent_remaining);
+  const ratioNumerator = amount ?? rawUsed;
   const usedPct =
     explicitUsedPct ??
-    (rawUsed !== undefined && limit !== undefined && limit > 0 && amount === undefined
-      ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
-      : rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
+    (ratioNumerator !== undefined && limit !== undefined && limit > 0
+      ? Math.max(0, Math.min(100, (ratioNumerator / limit) * 100))
+      : limit === undefined && amount === undefined && rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
         ? rawUsed
         : undefined);
   const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
   return {
-    label: asStr(o.label ?? o.name ?? o.window) || undefined,
+    label: nonEmptyStr(o.label) || nonEmptyStr(o.name) || nonEmptyStr(o.window) || undefined,
     usedPct,
     remainingPct,
     used: amount ?? rawUsed,
@@ -71,24 +72,44 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
   const rawWins = Array.isArray(o.windows) ? o.windows : Array.isArray(o.bars) ? o.bars : [];
   const windows = rawWins.map(normalizeQuotaWindow);
   const primaryWin = windows.find((w) => !w.aside) ?? windows[0];
-  const usedPct = asOptNum(o.used_pct ?? o.usedPct) ?? primaryWin?.usedPct;
+  const explicitCardUsedPct = asOptNum(o.used_pct ?? o.usedPct);
+  const explicitCardRemPct = asOptNum(o.remaining_pct ?? o.remainingPct);
+  const usedPct = explicitCardUsedPct ?? primaryWin?.usedPct;
   const remainingPct =
-    asOptNum(o.remaining_pct ?? o.remainingPct) ??
-    primaryWin?.remainingPct ??
-    (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
-  const provider = asStr(o.provider ?? o.kind ?? o.vendor, 'unknown');
-  const alias = asStr(o.alias) || undefined;
-  const account = asStr(o.account ?? o.email ?? o.account_name ?? o.user) || undefined;
-  const kind = asStr(o.kind) || undefined;
+    explicitCardRemPct ??
+    (explicitCardUsedPct !== undefined
+      ? Math.max(0, Math.min(100, 100 - explicitCardUsedPct))
+      : primaryWin?.remainingPct ??
+        (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined));
+  const provider = nonEmptyStr(o.provider) || nonEmptyStr(o.kind) || nonEmptyStr(o.vendor) || 'unknown';
+  const alias = nonEmptyStr(o.alias) || undefined;
+  const account =
+    nonEmptyStr(o.account) ||
+    nonEmptyStr(o.email) ||
+    nonEmptyStr(o.account_name) ||
+    nonEmptyStr(o.user) ||
+    undefined;
+  const kind = nonEmptyStr(o.kind) || undefined;
   const balance = asStr(o.balance) || undefined;
   const error = asStr(o.error) || undefined;
   const notReadYet = Boolean(error && /not read yet/i.test(error));
   return {
-    id: asStr(o.id ?? o.key ?? o.account_id) || `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
+    id:
+      nonEmptyStr(o.id) ||
+      nonEmptyStr(o.key) ||
+      nonEmptyStr(o.account_id) ||
+      `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
     provider,
     account,
     alias,
-    label: asStr(o.label ?? o.title ?? o.name ?? alias ?? account ?? provider, `Quota #${idx + 1}`),
+    label:
+      nonEmptyStr(o.label) ||
+      nonEmptyStr(o.title) ||
+      nonEmptyStr(o.name) ||
+      alias ||
+      account ||
+      provider ||
+      `Quota #${idx + 1}`,
     plan: asStr(o.plan ?? o.tier) || undefined,
     kind,
     balance,
@@ -96,7 +117,7 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
     status: asStr(o.status ?? o.state) || undefined,
     usedPct,
     remainingPct,
-    resetsAt: asStr(o.resets_at ?? o.resetsAt) || primaryWin?.resetsAt,
+    resetsAt: nonEmptyStr(o.resets_at) || nonEmptyStr(o.resetsAt) || primaryWin?.resetsAt,
     windows,
     stale: Boolean(o.stale),
     notReadYet: notReadYet || undefined,
@@ -156,23 +177,48 @@ export function parseMcpRpcResponse(
   res: { json: unknown | null; text: string },
   expectedId: string,
 ): Record<string, unknown> {
-  let rpcObj = asObj(res.json);
-  if (!res.json && res.text.includes('data:')) {
-    const dataLines = res.text
+  if (res.json !== null) return asObj(res.json);
+  if (!res.text.includes('data:')) return {};
+
+  const candidates: Array<Record<string, unknown>> = [];
+  const blocks = res.text.split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    const dataLines = block
       .split(/\r?\n/)
       .filter((l) => l.startsWith('data:'))
-      .map((l) => l.slice(5).trim());
-    for (let i = dataLines.length - 1; i >= 0; i -= 1) {
-      try {
-        const cand = asObj(JSON.parse(dataLines[i]!));
-        if (cand.id === expectedId || 'result' in cand || 'error' in cand) return cand;
-        if (Object.keys(rpcObj).length === 0) rpcObj = cand;
-      } catch {
-        /* ignore malformed SSE line */
+      .map((l) => l.slice(5).replace(/^ /, ''));
+    if (dataLines.length === 0) continue;
+    try {
+      const parsed = asObj(JSON.parse(dataLines.join('\n')));
+      if (Object.keys(parsed).length > 0) candidates.push(parsed);
+      continue;
+    } catch {
+      /* fall through to per-line parsing for compact no-blank-line SSE streams */
+    }
+    if (dataLines.length > 1) {
+      for (const line of dataLines) {
+        try {
+          const parsed = asObj(JSON.parse(line.trim()));
+          if (Object.keys(parsed).length > 0) candidates.push(parsed);
+        } catch {
+          /* ignore malformed SSE line */
+        }
       }
     }
   }
-  return rpcObj;
+
+  let matchedIdFrame: Record<string, unknown> | null = null;
+  let idlessResultFrame: Record<string, unknown> | null = null;
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const cand = candidates[i]!;
+    const hasExplicitId = cand.id !== undefined && cand.id !== null;
+    if (hasExplicitId && String(cand.id) !== expectedId) continue;
+    const hasPayload = 'result' in cand || 'error' in cand;
+    if (hasExplicitId && hasPayload) return cand;
+    if (hasExplicitId && !matchedIdFrame) matchedIdFrame = cand;
+    if (!hasExplicitId && hasPayload && !idlessResultFrame) idlessResultFrame = cand;
+  }
+  return matchedIdFrame ?? idlessResultFrame ?? {};
 }
 
 export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageRequestRow {
