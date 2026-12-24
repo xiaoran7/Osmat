@@ -30,7 +30,6 @@ internal object OnDeviceWebAndSearchTools {
     private const val MAX_FETCH_RAW_BYTES = 512 * 1024
     private const val MAX_GREP_FILE_BYTES = 512 * 1024
     private const val MAX_REDIRECTS = 3
-    private val FORBIDDEN_SEGMENTS = setOf(".git", ".ssh", ".osmat-data")
     private val BINARY_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "zip", "gz", "tar", "apk", "so", "bin", "wasm", "pdf", "mp3", "mp4", "db", "sqlite")
     private val SCRIPT_STYLE_RE = Regex("<(?:script|style|noscript)[^>]*>[\\s\\S]*?</(?:script|style|noscript)>", RegexOption.IGNORE_CASE)
     private val TAG_RE = Regex("<[^>]+>")
@@ -227,27 +226,13 @@ internal object OnDeviceWebAndSearchTools {
         }.toString()
     }
 
-    private fun resolveWorkspaceTarget(workspaceRoot: File, relPath: String, allowRoot: Boolean = false): Pair<File?, String?> {
-        val root = workspaceRoot.apply { mkdirs() }.canonicalFile
-        val rootPrefix = root.path + File.separator
-        val clean = relPath.trim().replace('\\', '/').trimStart('/')
-        if (!allowRoot && clean.isEmpty()) return null to "Path is required."
-        if (clean.split('/').any { it == ".." || it.lowercase(Locale.US) in FORBIDDEN_SEGMENTS }) {
-            return null to "Path escapes workspace or targets a protected directory."
-        }
-        val target = if (clean.isEmpty()) root else File(root, clean)
-        val canon = runCatching { target.canonicalFile }.getOrNull() ?: return null to "Failed to resolve canonical path."
-        if (canon.path != root.path && !canon.path.startsWith(rootPrefix)) return null to "Path escapes workspace root."
-        return canon to null
-    }
-
     fun executeGrepSearch(workspaceRoot: File, args: JsonObject): Pair<Boolean, String> {
         val pattern = args["pattern"].strOrNull().orEmpty()
         if (pattern.isEmpty()) return false to """{"ok":false,"error":"Non-empty pattern is required."}"""
         val subPath = args["path"].strOrNull() ?: args["subPath"].strOrNull().orEmpty()
         val caseSensitive = args["caseSensitive"].boolOrNull() == true
         val maxResults = (args["maxResults"].intOrNull() ?: 40).coerceIn(1, 80)
-        val (dir, err) = resolveWorkspaceTarget(workspaceRoot, subPath, allowRoot = true)
+        val (dir, err) = WorkspacePathGuard.resolveWorkspacePath(workspaceRoot, subPath, allowRoot = true)
         if (dir == null || !dir.exists()) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "Target path not found.") }.toString()
         }
@@ -256,19 +241,15 @@ internal object OnDeviceWebAndSearchTools {
         }.getOrElse {
             Regex(Regex.escape(pattern), if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
         }
-        val rootPrefix = workspaceRoot.canonicalFile.path + File.separator
+        val rootCanon = workspaceRoot.canonicalFile
+        val rootPrefix = WorkspacePathGuard.rootPrefix(rootCanon)
+        val visitedDirs = HashSet<String>()
         val hits = ArrayList<JsonObject>(minOf(maxResults, 32))
         var scannedFiles = 0
-        fun walk(file: File, depth: Int) {
-            if (hits.size >= maxResults || scannedFiles >= 400 || depth > 8) return
-            if (file.isDirectory) {
-                if (file.name.lowercase(Locale.US) in FORBIDDEN_SEGMENTS || file.name.startsWith(".osmat-tmp")) return
-                file.listFiles().orEmpty().sortedBy { it.name }.forEach { walk(it, depth + 1) }
-                return
-            }
+        fun scanFile(file: File, rel: String) {
+            if (hits.size >= maxResults || scannedFiles >= 400) return
             if (!file.isFile || file.length() > MAX_GREP_FILE_BYTES || file.extension.lowercase(Locale.US) in BINARY_EXTS) return
             scannedFiles += 1
-            val rel = file.canonicalFile.path.removePrefix(rootPrefix).replace('\\', '/')
             runCatching {
                 file.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
                     var lineNo = 0
@@ -286,7 +267,25 @@ internal object OnDeviceWebAndSearchTools {
                 }
             }
         }
-        walk(dir, 0)
+        fun walkDir(current: File, depth: Int) {
+            if (hits.size >= maxResults || scannedFiles >= 400 || depth > 8) return
+            for (child in current.listFiles().orEmpty().sortedBy { it.name }) {
+                if (hits.size >= maxResults || scannedFiles >= 400) break
+                val confined = WorkspacePathGuard.resolveConfinedChild(rootCanon, child) ?: continue
+                val canon = confined.canonicalFile
+                if (canon.isDirectory) {
+                    if (visitedDirs.add(canon.path)) walkDir(canon, depth + 1)
+                } else {
+                    scanFile(canon, confined.relativePath)
+                }
+            }
+        }
+        if (dir.isDirectory) {
+            visitedDirs.add(dir.path)
+            walkDir(dir, 0)
+        } else {
+            scanFile(dir, dir.path.removePrefix(rootPrefix).replace('\\', '/'))
+        }
         return true to buildJsonObject {
             put("ok", true)
             put("pattern", pattern)
@@ -297,7 +296,7 @@ internal object OnDeviceWebAndSearchTools {
 
     fun executeDeleteFile(workspaceRoot: File, args: JsonObject): Pair<Boolean, String> {
         val relPath = args["path"].strOrNull().orEmpty()
-        val (file, err) = resolveWorkspaceTarget(workspaceRoot, relPath, allowRoot = false)
+        val (file, err) = WorkspacePathGuard.resolveWorkspacePath(workspaceRoot, relPath, allowRoot = false)
         if (file == null || !file.exists()) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "File not found: $relPath") }.toString()
         }

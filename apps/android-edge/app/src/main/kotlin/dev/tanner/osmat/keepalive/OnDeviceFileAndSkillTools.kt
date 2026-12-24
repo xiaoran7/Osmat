@@ -34,7 +34,6 @@ internal object OnDeviceFileAndSkillTools {
     private const val MAX_SKILL_CONTENT_CHARS = 16_000
     private const val MAX_READ_BYTES = 256 * 1024
     private const val MAX_WRITE_BYTES = 512 * 1024
-    private val FORBIDDEN_PATH_SEGMENTS = setOf(".git", ".ssh", ".osmat-data")
     private val COMPACT_CMD_RE = Regex("^/compact(?:\\s+(.*))?$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val BINARY_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "zip", "gz", "tar", "apk", "so", "bin", "wasm", "pdf", "mp3", "mp4", "db", "sqlite")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -255,48 +254,35 @@ internal object OnDeviceFileAndSkillTools {
         }
     }
 
-    private fun resolveWorkspaceFile(workspaceRoot: File, relPath: String, allowRoot: Boolean = false): Pair<File?, String?> {
-        val root = workspaceRoot.apply { mkdirs() }.canonicalFile
-        val rootPrefix = root.path + File.separator
-        val clean = relPath.trim().replace('\\', '/').trimStart('/')
-        if (!allowRoot && clean.isEmpty()) return null to "Path is required."
-        val segments = clean.split('/').filter { it.isNotEmpty() }
-        if (segments.any { it == ".." || it.lowercase(Locale.US) in FORBIDDEN_PATH_SEGMENTS }) {
-            return null to "Path escapes workspace or targets a protected directory."
-        }
-        val candidate = if (clean.isEmpty()) root else File(root, clean)
-        val canon = runCatching { candidate.canonicalFile }.getOrNull()
-            ?: return null to "Failed to resolve canonical path."
-        if (canon.path != root.path && !canon.path.startsWith(rootPrefix)) {
-            return null to "Path escapes workspace root."
-        }
-        return canon to null
-    }
-
     fun executeListFiles(workspaceRoot: File, args: JsonObject): Pair<Boolean, String> {
         val subPath = args["path"].strOrNull() ?: args["subPath"].strOrNull().orEmpty()
         val recursive = args["recursive"].boolOrNull() == true
         val limit = (args["limit"].intOrNull() ?: 120).coerceIn(1, 300)
-        val (dir, err) = resolveWorkspaceFile(workspaceRoot, subPath, allowRoot = true)
+        val (dir, err) = WorkspacePathGuard.resolveWorkspacePath(workspaceRoot, subPath, allowRoot = true)
         if (dir == null || !dir.isDirectory) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "Directory not found: $subPath") }.toString()
         }
-        val rootCanon = workspaceRoot.canonicalFile.path + File.separator
+        val rootCanon = workspaceRoot.canonicalFile
+        val visitedDirs = hashSetOf(dir.path)
         val out = ArrayList<JsonObject>(minOf(limit, 64))
         fun walk(current: File, depth: Int) {
             if (out.size >= limit || depth > 5) return
             val children = current.listFiles().orEmpty()
-                .filter { !it.name.startsWith(".osmat-tmp") && it.name.lowercase(Locale.US) !in FORBIDDEN_PATH_SEGMENTS }
-                .sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
-            for (item in children) {
+                .mapNotNull { item -> WorkspacePathGuard.resolveConfinedChild(rootCanon, item)?.let { item to it } }
+                .sortedWith(
+                    compareByDescending<Pair<File, WorkspacePathGuard.ConfinedChild>> { it.second.canonicalFile.isDirectory }
+                        .thenBy { it.first.name.lowercase(Locale.US) },
+                )
+            for ((_, confined) in children) {
                 if (out.size >= limit) break
-                val rel = item.canonicalFile.path.removePrefix(rootCanon).replace('\\', '/')
+                val canon = confined.canonicalFile
+                val isDir = canon.isDirectory
                 out.add(buildJsonObject {
-                    put("path", rel)
-                    put("isDir", item.isDirectory)
-                    if (!item.isDirectory) put("sizeBytes", item.length())
+                    put("path", confined.relativePath)
+                    put("isDir", isDir)
+                    if (!isDir) put("sizeBytes", canon.length())
                 })
-                if (recursive && item.isDirectory) walk(item, depth + 1)
+                if (recursive && isDir && visitedDirs.add(canon.path)) walk(canon, depth + 1)
             }
         }
         walk(dir, 0)
@@ -309,7 +295,7 @@ internal object OnDeviceFileAndSkillTools {
 
     fun executeReadFile(workspaceRoot: File, args: JsonObject): Pair<Boolean, String> {
         val relPath = args["path"].strOrNull().orEmpty()
-        val (file, err) = resolveWorkspaceFile(workspaceRoot, relPath)
+        val (file, err) = WorkspacePathGuard.resolveWorkspacePath(workspaceRoot, relPath)
         if (file == null || !file.isFile) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "File not found: $relPath") }.toString()
         }
@@ -344,7 +330,7 @@ internal object OnDeviceFileAndSkillTools {
         val relPath = args["path"].strOrNull().orEmpty()
         val content = args["content"].strOrNull()
             ?: return false to """{"ok":false,"error":"content string is required."}"""
-        val (file, err) = resolveWorkspaceFile(workspaceRoot, relPath)
+        val (file, err) = WorkspacePathGuard.resolveWorkspacePath(workspaceRoot, relPath)
         if (file == null) return false to buildJsonObject { put("ok", false); put("error", err ?: "Invalid path") }.toString()
         val bytes = content.toByteArray(StandardCharsets.UTF_8)
         if (bytes.size > MAX_WRITE_BYTES) {
@@ -373,7 +359,7 @@ internal object OnDeviceFileAndSkillTools {
         val newText = args["newText"].strOrNull() ?: ""
         val replaceAll = args["replaceAll"].boolOrNull() == true
         if (oldText.isEmpty()) return false to """{"ok":false,"error":"Non-empty oldText is required."}"""
-        val (file, err) = resolveWorkspaceFile(workspaceRoot, relPath)
+        val (file, err) = WorkspacePathGuard.resolveWorkspacePath(workspaceRoot, relPath)
         if (file == null || !file.isFile) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "File not found: $relPath") }.toString()
         }

@@ -180,6 +180,10 @@ class LoopbackControlServerTest {
             store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true)
             val wsDir = File(tempRoot, "ws").apply { mkdirs() }
             File(wsDir, "notes..v2.md").writeText("double-dot filename allowed", StandardCharsets.UTF_8)
+            val externalSecret = File(tempRoot, "outside-secret.txt").apply { writeText("outside-secret", StandardCharsets.UTF_8) }
+            val gitConfig = File(wsDir, ".git/config").apply { parentFile?.mkdirs(); writeText("git-secret", StandardCharsets.UTF_8) }
+            Files.createSymbolicLink(File(wsDir, "ext-link.txt").toPath(), externalSecret.toPath())
+            Files.createSymbolicLink(File(wsDir, "git-link.txt").toPath(), gitConfig.toPath())
 
             Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.set(e) }
 
@@ -224,13 +228,22 @@ class LoopbackControlServerTest {
                 assertEquals(200, headCode)
                 assertEquals("", headBody)
 
-                // Workspace files allow "notes..v2.md"
+                // Workspace files allow "notes..v2.md" and omit/block external or protected symlinks
                 val (okFileCode, okFileBody) = rawSocketHttp(
                     port, "GET", "/v1/workspaces/files?readFile=notes..v2.md",
                     headers = mapOf("X-Osmat-Token" to "loopback-secret-999"),
                 )
                 assertEquals(200, okFileCode)
                 assertTrue(okFileBody.contains("double-dot filename allowed"))
+                val (listCode, listBody) = rawSocketHttp(
+                    port, "GET", "/v1/workspaces/files",
+                    headers = mapOf("X-Osmat-Token" to "loopback-secret-999"),
+                )
+                assertEquals(200, listCode)
+                assertTrue(listBody.contains("notes..v2.md"))
+                assertFalse(listBody.contains("ext-link.txt") || listBody.contains("outside-secret") || listBody.contains("git-link.txt") || listBody.contains(".git"))
+                assertEquals(404, rawSocketHttp(port, "GET", "/v1/workspaces/files?readFile=ext-link.txt", headers = mapOf("X-Osmat-Token" to "loopback-secret-999")).first)
+                assertEquals(404, rawSocketHttp(port, "GET", "/v1/workspaces/files?readFile=git-link.txt", headers = mapOf("X-Osmat-Token" to "loopback-secret-999")).first)
 
                 // Invalid JSON -> 400 on Magpie & Dovet config routes; Magpie envelope keys aligned
                 for (route in listOf("/v1/plugins/magpie/config", "/v1/plugins/dovet/config")) {
