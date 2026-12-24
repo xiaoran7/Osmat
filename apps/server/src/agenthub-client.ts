@@ -41,7 +41,15 @@ const DEFAULT_GET_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
 const RETRYABLE_GATEWAY_STATUSES = RETRYABLE_TRANSIENT_HTTP_STATUSES;
 const TAILNET_CONNECT_MS = 2_000;
+const TAILNET_BODY_TIMEOUT_MS = 5_000;
 const TAILNET_RETRY_MS = 60_000;
+
+interface BufferedRemoteResponse {
+  ok: boolean;
+  status: number;
+  retryAfter: string | null;
+  text: string;
+}
 
 interface UpstreamRequest {
   method: string;
@@ -143,6 +151,38 @@ function parseJsonObject(rawText: string, fallbackSlice = 1024): Record<string, 
   } catch {
     return { raw: rawText.slice(0, fallbackSlice) };
   }
+}
+
+async function readResponseTextWithSignal(response: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => undefined);
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError');
+  }
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = (): void => {
+      void response.body?.cancel().catch(() => undefined);
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    response.text().then(
+      (text) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(text);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function isRetryableBodyError(err: unknown, routeAborted: boolean): boolean {
+  if (routeAborted || describeGatewayFetchError(err).retryable) return true;
+  const rec = err as { code?: unknown; message?: unknown } | null;
+  const code = typeof rec?.code === 'string' ? rec.code : '';
+  const msg = typeof rec?.message === 'string' ? rec.message.toLowerCase() : '';
+  return code === 'ERR_STREAM_PREMATURE_CLOSE' || msg.includes('premature close') || msg.includes('unexpected end');
 }
 
 function safeHostLabel(rawUrl: string): string {
@@ -286,6 +326,117 @@ export class AgentHubGatewayClient {
       }
     }
     return this.sendUpstream({ ...request, url: base + path });
+  }
+
+  private async sendRemoteText(
+    base: string,
+    path: string,
+    request: Omit<UpstreamRequest, 'signal' | 'isSse'> & {
+      signal?: AbortSignal;
+      timeoutMs: number;
+      skipRetryableBody?: boolean;
+    },
+  ): Promise<BufferedRemoteResponse> {
+    const callerSignal = request.signal;
+    const overallTimeout = AbortSignal.timeout(request.timeoutMs);
+    const reqSignal = callerSignal ? AbortSignal.any([callerSignal, overallTimeout]) : overallTimeout;
+    const connectTimeoutMs = Math.min(TAILNET_CONNECT_MS, Math.max(250, Math.floor(request.timeoutMs / 2)));
+    const bodyTimeoutMs = Math.min(TAILNET_BODY_TIMEOUT_MS, Math.max(250, Math.floor(request.timeoutMs / 2)));
+    const routes = new Set(this.boundRoutes?.(base).map(tailnetOrigin));
+
+    for (const route of routes) {
+      if (!route || route === base) continue;
+      const retryUntil = this.retryAt.get(route);
+      if (retryUntil !== undefined) {
+        if (retryUntil > Date.now()) continue;
+        if (request.method !== 'GET' || this.probing.has(route)) continue;
+        this.probing.add(route);
+      }
+      const headers = { ...request.headers };
+      delete headers['CF-Access-Client-Id'];
+      delete headers['CF-Access-Client-Secret'];
+      const routeAbort = new AbortController();
+      const routeSignal = AbortSignal.any([reqSignal, routeAbort.signal]);
+      let timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway connect timeout', 'TimeoutError')), connectTimeoutMs);
+      timer.unref?.();
+
+      const consumeTailnetResponse = async (response: Response): Promise<BufferedRemoteResponse | null> => {
+        clearTimeout(timer);
+        if (response.status >= 300 && response.status < 400) {
+          void response.body?.cancel().catch(() => undefined);
+          this.retryAt.delete(route);
+          return { ok: response.ok, status: response.status, retryAfter: null, text: '' };
+        }
+        if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
+          void response.body?.cancel().catch(() => undefined);
+          this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+          return null;
+        }
+        timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway body timeout', 'TimeoutError')), bodyTimeoutMs);
+        timer.unref?.();
+        const isAuthError = response.status === 401 || response.status === 403;
+        try {
+          const text = await readResponseTextWithSignal(response, routeSignal);
+          this.retryAt.delete(route);
+          return { ok: response.ok, status: response.status, retryAfter: isAuthError ? null : response.headers.get('retry-after'), text };
+        } catch (err) {
+          void response.body?.cancel().catch(() => undefined);
+          if (isAuthError && !callerSignal?.aborted) {
+            return { ok: false, status: response.status, retryAfter: null, text: '' };
+          }
+          throw err;
+        }
+      };
+
+      let headersReceived = false;
+      try {
+        let response: Response;
+        try {
+          response = await this.sendUpstream({
+            method: request.method, headers, body: request.body,
+            forceFreshSocket: request.forceFreshSocket, url: route + path, direct: true, signal: routeSignal,
+          });
+        } catch (err) {
+          if (callerSignal?.aborted) throw err;
+          const isStaleReused = Boolean(err && typeof err === 'object' && (err as Record<symbol, unknown>)[OSMAT_REUSED_SOCKET_ERROR_SYMBOL]);
+          if (!isStaleReused || request.forceFreshSocket) throw err;
+          response = await this.sendUpstream({
+            method: request.method, headers, body: request.body,
+            forceFreshSocket: true, url: route + path, direct: true, signal: routeSignal,
+          });
+        }
+        headersReceived = true;
+        const buffered = await consumeTailnetResponse(response);
+        if (buffered) return buffered;
+      } catch (err) {
+        if (callerSignal?.aborted) throw err;
+        const retryable = headersReceived
+          ? isRetryableBodyError(err, routeAbort.signal.aborted)
+          : (routeAbort.signal.aborted || describeGatewayFetchError(err).retryable);
+        if (!retryable) throw err;
+        this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+        if (request.method !== 'GET' || (overallTimeout.aborted && !routeAbort.signal.aborted)) throw err;
+      } finally {
+        clearTimeout(timer);
+        if (retryUntil !== undefined) this.probing.delete(route);
+      }
+    }
+
+    const fallback = await this.sendUpstream({
+      method: request.method, headers: request.headers, body: request.body,
+      forceFreshSocket: request.forceFreshSocket, url: base + path, signal: reqSignal,
+    });
+    if (fallback.status >= 300 && fallback.status < 400) {
+      await fallback.body?.cancel().catch(() => undefined);
+      return { ok: fallback.ok, status: fallback.status, retryAfter: null, text: '' };
+    }
+    if (request.skipRetryableBody && RETRYABLE_GATEWAY_STATUSES.has(fallback.status)) {
+      const retryAfter = fallback.headers.get('retry-after');
+      await fallback.body?.cancel().catch(() => undefined);
+      return { ok: fallback.ok, status: fallback.status, retryAfter, text: '' };
+    }
+    const text = await readResponseTextWithSignal(fallback, reqSignal);
+    return { ok: fallback.ok, status: fallback.status, retryAfter: fallback.headers.get('retry-after'), text };
   }
 
   public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean; authFingerprint: string } {
@@ -458,24 +609,22 @@ export class AgentHubGatewayClient {
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (options.signal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
         try {
-          const reqSignal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
-          const response = await this.sendRemote(cfg.baseUrl, safePath + querySuffix, {
+          const response = await this.sendRemoteText(cfg.baseUrl, safePath + querySuffix, {
             method, headers, body: bodyStr,
-            signal: reqSignal,
+            signal: options.signal,
+            timeoutMs,
             forceFreshSocket: attempt > 0,
+            skipRetryableBody: method === 'GET' && attempt < maxRetries,
           });
           if (response.status >= 300 && response.status < 400) {
-            await response.body?.cancel().catch(() => undefined);
             return this.fail(502, 'AGENTHUB_REDIRECT_BLOCKED', 'Refusing to follow HTTP redirect on AgentHub proxy request.');
           }
           if (method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
-            const retryAfter = response.headers.get('retry-after');
-            await response.body?.cancel().catch(() => undefined);
-            const waitMs = computeRetryDelayMs(attempt, baseDelayMs, retryAfter);
+            const waitMs = computeRetryDelayMs(attempt, baseDelayMs, response.retryAfter);
             if (waitMs > 0) await delayWithAbort(waitMs, options.signal);
             continue;
           }
-          const parsed = parseJsonObject(await response.text(), 1024);
+          const parsed = parseJsonObject(response.text, 1024);
           return {
             ok: response.ok,
             status: response.status,
