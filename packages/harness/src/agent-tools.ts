@@ -225,6 +225,7 @@ export function buildHarnessToolSchemas(
           keepRecentTurns: { type: 'integer', minimum: 1, maximum: 20, description: 'Recent turns to keep in full.' },
           summary: { type: 'string', description: 'Findings and state to preserve when compacting.' },
           goal: { type: 'string', description: 'Optional restated or updated goal.' },
+          keyDecisions: { type: 'array', items: { type: 'string' }, description: 'Optional key architectural or execution decisions to preserve.' },
           nextSteps: { type: 'array', items: { type: 'string' }, description: 'Optional list of next actions.' },
         },
         required: ['action'],

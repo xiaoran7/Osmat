@@ -138,7 +138,9 @@ class MagpieCloudGatewayClient(
         val sameOriginWithPrimary = rawOverride.isEmpty() ||
             (primary.apiBaseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(targetBase, primary.apiBaseUrl))
         val sameOriginWithPlugin = plugin.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(targetBase, plugin.baseUrl)
-        val canUsePluginCf = plugin.enabled && ((plugin.reusePrimaryEndpoint && sameOriginWithPrimary) || sameOriginWithPlugin)
+        val canUsePluginCf = plugin.enabled &&
+            targetBase.startsWith("https://", ignoreCase = true) &&
+            ((plugin.reusePrimaryEndpoint && sameOriginWithPrimary) || sameOriginWithPlugin)
         val cfId = if (canUsePluginCf) plugin.cfClientId.trim() else ""
         val cfSec = if (canUsePluginCf) plugin.cfClientSecret.trim() else ""
 
@@ -149,7 +151,7 @@ class MagpieCloudGatewayClient(
             hasExplicitKey -> rawKeyOverride
             clearApiKey -> ""
             sameOriginWithPrimary && primary.apiKey.isNotBlank() -> primary.apiKey.trim()
-            sameOriginWithPlugin -> plugin.apiKey.trim()
+            plugin.enabled && sameOriginWithPlugin -> plugin.apiKey.trim()
             else -> ""
         }
         val conn = ResolvedConnection(

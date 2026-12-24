@@ -17,6 +17,7 @@ import { HttpPayloadError, hasSameUrlOrigin, readJsonBody, sendJson } from './ro
 export interface MagpiePluginRouteContext {
   magpiePluginStore: MagpiePluginStore;
   fetchImpl?: typeof fetch;
+  onConfigChanged?: () => void;
 }
 
 function sendMagpieError(res: ServerResponse, err: unknown): void {
@@ -140,6 +141,7 @@ export async function handleMagpiePluginRoute(
       };
       const updated = ctx.magpiePluginStore.updateConfig(patch);
       invalidateMagpieDashboardCache(ctx.magpiePluginStore);
+      ctx.onConfigChanged?.();
       sendJson(res, 200, { ok: true, config: updated });
     } catch (err) {
       sendMagpieError(res, err);
