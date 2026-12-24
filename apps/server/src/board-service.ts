@@ -20,7 +20,8 @@ export interface BoardHost {
   createSession(card: BoardCard): string;
   sessionExists(sessionId: string): boolean;
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
-  resolveWorkspace(path: string): string | null;
+  /** The registered directory for `path`, or the default one without a path; null when it is not registered. */
+  resolveWorkspace(path?: string): string | null;
   run(card: BoardCard, runId: string, prompt: string): Promise<HeadlessRunResult>;
   abort(sessionId: string): void;
 }
@@ -66,7 +67,7 @@ export class BoardService {
     if (this.board.cards.length + inputs.length > MAX_CARDS) throw new BoardError(`看板最多保存 ${MAX_CARDS} 张卡片。`);
     const stamp = this.stamp();
     const cards = inputs.map((input) => this.validate({
-      id: `card_${randomUUID().slice(0, 8)}`, title: '', body: '', column: 'todo', createdAt: stamp, updatedAt: stamp,
+      id: `card_${randomUUID().slice(0, 8)}`, title: '', body: '', workspacePath: '', column: 'todo', createdAt: stamp, updatedAt: stamp,
     }, input));
     this.board.cards.push(...cards);
     this.save();
@@ -123,6 +124,7 @@ export class BoardService {
       const column = this.host.sessionState(card.sessionId) === 'idle' ? 'review' : 'doing';
       if (column === card.column) continue;
       this.place(card, column);
+      if (column === 'doing') delete card.lastReply;
       changed = true;
     }
     const doing = () => this.board.cards.filter((card) => card.column === 'doing').length;
@@ -188,9 +190,8 @@ export class BoardService {
     const card: BoardCard = { ...base, title: text('title', base.title), body: text('body', base.body), modelId: text('modelId', base.modelId) || undefined };
     if (!card.title || card.title.length > 200) throw new BoardError('标题须为 1 到 200 字。');
     if (card.body.length > MAX_TEXT_CHARS) throw new BoardError(`说明最多 ${MAX_TEXT_CHARS} 字。`);
-    const workspace = text('workspacePath', base.workspacePath);
-    const resolved = workspace ? this.host.resolveWorkspace(workspace) : undefined;
-    if (resolved === null) throw new BoardError('这个工作区没有登记。');
+    const resolved = this.host.resolveWorkspace(text('workspacePath', base.workspacePath) || undefined);
+    if (!resolved) throw new BoardError('这个工作区没有登记。');
     card.workspacePath = resolved;
     return card;
   }

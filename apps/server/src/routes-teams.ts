@@ -7,7 +7,7 @@ import { LEAD_TOOLS, resolveEffectiveLeafId, sessionBranch } from '@osmat/harnes
 import type { SessionTreeEntry } from '@osmat/protocol';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
 import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
-import type { OsmatProductRouteOptions } from './routes-product.js';
+import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { TeamError, TeamService } from './team-service.js';
@@ -24,12 +24,19 @@ const MAX_REPLY_CHARS = 8_000;
 const clipReply = (reply: string): string => reply.length <= MAX_REPLY_CHARS ? reply
   : `${reply.slice(0, MAX_REPLY_CHARS)}\n[Truncated: ${reply.length - MAX_REPLY_CHARS} more characters. Ask the member for the rest.]`;
 
-/** Answers on the conversation's current branch, without progress notes beside tool calls and failed turns. */
+/** The last text of each run on the conversation's current branch; it may sit beside a final tool call. Failed runs have no answer. */
 export function finalReplies(session: { entries: SessionTreeEntry[]; activeLeafId?: string | null } | null | undefined, limit: number): string[] {
   if (!session) return [];
-  return sessionBranch(session.entries, resolveEffectiveLeafId(session.entries, session.activeLeafId))
-    .filter((entry) => entry.kind === 'assistant' && entry.content?.trim() && !entry.toolCalls?.length && entry.toolStatus !== 'failed')
-    .slice(-limit).map((entry) => entry.content!.trim());
+  const replies: string[] = [];
+  let reply = '';
+  const settle = () => { if (reply) replies.push(reply); reply = ''; };
+  for (const entry of sessionBranch(session.entries, resolveEffectiveLeafId(session.entries, session.activeLeafId))) {
+    // Guard nudges inside a run are stored as blocked user entries.
+    if (entry.kind === 'user' && entry.toolStatus !== 'blocked') settle();
+    else if (entry.kind === 'assistant') reply = entry.toolStatus === 'failed' ? '' : entry.content?.trim() || reply;
+  }
+  settle();
+  return replies.slice(-limit);
 }
 
 export function createTeamService(store: OsmatHubStore, options: OsmatProductRouteOptions, dataDir: string | null): TeamService {
@@ -48,6 +55,7 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
       const run = productStore.getActiveRun(sessionId);
       return !run ? 'idle' : run.status === 'awaiting_approval' ? 'awaiting_approval' : 'running';
     },
+    resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path?.trim() || options.workspace.rootDir, options),
     run: (sessionId, runId, prompt, workspacePath) => executeHeadlessRun(store, options, {
       runId, sessionId, prompt, workspacePath, permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
     }),

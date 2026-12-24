@@ -19,7 +19,7 @@ export function createBoardService(store: OsmatHubStore, options: OsmatProductRo
       const run = productStore.getActiveRun(sessionId);
       return !run ? 'idle' : run.status === 'awaiting_approval' ? 'awaiting_approval' : 'running';
     },
-    resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path, options),
+    resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path ?? options.workspace.rootDir, options),
     run: (card, runId, prompt) => executeHeadlessRun(store, options, {
       runId, sessionId: card.sessionId!, prompt, workspacePath: card.workspacePath, modelId: card.modelId,
       permissionPolicy: unattendedPolicy(productStore.getSession(card.sessionId!)?.harnessMode),

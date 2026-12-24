@@ -33,7 +33,9 @@ export interface TeamHost {
   sessionExists(sessionId: string): boolean;
   replies(sessionId: string, limit: number): string[];
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
-  run(sessionId: string, runId: string, prompt: string, workspacePath?: string): Promise<HeadlessRunResult>;
+  /** The registered directory for `path`, or the default one without a path; null when it is not registered. */
+  resolveWorkspace(path?: string): string | null;
+  run(sessionId: string, runId: string, prompt: string, workspacePath: string): Promise<HeadlessRunResult>;
   /** Stops whatever the conversation is running, including a run the user started there. */
   abort(sessionId: string): void;
 }
@@ -90,9 +92,11 @@ export class TeamService {
     if (this.teams.filter((team) => team.status !== 'ended').length >= MAX_OPEN_TEAMS) throw new TeamError(`最多同时保留 ${MAX_OPEN_TEAMS} 个团队，请先结束不用的团队。`);
     const title = input.title.trim().slice(0, 80);
     if (!title) throw new TeamError('团队需要一个目标标题。');
+    const workspacePath = this.host.resolveWorkspace(input.workspacePath);
+    if (!workspacePath) throw new TeamError('这个会话的工作区没有登记，无法建立团队。');
     const stamp = this.stamp();
     const team: AgentTeam = {
-      id: `team_${randomUUID().slice(0, 8)}`, title, workspacePath: input.workspacePath, status: 'active', leadOnly: input.leadOnly === true,
+      id: `team_${randomUUID().slice(0, 8)}`, title, workspacePath, status: 'active', leadOnly: input.leadOnly === true,
       members: [{ name: COORDINATOR, role: 'coordinator', sessionId, task: title, state: 'idle', seenSeq: 0 }],
       posts: [], runsLeft: RUN_BUDGET, createdAt: stamp, updatedAt: stamp,
     };
@@ -123,12 +127,11 @@ export class TeamService {
     const text = this.text(raw);
     const mentions = this.mentions(team, text).filter((name) => name !== from);
     const done = from !== 'user' && /^\s*\[done\]/i.test(text);
-    // Reports and unaddressed user notes would otherwise reach nobody.
-    const report = done || (from === 'user' && mentions.length === 0);
-    const to = report && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
+    // Reports and unaddressed notes would otherwise reach nobody.
+    const to = (done || mentions.length === 0) && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
     const post = this.append(team, from, text, to, done ? 'done' : 'message');
     const author = team.members.find((member) => member.name === from);
-    if (author && done) author.state = 'done';
+    if (author && done && author.state !== 'stopped') author.state = 'done';
     if (from === 'user') this.live.delete(team.id);
     this.commit();
     return { ...post, to: [...post.to] };
@@ -241,7 +244,7 @@ export class TeamService {
     const before = this.lastSeq(team);
     let result: HeadlessRunResult;
     try {
-      result = await this.host.run(member.sessionId, runId, prompt, member.role === 'worker' ? team.workspacePath : undefined);
+      result = await this.host.run(member.sessionId, runId, prompt, team.workspacePath);
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -259,7 +262,7 @@ export class TeamService {
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {
         member.state = 'idle';
-        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && post.to.length > 0);
+        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && this.mentions(team, post.text).length > 0);
         if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${(result.reply ?? '运行结束，没有留下回复。').slice(0, MAX_POST_CHARS)}`, [COORDINATOR], 'result');
       }
     }

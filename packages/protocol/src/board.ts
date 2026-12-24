@@ -12,7 +12,8 @@ export interface BoardCard {
   title: string;
   body: string;
   column: BoardColumn;
-  workspacePath?: string;
+  /** Fixed when the card is created; every run of the card uses it. */
+  workspacePath: string;
   modelId?: string;
   /** The conversation that works on this card; follow-ups continue it. */
   sessionId?: string;
