@@ -42,6 +42,7 @@ import {
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
 import {
+  consumePrefetchedToolEntry,
   drainPrefetchedBatch,
   enforcePreToolApprovalGate,
   evaluatePostTurnCompletionGuards,
@@ -660,6 +661,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
               maxTurns,
               runLoop: runAdaptiveAgentLoop,
             });
+        if (call.input.readonly === false) {
+          lastKnownContentByPath.clear();
+          readTokensByPath.clear();
+        }
         const child = subOutcome.subResult;
         if (child) {
           accumulateUsage(totalUsage, child.totalUsage);
@@ -678,19 +683,16 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
           : options.extraToolExecutor;
         await executeExtraToolSafely({
-          call, executor, signal,
+          call, executor, signal, readTokensByPath, lastKnownContentByPath,
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });
       } else {
         let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
         if (prefetchedEntry) {
-          consumedToolIndices.add(callIdx);
-          const prefetchedRes = await prefetchedEntry.promise;
-          if (!prefetchedRes.ok) throw prefetchedRes.error;
-          outcome = prefetchedRes.outcome;
-          for (const [k, v] of prefetchedEntry.stagedReadTokens) readTokensByPath.set(k, v);
-          for (const [k, v] of prefetchedEntry.stagedLastKnown) lastKnownContentByPath.set(k, v);
+          outcome = await consumePrefetchedToolEntry({
+            entry: prefetchedEntry, callIdx, consumedToolIndices, readTokensByPath, lastKnownContentByPath,
+          });
         } else {
           outcome = await dispatchWorkspaceOrCodemodeTool({
             call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
