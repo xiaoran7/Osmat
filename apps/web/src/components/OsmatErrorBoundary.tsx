@@ -90,22 +90,46 @@ const ERROR_BOUNDARY_COPY: Record<DocumentLocale, ErrorBoundaryCopy> = {
 const MAX_DIAGNOSTIC_FIELD_CHARS = 4000;
 const COPY_FEEDBACK_RESET_MS = 2200;
 
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g;
+const BASIC_AUTH_URL_RE = /((?:https?|wss?):\/\/)(?!\[REDACTED\]@)([^\s/:@]+:[^@\s/]+)@/gi;
 const QUERY_SECRET_RE =
-  /([?&#](?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|passwd|auth|authorization|session|code|loopback_token|client_secret|sig|signature)=)(?!\[REDACTED\])([^&#\s"'<>]+)/gi;
-const BEARER_TOKEN_RE = /\b(Bearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}/gi;
-const KEY_VALUE_SECRET_RE =
-  /\b((?:loopback_token|access_token|refresh_token|api_key|apikey|client_secret|password|passwd|secret|token)\s*[:=]\s*["']?)(?!\[REDACTED\])([^\s"',;}\])&]{4,})/gi;
+  /([?&#](?:osmat_token|loopback_token|access_token|refresh_token|id_token|client_secret|api_key|apikey|token|key|secret|password|passwd|auth|authorization|session|code|sig|signature)=)(?!\[REDACTED\])([^&#\s"'<>]+)/gi;
+const AUTH_SCHEME_RE = /\b((?:Bearer|Basic)\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}/gi;
+const SECRET_KEY_PATTERN =
+  '(?:[A-Za-z0-9_-]{0,32}(?:api[-_]?key|apikey|token|secret|password|passwd|passphrase|private[-_]?key)|(?:proxy[-_])?authorization|(?:set[-_])?cookie|pwd)';
+const DOUBLE_QUOTED_SECRET_KV_RE = new RegExp(
+  `(\\b${SECRET_KEY_PATTERN}\\b["']?\\s*[:=]\\s*")(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+\\[REDACTED\\])((?:\\\\.|[^"\\\\\\r\\n])+)(")`,
+  'gi',
+);
+const SINGLE_QUOTED_SECRET_KV_RE = new RegExp(
+  `(\\b${SECRET_KEY_PATTERN}\\b["']?\\s*[:=]\\s*')(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+\\[REDACTED\\])((?:\\\\.|[^'\\\\\\r\\n])+)(')`,
+  'gi',
+);
+const ESCAPED_QUOTED_SECRET_KV_RE = new RegExp(
+  `(\\b${SECRET_KEY_PATTERN}\\b\\\\"\\s*[:=]\\s*\\\\")(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+\\[REDACTED\\])([^"'\\\\\\r\\n]+)(\\\\")`,
+  'gi',
+);
+const UNQUOTED_SECRET_KV_RE = new RegExp(
+  `(\\b${SECRET_KEY_PATTERN}\\b\\s*[:=]\\s*)(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+|(?:null|true|false|undefined)\\b|["'\\\\])([^\\s"',;}\\]\\)&]{4,})`,
+  'gi',
+);
 const KNOWN_TOKEN_RE =
-  /\b(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|tok_[A-Za-z0-9_-]{6,})\b/g;
+  /\b(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|tok_[A-Za-z0-9_-]{6,})\b/g;
 
 export function sanitizeDiagnosticText(raw: unknown, maxLength = MAX_DIAGNOSTIC_FIELD_CHARS): string {
   if (typeof raw !== 'string') return '';
   let text = raw.replace(/\r\n?/g, '\n').trim();
   if (!text) return '';
   text = text
+    .replace(PEM_PRIVATE_KEY_RE, '[REDACTED]')
+    .replace(BASIC_AUTH_URL_RE, '$1[REDACTED]@')
     .replace(QUERY_SECRET_RE, '$1[REDACTED]')
-    .replace(BEARER_TOKEN_RE, '$1[REDACTED]')
-    .replace(KEY_VALUE_SECRET_RE, '$1[REDACTED]')
+    .replace(AUTH_SCHEME_RE, '$1[REDACTED]')
+    .replace(ESCAPED_QUOTED_SECRET_KV_RE, '$1[REDACTED]$3')
+    .replace(DOUBLE_QUOTED_SECRET_KV_RE, '$1[REDACTED]$3')
+    .replace(SINGLE_QUOTED_SECRET_KV_RE, '$1[REDACTED]$3')
+    .replace(UNQUOTED_SECRET_KV_RE, '$1[REDACTED]')
     .replace(KNOWN_TOKEN_RE, '[REDACTED]');
   if (text.length > maxLength) {
     text = `${text.slice(0, maxLength)}\n…[truncated]`;

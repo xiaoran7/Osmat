@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 完善 `OsmatErrorBoundary` 双语（中/英）异常恢复界面与一键诊断复制（`apps/web/src/components/OsmatErrorBoundary.tsx`）：在 `try/catch` 内安全解析 `localStorage`、`document.documentElement.lang` 与 `navigator.language` 语种并保留原有 220ms 自动恢复、手动"立即恢复/Recover"与"刷新页面/Reload"行为；在 `componentDidCatch` 捕获并脱敏保存 `error.message`、`error.stack` 与 `info.componentStack`（过滤查询参数密钥、Bearer/JWT/API Key/回环令牌）；新增可折叠"技术详情/Technical Details"面板与"复制诊断报告/Copy Diagnostic Report"按钮（采用 Lucide 图标），当 `navigator.clipboard` 不可用或被拒绝时自动展开可选中只读文本框兜底，并补充单元测试（`apps/web/test/osmat-error-boundary.test.ts`）。
+- 完善 `OsmatErrorBoundary` 双语（中/英）异常恢复界面与一键诊断复制（`apps/web/src/components/OsmatErrorBoundary.tsx`）：在 `try/catch` 内安全解析 `localStorage`、`document.documentElement.lang` 与 `navigator.language` 语种并保留原有 220ms 自动恢复、手动"立即恢复/Recover"与"刷新页面/Reload"行为；在 `componentDidCatch` 捕获并脱敏保存 `error.message`、`error.stack` 与 `info.componentStack`（过滤查询参数密钥、JSON/转义 JSON/键值/Header 非固定前缀凭据、Bearer/Basic/JWT/API Key/回环令牌、基础鉴权 URL 与 PEM 私钥）；新增可折叠"技术详情/Technical Details"面板与"复制诊断报告/Copy Diagnostic Report"按钮（采用 Lucide 图标），当 `navigator.clipboard` 不可用或被拒绝时自动展开可选中只读文本框兜底，并补充单元测试（`apps/web/test/osmat-error-boundary.test.ts`）。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 

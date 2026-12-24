@@ -118,6 +118,51 @@ describe('OsmatErrorBoundary locale resolution & sanitization', () => {
     expect(sanitizeDiagnosticText(clean)).toBe(clean);
   });
 
+  it('sanitizes JSON-formatted, escaped JSON, single-quoted, header, and plain non-prefixed credentials while preserving non-secret metadata', () => {
+    const jsonError = 'failure: {"api_key":"synthetic-secret-value","token":"test-value-abcdef"}';
+    const cleanJson = sanitizeDiagnosticText(jsonError);
+    expect(cleanJson).toBe('failure: {"api_key":"[REDACTED]","token":"[REDACTED]"}');
+    expect(cleanJson).not.toContain('synthetic-secret-value');
+    expect(cleanJson).not.toContain('test-value-abcdef');
+    expect(sanitizeDiagnosticText(cleanJson)).toBe(cleanJson);
+
+    const mixedPayload = [
+      'escaped: {\\"api_key\\":\\"escaped-plain-key\\",\\"refresh_token\\":\\"escaped-refresh-val\\"}',
+      'camel: {"upstreamApiKey": "plain-upstream-999", "agentHubToken": "plain-hub-888", "hasUpstreamApiKey": true, "token": null, "max_tokens": 4096}',
+      "single: {'password': 'plain password with spaces', 'client-secret': 'plain-client-sec'}",
+      'headers: X-API-Key: custom-unprefixed-key Authorization: Basic dXNlcjpwYXNz Cookie: sid=abc12345',
+      'url: https://alice:plain-pass@gateway.example.com/v1/stream',
+      'pem: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----',
+      'SyntaxError: Unexpected token } in JSON at position 12',
+    ].join('\n');
+
+    const cleanMixed = sanitizeDiagnosticText(mixedPayload);
+    expect(cleanMixed).not.toContain('escaped-plain-key');
+    expect(cleanMixed).not.toContain('escaped-refresh-val');
+    expect(cleanMixed).not.toContain('plain-upstream-999');
+    expect(cleanMixed).not.toContain('plain-hub-888');
+    expect(cleanMixed).not.toContain('plain password with spaces');
+    expect(cleanMixed).not.toContain('plain-client-sec');
+    expect(cleanMixed).not.toContain('custom-unprefixed-key');
+    expect(cleanMixed).not.toContain('dXNlcjpwYXNz');
+    expect(cleanMixed).not.toContain('abc12345');
+    expect(cleanMixed).not.toContain('alice:plain-pass');
+    expect(cleanMixed).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC');
+
+    expect(cleanMixed).toContain('\\"api_key\\":\\"[REDACTED]\\"');
+    expect(cleanMixed).toContain('"upstreamApiKey": "[REDACTED]"');
+    expect(cleanMixed).toContain('"agentHubToken": "[REDACTED]"');
+    expect(cleanMixed).toContain('"hasUpstreamApiKey": true');
+    expect(cleanMixed).toContain('"token": null');
+    expect(cleanMixed).toContain('"max_tokens": 4096');
+    expect(cleanMixed).toContain("'password': '[REDACTED]'");
+    expect(cleanMixed).toContain('X-API-Key: [REDACTED]');
+    expect(cleanMixed).toContain('Authorization: Basic [REDACTED]');
+    expect(cleanMixed).toContain('https://[REDACTED]@gateway.example.com/v1/stream');
+    expect(cleanMixed).toContain('SyntaxError: Unexpected token } in JSON at position 12');
+    expect(sanitizeDiagnosticText(cleanMixed)).toBe(cleanMixed);
+  });
+
   it('formats structured diagnostic reports with timestamp, scope, version, user-agent, stack, and componentStack', () => {
     const report = formatDiagnosticReport({
       scope: 'agenthub-stage',
