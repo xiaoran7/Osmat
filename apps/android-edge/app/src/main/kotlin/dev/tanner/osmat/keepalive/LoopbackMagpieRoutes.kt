@@ -1,7 +1,6 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
-import dev.tanner.osmat.security.GatewayModelProfiles
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -50,28 +49,12 @@ internal class LoopbackMagpieRoutes(
         if (req.method == "POST" && req.path == "/v1/models/probe") {
             val body = parseBody(req.body)
                 ?: return reply(400, """{"ok":false,"connected":false,"models":[],"data":[],"error":"invalid_json","message":"请求格式无效。"}""")
-            val baseOverride = body["baseUrl"].strOrNull() ?: body["apiBaseUrl"].strOrNull()
-            val explicitKey = body["apiKey"].strOrNull() ?: body["upstreamApiKey"].strOrNull()
-            val explicitClear = body["clearApiKey"].boolOrNull() == true || body["clearUpstreamApiKey"].boolOrNull() == true
-            val profileId = body["profileId"].strOrNull()
-            val gatewaySnapshot = configStore.getGatewayConfig()
-            val effectiveBase = baseOverride?.trim().orEmpty().ifEmpty { gatewaySnapshot.apiBaseUrl }
-            val profileSavedKey = if (explicitKey.isNullOrBlank() && !explicitClear) {
-                GatewayModelProfiles.resolveProfileApiKeyForProbe(gatewaySnapshot.modelProfiles, profileId, effectiveBase)
-            } else {
-                null
-            }
-            val resolvedKey = when {
-                !explicitKey.isNullOrBlank() -> explicitKey
-                profileSavedKey != null -> profileSavedKey.ifEmpty { null }
-                else -> null
-            }
-            val resolvedClear = explicitClear || (explicitKey.isNullOrBlank() && profileSavedKey != null && profileSavedKey.isEmpty())
             val res = magpieClient.probeModelsWithMetadata(
-                baseUrlOverride = baseOverride,
-                apiKeyOverride = resolvedKey,
-                clearApiKey = resolvedClear,
+                baseUrlOverride = body["baseUrl"].strOrNull() ?: body["apiBaseUrl"].strOrNull(),
+                apiKeyOverride = body["apiKey"].strOrNull() ?: body["upstreamApiKey"].strOrNull(),
+                clearApiKey = body["clearApiKey"].boolOrNull() == true || body["clearUpstreamApiKey"].boolOrNull() == true,
                 explicitProbe = true,
+                profileId = body["profileId"].strOrNull(),
             )
             return reply(res.status, res.bodyJson)
         }

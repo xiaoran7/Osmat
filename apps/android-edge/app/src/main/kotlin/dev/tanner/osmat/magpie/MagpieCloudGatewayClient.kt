@@ -8,6 +8,7 @@ import dev.tanner.osmat.keepalive.boolOrNull
 import dev.tanner.osmat.keepalive.objOrNull
 import dev.tanner.osmat.keepalive.parseObjectOrNull
 import dev.tanner.osmat.keepalive.strOrNull
+import dev.tanner.osmat.security.GatewayModelProfiles
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -83,9 +84,18 @@ class MagpieCloudGatewayClient(
         }
     }
 
-    fun resolveEffectiveConnection(reusePrimaryEndpointOverride: Boolean? = null): ResolvedConnection {
-        val pluginCfg = configStore.getMagpiePluginConfig()
-        val primary = configStore.getGatewayConfig()
+    fun resolveEffectiveConnection(reusePrimaryEndpointOverride: Boolean? = null): ResolvedConnection =
+        resolveEffectiveConnectionFromSnapshots(
+            pluginCfg = configStore.getMagpiePluginConfig(),
+            primary = configStore.getGatewayConfig(),
+            reusePrimaryEndpointOverride = reusePrimaryEndpointOverride,
+        )
+
+    private fun resolveEffectiveConnectionFromSnapshots(
+        pluginCfg: SecureConfigStore.MagpiePluginConfig,
+        primary: SecureConfigStore.StandaloneGatewayConfig,
+        reusePrimaryEndpointOverride: Boolean? = null,
+    ): ResolvedConnection {
         val primaryBase = primary.apiBaseUrl.trim()
         val effectiveReusePrimary = reusePrimaryEndpointOverride ?: pluginCfg.reusePrimaryEndpoint
         val baseUrl = if (effectiveReusePrimary) primaryBase else pluginCfg.baseUrl.trim()
@@ -113,7 +123,7 @@ class MagpieCloudGatewayClient(
 
     fun publicConfigJson(): JsonObject {
         val cfg = configStore.getMagpiePluginConfig()
-        val eff = resolveEffectiveConnection()
+        val eff = resolveEffectiveConnectionFromSnapshots(cfg, configStore.getGatewayConfig())
         return cfg.toPublicJson(eff.baseUrl, eff.apiKey, eff.cfClientId, eff.cfClientSecret.isNotBlank())
     }
 
@@ -122,11 +132,12 @@ class MagpieCloudGatewayClient(
         apiKeyOverride: String? = null,
         clearApiKey: Boolean = false,
         explicitProbe: Boolean = false,
+        profileId: String? = null,
     ): GatewayCallResult {
         val primary = configStore.getGatewayConfig()
         val plugin = configStore.getMagpiePluginConfig()
         val primaryBase = primary.apiBaseUrl.trim()
-        val effPlugin = if (plugin.enabled) resolveEffectiveConnection() else null
+        val effPlugin = if (plugin.enabled) resolveEffectiveConnectionFromSnapshots(plugin, primary) else null
         val rawOverride = baseUrlOverride?.trim().orEmpty()
         val targetBase = rawOverride.ifEmpty { primaryBase.ifEmpty { effPlugin?.baseUrl.orEmpty() } }
         if (targetBase.isEmpty()) {
@@ -154,9 +165,15 @@ class MagpieCloudGatewayClient(
         val rawKeyOverride = apiKeyOverride?.trim().orEmpty()
         val savedMasked = primary.toPublicJson()["apiKeyMasked"].strOrNull().orEmpty()
         val hasExplicitKey = rawKeyOverride.isNotEmpty() && !isMaskedApiKeyPlaceholder(rawKeyOverride, savedMasked)
+        val profileSavedKey = if (!hasExplicitKey && !clearApiKey) {
+            GatewayModelProfiles.resolveProfileApiKeyForProbe(primary.modelProfiles, profileId, targetBase)
+        } else {
+            null
+        }
         val effectiveKey = when {
             hasExplicitKey -> rawKeyOverride
             clearApiKey -> ""
+            profileSavedKey != null -> profileSavedKey
             sameOriginWithPrimary && primary.apiKey.isNotBlank() -> primary.apiKey.trim()
             sameOriginWithPlugin -> effPlugin.apiKey
             else -> ""

@@ -1,5 +1,7 @@
 package dev.tanner.osmat
 
+import com.sun.net.httpserver.HttpServer
+import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.security.ModelProfilePatch
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.booleanOrNull
@@ -12,12 +14,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class GatewayModelProfilesTest {
@@ -434,6 +441,197 @@ class GatewayModelProfilesTest {
             assertNull(mismatch.get(), mismatch.get())
         } finally {
             pool.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun postLoopbackJson(port: Int, path: String, body: String): Pair<Int, String> {
+        val conn = URI("http://127.0.0.1:$port$path").toURL().openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 3_000
+        conn.readTimeout = 3_000
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
+        val status = conn.responseCode
+        val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+        return status to text
+    }
+
+    @Test
+    fun loopbackModelProbeUsesSingleGatewaySnapshotAcrossControlledAndConcurrentProfileSwitches() {
+        val tempDir = Files.createTempDirectory("osmat-android-probe-snapshot").toFile()
+        val srvAlpha = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val srvBeta = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val alphaKey = "synth-alpha-probe-1111"
+            val betaKey = "synth-beta-probe-2222"
+            val alphaHits = AtomicInteger(0)
+            val betaHits = AtomicInteger(0)
+            val lastAlphaAuth = AtomicReference<String?>(null)
+            val lastAlphaXKey = AtomicReference<String?>(null)
+            val violation = AtomicReference<String?>(null)
+
+            srvAlpha.createContext("/v1/models") { ex ->
+                alphaHits.incrementAndGet()
+                val auth = ex.requestHeaders.getFirst("Authorization")
+                val xKey = ex.requestHeaders.getFirst("x-api-key")
+                lastAlphaAuth.set(auth)
+                lastAlphaXKey.set(xKey)
+                if ((auth != null && auth.contains(betaKey)) || (xKey != null && xKey.contains(betaKey))) {
+                    violation.compareAndSet(null, "srvAlpha received Beta credential: auth=$auth x-api-key=$xKey")
+                }
+                val body = """{"data":[{"id":"alpha-model"}]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            srvBeta.createContext("/v1/models") { ex ->
+                betaHits.incrementAndGet()
+                val auth = ex.requestHeaders.getFirst("Authorization")
+                val xKey = ex.requestHeaders.getFirst("x-api-key")
+                if ((auth != null && auth.contains(alphaKey)) || (xKey != null && xKey.contains(alphaKey))) {
+                    violation.compareAndSet(null, "srvBeta received Alpha credential: auth=$auth x-api-key=$xKey")
+                }
+                val body = """{"data":[{"id":"beta-model"}]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            srvAlpha.start()
+            srvBeta.start()
+
+            val urlAlpha = "http://127.0.0.1:${srvAlpha.address.port}"
+            val urlBeta = "http://127.0.0.1:${srvBeta.address.port}"
+
+            val key = SecureConfigStore.generateJvmTestKey()
+            val backing = BarrierBackingMap()
+            val store = SecureConfigStore(secretKey = key, backingMap = backing, storageDir = tempDir)
+
+            store.saveGatewayConfig(
+                modelProfiles = listOf(
+                    ModelProfilePatch(
+                        id = "prof_alpha",
+                        name = "Alpha Synth",
+                        presetId = "custom",
+                        baseUrl = urlAlpha,
+                        apiKey = alphaKey,
+                        defaultModelId = "alpha-model",
+                    ),
+                    ModelProfilePatch(
+                        id = "prof_alpha_open",
+                        name = "Alpha Keyless",
+                        presetId = "custom",
+                        baseUrl = urlAlpha,
+                        apiKey = "",
+                        defaultModelId = "alpha-open",
+                    ),
+                    ModelProfilePatch(
+                        id = "prof_beta",
+                        name = "Beta Synth",
+                        presetId = "custom",
+                        baseUrl = urlBeta,
+                        apiKey = betaKey,
+                        defaultModelId = "beta-model",
+                    ),
+                ),
+                activeModelProfileId = "prof_alpha",
+            )
+            // Enable Magpie plugin reusing primary endpoint to verify probeModelsWithMetadata still reads gateway config once.
+            store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, baseUrl = "")
+
+            LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+                val port = loopback.start()
+                val gatewayBaseReads = AtomicInteger(0)
+
+                // 1. Omitted baseUrl + profileId: must read gateway config exactly once and send Alpha key to Alpha.
+                backing.onAfterGet = { storageKey ->
+                    if (storageKey == "gateway_api_base_url") gatewayBaseReads.incrementAndGet()
+                }
+                val (c1, b1) = postLoopbackJson(port, "/v1/models/probe", """{"profileId":"prof_alpha"}""")
+                assertEquals(200, c1)
+                assertTrue(b1.contains("\"alpha-model\""))
+                assertEquals("Bearer $alphaKey", lastAlphaAuth.get())
+                assertEquals(alphaKey, lastAlphaXKey.get())
+                assertEquals("POST /v1/models/probe must read gateway config once", 1, gatewayBaseReads.get())
+
+                // 2. Same-origin keyless profile must NOT fall back to active Alpha key, still 1 snapshot read.
+                gatewayBaseReads.set(0)
+                lastAlphaAuth.set("stale"); lastAlphaXKey.set("stale")
+                val (c2, b2) = postLoopbackJson(port, "/v1/models/probe", """{"baseUrl":"$urlAlpha","profileId":"prof_alpha_open"}""")
+                assertEquals(200, c2)
+                assertTrue(b2.contains("\"alpha-model\""))
+                assertNull("Keyless profile must not borrow active Alpha Authorization", lastAlphaAuth.get())
+                assertNull("Keyless profile must not borrow active Alpha x-api-key", lastAlphaXKey.get())
+                assertEquals(1, gatewayBaseReads.get())
+
+                // 3. Controlled snapshot switch triggered right as probe reads gateway_api_base_url:
+                //    Because endpoint and credentials come from the single snapshot, Beta must NEVER receive Alpha's key.
+                gatewayBaseReads.set(0)
+                alphaHits.set(0); betaHits.set(0)
+                val switchArmed = AtomicBoolean(true)
+                val switchStarted = CountDownLatch(1)
+                val probeThreadRef = AtomicReference<Thread?>(null)
+                val switchDone = AtomicReference<java.util.concurrent.Future<*>?>(null)
+                backing.onAfterGet = { storageKey ->
+                    if (storageKey == "gateway_api_base_url") {
+                        if (switchArmed.compareAndSet(true, false)) {
+                            probeThreadRef.set(Thread.currentThread())
+                            gatewayBaseReads.incrementAndGet()
+                            switchDone.set(
+                                pool.submit {
+                                    switchStarted.countDown()
+                                    store.saveGatewayConfig(activeModelProfileId = "prof_beta")
+                                },
+                            )
+                        } else if (Thread.currentThread() === probeThreadRef.get()) {
+                            gatewayBaseReads.incrementAndGet()
+                        }
+                    }
+                }
+                val (c3, b3) = postLoopbackJson(port, "/v1/models/probe", """{"profileId":"prof_alpha"}""")
+                assertTrue("Controlled switcher did not start", switchStarted.await(3, TimeUnit.SECONDS))
+                switchDone.get()?.get(3, TimeUnit.SECONDS)
+                backing.onAfterGet = null
+                assertEquals(200, c3)
+                assertTrue(b3.contains("\"alpha-model\""))
+                assertEquals("Probe must only read gateway config once even when a switch races", 1, gatewayBaseReads.get())
+                assertEquals(1, alphaHits.get())
+                assertEquals(0, betaHits.get())
+                assertEquals("prof_beta", store.getGatewayConfig().activeModelProfileId)
+                assertNull(violation.get(), violation.get())
+
+                // 4. Concurrent overlapping switches + empty-baseUrl probes: neither origin ever sees the other's key.
+                alphaHits.set(0); betaHits.set(0)
+                val stopSwitch = AtomicBoolean(false)
+                val profiles = listOf("prof_alpha", "prof_beta", "prof_alpha_open")
+                val switcherFuture = pool.submit {
+                    var i = 0
+                    while (!stopSwitch.get()) {
+                        store.saveGatewayConfig(activeModelProfileId = profiles[i % profiles.size])
+                        i++
+                    }
+                }
+                val payloads = listOf("""{"profileId":"prof_alpha"}""", """{"profileId":"prof_beta"}""", """{}""")
+                try {
+                    for (round in 0 until 24) {
+                        val (code, _) = postLoopbackJson(port, "/v1/models/probe", payloads[round % payloads.size])
+                        assertEquals(200, code)
+                    }
+                } finally {
+                    stopSwitch.set(true)
+                    switcherFuture.get(5, TimeUnit.SECONDS)
+                }
+                assertNull(violation.get(), violation.get())
+                assertTrue("Expected hits on both endpoints, got alpha=${alphaHits.get()} beta=${betaHits.get()}", alphaHits.get() + betaHits.get() >= 24)
+            }
+        } finally {
+            pool.shutdownNow()
+            srvAlpha.stop(0)
+            srvBeta.stop(0)
             tempDir.deleteRecursively()
         }
     }
