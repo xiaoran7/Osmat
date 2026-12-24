@@ -25,8 +25,8 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
       const run = productStore.getActiveRun(sessionId);
       return !run ? 'idle' : run.status === 'awaiting_approval' ? 'awaiting_approval' : 'running';
     },
-    run: (sessionId, runId, prompt) => executeHeadlessRun(store, options, {
-      runId, sessionId, prompt, permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
+    run: (sessionId, runId, prompt, workspacePath) => executeHeadlessRun(store, options, {
+      runId, sessionId, prompt, workspacePath, permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
     }),
     abort: (sessionId) => { productStore.abortSessionRun(sessionId); },
   }, dataDir);

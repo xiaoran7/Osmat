@@ -32,7 +32,7 @@ export interface TeamHost {
   createSession(team: AgentTeam, name: string, modelId?: string): string;
   sessionExists(sessionId: string): boolean;
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
-  run(sessionId: string, runId: string, prompt: string): Promise<HeadlessRunResult>;
+  run(sessionId: string, runId: string, prompt: string, workspacePath?: string): Promise<HeadlessRunResult>;
   /** Stops whatever the conversation is running, including a run the user started there. */
   abort(sessionId: string): void;
 }
@@ -219,7 +219,7 @@ export class TeamService {
     const before = this.lastSeq(team);
     let result: HeadlessRunResult;
     try {
-      result = await this.host.run(member.sessionId, runId, prompt);
+      result = await this.host.run(member.sessionId, runId, prompt, member.role === 'worker' ? team.workspacePath : undefined);
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }

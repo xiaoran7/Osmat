@@ -17,13 +17,13 @@ function harness() {
   const running = new Map<string, { runId: string; prompt: string; finish: (result: HeadlessRunResult) => void }>();
   const busy = new Set<string>();
   const deleted = new Set<string>();
-  const started: Array<{ sessionId: string; prompt: string }> = [];
+  const started: Array<{ sessionId: string; prompt: string; workspacePath?: string }> = [];
   const host: TeamHost = {
     createSession: (_team, name) => `s-${name}`,
     sessionExists: (id) => !deleted.has(id),
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
-    run: (sessionId, runId, prompt) => new Promise((resolve) => {
-      started.push({ sessionId, prompt });
+    run: (sessionId, runId, prompt, workspacePath) => new Promise((resolve) => {
+      started.push({ sessionId, prompt, workspacePath });
       running.set(sessionId, { runId, prompt, finish: (result) => { running.delete(sessionId); resolve(result); } });
     }),
     abort: (sessionId) => {
@@ -41,6 +41,16 @@ function harness() {
 const MINUTE = 60_000;
 
 describe('TeamService', () => {
+  it('runs members in the team workspace whatever their conversation was switched to', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x', workspacePath: '/repo' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    await h.finish('s-a');
+    expect(h.started.map((run) => run.workspacePath)).toEqual(['/repo', undefined]);
+    service.dispose();
+  });
+
   it('stops a member that is running from its own conversation', async () => {
     const h = harness();
     const service = h.open();
