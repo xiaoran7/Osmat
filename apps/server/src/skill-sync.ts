@@ -236,7 +236,7 @@ export class DiskSkillSynchronizer {
   }
 }
 
-function sameRealPath(dirA: string | null | undefined, dirB: string): boolean {
+export function sameRealPath(dirA: string | null | undefined, dirB: string): boolean {
   if (!dirA || !existsSync(dirA) || !existsSync(dirB)) return false;
   try {
     return realpathSync(dirA) === realpathSync(dirB);

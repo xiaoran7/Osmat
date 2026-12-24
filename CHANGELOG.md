@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · ACP 隔离、私密记忆深层脱敏与生命周期加固
+
+- 加固 ACP 私密记忆脱敏（`acp-memory-redaction.ts` 与 `osmat-acp-plugin-bridge.ts`）：支持有界递归（深度 `<= 4`）扫描嵌套对象、数组与顶层/内层字符串化 JSON 载荷；当有界扫描触及深度上限或 JSON 截断无法确认时回退识别残余记忆标记并脱敏，阻止私密记忆正文外泄。
+- 严格隔离 ACP 桥接主目录与凭据（`osmat-acp-plugin-bridge.ts`）：显式指定 `OSMAT_HOME`/`OSMAT_DATA_DIR` 时不再回退 `DEFAULT_DATA_DIR`、`~/.Osmat` 或 `:4390`，未传 `OSMAT_LOCAL_HUB_TOKEN` 时仅同源附加运行时文件 token；在 `stdin` 关闭与 `SIGINT`/`SIGTERM` 时幂等中止所有活跃 hub 运行（保留主线按会话串行与预响应头取消围栏）。
+- 补齐独立 ACP 项目级技能与工作区/MCP 生命周期（`context-bootstrap.ts`、`acp-server.ts`、`acp-session-helpers.ts`、`production-executors.ts`、`arbiter-workspace-ops.ts`、`routes-collab.ts`）：按 `builtin < global < project` 分层加载 `<workspaceDir>/.Osmat/skills/`（禁止经全局 `skill_manage` 修改或持久化至全局主目录）；宿主/本地 MCP/后台进程工具统一绑定 `prep.workspace` 与 `prep.effectiveRoot`，新增 `OsmatAcpServer.dispose()` 并接入主线非阻塞 `attachAcpStdioServer` EOF/信号关闭流程释放 MCP 连接池。
+
 - 修复 `resumeCandidate` 乐观打开候选会话时提前自增 `navigationEpochRef` 与未同步 `sessionsRef.current` 导致 `connect` 完成后跳过权威 `hub_session_id` 重绑、`refreshActiveHistory` 刷新及失败回滚的问题；同时基于 `#280` 保留稳定的 `hubSessionId`/`clientCmdId` 与 `reconcileUnknownCandidateConnect` 查单对账，避免未知回执被当成明确失败回滚或在超时切换会话、迟到回执与重试时抢焦点或新建重复会话，并将候选连接相关纯函数与对账逻辑收拢至独立模块 `apps/web/src/lib/remoteCandidateConnect.ts`（`apps/web/test/candidate-resume-epoch.test.ts`）。
 
 ### 2026-12-23 · 本机直连回读、AbortSignal 穿透与 Android Socket 即时中止
