@@ -305,6 +305,21 @@ export function mergeDiscoveryCandidates(
   return Array.from(byId.values()).sort((a, b) => readActivityAtMs(b) - readActivityAtMs(a));
 }
 
+export function buildLocalDirectDiscovery(
+  cloudDiscovery: Record<string, unknown> | null,
+  live: { candidates: Array<Record<string, unknown>> | null; discoveryPartial: boolean; codexGoal: boolean },
+  mergedCandidates: Array<Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const localComplete = live.candidates !== null && !live.discoveryPartial;
+  return {
+    ...(cloudDiscovery ?? {}),
+    candidates: mergedCandidates,
+    has_more: !localComplete,
+    ...(localComplete ? { truncated: false } : {}),
+    codex_goal: live.codexGoal,
+  };
+}
+
 export function inferProviderFromBinding(binding: Record<string, unknown>): string {
   const explicit = typeof binding.provider === 'string' && binding.provider.trim()
     ? binding.provider.trim()
@@ -381,6 +396,7 @@ export function mergeDedupedRemoteSessions(
     if (provKey) sessionIdxByProviderKey.set(provKey, nextIdx);
   }
 
+  const liveHostGen = liveHostGeneration.trim();
   for (const binding of liveSessions) {
     const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
     if (!hid) continue;
@@ -394,6 +410,7 @@ export function mergeDedupedRemoteSessions(
     if (existingIdx !== undefined) {
       const prev = getAt(existingIdx);
       const prevBinding = asObj(prev.binding) ?? {};
+      const sameHubId = (prevBinding.hub_session_id ?? prev.hub_session_id) === hid;
       const safeWsPath = resolvePreferredWorkspacePath(
         prevBinding.workspace_path ?? prev.workspace_path,
         binding.workspace_path,
@@ -403,17 +420,40 @@ export function mergeDedupedRemoteSessions(
       const incomingActivityMs = readActivityAtMs(binding);
       // Treat live local snapshot as stale ONLY when it carries an explicit older timestamp.
       const incomingStale = prevActivityMs > 0 && incomingActivityMs > 0 && incomingActivityMs < prevActivityMs;
+      const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
+      if (
+        !sameHubId &&
+        (incomingStale ||
+          remoteSessionPriorityScore({ ...binding, online: true }) < remoteSessionPriorityScore(prev))
+      ) {
+        setAt(existingIdx, {
+          ...prev,
+          provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
+          online: true,
+          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+          ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
+          ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
+          binding: {
+            ...prevBinding,
+            ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+            ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
+            ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
+          },
+        });
+        sessionIdxByKey.set(hubKey, existingIdx);
+        if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
+        continue;
+      }
       const freshExecState = prevBinding.execution_state ?? prev.execution_state;
       const freshControl = prevBinding.control_connected ?? prev.control_connected;
       const freshTurnId = prevBinding.current_turn_id !== undefined ? prevBinding.current_turn_id : prev.current_turn_id;
-      const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
       setAt(existingIdx, {
         ...prev,
-        gateway_history: prev.gateway_history === true && (prevBinding.hub_session_id ?? prev.hub_session_id) === hid,
+        gateway_history: prev.gateway_history === true && sameHubId,
         hub_session_id: hid,
         provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
         online: true,
-        host_generation: liveHostGeneration,
+        ...(liveHostGen ? { host_generation: liveHostGen } : {}),
         execution_state: incomingStale
           ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
           : (binding.execution_state ?? prev.execution_state),
@@ -430,6 +470,7 @@ export function mergeDedupedRemoteSessions(
         binding: {
           ...prevBinding,
           ...binding,
+          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
           ...(incomingStale && freshExecState !== undefined ? { execution_state: freshExecState } : {}),
           ...(incomingStale && freshControl !== undefined ? { control_connected: freshControl } : {}),
           ...(incomingStale && freshTurnId !== undefined ? { current_turn_id: freshTurnId } : {}),
@@ -454,6 +495,7 @@ export function mergeDedupedRemoteSessions(
         control_connected: Boolean(binding.control_connected),
         binding: {
           ...binding,
+          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },
       }));

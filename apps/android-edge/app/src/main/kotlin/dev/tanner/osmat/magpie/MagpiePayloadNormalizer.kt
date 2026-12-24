@@ -100,6 +100,24 @@ internal object MagpiePayloadNormalizer {
         else -> emptyList()
     }
 
+    internal fun resolveUsageTotalTokens(
+        raw: JsonObject,
+        input: Double,
+        output: Double,
+        cacheRead: Double,
+        cacheWrite: Double = 0.0,
+    ): Double {
+        firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
+        if (raw["separate_cache"].boolOrNull() == true ||
+            raw["separateCache"].boolOrNull() == true ||
+            cacheWrite > 0.0 ||
+            cacheRead > input
+        ) {
+            return input + output + cacheRead + cacheWrite
+        }
+        return input + output
+    }
+
     fun normalizeUsageSummary(
         raw: JsonObject?,
         window: String = "24h",
@@ -122,8 +140,7 @@ internal object MagpiePayloadNormalizer {
         val output = firstNum(totals, "output_tokens", "outputTokens", "output")
         val cacheRead = firstNum(totals, "cache_read_tokens", "cacheReadTokens", "cache_read")
         val cacheWrite = firstNum(totals, "cache_write_tokens", "cacheWriteTokens", "cache_write")
-        val totalTokens = firstOptNum(totals, "total_tokens", "totalTokens", "tokens")
-            ?: (input + output + cacheRead + cacheWrite)
+        val totalTokens = resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite)
         val byModel = normalizeBucketList(o["by_model"] ?: o["byModel"] ?: o["models"]).take(24)
         val byProvider = normalizeBucketList(o["by_provider"] ?: o["byProvider"] ?: o["providers"]).take(24)
         val byAccount = normalizeBucketList(o["by_account"] ?: o["byAccount"] ?: o["accounts"]).take(24)
@@ -295,13 +312,13 @@ internal object MagpiePayloadNormalizer {
             val ts = parseIsoTimestampMs(entry.objOrNull()?.get("time").strOrNull())
             ts != null && ts + DAY_MS >= cutoffMs
         }
-        val pool = if (selected.isNotEmpty()) selected else series.takeLast(daysBack)
 
         var requests = 0.0
         var inputTokens = 0.0
         var outputTokens = 0.0
         var cacheReadTokens = 0.0
         var cacheWriteTokens = 0.0
+        var totalTokens = 0.0
         var costUsd = 0.0
         var errors = 0.0
         val modelMap = LinkedHashMap<String, MutableUsageBucket>()
@@ -315,13 +332,18 @@ internal object MagpiePayloadNormalizer {
             prev.costUsd += firstNum(bo, "cost", "costUsd", "cost_usd")
         }
 
-        for (item in pool) {
+        for (item in selected) {
             val eo = item.objOrNull() ?: continue
+            val bInput = firstNum(eo, "input", "input_tokens", "inputTokens")
+            val bOutput = firstNum(eo, "output", "output_tokens", "outputTokens")
+            val bCacheRead = firstNum(eo, "cache_read", "cache_read_tokens", "cacheReadTokens")
+            val bCacheWrite = firstNum(eo, "cache_write", "cache_write_tokens", "cacheWriteTokens")
             requests += firstNum(eo, "calls", "requests")
-            inputTokens += firstNum(eo, "input", "input_tokens")
-            outputTokens += firstNum(eo, "output", "output_tokens")
-            cacheReadTokens += firstNum(eo, "cache_read", "cache_read_tokens")
-            cacheWriteTokens += firstNum(eo, "cache_write", "cache_write_tokens")
+            inputTokens += bInput
+            outputTokens += bOutput
+            cacheReadTokens += bCacheRead
+            cacheWriteTokens += bCacheWrite
+            totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite)
             costUsd += firstNum(eo, "cost", "cost_usd")
             errors += firstNum(eo, "errors")
             val by = eo["by"].objOrNull() ?: continue
@@ -338,7 +360,7 @@ internal object MagpiePayloadNormalizer {
             putNumber("outputTokens", outputTokens)
             putNumber("cacheReadTokens", cacheReadTokens)
             putNumber("cacheWriteTokens", cacheWriteTokens)
-            putNumber("totalTokens", inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens)
+            putNumber("totalTokens", totalTokens)
             putNumber("costUsd", costUsd)
             putNumber("errors", errors)
             put("byModel", JsonArray(byModel))
@@ -350,7 +372,8 @@ internal object MagpiePayloadNormalizer {
         val input = firstNum(o, "input_tokens", "inputTokens", "input")
         val output = firstNum(o, "output_tokens", "outputTokens", "output")
         val cacheRead = firstNum(o, "cache_read_tokens", "cacheReadTokens", "cache_read")
-        val total = firstOptNum(o, "total_tokens", "totalTokens", "tokens") ?: (input + output + cacheRead)
+        val cacheWrite = firstNum(o, "cache_write_tokens", "cacheWriteTokens", "cache_write")
+        val total = resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite)
         return MutableUsageBucket(
             key = key,
             label = firstNonEmptyStr(o, "label", "name") ?: key,

@@ -618,6 +618,8 @@ export async function browseRemoteFsDirs(runnerId: string, path?: string, signal
   return fetchRemoteJson<RemoteFsDirsResponse>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/fs/dirs${qs}`, { signal: remoteRequestSignal(signal) });
 }
 
+const MISSING_ROUTE_404_CODE_RE = /^(?:HTTP_404|INVALID_JSON|not_found|route_not_found|unsupported_endpoint|not_implemented|unsupported|unknown_action|invalid_action)$/i;
+
 export async function fetchSessionFiles(
   runnerId: string, hubSessionId: string, action: 'list' | 'read', path: string, signal?: AbortSignal,
 ) {
@@ -632,10 +634,15 @@ export async function fetchSessionFiles(
     signal,
   });
   if (result.ok && result.data) return result.data;
-  if (result.status === 404 || result.status === 501 || result.errorCode === 'unsupported_host_rpc_action') {
+  const errorCode = result.errorCode?.trim();
+  if (
+    result.status === 501 ||
+    errorCode === 'unsupported_host_rpc_action' ||
+    (result.status === 404 && (!errorCode || MISSING_ROUTE_404_CODE_RE.test(errorCode)))
+  ) {
     throw new Error('当前网关或工作站不支持项目文件，请升级后重试');
   }
-  switch (result.errorCode) {
+  switch (errorCode) {
     case 'session_not_bound': throw new Error('请先连接该远端会话，再查看项目文件');
     case 'binary_file': throw new Error('仅支持预览 UTF-8 文本文件');
     case 'workspace_path_forbidden':
