@@ -540,12 +540,14 @@ export function buildAgentHubSidebarModel(params: {
   }
 
   const isBetterBoundItem = (candidateItem: AgentHubSidebarItem, existingItem: AgentHubSidebarItem): boolean => {
-    const activityDiff = (candidateItem.lastActivityAtMs ?? 0) - (existingItem.lastActivityAtMs ?? 0);
-    if (activityDiff !== 0) return activityDiff > 0;
     const priDiff = statusPriority(candidateItem) - statusPriority(existingItem);
     if (priDiff !== 0) return priDiff > 0;
     if (candidateItem.controlConnected !== existingItem.controlConnected) return candidateItem.controlConnected;
-    return false;
+    const pendingDiff = candidateItem.pendingCount - existingItem.pendingCount;
+    if (pendingDiff !== 0) return pendingDiff > 0;
+    const activityDiff = (candidateItem.lastActivityAtMs ?? 0) - (existingItem.lastActivityAtMs ?? 0);
+    if (activityDiff !== 0) return activityDiff > 0;
+    return candidateItem.key < existingItem.key;
   };
 
   for (const sess of sessions) {

@@ -1,9 +1,11 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  execAdbFile,
   listConnectedAdbDevicesFast,
+  type AdbCommandRunner,
   type AdbExecInvocation,
 } from '../src/android-apk-inspector.js';
 import {
@@ -26,21 +28,18 @@ function makeTmpDir(prefix = 'osmat-adb-abort-'): string {
 }
 
 /**
- * Creates an executable fake `adb` binary backed by Node so real `execFile`
- * abort and timeout semantics can be tested deterministically cross-platform.
+ * Creates an `adbRunner` backed by real `execAdbFile` invoking `process.execPath` directly.
+ * Avoids `.cmd` wrappers on Windows (Node >= 20.12.2 / 24 throws synchronous `EINVAL` without
+ * `shell: true`, and `shell: true` risks orphan child `node.exe` processes on abort).
  */
-function createFakeAdbBin(dir: string, scriptBody: string): string {
+function createNodeAdbRunner(dir: string, scriptBody: string): AdbCommandRunner {
   const jsPath = join(dir, 'fake-adb.mjs');
   writeFileSync(jsPath, scriptBody, 'utf8');
-  if (process.platform === 'win32') {
-    const cmdPath = join(dir, 'fake-adb.cmd');
-    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, 'utf8');
-    return cmdPath;
-  }
-  const shPath = join(dir, 'fake-adb.sh');
-  writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8');
-  chmodSync(shPath, 0o755);
-  return shPath;
+  return (inv) =>
+    execAdbFile(
+      { ...inv, command: process.execPath, args: [jsPath, ...inv.args] },
+      1024 * 1024,
+    );
 }
 
 afterEach(() => {
@@ -88,7 +87,7 @@ describe('ADB AbortSignal propagation and timeout classification', () => {
     // Case 1: slow `adb devices` aborted mid-flight
     const slowDevicesDir = join(dir, 'slow-devices');
     mkdirSync(slowDevicesDir, { recursive: true });
-    const slowDevicesBin = createFakeAdbBin(
+    const slowDevicesRunner = createNodeAdbRunner(
       slowDevicesDir,
       `setTimeout(() => { console.log('List of devices attached\\nEMU-1\\tdevice'); }, 10_000);\n`,
     );
@@ -97,7 +96,7 @@ describe('ADB AbortSignal propagation and timeout classification', () => {
     const t0 = performance.now();
     const res1 = await executeInteractiveTerminal(
       { command: 'echo hi', engine: 'termux', timeoutMs: 5_000 },
-      { workspace: ws, sessionCwds: new Map(), adbBinPath: slowDevicesBin, signal: ac1.signal },
+      { workspace: ws, sessionCwds: new Map(), adbRunner: slowDevicesRunner, signal: ac1.signal },
     );
     expect(performance.now() - t0).toBeLessThan(3_000);
     expect(res1.ok).toBe(false);
@@ -108,7 +107,7 @@ describe('ADB AbortSignal propagation and timeout classification', () => {
     // Case 2: fast `adb devices`, slow `adb shell` aborted mid-flight
     const slowShellDir = join(dir, 'slow-shell');
     mkdirSync(slowShellDir, { recursive: true });
-    const slowShellBin = createFakeAdbBin(
+    const slowShellRunner = createNodeAdbRunner(
       slowShellDir,
       `const args = process.argv.slice(2);
 if (args[0] === 'devices') {
@@ -123,7 +122,7 @@ setTimeout(() => { console.log('too late'); }, 10_000);
     const t1 = performance.now();
     const res2 = await executeInteractiveTerminal(
       { command: 'sleep 10', engine: 'shizuku-shell', timeoutMs: 5_000 },
-      { workspace: ws, sessionCwds: new Map(), adbBinPath: slowShellBin, signal: ac2.signal },
+      { workspace: ws, sessionCwds: new Map(), adbRunner: slowShellRunner, signal: ac2.signal },
     );
     expect(performance.now() - t1).toBeLessThan(3_000);
     expect(res2.ok).toBe(false);
@@ -135,7 +134,7 @@ setTimeout(() => { console.log('too late'); }, 10_000);
   it('reports timedOut: true and exitCode: 124 when termux or shizuku-shell exceeds timeoutMs', async () => {
     const dir = makeTmpDir();
     const ws = new NodeWorkspaceOperations(dir);
-    const fakeBin = createFakeAdbBin(
+    const slowRunner = createNodeAdbRunner(
       dir,
       `const args = process.argv.slice(2);
 if (args[0] === 'devices') {
@@ -148,13 +147,13 @@ setTimeout(() => { console.log('never'); }, 10_000);
 
     for (const engine of ['termux', 'shizuku-shell'] as const) {
       const res = await executeInteractiveTerminal(
-        { command: 'sleep 10', engine, timeoutMs: 150 },
-        { workspace: ws, sessionCwds: new Map(), adbBinPath: fakeBin },
+        { command: 'sleep 10', engine, timeoutMs: 200 },
+        { workspace: ws, sessionCwds: new Map(), adbRunner: slowRunner },
       );
       expect(res.ok).toBe(false);
       expect(res.exitCode).toBe(124);
       expect(res.timedOut).toBe(true);
-      expect(res.stderr).toContain('Command timed out after 150ms');
+      expect(res.stderr).toContain('Command timed out after 200ms');
     }
   });
 
@@ -216,9 +215,7 @@ setTimeout(() => { console.log('never'); }, 10_000);
   it('does not poison fastAdbDevicesCache when listConnectedAdbDevicesFast is aborted', async () => {
     const dir = makeTmpDir();
     const markerFile = join(dir, 'called-once.txt');
-    const fakeBin = createFakeAdbBin(
-      dir,
-      `import { existsSync, writeFileSync } from 'node:fs';
+    const scriptBody = `import { existsSync, writeFileSync } from 'node:fs';
 const marker = ${JSON.stringify(markerFile)};
 if (!existsSync(marker)) {
   writeFileSync(marker, '1');
@@ -227,22 +224,87 @@ if (!existsSync(marker)) {
   console.log('List of devices attached\\nFRESH-SERIAL\\tdevice');
   process.exit(0);
 }
-`,
-    );
+`;
 
-    // 1. Pre-aborted call returns empty without touching cache or spawning
+    const waitForFile = async (filePath: string, timeoutMs = 2_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!existsSync(filePath) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    // Cross-platform real `execFile` path via `process.execPath` (no `.cmd` wrapper on Windows)
+    const runner = createNodeAdbRunner(dir, scriptBody);
     const preAc = new AbortController();
     preAc.abort();
-    expect(await listConnectedAdbDevicesFast({ adbBinPath: fakeBin, signal: preAc.signal })).toEqual([]);
+    expect(await listConnectedAdbDevicesFast({ adbRunner: runner, signal: preAc.signal })).toEqual([]);
+    expect(existsSync(markerFile)).toBe(false);
 
-    // 2. Mid-flight abort during real `adb devices` returns empty and does NOT cache []
     const midAc = new AbortController();
-    setTimeout(() => midAc.abort(), 120);
-    expect(await listConnectedAdbDevicesFast({ adbBinPath: fakeBin, signal: midAc.signal })).toEqual([]);
+    const midPromise = listConnectedAdbDevicesFast({ adbRunner: runner, signal: midAc.signal });
+    await waitForFile(markerFile);
+    midAc.abort();
+    expect(await midPromise).toEqual([]);
 
-    // 3. Subsequent non-aborted call immediately runs fresh probe and sees FRESH-SERIAL
-    const fresh = await listConnectedAdbDevicesFast({ adbBinPath: fakeBin });
+    const fresh = await listConnectedAdbDevicesFast({ adbRunner: runner });
     expect(fresh).toEqual([{ serial: 'FRESH-SERIAL', state: 'device' }]);
+
+    // On POSIX, also verify the host `adbBinPath` path does not write aborted results into `fastAdbDevicesCache`
+    if (process.platform !== 'win32') {
+      const cacheDir = join(dir, 'posix-cache');
+      mkdirSync(cacheDir, { recursive: true });
+      const cacheMarker = join(cacheDir, 'called-once.txt');
+      const jsPath = join(cacheDir, 'fake-adb.mjs');
+      writeFileSync(
+        jsPath,
+        scriptBody.replace(JSON.stringify(markerFile), JSON.stringify(cacheMarker)),
+        'utf8',
+      );
+      const shPath = join(cacheDir, 'fake-adb.sh');
+      writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8');
+      chmodSync(shPath, 0o755);
+
+      const preCacheAc = new AbortController();
+      preCacheAc.abort();
+      expect(await listConnectedAdbDevicesFast({ adbBinPath: shPath, signal: preCacheAc.signal })).toEqual([]);
+      expect(existsSync(cacheMarker)).toBe(false);
+
+      const midCacheAc = new AbortController();
+      const midCachePromise = listConnectedAdbDevicesFast({ adbBinPath: shPath, signal: midCacheAc.signal });
+      await waitForFile(cacheMarker);
+      midCacheAc.abort();
+      expect(await midCachePromise).toEqual([]);
+
+      const freshCached = await listConnectedAdbDevicesFast({ adbBinPath: shPath });
+      expect(freshCached).toEqual([{ serial: 'FRESH-SERIAL', state: 'device' }]);
+    }
+  });
+
+  it('converts synchronous execFile spawn errors into structured AdbExecResult instead of rejecting', async () => {
+    const invalidArgRes = await execAdbFile(
+      { command: process.execPath, args: ['invalid\0arg'], windowsHide: true, timeoutMs: 2_000 },
+      1024 * 1024,
+    );
+    expect(invalidArgRes.stdout).toBe('');
+    expect(invalidArgRes.exitCode).toBe(1);
+    expect(invalidArgRes.timedOut).toBe(false);
+    expect(invalidArgRes.aborted).toBe(false);
+    expect(invalidArgRes.stderr.length).toBeGreaterThan(0);
+
+    if (process.platform === 'win32') {
+      const dir = makeTmpDir();
+      const cmdPath = join(dir, 'fake.cmd');
+      writeFileSync(cmdPath, '@echo off\r\necho hi\r\n', 'utf8');
+      const cmdRes = await execAdbFile(
+        { command: cmdPath, args: [], windowsHide: true, timeoutMs: 2_000 },
+        1024 * 1024,
+      );
+      expect(cmdRes.stdout).toBe('');
+      expect(cmdRes.exitCode).toBe(1);
+      expect(cmdRes.timedOut).toBe(false);
+      expect(cmdRes.aborted).toBe(false);
+      expect(cmdRes.stderr.length).toBeGreaterThan(0);
+    }
   });
 
   it('preserves backward compatibility with custom adbRunner returning { stdout, stderr, exitCode }', async () => {

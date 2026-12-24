@@ -446,21 +446,29 @@ async function invokeHttpMcp(
       return { ok: false, status: res.status, error: `HTTP ${res.status}: Redirect blocked for MCP server "${cfg.name}".` };
     }
     const nextSessionId = res.headers.get('mcp-session-id') || sessionId;
-    const text = await res.text().catch(() => '');
     if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}: ${text.trim().slice(0, 300) || res.statusText}` };
+      const errText = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: `HTTP ${res.status}: ${errText.trim().slice(0, 300) || res.statusText}` };
     }
+    const text = await res.text();
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     const isNotification = payload.id === undefined;
     if (ct.includes('text/event-stream')) {
+      if (isNotification) return { ok: true, status: res.status, sessionId: nextSessionId };
       const msgs = parseSseJsonRpcMessages(text);
-      const target = msgs.find((m) => m.id === payload.id) ?? msgs[msgs.length - 1];
+      const target = msgs.find((m) => m.id === payload.id);
       if (target) return { ok: true, status: res.status, msg: target, sessionId: nextSessionId };
+      return {
+        ok: false,
+        status: res.status,
+        error: msgs.length > 0 ? 'Missing matching JSON-RPC response ID in SSE MCP stream.' : 'Empty SSE MCP response.',
+      };
+    }
+    if (!text.trim()) {
       return isNotification
         ? { ok: true, status: res.status, sessionId: nextSessionId }
-        : { ok: false, status: res.status, error: 'Empty SSE MCP response.' };
+        : { ok: false, status: res.status, error: 'Empty HTTP MCP response.' };
     }
-    if (!text.trim()) return { ok: true, status: res.status, sessionId: nextSessionId };
     const parsed = JSON.parse(text);
     return isPlainRecord(parsed)
       ? { ok: true, status: res.status, msg: parsed, sessionId: nextSessionId }
@@ -469,10 +477,16 @@ async function invokeHttpMcp(
 
   const finalizeCall = (call: { ok: boolean; msg?: Record<string, unknown>; error?: string }): McpInvokeResult => {
     if (!call.ok) return { ok: false, error: call.error };
-    if (call.msg && isPlainRecord(call.msg.error)) {
+    if (!call.msg) {
+      return { ok: false, error: 'Missing JSON-RPC response payload from HTTP MCP server.' };
+    }
+    if (isPlainRecord(call.msg.error)) {
       return { ok: false, error: String(call.msg.error.message ?? JSON.stringify(call.msg.error)) };
     }
-    const result = call.msg?.result;
+    if (!Object.prototype.hasOwnProperty.call(call.msg, 'result')) {
+      return { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server: missing result.' };
+    }
+    const result = call.msg.result;
     const isToolErr = isPlainRecord(result) && result.isError === true;
     return { ok: !isToolErr, result, ...(isToolErr ? { error: extractMcpTextContent(result) } : {}) };
   };

@@ -172,6 +172,84 @@ describe('@osmat/plugins', () => {
     expect(Object.prototype.hasOwnProperty.call(protoPruned.profile.tierOverrides, '__proto__')).toBe(false);
   });
 
+  it('strips a leading UTF-8 BOM in JSONC while preserving interior BOMs and empty/malformed fallbacks', () => {
+    // 1. BOM-prefixed valid JSONC with no comments or trailing commas (fast-return path)
+    const plainBom = '\uFEFF{"profileName": "Win Notepad", "compactionThresholdPct": 82}';
+    expect(stripJsoncToCleanJson(plainBom)).toBe('{"profileName": "Win Notepad", "compactionThresholdPct": 82}');
+    const plainRes = parseAndPruneDiyJsonc(plainBom);
+    expect(plainRes.diagnostics).toEqual([]);
+    expect(plainRes.profile.profileName).toBe('Win Notepad');
+    expect(plainRes.profile.compactionThresholdPct).toBe(82);
+
+    // 2. BOM-prefixed JSONC with line comments, block comments, and trailing commas
+    const commentedBom = `\uFEFF{
+      // Windows editor comment
+      "profileName": "Win Commented",
+      /* block
+         comment */
+      "selfHostedSiteUrl": "https://hub.example.com",
+      "forcedGuards": [
+        "truncated-tool-reject",
+      ],
+    }`;
+    const parsedCommented = JSON.parse(stripJsoncToCleanJson(commentedBom)) as {
+      profileName: string;
+      selfHostedSiteUrl: string;
+      forcedGuards: string[];
+    };
+    expect(parsedCommented.profileName).toBe('Win Commented');
+    expect(parsedCommented.selfHostedSiteUrl).toBe('https://hub.example.com');
+    expect(parsedCommented.forcedGuards).toEqual(['truncated-tool-reject']);
+    const commentedRes = parseAndPruneDiyJsonc(commentedBom);
+    expect(commentedRes.diagnostics).toEqual([]);
+    expect(commentedRes.profile.profileName).toBe('Win Commented');
+    expect(commentedRes.profile.selfHostedSiteUrl).toBe('https://hub.example.com');
+    expect(commentedRes.profile.forcedGuards).toEqual(['truncated-tool-reject']);
+
+    // 3. BOM-prefixed JSONC with one invalid leaf preserves valid leaves and prunes only the invalid leaf
+    const partialBom = '\uFEFF{"profileName": "Win Partial", "compactionThresholdPct": 999}';
+    const partialRes = parseAndPruneDiyJsonc(partialBom);
+    expect(partialRes.profile.profileName).toBe('Win Partial');
+    expect(partialRes.profile.compactionThresholdPct).toBe(DEFAULT_DIY_PROFILE.compactionThresholdPct);
+    expect(partialRes.diagnostics).toEqual([
+      expect.objectContaining({
+        path: 'compactionThresholdPct',
+        action: 'pruned_invalid_leaf',
+      }),
+    ]);
+
+    // 4. Preserve \uFEFF inside JSON string literals (both with and without leading BOM)
+    const innerBomWithLead = '\uFEFF{"customSystemPreamble": "keep-\uFEFF-inside"}';
+    const innerLeadRes = parseAndPruneDiyJsonc(innerBomWithLead);
+    expect(innerLeadRes.diagnostics).toEqual([]);
+    expect(innerLeadRes.profile.customSystemPreamble).toBe('keep-\uFEFF-inside');
+
+    const innerBomOnly = '{"customSystemPreamble": "still-\uFEFF-intact"}';
+    expect(stripJsoncToCleanJson(innerBomOnly)).toBe(innerBomOnly);
+    expect(parseAndPruneDiyJsonc(innerBomOnly).profile.customSystemPreamble).toBe('still-\uFEFF-intact');
+
+    // 5. BOM-only and BOM+whitespace empty inputs still trigger empty-input applied_fallback
+    expect(stripJsoncToCleanJson('\uFEFF')).toBe('');
+    for (const emptyBom of ['\uFEFF', '\uFEFF  \n\t']) {
+      const emptyRes = parseAndPruneDiyJsonc(emptyBom);
+      expect(emptyRes.profile.profileName).toBe(DEFAULT_DIY_PROFILE.profileName);
+      expect(emptyRes.diagnostics).toEqual([
+        expect.objectContaining({
+          path: '$',
+          action: 'applied_fallback',
+          message: expect.stringContaining('Empty JSONC input'),
+        }),
+      ]);
+    }
+
+    // Malformed JSONC after a leading BOM still falls back cleanly
+    const malformedBom = parseAndPruneDiyJsonc('\uFEFF{"profileName": }');
+    expect(malformedBom.profile.profileName).toBe(DEFAULT_DIY_PROFILE.profileName);
+    expect(malformedBom.diagnostics).toEqual([
+      expect.objectContaining({ path: '$', action: 'applied_fallback' }),
+    ]);
+  });
+
   it('preserves base profile collections when all incoming leaves are pruned, while honoring explicit empty overrides', () => {
     const baseProfile = {
       ...DEFAULT_DIY_PROFILE,
@@ -292,7 +370,7 @@ describe('@osmat/plugins', () => {
     expect(hermesAlias.find((m) => m.id === 'hermes-cloud')?.enabled).toBe(true);
   });
 
-  it('normalizes capitalized owned_by for wire protocol and never demotes frontier models via display_name speed labels', () => {
+  it('normalizes capitalized owned_by with native_endpoints and never demotes frontier models via display_name speed labels', () => {
     const anthropicCap = classifyMagpieModel({
       id: 'anthropic/claude-opus-4-6',
       display_name: 'Claude Opus 4.6 Fast',
@@ -301,6 +379,7 @@ describe('@osmat/plugins', () => {
       supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
       context_window: 1_000_000,
       max_output_tokens: 64_000,
+      native_endpoints: ['/v1/messages'],
       magpie_price: { input: 5, output: 25 },
     });
     expect(anthropicCap.preferredWireApi).toBe('anthropic-messages');
@@ -325,6 +404,7 @@ describe('@osmat/plugins', () => {
       display_name: 'Gemini 2.5 Pro',
       owned_by: 'Google',
       reasoning: true,
+      native_endpoints: ['/v1beta/models/gemini-2.5-pro:streamGenerateContent'],
     });
     expect(googleCap.preferredWireApi).toBe('gemini-generate-content');
 
@@ -340,5 +420,106 @@ describe('@osmat/plugins', () => {
     });
     expect(slugDemoted.tier).toBe('fast_weak');
     expect(slugDemoted.tierReasons.some((r) => r.includes('fast-weak-tokens(mini)'))).toBe(true);
+  });
+
+  it('defaults bare OpenAI-compatible models to openai-completions and parses standard gateway metadata', () => {
+    const bareClaude = classifyMagpieModel({ id: 'anthropic/claude-sonnet-4-6', owned_by: 'anthropic' });
+    expect(bareClaude.preferredWireApi).toBe('openai-completions');
+    expect(bareClaude.modalitiesUnknown).toBe(true);
+    expect(bareClaude.contextWindowUnknown).toBe(true);
+    expect(bareClaude.maxOutputTokensUnknown).toBe(true);
+    expect(bareClaude.reasoningUnknown).toBe(true);
+    expect(bareClaude.supportedEffortsUnknown).toBe(true);
+    expect(bareClaude.supportedEfforts).toEqual([]);
+
+    const explicitNoReasoning = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      reasoning: false,
+      supportedEfforts: [],
+    });
+    expect(explicitNoReasoning.reasoning).toBe(false);
+    expect(explicitNoReasoning.supportedEfforts).toEqual([]);
+    expect(explicitNoReasoning.reasoningUnknown).toBeUndefined();
+    expect(explicitNoReasoning.supportedEffortsUnknown).toBeUndefined();
+
+    const explicitReasoningFalseOnly = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      reasoning: false,
+    });
+    expect(explicitReasoningFalseOnly.reasoning).toBe(false);
+    expect(explicitReasoningFalseOnly.supportedEfforts).toEqual([]);
+    expect(explicitReasoningFalseOnly.reasoningUnknown).toBeUndefined();
+    expect(explicitReasoningFalseOnly.supportedEffortsUnknown).toBeUndefined();
+
+    const explicitEmptyEffortsOnly = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      supported_reasoning_levels: [],
+    });
+    expect(explicitEmptyEffortsOnly.supportedEfforts).toEqual([]);
+    expect(explicitEmptyEffortsOnly.supportedEffortsUnknown).toBeUndefined();
+
+    const explicitParamsNoReasoning = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      supported_parameters: ['tools', 'max_tokens'],
+    });
+    expect(explicitParamsNoReasoning.reasoning).toBe(false);
+    expect(explicitParamsNoReasoning.supportedEfforts).toEqual([]);
+    expect(explicitParamsNoReasoning.reasoningUnknown).toBeUndefined();
+    expect(explicitParamsNoReasoning.supportedEffortsUnknown).toBeUndefined();
+
+    const bareGemini = classifyMagpieModel({ id: 'google/gemini-2.5-pro', owned_by: 'google' });
+    expect(bareGemini.preferredWireApi).toBe('openai-completions');
+    expect(bareGemini.modalitiesUnknown).toBe(true);
+
+    const explicitDefaultLimits = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      context_length: 128_000,
+      max_completion_tokens: 8_192,
+    });
+    expect(explicitDefaultLimits.contextWindow).toBe(128_000);
+    expect(explicitDefaultLimits.maxOutputTokens).toBe(8_192);
+    expect(explicitDefaultLimits.contextWindowUnknown).toBeUndefined();
+    expect(explicitDefaultLimits.maxOutputTokensUnknown).toBeUndefined();
+
+    const openRouterModel = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      context_length: 200_000,
+      top_provider: { max_completion_tokens: 32_768 },
+      architecture: {
+        input_modalities: ['text', 'image'],
+        output_modalities: ['text'],
+      },
+      supported_parameters: ['tools', 'reasoning', 'max_tokens'],
+    });
+    expect(openRouterModel.preferredWireApi).toBe('openai-completions');
+    expect(openRouterModel.contextWindow).toBe(200_000);
+    expect(openRouterModel.maxOutputTokens).toBe(32_768);
+    expect(openRouterModel.contextWindowUnknown).toBeUndefined();
+    expect(openRouterModel.maxOutputTokensUnknown).toBeUndefined();
+    expect(openRouterModel.modalities.input).toEqual(['text', 'image']);
+    expect(openRouterModel.modalitiesUnknown).toBeUndefined();
+    expect(openRouterModel.reasoning).toBe(true);
+    expect(openRouterModel.supportedEfforts).toEqual(['low', 'medium', 'high']);
+
+    const vllmTextOnly = classifyMagpieModel({
+      id: 'Qwen/Qwen3-32B',
+      max_model_len: 131_072,
+      max_completion_tokens: 16_384,
+      architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+      supported_parameters: ['include_reasoning'],
+    });
+    expect(vllmTextOnly.preferredWireApi).toBe('openai-completions');
+    expect(vllmTextOnly.contextWindow).toBe(131_072);
+    expect(vllmTextOnly.maxOutputTokens).toBe(16_384);
+    expect(vllmTextOnly.modalities.input).toEqual(['text']);
+    expect(vllmTextOnly.modalitiesUnknown).toBeUndefined();
+    expect(vllmTextOnly.reasoning).toBe(true);
+    expect(vllmTextOnly.supportedEfforts).toEqual([]);
   });
 });
