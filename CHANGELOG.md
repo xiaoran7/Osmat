@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 服务端 FCM 推送与 Android 解析契约对齐：非测试推送统一补充确定性 `event_id` 与 `turn_id`（源自 `runId`），审批推送同时下发规范 `approval_id` 与兼容 `approvalId`；新增绕过桌面活跃静默的 `cancel_approval` 推送，并在 `POST /v1/approvals/:id` 处理完成或审批等待被中止时自动派发，同时在 Android `AgentHubFcmPayloadHandler` 中补充 `approvalId`/`runId` 兼容回退。
+
 ### 2026-12-23 · Harness 结构化确定性检查点提取与行边界结转
 
 - 抽离 `packages/harness/src/checkpoint-extractor.ts` 并在 `prepareCheckpoint` 中确定性提取陈旧 `delegate_subagent`（含 `filesModified` 合并）、`mode_handoff` 升级决策及 `exec_shell`/`bash`/`termux_exec`/失败 `tool_result` 摘要，保持同步、零模型调用且同构无 `node:*`/DOM 依赖。

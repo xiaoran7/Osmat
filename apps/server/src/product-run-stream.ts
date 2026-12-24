@@ -34,6 +34,23 @@ type PendingDeltaBuffer =
       bytes: number;
     };
 
+function dispatchCancelApprovalPush(
+  fcmPush: OsmatProductRouteOptions['fcmPush'],
+  params: { approvalId: string; sessionId?: string; runId?: string },
+): void {
+  if (!fcmPush || !params.approvalId.trim()) return;
+  void fcmPush
+    .sendNotification({
+      title: '',
+      body: '',
+      type: 'cancel_approval',
+      approvalId: params.approvalId,
+      sessionId: params.sessionId,
+      runId: params.runId,
+    })
+    .catch(() => {});
+}
+
 export function sanitizeIncomingImages(raw: unknown): WireImageAttachment[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const out: WireImageAttachment[] = [];
@@ -241,7 +258,9 @@ export function createDetachedRunEventSink(params: {
           resolveDecision(dec);
         };
         const onAbort = (): void => {
+          if (settled) return;
           finishDecision({ approved: false, reason: 'Run aborted while waiting for approval.' });
+          dispatchCancelApprovalPush(options.fcmPush, { approvalId, sessionId, runId });
         };
         signal.addEventListener('abort', onAbort, { once: true });
 
@@ -457,6 +476,11 @@ export async function handleDetachedRunControlRoute(
     }
     const signed = existing?.status === 'pending' ? signHardwareApproval(existing, approved) : existing;
     if (signed && signed !== existing) store.upsertApproval(signed);
+    dispatchCancelApprovalPush(options.fcmPush, {
+      approvalId: storeId,
+      sessionId: liveRes.sessionId ?? scopeSessionId,
+      runId: liveRes.runId ?? existing?.runId ?? scopeRunId,
+    });
     sendJson(res, 200, {
       ok: true,
       resumed: liveRes.found,
