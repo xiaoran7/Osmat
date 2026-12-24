@@ -321,12 +321,13 @@ export class ControlBrowser {
   }
 
   private async answerDialog(page: Page, dialog: Dialog): Promise<void> {
-    const answer = this.acceptDialog?.page === page ? this.acceptDialog : undefined;
+    // Leaving the page was asked for by the action itself, so its warning does not hold it back.
+    const answer = dialog.type() === 'beforeunload' ? {} : this.acceptDialog?.page === page ? this.acceptDialog : undefined;
     const seen = this.dialogs.get(page) ?? [];
     seen.push({ type: dialog.type(), message: dialog.message().slice(0, 1_000), accepted: Boolean(answer) });
     this.dialogs.set(page, seen.slice(-10));
     // The page may close or navigate before the answer arrives.
-    await (answer ? dialog.accept(answer.promptText) : dialog.dismiss()).catch(() => undefined);
+    await (answer ? dialog.accept('promptText' in answer ? answer.promptText : undefined) : dialog.dismiss()).catch(() => undefined);
   }
 
   upload(input: Record<string, unknown>): Promise<Record<string, unknown>> {

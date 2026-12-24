@@ -22,7 +22,7 @@ const PAGE = `<select aria-label="城市" onchange="document.title=this.value"><
 <button onclick="document.querySelector('input').click()">选择文件</button><p>等待中</p><a href="/next">下一页</a>`;
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html;charset=UTF-8');
-  response.end(request.url === '/next' ? '<h1>第二页</h1>' : PAGE);
+  response.end(request.url === '/warn' ? '<input aria-label="草稿"><script>addEventListener("beforeunload",e=>e.preventDefault())</script>' : request.url === '/next' ? '<h1>第二页</h1>' : PAGE);
 });
 const ref = (page: Record<string, unknown>, label: string) => String(page.snapshot).split('\n')
   .find(line => line.includes(label))?.match(/\[ref=(\w+)\]/)?.[1];
@@ -84,6 +84,15 @@ describe.runIf(hasBrowser)('in a real browser', () => {
     writeFileSync(join(dir, 'b.txt'), 'ok');
     page = await browser.upload({ tabId: page.tabId, ref: ref(page, '"选择文件"'), files: [join(dir, 'b.txt')] });
     expect(page.snapshot).toContain('收到 b.txt');
+  }, 20_000);
+
+  it('leaves a page that warns about unsaved changes', async () => {
+    const warned = await browser.run({ action: 'open', url: `${url}warn` });
+    const { tabId } = warned;
+    await browser.run({ action: 'fill', tabId, ref: ref(warned, 'textbox'), text: 'x' });
+    const left = await browser.run({ action: 'navigate', tabId, url: `${url}next` });
+    expect(left).toMatchObject({ url: `${url}next`, dialogs: [{ type: 'beforeunload', accepted: true }] });
+    await browser.run({ action: 'close', tabId });
   }, 20_000);
 
   it('goes back and forward, and says when there is nowhere to go', async () => {
