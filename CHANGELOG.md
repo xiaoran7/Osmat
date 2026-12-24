@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远程桌面画布键盘焦点退出无障碍增强
+
+- 远程桌面画布新增 `Ctrl+Alt+Esc` 焦点退出快捷键（`isCanvasFocusReleaseShortcut`）：在释放活跃拖拽/触控输入后将焦点移回顶栏退出按钮，同时保留 `Tab`、`Shift+Tab`、`Alt+Tab` 与单按 `Escape` 透传至远端桌面；为 `<canvas>` 绑定 `aria-describedby` 与双语 `.rd-focus-hint` 提示，并在 `:focus-visible` 时以高对比度胶囊浮层展示，消除 WCAG 2.2 SC 2.1.2 键盘陷阱。
+
 ### 2026-12-23 · 硬件遥测快照保留与离线执行器对账
 
 - 修复 `DeviceDetailSheet` 与 `ContextHostTelemetryCard` 在同设备手动刷新失败/超时或在线转离线时清空已采样 CPU/内存/磁盘与 `sampledAt` 的问题：改为经 `applySnapshot` 按 `deviceKey` 原子保存 `{ deviceKey, snapshot, receivedAtMs }`，保留 `#199` 按本机接收时间计算新鲜度与前后台/重连刷新能力；同设备失败或离线时保留最后有效读数、标记 `已过期` 并展示带手动重试按钮的行内 `role="alert"` 诊断提示条，切换 `targetDeviceKey`、解绑/关闭或旧响应晚到时零跨设备串台。

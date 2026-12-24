@@ -27,6 +27,17 @@ export interface CanvasKeyEventLike {
   isComposing?: boolean;
 }
 
+export function isCanvasFocusReleaseShortcut(event: CanvasKeyEventLike): boolean {
+  return (
+    event.key === 'Escape' &&
+    event.ctrlKey &&
+    event.altKey &&
+    !event.shiftKey &&
+    !event.metaKey &&
+    !event.isComposing
+  );
+}
+
 export function buildCanvasKeyInputPayload(event: CanvasKeyEventLike): RunnerDesktopInputPayload | null {
   if (!event.key || event.key === 'Unidentified' || event.isComposing || isBareModifierKey(event.key)) {
     return null;
