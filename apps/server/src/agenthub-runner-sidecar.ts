@@ -101,6 +101,7 @@ export class AgentHubRunnerSidecarManager {
   private readonly hostSupervisedWaitMs: number;
   private readonly fetchImpl: typeof fetch;
   private managedChild: ChildProcess | null = null;
+  private readonly intentionallyReaped = new WeakSet<ChildProcess>();
   private lastError: string | null = null;
   private portOccupiedByOther = false;
   private runnerStarting = false;
@@ -390,6 +391,7 @@ export class AgentHubRunnerSidecarManager {
 
   private async reapManagedChild(target: ChildProcess | null = this.managedChild): Promise<void> {
     if (target && target.exitCode === null) {
+      this.intentionallyReaped.add(target);
       await killProcessTreeSafe(target.pid ?? null, target);
     }
     if (target && this.managedChild === target) this.managedChild = null;
@@ -524,7 +526,7 @@ export class AgentHubRunnerSidecarManager {
       if (this.managedChild === child) this.managedChild = null;
     });
     child.once('exit', (code) => {
-      if (code && code !== 0) {
+      if (code && code !== 0 && !this.intentionallyReaped.has(child)) {
         this.lastError = stderrTail.trim() || `osmat-runner exited with code ${code}`;
       }
       if (this.managedChild === child) this.managedChild = null;
@@ -581,6 +583,7 @@ export class AgentHubRunnerSidecarManager {
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
     }
 
+    this.lastError = null;
     const next = await this.getStatus(true);
     return { ok: true, statusCode: 200, status: next, message: '已停止 Osmat 托管的 osmat-runner' };
   }

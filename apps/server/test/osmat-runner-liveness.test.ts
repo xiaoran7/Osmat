@@ -7,6 +7,23 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ChildProcess } from 'node:child_process';
+
+const reapSim = vi.hoisted(() => ({ emitExitCodeBeforeKill: null as number | null }));
+
+vi.mock('../src/process-tree.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/process-tree.js')>();
+  return {
+    ...actual,
+    killProcessTreeSafe: async (pid: number | null, child?: ChildProcess | null) => {
+      if (reapSim.emitExitCodeBeforeKill !== null && child) {
+        child.emit('exit', reapSim.emitExitCodeBeforeKill, null);
+      }
+      return actual.killProcessTreeSafe(pid, child);
+    },
+  };
+});
+
 import { AgentHubRunnerSidecarManager } from '../src/agenthub-runner-sidecar.js';
 import {
   classifyManagedRunnerStatus,
@@ -42,6 +59,7 @@ async function waitForPidExit(pid: number, timeoutMs = 2_000): Promise<boolean> 
 }
 
 afterEach(async () => {
+  reapSim.emitExitCodeBeforeKill = null;
   while (sidecars.length > 0) {
     const s = sidecars.pop();
     if (s) await s.shutdown().catch(() => undefined);
@@ -278,5 +296,61 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect(extStop.ok).toBe(false);
     expect(extStop.statusCode).toBe(409);
     expect(extStop.error).toBe('EXTERNAL_RUNNER_PROTECTED');
+  });
+
+  it('does not record spurious lastError when stop() reaps a child that exits with code 1 (Windows TerminateProcess)', async () => {
+    const wsDir = makeTmp('osmat-runner-win-exit1-');
+    const pidLog = join(wsDir, 'spawned-pids.log');
+    writeFileSync(
+      join(wsDir, 'web'),
+      `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(pidLog)}, process.pid + '\\n');\nsetInterval(() => {}, 1000);\n`,
+      'utf8',
+    );
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+
+    let probeMode: 'down' | 'healthy' = 'down';
+    let spawned = false;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 14233,
+      osmatRunnerDir: join(wsDir, '.Osmat', 'runner'),
+      agentHubHomeDir: join(wsDir, '.agenthub'),
+      startupTimeoutMs: 2_000,
+      fetchImpl: (async () => {
+        if (!spawned) {
+          try {
+            if (readFileSync(pidLog, 'utf8').trim()) {
+              spawned = true;
+              probeMode = 'healthy';
+            }
+          } catch {
+            // not spawned yet
+          }
+        }
+        if (probeMode === 'healthy') {
+          return Response.json({ type: 'status', result: { host_generation: 'gen-1' } });
+        }
+        throw new Error('ECONNREFUSED');
+      }) as typeof fetch,
+    });
+    sidecars.push(sidecar);
+
+    const started = await sidecar.start(wsDir);
+    expect(started.ok).toBe(true);
+    const managedPid = started.status.pid!;
+
+    probeMode = 'down';
+    const hung = await sidecar.getStatus(true);
+    expect(hung.lastError).toBe(MANAGED_RUNNER_UNRESPONSIVE_ERROR);
+
+    // Simulate Windows TerminateProcess exit(code=1, signal=null) during intentional reap
+    reapSim.emitExitCodeBeforeKill = 1;
+    const stopped = await sidecar.stop();
+    expect(stopped.ok).toBe(true);
+    expect(stopped.status.managedByOsmat).toBe(false);
+    expect(stopped.status.pid).toBeNull();
+    expect(stopped.status.lastError).toBeNull();
+    expect(await waitForPidExit(managedPid)).toBe(true);
   });
 });
