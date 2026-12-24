@@ -291,6 +291,16 @@ export function useProductStoreAux(params: {
   const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryItem[]>([]);
   const [commandHistoryRing, setCommandHistoryRing] = useState<string[]>([]);
   const [androidStatus, setAndroidStatus] = useState<Record<string, unknown> | null>(null);
+  const terminalAbortRef = useRef<AbortController | null>(null);
+  const terminalExecSeqRef = useRef(0);
+
+  const cancelTerminalCommand = useCallback(() => {
+    terminalAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => () => {
+    terminalAbortRef.current?.abort();
+  }, []);
 
   const refreshAgentHub = useCallback(async (force = false) => {
     const ov = await fetchAgentHubOverview(force);
@@ -303,8 +313,10 @@ export function useProductStoreAux(params: {
     const sid = activeSessionIdRef.current;
     const clean = path.trim();
     if (!clean) {
+      cancelTerminalCommand();
       if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
       setSelectedWorkspacePathState('');
+      setTerminalCwd('');
       safeSetStorage('local', composerKey('workspace'), '');
       if (sid) {
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
@@ -320,6 +332,7 @@ export function useProductStoreAux(params: {
       pushToast(error);
       return { ok: false, error };
     }
+    cancelTerminalCommand();
     if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
     setSelectedWorkspacePathState(res.workspace.path);
     safeSetStorage('local', composerKey('workspace'), res.workspace.path);
@@ -336,7 +349,7 @@ export function useProductStoreAux(params: {
         : `已切换工作区：${res.workspace.label}${gitSuffix}`,
     );
     return { ok: true };
-  }, [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
+  }, [activeSessionIdRef, cancelTerminalCommand, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
     const target = (path ?? selectedWorkspacePath).trim();
@@ -464,35 +477,47 @@ export function useProductStoreAux(params: {
       if (!clean) {
         return { ok: false, engine, cwd: terminalCwd, exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false };
       }
+      terminalAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      terminalAbortRef.current = ctrl;
+      const seq = ++terminalExecSeqRef.current;
+      const startedCwd = terminalCwd;
       setTerminalBusy(true);
       setCommandHistoryRing((prev) => (prev[0] === clean ? prev : [clean, ...prev].slice(0, 50)));
       try {
         const res = await execProductTerminal({
           engine,
           command: clean,
-          cwd: terminalCwd,
+          cwd: startedCwd,
           workspacePath: selectedWorkspacePath || undefined,
           sessionId: activeSessionIdRef.current || 'default',
+          signal: ctrl.signal,
         });
-        if (res.cwd) setTerminalCwd(res.cwd);
-        setTerminalHistory((prev) => [
-          ...prev.slice(-99),
-          {
-            id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-            engine: res.engine,
-            command: clean,
-            cwd: res.cwd || terminalCwd,
-            exitCode: res.exitCode,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            durationMs: res.durationMs,
-            timedOut: res.timedOut,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        const isCurrent = seq === terminalExecSeqRef.current;
+        if (isCurrent && !ctrl.signal.aborted && res.cwd) setTerminalCwd(res.cwd);
+        if (isCurrent) {
+          setTerminalHistory((prev) => [
+            ...prev.slice(-99),
+            {
+              id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              engine: res.engine,
+              command: clean,
+              cwd: res.cwd || startedCwd,
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              durationMs: res.durationMs,
+              timedOut: res.timedOut,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
         return res;
       } finally {
-        setTerminalBusy(false);
+        if (terminalAbortRef.current === ctrl) {
+          terminalAbortRef.current = null;
+          setTerminalBusy(false);
+        }
       }
     },
     [terminalEngine, terminalCwd, selectedWorkspacePath, activeSessionIdRef],
@@ -552,7 +577,7 @@ export function useProductStoreAux(params: {
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   };
 }

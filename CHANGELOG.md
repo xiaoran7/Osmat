@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 交互终端取消穿透、工作区 CWD 清理与滚动锚定
+
+- 服务端 `POST /v1/terminal/exec` 绑定响应关闭（`!res.writableEnded`）`AbortController` 穿透至 `executeInteractiveTerminal`，客户端取消或断连时即时清理子进程与孙进程树，消除残留孤儿进程。
+- Web 终端接入 `AbortSignal` 取消控制与运行态停止按钮（`IconStop`），中断后直接记录退出码 `130` 而不回退离线/回环路径；切换或清空工作区时取消在途终端命令并重置 `terminalCwd`，历史达 100 条裁剪时保持上翻阅读锚点不跳动。
+
 - Windows 遥测与远控端点安全加固：在 `osmat-win-driver`、`osmat-runner` 与 `@osmat/server` 统一复用 OpenUU URL 清洗逻辑（拦截内嵌凭据、8 个公共中继/STUN 域名及其子域、非 HTTP/WS 协议与超长输入，剥离 query/fragment），并在原生驱动与服务端桥接中统一隐藏本机 `binaryPath` 路径（保持 `installed` 布尔语义兼容）。
 
 - 无障碍侧栏宽度单指针控制：`SidebarResizer` 新增 4px 拖拽阈值识别与点击展开的同级步进浮层（收窄 `-32px` / 恢复默认 / 加宽 `+32px`，按钮 `28×28px`，支持右侧栏窄视口限宽、Esc/外部点击/双击复位关闭），满足 WCAG 2.2 SC 2.5.7 与 SC 2.5.8 并保留拖拽、双击复位与方向键微调。
