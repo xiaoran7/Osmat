@@ -7,7 +7,8 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { open as fsOpen, readdir as fsReaddir, readFile as fsReadFile, stat as fsStat, type FileHandle } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AndroidEdgeBuildReport, ApkZipBreakdown, ConnectedAdbDeviceInfo } from '@osmat/protocol';
@@ -25,19 +26,36 @@ const ADB_MAX_BUFFER_BYTES = 512 * 1024;
 const DEFAULT_REPO_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../..');
 const DEFAULT_DELIVERABLES_DIR = process.env.OSMAT_DELIVERABLES_DIR?.trim() || resolve(DEFAULT_REPO_ROOT, '../../Deliverables/osmat');
 
-function readAndroidGradleVersion(): { versionCode: number; versionName: string } {
+let GRADLE_VERSION_CACHE: {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  version: { versionCode: number; versionName: string };
+} | null = null;
+
+async function readAndroidGradleVersion(): Promise<{ versionCode: number; versionName: string }> {
   const gradleFile = join(DEFAULT_REPO_ROOT, 'apps/android-edge/app/build.gradle.kts');
-  if (existsSync(gradleFile)) {
-    try {
-      const raw = readFileSync(gradleFile, 'utf8');
-      const codeMatch = /versionCode\s*=\s*(\d+)/.exec(raw);
-      const nameMatch = /versionName\s*=\s*"([^"]+)"/.exec(raw);
-      if (codeMatch?.[1] && nameMatch?.[1]) {
-        return { versionCode: Number(codeMatch[1]), versionName: nameMatch[1] };
-      }
-    } catch { /* ignore */ }
+  try {
+    const st = await fsStat(gradleFile);
+    if (
+      GRADLE_VERSION_CACHE &&
+      GRADLE_VERSION_CACHE.path === gradleFile &&
+      GRADLE_VERSION_CACHE.size === st.size &&
+      GRADLE_VERSION_CACHE.mtimeMs === st.mtimeMs
+    ) {
+      return GRADLE_VERSION_CACHE.version;
+    }
+    const raw = await fsReadFile(gradleFile, 'utf8');
+    const codeMatch = /versionCode\s*=\s*(\d+)/.exec(raw);
+    const nameMatch = /versionName\s*=\s*"([^"]+)"/.exec(raw);
+    const version = codeMatch?.[1] && nameMatch?.[1]
+      ? { versionCode: Number(codeMatch[1]), versionName: nameMatch[1] }
+      : { versionCode: 0, versionName: '0.0.0' };
+    GRADLE_VERSION_CACHE = { path: gradleFile, size: st.size, mtimeMs: st.mtimeMs, version };
+    return version;
+  } catch {
+    return { versionCode: 0, versionName: '0.0.0' };
   }
-  return { versionCode: 0, versionName: '0.0.0' };
 }
 
 export const PURIFIED_ANDROID_EDGE_MODULES: readonly string[] = [
@@ -72,36 +90,53 @@ function formatSizeMb(sizeBytes: number): number {
   return rawMb >= 0.01 ? Number(rawMb.toFixed(2)) : Number(rawMb.toFixed(4));
 }
 
-function findEocdOffset(buf: Buffer, fileName: string): number {
-  if (buf.length < MIN_EOCD_BYTES) {
+interface ParsedEocd {
+  eocdOffset: number;
+  expectedEntries: number;
+  cdSize: number;
+  cdOffset: number;
+}
+
+interface ParsedCentralDirectory {
+  dexCount: number;
+  dexCompressedBytes: number;
+  webAssetCount: number;
+  nativeSoEntries: string[];
+  hasChaquopyPayload: boolean;
+  hasEmbeddedTermuxBootstrap: boolean;
+}
+
+function parseEocdFromTail(tailBuf: Buffer, fileName: string, tailStart = 0): ParsedEocd {
+  if (tailBuf.length < MIN_EOCD_BYTES) {
     throw new Error(`Invalid APK/ZIP (${fileName}): smaller than 22-byte EOCD.`);
   }
-  const minPos = Math.max(0, buf.length - MIN_EOCD_BYTES - MAX_ZIP_COMMENT_BYTES);
-  for (let pos = buf.length - MIN_EOCD_BYTES; pos >= minPos; pos -= 1) {
-    if (buf.readUInt32LE(pos) !== EOCD_SIGNATURE) continue;
-    const commentLen = buf.readUInt16LE(pos + 20);
-    const cdSize = buf.readUInt32LE(pos + 12);
-    const cdOffset = buf.readUInt32LE(pos + 16);
-    if (pos + MIN_EOCD_BYTES + commentLen <= buf.length && cdOffset + cdSize <= pos) {
-      return pos;
+  const minPos = Math.max(0, tailBuf.length - MIN_EOCD_BYTES - MAX_ZIP_COMMENT_BYTES);
+  for (let pos = tailBuf.length - MIN_EOCD_BYTES; pos >= minPos; pos -= 1) {
+    if (tailBuf.readUInt32LE(pos) !== EOCD_SIGNATURE) continue;
+    const commentLen = tailBuf.readUInt16LE(pos + 20);
+    const cdSize = tailBuf.readUInt32LE(pos + 12);
+    const cdOffset = tailBuf.readUInt32LE(pos + 16);
+    const absEocdPos = tailStart + pos;
+    if (pos + MIN_EOCD_BYTES + commentLen <= tailBuf.length && cdOffset + cdSize <= absEocdPos) {
+      return {
+        eocdOffset: absEocdPos,
+        expectedEntries: tailBuf.readUInt16LE(pos + 10),
+        cdSize,
+        cdOffset,
+      };
     }
   }
   throw new Error(`Invalid APK/ZIP (${fileName}): End-of-Central-Directory (0x06054b50) not found.`);
 }
 
-export function inspectApkZipBuffer(
-  buf: Buffer,
+function parseCentralDirectory(
+  cdBuf: Buffer,
   fileName: string,
-  variant: 'arm64-v8a' | 'x86_64',
-): ApkZipBreakdown {
-  const sha256 = createHash('sha256').update(buf).digest('hex');
-  const eocdOffset = findEocdOffset(buf, fileName);
-  const expectedEntries = buf.readUInt16LE(eocdOffset + 10);
-  const cdSize = buf.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  const cdEnd = cdOffset + cdSize;
-
-  let cursor = cdOffset;
+  expectedEntries: number,
+  baseOffset = 0,
+): ParsedCentralDirectory {
+  const cdEnd = cdBuf.length;
+  let cursor = 0;
   let parsedEntries = 0;
   let dexCount = 0;
   let dexCompressedBytes = 0;
@@ -111,23 +146,23 @@ export function inspectApkZipBuffer(
   let hasEmbeddedTermuxBootstrap = false;
 
   while (cursor < cdEnd && (expectedEntries === 0xffff || parsedEntries < expectedEntries)) {
-    if (cursor + CD_FIXED_HEADER_BYTES > cdEnd || cursor + CD_FIXED_HEADER_BYTES > buf.length) {
-      throw new Error(`Truncated ZIP Central Directory header at offset ${cursor} in ${fileName}.`);
+    if (cursor + CD_FIXED_HEADER_BYTES > cdEnd) {
+      throw new Error(`Truncated ZIP Central Directory header at offset ${baseOffset + cursor} in ${fileName}.`);
     }
-    const sig = buf.readUInt32LE(cursor);
+    const sig = cdBuf.readUInt32LE(cursor);
     if (sig !== CD_HEADER_SIGNATURE) {
       throw new Error(`Invalid ZIP Central Directory signature 0x${sig.toString(16)} in ${fileName}.`);
     }
-    const compressedBytes = buf.readUInt32LE(cursor + 20);
-    const nameLen = buf.readUInt16LE(cursor + 28);
-    const extraLen = buf.readUInt16LE(cursor + 30);
-    const commentLen = buf.readUInt16LE(cursor + 32);
+    const compressedBytes = cdBuf.readUInt32LE(cursor + 20);
+    const nameLen = cdBuf.readUInt16LE(cursor + 28);
+    const extraLen = cdBuf.readUInt16LE(cursor + 30);
+    const commentLen = cdBuf.readUInt16LE(cursor + 32);
     const recordBytes = CD_FIXED_HEADER_BYTES + nameLen + extraLen + commentLen;
-    if (cursor + recordBytes > cdEnd || cursor + recordBytes > buf.length) {
-      throw new Error(`Truncated ZIP Central Directory entry at offset ${cursor} in ${fileName}.`);
+    if (cursor + recordBytes > cdEnd) {
+      throw new Error(`Truncated ZIP Central Directory entry at offset ${baseOffset + cursor} in ${fileName}.`);
     }
 
-    const entryName = buf
+    const entryName = cdBuf
       .subarray(cursor + CD_FIXED_HEADER_BYTES, cursor + CD_FIXED_HEADER_BYTES + nameLen)
       .toString('utf8')
       .replaceAll('\\', '/');
@@ -155,16 +190,43 @@ export function inspectApkZipBuffer(
   }
 
   return {
+    dexCount,
+    dexCompressedBytes,
+    webAssetCount,
+    nativeSoEntries,
+    hasChaquopyPayload,
+    hasEmbeddedTermuxBootstrap,
+  };
+}
+
+export function inspectApkZipBuffer(
+  buf: Buffer,
+  fileName: string,
+  variant: 'arm64-v8a' | 'x86_64',
+): ApkZipBreakdown {
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  const { expectedEntries, cdSize, cdOffset } = parseEocdFromTail(buf, fileName, 0);
+  const parsed = parseCentralDirectory(buf.subarray(cdOffset, cdOffset + cdSize), fileName, expectedEntries, cdOffset);
+
+  return {
     variant, fileName, sizeBytes: buf.length, sizeMb: formatSizeMb(buf.length),
-    sha256, dexCount, dexCompressedBytes, webAssetCount, nativeSoEntries,
-    hasChaquopyPayload, hasEmbeddedTermuxBootstrap,
+    sha256, ...parsed,
   };
 }
 
 const APK_INSPECT_CACHE = new Map<string, { size: number; mtimeMs: number; breakdown: ApkZipBreakdown }>();
+const APK_INSPECT_IN_FLIGHT = new Map<string, Promise<ApkZipBreakdown>>();
 let CACHED_ADB_BIN: string | null = null;
 const FAST_ADB_CACHE_TTL_MS = 2_500;
 const fastAdbDevicesCache = new Map<string, { at: number; devices: ConnectedAdbDeviceInfo[] }>();
+
+function setApkInspectCache(cacheKey: string, size: number, mtimeMs: number, breakdown: ApkZipBreakdown): void {
+  if (!APK_INSPECT_CACHE.has(cacheKey) && APK_INSPECT_CACHE.size >= 32) {
+    const oldest = APK_INSPECT_CACHE.keys().next().value;
+    if (oldest !== undefined) APK_INSPECT_CACHE.delete(oldest);
+  }
+  APK_INSPECT_CACHE.set(cacheKey, { size, mtimeMs, breakdown });
+}
 
 export function inspectApkZipFile(apkPath: string, variant: 'arm64-v8a' | 'x86_64'): ApkZipBreakdown {
   const resolved = resolve(apkPath);
@@ -175,26 +237,139 @@ export function inspectApkZipFile(apkPath: string, variant: 'arm64-v8a' | 'x86_6
     return cached.breakdown;
   }
   const breakdown = inspectApkZipBuffer(readFileSync(resolved), basename(resolved), variant);
-  if (APK_INSPECT_CACHE.size >= 32) {
-    const oldest = APK_INSPECT_CACHE.keys().next().value;
-    if (oldest !== undefined) APK_INSPECT_CACHE.delete(oldest);
-  }
-  APK_INSPECT_CACHE.set(cacheKey, { size: st.size, mtimeMs: st.mtimeMs, breakdown });
+  setApkInspectCache(cacheKey, st.size, st.mtimeMs, breakdown);
   return breakdown;
 }
 
-function listMatchingApksInDir(dirPath: string, nameSubstring?: string): string[] {
-  if (!existsSync(dirPath)) return [];
+async function readExact(fh: FileHandle, length: number, position: number, fileName: string): Promise<Buffer> {
+  if (length === 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const { bytesRead } = await fh.read(buf, totalRead, length - totalRead, position + totalRead);
+    if (bytesRead === 0) {
+      throw new Error(`Unexpected EOF while reading ${fileName} at offset ${position + totalRead}.`);
+    }
+    totalRead += bytesRead;
+  }
+  return buf;
+}
+
+function streamFileSha256(filePath: string, fileName: string, expectedSize: number): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256');
+    let hashedBytes = 0;
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      hashedBytes += buf.length;
+      hash.update(buf);
+    });
+    stream.on('error', rejectHash);
+    stream.on('end', () => {
+      if (hashedBytes !== expectedSize) {
+        rejectHash(new Error(`APK file size changed mid-read (${fileName}): expected ${expectedSize}, read ${hashedBytes}.`));
+        return;
+      }
+      resolveHash(hash.digest('hex'));
+    });
+  });
+}
+
+async function inspectApkZipFileStreaming(
+  resolved: string,
+  fileName: string,
+  variant: 'arm64-v8a' | 'x86_64',
+  expectedSize: number,
+  expectedMtimeMs: number,
+): Promise<ApkZipBreakdown> {
+  if (expectedSize < MIN_EOCD_BYTES) {
+    throw new Error(`Invalid APK/ZIP (${fileName}): smaller than 22-byte EOCD.`);
+  }
+
+  let parsed: ParsedCentralDirectory;
+  const fh = await fsOpen(resolved, 'r');
   try {
-    const candidates: Array<{ fullPath: string; unsigned: boolean; mtimeMs: number }> = [];
-    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const tailSize = Math.min(expectedSize, MIN_EOCD_BYTES + MAX_ZIP_COMMENT_BYTES);
+    const tailStart = expectedSize - tailSize;
+    const tailBuf = await readExact(fh, tailSize, tailStart, fileName);
+    const { expectedEntries, cdSize, cdOffset } = parseEocdFromTail(tailBuf, fileName, tailStart);
+    const cdBuf =
+      cdOffset >= tailStart && cdOffset + cdSize <= tailStart + tailBuf.length
+        ? tailBuf.subarray(cdOffset - tailStart, cdOffset - tailStart + cdSize)
+        : await readExact(fh, cdSize, cdOffset, fileName);
+    parsed = parseCentralDirectory(cdBuf, fileName, expectedEntries, cdOffset);
+  } finally {
+    await fh.close();
+  }
+
+  const sha256 = await streamFileSha256(resolved, fileName, expectedSize);
+  const postStat = await fsStat(resolved);
+  if (postStat.size !== expectedSize || postStat.mtimeMs !== expectedMtimeMs) {
+    throw new Error(`APK file changed mid-read (${fileName}).`);
+  }
+
+  return {
+    variant,
+    fileName,
+    sizeBytes: expectedSize,
+    sizeMb: formatSizeMb(expectedSize),
+    sha256,
+    ...parsed,
+  };
+}
+
+export async function inspectApkZipFileAsync(
+  apkPath: string,
+  variant: 'arm64-v8a' | 'x86_64',
+): Promise<ApkZipBreakdown> {
+  const resolved = resolve(apkPath);
+  const st = await fsStat(resolved);
+  const cacheKey = `${resolved}::${variant}`;
+  const cached = APK_INSPECT_CACHE.get(cacheKey);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+    return cached.breakdown;
+  }
+
+  const inFlightKey = `${cacheKey}::${st.size}::${st.mtimeMs}`;
+  const inFlight = APK_INSPECT_IN_FLIGHT.get(inFlightKey);
+  if (inFlight) return inFlight;
+
+  const task = inspectApkZipFileStreaming(resolved, basename(resolved), variant, st.size, st.mtimeMs)
+    .then((breakdown) => {
+      setApkInspectCache(cacheKey, st.size, st.mtimeMs, breakdown);
+      return breakdown;
+    })
+    .finally(() => {
+      APK_INSPECT_IN_FLIGHT.delete(inFlightKey);
+    });
+  APK_INSPECT_IN_FLIGHT.set(inFlightKey, task);
+  return task;
+}
+
+async function listMatchingApksInDir(dirPath: string, nameSubstring?: string): Promise<string[]> {
+  try {
+    const entries = await fsReaddir(dirPath, { withFileTypes: true });
+    const needle = nameSubstring?.toLowerCase();
+    const matching: Array<{ fullPath: string; unsigned: boolean }> = [];
+    for (const entry of entries) {
       if (!entry.isFile()) continue;
       const lower = entry.name.toLowerCase();
       if (!lower.endsWith('.apk')) continue;
-      if (nameSubstring && !lower.includes(nameSubstring.toLowerCase())) continue;
-      const fullPath = join(dirPath, entry.name);
-      candidates.push({ fullPath, unsigned: lower.endsWith('-unsigned.apk'), mtimeMs: statSync(fullPath).mtimeMs });
+      if (needle && !lower.includes(needle)) continue;
+      matching.push({ fullPath: join(dirPath, entry.name), unsigned: lower.endsWith('-unsigned.apk') });
     }
+    const statResults = await Promise.all(
+      matching.map(async (item) => {
+        try {
+          const st = await fsStat(item.fullPath);
+          return { ...item, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const candidates = statResults.filter((item): item is { fullPath: string; unsigned: boolean; mtimeMs: number } => item !== null);
     candidates.sort((a, b) => {
       if (a.unsigned !== b.unsigned) return a.unsigned ? 1 : -1;
       return b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.fullPath.localeCompare(b.fullPath);
@@ -205,31 +380,40 @@ function listMatchingApksInDir(dirPath: string, nameSubstring?: string): string[
   }
 }
 
-function resolveVariantApkCandidates(variant: 'arm64-v8a' | 'x86_64', options: AndroidApkInspectorOptions): string[] {
+async function resolveVariantApkCandidates(
+  variant: 'arm64-v8a' | 'x86_64',
+  options: AndroidApkInspectorOptions,
+): Promise<string[]> {
   const flavorDir = variant === 'arm64-v8a' ? 'arm64' : 'x86_64';
   const token = variant === 'arm64-v8a' ? 'arm64' : 'x86_64';
 
   if (options.apkSearchDir?.trim()) {
     const customRoot = resolve(options.apkSearchDir.trim());
-    return [
-      ...listMatchingApksInDir(join(customRoot, `apps/android-edge/app/build/outputs/apk/${flavorDir}/release`)),
-      ...listMatchingApksInDir(join(customRoot, `${flavorDir}/release`)),
-      ...listMatchingApksInDir(customRoot, token),
-    ];
+    const [d1, d2, d3] = await Promise.all([
+      listMatchingApksInDir(join(customRoot, `apps/android-edge/app/build/outputs/apk/${flavorDir}/release`)),
+      listMatchingApksInDir(join(customRoot, `${flavorDir}/release`)),
+      listMatchingApksInDir(customRoot, token),
+    ]);
+    return [...d1, ...d2, ...d3];
   }
 
   const repoRoot = options.repoRoot?.trim() ? resolve(options.repoRoot.trim()) : DEFAULT_REPO_ROOT;
   const deliverables = options.deliverablesDir?.trim() ? resolve(options.deliverablesDir.trim()) : DEFAULT_DELIVERABLES_DIR;
-  return [
-    ...listMatchingApksInDir(join(repoRoot, `apps/android-edge/app/build/outputs/apk/${flavorDir}/release`)),
-    ...listMatchingApksInDir(join(repoRoot, 'apps/android-edge/app/build/outputs/apk/release'), token),
-    ...listMatchingApksInDir(deliverables, token),
-  ];
+  const [d1, d2, d3] = await Promise.all([
+    listMatchingApksInDir(join(repoRoot, `apps/android-edge/app/build/outputs/apk/${flavorDir}/release`)),
+    listMatchingApksInDir(join(repoRoot, 'apps/android-edge/app/build/outputs/apk/release'), token),
+    listMatchingApksInDir(deliverables, token),
+  ]);
+  return [...d1, ...d2, ...d3];
 }
 
-function inspectFirstValidVariant(variant: 'arm64-v8a' | 'x86_64', options: AndroidApkInspectorOptions): ApkZipBreakdown | undefined {
-  for (const candidate of resolveVariantApkCandidates(variant, options)) {
-    try { return inspectApkZipFile(candidate, variant); } catch { /* skip unreadable candidate */ }
+async function inspectFirstValidVariant(
+  variant: 'arm64-v8a' | 'x86_64',
+  options: AndroidApkInspectorOptions,
+): Promise<ApkZipBreakdown | undefined> {
+  const candidates = await resolveVariantApkCandidates(variant, options);
+  for (const candidate of candidates) {
+    try { return await inspectApkZipFileAsync(candidate, variant); } catch { /* skip unreadable candidate */ }
   }
   return undefined;
 }
@@ -341,15 +525,17 @@ export async function probeConnectedAdbDevices(
 }
 
 export async function inspectAndroidEdgeBuild(options: AndroidApkInspectorOptions = {}): Promise<AndroidEdgeBuildReport> {
-  const arm64Apk = inspectFirstValidVariant('arm64-v8a', options);
-  const x86_64Apk = inspectFirstValidVariant('x86_64', options);
+  const [arm64Apk, x86_64Apk, connectedDevices, { versionCode, versionName }] = await Promise.all([
+    inspectFirstValidVariant('arm64-v8a', options),
+    inspectFirstValidVariant('x86_64', options),
+    probeConnectedAdbDevices(options),
+    readAndroidGradleVersion(),
+  ]);
   const builtApks = [arm64Apk, x86_64Apk].filter((x): x is ApkZipBreakdown => x !== undefined);
   const built = builtApks.length > 0;
   const under6MbBudget = built && builtApks.every((apk) => apk.sizeBytes <= BUDGET_LIMIT_BYTES);
   const zeroChaquopyVerified = built && builtApks.every((apk) => !apk.hasChaquopyPayload);
   const embeddedTermuxBundled = built && builtApks.some((apk) => apk.hasEmbeddedTermuxBootstrap);
-  const connectedDevices = await probeConnectedAdbDevices(options);
-  const { versionCode, versionName } = readAndroidGradleVersion();
 
   return {
     ok: true,
