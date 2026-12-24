@@ -253,7 +253,7 @@ class SecureConfigStore private constructor(
         if (forceClear) removeSecret(key) else if (!candidate.isNullOrBlank()) putSecret(key, candidate.trim())
     }
 
-    fun getGatewayConfig(): StandaloneGatewayConfig {
+    fun getGatewayConfig(): StandaloneGatewayConfig = synchronized(configLock) {
         var rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
         val rawKey = getSecret(KEY_API_KEY).orEmpty()
         var rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
@@ -271,7 +271,7 @@ class SecureConfigStore private constructor(
             GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)),
             getSecret(KEY_ACTIVE_MODEL_PROFILE_ID), rawUrl, rawKey, rawModel,
         )
-        return StandaloneGatewayConfig(
+        StandaloneGatewayConfig(
             apiBaseUrl = rawUrl.ifEmpty { DEFAULT_API_BASE_URL },
             apiKey = rawKey,
             wireProtocol = getSecret(KEY_WIRE_PROTOCOL)?.trim()?.ifEmpty { DEFAULT_WIRE_PROTOCOL } ?: DEFAULT_WIRE_PROTOCOL,
@@ -289,23 +289,21 @@ class SecureConfigStore private constructor(
     fun resolveProfileApiKeyForProbe(profileId: String?, effectiveBase: String): String? =
         GatewayModelProfiles.resolveProfileApiKeyForProbe(getGatewayConfig().modelProfiles, profileId, effectiveBase)
 
-    fun getAgentHubConfig(): AgentHubGatewayConfig = AgentHubGatewayConfig(
-        baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
-        token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
-        cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
-        cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
-        cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
-    )
+    fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) {
+        AgentHubGatewayConfig(
+            baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
+            token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
+            cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
+            cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
+            cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
+        )
+    }
 
     fun saveAgentHubConfig(
-        baseUrl: String? = null,
-        token: String? = null,
-        cookie: String? = null,
-        cfClientId: String? = null,
-        cfClientSecret: String? = null,
-        clearAuth: Boolean = false,
-        clearCfSecret: Boolean = false,
-    ): AgentHubGatewayConfig {
+        baseUrl: String? = null, token: String? = null, cookie: String? = null,
+        cfClientId: String? = null, cfClientSecret: String? = null,
+        clearAuth: Boolean = false, clearCfSecret: Boolean = false,
+    ): AgentHubGatewayConfig = synchronized(configLock) {
         val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
         val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
         baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
@@ -320,7 +318,7 @@ class SecureConfigStore private constructor(
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
         updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
-        return getAgentHubConfig()
+        getAgentHubConfig()
     }
 
     fun getMagpiePluginConfig(): MagpiePluginConfig = synchronized(configLock) {

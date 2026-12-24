@@ -1,6 +1,7 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.security.GatewayModelProfiles
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -53,9 +54,10 @@ internal class LoopbackMagpieRoutes(
             val explicitKey = body["apiKey"].strOrNull() ?: body["upstreamApiKey"].strOrNull()
             val explicitClear = body["clearApiKey"].boolOrNull() == true || body["clearUpstreamApiKey"].boolOrNull() == true
             val profileId = body["profileId"].strOrNull()
-            val effectiveBase = baseOverride?.trim().orEmpty().ifEmpty { configStore.getGatewayConfig().apiBaseUrl }
+            val gatewaySnapshot = configStore.getGatewayConfig()
+            val effectiveBase = baseOverride?.trim().orEmpty().ifEmpty { gatewaySnapshot.apiBaseUrl }
             val profileSavedKey = if (explicitKey.isNullOrBlank() && !explicitClear) {
-                configStore.resolveProfileApiKeyForProbe(profileId, effectiveBase)
+                GatewayModelProfiles.resolveProfileApiKeyForProbe(gatewaySnapshot.modelProfiles, profileId, effectiveBase)
             } else {
                 null
             }
