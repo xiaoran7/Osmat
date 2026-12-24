@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 `NodeWorkspaceOperations`（`apps/server/src/workspace-ops.ts`）：抽离共享 `isBinaryBuffer`（检查前 8192 字节 NUL 字节）统一覆盖 `readFile({ forCheckpoint: true })`、常规 `readFile`、`editFile` 与 `deleteFile`，二进制检查点改为返回 `truncated: true` 哨兵以保留 `read-before-write-lock` 存在性语义并避免 U+FFFD 损坏；`editFile` 补齐 `stat` 常规文件与 16 MiB 上限校验；修复 `startAnchor`..`endAnchor` 传入空 `newText` 时多插入空行的问题；`execShell` 在 `finish` 所有退出/超时/中止/异常路径无条件失效 `filePathsCache`，确保紧随其后的 `listFilePaths()` 立即反映文件变更。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
