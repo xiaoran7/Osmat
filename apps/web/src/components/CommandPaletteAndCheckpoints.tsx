@@ -23,7 +23,7 @@ import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { isImeComposingEvent, useComboboxAria } from '../utils/useAccessibleOverlay';
 import {
   IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
-  IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
+  IconPlus, IconRefresh, IconSliders, IconSpark, IconSun,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
@@ -462,7 +462,7 @@ export function CommandPaletteModal({
                     {item.group === 'remote' ? <IconMonitor size={14} />
                     : item.group === 'messages' ? <IconChat size={14} />
                     : item.group === 'pages' ? (
-                      item.id === 'nav-terminal' ? <IconTerminal size={14} /> : item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
+                      item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
                     ) : item.group === 'skills' ? <IconSpark size={14} />
                     : item.id === 'act-theme' ? (resolvedTheme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />)
                     : item.id === 'act-settings' ? <IconSliders size={14} />

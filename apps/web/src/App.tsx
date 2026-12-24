@@ -336,9 +336,9 @@ export function App() {
         openSettingsAt('plugins', 'runner');
       } else if (qPage === 'prompts' || qPage === 'review' || qPage === 'files') {
         store.openContextSidebar(qPage);
-      } else if (qPage === 'terminal' || qPage === 'devices' || qPage === 'processes') {
+      } else if (qPage === 'devices' || qPage === 'processes') {
         if (isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile)) {
-          store.openContextSidebar(qPage === 'processes' ? 'devices' : qPage);
+          store.openContextSidebar('devices');
         } else {
           store.openContextSidebar('overview');
         }

@@ -18,7 +18,6 @@ type LoaderMap = {
   contextSidebar: Promise<typeof import('../components/OsmatContextSidebar')> | null;
   collab: Promise<typeof import('../components/ContextCollabPanel')> | null;
   filesReview: Promise<typeof import('../components/ContextFilesAndReview')> | null;
-  terminal: Promise<typeof import('../components/TerminalAndPrivilegePage')> | null;
   prompts: Promise<typeof import('../components/PromptSkillsMemoryPage')> | null;
   devices: Promise<typeof import('../components/DevicesAndNodesPage')> | null;
 };
@@ -33,7 +32,6 @@ const cache: LoaderMap = {
   contextSidebar: null,
   collab: null,
   filesReview: null,
-  terminal: null,
   prompts: null,
   devices: null,
 };
@@ -140,15 +138,6 @@ export function preloadContextPanel(tab: RightSidebarTabId): Promise<unknown> | 
     }
     return cache.filesReview;
   }
-  if (tab === 'terminal') {
-    if (!cache.terminal) {
-      cache.terminal = import('../components/TerminalAndPrivilegePage').catch((err) => {
-        cache.terminal = null;
-        throw err;
-      });
-    }
-    return cache.terminal;
-  }
   if (tab === 'prompts') {
     if (!cache.prompts) {
       cache.prompts = import('../components/PromptSkillsMemoryPage').catch((err) => {
@@ -175,7 +164,6 @@ export function preloadAllContextPanels(includeMobilePanels = false): void {
   void preloadContextPanel('files');
   void preloadContextPanel('prompts');
   if (includeMobilePanels) {
-    void preloadContextPanel('terminal');
     void preloadContextPanel('devices');
   }
 }
@@ -246,9 +234,6 @@ export function scheduleIdlePreloads(opts?: {
           void preloadCommandPalette().catch(() => {});
           void preloadContextSidebar().catch(() => {});
           void preloadContextPanel('files')?.catch(() => {});
-          if (opts?.includeMobilePanels) {
-            void preloadContextPanel('terminal')?.catch(() => {});
-          }
         }, 1800),
       );
     }, 1100);
@@ -336,7 +321,6 @@ export function resetViewPreloaderForTest(): void {
   cache.contextSidebar = null;
   cache.collab = null;
   cache.filesReview = null;
-  cache.terminal = null;
   cache.prompts = null;
   cache.devices = null;
   cache.dovetStage = null;
