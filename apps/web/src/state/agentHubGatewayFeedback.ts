@@ -176,13 +176,15 @@ export function resolveGatewaySnapshotFeedback(
       cacheCursor: currentGlobalCursor,
     };
   }
+  const nextGlobalCursor = Math.max(currentGlobalCursor, incomingCursor);
+  const nextSnapshotCursor = Math.max(currentSnapshotCursor, incomingCursor);
   return {
     pending: false,
     offline: false,
     nextBackoffAttempt: 0,
     nextError: '',
-    nextGlobalCursor: incomingCursor,
-    nextSnapshotCursor: incomingCursor,
-    cacheCursor: incomingCursor,
+    nextGlobalCursor,
+    nextSnapshotCursor,
+    cacheCursor: nextGlobalCursor,
   };
 }

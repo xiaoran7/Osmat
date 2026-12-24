@@ -338,11 +338,12 @@ internal object OnDeviceAgentHelpers {
         sessionAllowedTools: Set<String>,
     ): ToolApprovalRequirement? {
         val policy = permissionPolicy.trim().lowercase(Locale.US).ifEmpty { "auto" }
-        if (policy == "full" || policy == "bypass" || toolName in sessionAllowedTools) return null
+        if (policy == "full" || policy == "bypass") return null
         val cmd = if (toolName == "exec_shell" || toolName == "termux_exec") args["command"].strOrNull().orEmpty() else ""
         if (cmd.isNotBlank() && HIGH_RISK_SHELL_RE.containsMatchIn(cmd)) {
             return ToolApprovalRequirement("HIGH_RISK_SHELL_APPROVAL", "high", "高危终端命令需手动确认：${cmd.trim().take(140)}")
         }
+        if (toolName in sessionAllowedTools) return null
         if (policy == "strict" && toolName in STRICT_APPROVAL_TOOLS) {
             val detail = when {
                 cmd.isNotBlank() -> cmd.trim().take(120)
