@@ -59,7 +59,11 @@ export function createDeduplicatedToastPusher(
   };
 }
 
-function isChatCapableRawModel(item: { id: string; modalities?: { output?: unknown } }): boolean {
+function isChatCapableRawModel(item: {
+  id: string;
+  modalities?: { output?: unknown };
+  architecture?: { output_modalities?: unknown };
+}): boolean {
   const lower = item.id.toLowerCase();
   if (
     lower.includes('embedding') ||
@@ -70,7 +74,7 @@ function isChatCapableRawModel(item: { id: string; modalities?: { output?: unkno
   ) {
     return false;
   }
-  const outMods = item.modalities?.output;
+  const outMods = item.modalities?.output ?? item.architecture?.output_modalities;
   if (Array.isArray(outMods) && outMods.length > 0 && !outMods.includes('text')) return false;
   return true;
 }
@@ -104,7 +108,13 @@ export function extractModelsFromProbePayload(payload: unknown): ModelDescriptor
             ? rec.name.trim().replace(/^models\//i, '')
             : '';
     if (!rawId) continue;
-    if (!isChatCapableRawModel({ id: rawId, modalities: rec.modalities as { output?: unknown } | undefined })) {
+    if (
+      !isChatCapableRawModel({
+        id: rawId,
+        modalities: rec.modalities as { output?: unknown } | undefined,
+        architecture: rec.architecture as { output_modalities?: unknown } | undefined,
+      })
+    ) {
       continue;
     }
     if (typeof rec.tier === 'string' && typeof rec.displayName === 'string' && typeof rec.provider === 'string') {

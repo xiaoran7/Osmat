@@ -11,7 +11,7 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { computeRetryDelayMs, delayWithAbort, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
+import { computeRetryDelayMs, delayWithAbort, parseRetryAfterMs, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
 import {
   type AgentHubProxyResponse,
   type BufferedRemoteResponse,
@@ -23,6 +23,7 @@ import {
   parseJsonObject,
   readResponseTextWithSignal,
   safeHostLabel,
+  sanitizeRetryAfterHeader,
   stripOsmatTokenFromSearch,
   tailnetOrigin,
   validateAgentHubBaseUrl,
@@ -49,7 +50,9 @@ const LARGE_PAYLOAD_TIMEOUT_MS = 30_000;
 const SSE_CONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_GET_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
-const RETRYABLE_GATEWAY_STATUSES = RETRYABLE_TRANSIENT_HTTP_STATUSES;
+const RETRYABLE_GATEWAY_STATUSES = new Set(
+  [...RETRYABLE_TRANSIENT_HTTP_STATUSES].filter((status) => status !== 429),
+);
 const TAILNET_CONNECT_MS = 2_000;
 const TAILNET_BODY_TIMEOUT_MS = 5_000;
 const TAILNET_RETRY_MS = 60_000;
@@ -551,10 +554,14 @@ export class AgentHubGatewayClient {
             continue;
           }
           const parsed = parseJsonObject(response.text, 1024);
+          const retryAfter = sanitizeRetryAfterHeader(response.retryAfter);
+          const retryAfterMs = retryAfter ? (parseRetryAfterMs(retryAfter) ?? undefined) : undefined;
           return {
             ok: response.ok,
             status: response.status,
             code: response.ok ? undefined : (typeof parsed.error === 'string' ? parsed.error : `HTTP_${response.status}`),
+            ...(retryAfter ? { retryAfter } : {}),
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
             body: response.ok ? { ok: true, ...parsed } : { ok: false, ...parsed },
           };
         } catch (err) {
@@ -628,7 +635,13 @@ export class AgentHubGatewayClient {
       }
       if (!upstream.ok || !upstream.body) {
         const text = await upstream.text().catch(() => '');
-        writeSseJsonError(res, upstream.status || 502, { ok: false, error: `HTTP_${upstream.status}`, message: text.slice(0, 400) || `AgentHub stream returned HTTP ${upstream.status}` });
+        const retryAfter = sanitizeRetryAfterHeader(upstream.headers.get('retry-after'));
+        writeSseJsonError(
+          res,
+          upstream.status || 502,
+          { ok: false, error: `HTTP_${upstream.status}`, message: text.slice(0, 400) || `AgentHub stream returned HTTP ${upstream.status}` },
+          retryAfter ? { 'Retry-After': retryAfter } : undefined,
+        );
         return;
       }
 

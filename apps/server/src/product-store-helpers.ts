@@ -5,7 +5,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
-import { isReasoningEffort } from '@osmat/protocol';
+import { isReasoningEffort, resolveBranchTodos, resolveEffectiveSessionLeafId } from '@osmat/protocol';
 import type {
   ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
@@ -263,6 +263,53 @@ export function sliceEntriesUpToBranch(entries: SessionTreeEntry[], entryId?: st
     return [cloneEntry(targetNode)];
   }
   return entries.slice(0, targetIdx + 1).map(cloneEntry);
+}
+
+export function buildBranchedSessionInput(
+  source: PersistentChatSession,
+  entryId?: string,
+  newTitle?: string,
+): CreateSessionInput | undefined {
+  const explicitEntryId = entryId?.trim() || undefined;
+  const effectiveLeafId = resolveEffectiveSessionLeafId(source.entries, source.activeLeafId);
+  let sliced: SessionTreeEntry[];
+  let resolvedEntryId: string | undefined;
+  let branchedActiveLeafId: string | null | undefined;
+  if (explicitEntryId) {
+    const explicitSliced = sliceEntriesUpToBranch(source.entries, explicitEntryId);
+    if (explicitSliced === null) return undefined;
+    sliced = explicitSliced;
+    resolvedEntryId = explicitEntryId;
+    branchedActiveLeafId = explicitEntryId;
+  } else if (source.activeLeafId === null) {
+    sliced = [];
+    branchedActiveLeafId = null;
+  } else {
+    const activeSliced = effectiveLeafId ? sliceEntriesUpToBranch(source.entries, effectiveLeafId) : [];
+    sliced = activeSliced ?? [];
+    resolvedEntryId = activeSliced ? (effectiveLeafId ?? undefined) : undefined;
+    branchedActiveLeafId = resolvedEntryId;
+  }
+  const copyFallbackTodos = source.activeLeafId !== null
+    && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
+  const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
+  return {
+    title: newTitle?.trim() || `${source.title} (分支)`,
+    workspaceLabel: source.workspaceLabel,
+    workspacePath: source.workspacePath,
+    agentId: source.agentId,
+    strengthProfile: source.strengthProfile,
+    effort: source.effort,
+    modelId: source.modelId,
+    harnessMode: source.harnessMode,
+    executionPlane: source.executionPlane,
+    entries: sliced,
+    todos: branchTodos,
+    parentSessionId: source.sessionId,
+    ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId } : {}),
+    ...(branchedActiveLeafId !== undefined ? { activeLeafId: branchedActiveLeafId } : {}),
+    ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
+  };
 }
 
 function parseIsoTimestampMs(raw: string | undefined): number {

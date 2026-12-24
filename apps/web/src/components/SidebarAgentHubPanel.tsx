@@ -11,6 +11,7 @@ import {
   combineConversations,
   conversationSelectionKey,
   filterConversations,
+  isSidebarScopeHydrating,
   LOCAL_DEVICE,
   partitionConversationsByTab,
   pickVisibleBatchItems,
@@ -408,6 +409,14 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   }, [agentHub, isMobile, onOpenLocalSession, onOpenLocalSessionEntry, searchQuery, store]);
 
   const showCrossSessionSearch = Boolean(searchQuery.trim()) && supportsCrossSessionSearch(store.connectionMode);
+  const scopeHydrating = isSidebarScopeHydrating({
+    loading: agentHub.loading,
+    device,
+    runners: sortedRunners,
+    hydratingRunnerIds: agentHub.hydratingRunnerIds,
+    showArchived,
+    showPinned,
+  });
   const remaining = Math.max(0, displayedPool.length - visibleItems.length);
   const firstPendingApproval = agentHub.allPendingApprovals?.[0] ?? null;
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
@@ -602,7 +611,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             {t.retrySessions}
           </button>
         ) : null}
-        {(agentHub.loading || localRunner?.discoveryPending) && conversations.length === 0 ? (
+        {visibleItems.length === 0 && !showCrossSessionSearch && scopeHydrating ? (
           <div className="ah-sb-loading-hint">
             <span className="remote-session-shimmer-label">
               {isEn ? 'Loading workstation sessions…' : '正在同步工作站会话…'}

@@ -326,7 +326,7 @@ export function routeTaskAndModel(
     }
   }
 
-  if (!model.modalities.input.includes('image')) {
+  if (!model.modalitiesUnknown && !model.modalities.input.includes('image')) {
     pushUniqueGuard(enabledGuards, 'multimodal-context-firewall');
     rationale.push('当前模型不支持原生图像输入，已开启多模态上下文防火墙剥离图像载荷。');
   }
