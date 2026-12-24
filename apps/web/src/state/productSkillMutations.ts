@@ -44,6 +44,7 @@ export interface ProductSkillMutationsDeps {
   pushToast: (message: string) => void;
   getConnectionMode: () => ConnectionRuntimeMode;
   getSelectedWorkspacePath: () => string;
+  getScopeKey?: () => string;
   api?: Partial<ProductSkillMutationsApi>;
 }
 
@@ -52,6 +53,8 @@ export interface ProductSkillMutations {
   createSkill: (input: CreateSkillInput) => Promise<{ ok: boolean; error?: string }>;
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
   deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  syncScope: () => void;
+  reconcileSkills: (incoming: SkillDocument[]) => SkillDocument[];
 }
 
 interface PendingToggleOverride {
@@ -83,6 +86,7 @@ function toErrorMessage(err: unknown, fallback: string): string {
 
 export function createProductSkillMutations(deps: ProductSkillMutationsDeps): ProductSkillMutations {
   const { skillsSyncSeqRef, setSkills, pushToast, getConnectionMode, getSelectedWorkspacePath } = deps;
+  const getScopeKey = deps.getScopeKey ?? (() => `${getConnectionMode()}\0${getSelectedWorkspacePath().trim()}`);
   const api: ProductSkillMutationsApi = {
     fetchSkills: deps.api?.fetchSkills ?? fetchProductSkills,
     toggleSkill: deps.api?.toggleSkill ?? toggleProductSkill,
@@ -92,15 +96,16 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
   };
 
   let queue: Promise<void> = Promise.resolve();
-  let knownSeq = skillsSyncSeqRef.current;
+  let currentScopeKey = getScopeKey();
   let scopeVersion = 0;
   let nextToggleToken = 0;
   let lastConfirmedSkills: SkillDocument[] | null = null;
   const pendingToggles = new Map<string, PendingToggleOverride>();
 
-  const syncExternalScope = (): number => {
-    if (skillsSyncSeqRef.current !== knownSeq) {
-      knownSeq = skillsSyncSeqRef.current;
+  const syncScopeVersion = (): number => {
+    const nextScopeKey = getScopeKey();
+    if (nextScopeKey !== currentScopeKey) {
+      currentScopeKey = nextScopeKey;
       scopeVersion += 1;
       pendingToggles.clear();
       lastConfirmedSkills = null;
@@ -108,7 +113,17 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     return scopeVersion;
   };
 
-  const isScopeCurrent = (capturedScope: number): boolean => syncExternalScope() === capturedScope;
+  const syncScope = (): void => {
+    syncScopeVersion();
+  };
+
+  const isScopeCurrent = (capturedScope: number): boolean => syncScopeVersion() === capturedScope;
+
+  const reconcileSkills = (incoming: SkillDocument[]): SkillDocument[] => {
+    syncScopeVersion();
+    lastConfirmedSkills = incoming;
+    return overlayPendingToggles(incoming, pendingToggles);
+  };
 
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
     const resultPromise = queue.then(task);
@@ -122,6 +137,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
   const commitConfirmedSkills = async (
     fallbackSkills: SkillDocument[],
     capturedScope: number,
+    startSeq: number,
     onBeforeCommit?: () => void,
   ): Promise<void> => {
     if (!isScopeCurrent(capturedScope)) return;
@@ -129,16 +145,19 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     let confirmed: SkillDocument[] = fallbackSkills;
     if (getConnectionMode() === 'server-hub' && ws) {
       const fetchSeq = ++skillsSyncSeqRef.current;
-      knownSeq = fetchSeq;
       const scoped = await api.fetchSkills(ws).catch(() => null);
+      if (!isScopeCurrent(capturedScope)) return;
       if (skillsSyncSeqRef.current !== fetchSeq) {
-        syncExternalScope();
+        onBeforeCommit?.();
         return;
       }
       if (scoped) confirmed = scoped;
     } else {
-      const commitSeq = ++skillsSyncSeqRef.current;
-      knownSeq = commitSeq;
+      if (skillsSyncSeqRef.current !== startSeq) {
+        onBeforeCommit?.();
+        return;
+      }
+      skillsSyncSeqRef.current += 1;
     }
     if (!isScopeCurrent(capturedScope)) return;
     lastConfirmedSkills = confirmed;
@@ -162,7 +181,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
   };
 
   const toggleSkill = (id: string, enabled: boolean): Promise<void> => {
-    const capturedScope = syncExternalScope();
+    const capturedScope = syncScopeVersion();
     const token = ++nextToggleToken;
     const existingPending = pendingToggles.get(id);
     const baseline = existingPending?.baseline ?? { enabled: !enabled };
@@ -178,6 +197,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
 
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return;
+      const startSeq = skillsSyncSeqRef.current;
       let res: SkillMutationResult;
       try {
         res = await api.toggleSkill(id, enabled);
@@ -189,7 +209,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       }
       if (!isScopeCurrent(capturedScope)) return;
       if (res.ok) {
-        await commitConfirmedSkills(res.skills, capturedScope, () => {
+        await commitConfirmedSkills(res.skills, capturedScope, startSeq, () => {
           if (pendingToggles.get(id)?.token === token) pendingToggles.delete(id);
         });
         return;
@@ -199,9 +219,10 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
   };
 
   const createSkill = (input: CreateSkillInput): Promise<{ ok: boolean; error?: string }> => {
-    const capturedScope = syncExternalScope();
+    const capturedScope = syncScopeVersion();
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return { ok: false };
+      const startSeq = skillsSyncSeqRef.current;
       let res: SkillMutationResult;
       try {
         res = await api.createSkill(input);
@@ -211,16 +232,17 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
         return { ok: false, error };
       }
       if (!isScopeCurrent(capturedScope)) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-      if (res.ok) await commitConfirmedSkills(res.skills, capturedScope);
+      if (res.ok) await commitConfirmedSkills(res.skills, capturedScope, startSeq);
       pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     });
   };
 
   const patchSkill = (id: string, patch: Partial<SkillDocument>): Promise<{ ok: boolean; error?: string }> => {
-    const capturedScope = syncExternalScope();
+    const capturedScope = syncScopeVersion();
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return { ok: false };
+      const startSeq = skillsSyncSeqRef.current;
       let res: SkillMutationResult;
       try {
         res = await api.patchSkill(id, patch);
@@ -230,16 +252,17 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
         return { ok: false, error };
       }
       if (!isScopeCurrent(capturedScope)) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-      if (res.ok) await commitConfirmedSkills(res.skills, capturedScope);
+      if (res.ok) await commitConfirmedSkills(res.skills, capturedScope, startSeq);
       if (!res.ok && res.error) pushToast(res.error);
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     });
   };
 
   const deleteSkill = (id: string): Promise<{ ok: boolean; error?: string }> => {
-    const capturedScope = syncExternalScope();
+    const capturedScope = syncScopeVersion();
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return { ok: false };
+      const startSeq = skillsSyncSeqRef.current;
       let res: SkillMutationResult;
       try {
         res = await api.deleteSkill(id);
@@ -250,7 +273,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       }
       if (!isScopeCurrent(capturedScope)) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
       if (res.ok) {
-        await commitConfirmedSkills(res.skills, capturedScope, () => {
+        await commitConfirmedSkills(res.skills, capturedScope, startSeq, () => {
           pendingToggles.delete(id);
         });
       }
@@ -259,5 +282,5 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     });
   };
 
-  return { toggleSkill, createSkill, patchSkill, deleteSkill };
+  return { toggleSkill, createSkill, patchSkill, deleteSkill, syncScope, reconcileSkills };
 }

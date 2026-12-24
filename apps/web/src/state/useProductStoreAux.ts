@@ -59,6 +59,7 @@ import {
   setDesktopHubToken,
   withAndroidLoopbackAuth,
 } from './productSseClient';
+import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootstrapSwrCache';
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
 import { createProductSkillMutations } from './productSkillMutations';
@@ -513,25 +514,11 @@ export function useProductStoreAux(params: {
   );
 
   const skillsSyncSeqRef = useRef(0);
-  useEffect(() => {
-    if (connectionMode !== 'server-hub') return;
-    const seq = ++skillsSyncSeqRef.current;
-    const ctrl = new AbortController();
-    void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
-      if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
-      setSkills(scoped);
-    });
-    return () => {
-      skillsSyncSeqRef.current += 1;
-      ctrl.abort();
-    };
-  }, [connectionMode, selectedWorkspacePath, bootstrapSeq]);
-
   const connectionModeRef = useRef(connectionMode);
   connectionModeRef.current = connectionMode;
   const selectedWorkspacePathRef = useRef(selectedWorkspacePath);
   selectedWorkspacePathRef.current = selectedWorkspacePath;
-  const { toggleSkill, createSkill, patchSkill, deleteSkill } = useMemo(
+  const skillMutations = useMemo(
     () =>
       createProductSkillMutations({
         skillsSyncSeqRef,
@@ -539,9 +526,27 @@ export function useProductStoreAux(params: {
         pushToast,
         getConnectionMode: () => connectionModeRef.current,
         getSelectedWorkspacePath: () => selectedWorkspacePathRef.current,
+        getScopeKey: () =>
+          `${connectionModeRef.current}\0${selectedWorkspacePathRef.current.trim()}\0${resolveBootstrapSwrScopeKey()}\0${getBootstrapSwrScopeEpoch()}`,
       }),
     [pushToast],
   );
+  const { toggleSkill, createSkill, patchSkill, deleteSkill } = skillMutations;
+
+  useEffect(() => {
+    skillMutations.syncScope();
+    if (connectionMode !== 'server-hub') return;
+    const seq = ++skillsSyncSeqRef.current;
+    const ctrl = new AbortController();
+    void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
+      if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
+      setSkills(skillMutations.reconcileSkills(scoped));
+    });
+    return () => {
+      skillsSyncSeqRef.current += 1;
+      ctrl.abort();
+    };
+  }, [connectionMode, selectedWorkspacePath, bootstrapSeq, skillMutations]);
 
   const execTerminalCommand = useCallback(
     async (command: string, engineOverride?: TerminalEngineKind): Promise<TerminalExecResult> => {

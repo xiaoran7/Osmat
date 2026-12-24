@@ -270,8 +270,9 @@ describe('createProductSkillMutations FIFO queue', () => {
 
     const p1 = h1.mutations.toggleSkill('a', false);
     const writesAfterOptimistic = h1.setSkills.mock.calls.length;
+    await flushMicrotasks();
 
-    // External refresh/workspace switch advances skillsSyncSeqRef
+    // External refresh advances skillsSyncSeqRef while toggle1 is in flight
     h1.skillsSyncSeqRef.current += 1;
     h1.setSkillsDirect([makeSkill('fresh', true)]);
 
@@ -470,5 +471,164 @@ describe('createProductSkillMutations FIFO queue', () => {
     // Must restore to true (confirmed by first toggle), not initial false
     expect(h.getSkills()[0]?.enabled).toBe(true);
     expect(h.toasts).toEqual(['第二次失败']);
+  });
+
+  it('does not drop queued toggles when a normal bootstrap refresh bumps skillsSyncSeqRef on the same workspace', async () => {
+    const serverState: Record<string, boolean> = { a: false, b: false };
+    const toggleA = createDeferred<SkillMutationResult>();
+    const toggleB = createDeferred<SkillMutationResult>();
+    const fetchAfterA = createDeferred<SkillDocument[] | null>();
+    const fetchAfterB = createDeferred<SkillDocument[] | null>();
+    const calls: string[] = [];
+    let fetchCount = 0;
+
+    const snapshotFromServer = () => [
+      makeSkill('a', serverState.a),
+      makeSkill('b', serverState.b),
+    ];
+
+    const h = setupHarness({
+      initialSkills: snapshotFromServer(),
+      connectionMode: 'server-hub',
+      workspacePath: '/project',
+      api: {
+        toggleSkill: vi.fn((id, enabled) => {
+          calls.push(id);
+          serverState[id] = enabled;
+          return id === 'a' ? toggleA.promise : toggleB.promise;
+        }),
+        fetchSkills: vi.fn(() => {
+          fetchCount += 1;
+          return fetchCount === 1 ? fetchAfterA.promise : fetchAfterB.promise;
+        }),
+      },
+    });
+
+    // User rapidly toggles A then B on /project: A is in flight, B is queued
+    const pA = h.mutations.toggleSkill('a', true);
+    const pB = h.mutations.toggleSkill('b', true);
+    await flushMicrotasks();
+    expect(calls).toEqual(['a']);
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', true],
+      ['b', true],
+    ]);
+
+    // Simulate a normal bootstrap refresh on the same /project (effect cleanup + re-run bumps skillsSyncSeqRef)
+    h.skillsSyncSeqRef.current += 2;
+    h.mutations.syncScope();
+    // Even if bootstrap's fetchProductSkills arrives with pre-toggle data, reconcileSkills keeps pending overrides
+    h.setSkills(h.mutations.reconcileSkills([makeSkill('a', false), makeSkill('b', false)]));
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', true],
+      ['b', true],
+    ]);
+
+    // Toggle A finishes and refreshes scoped skills; B must NOT be cancelled
+    toggleA.resolve({ ok: true, skills: snapshotFromServer() });
+    await flushMicrotasks();
+    fetchAfterA.resolve(snapshotFromServer());
+    await pA;
+
+    await flushMicrotasks();
+    expect(calls).toEqual(['a', 'b']);
+
+    toggleB.resolve({ ok: true, skills: snapshotFromServer() });
+    await flushMicrotasks();
+    fetchAfterB.resolve(snapshotFromServer());
+    await pB;
+
+    expect(calls).toEqual(['a', 'b']);
+    expect(serverState).toEqual({ a: true, b: true });
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', true],
+      ['b', true],
+    ]);
+    expect(h.toasts).toEqual([]);
+  });
+
+  it('drops stale fetch snapshot on same-scope refresh without cancelling queued mutations', async () => {
+    const toggleA = createDeferred<SkillMutationResult>();
+    const fetchAfterA = createDeferred<SkillDocument[] | null>();
+    const toggleB = createDeferred<SkillMutationResult>();
+    const fetchAfterB = createDeferred<SkillDocument[] | null>();
+    const calls: string[] = [];
+    let fetchCount = 0;
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', false), makeSkill('b', false)],
+      connectionMode: 'server-hub',
+      workspacePath: '/project',
+      api: {
+        toggleSkill: vi.fn((id) => {
+          calls.push(id);
+          return id === 'a' ? toggleA.promise : toggleB.promise;
+        }),
+        fetchSkills: vi.fn(() => {
+          fetchCount += 1;
+          return fetchCount === 1 ? fetchAfterA.promise : fetchAfterB.promise;
+        }),
+      },
+    });
+
+    const pA = h.mutations.toggleSkill('a', true);
+    const pB = h.mutations.toggleSkill('b', true);
+    await flushMicrotasks();
+
+    toggleA.resolve({ ok: true, skills: [makeSkill('a', true), makeSkill('b', false)] });
+    await flushMicrotasks();
+
+    // Newer same-scope snapshot request starts while fetchAfterA is still in flight
+    h.skillsSyncSeqRef.current += 1;
+    const writesBeforeStaleFetch = h.setSkills.mock.calls.length;
+    fetchAfterA.resolve([makeSkill('a', false), makeSkill('b', false)]);
+    await pA;
+
+    // Stale fetchAfterA snapshot is dropped (no setSkills write), but queued B still runs
+    expect(h.setSkills.mock.calls.length).toBe(writesBeforeStaleFetch);
+    await flushMicrotasks();
+    expect(calls).toEqual(['a', 'b']);
+
+    toggleB.resolve({ ok: true, skills: [makeSkill('a', true), makeSkill('b', true)] });
+    await flushMicrotasks();
+    fetchAfterB.resolve([makeSkill('a', true), makeSkill('b', true)]);
+    await pB;
+
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', true],
+      ['b', true],
+    ]);
+  });
+
+  it('invalidates prior-scope mutations when switching away and back via syncScope', async () => {
+    const first = createDeferred<SkillMutationResult>();
+    const toggleSpy = vi.fn((id: string) => {
+      if (id === 'a') return first.promise;
+      return Promise.resolve({ ok: true, skills: [makeSkill(id, true)] });
+    });
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', false), makeSkill('b', false)],
+      connectionMode: 'server-hub',
+      workspacePath: '/ws/a',
+      api: { toggleSkill: toggleSpy },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', true);
+    const p2 = h.mutations.toggleSkill('b', true);
+    await flushMicrotasks();
+    expect(toggleSpy).toHaveBeenCalledTimes(1);
+
+    // Switch /ws/a -> /ws/b -> /ws/a before p1 resolves
+    h.setWorkspacePath('/ws/b');
+    h.mutations.syncScope();
+    h.setWorkspacePath('/ws/a');
+    h.mutations.syncScope();
+
+    first.resolve({ ok: true, skills: [makeSkill('a', true), makeSkill('b', false)] });
+    await Promise.all([p1, p2]);
+
+    // Queued 'b' from the pre-switch scope must not fire
+    expect(toggleSpy).toHaveBeenCalledTimes(1);
   });
 });
