@@ -5,6 +5,7 @@ import type {
 import {
   buildStructuredCompactionSummary,
   estimateTranscriptTokens,
+  findAssistantCutEntryId,
   findFirstKeptEntryId,
   isCountedUserTurnEntry,
   isManualCompactMetaEntry,
@@ -218,9 +219,6 @@ export function prepareCheckpoint(params: {
   const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
     : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
-  const cut = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
-  const kept = history.slice(cut);
-  const old = history.slice(0, cut);
   const first = branch.find(isCountedUserTurnEntry) ?? branch.find(entry => entry.kind === 'user' && !isManualCompactMetaEntry(entry));
   const primaryGoal = first?.content?.trim() || previous?.compaction?.goal?.trim() || request.goal.trim() || 'Continue the current task';
   const effectiveGoal = request.trigger === 'model-self-checkpoint' && request.goal.trim() ? request.goal.trim() : primaryGoal;
@@ -229,75 +227,97 @@ export function prepareCheckpoint(params: {
   const selfCheckpointNote = request.trigger === 'model-self-checkpoint' && trimmedSummary
     ? `checkpoint: ${compactSingleLine(trimmedSummary, 240)}`
     : '';
-  const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
   const priorDone = normalizeCompactionDoneItems(previous?.compaction?.done, previous?.compaction ? undefined : previous?.content);
-  const done = selectBoundedDoneItems({
-    priorDone,
-    pinnedNew: [...aged.pinnedDone, ...(selfCheckpointNote ? [selfCheckpointNote] : [])],
-    genericNew: aged.genericNotes,
-  });
-  const keyDecisions = selectBoundedKeyDecisions({
-    priorDecisions: previous?.compaction?.keyDecisions,
-    newDecisions: [
-      ...aged.keyDecisions,
-      ...(focusNote ? [focusNote] : []),
-      ...(request.keyDecisions ?? []).map((item) => compactSingleLine(item, 220)).filter(Boolean),
-    ],
-  });
   const inProgress = [
     ...new Set(params.todos.filter((t) => t.status === 'in_progress').map((t) => t.title.trim()).filter(Boolean)),
   ];
   const nextSteps = [...new Set((request.nextSteps ?? []).map((s) => s.trim()).filter(Boolean))];
-  const mergedModifiedFiles = [
-    ...new Set([...(previous?.compaction?.modifiedFiles ?? []), ...params.modifiedFiles, ...aged.modifiedFiles]),
-  ];
-  const resume = pcSessionNotes(branch);
-  if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);
-  const summary = buildStructuredCompactionSummary({
-    goal: effectiveGoal,
-    keyDecisions,
-    done,
-    inProgress,
-    nextSteps,
-    resumeState: resume,
-    readFiles: params.readFiles,
-    modifiedFiles: mergedModifiedFiles,
-    todos: params.todos,
-  });
+  const baseResume = pcSessionNotes(branch);
+  const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
 
-  // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
-  let protectedStart = kept.length;
-  let batches = 0;
-  for (let i = kept.length - 1; i >= 0; i--) {
-    if (kept[i]!.kind === 'assistant' && ++batches === request.keepRecentTurns) {
-      protectedStart = i;
-      break;
+  const stageForCut = (cutEntryId: string | null) => {
+    const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
+    const kept = history.slice(cut);
+    const old = history.slice(0, cut);
+    const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
+    const done = selectBoundedDoneItems({
+      priorDone,
+      pinnedNew: [...aged.pinnedDone, ...(selfCheckpointNote ? [selfCheckpointNote] : [])],
+      genericNew: aged.genericNotes,
+    });
+    const keyDecisions = selectBoundedKeyDecisions({
+      priorDecisions: previous?.compaction?.keyDecisions,
+      newDecisions: [
+        ...aged.keyDecisions,
+        ...(focusNote ? [focusNote] : []),
+        ...(request.keyDecisions ?? []).map((item) => compactSingleLine(item, 220)).filter(Boolean),
+      ],
+    });
+    const mergedModifiedFiles = [
+      ...new Set([...(previous?.compaction?.modifiedFiles ?? []), ...params.modifiedFiles, ...aged.modifiedFiles]),
+    ];
+    const resume = baseResume.slice();
+    if (first?.content && first.id !== cutEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);
+    const summary = buildStructuredCompactionSummary({
+      goal: effectiveGoal,
+      keyDecisions,
+      done,
+      inProgress,
+      nextSteps,
+      resumeState: resume,
+      readFiles: params.readFiles,
+      modifiedFiles: mergedModifiedFiles,
+      todos: params.todos,
+    });
+
+    // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
+    let protectedStart = kept.length;
+    let batches = 0;
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (kept[i]!.kind === 'assistant' && ++batches === request.keepRecentTurns) {
+        protectedStart = i;
+        break;
+      }
+    }
+    if (batches < request.keepRecentTurns) protectedStart = 0;
+    const edits: ContextEditPayload[] = [];
+    for (let index = 0; index < protectedStart; index++) {
+      const entry = kept[index]!;
+      if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
+      if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
+      const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
+      edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
+        savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
+      kept[index] = { ...entry, content: foldedSummary, images: undefined };
+    }
+    const current = kept.findIndex(entry => entry.id === params.currentPromptId);
+    if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
+    const projected = messagesFromProjection(kept, false);
+    projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
+    const compaction: CompactionPayload = {
+      trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
+      done, inProgress, keyDecisions, nextSteps,
+      readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
+      tokensBefore, tokensAfter, firstKeptEntryId: cutEntryId,
+    };
+    return { projected, edits, summary, compaction };
+  };
+
+  const staged = stageForCut(firstKeptEntryId);
+  if (
+    (request.trigger === 'overflow-recovery' || request.trigger === 'threshold') &&
+    !request.foldOnly &&
+    staged.compaction.tokensAfter >= staged.compaction.tokensBefore
+  ) {
+    const assistantCutId = findAssistantCutEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
+    const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
+    const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
+    if (assistantCutId && assistantCutIdx > initialCutIdx) {
+      return stageForCut(assistantCutId);
     }
   }
-  if (batches < request.keepRecentTurns) protectedStart = 0;
-  const edits: ContextEditPayload[] = [];
-  for (let index = 0; index < protectedStart; index++) {
-    const entry = kept[index]!;
-    if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
-    if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
-    const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
-    edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
-      savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
-    kept[index] = { ...entry, content: foldedSummary, images: undefined };
-  }
-  const current = kept.findIndex(entry => entry.id === params.currentPromptId);
-  if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
-  const projected = messagesFromProjection(kept, false);
-  projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
-  const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
-  const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
-  const compaction: CompactionPayload = {
-    trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
-    done, inProgress, keyDecisions, nextSteps,
-    readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
-    tokensBefore, tokensAfter, firstKeptEntryId,
-  };
-  return { projected, edits, summary, compaction };
+  return staged;
 }
 
 export type StagedCheckpoint = ReturnType<typeof prepareCheckpoint>;
