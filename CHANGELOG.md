@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复旧版数据目录升级时的技能迁移与记忆回退问题：`ProductStore` 首次启动迁移旧版自定义技能后同步落盘至 `skills/` 再初始化磁盘同步器，防止二次启动或对账误删；`ProductStore` 与 `bootstrapScopedAgentContext` 改为按规范路径 `memory/MEMORY.md`、`memory/USER.md` 是否存在决定是否回退旧根目录文件，避免清空后的 0 字节记忆文件被旧文件复活。
+
 - 修复本地 MCP 连接池跨项目串台与清理残留：项目级 `.Osmat/mcp.json` stdio 服务默认按 `workspaceRoot` 归一化 `cwd`（相对路径基于工作区解析），配置重载按作用域签名即时淘汰禁用/移除的 stdio 进程与 HTTP 会话（不误伤其他仍引用的作用域），Streamable HTTP 初始化接入连接池单调代次守卫防止 `disposeLocalMcpPool` 竞态回填，stdio 统一独立进程组并复用 `killProcessTreeSafe` 清理子进程树。
 
 - 修复 `SessionPromptCache` 在 `gitDirtyCount` 或活跃护栏变更触发尾层重编译时意外解冻 `<frozen_declarative_memory>` 的问题：在 `CompiledSystemPrompt` 上持久化防篡改拷贝的 `frozenMemorySnapshot`，尾层软刷新与只读预览（`previewSessionPrompt` / `resolvePreviewPrompt`）复用会话代次记忆快照，仅在首轮或显式压缩/失效后重新采样，同时保持 `stable + context` 前缀稳定与 `PromptCachePort` 向后兼容。

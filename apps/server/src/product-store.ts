@@ -21,6 +21,7 @@ import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
   readOsmatConfigOverrides,
+  syncCustomSkillsWithOsmatHome,
   syncOsmatConfigFile,
   type OsmatHomeLayout,
 } from './osmat-home.js';
@@ -154,15 +155,21 @@ export class ProductStore {
     const userPath = homeLayout ? homeLayout.userMemoryFile : (this.dataDir ? join(this.dataDir, 'USER.md') : null);
     const legacyMemPath = this.dataDir ? join(this.dataDir, 'MEMORY.md') : null;
     const legacyUserPath = this.dataDir ? join(this.dataDir, 'USER.md') : null;
-    const memoryRaw =
-      (memoryPath && existsSync(memoryPath) ? readFileSync(memoryPath, 'utf8') : '') ||
-      (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
-    const userRaw =
-      (userPath && existsSync(userPath) ? readFileSync(userPath, 'utf8') : '') ||
-      (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    const memoryRaw = memoryPath && existsSync(memoryPath)
+      ? readFileSync(memoryPath, 'utf8')
+      : (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
+    const userRaw = userPath && existsSync(userPath)
+      ? readFileSync(userPath, 'utf8')
+      : (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
     this.memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
     const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir, 'global') : null;
     this.skillsRegistry = new SkillsRegistry(mergeSeedSkills(loadedSkills, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));
+    if (!skillsDirExisted && homeLayout) {
+      const migratedCustom = this.skillsRegistry.list().filter((s) => !s.builtin && s.source !== 'project');
+      if (migratedCustom.length > 0) {
+        syncCustomSkillsWithOsmatHome(homeLayout.skillsDir, migratedCustom);
+      }
+    }
     this.skillSync = new DiskSkillSynchronizer(homeLayout?.skillsDir ?? null);
   }
 
