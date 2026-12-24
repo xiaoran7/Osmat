@@ -500,6 +500,7 @@ data: [DONE]
             assertTrue(listOk)
             val listedPaths = Json.parseToJsonElement(listJson).jsonObject["files"]!!.jsonArray
                 .map { it.jsonObject["path"]!!.jsonPrimitive.content }
+            assertEquals(1, listedPaths.count { it == "sub" })
             assertTrue(listedPaths.contains("sub/safe.txt"))
             assertTrue(listedPaths.none { it.startsWith("/") || it.contains("outside") || it.contains(".git") || it.contains(".ssh") || it.contains(".osmat-data") })
 

@@ -277,12 +277,13 @@ internal object OnDeviceFileAndSkillTools {
                 if (out.size >= limit) break
                 val canon = confined.canonicalFile
                 val isDir = canon.isDirectory
+                if (isDir && !visitedDirs.add(canon.path)) continue
                 out.add(buildJsonObject {
                     put("path", confined.relativePath)
                     put("isDir", isDir)
                     if (!isDir) put("sizeBytes", canon.length())
                 })
-                if (recursive && isDir && visitedDirs.add(canon.path)) walk(canon, depth + 1)
+                if (recursive && isDir) walk(canon, depth + 1)
             }
         }
         walk(dir, 0)
