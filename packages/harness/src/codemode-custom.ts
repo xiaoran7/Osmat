@@ -23,7 +23,7 @@ const MAX_CONSOLE_LINES = 20;
 const MAX_CONSOLE_LINE_CHARS = 240;
 
 const FORBIDDEN_IDENTIFIER_RE =
-  /\b(import|eval|Function|AsyncFunction|GeneratorFunction|AsyncGeneratorFunction|Reflect|WebAssembly|Worker|SharedWorker|XMLHttpRequest|WebSocket|localStorage|sessionStorage|indexedDB|setTimeout|setInterval|setImmediate|queueMicrotask|MessageChannel|BroadcastChannel|FinalizationRegistry|WeakRef)\b/;
+  /\b(import|eval|Function|AsyncFunction|GeneratorFunction|AsyncGeneratorFunction|Reflect|WebAssembly|Worker|SharedWorker|XMLHttpRequest|WebSocket|localStorage|sessionStorage|indexedDB|setTimeout|setInterval|setImmediate|queueMicrotask|MessageChannel|BroadcastChannel|FinalizationRegistry|WeakRef|AbortSignal|AbortController)\b/;
 
 const FORBIDDEN_ESCAPE_RE =
   /__proto__|\bconstructor\b|\b(?:getPrototypeOf|setPrototypeOf|__defineGetter__|__defineSetter__|__lookupGetter__|__lookupSetter__|getOwnPropertyDescriptor|getOwnPropertyDescriptors)\b/;
@@ -288,6 +288,9 @@ function formatFinalOutput(value: unknown): string {
 
 async function runWithTimeout<T>(work: () => Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const workPromise = work();
+  // Absorb late rejections after a timeout race so losing runners never trigger UnhandledRejection.
+  workPromise.catch(() => {});
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       onTimeout();
@@ -297,7 +300,7 @@ async function runWithTimeout<T>(work: () => Promise<T>, timeoutMs: number, onTi
     }, timeoutMs);
   });
   try {
-    return await Promise.race([work(), timeoutPromise]);
+    return await Promise.race([workPromise, timeoutPromise]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -328,6 +331,7 @@ export async function executeCustomCodemodeScript(
     'Function', 'Reflect', 'Proxy', 'WebAssembly', 'Buffer', 'require', 'module', 'exports',
     'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
     'queueMicrotask', 'MessageChannel', 'BroadcastChannel', 'FinalizationRegistry', 'WeakRef',
+    'AbortSignal', 'AbortController',
   ] as const;
   const UNDEFINED_SHADOW_ARGS = new Array<undefined>(SHADOWED_GLOBALS.length).fill(undefined);
 
@@ -348,20 +352,37 @@ export async function executeCustomCodemodeScript(
     };
   }
 
-  const invokeLockedRunner = async (
+  const runLockedWithTimeout = async (
     proxy: Record<string, (args?: Record<string, unknown>) => Promise<unknown>>,
-    con: Record<string, (...args: unknown[]) => void>
+    con: Record<string, (...args: unknown[]) => void>,
+    onTimeout: () => void
   ): Promise<unknown> => {
     enterSandboxIntrinsicLock();
-    try {
-      const rawOut = await runner.call(undefined, proxy, con, parseSpecWeightGrams, ...UNDEFINED_SHADOW_ARGS);
-      // Force eager serialization inside the lock so user-crafted thenables/getters cannot execute after lock exit.
-      if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function')) {
-        return JSON.parse(JSON.stringify(rawOut)) as unknown;
-      }
-      return rawOut;
-    } finally {
+    let lockReleased = false;
+    const releaseLock = (): void => {
+      if (lockReleased) return;
+      lockReleased = true;
       exitSandboxIntrinsicLock();
+    };
+    try {
+      return await runWithTimeout(
+        async () => {
+          try {
+            const rawOut = await runner.call(undefined, proxy, con, parseSpecWeightGrams, ...UNDEFINED_SHADOW_ARGS);
+            // Force eager serialization inside the lock so user-crafted thenables/getters cannot execute after lock exit.
+            if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function')) {
+              return JSON.parse(JSON.stringify(rawOut)) as unknown;
+            }
+            return rawOut;
+          } finally {
+            releaseLock();
+          }
+        },
+        timeoutMs,
+        onTimeout
+      );
+    } finally {
+      releaseLock();
     }
   };
 
@@ -387,11 +408,7 @@ export async function executeCustomCodemodeScript(
     });
     const silentConsole = createBoundedConsole([], true);
     try {
-      await runWithTimeout(
-        () => invokeLockedRunner(dryProxy, silentConsole),
-        timeoutMs,
-        () => { dryDisposed = true; }
-      );
+      await runLockedWithTimeout(dryProxy, silentConsole, () => { dryDisposed = true; });
     } catch {
       // Dry pass may fail on intentional error scripts; replay whatever completed before checkpoint.
     }
@@ -424,11 +441,7 @@ export async function executeCustomCodemodeScript(
   });
 
   try {
-    const rawValue = await runWithTimeout(
-      () => invokeLockedRunner(toolsProxy, safeConsole),
-      timeoutMs,
-      () => { disposed = true; }
-    );
+    const rawValue = await runLockedWithTimeout(toolsProxy, safeConsole, () => { disposed = true; });
     if (fatalSandboxError) throw fatalSandboxError;
 
     const elapsedWall = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
