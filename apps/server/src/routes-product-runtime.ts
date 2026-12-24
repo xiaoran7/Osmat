@@ -449,7 +449,7 @@ export async function handleProductRuntimeRoute(
     });
     res.flushHeaders?.();
 
-    const sink = createDetachedRunEventSink({ runId: runCtrl.runId, sessionId: session.sessionId, res, store, options });
+    const sink = createDetachedRunEventSink({ runId: runCtrl.runId, runCtrl, sessionId: session.sessionId, res, store, options });
     let currentTurnNum = 1;
     let releaseCollabLease: (() => void) | undefined;
     const writeSse: Parameters<typeof runAdaptiveAgentLoop>[0]['onLoopEvent'] = (ev) => {
@@ -576,7 +576,7 @@ export async function handleProductRuntimeRoute(
         onCheckpointCreated: (cp) => { productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }); },
         onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
         onMemoryMutated: () => { productStore.persistMemoryFiles(); },
-        drainSteerMessages: () => productStore.drainSteer(runCtrl.runId),
+        drainSteerMessages: () => productStore.drainSteer(runCtrl.runId, runCtrl),
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
@@ -666,7 +666,7 @@ export async function handleProductRuntimeRoute(
       const isRunStillAuthoritative = (): boolean =>
         !runCtrl.abortController.signal.aborted &&
         productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
-        productStore.getActiveRun(session!.sessionId)?.runId === runCtrl.runId;
+        productStore.getActiveRun(session!.sessionId) === runCtrl;
 
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
@@ -735,7 +735,7 @@ export async function handleProductRuntimeRoute(
       const stillAuth =
         !runCtrl.abortController.signal.aborted &&
         productStore.getSessionEpoch(session.sessionId) === runEpoch &&
-        productStore.getActiveRun(session.sessionId)?.runId === runCtrl.runId;
+        productStore.getActiveRun(session.sessionId) === runCtrl;
       if (stillAuth && streamedPersistCount === 0) {
         productStore.appendSessionEntriesFast(
           session.sessionId,

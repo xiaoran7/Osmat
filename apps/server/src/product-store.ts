@@ -690,16 +690,16 @@ export class ProductStore {
     return this.runRegistry.listActiveRuns(sessionId);
   }
 
-  pushRunEvent(runId: string, event: RunStreamSseEvent): number {
-    return this.runRegistry.pushRunEvent(runId, event);
+  pushRunEvent(runId: string, event: RunStreamSseEvent, expectedCtrl?: ActiveRunController): number {
+    return this.runRegistry.pushRunEvent(runId, event, expectedCtrl);
   }
 
   subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void) {
     return this.runRegistry.subscribeRun(runId, afterSeq, listener);
   }
 
-  setPendingApproval(runId: string, pending: PendingRunApprovalState): void {
-    this.runRegistry.setPendingApproval(runId, pending);
+  setPendingApproval(runId: string, pending: PendingRunApprovalState, expectedCtrl?: ActiveRunController): void {
+    this.runRegistry.setPendingApproval(runId, pending, expectedCtrl);
   }
 
   resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision, scope?: { sessionId?: string; runId?: string }) {
@@ -710,8 +710,8 @@ export class ProductStore {
     return this.runRegistry.enqueueSteer(runId, message);
   }
 
-  drainSteer(runId: string) {
-    return this.runRegistry.drainSteer(runId);
+  drainSteer(runId: string, expectedCtrl?: ActiveRunController) {
+    return this.runRegistry.drainSteer(runId, expectedCtrl);
   }
 
   abortRun(runId: string): { ok: boolean; sessionId?: string } {

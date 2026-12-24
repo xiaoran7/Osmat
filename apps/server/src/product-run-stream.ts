@@ -14,6 +14,7 @@ import type {
 } from '@osmat/protocol';
 import { createHardwareApprovalRequest, signHardwareApproval } from '@osmat/mobile-bridge';
 import { hasProxyForwardingHeaders } from './http-security.js';
+import type { ActiveRunController } from './product-run-registry.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
@@ -67,12 +68,13 @@ export function writeSseFrameWithId(res: ServerResponse, seq: number, ev: RunStr
  */
 export function createDetachedRunEventSink(params: {
   runId: string;
+  runCtrl?: ActiveRunController;
   sessionId: string;
   res: ServerResponse;
   store: OsmatHubStore;
   options: OsmatProductRouteOptions;
 }) {
-  const { runId, sessionId, res, store, options } = params;
+  const { runId, runCtrl, sessionId, res, store, options } = params;
   const { productStore } = options;
 
   let pendingDelta: PendingDeltaBuffer | null = null;
@@ -119,7 +121,7 @@ export function createDetachedRunEventSink(params: {
             turn: cur.turn,
             delta: cur.delta,
           };
-    productStore.pushRunEvent(runId, frame);
+    productStore.pushRunEvent(runId, frame, runCtrl);
   };
 
   const scheduleDeltaFlush = (): void => {
@@ -178,6 +180,7 @@ export function createDetachedRunEventSink(params: {
       return;
     }
     flushPendingDelta();
+    if (runCtrl && productStore.getActiveRun(runId) !== runCtrl) return;
     let frame: RunStreamSseEvent = ev.type === 'run_start' ? { ...ev, runId } : ev;
     if (ev.type === 'approval_needed' && !ev.approvalId) {
       const pendingApproval = createHardwareApprovalRequest({
@@ -192,12 +195,16 @@ export function createDetachedRunEventSink(params: {
       store.upsertApproval(pendingApproval);
       frame = { ...ev, approvalId: pendingApproval.approvalId };
     }
-    productStore.pushRunEvent(runId, frame);
+    productStore.pushRunEvent(runId, frame, runCtrl);
   };
 
   const createApprovalWaiter = (turnRef: () => number, signal: AbortSignal) => {
+    const isRunCurrent = (): boolean => {
+      const active = productStore.getActiveRun(runId);
+      return runCtrl ? active === runCtrl : active?.abortController.signal === signal;
+    };
     const requestApproval = (req: ToolApprovalRequest): Promise<ToolApprovalDecision> => {
-      if (signal.aborted || productStore.getActiveRun(runId)?.abortController.signal !== signal) {
+      if (signal.aborted || !isRunCurrent()) {
         return Promise.resolve({ approved: false, reason: 'Run is no longer active.' });
       }
       flushPendingDelta();
@@ -220,15 +227,17 @@ export function createDetachedRunEventSink(params: {
           settled = true;
           signal.removeEventListener('abort', onAbort);
           if (!dec.approved) store.upsertApproval(signHardwareApproval(pendingApproval, false));
-          publishEvent({
-            type: 'approval_resolved',
-            sessionId,
-            turn: turnRef(),
-            approvalId,
-            toolCallId: req.toolCallId,
-            toolName: req.toolName,
-            approved: dec.approved,
-          });
+          if (isRunCurrent()) {
+            publishEvent({
+              type: 'approval_resolved',
+              sessionId,
+              turn: turnRef(),
+              approvalId,
+              toolCallId: req.toolCallId,
+              toolName: req.toolName,
+              approved: dec.approved,
+            });
+          }
           resolveDecision(dec);
         };
         const onAbort = (): void => {
@@ -246,7 +255,7 @@ export function createDetachedRunEventSink(params: {
           risk: req.risk,
           createdAt: pendingApproval.createdAt,
           resolve: finishDecision,
-        });
+        }, runCtrl);
 
         publishEvent({
           type: 'approval_needed',

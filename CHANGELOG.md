@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 本机 Agent 运行注册表与 SSE 重放加固：为 `ProductRunRegistry` 的 `pushRunEvent`、`setPendingApproval` 与 `drainSteer` 及 `ProductStore`/`createDetachedRunEventSink`/`routes-product-runtime.ts` 补齐 `expectedCtrl` 控制器身份围栏，阻止被替代旧运行在清理期污染同名 `runId` 新运行；移除重放缓冲区内对 `tool_output_delta` 的原地 `seq` 改写并改为增量优先淘汰（保留 `run_start`/`tool_start`/`approval_needed` 等生命周期帧），修复断线按 `after`/`Last-Event-ID` 续传时的壳输出重复问题。
+
 - 修复 SQLite 会话检索在 FTS5 分页越界返回空页时回退全表 `LIKE` 扫描并混用结果集的问题；同时将 `initProductSqliteSchema` 升级至 `user_version = 8`，在事务内为已有 `v1..v7` 数据库（含曾用旧版升至 v7 后已有新索引但漏建旧会话记录的库）提供一次性 `session_fts` 与 `session_title_fts_map` 清理回填修复路径。
 
 - 修复工作树槽位校验与租约守卫：新增 `WorktreeSlotManager.getActiveSlot` 校验可运行状态（`active`/`conflict`）及磁盘 `.git` 存在性（保持 `getSlot` 查询语义不变）；`CollabRuntime` 与 `/v1/runs/stream`、ACP `session/prompt` 在工作区初始化前快速拒绝失效/未知 `slotId` 及无活跃槽位支撑的 `isolated_worktree` 请求（返回 `INVALID_WORKTREE_SLOT` / JSON-RPC `-32602`），杜绝已删目录复活与主仓 `LEASE_SCOPE_OVERLAP`/`HOTSPOT_PROTECTED` 绕过；`RepoArbiter.acquireLease` 同步增加缺 `slotId` 拒绝兜底。
