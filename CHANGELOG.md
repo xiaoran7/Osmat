@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Markdown 流式渲染对独立 `\r` 换行的折叠与未闭合 `\[` 展示公式提前 settle 导致的缓存失效：在 `MarkdownExtras.tsx` 与 `MarkdownView.tsx` 共享 `normalizeMarkdownLineEndings`（统一将 `\r\n` 与独立 `\r` 归约为 `\n`），并在 `splitMarkdownBlocksWithSettleOffset` 中对代码围栏与行内代码跨度之外的未闭合 `\[` 推迟推进 `settledOffset`/`settledCount`，在闭合 `\]` 到达时保持 `stepStreamingMarkdownCache` 零全量重解析与原生/远端 100% 块切分一致（`apps/web/test/markdown-cr-and-bracket-math.test.ts`）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
