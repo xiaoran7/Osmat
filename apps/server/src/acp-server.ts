@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import type {
   HarnessMode,
@@ -22,7 +21,7 @@ import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from
 import {
   appendLoopEntriesToAcpHistory,
   asObject,
-  extractPromptSessionIdFromRpcLine,
+  attachAcpStdioServer,
   extractPromptText,
   isCancelRpcLine,
   normalizeAcpSessionId,
@@ -192,16 +191,27 @@ export class OsmatAcpServer {
     return resolveAcpSession(this.sessions, sessionId)?.session;
   }
 
-  getCancelGeneration(sessionId: string): number {
-    const key = normalizeAcpSessionId(sessionId) || '__global__';
-    return this.cancelGenerations.get(key) ?? 0;
+  abortAllActiveRuns(): number {
+    const targetIds = new Set<string>([...this.activeAborts.keys(), ...this.sessionLocks.keys()]);
+    let abortedCount = 0;
+    const now = new Date().toISOString();
+    for (const sessionId of targetIds) {
+      this.cancelGenerations.set(sessionId, (this.cancelGenerations.get(sessionId) ?? 0) + 1);
+      const session = this.sessions.get(sessionId);
+      if (session) {
+        session.cancelled = true;
+        session.updatedAt = now;
+      }
+      const controller = this.activeAborts.get(sessionId);
+      if (controller) {
+        if (!controller.signal.aborted) controller.abort();
+        abortedCount += 1;
+      }
+    }
+    return abortedCount;
   }
 
-  async handleRpcLine(
-    line: string,
-    onEmit?: (jsonLine: string) => void,
-    expectedCancelGen?: number,
-  ): Promise<string[]> {
+  async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {
     const trimmed = line.trim();
     if (!trimmed) return [];
 
@@ -383,9 +393,7 @@ export class OsmatAcpServer {
     if (method === 'session/prompt') {
       const sid = readStringParam(params, 'sessionId', 'session_id');
       const lockKey = normalizeAcpSessionId(sid) || '__global__';
-      const cancelGen = typeof expectedCancelGen === 'number'
-        ? expectedCancelGen
-        : (this.cancelGenerations.get(lockKey) ?? 0);
+      const cancelGen = this.cancelGenerations.get(lockKey) ?? 0;
       return await this.withSessionLock(lockKey, () =>
         this.handlePromptRequest(reqId, params, emit, out, cancelGen),
       );
@@ -745,40 +753,10 @@ export class OsmatAcpServer {
   }
 }
 
-export function createAcpLineDispatcher(
-  acp: OsmatAcpServer,
-  writeLine: (line: string) => void,
-): (line: string) => void {
-  let chain = Promise.resolve();
-  return (line: string): void => {
-    // Fast-path bypass: `session/cancel` must abort an active streaming prompt immediately instead of waiting behind it in `chain`!
-    if (isCancelRpcLine(line)) {
-      void acp.handleRpcLine(line, writeLine).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        writeLine(formatRpcError(null, -32603, msg));
-      });
-      return;
-    }
-    const promptSid = extractPromptSessionIdFromRpcLine(line);
-    const capturedCancelGen = promptSid ? acp.getCancelGeneration(promptSid) : undefined;
-    chain = chain
-      .then(async () => {
-        await acp.handleRpcLine(line, writeLine, capturedCancelGen);
-      })
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        writeLine(formatRpcError(null, -32603, msg));
-      });
-  };
-}
-
 const isAcpMain =
   process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isAcpMain) {
   const acp = new OsmatAcpServer(undefined, { dataDir: process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir() });
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', createAcpLineDispatcher(acp, (outLine) => {
-    process.stdout.write(`${outLine}\n`);
-  }));
+  attachAcpStdioServer(acp);
 }

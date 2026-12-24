@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { conversationItems, type RemoteEvent } from '@xiaoran7/agenthub-remote-core';
 import {
@@ -20,7 +21,8 @@ import {
 } from '@xiaoran7/agenthub-remote-core/acp';
 import { getUnconnectedAgentHubFleet } from '@osmat/plugins';
 import { prepareCheckpoint } from '../../../packages/harness/src/agent-context.js';
-import { OsmatAcpServer, createAcpLineDispatcher } from '../src/acp-server.js';
+import { OsmatAcpServer } from '../src/acp-server.js';
+import { attachAcpStdioServer } from '../src/acp-session-helpers.js';
 import { buildOsmatAcpBridgeScript } from '../src/osmat-acp-plugin-bridge.js';
 import { SERVER_VERSION } from '../src/routes-v2.js';
 
@@ -337,12 +339,25 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       },
     });
 
+    const input = new PassThrough();
+    const output = new PassThrough();
     const emitted: Array<Record<string, unknown>> = [];
     const waiters: Array<() => void> = [];
-    const dispatch = createAcpLineDispatcher(acp, (line) => {
-      emitted.push(JSON.parse(line) as Record<string, unknown>);
-      while (waiters.length > 0) waiters.shift()!();
+    let outBuf = '';
+    output.on('data', (chunk: Buffer) => {
+      outBuf += chunk.toString('utf8');
+      const lines = outBuf.split('\n');
+      outBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        emitted.push(JSON.parse(line) as Record<string, unknown>);
+        while (waiters.length > 0) waiters.shift()!();
+      }
     });
+    const rl = attachAcpStdioServer(acp, input, output);
+    const dispatch = (line: string) => {
+      input.write(`${line}\n`);
+    };
     const waitForId = async (targetId: number) => {
       const deadline = Date.now() + 4000;
       while (!emitted.some((m) => m.id === targetId)) {
@@ -355,22 +370,33 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       return emitted.find((m) => m.id === targetId)!;
     };
 
-    dispatch(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '.' } }));
-    const newMsg = await waitForId(1);
+    try {
+      dispatch(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '.' } }));
+      const newMsg = await waitForId(1);
+      const fullSid = (newMsg.result as { sessionId: string }).sessionId;
+      const rawSid = fullSid.slice('osmat_'.length);
+
+      // 1) Pre-queue CLI cancel fencing via attachAcpStdioServer: prompt #2 queued in sessionLocks, probe runs concurrently, then cancel arrives before #2 executes
+      dispatch(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'First' } }));
+      await turn1Started;
+      dispatch(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'Queued' } }));
+      dispatch(JSON.stringify({ jsonrpc: '2.0', id: 40, method: 'agenthub/probe', params: {} }));
+      const probeRes = await waitForId(40);
+      expect(probeRes.result).toMatchObject({ available: true });
+      dispatch(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/cancel', params: { sessionId: rawSid } }));
+
+      const res2 = await waitForId(2);
+      const res3 = await waitForId(3);
+      expect(res2.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
+      expect(res3.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
+      expect(streamCalls).toBe(1);
+    } finally {
+      rl.close();
+      input.end();
+    }
+    const newMsg = emitted.find((m) => m.id === 1)!;
     const fullSid = (newMsg.result as { sessionId: string }).sessionId;
     const rawSid = fullSid.slice('osmat_'.length);
-
-    // 1) Pre-queue CLI cancel fencing: prompt #2 queued in `chain`, then cancel arrives before #2 executes
-    dispatch(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'First' } }));
-    await turn1Started;
-    dispatch(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'Queued' } }));
-    dispatch(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/cancel', params: { sessionId: rawSid } }));
-
-    const res2 = await waitForId(2);
-    const res3 = await waitForId(3);
-    expect(res2.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
-    expect(res3.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
-    expect(streamCalls).toBe(1);
 
     // 2) Pre-run workspace failure must not pollute session.history
     const session = acp.getSession(rawSid)!;
@@ -689,16 +715,19 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(abortRequests.length).toBe(abortsBeforeFail);
       expect(abortRequests).not.toContain(foreignRunId);
 
-      // 4) Pre-header cancel followed by late x-osmat-run-id header aborts only that owned run
+      // 4) Pre-header cancel followed by late x-osmat-run-id header aborts only that owned run and prevents queued prompt from resurrecting
       send({ jsonrpc: '2.0', id: 14, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'late-header' } });
       await lateHeaderReceived;
+      send({ jsonrpc: '2.0', id: 16, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'queued-must-not-run' } });
       send({ jsonrpc: '2.0', id: 15, method: 'session/cancel', params: { sessionId: 'sess_shared_1' } });
       await waitFor(() => received.some((m) => m.id === 15));
       releaseLateHeader();
-      await waitFor(() => received.some((m) => m.id === 14));
+      await waitFor(() => received.some((m) => m.id === 14) && received.some((m) => m.id === 16));
       expect(received.find((m) => m.id === 14)?.result).toMatchObject({ stopReason: 'cancelled' });
+      expect(received.find((m) => m.id === 16)?.result).toMatchObject({ stopReason: 'cancelled' });
       expect(abortRequests).toContain('run_server_owned_late');
       expect(abortRequests).not.toContain(foreignRunId);
+      expect(streamCount).toBe(3);
       expect(activeQueryCount).toBe(0);
     } finally {
       if (!child.killed) child.kill();

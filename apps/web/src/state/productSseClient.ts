@@ -76,6 +76,7 @@ export interface StreamProductRunParams {
   truncateBeforeEntryId?: string; branchParentId?: string | null; executionPlane: ExecutionPlane;
   effort: ProductEffortLevel; settings: ProductSettingsState; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; signal: AbortSignal; onEvent: (event: NormalizedRunStreamEvent) => void;
+  idleTimeoutMs?: number;
 }
 
 let localPromptCache: SessionPromptCache | null = null;
@@ -568,15 +569,60 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     }),
   });
   const res = await fetchWithHeaderTimeout(params.streamUrl, reqInit, 30_000);
-  const headerRunId = res.headers.get('x-osmat-run-id')?.trim();
+  const headerRunId = res.headers.get('x-osmat-run-id')?.trim() || '';
   const headerSid = res.headers.get('x-osmat-session-id')?.trim() || params.sessionId;
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try { const err = (await res.json()) as Record<string, unknown>; message = String(err.message ?? err.error ?? message); } catch { /* ignore */ }
-    params.onEvent({ type: 'run_error', runId: headerRunId ?? params.runId, sessionId: headerSid, turn: 0, message });
+    params.onEvent({ type: 'run_error', runId: headerRunId || params.runId, sessionId: headerSid, turn: 0, message });
     return;
   }
-  await consumeSseResponse(res, headerSid, params.modelId, params.onEvent, RUN_SSE_IDLE_TIMEOUT_MS);
+  let lastSeq = 0;
+  let sawTerminal = false;
+  let effectiveRunId = headerRunId;
+  const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
+    if (ev.runId && !effectiveRunId) effectiveRunId = ev.runId;
+    if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
+    params.onEvent(ev);
+  };
+  let streamErr: unknown = null;
+  try {
+    await consumeSseResponse(
+      res,
+      headerSid,
+      params.modelId,
+      wrappedEmit,
+      params.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS,
+      (seq) => { if (seq > lastSeq) lastSeq = seq; },
+    );
+  } catch (err) {
+    streamErr = err;
+  }
+  if (sawTerminal || params.signal.aborted) return;
+  const canResume =
+    (params.connectionMode === 'server-hub' || params.connectionMode === 'android-standalone') &&
+    Boolean(effectiveRunId) &&
+    /\/v1\/runs\/stream(?:\?.*)?$/.test(params.streamUrl);
+  if (!canResume) {
+    if (streamErr) throw streamErr;
+    return;
+  }
+  const eventsUrl = params.streamUrl.replace(
+    /\/v1\/runs\/stream(?:\?.*)?$/,
+    `/v1/runs/${encodeURIComponent(effectiveRunId)}/events?after=${lastSeq}`,
+  );
+  await attachActiveProductRunStream({
+    eventsUrl,
+    sessionId: headerSid,
+    modelId: params.modelId,
+    signal: params.signal,
+    onEvent: wrappedEmit,
+    onEventId: (seq) => { if (seq > lastSeq) lastSeq = seq; },
+    idleTimeoutMs: params.idleTimeoutMs,
+    initialLastSeq: lastSeq,
+  });
+  if (sawTerminal || params.signal.aborted) return;
+  throw streamErr ?? new Error('SSE stream ended before completion');
 }
 
 export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[]): Promise<boolean> {
@@ -633,14 +679,19 @@ export async function attachActiveProductRunStream(params: {
   onEvent: (event: NormalizedRunStreamEvent) => void;
   onEventId?: (seq: number) => void;
   idleTimeoutMs?: number;
+  initialLastSeq?: number;
 }): Promise<boolean> {
-  let lastSeq = 0;
+  let lastSeq =
+    typeof params.initialLastSeq === 'number' && Number.isSafeInteger(params.initialLastSeq) && params.initialLastSeq > 0
+      ? params.initialLastSeq
+      : 0;
   let sawTerminal = false;
   const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
     if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
     params.onEvent(ev);
   };
   const waitRetry = (attempt: number) => new Promise<void>((resolve) => {
+    if (params.signal.aborted) { resolve(); return; }
     const waitMs = Math.round(800 * 2 ** Math.min(attempt, 3) * (0.5 + Math.random() * 0.5));
     const onAbort = () => { clearTimeout(t); resolve(); };
     const t = setTimeout(() => { params.signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
@@ -649,7 +700,11 @@ export async function attachActiveProductRunStream(params: {
   let consecutiveFailures = 0;
   for (let totalAttempts = 0; totalAttempts < 8; totalAttempts += 1) {
     if (params.signal.aborted) return false;
-    const url = lastSeq > 0 ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`) : params.eventsUrl;
+    const url = lastSeq > 0
+      ? (/([?&]after=)\d+/.test(params.eventsUrl)
+        ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`)
+        : `${params.eventsUrl}${params.eventsUrl.includes('?') ? '&' : '?'}after=${lastSeq}`)
+      : params.eventsUrl;
     const headers: Record<string, string> = { Accept: 'text/event-stream', ...(lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : {}) };
     const reqInit = withAndroidLoopbackAuth(url, { method: 'GET', headers, signal: params.signal });
     try {
@@ -670,7 +725,8 @@ export async function attachActiveProductRunStream(params: {
       consecutiveFailures += 1;
       await waitRetry(consecutiveFailures - 1);
     } catch (err) {
-      if (params.signal.aborted || sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
+      if (params.signal.aborted) return false;
+      if (sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
       consecutiveFailures += 1;
       await waitRetry(consecutiveFailures - 1);
     }

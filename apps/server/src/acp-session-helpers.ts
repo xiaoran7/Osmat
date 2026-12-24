@@ -3,6 +3,7 @@
  * Extracted from `acp-server.ts` for strict single-file hygiene (<= 800 lines).
  * Author: Tanner
  */
+import { createInterface, type Interface } from 'node:readline';
 import type { ResolvedHarnessMode, SessionTreeEntry } from '@osmat/protocol';
 import { formatToolContentForAcp, redactMemoryToolInput } from './acp-memory-redaction.js';
 import type { AcpHistoryItem, AcpHistoryKind } from './acp-server.js';
@@ -55,19 +56,6 @@ export function isCancelRpcLine(line: string): boolean {
     return parsed !== null && typeof parsed === 'object' && parsed.method === 'session/cancel';
   } catch {
     return false;
-  }
-}
-
-export function extractPromptSessionIdFromRpcLine(line: string): string | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('{') || !trimmed.includes('session/prompt')) return undefined;
-  try {
-    const parsed = JSON.parse(trimmed) as { method?: unknown; params?: unknown };
-    if (!parsed || typeof parsed !== 'object' || parsed.method !== 'session/prompt') return undefined;
-    const sid = readStringParam(asObject(parsed.params), 'sessionId', 'session_id');
-    return normalizeAcpSessionId(sid) || '__global__';
-  } catch {
-    return undefined;
   }
 }
 
@@ -209,4 +197,38 @@ export function appendLoopEntriesToAcpHistory(params: {
       });
     }
   }
+}
+
+export interface AcpStdioHandler {
+  handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]>;
+  abortAllActiveRuns(): number;
+}
+
+/**
+ * Attaches a non-blocking newline-delimited JSON-RPC 2.0 stdio loop to `OsmatAcpServer`.
+ * `OsmatAcpServer.handleRpcLine` synchronously captures cancel generations and sequences
+ * `session/prompt` per session via `sessionLocks`, allowing non-prompt RPCs and other sessions
+ * to run concurrently. Closing `input` aborts all active runs.
+ */
+export function attachAcpStdioServer(
+  acp: AcpStdioHandler,
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+): Interface {
+  const rl = createInterface({ input, crlfDelay: Infinity });
+  const writeLine = (outLine: string): void => {
+    if (output.writable) output.write(`${outLine}\n`);
+  };
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    void acp.handleRpcLine(trimmed, writeLine).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : 'ACP internal error';
+      writeLine(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: msg } }));
+    });
+  });
+  rl.on('close', () => {
+    acp.abortAllActiveRuns();
+  });
+  return rl;
 }
