@@ -68,18 +68,23 @@ internal class AndroidCrossDevicePcClient(
                 onAbortableConnection = onAbortableConnection,
             )
             if (!res.ok) return false to res.bodyJson.take(12_000)
-            val runners = json.parseToJsonElement(res.bodyJson).asJsonObjectOrNull()?.get("runners").asJsonArrayOrNull()
+            val runners = json.parseObjectOrNull(res.bodyJson)?.get("runners").asJsonArrayOrNull()
                 ?: return false to """{"ok":false,"code":"INVALID_SESSIONS_SNAPSHOT"}"""
             return true to buildJsonArray {
                 for (item in runners) {
                     val runner = item.asJsonObjectOrNull() ?: continue
                     val hello = runner["hello"].asJsonObjectOrNull()
                     add(buildJsonObject {
-                        put("runnerId", runner["runner_id"].asStringOrNull())
+                        put("runnerId", AndroidCrossDeviceWorkspaceResolver.extractRunnerId(runner))
                         put("online", runner["online"].asBooleanOrNull() == true)
-                        for (key in listOf("device_name", "workspaces", "workspace_labels", "available_agents")) {
-                            hello?.get(key)?.let { put(key, it) }
-                        }
+                        AndroidCrossDeviceWorkspaceResolver.extractDeviceNameElement(runner, hello)
+                            ?.let { put("device_name", it) }
+                        AndroidCrossDeviceWorkspaceResolver.extractWorkspacesArray(runner, hello)
+                            ?.let { put("workspaces", it) }
+                        AndroidCrossDeviceWorkspaceResolver.extractWorkspaceLabels(runner, hello)
+                            ?.let { put("workspace_labels", it) }
+                        AndroidCrossDeviceWorkspaceResolver.extractAvailableAgents(runner, hello)
+                            ?.let { put("available_agents", it) }
                     })
                 }
             }.toString()
@@ -330,13 +335,14 @@ internal class AndroidCrossDevicePcClient(
             }.toString()
         } else {
             val normalizedAgent = requestedAgent.lowercase()
-            val launchableAgents = hello?.get("available_agents").asJsonArrayOrNull().orEmpty().mapNotNull { elem ->
-                val agent = elem.asJsonObjectOrNull() ?: return@mapNotNull null
-                if (agent["available"].asBooleanOrNull() == false || agent["launchable"].asBooleanOrNull() == false) {
-                    return@mapNotNull null
+            val launchableAgents = AndroidCrossDeviceWorkspaceResolver.extractAvailableAgents(targetRunner, hello)
+                .orEmpty().mapNotNull { elem ->
+                    val agent = elem.asJsonObjectOrNull() ?: return@mapNotNull null
+                    if (agent["available"].asBooleanOrNull() == false || agent["launchable"].asBooleanOrNull() == false) {
+                        return@mapNotNull null
+                    }
+                    agent["id"].asStringOrNull()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
                 }
-                agent["id"].asStringOrNull()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            }
             val agentType = when (normalizedAgent) {
                 "claude", "claude-code", "claude_code" -> "claude_code"
                 "antigravity", "agy" -> "antigravity"
@@ -347,23 +353,16 @@ internal class AndroidCrossDevicePcClient(
                 }
                 else -> normalizedAgent
             }
-            val rawWorkspaces = (hello?.get("workspaces").asJsonArrayOrNull()
-                ?: targetRunner["workspaces"].asJsonArrayOrNull())
+            val rawWorkspaces = AndroidCrossDeviceWorkspaceResolver.extractWorkspacesArray(targetRunner, hello)
                 .orEmpty()
                 .mapNotNull { it.asStringOrNull()?.trim()?.takeIf(String::isNotEmpty) }
             val wsIds = rawWorkspaces.filter { it.startsWith("ws-") }
             if (wsIds.isEmpty()) {
                 return false to """{"ok":false,"code":"NO_AUTHORIZED_WORKSPACE","message":"Runner '$runnerId' has no authorized ws-* workspace in hello.workspaces."}"""
             }
-            val labels = hello?.get("workspace_labels").asJsonObjectOrNull()
-            val resolvedWsId = when {
-                requestedWs.isEmpty() || requestedWs == "." -> wsIds.first()
-                requestedWs in wsIds -> requestedWs
-                else -> wsIds.firstOrNull { wsId ->
-                    val label = labels?.get(wsId).asStringOrNull()?.trim()
-                    label != null && label.equals(requestedWs, ignoreCase = true)
-                }
-            } ?: return false to """{"ok":false,"code":"INVALID_WORKSPACE","message":"Requested workspace '$requestedWs' is not an authorized ws-* workspace on runner '$runnerId'."}"""
+            val labels = AndroidCrossDeviceWorkspaceResolver.extractWorkspaceLabels(targetRunner, hello)
+            val resolvedWsId = AndroidCrossDeviceWorkspaceResolver.resolveWorkspaceId(wsIds, labels, requestedWs)
+                ?: return false to """{"ok":false,"code":"INVALID_WORKSPACE","message":"Requested workspace '$requestedWs' is not an authorized ws-* workspace on runner '$runnerId'."}"""
 
             buildJsonObject {
                 put("client_cmd_id", cmdId)

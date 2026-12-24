@@ -10,13 +10,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
   SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
-import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
+import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry, sessionBranch } from '@osmat/harness';
 import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
@@ -327,19 +327,25 @@ export class ProductStore {
   }
 
   /** Paginated window access for very long sessions. */
-  getSessionPage(id: string, opts?: { offset?: number; limit?: number }): { session: PersistentChatSession; totalEntries: number } | undefined {
+  getSessionPage(
+    id: string,
+    opts?: { offset?: number; limit?: number; activeBranchOnly?: boolean },
+  ): { session: PersistentChatSession; totalEntries: number } | undefined {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
-    if (this.sqlite && !this.hotSessions.has(cleanId) && opts?.limit !== undefined) {
+    if (this.sqlite && !this.hotSessions.has(cleanId) && opts?.limit !== undefined && !opts.activeBranchOnly) {
       const pageEntries = this.sqlite.getSessionEntries(cleanId, opts);
       return { session: summaryRowToSession(meta, pageEntries, false), totalEntries: meta.entryCount };
     }
     const full = this.getOrLoadSessionRef(cleanId);
     if (!full) return undefined;
-    const totalEntries = full.entries.length;
+    const sourceEntries = opts?.activeBranchOnly
+      ? sessionBranch(full.entries, resolveEffectiveSessionLeafId(full.entries, full.activeLeafId))
+      : full.entries;
+    const totalEntries = sourceEntries.length;
     const offset = Math.max(0, opts?.offset ?? 0);
-    const slice = opts?.limit !== undefined ? full.entries.slice(offset, offset + Math.max(1, opts.limit)) : full.entries;
+    const slice = opts?.limit !== undefined ? sourceEntries.slice(offset, offset + Math.max(1, opts.limit)) : sourceEntries;
     return {
       session: { ...full, entries: slice.map(cloneEntry), todos: resolveBranchTodos(full.entries, full.activeLeafId, full.todos) },
       totalEntries,
@@ -492,10 +498,29 @@ export class ProductStore {
   branchSession(sessionId: string, entryId?: string, newTitle?: string): PersistentChatSession | undefined {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
-    const sliced = sliceEntriesUpToBranch(source.entries, entryId);
-    if (sliced === null) return undefined;
-    const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
-    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, source.todos);
+    const explicitEntryId = entryId?.trim() || undefined;
+    const effectiveLeafId = resolveEffectiveSessionLeafId(source.entries, source.activeLeafId);
+    let sliced: SessionTreeEntry[];
+    let resolvedEntryId: string | undefined;
+    let branchedActiveLeafId: string | null | undefined;
+    if (explicitEntryId) {
+      const explicitSliced = sliceEntriesUpToBranch(source.entries, explicitEntryId);
+      if (explicitSliced === null) return undefined;
+      sliced = explicitSliced;
+      resolvedEntryId = explicitEntryId;
+      branchedActiveLeafId = explicitEntryId;
+    } else if (source.activeLeafId === null) {
+      sliced = [];
+      branchedActiveLeafId = null;
+    } else {
+      const activeSliced = effectiveLeafId ? sliceEntriesUpToBranch(source.entries, effectiveLeafId) : [];
+      sliced = activeSliced ?? [];
+      resolvedEntryId = activeSliced ? (effectiveLeafId ?? undefined) : undefined;
+      branchedActiveLeafId = resolvedEntryId;
+    }
+    const copyFallbackTodos = source.activeLeafId !== null
+      && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
+    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
     return this.createSession({
       title: newTitle?.trim() || `${source.title} (分支)`,
       workspaceLabel: source.workspaceLabel,
@@ -509,7 +534,8 @@ export class ProductStore {
       entries: sliced,
       todos: branchTodos,
       parentSessionId: source.sessionId,
-      ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
+      ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId } : {}),
+      ...(branchedActiveLeafId !== undefined ? { activeLeafId: branchedActiveLeafId } : {}),
       ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
     });
   }
