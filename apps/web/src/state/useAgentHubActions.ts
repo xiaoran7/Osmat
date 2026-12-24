@@ -17,6 +17,7 @@ import {
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
 import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
+import { applyConfirmedControlToSessions, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
@@ -24,9 +25,11 @@ import {
   buildResolvedCandidateSession,
   buildSendPromptCommand,
   canApplyTurnStart,
+  canInterruptAfterStart,
   createOptimisticCandidateSession,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
+  hasPendingAsyncStart,
   isUnknownOutcomeError,
   reconcileUnknownCandidateConnect,
   resolveCandidateConnectCommand,
@@ -401,13 +404,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
       const ownerId = confirmed.hubSessionId;
-      const observedAt = Date.now();
-      setSessions(prev => prev.map(item => {
-        if (item.runnerId !== runnerId || item.hubSessionId !== ownerId || item.hostGeneration !== confirmed.hostGeneration ||
-            item.providerSessionId !== confirmed.providerSessionId || item.currentTurnId) return item;
-        return { ...item, controlConnected: confirmed.controlConnected, executionState: confirmed.executionState,
-          currentTurnId: confirmed.currentTurnId, bindingStateAtMs: observedAt, desktopActive: false };
-      }));
+      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, Date.now()));
       if (ownerId !== hubSessionId) {
         // An idle sibling can already own this native thread. Keep unsent messages, drafts, and attachments.
         flushDraft?.();
@@ -422,8 +419,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       return ownerId;
     } catch (error) {
       if (epoch === navigationEpochRef.current) {
-        const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-        setControlPhase(current?.controlConnected ? 'controlled' : 'readonly');
+        setControlPhase(resolveControlPhaseAfterCancel(sessionsRef.current, runnerId, hubSessionId));
       }
       throw error;
     } finally {
@@ -438,9 +434,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const { runnerId, hubSessionId, currentTurnId } = activeSession;
       const interrupt = action === 'interrupt';
       const liveSession = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId) ?? activeSession;
-      const startingSent = liveSession.executionState === 'connecting' && optimisticPrompts.some(
-        p => p.runnerId === runnerId && p.hubSessionId === hubSessionId && p.status === 'sent',
-      );
+      const startingSent = hasPendingAsyncStart(liveSession, optimisticPrompts);
       if (interrupt && (liveSession.executionState === 'releasing_control' || (!liveSession.controlConnected && !start && !startingSent))) {
         return false;
       }
@@ -467,7 +461,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           const started = await start.request;
           if (connEpoch !== activeConnectionEpochRef.current) return false;
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          if (!started.ok || (current && !canApplyTurnStart(current, hostGen, requestedAt, started.data?.receipt?.result?.turn?.id))) {
+          if (!canInterruptAfterStart(current, hostGen, requestedAt, started)) {
             if (epoch === navigationEpochRef.current) setControlPhase(current?.controlConnected ? 'controlled' : 'readonly');
             return false;
           }

@@ -8,8 +8,7 @@ import type {
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
   ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, NativeTermuxLiveStatus,
   PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillCategory, SkillDocument,
-  TerminalEngineKind, TerminalExecResult, TodoChecklistItem, WorkspaceBrowseResult,
-  WorkspaceDirectoryEntry, WorkspaceTreeFileItem,
+  TerminalEngineKind, TerminalExecResult, TodoChecklistItem, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
@@ -20,7 +19,7 @@ import {
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
-  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, syncAndroidSessionOverlay,
+  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, sortSessionsList, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
@@ -39,6 +38,7 @@ export {
   isAndroidLoopbackRequestUrl,
   resetAndroidLoopbackTokenCacheForTest,
   resolveLoopbackStreamAuthHeaders,
+  sortSessionsList,
   withAndroidLoopbackAuth,
   type ProductBootstrapPayload,
 };
@@ -104,7 +104,7 @@ export function resolveAndroidNativeUrl(path: string): string | null {
   return custom.endsWith(':4391') ? `${custom}${clean}` : null;
 }
 
-async function fetchJson(url: string, init: RequestInit = {}, timeoutMs = 3_500) {
+export async function fetchProductJson(url: string, init: RequestInit = {}, timeoutMs = 3_500) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -122,12 +122,11 @@ async function fetchJson(url: string, init: RequestInit = {}, timeoutMs = 3_500)
   }
 }
 
-const jsonPost = (method: string, body: unknown): RequestInit => ({
+const fetchJson = fetchProductJson;
+
+export const jsonPost = (method: string, body: unknown): RequestInit => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });
-
-export const sortSessionsList = (list: PersistentChatSession[]): PersistentChatSession[] =>
-  [...list].sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
 
 export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,
@@ -341,89 +340,13 @@ export async function fetchAgentHubOverview(force = false): Promise<{
   };
 }
 
-export async function fetchProductWorkspaceGit(
-  path?: string,
-  refresh = true,
-): Promise<WorkspaceDirectoryEntry | null> {
-  if (activeConn.mode !== 'server-hub') return null;
-  const params = new URLSearchParams();
-  if (path?.trim()) params.set('path', path.trim());
-  if (refresh) params.set('refresh', '1');
-  const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/git?${params.toString()}`), {}, 3_500);
-  return res.ok && res.data?.workspace ? (res.data.workspace as WorkspaceDirectoryEntry) : null;
-}
-
-export async function selectProductWorkspace(path: string, signal?: AbortSignal): Promise<{ ok: boolean; created?: boolean; workspace?: WorkspaceDirectoryEntry; workspaces?: WorkspaceDirectoryEntry[]; error?: string }> {
-  if (activeConn.mode === 'android-standalone') {
-    const clean = path.trim();
-    if (!clean) return { ok: false, error: '工作区路径不能为空' };
-    const ws: WorkspaceDirectoryEntry = { id: 'ws-android', path: clean, label: clean.split('/').pop() || 'workspace', exists: true };
-    return { ok: true, created: false, workspace: ws, workspaces: [ws] };
-  }
-  if (activeConn.mode !== 'server-hub') {
-    return { ok: false, error: '连接本机服务后可切换工作目录' };
-  }
-  const res = await fetchJson(resolveHubApiUrl('/v1/workspaces/select'), { ...jsonPost('POST', { path }), signal }, 15_000);
-  if (res.ok && res.data?.workspace) {
-    return {
-      ok: true,
-      created: res.data.created === true,
-      workspace: res.data.workspace as WorkspaceDirectoryEntry,
-      workspaces: Array.isArray(res.data.workspaces) ? (res.data.workspaces as WorkspaceDirectoryEntry[]) : undefined,
-    };
-  }
-  return { ok: false, error: String(res.data?.message ?? '目录无法打开或自动创建') };
-}
-
-export async function browseProductDirectory(path?: string): Promise<WorkspaceBrowseResult> {
-  if (activeConn.mode === 'server-hub') {
-    const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-    const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/browse${qs}`), {}, 8_000);
-    if (res.ok && res.data?.ok) return res.data as unknown as WorkspaceBrowseResult;
-    return {
-      ok: false, currentPath: path || '', parentPath: null, entries: [],
-      message: String(res.data?.message ?? '目录读取失败，请重试'),
-      roots: Array.isArray(res.data?.roots) ? res.data.roots as string[] : [],
-    };
-  }
-  return { ok: false, currentPath: path || '', parentPath: null, roots: [], entries: [] };
-}
-
-export async function fetchProductWorkspaceFiles(
-  workspacePath?: string,
-  subPath?: string,
-  recursive = false,
-  onTruncated?: (truncated: boolean) => void,
-): Promise<WorkspaceTreeFileItem[]> {
-  if (workspacePath === '' || (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone')) {
-    onTruncated?.(false);
-    return [];
-  }
-  const params = new URLSearchParams();
-  if (workspacePath && activeConn.mode === 'server-hub') params.set('workspacePath', workspacePath);
-  if (subPath) params.set('subPath', subPath);
-  if (recursive) params.set('recursive', '1');
-  const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/files?${params.toString()}`), {}, 3_000);
-  if (res.ok && Array.isArray(res.data?.files)) {
-    onTruncated?.(Boolean(res.data.truncated));
-    return res.data.files as WorkspaceTreeFileItem[];
-  }
-  onTruncated?.(false);
-  return [];
-}
-
-export async function readProductWorkspaceFile(workspacePath: string | undefined, relFile: string): Promise<{ ok: boolean; path: string; content: string; truncated: boolean }> {
-  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') {
-    return { ok: false, path: relFile, content: '连接本机服务后可预览文件内容。', truncated: false };
-  }
-  const params = new URLSearchParams({ readFile: relFile });
-  if (workspacePath && activeConn.mode === 'server-hub') params.set('workspacePath', workspacePath);
-  const res = await fetchJson(resolveHubApiUrl(`/v1/workspaces/files?${params.toString()}`), {}, 3_500);
-  if (res.data && typeof res.data.content === 'string') {
-    return { ok: Boolean(res.data.ok), path: String(res.data.path ?? relFile), content: res.data.content, truncated: Boolean(res.data.truncated) };
-  }
-  return { ok: false, path: relFile, content: '读取文件失败。', truncated: false };
-}
+export {
+  browseProductDirectory,
+  fetchProductWorkspaceFiles,
+  fetchProductWorkspaceGit,
+  readProductWorkspaceFile,
+  selectProductWorkspace,
+} from './productWorkspaceApi';
 
 export async function updateProductSettings(
   patch: ProductSettingsPatch,

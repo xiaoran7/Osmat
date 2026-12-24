@@ -44,6 +44,18 @@ export function parkRunOnSignal(params: ParkRunParams): ParkedRunTicket {
   };
 }
 
+export type DurableParkErrorCode = 'park_expired' | 'already_resumed' | 'invalid_signal';
+
+export class DurableParkError extends Error {
+  readonly code: DurableParkErrorCode;
+
+  constructor(code: DurableParkErrorCode, message: string) {
+    super(message);
+    this.name = 'DurableParkError';
+    this.code = code;
+  }
+}
+
 /**
  * Transitions a parked run ticket to `'resumed'` upon receiving a verified external signal,
  * keeping the ticket immutable and rejecting expired or empty signal payloads.
@@ -53,13 +65,13 @@ export function resumeParkedRunWithSignal(
   signalPayload: string
 ): ParkedRunTicket {
   if (ticket.status === 'expired') {
-    throw new Error(`Cannot resume expired ParkedRunTicket (${ticket.parkId}).`);
+    throw new DurableParkError('park_expired', `Cannot resume expired ParkedRunTicket (${ticket.parkId}).`);
   }
   if (ticket.status !== 'parked') {
-    throw new Error(`ParkedRunTicket (${ticket.parkId}) has already been resumed.`);
+    throw new DurableParkError('already_resumed', `ParkedRunTicket (${ticket.parkId}) has already been resumed.`);
   }
   if (signalPayload.trim().length === 0) {
-    throw new Error(`Signal payload required to resume ParkedRunTicket (${ticket.parkId}).`);
+    throw new DurableParkError('invalid_signal', `Signal payload required to resume ParkedRunTicket (${ticket.parkId}).`);
   }
 
   return {
