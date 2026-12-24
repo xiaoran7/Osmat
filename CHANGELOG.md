@@ -7,6 +7,14 @@
 ## [Unreleased]
 
 - 修复原生搜索工具三处缺陷：`packages/harness/src/production-tool-schemas.ts` 新增并导出同构 `normalizeSearchSubPath`，并在 Harness `glob_files`/`grep_search`/`symbol_search` 与服务端 `globFiles`/`grepSearch`/`symbolSearch` 入口先将 `subPath` 归一化（`normalizeSearchSubPath(subPath) || undefined`）后再传入 `workspace.listFiles`/`workspace.listFilePaths` 与 `hostHandlers.*`，统一对齐 `"src/"`、`"/src"`、`"./src"`、`"src\\nested"`、`"."` 且避免前导斜杠在真实 `NodeWorkspaceOperations` 路径围栏中触发 `WorkspaceBoundaryError`；`compileGlobSegment` 改用括号深度平衡扫描递归编译嵌套花括号模式（如 `"src/{a,{b,c}}.ts"`）并保持未闭合 `{` 字面匹配；`ExtendedHostToolHandlers.symbolSearch` 补齐可选 `signal?: AbortSignal`，Harness 与服务端全链路传播并检查 `AbortSignal`，中止后立即返回失败态并停止后续目录遍历与文件读取。
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
+
+- 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
+- 服务端与协作稳健性（`#370`、`#390`、`#405`）：代理 CONNECT 透传 TLS 主机与重定向体销毁；ADB `AbortSignal`/超时与同步 spawn 容错；按规范化 `workspacePath` 隔离 Intent-CAS 账本/读快照与锁。
+- Web 会话、恢复与清理（`#379`、`#381`、`#400`、`#403`、`#407`、`#409`、`#411`、`#413`、`#416`）：活跃会话缓存固定防驱逐与直连重试去重；活跃回合尾部思考流光精确门控；抽离 `useNativeModalDialog` 与 `LazyStageSlot` 并完整整合 `#408` 错误边界双语与凭据脱敏诊断复制；补齐 `DovetStage`/工作区文件行内错误恢复、SSE 续接终态审批核对与时间线行内编辑/分支；清理不可达终端页与孤立 `AgentHubTurnDiffRollup`/`copyLabels`。
+- Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
+- Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
@@ -557,6 +565,12 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+
+## [2.10.9] - 2026-12-25
+
+- 工作区、桌面端、Hub 和 Android 同步至 2.10.9，Android ARM64 版本码 21090，x86_64 版本码 21091。
+
+## [2.10.8] - 2026-12-23
 
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 
