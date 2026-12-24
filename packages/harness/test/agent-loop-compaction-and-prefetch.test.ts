@@ -252,7 +252,8 @@ describe('@osmat/harness — Bounded Prefetch Drain (#43), Usage Separation (#82
     let pauseRunDoneEvent: Extract<RunStreamSseEvent, { type: 'run_done' }> | undefined;
     const pauseRes = await runAdaptiveAgentLoop({
       sessionId: 'sess-pause-drain', prompt: 'Act on phone then read file',
-      model: FRONTIER_MODEL, decision, diy, workspace: baseWs, adbConnected: true,
+      model: FRONTIER_MODEL, decision, diy, workspace: baseWs,
+      hostCapabilities: { platform: 'windows', workspaceRoot: baseWs.rootDir, adbDevicesCount: 1 },
       onLoopEvent: (ev) => {
         if (ev.type === 'tool_end') pauseToolEnds.push({ id: ev.toolCallId, preview: ev.outputPreview });
         if (ev.type === 'run_done') pauseRunDoneEvent = ev;

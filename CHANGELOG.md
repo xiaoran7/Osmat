@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 路由宿主面严格门控与统一工具面过滤
+
+- 修复 `resolveExecutionPlane`（`packages/harness/src/adaptive-router.ts`）在 `hybrid-auto` 下未校验 `profile.targetSurface === 'android'` 导致桌面与 ACP 含常见 UI/媒体词（如"购物车""暂停""播放""deeplink"）的提示误路由至 `phone-direct-api` 的问题；保留显式 `diy.defaultExecutionPlane === 'phone-direct-api'` 与 Android 端路由行为。
+- 统一 `buildHarnessToolSchemas`（`packages/harness/src/agent-tools.ts`）宿主能力过滤：显式定义 `PHONE_ONLY_TOOLS` 与 `DESKTOP_ONLY_TOOLS`，在传入宿主上下文选项时跨 `readonlyOnly`、`!tiered`、`pi-sovereign` 与 OMO 分支一致剥离无 ADB 桌面端的 5 个 Android 工具及 Android 端的 2 个桌面工具，并在宿主过滤的非分层 `omo-guarded` 构建中同步省略 `codemode`；将宿主过滤标记纳入 `HARNESS_TOOL_SCHEMA_CACHE` 键避免与零参全量目录调用碰撞，移除 `initializeLoopToolSurface` 中的冗余 Android 桌面过滤。
+
 ### 2026-12-23 · SSE 帧解析与 Anthropic 回放跨端对齐
 
 - 对齐 TypeScript 与 Android SSE 帧解析：`consumeSseStream` 新增跨分片 `pendingCr` 状态支持 `\r\n`、`\n` 与纯 `\r` 行分隔符（避免跨分片 `\r\n` 重复冲刷空帧）；抽离同构 `wire-protocol-helpers.ts`，在 Anthropic Messages、OpenAI Responses、OpenAI Chat Completions 与 Gemini SSE 解析器中按"先整体 JSON 解析、失败且含换行时按行恢复"策略兼容无空行粘连 `data:` 帧与 `[DONE]`（同时保留合法多行格式化 JSON）；Android `PhoneDirectWireClient` 补齐首行 UTF-8 BOM（`\uFEFF`）剥离。
