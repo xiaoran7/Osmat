@@ -87,9 +87,7 @@ internal class SessionDiskStore(
             }.getOrNull()
 
             if (legacyRecords != null) {
-                val capped = legacyRecords
-                    .sortedByDescending { it.updatedAt }
-                    .take(SessionStoreSupport.MAX_SESSIONS)
+                val capped = SessionStoreSupport.retainSessions(legacyRecords)
                 var allMigrated = true
                 for (rec in capped) {
                     val existing = byId[rec.id]
@@ -107,9 +105,16 @@ internal class SessionDiskStore(
             }
         }
 
-        return byId.values
-            .sortedByDescending { it.updatedAt }
-            .take(SessionStoreSupport.MAX_SESSIONS)
+        val retained = SessionStoreSupport.retainSessions(byId.values.toList())
+        if (retained.size < byId.size) {
+            val retainedIds = retained.mapTo(HashSet(retained.size * 2)) { it.id }
+            for (id in byId.keys) {
+                if (id !in retainedIds) {
+                    runCatching { deleteSession(id) }
+                }
+            }
+        }
+        return retained
     }
 
     private fun readExistingSessions(dest: MutableMap<String, SecureConfigStore.StoredSessionRecord>) {

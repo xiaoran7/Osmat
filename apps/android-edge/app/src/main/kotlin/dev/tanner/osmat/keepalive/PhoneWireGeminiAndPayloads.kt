@@ -361,11 +361,15 @@ internal object PhoneWireGeminiAndPayloads {
     private fun buildChatCompletionsPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val effort = openAiEffort(req)
         val allowReasoningContent = supportsOpenAiReasoningContent(req.modelId, req.baseUrl)
+        val isReasoningModel = OPENAI_REASONING_MODEL_REGEX.containsMatchIn(stripProviderPrefix(req.modelId))
         return buildJsonObject {
             put("model", req.modelId)
             put("stream", true)
             put("stream_options", buildJsonObject { put("include_usage", true) })
             if (effort != null) put("reasoning_effort", effort)
+            if (req.maxOutputTokens > 0) {
+                put(if (isReasoningModel) "max_completion_tokens" else "max_tokens", req.maxOutputTokens)
+            }
             if (req.tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
                     req.tools.forEach { t ->
@@ -607,6 +611,8 @@ internal object PhoneWireGeminiAndPayloads {
         var explicitStopReason: String? = null
         var inTokens: Int? = null
         var outTokens: Int? = null
+        var latestGeminiCandidatesTokens: Int? = null
+        var latestGeminiThoughtsTokens: Int? = null
         var cacheReported = false
         var cacheReadTokens: Int? = null
             set(value) {
@@ -694,10 +700,10 @@ internal object PhoneWireGeminiAndPayloads {
         }
         val u = payload["usageMetadata"].objOrNull()
         u?.get("promptTokenCount").intOrNull()?.let { st.inTokens = it }
-        val candTokens = u?.get("candidatesTokenCount").intOrNull()
-        val thoughtsTokens = u?.get("thoughtsTokenCount").intOrNull()
-        if (candTokens != null || thoughtsTokens != null) {
-            st.outTokens = (candTokens ?: 0) + (thoughtsTokens ?: 0)
+        u?.get("candidatesTokenCount").intOrNull()?.let { st.latestGeminiCandidatesTokens = it }
+        u?.get("thoughtsTokenCount").intOrNull()?.let { st.latestGeminiThoughtsTokens = it }
+        if (st.latestGeminiCandidatesTokens != null || st.latestGeminiThoughtsTokens != null) {
+            st.outTokens = (st.latestGeminiCandidatesTokens ?: 0) + (st.latestGeminiThoughtsTokens ?: 0)
         }
         u?.get("cachedContentTokenCount").intOrNull()?.let { st.cacheReadTokens = it }
     }

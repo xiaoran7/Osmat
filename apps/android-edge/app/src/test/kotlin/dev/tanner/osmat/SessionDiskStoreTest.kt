@@ -437,4 +437,96 @@ class SessionDiskStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun evictedSessionsUnderTieredRetentionDoNotReappearAfterRestart() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val store = newStore(dir, key)
+            val sessionsDir = File(dir, SessionDiskStore.SESSIONS_DIR_NAME)
+
+            // Seed 2 very old pinned sessions, 45 active sessions, and 3 newer archived sessions (total = 50)
+            store.upsertSession(sampleSession("pin_1", 100L).copy(pinned = true))
+            store.upsertSession(sampleSession("pin_2", 200L).copy(pinned = true))
+            for (i in 1..45) {
+                store.upsertSession(sampleSession("act_$i", 10_000L + i * 100L))
+            }
+            for (i in 1..3) {
+                store.upsertSession(sampleSession("arc_$i", 90_000L + i * 100L).copy(archived = true))
+            }
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, store.listSessions().size)
+
+            // Exceed cap via createSessionIfAbsent and upsertSession:
+            // unpinned archived (arc_1, arc_2, arc_3) must be evicted first, then oldest unpinned active (act_1, act_2)
+            assertNull("Duplicate createSessionIfAbsent must return null", store.createSessionIfAbsent(sampleSession("act_45", 999_999L)))
+            assertEquals("msg-act_45", store.getSession("act_45")?.messages?.single()?.content)
+
+            assertNotNull(store.createSessionIfAbsent(sampleSession("new_create_1", 100_000L)))
+            assertNotNull(store.createSessionIfAbsent(sampleSession("new_create_2", 101_000L)))
+            store.upsertSession(sampleSession("new_upsert_3", 102_000L))
+            store.upsertSession(sampleSession("new_upsert_4", 103_000L))
+            store.upsertSession(sampleSession("new_upsert_5", 104_000L))
+
+            val evictedIds = listOf("arc_1", "arc_2", "arc_3", "act_1", "act_2")
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, store.listSessions().size)
+            assertNotNull(store.getSession("pin_1"))
+            assertNotNull(store.getSession("pin_2"))
+            for (evictedId in evictedIds) {
+                assertNull("Evicted $evictedId must not be in memory", store.getSession(evictedId))
+                assertFalse(
+                    "Evicted $evictedId file must be deleted from disk",
+                    File(sessionsDir, SessionDiskStore.sessionFileName(evictedId)).exists(),
+                )
+            }
+
+            // Delete a few retained sessions to free up slots below MAX_SESSIONS before restarting
+            assertTrue(store.deleteSession("act_45"))
+            assertTrue(store.deleteSession("act_44"))
+            assertEquals(SessionStoreSupport.MAX_SESSIONS - 2, store.listSessions().size)
+
+            // Restart: evicted files must NOT flow back even though slots are available
+            val restarted = newStore(dir, key)
+            val afterRestartIds = restarted.listSessions().map { it.id }
+            assertEquals(SessionStoreSupport.MAX_SESSIONS - 2, afterRestartIds.size)
+            assertEquals(listOf("pin_2", "pin_1"), afterRestartIds.take(2))
+            for (evictedId in evictedIds) {
+                assertNull("Evicted $evictedId must not reappear after restart", restarted.getSession(evictedId))
+            }
+            assertNotNull(restarted.getSession("new_create_1"))
+            assertNotNull(restarted.getSession("new_upsert_5"))
+            assertEquals(
+                SessionStoreSupport.MAX_SESSIONS - 2,
+                sessionsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().size,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun archivePreservesUpdatedAtWhileNonArchivePatchKeepsUpdatedAtMonotonic() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val store = newStore(dir, key)
+            val futureTs = System.currentTimeMillis() + 600_000L
+            store.upsertSession(sampleSession("mono_1", futureTs, "future"))
+
+            val archived = store.patchSessionMetadata("mono_1", archived = true)
+            assertTrue(archived.archived)
+            assertEquals(futureTs, archived.updatedAt)
+
+            val renamed = store.patchSessionMetadata("mono_1", title = "Renamed Future")
+            assertEquals("Renamed Future", renamed.title)
+            assertTrue("Non-archive patch must not regress updatedAt", renamed.updatedAt >= futureTs)
+
+            val restarted = newStore(dir, key).getSession("mono_1")
+            assertNotNull(restarted)
+            assertEquals("Renamed Future", restarted?.title)
+            assertTrue((restarted?.updatedAt ?: 0L) >= futureTs)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

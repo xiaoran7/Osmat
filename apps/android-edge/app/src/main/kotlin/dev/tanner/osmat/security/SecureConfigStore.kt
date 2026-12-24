@@ -392,7 +392,8 @@ class SecureConfigStore private constructor(
         val effKey = unmaskedSecret(apiKey)
         apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
         updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
-        wireProtocol?.let { putSecret(KEY_WIRE_PROTOCOL, it.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL }) }
+        if (wireProtocol != null) putSecret(KEY_WIRE_PROTOCOL, wireProtocol.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL })
+        else if (originChanged) putSecret(KEY_WIRE_PROTOCOL, DEFAULT_WIRE_PROTOCOL)
         defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
         startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
         return getGatewayConfig()
@@ -454,7 +455,17 @@ class SecureConfigStore private constructor(
         } else {
             existing.add(0, session)
         }
-        val next = existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS)
+        val next = SessionStoreSupport.retainSessions(existing)
+        commitSessionUpdate(session, previous, next)
+        session
+    }
+
+    fun createSessionIfAbsent(session: StoredSessionRecord): StoredSessionRecord? = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        if (previous.any { it.id == session.id }) return@synchronized null
+        val existing = previous.toMutableList()
+        existing.add(0, session)
+        val next = SessionStoreSupport.retainSessions(existing)
         commitSessionUpdate(session, previous, next)
         session
     }
@@ -522,7 +533,7 @@ class SecureConfigStore private constructor(
         val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
         val updated = current.copy(messages = sliced, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
         existing[idx] = updated
-        val next = existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS)
+        val next = SessionStoreSupport.retainSessions(existing)
         commitSessionUpdate(updated, previous, next)
         updated
     }
@@ -572,13 +583,13 @@ class SecureConfigStore private constructor(
         if (updated.id in nextIds) {
             sessionDiskStore.writeSession(updated)
         }
-        synchronized(sessionStateLock) {
-            sessionsSnapshot = next
-        }
         for (old in previous) {
             if (old.id !in nextIds) {
                 sessionDiskStore.deleteSession(old.id)
             }
+        }
+        synchronized(sessionStateLock) {
+            sessionsSnapshot = next
         }
     }
 
