@@ -410,48 +410,61 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
     expect(histAfterErr).toContain('list_dir');
   });
 
-  it('plugin bridge echoes wire sessionId, folds history through remote-core, aborts stalled pre-header runs, flushes EOF SSE, and errors on messageless run_error', async () => {
+  it('plugin bridge echoes wire sessionId, folds history through remote-core, aborts owned stalled pre-header runs, flushes EOF SSE, and errors on messageless run_error', async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-bridge-contract-'));
     const abortedRunIds: string[] = [];
+    const abortAttemptsByRunId = new Map<string, number>();
     let activeQueryCount = 0;
     let streamCount = 0;
+    let stalledRequestedRunId = '';
     let markStalledReceived!: () => void;
     const stalledReceived = new Promise<void>((r) => { markStalledReceived = r; });
 
     const mockHub = createServer((req, res) => {
-      req.resume();
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         const url = req.url ?? '/';
+        const bodyText = Buffer.concat(chunks).toString('utf8');
         if (req.method === 'GET' && url.startsWith('/v1/runs/active')) {
           activeQueryCount += 1;
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          // Return empty on first immediate check, then return active zombie run before 1500ms timer fires
-          const runs = activeQueryCount >= 2 ? [{ runId: 'run_stalled_zombie_1', sessionId: 'sess_raw_1' }] : [];
-          res.end(JSON.stringify({ ok: true, runs, active: runs[0] ?? null }));
+          res.end(JSON.stringify({ ok: true, runs: [{ runId: 'run_other_client_1', sessionId: 'sess_raw_1' }], active: { runId: 'run_other_client_1', sessionId: 'sess_raw_1' } }));
           return;
         }
         const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
         if (req.method === 'POST' && abortMatch) {
-          abortedRunIds.push(decodeURIComponent(abortMatch[1]!));
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true }));
+          const targetId = decodeURIComponent(abortMatch[1]!);
+          const attempt = (abortAttemptsByRunId.get(targetId) ?? 0) + 1;
+          abortAttemptsByRunId.set(targetId, attempt);
+          // First attempt hits before Hub registers the stalled run; 1500ms retry succeeds for our owned runId
+          if (targetId === stalledRequestedRunId && attempt >= 2) {
+            abortedRunIds.push(targetId);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'run_not_active' }));
           return;
         }
         if (req.method === 'POST' && url === '/v1/runs/stream') {
           streamCount += 1;
+          const parsedBody = bodyText ? (JSON.parse(bodyText) as { runId?: string }) : {};
           if (streamCount === 1) {
             // EOF trailing SSE line without trailing newline + unprefixed wire echo
-            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_eof_1' });
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': parsedBody.runId || 'run_eof_1' });
             res.end('event: text_delta\ndata: {"delta":"eof-tail-ok"}');
             return;
           }
           if (streamCount === 2) {
             // Non-aborted run_error without string message
-            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_err_2' });
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': parsedBody.runId || 'run_err_2' });
             res.end('event: run_error\ndata: {"error":"upstream_502"}');
             return;
           }
-          // Stream 3: stall headers past 1500ms so timer triggers GET /v1/runs/active + abort
+          // Stream 3: stall headers past 1500ms so timer retries abort for our client-generated runId
+          stalledRequestedRunId = parsedBody.runId ?? '';
           markStalledReceived();
           return;
         }
@@ -541,14 +554,152 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(folded.some((i) => i.kind === 'tool' && i.title === 'list_dir' && i.text.includes('"src"'))).toBe(true);
       expect(folded.some((i) => i.kind === 'tool' && i.title === 'list_dir' && i.status === 'failed')).toBe(true);
 
-      // 4) Stalled pre-header run (>1500ms) queries GET /v1/runs/active and aborts active run
+      // 4) Stalled pre-header run (>1500ms) aborts only its own client-generated runId without sweeping /v1/runs/active
       send({ jsonrpc: '2.0', id: 4, method: 'session/prompt', params: { sessionId: 'sess_raw_1', prompt: 'stall' } });
       await stalledReceived;
+      expect(stalledRequestedRunId.startsWith('run_acp_')).toBe(true);
       send({ jsonrpc: '2.0', id: 5, method: 'session/cancel', params: { sessionId: 'sess_raw_1' } });
       await waitFor(() => received.some((m) => m.id === 4), 4500);
       expect(received.find((m) => m.id === 4)?.result).toMatchObject({ stopReason: 'cancelled', sessionId: 'osmat_sess_raw_1' });
-      expect(activeQueryCount).toBeGreaterThanOrEqual(2);
-      expect(abortedRunIds).toContain('run_stalled_zombie_1');
+      expect(activeQueryCount).toBe(0);
+      expect(abortedRunIds).toEqual([stalledRequestedRunId]);
+    } finally {
+      if (!child.killed) child.kill();
+      await new Promise<void>((r) => mockHub.close(() => r()));
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('plugin bridge only cancels owned runs and preserves other-client active runs across old active run, pre-header failure, and late cancel', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-bridge-owned-cancel-'));
+    const foreignRunId = 'run_other_client_active';
+    const abortRequests: string[] = [];
+    let activeQueryCount = 0;
+    let streamCount = 0;
+    let markUnacceptedReceived!: () => void;
+    const unacceptedReceived = new Promise<void>((r) => { markUnacceptedReceived = r; });
+    let markLateHeaderReceived!: () => void;
+    const lateHeaderReceived = new Promise<void>((r) => { markLateHeaderReceived = r; });
+    let releaseLateHeader!: () => void;
+    const lateHeaderGate = new Promise<void>((r) => { releaseLateHeader = r; });
+
+    const mockHub = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const url = req.url ?? '/';
+        if (req.method === 'GET' && url.startsWith('/v1/runs/active')) {
+          activeQueryCount += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, runs: [{ runId: foreignRunId, sessionId: 'sess_shared_1' }], active: { runId: foreignRunId, sessionId: 'sess_shared_1' } }));
+          return;
+        }
+        const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
+        if (req.method === 'POST' && abortMatch) {
+          const targetId = decodeURIComponent(abortMatch[1]!);
+          abortRequests.push(targetId);
+          if (targetId === 'run_server_owned_late') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'run_not_active' }));
+          return;
+        }
+        if (req.method === 'POST' && url === '/v1/runs/stream') {
+          streamCount += 1;
+          if (streamCount === 1) {
+            // Case 1: old task running on another end; this request is never accepted and stalls past 1500ms
+            markUnacceptedReceived();
+            return;
+          }
+          if (streamCount === 2) {
+            // Case 2: current request fails before response headers (HTTP 503, no x-osmat-run-id)
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'hub_busy' }));
+            return;
+          }
+          // Case 4: server responds late with its own x-osmat-run-id after pre-header cancel
+          markLateHeaderReceived();
+          void lateHeaderGate.then(() => {
+            if (res.writableEnded || res.destroyed) return;
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_server_owned_late' });
+            res.end('event: text_delta\ndata: {"delta":"too-late"}\n\n');
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => mockHub.listen(0, '127.0.0.1', r));
+    const port = (mockHub.address() as AddressInfo).port;
+    const scriptPath = join(tmpDir, 'bridge.mjs');
+    await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
+    const child = spawn(process.execPath, [scriptPath], {
+      env: { ...process.env, OSMAT_LOCAL_HUB_URL: `http://127.0.0.1:${port}`, OSMAT_DATA_DIR: tmpDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const received: Array<Record<string, unknown>> = [];
+    const waiters: Array<() => void> = [];
+    let buf = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const ln of lines) {
+        if (!ln.trim()) continue;
+        received.push(JSON.parse(ln) as Record<string, unknown>);
+        while (waiters.length > 0) waiters.shift()!();
+      }
+    });
+    const waitFor = async (pred: () => boolean, timeoutMs = 4500) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for bridge RPC');
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 40);
+          waiters.push(() => { clearTimeout(t); r(); });
+        });
+      }
+    };
+    const send = (obj: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+
+    try {
+      // 1) Old task running on same session while this bridge request is unaccepted before headers
+      send({ jsonrpc: '2.0', id: 10, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'unaccepted' } });
+      await unacceptedReceived;
+      send({ jsonrpc: '2.0', id: 11, method: 'session/cancel', params: { sessionId: 'sess_shared_1' } });
+      await waitFor(() => received.some((m) => m.id === 10), 4500);
+      expect(received.find((m) => m.id === 10)?.result).toMatchObject({ stopReason: 'cancelled' });
+      expect(abortRequests).not.toContain(foreignRunId);
+
+      // 2) Current request fails before response headers (HTTP 503, no runId)
+      const abortsBeforeFail = abortRequests.length;
+      send({ jsonrpc: '2.0', id: 12, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'fail-503' } });
+      await waitFor(() => received.some((m) => m.id === 12));
+      expect((received.find((m) => m.id === 12)?.error as { message?: string })?.message).toContain('HTTP 503');
+      expect(abortRequests.length).toBe(abortsBeforeFail);
+
+      // 3) Late cancel after request failed / no owned active run must not abort foreign run
+      send({ jsonrpc: '2.0', id: 13, method: 'session/cancel', params: { sessionId: 'sess_shared_1' } });
+      await waitFor(() => received.some((m) => m.id === 13));
+      expect(received.find((m) => m.id === 13)?.result).toMatchObject({ cancelled: true, stopReason: 'cancelled' });
+      expect(abortRequests.length).toBe(abortsBeforeFail);
+      expect(abortRequests).not.toContain(foreignRunId);
+
+      // 4) Pre-header cancel followed by late x-osmat-run-id header aborts only that owned run
+      send({ jsonrpc: '2.0', id: 14, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'late-header' } });
+      await lateHeaderReceived;
+      send({ jsonrpc: '2.0', id: 15, method: 'session/cancel', params: { sessionId: 'sess_shared_1' } });
+      await waitFor(() => received.some((m) => m.id === 15));
+      releaseLateHeader();
+      await waitFor(() => received.some((m) => m.id === 14));
+      expect(received.find((m) => m.id === 14)?.result).toMatchObject({ stopReason: 'cancelled' });
+      expect(abortRequests).toContain('run_server_owned_late');
+      expect(abortRequests).not.toContain(foreignRunId);
+      expect(activeQueryCount).toBe(0);
     } finally {
       if (!child.killed) child.kill();
       await new Promise<void>((r) => mockHub.close(() => r()));

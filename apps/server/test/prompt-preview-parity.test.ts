@@ -175,6 +175,30 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     expect(liveCompiled3!.fromCache).toBe(true);
     expect(liveCompiled3!.prompt.stablePrefixHash).toBe(liveCompiled2!.prompt.stablePrefixHash);
     expect(liveCompiled3!.prompt.configurationHash).toBe(liveCompiled2!.prompt.configurationHash);
+
+    // Mutate memory mid-epoch: read-only preview with override (!invalidate) keeps pinned epoch memory,
+    // while invalidate: true shows live memory without mutating liveCache.
+    server.productStore.memoryStore.add('MEMORY.md', 'MID_EPOCH_PREVIEW_MUTATION');
+    const prevPinned = (await (await fetch(`${url}/v1/prompt/compile`, {
+      method: 'POST', headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId, modelId: 'openai/gpt-5.4', strengthProfile: 'weak-omo',
+        harnessMode: 'omo-guarded', tiered: true,
+      }),
+    })).json()) as CompiledSystemPrompt & { fromCache: boolean };
+    expect(prevPinned.fromCache).toBe(false);
+    expect(prevPinned.combinedText).not.toContain('MID_EPOCH_PREVIEW_MUTATION');
+
+    const prevInvalidatedLive = (await (await fetch(`${url}/v1/prompt/compile`, {
+      method: 'POST', headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId, modelId: 'anthropic/claude-opus-4-6', strengthProfile: 'strong-pi',
+        harnessMode: 'pi-sovereign', tiered: true, invalidate: true,
+      }),
+    })).json()) as CompiledSystemPrompt & { fromCache: boolean };
+    expect(prevInvalidatedLive.fromCache).toBe(false);
+    expect(prevInvalidatedLive.combinedText).toContain('MID_EPOCH_PREVIEW_MUTATION');
+    expect(server.productStore.promptCache.get(sessionId)?.combinedText).not.toContain('MID_EPOCH_PREVIEW_MUTATION');
   });
 
   it('compiles legacy sessions without activeLeafId and supports explicit activeLeafId cleanly without writing to live promptCache', async () => {

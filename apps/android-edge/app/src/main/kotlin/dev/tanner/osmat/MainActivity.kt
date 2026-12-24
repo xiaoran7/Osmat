@@ -35,6 +35,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
+import dev.tanner.osmat.keepalive.FloatingFileChooserCoordinator
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
@@ -74,7 +75,9 @@ class MainActivity : FragmentActivity() {
     @Volatile internal var floatingSessionKey = ""
     @Volatile private var currentMainFrameUrl: String? = null
     private var backPressedCallback: OnBackPressedCallback? = null
-    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooser = FloatingFileChooserCoordinator { hidden ->
+        OsmatWorkOverlayManager.setFileChooserHidden(hidden)
+    }
     @Volatile private var safeTopDp: Int = 0
     @Volatile private var safeBottomDp: Int = 0
     @Volatile private var safeLeftDp: Int = 0
@@ -108,21 +111,7 @@ class MainActivity : FragmentActivity() {
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val cb = pendingFileCallback
-            pendingFileCallback = null
-            if (cb == null) return@registerForActivityResult
-            val data = result.data
-            if (result.resultCode != RESULT_OK || data == null) {
-                cb.onReceiveValue(null)
-                return@registerForActivityResult
-            }
-            val uris = buildList {
-                data.clipData?.let { clip ->
-                    for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let(::add)
-                }
-                if (isEmpty()) data.data?.let(::add)
-            }
-            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+            fileChooser.onActivityResult(result.resultCode, result.data)
         }
 
     internal val secureStore by lazy { SecureConfigStore.getInstance(applicationContext) }
@@ -286,6 +275,10 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
+        fileChooser.onActivityResumed()
+        floatingSessionKey.trim().takeIf { it.isNotEmpty() }?.let {
+            OsmatNotificationHelper.cancelSessionNotifications(applicationContext, it)
+        }
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
         dictation.onResume()
         backPressedCallback?.isEnabled = true
@@ -334,6 +327,7 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         if (isChangingConfigurations) return
+        dictation.onStop()
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, false)
         if (!OsmatWorkOverlayManager.showingSession) {
             webView?.let { wv ->
@@ -345,13 +339,17 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        dictation.onTrimMemory(level)
+    }
+
     override fun onDestroy() {
         OsmatWorkOverlayManager.detachActivity(this)
-        dictation.cancel()
+        dictation.onDestroy()
         OsmatProactivePermissionCoordinator.onActivityDestroyed()
         OsmatPushManager.setOnTokenReadyListener(null)
-        pendingFileCallback?.onReceiveValue(null)
-        pendingFileCallback = null
+        fileChooser.onDestroy()
         if (serviceBound) {
             runCatching { unbindService(serviceConnection) }
             serviceBound = false
@@ -548,11 +546,9 @@ class MainActivity : FragmentActivity() {
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?,
             ): Boolean {
-                pendingFileCallback?.onReceiveValue(null)
-                pendingFileCallback = filePathCallback
                 val accept = fileChooserParams?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
                 val multiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
-                return runCatching {
+                return fileChooser.start(filePathCallback) {
                     val intent = if (accept.singleOrNull() == "image/*") {
                         val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         if (multiple) ActivityResultContracts.PickMultipleVisualMedia().createIntent(this@MainActivity, request)
@@ -564,11 +560,6 @@ class MainActivity : FragmentActivity() {
                         if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }
                     fileChooserLauncher.launch(intent)
-                    true
-                }.getOrElse {
-                    pendingFileCallback?.onReceiveValue(null)
-                    pendingFileCallback = null
-                    false
                 }
             }
         }
@@ -620,22 +611,14 @@ class MainActivity : FragmentActivity() {
 
     private fun loadAssetFallback(wv: WebView) {
         loadedLoopbackPort = 0
-        val hasPackagedIndex = runCatching {
-            assets.open("web/index.html").use { true }
-        }.getOrDefault(false)
-        if (hasPackagedIndex) {
-            currentMainFrameUrl = ASSET_WORKBENCH_URL
-            wv.loadUrl(ASSET_WORKBENCH_URL)
-        } else {
-            currentMainFrameUrl = WebViewRecoveryHelper.FALLBACK_BASE_URL
-            wv.loadDataWithBaseURL(
-                WebViewRecoveryHelper.FALLBACK_BASE_URL,
-                WebViewRecoveryHelper.buildFallbackHtml(LoopbackControlServer.SERVER_VERSION),
-                "text/html",
-                "utf-8",
-                WebViewRecoveryHelper.FALLBACK_BASE_URL,
-            )
-        }
+        currentMainFrameUrl = WebViewRecoveryHelper.FALLBACK_BASE_URL
+        wv.loadDataWithBaseURL(
+            WebViewRecoveryHelper.FALLBACK_BASE_URL,
+            WebViewRecoveryHelper.buildFallbackHtml(LoopbackControlServer.SERVER_VERSION),
+            "text/html",
+            "utf-8",
+            WebViewRecoveryHelper.FALLBACK_BASE_URL,
+        )
     }
 
     private fun resolveActiveWebViewUrl(): String? = if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -653,18 +636,33 @@ class MainActivity : FragmentActivity() {
     internal fun retryWorkbenchLoadFromBridge(): Boolean {
         if (isFinishing || isDestroyed) return false
         val activeUrl = resolveActiveWebViewUrl()
-        val boundPort = keepAliveService?.boundPort ?: 0
+        val service = keepAliveService
+        val boundPort = service?.boundPort ?: 0
         if (!WebViewRecoveryHelper.isRetryAllowedOrigin(activeUrl, loadedLoopbackPort, boundPort)) return false
-        runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            consecutiveRecoveries = 0
-            lastRecoveryAtMs = 0L
-            val portNow = keepAliveService?.boundPort ?: 0
-            if (!serviceBound) {
-                runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
-                if (portNow == 0) return@runOnUiThread
+        val reloadOnUi: (Int) -> Unit = { resolvedPort ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                consecutiveRecoveries = 0
+                lastRecoveryAtMs = 0L
+                val portNow = resolvedPort.takeIf { it > 0 } ?: (keepAliveService?.boundPort ?: 0)
+                if (!serviceBound) {
+                    runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+                    if (portNow == 0) return@runOnUiThread
+                }
+                loadWorkbenchSurface(portNow, keepAliveService?.loopbackToken)
             }
-            loadWorkbenchSurface(portNow, keepAliveService?.loopbackToken)
+        }
+        if (boundPort == 0 && service != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                Thread({ reloadOnUi(service.ensureLoopbackServerStarted()) }, "osmat-loopback-retry").apply {
+                    isDaemon = true
+                    start()
+                }
+            } else {
+                reloadOnUi(service.ensureLoopbackServerStarted())
+            }
+        } else {
+            reloadOnUi(boundPort)
         }
         return true
     }
@@ -771,7 +769,6 @@ class MainActivity : FragmentActivity() {
         const val BRIDGE_NAME = "OsmatAndroidBridge"
         private const val STATE_NOTIF_PERM_REQUESTED = "osmat_notif_perm_requested"
         private const val STATE_PENDING_DEEP_LINK = "osmat_pending_deep_link"
-        private const val ASSET_WORKBENCH_URL = "file:///android_asset/web/index.html"
         private val OSMAT_MINT_BG_COLOR = 0xFFF7F9FC.toInt()
         private val OSMAT_DARK_BG_COLOR = 0xFF0E121B.toInt()
     }

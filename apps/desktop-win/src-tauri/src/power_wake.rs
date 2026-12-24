@@ -1,10 +1,18 @@
 // Author: Tanner
 // Osmat — Debounced Win32 Power-Resume Wake Primitive for Hub Watchdog
 
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_RESUME_DEBOUNCE: Duration = Duration::from_secs(1);
+pub const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+
+type ResumeCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub const fn is_power_resume_event(event_type: u32) -> bool {
+    matches!(event_type, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
+}
 
 struct WakeState {
     generation: u64,
@@ -85,11 +93,304 @@ pub fn notify_watchdog_wake() {
     global_wake().notify_immediate();
 }
 
+fn system_resume_callback() -> &'static Mutex<Option<ResumeCallback>> {
+    static CB: OnceLock<Mutex<Option<ResumeCallback>>> = OnceLock::new();
+    CB.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_system_resume_callback<F>(cb: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let mut guard = system_resume_callback()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Arc::new(cb));
+}
+
+fn dispatch_system_resume_callback() {
+    let cb = {
+        let guard = system_resume_callback()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn handle_power_event_with<F>(event_type: u32, signal: &PowerWakeSignal, on_resume: F) -> bool
+where
+    F: FnOnce(),
+{
+    if is_power_resume_event(event_type) && signal.notify_resume() {
+        on_resume();
+        return true;
+    }
+    false
+}
+
+pub fn handle_power_event(event_type: u32) -> bool {
+    handle_power_event_with(event_type, global_wake(), dispatch_system_resume_callback)
+}
+
+struct PowerNotificationSlot {
+    handle: Mutex<Option<isize>>,
+}
+
+impl PowerNotificationSlot {
+    fn new() -> Self {
+        Self {
+            handle: Mutex::new(None),
+        }
+    }
+
+    fn register_with<F>(&self, register_fn: F) -> Result<bool, u32>
+    where
+        F: FnOnce() -> Result<isize, u32>,
+    {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Ok(false);
+        }
+        let raw = register_fn()?;
+        if raw == 0 || raw == -1 {
+            return Err(0);
+        }
+        *guard = Some(raw);
+        Ok(true)
+    }
+
+    fn unregister_with<F>(&self, unregister_fn: F) -> Result<bool, u32>
+    where
+        F: FnOnce(isize) -> Result<(), u32>,
+    {
+        let raw = {
+            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(raw) = guard.take() else {
+                return Ok(false);
+            };
+            raw
+        };
+        unregister_fn(raw)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    fn is_registered(&self) -> bool {
+        self.handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+fn global_power_listener() -> &'static PowerNotificationSlot {
+    static SLOT: OnceLock<PowerNotificationSlot> = OnceLock::new();
+    SLOT.get_or_init(PowerNotificationSlot::new)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn power_suspend_resume_callback(
+    _context: *const std::ffi::c_void,
+    event_type: u32,
+    _setting: *const std::ffi::c_void,
+) -> u32 {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = handle_power_event(event_type);
+    }));
+    windows::Win32::Foundation::ERROR_SUCCESS.0
+}
+
+#[cfg(windows)]
+fn register_win32_power_listener() -> Result<isize, u32> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+    use windows::Win32::System::Power::{
+        PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+
+    let mut params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(power_suspend_resume_callback),
+        Context: std::ptr::null_mut(),
+    };
+    let mut raw_handle: *mut c_void = std::ptr::null_mut();
+    let status = unsafe {
+        PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            HANDLE((&mut params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast::<c_void>()),
+            &mut raw_handle,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(status.0);
+    }
+    Ok(raw_handle as isize)
+}
+
+#[cfg(windows)]
+fn unregister_win32_power_listener(raw_handle: isize) -> Result<(), u32> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Power::{PowerUnregisterSuspendResumeNotification, HPOWERNOTIFY};
+
+    let status = unsafe { PowerUnregisterSuspendResumeNotification(HPOWERNOTIFY(raw_handle)) };
+    if status != ERROR_SUCCESS {
+        return Err(status.0);
+    }
+    Ok(())
+}
+
+/// Registers the process-lifetime Win32 suspend/resume callback idempotently.
+/// Returns `Ok(true)` if newly registered, `Ok(false)` if already registered (or non-Windows).
+pub fn register_system_power_listener() -> Result<bool, u32> {
+    #[cfg(windows)]
+    {
+        global_power_listener().register_with(register_win32_power_listener)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = global_power_listener();
+        Ok(false)
+    }
+}
+
+/// Unregisters the process-lifetime Win32 suspend/resume callback idempotently.
+/// Returns `true` if a registered handle was released, `false` if already unregistered.
+pub fn unregister_system_power_listener() -> bool {
+    #[cfg(windows)]
+    {
+        global_power_listener()
+            .unregister_with(unregister_win32_power_listener)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = global_power_listener();
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn resume_event_predicate_matches_only_resume_events() {
+        assert!(is_power_resume_event(PBT_APMRESUMESUSPEND));
+        assert!(is_power_resume_event(PBT_APMRESUMEAUTOMATIC));
+        assert!(!is_power_resume_event(0x0004)); // PBT_APMSUSPEND
+        assert!(!is_power_resume_event(0x000A)); // PBT_APMPOWERSTATUSCHANGE
+        assert!(!is_power_resume_event(0x8013)); // PBT_POWERSETTINGCHANGE
+    }
+
+    #[test]
+    fn handle_power_event_filters_and_coalesces_callbacks_within_debounce() {
+        let signal = PowerWakeSignal::new(Duration::from_millis(80));
+        let callback_hits = AtomicUsize::new(0);
+
+        // Non-resume events must neither wake nor invoke callback.
+        assert!(!handle_power_event_with(0x0004, &signal, || {
+            callback_hits.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(signal.generation(), 0);
+        assert_eq!(callback_hits.load(Ordering::SeqCst), 0);
+
+        // First resume event wakes signal and invokes callback.
+        assert!(handle_power_event_with(PBT_APMRESUMEAUTOMATIC, &signal, || {
+            callback_hits.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(signal.generation(), 1);
+        assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
+
+        // Back-to-back PBT_APMRESUMESUSPEND inside debounce window is coalesced.
+        assert!(!handle_power_event_with(PBT_APMRESUMESUSPEND, &signal, || {
+            callback_hits.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(signal.generation(), 1);
+        assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
+
+        // After debounce window elapses, next resume event fires again.
+        thread::sleep(Duration::from_millis(95));
+        assert!(handle_power_event_with(PBT_APMRESUMESUSPEND, &signal, || {
+            callback_hits.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(signal.generation(), 2);
+        assert_eq!(callback_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn power_listener_slot_transitions_are_idempotent_and_reject_invalid_handles() {
+        let slot = PowerNotificationSlot::new();
+        let register_calls = AtomicUsize::new(0);
+        let unregister_calls = AtomicUsize::new(0);
+        let last_unregistered = Mutex::new(None);
+
+        // Unregistering before registering is a clean no-op.
+        assert_eq!(
+            slot.unregister_with(|_| {
+                unregister_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert_eq!(unregister_calls.load(Ordering::SeqCst), 0);
+
+        // Failed registration leaves slot unregistered.
+        assert_eq!(slot.register_with(|| Err(5)), Err(5));
+        assert!(!slot.is_registered());
+
+        // Null and INVALID_HANDLE_VALUE (-1) are rejected.
+        assert_eq!(slot.register_with(|| Ok(0)), Err(0));
+        assert_eq!(slot.register_with(|| Ok(-1)), Err(0));
+        assert!(!slot.is_registered());
+
+        // First valid registration stores handle; repeat registration is idempotent.
+        assert_eq!(
+            slot.register_with(|| {
+                register_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(0x1234)
+            }),
+            Ok(true)
+        );
+        assert!(slot.is_registered());
+        assert_eq!(
+            slot.register_with(|| {
+                register_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(0x5678)
+            }),
+            Ok(false)
+        );
+        assert_eq!(register_calls.load(Ordering::SeqCst), 1);
+
+        // First unregistration releases handle; repeat unregistration is idempotent.
+        assert_eq!(
+            slot.unregister_with(|raw| {
+                unregister_calls.fetch_add(1, Ordering::SeqCst);
+                *last_unregistered.lock().unwrap() = Some(raw);
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert!(!slot.is_registered());
+        assert_eq!(*last_unregistered.lock().unwrap(), Some(0x1234));
+        assert_eq!(
+            slot.unregister_with(|_| {
+                unregister_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert_eq!(unregister_calls.load(Ordering::SeqCst), 1);
+
+        // Re-registering after clean unregistration works.
+        assert_eq!(slot.register_with(|| Ok(0x9ABC)), Ok(true));
+        assert!(slot.is_registered());
+    }
 
     #[test]
     fn notify_resume_wakes_waiter_well_under_100ms() {

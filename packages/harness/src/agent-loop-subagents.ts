@@ -16,9 +16,11 @@ import {
   advanceDagFrontier,
   cloneDagNodes,
   escalateDagNode,
+  finalizeDagNodes,
   parseEscalationSignal,
   planFrontierDag,
   resolveModelForDagCategory,
+  unskipDownstreamDagNodes,
 } from './omo-dag.js';
 import { SessionPromptCache } from './system-prompt-engine.js';
 
@@ -76,7 +78,7 @@ export interface DelegatedSubagentRunParams {
 
 export async function runIsolatedDelegatedSubagent(
   params: DelegatedSubagentRunParams,
-): Promise<{ ok: boolean; content: string; subResult?: LiveAgentLoopResult }> {
+): Promise<PrefetchedSubagentOutcome> {
   const {
     call,
     parentOptions,
@@ -146,9 +148,20 @@ export async function runIsolatedDelegatedSubagent(
 
   const ok = subRes.ok && !subRes.pausedForApproval;
   const lastReply = [...subRes.entries].reverse().find((e) => e.kind === 'assistant' && e.content)?.content ?? '';
+  let diffStat: { additions: number; deletions: number } | undefined;
+  if (subRes.workspaceFilesModified.length > 0) {
+    diffStat = { additions: 0, deletions: 0 };
+    for (const entry of subRes.entries) {
+      if (entry.kind === 'tool_result' && entry.diffStat) {
+        diffStat.additions += entry.diffStat.additions;
+        diffStat.deletions += entry.diffStat.deletions;
+      }
+    }
+  }
   return {
     ok,
     subResult: { ...subRes, checkpoints: subRes.checkpoints?.map(parentCheckpoint) },
+    ...(diffStat ? { diffStat } : {}),
     content: JSON.stringify({
       ok,
       pausedForApproval: subRes.pausedForApproval,
@@ -261,7 +274,11 @@ export async function executeLiveOmoDagPrelude(params: {
     }),
   );
 
-  if (options.signal?.aborted) return null;
+  if (options.signal?.aborted) {
+    dag = finalizeDagNodes(dag, 'failed');
+    emitDag(dag);
+    return null;
+  }
 
   let escalated = false;
   let escalationTarget: TaskCategory | null = null;
@@ -291,12 +308,9 @@ export async function executeLiveOmoDagPrelude(params: {
   let activeModel = resolveModelForDagCategory('deep-low', options.model, available);
   const deepNode = dag.find((n) => n.id === 'dag-deep-low');
   if (deepNode && (deepNode.status === 'ready' || deepNode.status === 'skipped')) {
-    dag = dag.map((n) =>
-      n.id === 'dag-deep-low'
-        ? { ...n, status: 'running', residency: 'resident' }
-        : n.id === 'dag-claim-receipt' && n.status === 'skipped'
-          ? { ...n, status: 'pending' }
-          : n,
+    dag = unskipDownstreamDagNodes(
+      dag.map((n) => (n.id === 'dag-deep-low' ? { ...n, status: 'running', residency: 'resident' } : n)),
+      'dag-deep-low',
     );
   }
 
@@ -332,7 +346,12 @@ export async function executeLiveOmoDagPrelude(params: {
   return { nodes: dag, contextBrief, activeModel, escalated, totalUsage };
 }
 
-export type PrefetchedSubagentOutcome = { ok: boolean; content: string; subResult?: LiveAgentLoopResult };
+export type PrefetchedSubagentOutcome = {
+  ok: boolean;
+  content: string;
+  subResult?: LiveAgentLoopResult;
+  diffStat?: { additions: number; deletions: number };
+};
 export type PrefetchedSubagentMap = Map<number, { startedMs: number; promise: Promise<PrefetchedSubagentOutcome> }>;
 
 function failedSubagent(error: unknown): PrefetchedSubagentOutcome {

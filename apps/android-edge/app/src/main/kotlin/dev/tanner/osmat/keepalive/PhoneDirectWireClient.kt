@@ -40,18 +40,41 @@ open class PhoneDirectWireClient(
                 else -> CHAT_COMPLETIONS
             }
 
-            fun resolveEffectiveProtocol(rawProtocol: String?, baseUrl: String): WireProtocol {
+            private val OPENAI_RESPONSES_MODEL_REGEX = Regex("^(?:gpt-5|o[134](?:$|[-._]))")
+
+            fun resolveEffectiveProtocol(
+                rawProtocol: String?,
+                baseUrl: String,
+                modelId: String? = null,
+            ): WireProtocol {
                 when (rawProtocol?.trim()?.lowercase().orEmpty()) {
                     "messages", "anthropic", "anthropic-messages", "/v1/messages" -> return MESSAGES
                     "responses", "openai-responses", "/v1/responses" -> return RESPONSES
                     "gemini", "gemini-generate-content", "/v1beta", "google" -> return GEMINI
                 }
                 val cleanBase = baseUrl.trim().lowercase().trimEnd('/')
-                val host = runCatching { URI.create(cleanBase).host?.lowercase().orEmpty() }.getOrDefault("")
-                if ((host == "generativelanguage.googleapis.com" && !cleanBase.endsWith("/openai")) || cleanBase.endsWith("/v1beta")) {
+                val parsed = runCatching { URI.create(cleanBase) }.getOrNull()
+                val host = parsed?.host?.lowercase().orEmpty()
+                val path = parsed?.path?.lowercase()?.trimEnd('/') ?: cleanBase
+                if (path.endsWith("/openai") || path.contains("/openai/")) {
+                    return CHAT_COMPLETIONS
+                }
+                if (host == "generativelanguage.googleapis.com" || path.endsWith("/v1beta")) {
                     return GEMINI
                 }
                 if (host == "api.anthropic.com") return MESSAGES
+                return resolveProtocolForModel(modelId)
+            }
+
+            private fun resolveProtocolForModel(modelId: String?): WireProtocol {
+                val lower = modelId?.trim()?.lowercase().orEmpty()
+                if (lower.isEmpty()) return CHAT_COMPLETIONS
+                if (lower.startsWith("anthropic/") || lower.contains("claude")) return MESSAGES
+                if (lower.startsWith("google/") || lower.contains("gemini")) return GEMINI
+                val bare = lower.substringAfterLast('/')
+                if (OPENAI_RESPONSES_MODEL_REGEX.containsMatchIn(bare) || bare.contains("codex")) {
+                    return RESPONSES
+                }
                 return CHAT_COMPLETIONS
             }
         }
@@ -92,6 +115,7 @@ open class PhoneDirectWireClient(
         val cacheReadTokens: Int? = null,
         val cacheWriteTokens: Int? = null,
         val cacheInputTokens: Int? = null,
+        val totalInputTokens: Int? = null,
     )
 
     data class AgentToolSpec(
@@ -230,10 +254,16 @@ open class PhoneDirectWireClient(
                         if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, request.isCancelled)) continue
                         return cancelledOutcome(request.protocol)
                     }
-                    return errorOutcome(request.protocol, code, "HTTP $code: ${errBody.take(280)}")
+                    val safeErrBody = redactErrorText(errBody, request.apiKey).take(280)
+                    return errorOutcome(request.protocol, code, "HTTP $code: $safeErrBody")
                 }
-                return BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
+                val parsed = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
                     parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta, request.tools)
+                }
+                return if (parsed.errorMessage != null) {
+                    parsed.copy(errorMessage = redactErrorText(parsed.errorMessage, request.apiKey))
+                } else {
+                    parsed
                 }
             } catch (e: CancellationException) {
                 abortHook()
@@ -245,7 +275,8 @@ open class PhoneDirectWireClient(
                     if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], request.isCancelled)) continue
                     return cancelledOutcome(request.protocol)
                 }
-                return errorOutcome(request.protocol, 0, e.message ?: e::class.java.simpleName)
+                val safeMsg = redactErrorText(e.message ?: e::class.java.simpleName, request.apiKey)
+                return errorOutcome(request.protocol, 0, safeMsg)
             } finally {
                 request.onAbortableConnection?.invoke(null)
             }
@@ -485,13 +516,19 @@ open class PhoneDirectWireClient(
                         }
                     }
                     val u = payload["usage"].objOrNull()
-                    u?.get("prompt_tokens").intOrNull()?.let { st.inTokens = it }
-                    u?.get("completion_tokens").intOrNull()?.let { st.outTokens = it }
-                    val hits = u?.get("prompt_tokens_details").objOrNull()?.get("cached_tokens").intOrNull()
-                        ?: u?.get("prompt_cache_hit_tokens").intOrNull()
-                    if (hits != null) {
-                        st.cacheReadTokens = hits
-                        if ((st.inTokens ?: 0) == 0) u?.get("prompt_cache_miss_tokens").intOrNull()?.let { st.inTokens = hits + it }
+                    if (u != null) {
+                        val hits = u["prompt_tokens_details"].objOrNull()?.get("cached_tokens").intOrNull()
+                            ?: u["prompt_cache_hit_tokens"].intOrNull()
+                        val miss = u["prompt_cache_miss_tokens"].intOrNull()
+                        val resolvedPrompt = u["prompt_tokens"].intOrNull() ?: when {
+                            hits != null && miss != null -> hits + miss
+                            miss != null -> miss
+                            hits != null -> hits
+                            else -> null
+                        }
+                        resolvedPrompt?.let { st.inTokens = it }
+                        u["completion_tokens"].intOrNull()?.let { st.outTokens = it }
+                        hits?.let { st.cacheReadTokens = it }
                     }
                 }
 
@@ -564,12 +601,13 @@ open class PhoneDirectWireClient(
             .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
         remainingResponses.forEach { finalizeCall(it.id, it.name, it.args.toString().ifEmpty { it.initialArgs }, it.fallbackObj) }
 
-        val cacheInput = when {
-            !st.cacheReported -> null
-            protocol == WireProtocol.MESSAGES -> (st.inTokens ?: 0) + (st.cacheReadTokens ?: 0) + (st.cacheWriteTokens ?: 0)
+        val totalInput = when {
+            protocol == WireProtocol.MESSAGES && (st.inTokens != null || st.cacheReadTokens != null || st.cacheWriteTokens != null) ->
+                (st.inTokens ?: 0) + (st.cacheReadTokens ?: 0) + (st.cacheWriteTokens ?: 0)
             else -> st.inTokens
         }
-        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens, cacheInput)
+        val cacheInput = if (!st.cacheReported) null else totalInput
+        val usage = AgentTokenUsage(st.inTokens, st.outTokens, st.cacheReadTokens, st.cacheWriteTokens, cacheInput, totalInput)
         return if (st.streamError != null) {
             AgentWireOutcome(false, statusCode, protocol, st.thinkingBuf.toString(), st.textBuf.toString(), st.emittedCalls, "error", st.streamError, st.thinkingBlocks, st.reasoningBuf.toString(), usage)
         } else {
@@ -672,5 +710,23 @@ open class PhoneDirectWireClient(
             if (!txt.isNullOrEmpty()) return txt
         }
         return obj["choices"].arrOrNull()?.firstOrNull().objOrNull()?.get("delta").objOrNull()?.get("content").strOrNull().orEmpty()
+    }
+
+    internal fun redactErrorText(rawMessage: String, secretToRedact: String?): String {
+        var redacted = rawMessage
+            .replace(URL_QUERY_SECRET_REGEX, "$1***")
+            .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
+        val trimmedSecret = secretToRedact?.trim().orEmpty()
+        if (trimmedSecret.length >= 6) {
+            redacted = redacted.replace(trimmedSecret, "***")
+        }
+        return redacted
+    }
+
+    companion object {
+        private val URL_QUERY_SECRET_REGEX =
+            Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
+        private val URL_USERINFO_SECRET_REGEX =
+            Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
     }
 }

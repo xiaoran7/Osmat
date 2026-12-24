@@ -116,6 +116,7 @@ export function buildOsmatAcpBridgeScript(version: string, defaultDataDir: strin
   const safeDataDir = JSON.stringify(defaultDataDir);
   const safeVersion = JSON.stringify(version);
   return `// Osmat Built-in ACP v1.0 Bridge for osmat-runner (Author: Tanner)
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -257,26 +258,18 @@ function formatToolEntryContent(entry) {
   return formatToolContentForAcp(entry?.toolName, rawContent);
 }
 
-async function abortActiveRunsForSession(sid, rec) {
-  if (!sid) return;
+async function abortOwnedRun(runId, rec) {
+  const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
+  if (!cleanRunId) return false;
+  if (rec?.abortedRunIds?.has(cleanRunId)) return true;
   try {
-    const r = await hubFetch('/v1/runs/active?sessionId=' + encodeURIComponent(sid), { method: 'GET' }, 2000);
-    if (!r.ok) return;
-    const data = await r.json().catch(() => null);
-    const list = Array.isArray(data?.runs) ? data.runs : (data?.active ? [data.active] : []);
-    const seen = new Set();
-    for (const item of list) {
-      const runId = typeof item?.runId === 'string' && item.runId.trim()
-        ? item.runId.trim()
-        : (typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : '');
-      if (!runId || seen.has(runId)) continue;
-      seen.add(runId);
-      if (rec?.abortedRunIds?.has(runId)) continue;
-      rec?.abortedRunIds?.add(runId);
-      if (rec && rec.runId === runId) rec.abortSent = true;
-      await hubFetch('/v1/runs/' + encodeURIComponent(runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+    const r = await hubFetch('/v1/runs/' + encodeURIComponent(cleanRunId) + '/abort', { method: 'POST' }, 2000);
+    if (r.ok) {
+      rec?.abortedRunIds?.add(cleanRunId);
+      return true;
     }
   } catch { /* ignore */ }
+  return false;
 }
 
 async function registerSessionWorkspace(cwd) {
@@ -446,18 +439,15 @@ async function handleRequest(req) {
     if (rec) {
       rec.cancelled = true;
       if (rec.runId) {
-        if (!rec.abortSent && !rec.abortedRunIds.has(rec.runId)) {
-          rec.abortSent = true;
-          rec.abortedRunIds.add(rec.runId);
-          await hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
-        }
+        await abortOwnedRun(rec.runId, rec);
         rec.ac.abort();
       } else {
-        await abortActiveRunsForSession(sid, rec);
-        if (!rec.headerAbortTimer) {
+        await abortOwnedRun(rec.requestedRunId, rec);
+        if (!rec.runId && activeRuns.get(sid) === rec && !rec.headerAbortTimer) {
           rec.headerAbortTimer = setTimeout(() => {
-            if (!rec.runId) {
-              void abortActiveRunsForSession(sid, rec).finally(() => {
+            rec.headerAbortTimer = null;
+            if (!rec.runId && activeRuns.get(sid) === rec) {
+              void abortOwnedRun(rec.requestedRunId, rec).finally(() => {
                 rec.ac.abort();
               });
             }
@@ -465,8 +455,6 @@ async function handleRequest(req) {
           rec.headerAbortTimer.unref?.();
         }
       }
-    } else if (sid) {
-      await abortActiveRunsForSession(sid, null);
     }
     if (req.id !== undefined) sendRes(id, { cancelled: true, stopReason: 'cancelled', sessionId: addPrefix(sid) });
     return;
@@ -497,7 +485,8 @@ async function handleRequest(req) {
       return;
     }
     const ac = new AbortController();
-    const runState = { ac, runId: '', cancelled: false, abortSent: false, abortedRunIds: new Set(), headerAbortTimer: null };
+    const requestedRunId = 'run_acp_' + randomUUID().replace(/-/g, '').slice(0, 12);
+    const runState = { ac, requestedRunId, runId: '', cancelled: false, abortedRunIds: new Set(), headerAbortTimer: null };
     activeRuns.set(sid, runState);
     const toolNamesByCallId = new Map();
     const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: wireSid, update: { sessionUpdate, ...extra } } });
@@ -506,6 +495,7 @@ async function handleRequest(req) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({
+          runId: requestedRunId,
           sessionId: sid,
           prompt,
           contextPolicy: params.contextPolicy,
@@ -521,10 +511,8 @@ async function handleRequest(req) {
       runState.runId = (r.headers.get('x-osmat-run-id') || '').trim();
       if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
       if (runState.cancelled || ac.signal.aborted || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
-        if (runState.runId && !runState.abortSent && !runState.abortedRunIds.has(runState.runId)) {
-          runState.abortSent = true;
-          runState.abortedRunIds.add(runState.runId);
-          await hubFetch('/v1/runs/' + encodeURIComponent(runState.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+        if (runState.runId) {
+          await abortOwnedRun(runState.runId, runState);
         }
         try { await r.body?.cancel(); } catch {}
         ac.abort();

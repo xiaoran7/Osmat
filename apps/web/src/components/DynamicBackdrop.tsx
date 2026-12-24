@@ -34,6 +34,48 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.hidden : false,
   );
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
+  const prefersReducedMotionRef = useRef<boolean>(prefersReducedMotion);
+  prefersReducedMotionRef.current = prefersReducedMotion;
+  const [failedMediaSrc, setFailedMediaSrc] = useState<string>('');
+
+  const { background } = prefs;
+  const safeExternalUrl = isValidExternalMediaUrl(background.mediaExternalUrl)
+    ? background.mediaExternalUrl.trim()
+    : '';
+  const mediaSrc =
+    background.mode === 'media'
+      ? customMediaObjectUrl || safeExternalUrl
+      : '';
+
+  useEffect(() => {
+    setFailedMediaSrc('');
+  }, [mediaSrc]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setPrefersReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+      return () => mq.removeListener(onChange);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (prefersReducedMotion) {
+      videoRef.current?.pause();
+    }
+  }, [prefersReducedMotion, mediaSrc]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -42,7 +84,7 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
       setPageHidden(hidden);
       const vid = videoRef.current;
       if (!vid) return;
-      if (hidden) {
+      if (hidden || prefersReducedMotionRef.current) {
         vid.pause();
       } else {
         void vid.play().catch(() => { /* ignore autoplay policy */ });
@@ -52,21 +94,14 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  const { background } = prefs;
   if (background.mode === 'none') {
     return null;
   }
 
-  const effectiveSpeed = pageHidden ? 'paused' : background.motionSpeed;
-  const safeExternalUrl = isValidExternalMediaUrl(background.mediaExternalUrl)
-    ? background.mediaExternalUrl.trim()
-    : '';
-  const mediaSrc =
-    background.mode === 'media'
-      ? customMediaObjectUrl || safeExternalUrl
-      : '';
+  const effectiveSpeed = pageHidden || prefersReducedMotion ? 'paused' : background.motionSpeed;
+  const mediaFailed = Boolean(mediaSrc && failedMediaSrc === mediaSrc);
 
-  if (background.mode === 'media' && !mediaSrc) return null;
+  if (background.mode === 'media' && (!mediaSrc || mediaFailed)) return null;
   const isVideoMedia =
     background.mode === 'media' &&
     Boolean(mediaSrc) &&
@@ -104,13 +139,20 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
             ref={videoRef}
             className="osmat-backdrop-media"
             src={mediaSrc}
-            autoPlay
-            loop
+            autoPlay={!prefersReducedMotion}
+            loop={!prefersReducedMotion}
             muted
             playsInline
+            onError={() => setFailedMediaSrc(mediaSrc)}
           />
         ) : (
-          <img className="osmat-backdrop-media" src={mediaSrc} alt="" decoding="async" />
+          <img
+            className="osmat-backdrop-media"
+            src={mediaSrc}
+            alt=""
+            decoding="async"
+            onError={() => setFailedMediaSrc(mediaSrc)}
+          />
         )
       ) : (
         <div
