@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { DesktopRecordReader, enqueueDesktopInput } from '../src/lib/remoteDesktopStream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DesktopRecordReader, DesktopStream, enqueueDesktopInput } from '../src/lib/remoteDesktopStream';
 import type { RunnerDesktopInputPayload } from '../src/lib/remoteDesktopClient';
 
 function wire(kind: number, seq: number, captureUs: number, data: number[]): Uint8Array {
@@ -53,5 +53,46 @@ describe('desktop stream input queue', () => {
       inputs[4],
       { kind: 'wheel', x: 0.4, y: 0.4, delta_x: 5, delta_y: 100 },
     ]);
+  });
+});
+
+describe('desktop stream control path', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reconnects when an ack is lost instead of leaving the picture frozen', async () => {
+    const page = { addEventListener: () => undefined, removeEventListener: () => undefined };
+    vi.stubGlobal('window', { ...page, setTimeout, clearTimeout, location: new URL('http://localhost/') });
+    vi.stubGlobal('document', { ...page, hidden: false });
+    vi.stubGlobal('cancelAnimationFrame', () => undefined);
+    vi.stubGlobal('VideoDecoder', class {});
+    vi.stubGlobal('EncodedVideoChunk', class {});
+    const abort = new AbortController();
+    const methods: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const method = init.method ?? 'GET';
+      methods.push(method);
+      if (method === 'POST') return new Response('{}', { status: 502 });
+      if (methods.length > 1) {
+        abort.abort();
+        throw new Error('aborted');
+      }
+      const meta = [...new TextEncoder().encode(JSON.stringify({ type: 'stream', stream_id: 'dst_1' }))];
+      // Stays open: only the control path is broken.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+          controller.enqueue(wire(0, 0, 0, meta));
+          controller.enqueue(wire(2, 1, 1_000, [1]));
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+    });
+    const noop = () => undefined;
+    const stream = new DesktopStream({
+      runnerId: 'desk', signal: abort.signal, config: { hwnd: 0, max_width: 1280, fps: 60 }, getCanvas: () => null,
+      onReady: noop, onReconnecting: noop, onStats: noop, onInputError: noop, onWindowLost: noop,
+    });
+    expect(await stream.run()).toEqual({ kind: 'aborted' });
+    expect(methods).toEqual(['GET', 'POST', 'GET']);
   });
 });

@@ -426,9 +426,13 @@ export class DesktopStream {
           signal: AbortSignal.any([connection.signal, AbortSignal.timeout(8_000)]),
         }),
       );
+      // A rejected input concerns only itself; anything else means the message was lost.
+      if (!res.ok && res.status !== 400) connection.abort('control_lost');
       return res.ok;
     } catch {
-      // Losing the control path is repaired by reconnecting, never by replaying input.
+      // A lost ack or keyframe request would stall the picture while the gateway
+      // keeps pinging. Reconnecting repairs that; replaying input would not be safe.
+      connection.abort('control_lost');
       return false;
     }
   }
