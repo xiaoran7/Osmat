@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DeclarativeMemoryStorePort } from '@osmat/protocol';
 import { BotError, BotService } from './bot-service.js';
+import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { ScheduleService } from './schedule-service.js';
@@ -24,6 +25,10 @@ export function createBotService(options: OsmatProductRouteOptions, schedules: S
     },
     schedules: (sessionId) => schedules.list().filter((task) => task.sessionId === sessionId).map(({ id, name, enabled }) => ({ id, name, enabled })),
     retargetSchedules: (from, to) => schedules.retarget(from, to),
+    refreshPrompt: (sessionId) => {
+      productStore.promptCache.invalidate(sessionId);
+      invalidatePreviewPromptCache(productStore.promptCache);
+    },
   }, dataDir);
 }
 

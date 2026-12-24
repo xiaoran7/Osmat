@@ -23,6 +23,8 @@ export interface BotHost {
   schedules(sessionId: string): BotView['schedules'];
   /** Moves the scheduled tasks of a conversation to another one, or switches them off. */
   retargetSchedules(from: string, to: string | null): void;
+  /** Conversations keep the memory they started with in their prompt; this makes the next run read it again. */
+  refreshPrompt(sessionId: string): void;
 }
 
 /** `MEMORY.md` belongs to the assistant; `USER.md` is the shared one. */
@@ -82,8 +84,10 @@ export class BotService {
       modelId: given.modelId ?? previous?.modelId, workspacePath: given.workspacePath ?? previous?.workspacePath,
     });
     if (bot.sessionId) this.host.retargetSchedules(bot.sessionId, next);
+    const old = bot.sessionId;
     bot.sessionId = next;
     this.save();
+    if (old) this.host.refreshPrompt(old);
     return this.view(bot);
   }
 
@@ -93,7 +97,10 @@ export class BotService {
     if (bot.sessionId && this.host.session(bot.sessionId)?.running) throw new BotError('这个助手正在运行，请等它结束。');
     this.bots = this.bots.filter((item) => item !== bot);
     this.save();
-    if (bot.sessionId) this.host.retargetSchedules(bot.sessionId, null);
+    if (bot.sessionId) {
+      this.host.retargetSchedules(bot.sessionId, null);
+      this.host.refreshPrompt(bot.sessionId);
+    }
     this.memories.delete(id);
     if (this.dataDir) rmSync(join(this.dataDir, 'bots', id), { recursive: true, force: true });
   }
@@ -103,6 +110,7 @@ export class BotService {
     if (typeof entry !== 'string' || !this.memoryOf(bot).getState().memoryEntries.includes(entry)) throw new BotError('找不到这条记忆，可能已被改动。');
     const result = this.memoryOf(bot).mutate({ action: 'remove', target: 'MEMORY.md', oldText: entry });
     if (!result.ok) throw new BotError(result.error ?? '删除失败。');
+    if (bot.sessionId) this.host.refreshPrompt(bot.sessionId);
     return this.view(bot);
   }
 

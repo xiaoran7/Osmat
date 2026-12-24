@@ -88,6 +88,29 @@ describe('standing assistants', () => {
     expect(request).toContain('周报每周五交');
   }, 30_000);
 
+  it('takes forgotten and moved memory out of later prompts of a conversation', async () => {
+    const bot = await create();
+    const remember = (content: string) => { toolCalls = [{ name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content } }]; };
+    remember('旧事一');
+    await chat(bot.sessionId, '记一下');
+    const { data: { bot: second } } = await send(`/v1/bots/${bot.id}/session`, 'POST', {});
+    const system = () => JSON.stringify((requests.at(-1) as unknown as { systemPrompt?: unknown; system?: unknown }).systemPrompt ?? (requests.at(-1) as unknown as { system?: unknown }).system);
+    await chat(second.sessionId, '你好');
+    expect(system()).toContain('旧事一');
+    await send(`/v1/bots/${bot.id}/forget`, 'POST', { entry: '旧事一' });
+    await chat(second.sessionId, '还记得吗');
+    expect(system()).not.toContain('旧事一');
+    remember('旧事二');
+    await chat(second.sessionId, '记一下');
+    const { data: { bot: third } } = await send(`/v1/bots/${bot.id}/session`, 'POST', {});
+    await chat(third.sessionId, '你好');
+    expect(system()).toContain('旧事二');
+    await send(`/v1/bots/${bot.id}`, 'DELETE');
+    await chat(third.sessionId, '你好');
+    expect(system()).not.toContain('旧事二');
+    expect(system()).not.toContain('先给结论');
+  }, 30_000);
+
   it('edits, forgets and deletes; deleting switches its schedules off and keeps the conversation', async () => {
     const bot = await create();
     expect((await send('/v1/bots', 'POST', { name: 'x', persona: '' })).status).toBe(400);
