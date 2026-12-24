@@ -157,6 +157,10 @@ const wakeSpy = vi.hoisted(() => ({
   trigger: null as ((args: { staleThresholdMs: number }) => void) | null,
 }));
 
+const streamSpy = vi.hoisted(() => ({
+  onRawFrames: null as ((frames: ReadonlyArray<{ id?: string; event?: string; data: string }>) => void) | null,
+}));
+
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
@@ -195,7 +199,20 @@ vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/agenthubRemoteClient')>();
   return {
     ...actual,
-    subscribeRemoteStream: () => () => {},
+    subscribeRemoteStream: (
+      _afterCursor?: number,
+      _onEvent?: unknown,
+      _onState?: unknown,
+      _onResync?: unknown,
+      _onBindings?: unknown,
+      _onReady?: unknown,
+      onRawFrames?: (frames: ReadonlyArray<{ id?: string; event?: string; data: string }>) => void,
+    ) => {
+      streamSpy.onRawFrames = onRawFrames ?? null;
+      return () => {
+        if (streamSpy.onRawFrames === onRawFrames) streamSpy.onRawFrames = null;
+      };
+    },
     reviveRemoteStreams: vi.fn(() => true),
   };
 });
@@ -266,6 +283,7 @@ describe('Web HTTP 429 Retry-After cooldown gating', () => {
     preloaderSpy.clear.mockReset();
     preloaderSpy.update.mockReset();
     wakeSpy.trigger = null;
+    streamSpy.onRawFrames = null;
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -484,5 +502,184 @@ describe('Web HTTP 429 Retry-After cooldown gating', () => {
       retryAfterMs: 60_000,
     });
     expect(formatGatewayFeedbackMessage(parsed!)).toBe('AgentHub 网关请求过于频繁，约 60 秒后自动重试 (HTTP 429 · rate_limited)');
+  });
+
+  it('gates 3.5s active-session history polling, pending-hist retries, and SSE detail reconcile during 60s 429 cooldown while allowing explicit user refresh and pure local-direct snapshots', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let rateLimited = false;
+    let cloudHistoryFetches = 0;
+    let localSnapshotFetches = 0;
+    let localFallbackFetches = 0;
+    let localSnapshotAvailable = true;
+
+    const cloudRunningSession = {
+      runner_id: 'cloud-1',
+      hub_session_id: 'cloud-running',
+      provider_session_id: 'codex-cloud-1',
+      agent: 'codex',
+      online: true,
+      execution_state: 'running',
+      control_connected: false,
+    };
+    const localRunningSession = {
+      runner_id: 'local-pc',
+      hub_session_id: 'local-running',
+      provider_session_id: 'codex-local-1',
+      agent: 'codex',
+      online: true,
+      execution_state: 'running',
+      control_connected: false,
+    };
+    const sampleHistoryEvent = {
+      cursor: 10,
+      runner_id: 'cloud-1',
+      hub_session_id: 'cloud-running',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'history/snapshot',
+          raw: {
+            params: {
+              items: [{ id: 'm1', type: 'userMessage', text: 'hello' }],
+            },
+          },
+        },
+      },
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://osmat.example.test');
+      if (url.pathname === '/v3/remote/sessions') {
+        if (rateLimited) {
+          return Response.json({
+            ok: true,
+            local_direct: true,
+            gateway_unavailable: true,
+            gateway_status: 429,
+            gateway_error: 'rate_limited',
+            gateway_message: 'Slow down',
+            gateway_auth_error: false,
+            gateway_retry_after_ms: 60_000,
+            runners: [
+              { runner_id: 'local-pc', local_direct: true, online: true },
+              { runner_id: 'cloud-1', online: true },
+            ],
+            sessions: [localRunningSession, cloudRunningSession],
+          });
+        }
+        return Response.json({
+          ok: true,
+          cursor: 10,
+          runners: [
+            { runner_id: 'local-pc', local_direct: true, online: true },
+            { runner_id: 'cloud-1', online: true },
+          ],
+          sessions: [localRunningSession, cloudRunningSession],
+        });
+      }
+      if (url.pathname === '/v3/remote/sessions/cloud-1/cloud-running') {
+        cloudHistoryFetches += 1;
+        if (rateLimited) {
+          return Response.json(
+            { ok: false, error: 'rate_limited', message: 'Slow down' },
+            { status: 429, headers: { 'Retry-After': '60' } },
+          );
+        }
+        return Response.json({
+          ok: true,
+          cursor: 10,
+          binding: { hub_session_id: 'cloud-running', provider_session_id: 'codex-cloud-1', execution_state: 'running' },
+          // Pending command without receipt schedules `pending-hist` retry (900ms)
+          commands: [{ command: { client_cmd_id: 'cmd-pending-1', command: { action: 'send_prompt', text: 'hi' } }, receipt: null }],
+        });
+      }
+      if (url.pathname === '/v3/remote/events' && url.searchParams.get('runner') === 'cloud-1') {
+        cloudHistoryFetches += 1;
+        return Response.json({ ok: true, cursor: 10, events: [sampleHistoryEvent], truncated: false, has_more: false });
+      }
+      if (url.pathname === '/v3/remote/events' && url.searchParams.get('runner') === 'local-pc') {
+        if (url.searchParams.get('osmat_snapshot') === '1') {
+          localSnapshotFetches += 1;
+          if (!localSnapshotAvailable) {
+            return Response.json({ ok: false, error: 'local_snapshot_unavailable' }, { status: 404 });
+          }
+          return Response.json({
+            ok: true,
+            local_direct: true,
+            cursor: 0,
+            events: [{ ...sampleHistoryEvent, runner_id: 'local-pc', hub_session_id: 'local-running', cursor: 0 }],
+            truncated: false,
+            has_more: false,
+          });
+        }
+        localFallbackFetches += 1;
+        return Response.json({ ok: true, cursor: 0, events: [], truncated: false, has_more: false });
+      }
+      if (url.pathname === '/v3/remote/sessions/local-pc/local-running') {
+        localFallbackFetches += 1;
+        return Response.json({ ok: true, cursor: 0, commands: [] });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub-running.example.test',
+      hasAgentHubAuth: true,
+      agentHubAuthFingerprint: 'fp-run',
+      initialTarget: { runnerId: 'cloud-1', hubSessionId: 'cloud-running' },
+      onToast: () => {},
+    }));
+
+    // Initial mount loads snapshot + cloud-running history (which schedules a 900ms `pending-hist` retry)
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloudHistoryFetches).toBeGreaterThan(0);
+
+    // Gateway enters 60s 429 cooldown while cloud-running remains online & running
+    rateLimited = true;
+    await mounted.get().refreshSnapshot({ silent: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const fetchesAtCooldownStart = cloudHistoryFetches;
+
+    // 1) Scheduled 900ms `pending-hist` retry fires during cooldown -> 0 extra cloud history fetches
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cloudHistoryFetches).toBe(fetchesAtCooldownStart);
+
+    // 2) SSE `needsDetailReconcile` (120ms timer) fires during cooldown -> 0 extra cloud history fetches
+    streamSpy.onRawFrames?.([]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(cloudHistoryFetches).toBe(fetchesAtCooldownStart);
+
+    // 3) Full 58s window covers ~16 ticks of the 3.5s `needsCatchUp` active-history interval -> 0 extra cloud fetches
+    await vi.advanceTimersByTimeAsync(57_500);
+    expect(cloudHistoryFetches).toBe(fetchesAtCooldownStart);
+
+    // 4) Explicit user refresh (`forceFull = true`) is still allowed during cooldown
+    await mounted.get().refreshActiveHistory(true);
+    expect(cloudHistoryFetches).toBeGreaterThan(fetchesAtCooldownStart);
+
+    // 5) Switching to a pure local-direct running session during cooldown still uses `osmat_snapshot=1` only
+    //    and never falls through to cloud detail/events even if the local snapshot returns 404
+    localSnapshotFetches = 0;
+    localFallbackFetches = 0;
+    mounted.get().selectRemoteSession('local-pc', 'local-running');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localSnapshotFetches).toBeGreaterThan(0);
+    const snapshotsAfterSelect = localSnapshotFetches;
+    localSnapshotAvailable = false;
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(localSnapshotFetches).toBeGreaterThan(snapshotsAfterSelect);
+    expect(localFallbackFetches).toBe(0);
+
+    // 6) Switch back to cloud-running, let 60s cooldown expire, and verify automatic history poll recovery
+    rateLimited = false;
+    mounted.get().selectRemoteSession('cloud-1', 'cloud-running');
+    await vi.advanceTimersByTimeAsync(0);
+    const fetchesBeforeRecovery = cloudHistoryFetches;
+    await vi.advanceTimersByTimeAsync(64_000);
+    expect(cloudHistoryFetches).toBeGreaterThan(fetchesBeforeRecovery);
+
+    mounted.unmount();
   });
 });

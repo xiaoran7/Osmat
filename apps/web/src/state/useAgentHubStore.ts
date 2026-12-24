@@ -5,7 +5,7 @@ import { syncControlPhaseForSession } from '../lib/codexControlView';
 import { nativeSessionId } from '../lib/conversationList';
 import type { OsmatProductStore } from '../types/product';
 import {
-  fetchRemoteRunnerHello, requestRemoteV3Json, foldRemoteEvents, parseDirectSseBatch,
+  fetchRemoteRunnerHello, requestRemoteV3Json, parseDirectSseBatch,
   mergeTranscriptEvents, reviveRemoteStreams, subscribeRemoteStream,
   type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
@@ -29,13 +29,13 @@ import {
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import {
-  cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
+  clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
   type TaggedRemoteFrame,
 } from './agentHubPreload';
 import {
-  applyHistoryRetryDecision, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
-  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, shouldPreferLocalBackgroundPoll,
+  applyHistoryRetryDecision, canReadPureLocalHistory, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
+  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, shouldPreferLocalBackgroundPoll,
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
@@ -49,7 +49,6 @@ import { androidWorkBridge, isAppInBackground } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
 import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
-import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import {
   useAgentHubActions, type ActiveRemoteTarget, type LaunchWorkspaceOptions, type SendRemotePromptOptions,
@@ -360,6 +359,9 @@ export function useAgentHubStore(params: {
   const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean; preferLocal?: boolean; reconcileGap?: boolean }) => {
     const target = activeTargetRef.current;
     if (!target) return;
+    const coolingDown = Boolean(opts?.background && !forceFull && rateLimitRef.current.isCoolingDown(endpointKey));
+    const localOnly = coolingDown && canReadPureLocalHistory(target, runnersRef.current, sessionsRef.current);
+    if (coolingDown && !localOnly) return;
     if (opts?.background && historyRequest.current) {
       pendingRefresh.current = { background: true, preferLocal: opts.preferLocal || pendingRefresh.current?.preferLocal, reconcileGap: opts.reconcileGap || pendingRefresh.current?.reconcileGap };
       return;
@@ -408,7 +410,10 @@ export function useAgentHubStore(params: {
         setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor, { preserveHttpCursor: true });
         setHistoryState('ready');
         outcome = 'ready';
-      }, opts?.preferLocal, false, opts?.reconcileGap);
+      }, opts?.preferLocal, false, opts?.reconcileGap, {
+        localOnly,
+        onRateLimited: (retryAfterMs) => rateLimitRef.current.record(endpointKey, retryAfterMs),
+      });
       if (request.signal.aborted || activeTargetRef.current !== target) return;
       const applyRetry = (decision: HistoryRetryDecision) => {
         const res = applyHistoryRetryDecision(decision, pendingHistoryRetryRef, timersRef.current, targetKey, () => {
@@ -418,7 +423,9 @@ export function useAgentHubStore(params: {
         if (res.failureReason) failureReason = res.failureReason;
       };
       if (!result) {
-        applyRetry(resolveFailedHistoryRetry(pendingHistoryRetryRef.current, targetKey, partialPageDisplayed));
+        if (!localOnly && !rateLimitRef.current.isCoolingDown(endpointKey)) {
+          applyRetry(resolveFailedHistoryRetry(pendingHistoryRetryRef.current, targetKey, partialPageDisplayed));
+        }
         return;
       }
       const { detail, commands: nextCommands, cursorMeta } = result;
@@ -442,9 +449,11 @@ export function useAgentHubStore(params: {
       if (result.reconcile && streamStateRef.current === 'connected') {
         pendingRefresh.current ??= { background: true };
       }
-      applyRetry(resolveLoadedHistoryRetry(
-        pendingHistoryRetryRef.current, targetKey, detail, nextCommands, current, merged,
-      ));
+      if (!localOnly && !rateLimitRef.current.isCoolingDown(endpointKey)) {
+        applyRetry(resolveLoadedHistoryRetry(
+          pendingHistoryRetryRef.current, targetKey, detail, nextCommands, current, merged,
+        ));
+      }
     } finally {
       if (historyRequest.current === request) {
         historyRequest.current = null;
@@ -455,7 +464,7 @@ export function useAgentHubStore(params: {
         }
       }
     }
-  }, [applyBindings, historySource, preloader, refreshSnapshot]);
+  }, [applyBindings, endpointKey, historySource, preloader, refreshSnapshot]);
 
   const prevEndpointKeyRef = useRef(initial.changed ? null : endpointKey);
   useEffect(() => {
@@ -688,26 +697,14 @@ export function useAgentHubStore(params: {
     return () => window.clearInterval(id);
   }, [activeRunner?.localDirect, activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
 
-  const activeContext = useMemo(() => {
-    if (!activeSession) return null;
-    const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
-    const events = activeTarget && historyVisible ? activeEvents.map(toCoreRemoteEvent) : [];
-    return latestContextUsage(events, candidate ? {
-      provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
-      title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
-    } : null);
-  }, [activeEvents, activeRunner, activeSession, activeTarget, historyVisible]);
-  const activeFolded = useMemo(() => {
-    if (!activeTarget || !historyVisible) return { items: [], pendingApprovals: [], pendingQuestions: [], planSteps: [], nativeCommands: undefined, retry: undefined, interruptedTurns: undefined };
-    const cached = peekRemoteSession(activeTarget);
-    const turn = activeSession?.currentTurnId ?? null;
-    if (cached?.prepared?.turn === turn && cached.events === activeEvents && cached.commands === activeCommands) {
-      return cached.prepared.transcript;
-    }
-    const folded = foldRemoteEvents(activeEvents, activeTarget.hubSessionId, activeCommands, turn, cached?.retries);
-    cachePreparedTranscript(activeTarget.runnerId, activeTarget.hubSessionId, activeEvents, activeCommands, turn, folded);
-    return folded;
-  }, [activeCommands, activeEvents, activeSession?.currentTurnId, activeTarget, historyVisible]);
+  const activeContext = useMemo(
+    () => resolveActiveContextUsage(activeSession, activeRunner, activeTarget, historyVisible, activeEvents),
+    [activeEvents, activeRunner, activeSession, activeTarget, historyVisible],
+  );
+  const activeFolded = useMemo(
+    () => resolveActiveFoldedTranscript(activeTarget, historyVisible, activeSession, activeEvents, activeCommands),
+    [activeCommands, activeEvents, activeSession?.currentTurnId, activeTarget, historyVisible],
+  );
   useEffect(() => {
     if (!activeTarget || activeTarget !== historyOwner) return;
     setOptimisticPrompts(prev => pruneReconciledOptimisticPrompts(prev, activeFolded.items, activeTarget.runnerId, activeTarget.hubSessionId, activeCommands, activeFolded.interruptedTurns));
