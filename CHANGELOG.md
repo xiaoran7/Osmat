@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 - 修复并发切换技能开关回弹与过期列表覆盖问题：抽离 `apps/web/src/state/productSkillMutations.ts`（`createProductSkillMutations`）并将 `useProductStoreAux.ts` 的 `toggleSkill`、`createSkill`、`patchSkill`、`deleteSkill` 接入单一 FIFO 串行队列（队内捕获异常不阻塞后续变更）；`toggleSkill` 立即应用乐观 `enabled` 状态并维护按技能 ID 的待确认覆盖层，在每次确认快照写入前叠加剩余待确认覆盖，失败时回滚并弹出错误提示；同时用共享单调 `skillsSyncSeqRef` 统一守卫工作区 `fetchProductSkills` 与 `fallbackSkills` 写入，切换工作区或刷新时丢弃过期响应并清理旧作用域待确认覆盖。
-
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
