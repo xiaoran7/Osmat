@@ -690,13 +690,14 @@ export function subscribeRemoteStream(
   const gatewayBase = fullStreamUrl.endsWith(streamSuffix)
     ? fullStreamUrl.slice(0, -streamSuffix.length)
     : '';
+  const guardedFetch = createGuardedStreamFetch();
   const unsub = followContentStream({
     gatewayBase,
     streamPath: streamSuffix,
     event: '*',
     initialAfter: afterCursor > 0 ? afterCursor : undefined,
     headers: (): Record<string, string> => resolveLoopbackStreamAuthHeaders(fullStreamUrl),
-    fetchImpl: createGuardedStreamFetch(),
+    fetchImpl: guardedFetch,
     onConnected(connected) {
       onStatus?.(connected ? 'connected' : 'disconnected');
     },
@@ -747,6 +748,7 @@ export function subscribeRemoteStream(
   });
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const onTokenReady = () => {
+      guardedFetch.resetAuthBlock();
       reviveRemoteStreams(0);
     };
     window.addEventListener('osmat:hub-token-ready', onTokenReady);

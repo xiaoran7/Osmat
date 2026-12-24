@@ -155,7 +155,7 @@ internal object PhoneWireSseProcessors {
     internal fun processResponsesEvent(st: SseParseState, evType: String, payload: JsonObject) {
         when (evType) {
             "response.created", "response.in_progress" -> st.sawResponsesStart = true
-            "response.output_text.delta" -> payload["delta"].strOrNull()?.let(st::emitText)
+            "response.output_text.delta", "response.refusal.delta" -> payload["delta"].strOrNull()?.let(st::emitText)
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
                 payload["delta"].strOrNull()?.let { st.emitThinking(it, trackReasoning = true) }
             "response.output_item.added" -> {
@@ -216,13 +216,20 @@ internal object PhoneWireSseProcessors {
                             val p = pEl.objOrNull() ?: return@forEach
                             val pt = p["type"].strOrNull()
                             if (pt == "output_text" || pt == "text") p["text"].strOrNull()?.let(st::emitText)
+                            else if (pt == "refusal") (p["refusal"].strOrNull() ?: p["text"].strOrNull())?.let(st::emitText)
                         }
                     }
                 }
                 st.pendingResponses.clear()
                 recordResponsesUsage(st, resp)
                 val status = resp["status"].strOrNull() ?: if (evType == "response.incomplete") "incomplete" else "completed"
-                st.explicitStopReason = if (status == "incomplete") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                val incompleteReason = resp["incomplete_details"].objOrNull()?.get("reason").strOrNull()
+                if (status == "incomplete" && incompleteReason == "content_filter") {
+                    if (st.streamError == null) st.streamError = "OpenAI Responses stream blocked by content_filter"
+                    st.explicitStopReason = "error"
+                } else {
+                    st.explicitStopReason = if (status == "incomplete") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                }
             }
             "response.cancelled" -> {
                 st.sawResponsesTerminal = true

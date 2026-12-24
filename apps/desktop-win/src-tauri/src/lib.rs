@@ -11,14 +11,16 @@ pub mod runner_runtime;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
+pub mod window_lifecycle;
 pub mod window_state;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
 use host_runtime::{
     cached_verify_floor_job, ensure_local_hub_online, load_or_create_instance_token,
-    osmat_local_data_dir, send_single_instance_command, spawn_coalesced_instance_listener,
-    stop_managed_hub_child, LocalHubBootStatus, SINGLE_INSTANCE_PORT,
+    osmat_local_data_dir, send_single_instance_command, send_single_instance_command_with_ack,
+    spawn_coalesced_instance_listener, stop_managed_hub_child, LocalHubBootStatus,
+    SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -39,42 +41,31 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
-    clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
-    init_theme_preference, initial_window_bg_rgba, install_window_shell_hooks_raw,
-    is_dark_theme_enabled, set_and_persist_theme_preference, set_caption_hit_rects,
-    set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
+    get_zoom_factor, init_theme_preference, initial_window_bg_rgba,
+    install_window_shell_hooks_raw, is_dark_theme_enabled, set_and_persist_theme_preference,
+    set_caption_hit_rects, set_window_dark_theme_raw, set_zoom_factor, CssRect,
 };
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
     reset_emitted_maximized_state, resolve_toggled_maximized_state,
 };
-
-const FALLBACK_UNCLOAK_TIMEOUT_MS: u64 = 1200;
+use window_lifecycle::{
+    merge_pending_activate_focus, reset_pending_activate_focus, take_pending_activate_focus,
+    write_recovery_crash_log, FALLBACK_UNCLOAK_TIMEOUT_MS,
+};
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY_ENABLED: AtomicBool = AtomicBool::new(true);
 static UNCLOAKED_READY: AtomicBool = AtomicBool::new(false);
-static PENDING_ACTIVATE_FOCUS: AtomicBool = AtomicBool::new(false);
 static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
 static FIRST_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECOVERY_RETRIES_USED: AtomicU32 = AtomicU32::new(0);
-
-fn reset_pending_activate_focus(activate_focus: bool) {
-    PENDING_ACTIVATE_FOCUS.store(activate_focus, Ordering::SeqCst);
-}
-
-fn merge_pending_activate_focus(activate_focus: bool) {
-    PENDING_ACTIVATE_FOCUS.fetch_or(activate_focus, Ordering::SeqCst);
-}
-
-fn take_pending_activate_focus() -> bool {
-    PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
-}
 
 fn window_create_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -137,18 +128,6 @@ fn parse_launch_options() -> HostLaunchOptions {
         i += 1;
     }
     opts
-}
-
-fn write_recovery_crash_log(reason: &str) {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let log_dir = env::temp_dir().join("osmat-desktop");
-    let _ = fs::create_dir_all(&log_dir);
-    let log_path = log_dir.join("crash.log");
-    let entry = format!("[{ts}] RecoveryBudget exhausted (max=1): {reason}\n");
-    let _ = fs::write(log_path, entry);
 }
 
 fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
@@ -296,7 +275,17 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     Ok(cloak_verified)
 }
 
+pub(crate) fn spawn_release_main_webview(app: AppHandle) {
+    thread::spawn(move || {
+        let _ = release_main_webview(&app);
+    });
+}
+
 pub fn release_main_webview(app: &AppHandle) -> bool {
+    if window_lifecycle::is_ui_thread() {
+        spawn_release_main_webview(app.clone());
+        return true;
+    }
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
     WINDOW_GEN.fetch_add(1, Ordering::SeqCst);
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
@@ -307,7 +296,17 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         window_state::capture_and_persist_window_placement(&win);
         window_state::set_pending_restore_maximized(false);
         let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
-        win.destroy().is_ok()
+        let destroy_token = window_lifecycle::begin_main_window_destroy();
+        if win.destroy().is_ok() {
+            let _ = window_lifecycle::wait_for_main_window_destroyed(
+                destroy_token,
+                window_lifecycle::WINDOW_DESTROY_TIMEOUT,
+            );
+            true
+        } else {
+            window_lifecycle::cancel_main_window_destroy(destroy_token);
+            false
+        }
     } else {
         window_state::set_pending_restore_maximized(false);
         true
@@ -365,9 +364,7 @@ fn osmat_set_window_theme(app: AppHandle, dark: bool) -> bool {
 
 #[tauri::command]
 fn osmat_release_webview(app: AppHandle) -> bool {
-    thread::spawn(move || {
-        let _ = release_main_webview(&app);
-    });
+    spawn_release_main_webview(app);
     true
 }
 
@@ -409,9 +406,7 @@ fn osmat_window_start_dragging(app: AppHandle) -> bool {
 #[tauri::command]
 fn osmat_window_close(app: AppHandle) -> bool {
     if CLOSE_TO_TRAY_ENABLED.load(Ordering::SeqCst) {
-        thread::spawn(move || {
-            let _ = release_main_webview(&app);
-        });
+        spawn_release_main_webview(app);
     } else {
         request_app_quit(&app);
     }
@@ -571,6 +566,7 @@ fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
 }
 
 pub fn run_desktop_host() {
+    window_lifecycle::register_ui_thread();
     let _ = init_per_monitor_dpi_v2();
     let _ = init_theme_preference();
     let opts = parse_launch_options();
@@ -590,9 +586,15 @@ pub fn run_desktop_host() {
                 Some((listener, token))
             }
             Err(_) => {
-                let probe_cmd = if opts.headless_tray { "PING" } else { "SHOW" };
-                if send_single_instance_command(probe_cmd) {
-                    return;
+                if opts.headless_tray {
+                    if send_single_instance_command("PING") {
+                        return;
+                    }
+                } else if let Some(ack) = send_single_instance_command_with_ack("PING") {
+                    let _ = allow_host_set_foreground(ack.host_pid);
+                    if send_single_instance_command("SHOW") {
+                        return;
+                    }
                 }
                 None
             }
@@ -614,6 +616,7 @@ pub fn run_desktop_host() {
                     WindowEvent::Destroyed => {
                         reset_emitted_maximized_state();
                         window.state::<dictation::Dictation>().cancel();
+                        let _ = window_lifecycle::notify_main_window_destroyed();
                     }
                     _ => {
                         handle_main_window_metric_event(window, event);
@@ -626,10 +629,7 @@ pub fn run_desktop_host() {
                 }
                 api.prevent_close();
                 if CLOSE_TO_TRAY_ENABLED.load(Ordering::SeqCst) {
-                    let h = window.app_handle().clone();
-                    thread::spawn(move || {
-                        let _ = release_main_webview(&h);
-                    });
+                    spawn_release_main_webview(window.app_handle().clone());
                 } else {
                     request_app_quit(window.app_handle());
                 }
@@ -760,27 +760,6 @@ pub fn run_desktop_host() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pending_activate_focus_consumes_once_and_merges_with_logical_or() {
-        reset_pending_activate_focus(true);
-        assert!(take_pending_activate_focus());
-        assert!(!take_pending_activate_focus());
-
-        // Background open followed by foreground wake while still cloaked preserves focus.
-        reset_pending_activate_focus(false);
-        merge_pending_activate_focus(true);
-        merge_pending_activate_focus(false);
-        assert!(take_pending_activate_focus());
-        assert!(!take_pending_activate_focus());
-
-        // Self-test unfocused open stays unfocused.
-        reset_pending_activate_focus(false);
-        assert!(!take_pending_activate_focus());
-
-        assert_eq!(FALLBACK_UNCLOAK_TIMEOUT_MS, 1200);
-        assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500);
-    }
 
     #[test]
     fn initial_bg_color_matches_win32_shell_theme_palette() {

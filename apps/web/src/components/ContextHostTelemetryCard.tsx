@@ -90,6 +90,51 @@ function shortCpuLabel(model: string, cores: number, isEn: boolean): string {
   return clean.length > 26 ? `${clean.slice(0, 26).trim()}… · ${coreText}` : `${clean} · ${coreText}`;
 }
 
+export type LocalRunnerReadiness = 'ready' | 'bound_unknown' | 'local_only' | 'standby';
+
+export function resolveLocalRunnerReadiness(
+  runner: { running?: boolean; boundGateway?: string | null; remoteConnected?: boolean | null } | null | undefined,
+): LocalRunnerReadiness {
+  if (!runner?.running) return 'standby';
+  if (!runner.boundGateway?.trim() || runner.remoteConnected === false) return 'local_only';
+  if (runner.remoteConnected === true) return 'ready';
+  return 'bound_unknown';
+}
+
+export function resolveLocalRunnerReadinessDisplay(
+  readiness: LocalRunnerReadiness | null,
+  isEn: boolean,
+): { dotClass: '' | 'online' | 'warn'; label: string } {
+  if (readiness === 'ready') {
+    return {
+      dotClass: 'online',
+      label: isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连',
+    };
+  }
+  if (readiness === 'bound_unknown') {
+    return {
+      dotClass: 'warn',
+      label: isEn ? 'osmat-runner bound · remote status unknown' : 'osmat-runner 已绑定 · 远端状态未知',
+    };
+  }
+  if (readiness === 'local_only') {
+    return {
+      dotClass: 'warn',
+      label: isEn ? 'osmat-runner local · gateway offline' : 'osmat-runner 本地运行 · 未连网关',
+    };
+  }
+  if (readiness === 'standby') {
+    return {
+      dotClass: '',
+      label: isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理',
+    };
+  }
+  return {
+    dotClass: '',
+    label: isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)',
+  };
+}
+
 export function buildHostTelemetryTargets(params: {
   canQueryLocalHost: boolean;
   isEn: boolean;
@@ -225,16 +270,29 @@ export function ContextHostTelemetryCard({
   const abortRef = useRef<AbortController | null>(null);
   const prevTargetKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
-  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
-  const [receivedAtMs, setReceivedAtMs] = useState<number | null>(null);
+  const [snapshotEntry, setSnapshotEntry] = useState<{
+    deviceKey: string;
+    snapshot: DeviceSystemSnapshot;
+    receivedAtMs: number;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
-  const [localRunnerOnline, setLocalRunnerOnline] = useState<boolean | null>(null);
+  const [localRunnerReadiness, setLocalRunnerReadiness] = useState<LocalRunnerReadiness | null>(null);
   const [isStale, setIsStale] = useState(false);
+  const activeEntry = snapshotEntry && snapshotEntry.deviceKey === targetDeviceKey ? snapshotEntry : null;
+  const activeSnapshot = activeEntry?.snapshot ?? null;
+  const activeReceivedAtMs = activeEntry?.receivedAtMs ?? null;
 
-  const applySnapshot = useCallback((next: DeviceSystemSnapshot | null, atMs: number | null = null) => {
-    setSnapshot(next);
-    setReceivedAtMs(next ? atMs : null);
-  }, []);
+  const applySnapshot = useCallback(
+    (next: DeviceSystemSnapshot | null, atMs: number | null = null, deviceKey = '') => {
+      if (!next || !deviceKey) {
+        setSnapshotEntry(null);
+        return;
+      }
+      const receivedAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : Date.now();
+      setSnapshotEntry({ deviceKey, snapshot: next, receivedAtMs });
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
@@ -253,7 +311,7 @@ export function ContextHostTelemetryCard({
         if (isTauriDesktopHost()) {
           const native = await getDesktopOsmatRunnerStatus();
           if (alive && native) {
-            setLocalRunnerOnline(native.running);
+            setLocalRunnerReadiness(resolveLocalRunnerReadiness(native));
             if (native.deviceId?.trim()) setLocalRunnerId(native.deviceId.trim());
             return;
           }
@@ -263,10 +321,15 @@ export function ContextHostTelemetryCard({
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
         const res = await fetch(url, withAndroidLoopbackAuth(url, { signal }));
         const data = (await res.json().catch(() => null)) as {
-          runner?: { running?: boolean; deviceId?: string | null };
+          runner?: {
+            running?: boolean;
+            deviceId?: string | null;
+            boundGateway?: string | null;
+            remoteConnected?: boolean | null;
+          };
         } | null;
         if (alive && !controller.signal.aborted && res.ok && data?.runner) {
-          setLocalRunnerOnline(Boolean(data.runner.running));
+          setLocalRunnerReadiness(resolveLocalRunnerReadiness(data.runner));
           if (data.runner.deviceId?.trim()) setLocalRunnerId(data.runner.deviceId.trim());
         }
       } catch {
@@ -310,7 +373,6 @@ export function ContextHostTelemetryCard({
       if (!force && !targetIsLocalHost && !targetOnline) {
         seqRef.current += 1;
         setLoading(false);
-        applySnapshot(null);
         setErrorMsg(
           isEn
             ? 'Workstation is offline. Confirm Osmat is running on the computer, then retry.'
@@ -329,10 +391,9 @@ export function ContextHostTelemetryCard({
           const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
-            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now());
+            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now(), targetDeviceKey);
             if (res.snapshot.hostname?.trim()) setLocalHostname(res.snapshot.hostname.trim());
           } else {
-            applySnapshot(null);
             setErrorMsg(
               res.timedOut
                 ? (isEn ? 'Host telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
@@ -345,10 +406,9 @@ export function ContextHostTelemetryCard({
           const res = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
-            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now());
+            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now(), targetDeviceKey);
             return;
           }
-          applySnapshot(null);
           setErrorMsg(
             res.timedOut
               ? (isEn ? 'Workstation telemetry timed out after 10s. Check connection and retry.' : '读取工作站硬件状态超时（10s），请检查连接后重试。')
@@ -373,8 +433,8 @@ export function ContextHostTelemetryCard({
     let timer: number | undefined;
     const syncFreshness = () => {
       if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
-      if (!snapshot) { setIsStale(false); return false; }
-      const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(snapshot, Date.now(), receivedAtMs);
+      if (!activeSnapshot) { setIsStale(false); return false; }
+      const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(activeSnapshot, Date.now(), activeReceivedAtMs);
       if (alreadyStale) { setIsStale(true); return true; }
       setIsStale(false);
       if (ageMs !== null) {
@@ -398,7 +458,7 @@ export function ContextHostTelemetryCard({
       doc?.removeEventListener?.('visibilitychange', handleResume);
       win?.removeEventListener?.('online', handleResume);
     };
-  }, [loadSnapshot, receivedAtMs, snapshot, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId]);
+  }, [activeReceivedAtMs, activeSnapshot, loadSnapshot, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId]);
 
   useEffect(() => {
     void loadSnapshot(false);
@@ -423,7 +483,7 @@ export function ContextHostTelemetryCard({
     remoteDesktop.openRemoteDesktop({
       ...effectiveTarget,
       deviceName:
-        effectiveTarget.isLocalHost && snapshot?.hostname ? snapshot.hostname : effectiveTarget.deviceName,
+        effectiveTarget.isLocalHost && activeSnapshot?.hostname ? activeSnapshot.hostname : effectiveTarget.deviceName,
     });
   };
 
@@ -433,27 +493,32 @@ export function ContextHostTelemetryCard({
     remoteDesktop.openDeviceDetail({
       ...effectiveTarget,
       deviceName:
-        effectiveTarget.isLocalHost && snapshot?.hostname ? snapshot.hostname : effectiveTarget.deviceName,
+        effectiveTarget.isLocalHost && activeSnapshot?.hostname ? activeSnapshot.hostname : effectiveTarget.deviceName,
     });
   };
 
   const isViewingSelfLocalPc = Boolean(effectiveTarget?.isLocalHost && canQueryLocalHost);
   const displayName =
-    effectiveTarget?.isLocalHost && !effectiveTarget.runnerId && snapshot?.hostname
-      ? snapshot.hostname
+    effectiveTarget?.isLocalHost && !effectiveTarget.runnerId && activeSnapshot?.hostname
+      ? activeSnapshot.hostname
       : (effectiveTarget?.deviceName ?? (isEn ? 'Workstation' : '电脑工作站'));
-  const powerLabel = formatCompactPower(snapshot, isEn);
-  const activityLabel = formatCompactActivity(snapshot, Boolean(effectiveTarget?.online), isEn);
-  const cpuPct = toNullablePct(snapshot?.cpu.usagePct);
-  const memPct = toNullablePct(snapshot?.memory.usedPct);
-  const diskPct = toNullablePct(snapshot?.disk.usedPct);
-  const sampledAtText = snapshot ? formatSampledAtLabel(snapshot.sampledAt) : '--';
+  const powerLabel = formatCompactPower(activeSnapshot, isEn);
+  const activityLabel = formatCompactActivity(activeSnapshot, Boolean(effectiveTarget?.online), isEn);
+  const cpuPct = toNullablePct(activeSnapshot?.cpu.usagePct);
+  const memPct = toNullablePct(activeSnapshot?.memory.usedPct);
+  const diskPct = toNullablePct(activeSnapshot?.disk.usedPct);
+  const sampledAtText = activeSnapshot ? formatSampledAtLabel(activeSnapshot.sampledAt) : '--';
+  const showStale = Boolean(activeSnapshot) && (isStale || Boolean(errorMsg) || (!targetIsLocalHost && !targetOnline));
   const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const canRetryProbe = targetIsLocalHost || Boolean(targetRunnerId);
   const sectionHeading =
     isViewingSelfLocalPc && targets.length <= 1
       ? (isEn ? 'This PC' : '本机电脑状态')
       : (isEn ? 'PC & Remote Control' : '电脑与远程操控');
+  const { dotClass: localRunnerDotClass, label: localRunnerLabel } = resolveLocalRunnerReadinessDisplay(
+    localRunnerReadiness,
+    isEn,
+  );
 
   return (
     <section
@@ -551,15 +616,32 @@ export function ContextHostTelemetryCard({
             </div>
           </div>
 
-          {snapshot ? (
+          {activeSnapshot ? (
             <>
               <div className="ctx-host-os-line">
-                <span>{snapshot.osName}{snapshot.osVersion ? ` · ${snapshot.osVersion}` : ''}</span>
-                <span className="mono">{snapshot.arch}</span>
+                <span>{activeSnapshot.osName}{activeSnapshot.osVersion ? ` · ${activeSnapshot.osVersion}` : ''}</span>
+                <span className="mono">{activeSnapshot.arch}</span>
               </div>
-              {snapshot.cpu.model || snapshot.cpu.logicalCores > 0 ? (
-                <div className="ctx-host-cpu-model" title={snapshot.cpu.model}>
-                  {shortCpuLabel(snapshot.cpu.model, snapshot.cpu.logicalCores, isEn)}
+              {activeSnapshot.cpu.model || activeSnapshot.cpu.logicalCores > 0 ? (
+                <div className="ctx-host-cpu-model" title={activeSnapshot.cpu.model}>
+                  {shortCpuLabel(activeSnapshot.cpu.model, activeSnapshot.cpu.logicalCores, isEn)}
+                </div>
+              ) : null}
+
+              {errorMsg ? (
+                <div className="ctx-host-error" role="alert" style={{ borderColor: 'var(--danger-border)' }}>
+                  <p className="ctx-section-caption ctx-host-error-msg">{errorMsg}</p>
+                  {canRetryProbe ? (
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-subtle ctx-host-retry-btn"
+                      disabled={loading}
+                      onClick={() => void loadSnapshot(true)}
+                    >
+                      <IconRefresh size={12} className={loading ? 'is-spinning' : undefined} />
+                      <span>{isEn ? 'Retry' : '重试'}</span>
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -578,8 +660,8 @@ export function ContextHostTelemetryCard({
                   <div className="ctx-host-meter-head">
                     <span className="ctx-host-meter-label"><IconMemory size={12} /><span>{isEn ? 'RAM' : '内存'}</span></span>
                     <span className="ctx-host-meter-val tabular">
-                      {snapshot.memory.totalBytes !== null
-                        ? `${formatStorageBytes(snapshot.memory.usedBytes)} / ${formatStorageBytes(snapshot.memory.totalBytes)}${memPct !== null ? ` (${memPct}%)` : ''}`
+                      {activeSnapshot.memory.totalBytes !== null
+                        ? `${formatStorageBytes(activeSnapshot.memory.usedBytes)} / ${formatStorageBytes(activeSnapshot.memory.totalBytes)}${memPct !== null ? ` (${memPct}%)` : ''}`
                         : unavailableText}
                     </span>
                   </div>
@@ -592,11 +674,11 @@ export function ContextHostTelemetryCard({
                   <div className="ctx-host-meter-head">
                     <span className="ctx-host-meter-label">
                       <IconHardDrive size={12} />
-                      <span>{isEn ? 'Disk' : '磁盘'}{snapshot.disk.mount ? ` ${snapshot.disk.mount}` : ''}</span>
+                      <span>{isEn ? 'Disk' : '磁盘'}{activeSnapshot.disk.mount ? ` ${activeSnapshot.disk.mount}` : ''}</span>
                     </span>
                     <span className="ctx-host-meter-val tabular">
-                      {snapshot.disk.totalBytes !== null
-                        ? `${isEn ? `${formatStorageBytes(snapshot.disk.freeBytes)} free` : `余 ${formatStorageBytes(snapshot.disk.freeBytes)}`}${diskPct !== null ? ` (${diskPct}%)` : ''}`
+                      {activeSnapshot.disk.totalBytes !== null
+                        ? `${isEn ? `${formatStorageBytes(activeSnapshot.disk.freeBytes)} free` : `余 ${formatStorageBytes(activeSnapshot.disk.freeBytes)}`}${diskPct !== null ? ` (${diskPct}%)` : ''}`
                         : unavailableText}
                     </span>
                   </div>
@@ -606,14 +688,14 @@ export function ContextHostTelemetryCard({
                 </div>
               </div>
 
-              {snapshot.sampledAt || snapshot.cached || isStale ? (
+              {activeSnapshot.sampledAt || activeSnapshot.cached || showStale ? (
                 <div className="ctx-host-freshness" role="status">
-                  <time className="tabular" dateTime={snapshot.sampledAt || undefined} title={snapshot.sampledAt || undefined}>
+                  <time className="tabular" dateTime={activeSnapshot.sampledAt || undefined} title={activeSnapshot.sampledAt || undefined}>
                     {isEn ? `Sampled ${sampledAtText}` : `采样 ${sampledAtText}`}
                   </time>
                   <span className="ctx-host-freshness-meta">
-                    {snapshot.cached ? <span className="ctx-host-fresh-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
-                    {isStale ? (
+                    {activeSnapshot.cached ? <span className="ctx-host-fresh-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
+                    {showStale ? (
                       <button
                         type="button"
                         className="ctx-host-fresh-pill is-stale"
@@ -703,22 +785,8 @@ export function ContextHostTelemetryCard({
               onClick={onOpenAgentHubRunner}
             >
               <span>
-                <span className={`remote-status-dot ${localRunnerOnline ? 'online' : ''}`} />
-                <span
-                  title={
-                    localRunnerOnline === true
-                      ? (isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连')
-                      : localRunnerOnline === false
-                        ? (isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理')
-                        : (isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)')
-                  }
-                >
-                  {localRunnerOnline === true
-                    ? (isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连')
-                    : localRunnerOnline === false
-                      ? (isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理')
-                      : (isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)')}
-                </span>
+                <span className={`remote-status-dot${localRunnerDotClass ? ` ${localRunnerDotClass}` : ''}`} />
+                <span title={localRunnerLabel}>{localRunnerLabel}</span>
               </span>
               <span className="ctx-host-runner-arrow">›</span>
             </button>

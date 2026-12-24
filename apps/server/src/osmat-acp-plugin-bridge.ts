@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { buildAcpBridgeRedactionSnippet } from './acp-memory-redaction.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -143,31 +144,54 @@ function bumpCancelGeneration(sid) {
   return next;
 }
 
+function sameOrigin(a, b) {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function readHubEndpoint() {
   const envUrl = (process.env.OSMAT_LOCAL_HUB_URL || '').trim().replace(/\\/+$/, '');
   const envToken = (process.env.OSMAT_LOCAL_HUB_TOKEN || '').trim();
+  if (envUrl && envToken) return { url: envUrl, token: envToken };
   const osmatDataDir = (process.env.OSMAT_DATA_DIR || '').trim();
   const osmatHome = (process.env.OSMAT_HOME || '').trim();
-  const candidates = [
-    osmatDataDir ? join(osmatDataDir, 'local-hub-runtime.json') : '',
-    osmatHome ? join(osmatHome, 'local-hub-runtime.json') : '',
-    DEFAULT_DATA_DIR ? join(DEFAULT_DATA_DIR, 'local-hub-runtime.json') : '',
-    join(homedir(), '.Osmat', 'local-hub-runtime.json'),
-  ].filter(Boolean);
+  const hasExplicitHome = Boolean(osmatDataDir || osmatHome);
+  const candidates = (hasExplicitHome
+    ? [
+        osmatDataDir ? join(osmatDataDir, 'local-hub-runtime.json') : '',
+        osmatHome ? join(osmatHome, 'local-hub-runtime.json') : '',
+      ]
+    : [
+        DEFAULT_DATA_DIR ? join(DEFAULT_DATA_DIR, 'local-hub-runtime.json') : '',
+        join(homedir(), '.Osmat', 'local-hub-runtime.json'),
+      ]
+  ).filter(Boolean);
   for (const file of candidates) {
     try {
       if (!existsSync(file)) continue;
       const parsed = JSON.parse(readFileSync(file, 'utf8'));
       const url = typeof parsed?.url === 'string' && parsed.url.trim() ? parsed.url.trim().replace(/\\/+$/, '') : '';
       const token = typeof parsed?.token === 'string' ? parsed.token.trim() : '';
-      if (url) return { url: envUrl || url, token: envToken || token };
+      if (!url) continue;
+      if (envUrl) {
+        if (sameOrigin(envUrl, url)) return { url: envUrl, token: envToken || token };
+        continue;
+      }
+      return { url, token: envToken || token };
     } catch { /* ignore */ }
   }
-  return { url: envUrl || 'http://127.0.0.1:4390', token: envToken };
+  if (envUrl) return { url: envUrl, token: envToken };
+  if (hasExplicitHome) return { url: '', token: '' };
+  return { url: 'http://127.0.0.1:4390', token: envToken };
 }
 
 async function hubFetch(path, init = {}, timeoutMs = 4000) {
   const { url, token } = readHubEndpoint();
+  if (!url) throw new Error('osmat_hub_offline');
   const headers = { Accept: 'application/json', ...(init.headers || {}) };
   if (token) headers['X-Osmat-Token'] = token;
   const ctrl = new AbortController();
@@ -185,63 +209,7 @@ const sendErr = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code,
 const stripPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid.slice(6) : String(sid || ''));
 const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid : 'osmat_' + String(sid || ''));
 
-const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
-const DEFAULT_MEMORY_VIEW = 'GET /v1/memory';
-
-function sanitizeShortLabel(raw, fallback, maxLen) {
-  if (typeof raw !== 'string') return fallback;
-  const clean = raw.replace(/[\\r\\n\\t]+/g, ' ').replace(/\\s+/g, ' ').trim();
-  return clean ? clean.slice(0, maxLen) : fallback;
-}
-
-function tryParseJsonRecord(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('{')) return null;
-  try {
-    const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function formatToolContentForAcp(toolName, rawText) {
-  const text = typeof rawText === 'string' ? rawText : '';
-  const parsed = tryParseJsonRecord(text);
-  if (parsed && parsed.redacted === true && typeof parsed.name === 'string' && typeof parsed.view === 'string') return text;
-  const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
-  const isMemTool = Boolean(cleanName && MEMORY_MANAGE_TOOL_RE.test(cleanName));
-  const isMemPayload = Boolean(
-    parsed && (
-      parsed.target === 'MEMORY.md' || parsed.target === 'USER.md' ||
-      typeof parsed.memoryMd === 'string' || typeof parsed.userMd === 'string' ||
-      Array.isArray(parsed.memories) || typeof parsed.memoryName === 'string' || typeof parsed.memoryBody === 'string'
-    ),
-  );
-  if (!isMemTool && !isMemPayload) return text;
-  const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
-  const name = sanitizeShortLabel(parsed?.target ?? parsed?.memoryName ?? parsed?.name ?? parsed?.title, defaultName, 80);
-  let summary = 'Private memory output redacted by default';
-  if (typeof parsed?.summary === 'string' && parsed.summary.trim()) {
-    summary = sanitizeShortLabel(parsed.summary, 'Private memory redacted', 120);
-  } else if (Array.isArray(parsed?.memories)) {
-    summary = 'Private memory (' + parsed.memories.length + ' items, body redacted)';
-  } else {
-    const action = typeof parsed?.action === 'string' ? parsed.action.trim() : '';
-    const count = typeof parsed?.count === 'number' && Number.isFinite(parsed.count)
-      ? parsed.count
-      : Array.isArray(parsed?.entries) ? parsed.entries.length : undefined;
-    const statusLabel = parsed?.ok === false ? 'failed' : 'ok';
-    if (action && count !== undefined) summary = 'Private memory ' + action + ' (' + statusLabel + ', ' + count + ' entries, body redacted)';
-    else if (action) summary = 'Private memory ' + action + ' (' + statusLabel + ', body redacted)';
-    else if (count !== undefined) summary = 'Private memory (' + count + ' entries, body redacted)';
-  }
-  const view = typeof parsed?.view === 'string' && parsed.view.trim()
-    ? sanitizeShortLabel(parsed.view, DEFAULT_MEMORY_VIEW, 160)
-    : DEFAULT_MEMORY_VIEW;
-  return JSON.stringify({ redacted: true, name, summary, view });
-}
+${buildAcpBridgeRedactionSnippet()}
 
 async function registerSessionWorkspace(cwd) {
   const r = await hubFetch('/v1/workspaces/register', {
@@ -552,6 +520,50 @@ async function handleRequest(req) {
   sendErr(id, -32601, 'Method not found: ' + method);
 }
 
+let shuttingDown = false;
+function abortAllActiveRuns(exitCode) {
+  stdinClosed = true;
+  if (shuttingDown && typeof exitCode !== 'number') return;
+  shuttingDown = true;
+  const tasks = [];
+  for (const [sid, rec] of activeRuns.entries()) {
+    bumpCancelGeneration(sid);
+    rec.cancelled = true;
+    if (rec.runId) {
+      if (rec.headerAbortTimer) {
+        clearTimeout(rec.headerAbortTimer);
+        rec.headerAbortTimer = null;
+      }
+      if (!rec.abortSent) {
+        rec.abortSent = true;
+        tasks.push(hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {}));
+      }
+      rec.ac.abort();
+    } else if (typeof exitCode === 'number') {
+      if (rec.headerAbortTimer) {
+        clearTimeout(rec.headerAbortTimer);
+        rec.headerAbortTimer = null;
+      }
+      rec.ac.abort();
+    } else if (!rec.headerAbortTimer) {
+      rec.headerAbortTimer = setTimeout(() => {
+        if (!rec.runId) rec.ac.abort();
+      }, 1500);
+      rec.headerAbortTimer.unref?.();
+    }
+  }
+  const done = Promise.allSettled(tasks);
+  if (typeof exitCode === 'number') {
+    const timer = setTimeout(() => process.exit(exitCode), 1600);
+    timer.unref?.();
+    void done.finally(() => {
+      clearTimeout(timer);
+      process.exit(exitCode);
+    });
+  }
+  return done;
+}
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const trimmed = line.trim();
@@ -576,26 +588,9 @@ rl.on('line', (line) => {
   }
   void handleRequest(parsed).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
 });
-rl.on('close', () => {
-  stdinClosed = true;
-  for (const [sid, rec] of activeRuns.entries()) {
-    bumpCancelGeneration(sid);
-    rec.cancelled = true;
-    if (rec.runId) {
-      if (rec.headerAbortTimer) { clearTimeout(rec.headerAbortTimer); rec.headerAbortTimer = null; }
-      if (!rec.abortSent) {
-        rec.abortSent = true;
-        void hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
-      }
-      rec.ac.abort();
-    } else if (!rec.headerAbortTimer) {
-      rec.headerAbortTimer = setTimeout(() => {
-        if (!rec.runId) rec.ac.abort();
-      }, 1500);
-      rec.headerAbortTimer.unref?.();
-    }
-  }
-});
+rl.on('close', () => { void abortAllActiveRuns(); });
+process.on('SIGINT', () => { void abortAllActiveRuns(130); });
+process.on('SIGTERM', () => { void abortAllActiveRuns(143); });
 `;
 }
 

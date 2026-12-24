@@ -14,6 +14,7 @@ import {
   cardAccountIdentity,
   cleanMagpieCardTitle,
   formatMagpieHttpStatus,
+  formatMagpieOptionalTokens,
   formatMagpieOptionalUsd,
   formatMagpieResetTime,
   getMagpieQuotaScaleX,
@@ -214,7 +215,7 @@ export function MagpieStageUsageTab({
         />
         {usage ? (
           <span className="mp-muted tabular">
-            输入 {formatCompactTokens(usage.inputTokens)} · 输出 {formatCompactTokens(usage.outputTokens)} · 缓存命中 {formatCompactTokens(usage.cacheReadTokens)}
+            输入 {formatMagpieOptionalTokens(usage.ok !== false ? usage.inputTokens : null)} · 输出 {formatMagpieOptionalTokens(usage.ok !== false ? usage.outputTokens : null)} · 缓存命中 {formatMagpieOptionalTokens(usage.ok !== false ? usage.cacheReadTokens : null)}
           </span>
         ) : null}
       </div>

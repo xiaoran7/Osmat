@@ -22,22 +22,27 @@ import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
   buildLaunchWorkspaceCommands,
-  buildResolvedCandidateSession,
   buildSendPromptCommand,
   canApplyTurnStart,
   canInterruptAfterStart,
-  createOptimisticCandidateSession,
+  clearMatchingSessionDraft,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
   hasPendingAsyncStart,
   isUnknownOutcomeError,
-  reconcileUnknownCandidateConnect,
-  resolveCandidateConnectCommand,
+  resolveLiveRetryHostGeneration,
   retainUnreconciled,
   settleApprovalDispatch,
-  upsertCandidateSession,
 } from '../lib/remoteCommandRetry';
-import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
+import {
+  createOptimisticCandidateSession,
+  executeCandidateConnect,
+  prunePendingCandidateSessions,
+  resolvePendingCandidatePlan,
+  upsertCandidateSession,
+  type PendingCandidateConnect,
+} from '../lib/remoteCandidateConnect';
+import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
@@ -110,7 +115,7 @@ export interface UseAgentHubActionsParams {
   refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
   refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
   idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
-  timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
+  timersRef: MutableRefObject<Pick<ReturnType<typeof createTimerBag>, 'schedule' | 'clearAll'>>;
   onToastRef: MutableRefObject<(message: string) => void>;
   migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
   draftScope?: DraftScopeIdentity;
@@ -146,7 +151,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
   const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
-  const candidateCmdIdsRef = useRef<Map<string, string>>(new Map());
+  const candidateCmdIdsRef = useRef<Map<string, PendingCandidateConnect>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
   const activeCommands = commands.filter(item =>
@@ -158,8 +163,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
     approvalCmdIdsRef.current.clear();
-    candidateCmdIdsRef.current.clear();
-  }, []);
+    if (candidateCmdIdsRef.current.size > 0) {
+      sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
+      candidateCmdIdsRef.current.clear();
+    }
+  }, [sessionsRef]);
   const dispatch = useCallback((...args: Parameters<typeof dispatchRemoteCommand>) => {
     const [runnerId, hubSessionId, , command, id] = args;
     const epoch = activeConnectionEpochRef.current;
@@ -299,13 +307,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       cand: RemoteDiscoveryCandidate,
       opts?: { onOptimisticOpen?: (runnerId: string, hubSessionId: string) => void },
     ) => {
-      const plan = resolveCandidateConnectPlan({
+      const { candPidLower, candCmdKey, pending, plan } = resolvePendingCandidatePlan({
         runner,
-        candidate: cand,
+        cand,
         sessions: sessionsRef.current,
-        makeFallbackHubId: () => makeClientCmdId(),
+        pendingMap: candidateCmdIdsRef.current,
       });
       if (plan.kind === 'existing') {
+        if (candCmdKey) candidateCmdIdsRef.current.delete(candCmdKey);
         navigationEpochRef.current += 1;
         setActiveTarget({ runnerId: runner.id, hubSessionId: plan.hubSessionId });
         opts?.onOptimisticOpen?.(runner.id, plan.hubSessionId);
@@ -318,65 +327,58 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `resume:${runner.id}:${cand.providerSessionId}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return null;
       const connEpoch = activeConnectionEpochRef.current;
-      const navEpoch = ++navigationEpochRef.current;
       const targetHubId = plan.hubSessionId;
-      const candPidLower = cand.providerSessionId.trim().toLowerCase();
+      const updateSessions = (fn: (prev: RemoteSessionInfo[]) => RemoteSessionInfo[]) => {
+        sessionsRef.current = fn(sessionsRef.current);
+        setSessions((prev) => {
+          const next = fn(prev);
+          sessionsRef.current = next;
+          return next;
+        });
+      };
+      const scheduleSnap = () => timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
       setLaunchingKey(cand.providerSessionId);
 
       // Immediately switch main stage into loading state (zero sidebar "正在打开…" delay)
       const initialOptimisticSession = createOptimisticCandidateSession(runner, cand, targetHubId);
-      setSessions((prev) => upsertCandidateSession(prev, initialOptimisticSession, targetHubId, candPidLower));
+      updateSessions((prev) => upsertCandidateSession(prev, initialOptimisticSession, targetHubId, candPidLower));
+      const prevEpoch = navigationEpochRef.current;
       setActiveTarget({ runnerId: runner.id, hubSessionId: targetHubId });
       opts?.onOptimisticOpen?.(runner.id, targetHubId);
+      const navEpoch = navigationEpochRef.current === prevEpoch ? ++navigationEpochRef.current : navigationEpochRef.current;
 
       let succeeded = false;
-      const candCmdKey = `${runner.id}::${targetHubId}`;
-      const connectCmdId = candidateCmdIdsRef.current.get(candCmdKey) ?? makeClientCmdId();
-      candidateCmdIdsRef.current.set(candCmdKey, connectCmdId);
       try {
-        const res = await dispatchRemoteCommand(
-          runner.id, targetHubId, runner.hostGeneration,
-          resolveCandidateConnectCommand(plan.command, cand, runner),
-          connectCmdId,
-        );
-        if (connEpoch !== activeConnectionEpochRef.current) return null;
-        const reconciled = !res.ok && isUnknownOutcomeError(res.errorCode)
-          ? await reconcileUnknownCandidateConnect({ runnerId: runner.id, hubSessionId: targetHubId, clientCmdId: connectCmdId })
-          : null;
-        if (connEpoch !== activeConnectionEpochRef.current) return null;
-        if (res.ok || reconciled?.status === 'reconciled') {
-          candidateCmdIdsRef.current.delete(candCmdKey);
+        const outcome = await executeCandidateConnect({
+          runner, cand, targetHubId, planCommand: plan.command, initialSession: initialOptimisticSession,
+          candCmdKey, pending, pendingMap: candidateCmdIdsRef.current,
+          isStaleConnection: () => connEpoch !== activeConnectionEpochRef.current,
+        });
+        if (!outcome) return null;
+        if (outcome.status === 'connected') {
           succeeded = true;
           triggerTactileFeedback('confirm');
-          const { authoritativeHubId, resolvedSession } = buildResolvedCandidateSession({
-            initial: initialOptimisticSession,
-            runner,
-            cand,
-            targetHubId,
-            receiptBinding: reconciled?.status === 'reconciled' ? reconciled.binding : res.data?.receipt?.result?.binding,
-            responseHubSessionId: res.data?.hub_session_id,
-          });
-          setSessions((prev) => upsertCandidateSession(prev, resolvedSession, targetHubId, candPidLower));
-          if (navEpoch !== navigationEpochRef.current) {
-            timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
-            return null;
-          }
-          if (authoritativeHubId !== targetHubId) {
-            setActiveTarget({ runnerId: runner.id, hubSessionId: authoritativeHubId });
-            opts?.onOptimisticOpen?.(runner.id, authoritativeHubId);
+          updateSessions((prev) => upsertCandidateSession(prev, outcome.resolvedSession, targetHubId, candPidLower));
+          scheduleSnap();
+          if (navEpoch !== navigationEpochRef.current) return null;
+          if (outcome.authoritativeHubId !== targetHubId) {
+            setActiveTarget({ runnerId: runner.id, hubSessionId: outcome.authoritativeHubId });
+            opts?.onOptimisticOpen?.(runner.id, outcome.authoritativeHubId);
           } else {
             void refreshActiveHistory(false, { background: false });
           }
-          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
-          return authoritativeHubId;
+          return outcome.authoritativeHubId;
         }
-        if (!isUnknownOutcomeError(res.errorCode) || reconciled?.status === 'failed') candidateCmdIdsRef.current.delete(candCmdKey);
-        setSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
-        if (navEpoch === navigationEpochRef.current) {
-          setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
+        if (outcome.status === 'unknown') {
+          scheduleSnap();
+        } else {
+          updateSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
+          if (navEpoch === navigationEpochRef.current) {
+            setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
+          }
         }
         triggerTactileFeedback('reject');
-        onToastRef.current(res.errorMessage ?? '打开远端会话失败');
+        onToastRef.current(outcome.errorMessage);
         return null;
       } finally {
         if (connEpoch === activeConnectionEpochRef.current) {
@@ -597,8 +599,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (isUnknownOutcomeError(found.errorCode) && found.clientCmdId) {
         const epoch = navigationEpochRef.current;
         const startedAt = Date.now();
-        const hostGen = found.retryCommand?.hostGeneration ?? activeSession.hostGeneration;
+        const hostGen = resolveLiveRetryHostGeneration(
+          found.runnerId, runners, activeRunner, activeSession.hostGeneration, found.retryCommand?.hostGeneration,
+        );
         const onAccepted = (turnId?: string) => {
+          clearMatchingSessionDraft(buildSessionDraftScopeKey(found, draftScope), found.rawText ?? found.text);
           if (found.acquireControl) {
             if (epoch === navigationEpochRef.current) {
               setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
@@ -608,9 +613,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
         };
         const outcome = await executeUnknownOutcomeRetry({
-          prompt: found, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts, refreshActiveHistory,
-          dispatchCommand: dispatch, onHaptic: triggerTactileFeedback, onToast: (message) => onToastRef.current(message),
-          onResentAccepted: onAccepted, onReconciled: onAccepted,
+          prompt: found, currentHostGeneration: hostGen, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts,
+          refreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
+          onToast: (message) => onToastRef.current(message), onResentAccepted: onAccepted, onReconciled: onAccepted,
         });
         if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
         if (outcome === 'fallback') {
@@ -648,7 +653,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
-    [activeSession, dispatch, dismissOptimisticPrompt, launchWorkspaceSession, navigationEpochRef, onToastRef,
+    [activeRunner, activeSession, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession, navigationEpochRef, onToastRef,
       optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt, setControlPhase,
       setOptimisticPrompts, setSessions, timersRef],
   );

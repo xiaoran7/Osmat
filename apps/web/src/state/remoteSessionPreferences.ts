@@ -27,6 +27,7 @@ export interface RemotePreferenceScope {
   account?: string;
   gatewayEndpoint?: string;
   accountId?: string;
+  explicitAccount?: boolean;
 }
 
 export type ComposerSyncStatus = 'unknown' | 'supported' | 'unsupported';
@@ -36,6 +37,8 @@ const BUSINESS_NOT_FOUND_RE = /(?:^|_)(?:session|device|runner)_not_found$/i;
 const UNSUPPORTED_CODE_RE = /^(?:HTTP_(?:404|405|501)|not_found|route_not_found|method_not_allowed|not_implemented|unsupported|unsupported_endpoint|capability_unsupported)$/i;
 
 let activeScopeKey = 'default';
+let activeExplicitAccount = false;
+const scopeListeners = new Set<() => void>();
 const inFlight = new Set<string>();
 const capabilityByScope = new Map<string, ComposerSyncStatus>();
 const capabilityListeners = new Set<() => void>();
@@ -48,6 +51,24 @@ function setRemoteComposerCapability(scopeKey: string, status: ComposerSyncStatu
   if (capabilityByScope.get(scopeKey) === status) return;
   capabilityByScope.set(scopeKey, status);
   notifyCapabilityListeners();
+}
+
+function resolveExplicitAccount(scope?: RemotePreferenceScope | string): boolean {
+  if (!scope) return false;
+  if (typeof scope === 'string') {
+    const trimmed = scope.trim();
+    if (!trimmed || trimmed === 'default') return false;
+    const sep = trimmed.lastIndexOf('::');
+    const account = (sep >= 0 ? trimmed.slice(sep + 2) : trimmed).trim().toLowerCase();
+    return Boolean(account && account !== 'anonymous' && account !== 'local');
+  }
+  if (typeof scope.explicitAccount === 'boolean') return scope.explicitAccount;
+  const account = (scope.account ?? scope.accountId ?? '').trim().toLowerCase();
+  return Boolean(account && account !== 'anonymous' && account !== 'local');
+}
+
+function notifyScopeListeners() {
+  for (const listener of scopeListeners) listener();
 }
 
 export function normalizePreferenceScopeKey(scope?: RemotePreferenceScope | string): string {
@@ -63,12 +84,35 @@ export function getRemotePreferenceScope(): string {
   return activeScopeKey;
 }
 
+export function hasExplicitRemotePreferenceAccount(): boolean {
+  return activeExplicitAccount;
+}
+
 export function setRemotePreferenceScope(scope?: RemotePreferenceScope | string): string {
-  const next = normalizePreferenceScopeKey(scope);
-  if (next !== activeScopeKey) {
-    activeScopeKey = next;
-    notifyCapabilityListeners();
-  }
+  const nextScopeKey = normalizePreferenceScopeKey(scope);
+  const nextExplicit = scope === undefined ? activeExplicitAccount : resolveExplicitAccount(scope);
+  const scopeKeyChanged = nextScopeKey !== activeScopeKey;
+  const explicitChanged = nextExplicit !== activeExplicitAccount;
+  activeScopeKey = nextScopeKey;
+  activeExplicitAccount = nextExplicit;
+  if (scopeKeyChanged || explicitChanged) notifyScopeListeners();
+  if (scopeKeyChanged) notifyCapabilityListeners();
+  return activeScopeKey;
+}
+
+export function subscribeRemotePreferenceScope(listener: () => void): () => void {
+  scopeListeners.add(listener);
+  return () => { scopeListeners.delete(listener); };
+}
+
+const getRemotePreferenceScopeSnapshot = () => `${activeScopeKey}\0${activeExplicitAccount ? '1' : '0'}`;
+
+export function useRemotePreferenceScope(): string {
+  useSyncExternalStore(
+    subscribeRemotePreferenceScope,
+    getRemotePreferenceScopeSnapshot,
+    getRemotePreferenceScopeSnapshot,
+  );
   return activeScopeKey;
 }
 
@@ -89,11 +133,14 @@ export function useRemoteComposerSyncStatus(scope?: RemotePreferenceScope | stri
 }
 
 export function resetRemotePreferenceStateForTest() {
-  const changed = activeScopeKey !== 'default' || capabilityByScope.size > 0;
+  const scopeChanged = activeScopeKey !== 'default' || activeExplicitAccount !== false;
+  const capabilityChanged = activeScopeKey !== 'default' || capabilityByScope.size > 0;
   activeScopeKey = 'default';
+  activeExplicitAccount = false;
   inFlight.clear();
   capabilityByScope.clear();
-  if (changed) notifyCapabilityListeners();
+  if (scopeChanged) notifyScopeListeners();
+  if (capabilityChanged) notifyCapabilityListeners();
 }
 
 const pendingStorageKey = (scopeKey: string) => composerKey('pending', scopeKey);

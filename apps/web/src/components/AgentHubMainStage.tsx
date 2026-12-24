@@ -226,18 +226,67 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   );
   const releasing = session.executionState === 'releasing_control' || (control.pending && controlPhase === 'releasing');
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
-  const canDeliverNow = !hasQueued && canSendToRunner && !isRemoteRunning && !waiting && !releasing && !agentHub.hasPendingOptimisticPrompt;
-  const canSteer = Boolean(resolvedRunner?.codexTurnSteer && canSendToRunner && isRemoteRunning && !waiting && isControlled &&
+  const {
+    desktopOccupied,
+    canDeliverNow,
+    canEnqueuePrompt,
+    retryBlocked,
+    canContinueStep,
+    interventionsBlocked,
+    writeBlockedReason,
+    slimStatusNote,
+    canRelease,
+    canTakeoverIdleCodex,
+    showContext,
+  } = resolveCodexControlView({
+    session,
+    runner: resolvedRunner,
+    sessions: agentHub.sessions,
+    controlPhase,
+    browserOnline: agentHub.browserOnline,
+    fromCache: agentHub.fromCache,
+    stageVisible,
+    isEn,
+    waiting,
+    isRemoteRunning,
+    releasing,
+    hasQueued,
+    hasPendingOptimisticPrompt: agentHub.hasPendingOptimisticPrompt,
+    cmdBusy: agentHub.cmdBusy,
+    launchingKey: agentHub.launchingKey,
+    pendingCountForSession: agentHub.pendingCountForSession,
+    controlPending: control.pending,
+    controlNotice: control.notice,
+    controlReleased: control.released,
+  });
+  const canSteer = Boolean(resolvedRunner?.codexTurnSteer && canSendToRunner && isRemoteRunning && !waiting && !releasing && !desktopOccupied && isControlled &&
     session.agent === 'codex' && session.currentTurnId);
-  const canSendGoalNow = codexGoal && session.controlConnected && canSendToRunner;
+  const canSendGoalNow = codexGoal && session.controlConnected && canSendToRunner && !releasing && !desktopOccupied;
 
-  const latestActionRef = useRef({ agentHub, currentTurnId: session.currentTurnId });
-  latestActionRef.current = { agentHub, currentTurnId: session.currentTurnId };
+  const latestActionRef = useRef({
+    agentHub,
+    currentTurnId: session.currentTurnId,
+    draftScopeKey,
+    desktopOccupied,
+    releasing,
+    canDeliverNow,
+    retryBlocked,
+  });
+  latestActionRef.current = {
+    agentHub,
+    currentTurnId: session.currentTurnId,
+    draftScopeKey,
+    desktopOccupied,
+    releasing,
+    canDeliverNow,
+    retryBlocked,
+  };
 
   const dispatchPayload = useCallback(
     async (payload: AgentHubComposerSubmitPayload, steer = false) => {
+      const { agentHub: hub, currentTurnId, desktopOccupied: occupied, releasing: isReleasing } = latestActionRef.current;
+      if (occupied || isReleasing) return false;
       setSubmission(count => count + 1);
-      const { agentHub: hub, currentTurnId } = latestActionRef.current;
       return hub.sendOptimisticPrompt(payload.prompt, {
         acquireControl: !steer,
         expectedTurnId: steer ? currentTurnId ?? undefined : undefined,
@@ -251,12 +300,19 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   );
 
   const handleRetryPrompt = useCallback((payload?: AgentHubComposerSubmitPayload) => {
-    if (payload) void dispatchPayload(payload);
+    if (payload && latestActionRef.current.canDeliverNow) void dispatchPayload(payload);
   }, [dispatchPayload]);
 
   const handleRetryOptimistic = useCallback((optId: string) => {
+    if (latestActionRef.current.retryBlocked) return;
     setSubmission(count => count + 1);
-    void latestActionRef.current.agentHub.retryOptimisticPrompt(optId);
+    const { agentHub: hub, draftScopeKey: originScopeKey } = latestActionRef.current;
+    const promptText = hub.activeItems.find((item) => item.optimisticId === optId)?.text;
+    void hub.retryOptimisticPrompt(optId).then((accepted) => {
+      if (accepted && promptText) {
+        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey);
+      }
+    });
   }, []);
   const handleDismissOptimistic = useCallback((optId: string) => {
     latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
@@ -303,28 +359,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     });
   }, []);
   const viewDesktop = onOpenDesktop ? handleOpenDesktop : undefined;
-  const { slimStatusNote, canRelease, canTakeoverIdleCodex, showContext } = resolveCodexControlView({
-    session,
-    runner: resolvedRunner,
-    sessions: agentHub.sessions,
-    controlPhase,
-    browserOnline: agentHub.browserOnline,
-    fromCache: agentHub.fromCache,
-    stageVisible,
-    isEn,
-    waiting,
-    isRemoteRunning,
-    releasing,
-    hasQueued,
-    hasPendingOptimisticPrompt: agentHub.hasPendingOptimisticPrompt,
-    cmdBusy: agentHub.cmdBusy,
-    launchingKey: agentHub.launchingKey,
-    pendingCountForSession: agentHub.pendingCountForSession,
-    controlPending: control.pending,
-    controlNotice: control.notice,
-    controlReleased: control.released,
-  });
-  const retryBlocked = !canSendToRunner || isRemoteRunning || releasing || waiting || agentHub.hasPendingOptimisticPrompt;
   const writerStatusText = control.writerStatus
     || (control.notice ? (isEn ? 'Message unsent.' : '这条消息尚未发送。')
       : releasing ? (isEn ? 'Releasing control…' : '正在释放控制权…')
@@ -333,17 +367,19 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
             : (isEn ? 'Control acquired. Retry to send this message.' : '已接管，点重试发送这条消息。'));
   const writerRecoveryAction = useMemo(() => {
     if (control.pending) return { label: control.stopLabel, run: handleStopControl };
-    if (retryBlocked || isControlled) return undefined;
+    if (isControlled || !agentHub.browserOnline || (!desktopOccupied && retryBlocked)) return undefined;
     if (canTakeoverIdleCodex) return { label: control.takeoverLabel, run: handleTakeoverControl };
     if (!resolvedRunner?.localDirect && viewDesktop) {
       return { label: isEn ? 'Open desktop' : '去远控释放', run: viewDesktop };
     }
     return undefined;
   }, [
+    agentHub.browserOnline,
     canTakeoverIdleCodex,
     control.pending,
     control.stopLabel,
     control.takeoverLabel,
+    desktopOccupied,
     handleStopControl,
     handleTakeoverControl,
     isControlled,
@@ -367,13 +403,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   }, [resolvedRunner?.workspaceLabels, session.workspacePath]);
 
   const canOfferContinue = useMemo(() => {
-    if (isRemoteRunning || cmdBusy || releasing || control.pending || activeItems.length === 0) return false;
+    if (!canContinueStep || activeItems.length === 0) return false;
     const last = activeItems.at(-1);
     if (!last) return false;
     if (last.kind === 'system' && /中断|interrupt|abort|cancel|失败|error/i.test(last.text)) return true;
     if (last.kind === 'tool' && last.status === 'failed') return true;
     return /error|interrupt|abort|stopped/i.test(session.executionState);
-  }, [activeItems, cmdBusy, control.pending, isRemoteRunning, releasing, session.executionState]);
+  }, [activeItems, canContinueStep, session.executionState]);
 
   const isSessionLaunching = Boolean(
     session.providerSessionId && agentHub.launchingKey === session.providerSessionId,
@@ -570,7 +606,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               <button
                                 type="button"
                                 className="ah-continue-chip"
-                                disabled={cmdBusy || !agentHub.browserOnline}
+                                disabled={!canContinueStep}
                                 onClick={() =>
                                   void dispatchPayload({
                                     prompt: isEn ? 'Continue from the last interrupted step.' : '继续上一步未完成的工作。',
@@ -603,14 +639,14 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         <div className="ah-interventions">
           {activePendingApprovals.map(approval => (
             <AgentHubApprovalCard key={interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId)}
-              approval={approval} session={session} agentHub={agentHub} isEn={isEn} />
+              approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />
           ))}
 
           {activePendingQuestions.map(question => (
             <AgentHubQuestionCard
               key={questionAttemptKey(session.runnerId, question)}
               question={question}
-              busy={cmdBusy || resolvingIds.has(questionAttemptKey(session.runnerId, question))}
+              busy={interventionsBlocked || resolvingIds.has(questionAttemptKey(session.runnerId, question))}
               isEn={isEn}
               onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
             />
@@ -636,7 +672,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           cmdBusy={cmdBusy}
           controlPending={control.pending || releasing}
           browserOnline={agentHub.browserOnline}
+          desktopOccupied={desktopOccupied}
           canDeliverNow={canDeliverNow}
+          canEnqueuePrompt={canEnqueuePrompt}
+          writeBlockedReason={writeBlockedReason}
           canSteer={canSteer}
           runningSend={chatPrefs?.runningSend}
           syncDrafts={chatPrefs?.syncDrafts === true}
