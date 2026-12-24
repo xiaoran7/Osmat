@@ -1,4 +1,4 @@
-import type { SessionTreeEntry, WireTurnResult } from '@osmat/protocol';
+import type { LiveAgentLoopResult, SessionTreeEntry, WireTurnResult } from '@osmat/protocol';
 
 /**
  * Bounded continuation for turns that stop before their work is done: interrupted streams,
@@ -59,4 +59,16 @@ export function describeMissingReport(entries: SessionTreeEntry[], turnsExecuted
   }
   const tools = [...counts].map(([name, count]) => (count > 1 ? `${name} x${count}` : name)).join(', ');
   return `INCOMPLETE: the subagent ended without a report after ${turnsExecuted} turn(s). Tool calls: ${tools || 'none'}. Inspect the affected files or delegate a narrower task.`;
+}
+
+/** Text sent alongside tool calls is a progress update, not the delegated report. */
+export function resolveSubagentReport(
+  result: Pick<LiveAgentLoopResult, 'entries' | 'turnsExecuted' | 'pausedForApproval'>,
+  lastReply: string,
+): string {
+  if (result.pausedForApproval) return lastReply;
+  const last = result.entries.findLast((entry) => entry.kind === 'assistant');
+  if (lastReply && !last?.toolCalls?.length) return lastReply;
+  const missing = describeMissingReport(result.entries, result.turnsExecuted);
+  return lastReply ? `${missing}\nLast progress update: ${lastReply}` : missing;
 }

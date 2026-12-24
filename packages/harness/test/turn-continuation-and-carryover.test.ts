@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ModelDescriptor, OsmatDiyProfile, SessionTreeEntry, WireStreamFn, WireTurnRequest, WireTurnResult, WorkspaceOperations } from '@osmat/protocol';
 import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, seedPriorMessages } from '../src/index.js';
 import { collectCompactionCarryover, extractIdentifiers, extractUserRules } from '../src/compaction-carryover.js';
-import { announcesNextStep, describeMissingReport } from '../src/turn-continuation.js';
+import { announcesNextStep, describeMissingReport, resolveSubagentReport } from '../src/turn-continuation.js';
 
 const MODEL: ModelDescriptor = {
   id: 'anthropic/claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'anthropic', tier: 'frontier', tierScore: 98,
@@ -113,6 +113,16 @@ describe('delegated report', () => {
     expect((await result).ok).toBe(true);
     expect(requests[1]!.messages.at(-1)!.content).not.toContain('final-report-turn');
     expect(requests[2]!.messages.at(-1)!.content).toContain('final-report-turn');
+  });
+  it('does not pass off a progress update as the report', async () => {
+    const busy = (id: string) => ({ text: `Reading ${id}`, toolCalls: [call(id, 'read_file', { path: `${id}.txt` })] });
+    const exhausted = await run([busy('a'), busy('b')], { subagentDepth: 1, maxTurns: 2 }).result;
+    const report = resolveSubagentReport(exhausted, 'Reading b');
+    expect(report).toMatch(/^INCOMPLETE/);
+    expect(report).toContain('read_file x2');
+    expect(report).toContain('Last progress update: Reading b');
+    const finished = await run([{ text: 'final' }], { subagentDepth: 1 }).result;
+    expect(resolveSubagentReport(finished, 'final')).toBe('final');
   });
   it('describes a missing report', () => {
     const base = { parentId: null, timestamp: '', harnessMode: 'pi-sovereign' as const, kind: 'tool_call' as const, toolName: 'read_file' };

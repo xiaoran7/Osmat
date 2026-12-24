@@ -23,7 +23,7 @@ import {
   unskipDownstreamDagNodes,
 } from './omo-dag.js';
 import { SessionPromptCache } from './system-prompt-engine.js';
-import { describeMissingReport } from './turn-continuation.js';
+import { resolveSubagentReport } from './turn-continuation.js';
 
 /**
  * Isolated subagent delegation, `/compact [focus]` manual slash command parsing,
@@ -176,7 +176,7 @@ export async function runIsolatedDelegatedSubagent(
       modelUsed: subRes.resolvedModel,
       turnsExecuted: subRes.turnsExecuted,
       filesModified: subRes.workspaceFilesModified,
-      report: lastReply.slice(0, 8_000) || (subRes.pausedForApproval ? '' : describeMissingReport(subRes.entries, subRes.turnsExecuted)),
+      report: resolveSubagentReport(subRes, lastReply).slice(0, 8_000),
       ...(subRes.errorMessage ? { error: subRes.errorMessage } : {}),
     }),
   };
