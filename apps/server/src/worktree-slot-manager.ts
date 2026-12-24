@@ -151,6 +151,17 @@ export class WorktreeSlotManager {
     return row ? rowToSlot(row) : null;
   }
 
+  isRunnableSlot(slot: WorktreeSlotRecord | null | undefined): slot is WorktreeSlotRecord {
+    if (!slot) return false;
+    if (slot.status !== 'active' && slot.status !== 'conflict') return false;
+    return existsSync(slot.worktreePath) && existsSync(join(slot.worktreePath, '.git'));
+  }
+
+  getActiveSlot(slotId: string): WorktreeSlotRecord | null {
+    const slot = this.getSlot(slotId);
+    return this.isRunnableSlot(slot) ? slot : null;
+  }
+
   findSlotByWorktreePath(rawPath: string): WorktreeSlotRecord | null {
     const target = resolve(rawPath);
     const norm = process.platform === 'win32' ? target.toLowerCase() : target;
