@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 混合 DPI 屏幕切换与最大化跨屏移动后主窗口尺寸与坐标失配的问题：`clamp_placement_to_monitors` 按目标与保存缩放比重算物理宽高再约束至工作区（保持 `window-state.json` v1 兼容），`PlacementTracker::update` 在最大化跨屏或缩放变更时按比例缩放并重锚定恢复坐标，`lib.rs` 在 `WindowEvent::ScaleFactorChanged` 中先于指标同步以事件缩放比与新尺寸纯内存记录窗口状态。
+
 - 修复 `@osmat/mobile-bridge` 的 `replaySkillWithBoundedRepair` 仅在 `assert_app_state` 步骤内校验前台包名的问题：在步骤循环前统一执行前台包名 fail-closed 守卫，拦截 `music_switch`、`smart_shopping`、`course_watch` 及空步骤技能在前台包名不匹配时的越界回放，同时保持预置技能步骤索引与无遥测/匹配回放行为不变。
 
 - 加固 QuickJS-WASI codemode 桥接与 `GUEST_PRELUDE`（`quickjs-runner.ts`）：在 `__osmatBridge` 为 `text()` 增加 256 KiB UTF-8 字节与 2,048 条目硬上限、为 `call` 增加即时 `maxToolCalls` 队列上限与 256 KiB `argsJson` 载荷上限（超限即抛出 `RangeError`）；修复 `initialStore` 未序列化导致 `load()` 触发 `SyntaxError` 的问题；在分发宿主工具前校验解析后参数为普通对象，拒绝 `null`、原始值与数组并返回 `TypeError: Tool <name> arguments must be a plain object`。
