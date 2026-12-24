@@ -6,6 +6,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCopyFeedbackController } from '../src/components/AgentHubMessageCard';
 import {
   CheckpointsModal,
   CommandPaletteModal,
@@ -21,6 +22,8 @@ import {
 import { computeContextUsageBreakdown } from '../src/components/ComposerContextRing';
 import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
 import { DesktopWindowControls } from '../src/components/DesktopWindowControls';
+import { FencedCodeBlock } from '../src/components/MarkdownCodeAndBlocks';
+import { UnifiedDiffViewer } from '../src/components/UnifiedDiffViewer';
 import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import {
   deriveGatewayPhase,
@@ -717,5 +720,74 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     );
     expect(extractGroupLabels(emptySessionsHtml)).toEqual(['AgentHub', 'Pages', 'Actions', 'Skills']);
     expect(emptySessionsHtml).toContain('Alt+1');
+  });
+
+  it('renders fenced diff code blocks with verbatim text length (no extra trailing newline) and cleans up copy feedback timers', async () => {
+    const extractCodeText = (code: string) => {
+      const html = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(FencedCodeBlock, { lang: 'diff', code, isStreaming: false, findQuery: '' }),
+        ),
+      );
+      const inner = /<code>([\s\S]*?)<\/code>/.exec(html)?.[1] ?? '';
+      return inner.replace(/<[^>]+>/g, '');
+    };
+
+    const multiLine = '@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;';
+    const singleLine = '+only one line';
+    const emptyFence = '';
+
+    expect(extractCodeText(multiLine)).toBe(multiLine);
+    expect(extractCodeText(multiLine).length).toBe(multiLine.length);
+    expect(extractCodeText(singleLine)).toBe(singleLine);
+    expect(extractCodeText(emptyFence)).toBe(emptyFence);
+
+    const viewerHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffViewer, {
+        lines: [{ kind: 'add', text: '+ok', newLine: 1 }],
+        patch: '+ok',
+        isEn: true,
+        showCopy: true,
+      }),
+    );
+    expect(viewerHtml).toContain('Copy diff');
+
+    vi.useFakeTimers();
+    try {
+      const states: boolean[] = [];
+      let resolveSecond: ((ok: boolean) => void) | null = null;
+      const copyFn = vi
+        .fn<(text: string, label: string) => Promise<boolean>>()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true)
+        .mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveSecond = resolve; }));
+
+      const ctrl = createCopyFeedbackController((v) => states.push(v), copyFn, 1500);
+      await ctrl.copy('patch-1', 'diff');
+      expect(states).toEqual([true]);
+
+      // Rapid second click at 1000ms resets the 1500ms window instead of letting the first timer clear early
+      vi.advanceTimersByTime(1000);
+      await ctrl.copy('patch-2', 'diff');
+      expect(states).toEqual([true, true]);
+
+      vi.advanceTimersByTime(1000);
+      expect(states).toEqual([true, true]);
+
+      vi.advanceTimersByTime(500);
+      expect(states).toEqual([true, true, false]);
+
+      // Unmount disposal cancels pending timers and ignores late async copy resolution
+      const pending = ctrl.copy('patch-3', 'diff');
+      ctrl.dispose();
+      resolveSecond?.(true);
+      expect(await pending).toBe(false);
+      vi.advanceTimersByTime(2000);
+      expect(states).toEqual([true, true, false]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

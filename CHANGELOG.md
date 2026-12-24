@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 GNU/BSD 统一差异头部的制表符时间戳与引号路径解析（含 `/dev/null` 新增/删除状态判定、中文/空格路径及 `aggregateFileDiffs` 跨时间戳去重），移除 Markdown `diff` 代码块末行多余换行以保持框选与复制逐字节一致，并复用 `createCopyFeedbackController` 清理 `UnifiedDiffViewer` 复制反馈定时器。
+
 - 修复全局命令面板（`Ctrl+K`）分组连续性：`filterPaletteEntries` 按 `PALETTE_GROUP_ORDER`（`remote`/`pages`/`actions`/`sessions`/`skills`）分桶输出并将 `ah-sidebar`（`Alt+1`）归入 `pages`，消除本地存在会话时重复渲染 `会话` / `Sessions` 分组标题的问题，并补充中英文回归测试。
 
 - Android 安全审批加固：调整 `OnDeviceAgentHelpers.evaluateToolApproval` 顺序，在检查 `sessionAllowedTools` 前先匹配 `HIGH_RISK_SHELL_RE`（`full`/`bypass` 策略仍免审），并在 `OnDeviceAgentRunner.runGuardedToolCall` 中禁止 `HIGH_RISK_SHELL_APPROVAL` 的 `allowInSession` 将工具写入会话白名单；补齐 `AndroidApprovalScopingTest` 回归单测。

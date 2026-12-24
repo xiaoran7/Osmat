@@ -5,10 +5,10 @@
  * Used across AgentHub tool cards, merged activity rollups, Osmat native tool cards, and Right Sidebar Review.
  * Author: Tanner
  */
-import { memo, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { ParsedDiffLine } from '../lib/universalDiffParser';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { IconCheck, IconCopy } from './Icons';
-import { copyTextUniversal } from './MarkdownView';
 
 export interface UnifiedDiffViewerProps {
   lines: ReadonlyArray<ParsedDiffLine>;
@@ -29,6 +29,15 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
 }: UnifiedDiffViewerProps) {
   const [expandedAll, setExpandedAll] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
+  useEffect(() => {
+    const ctrl = createCopyFeedbackController(setCopied);
+    copyCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
+    };
+  }, []);
 
   const visibleLines = expandedAll || lines.length <= maxInitialLines
     ? lines
@@ -39,12 +48,7 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   const handleCopy = () => {
     const raw = patch ?? lines.map((l) => l.text).join('\n');
     if (!raw) return;
-    void copyTextUniversal(raw).then((ok) => {
-      if (ok) {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
-      }
-    });
+    void copyCtrlRef.current?.copy(raw, 'diff');
   };
 
   return (
