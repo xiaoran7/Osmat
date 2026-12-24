@@ -30,7 +30,7 @@ export function describeTurnFailure(result: WireTurnResult, resumesUsed: number)
   return `${message} (stream interrupted ${resumesUsed + 1} times in a row; stopped resuming. Try smaller steps or another model.)`;
 }
 
-const ANNOUNCE_ZH = /^(?:好的?|嗯|行|那么?|接下来|然后)?(?:我|让我)(?:这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|^(?:这就|马上|立刻|立即|接下来)(?:去|来|开始|处理)|^正在/;
+const ANNOUNCE_ZH = /^(?:好的?|嗯|行|那么?|接下来|然后)?(?:我|让我)(?:这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|^(?:这就|马上|立刻|立即|接下来)(?:去|来|开始|处理)|^正在|^(?:好的?|那么?|接下来|然后)?我(?:会|将)(?:先|再|继续|接着)?(?:运行|执行|检查|查看|修复|修改|更新|读取|搜索|测试|验证|分析|实现|添加|编写)/;
 const ANNOUNCE_EN = /^(?:(?:ok|okay|now|next|then|first)\s+)?(?:let me|i'll|i will|i'm going to|i am going to)\s+(?:(?:now|first|quickly|also|then)\s+)?(?:check|look|run|start|begin|investigate|fix|update|read|search|open|inspect|review|test|write|create|add|implement|find|explore|examine|debug|verify|edit|modify|install|build|fetch|analy[sz]e)\b/;
 const NOT_ANNOUNCEMENT = /如果|要是|的话|是否|要不要|需要我|等你|等您|先到这|先这样|关注|留意|\bif\b|\bwhether\b|\bonce you\b|\bwhen you\b|\bwould you\b|\blet me know\b/;
 
