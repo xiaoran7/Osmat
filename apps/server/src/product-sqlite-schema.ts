@@ -3,7 +3,7 @@
  * Extracted from `product-sqlite.ts` to keep every module focused and comfortably below line limits.
  * Author: Tanner
  */
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, renameSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -287,13 +287,13 @@ export function rowToCheckpointMeta(row: Record<string, unknown>): FileCheckpoin
 }
 
 const PRODUCT_SQLITE_PRAGMAS_SQL = `
+  PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
   PRAGMA wal_autocheckpoint = 1000;
   PRAGMA synchronous = NORMAL;
   PRAGMA temp_store = MEMORY;
   PRAGMA cache_size = -12000;
   PRAGMA mmap_size = 33554432;
-  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 `;
 
@@ -525,9 +525,18 @@ export function loadLegacyJsonMigrationData(dataDir: string, maxCheckpoints: num
   };
 }
 
-export function cleanupLegacySessionsFile(dataDir: string): void {
+export function cleanupLegacySessionsFile(dataDir: string): boolean {
   const legacySessionsPath = join(dataDir, 'product-sessions.json');
+  if (!existsSync(legacySessionsPath)) return true;
   try {
-    if (existsSync(legacySessionsPath)) rmSync(legacySessionsPath, { force: true });
-  } catch { /* ignore */ }
+    rmSync(legacySessionsPath, { force: true });
+    return true;
+  } catch {
+    try {
+      renameSync(legacySessionsPath, `${legacySessionsPath}.migrated`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }

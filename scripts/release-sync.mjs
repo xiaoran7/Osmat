@@ -13,12 +13,24 @@
  * Author: Tanner
  */
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
 const windowsOnly = args.includes('--windows-only');
+
+const RELEASE_ASSET_SUFFIXES = {
+  windowsDesktop: 'windows-x64.zip',
+  androidArm64: 'android-arm64-release.apk',
+  androidX86_64: 'android-x86_64-release.apk',
+};
+const ANDROID_ASSET_KEYS = ['androidArm64', 'androidX86_64'];
+const SEMVER_CORE_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
 function run(cmd, cmdArgs, cwd = ROOT) {
   const res = spawnSync(cmd, cmdArgs, {
@@ -31,8 +43,8 @@ function run(cmd, cmdArgs, cwd = ROOT) {
   }
 }
 
-function readLf(rel) {
-  return readFileSync(join(ROOT, rel), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+function readLf(rel, rootDir = ROOT) {
+  return readFileSync(join(rootDir, rel), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 }
 
 function writeLf(rel, content) {
@@ -166,30 +178,250 @@ function verifyAll() {
   }
 }
 
-function archiveDeliverables() {
-  const version = JSON.parse(readLf('package.json')).version;
-  const winDir = join(ROOT, 'apps/desktop-win');
-  const androidDir = join(ROOT, 'apps/android-edge');
-  const deliverablesDir = resolve(ROOT, '../../Deliverables/osmat');
-  mkdirSync(deliverablesDir, { recursive: true });
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  const androidFiles = [
-    [join(androidDir, 'app/build/outputs/apk/arm64/release/app-arm64-release.apk'), `Osmat-v${version}-android-arm64-release.apk`],
-    [join(androidDir, 'app/build/outputs/apk/x86_64/release/app-x86_64-release.apk'), `Osmat-v${version}-android-x86_64-release.apk`],
-  ];
-  const copied = [
-    ...(windowsOnly ? [] : androidFiles),
-    [join(winDir, 'target/release/osmat-desktop.exe'), `Osmat-v${version}-windows-x64-desktop.exe`],
-    [join(winDir, 'target/release/osmat-win-driver.exe'), `Osmat-v${version}-windows-x64-win-driver.exe`],
-  ];
-  for (const [src, dstName] of copied) {
-    if (!existsSync(src) || statSync(src).size <= 0) throw new Error(`Missing build output: ${src}`);
-    copyFileSync(src, join(deliverablesDir, dstName));
+function isVersionBoundaryByte(byte) {
+  return (byte >= 0x30 && byte <= 0x39) || byte === 0x2e;
+}
+
+function bufferContainsVersionUtf8(buf, version) {
+  const needle = Buffer.from(version, 'utf8');
+  let offset = 0;
+  while ((offset = buf.indexOf(needle, offset)) !== -1) {
+    const beforeOk = offset === 0 || !isVersionBoundaryByte(buf[offset - 1]);
+    const afterIdx = offset + needle.length;
+    const afterOk = afterIdx >= buf.length || !isVersionBoundaryByte(buf[afterIdx]);
+    if (beforeOk && afterOk) return true;
+    offset += 1;
+  }
+  return false;
+}
+
+function bufferContainsVersionUtf16Le(buf, version) {
+  const needle = Buffer.from(version, 'utf16le');
+  let offset = 0;
+  while ((offset = buf.indexOf(needle, offset)) !== -1) {
+    const beforeCode = offset >= 2 ? buf.readUInt16LE(offset - 2) : 0;
+    const afterIdx = offset + needle.length;
+    const afterCode = afterIdx + 2 <= buf.length ? buf.readUInt16LE(afterIdx) : 0;
+    const beforeOk = offset < 2 || !isVersionBoundaryByte(beforeCode);
+    const afterOk = afterIdx + 2 > buf.length || !isVersionBoundaryByte(afterCode);
+    if (beforeOk && afterOk) return true;
+    offset += 2;
+  }
+  return false;
+}
+
+function readZipEntry(zipPath, targetName) {
+  const buf = readFileSync(zipPath);
+  if (buf.length < 22) {
+    throw new Error(`Invalid APK archive (too small): ${zipPath}`);
+  }
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOffset; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error(`Invalid APK archive (missing ZIP EOCD): ${zipPath}`);
+  }
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > buf.length) {
+    throw new Error(`Invalid APK archive (corrupt central directory): ${zipPath}`);
+  }
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  while (pos + 46 <= cdEnd) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const entryName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (entryName !== targetName) continue;
+
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error(`Invalid APK archive (corrupt local header for ${targetName}): ${zipPath}`);
+    }
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > buf.length) {
+      throw new Error(`Invalid APK archive (truncated entry ${targetName}): ${zipPath}`);
+    }
+    const raw = buf.subarray(dataStart, dataStart + compSize);
+    if (method === 0) return raw;
+    if (method === 8) return inflateRawSync(raw);
+    throw new Error(`Unsupported ZIP compression method ${method} for ${targetName} in ${zipPath}`);
+  }
+  throw new Error(`Missing ${targetName} inside APK archive: ${zipPath}`);
+}
+
+function assertHubBundleVersion(hubPath, expectedVersion) {
+  if (!existsSync(hubPath) || statSync(hubPath).size <= 0) {
+    throw new Error(`Missing desktop hub bundle: ${hubPath}`);
+  }
+  const content = readFileSync(hubPath, 'utf8');
+  const quotedRe = new RegExp(`(["'])${escapeRegExp(expectedVersion)}\\1`);
+  if (!quotedRe.test(content)) {
+    throw new Error(
+      `Stale desktop hub bundle (${hubPath}): embedded version does not match package.json v${expectedVersion}. Rebuild desktop hub first.`,
+    );
+  }
+}
+
+function assertApkVersion(apkPath, expectedVersion) {
+  if (!existsSync(apkPath) || statSync(apkPath).size <= 0) {
+    throw new Error(`Missing Android APK output: ${apkPath}`);
+  }
+  const manifestBuf = readZipEntry(apkPath, 'AndroidManifest.xml');
+  if (!bufferContainsVersionUtf8(manifestBuf, expectedVersion) && !bufferContainsVersionUtf16Le(manifestBuf, expectedVersion)) {
+    throw new Error(
+      `Stale Android APK (${apkPath}): embedded AndroidManifest.xml version does not match package.json v${expectedVersion}. Rebuild Android release APKs first.`,
+    );
+  }
+}
+
+function computeFileIntegrity(filePath) {
+  if (!existsSync(filePath)) {
+    throw new Error(`Missing release asset: ${filePath}`);
+  }
+  const size = statSync(filePath).size;
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new Error(`Invalid release asset size (${size}): ${filePath}`);
+  }
+  const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  return { size, sha256 };
+}
+
+function validateReleaseManifest(manifest, expectedVersion, requiredTargets = ['windowsDesktop']) {
+  if (!SEMVER_CORE_RE.test(expectedVersion)) {
+    throw new Error(`Invalid release version "${expectedVersion}". Expected X.Y.Z.`);
+  }
+  const expectedTag = `v${expectedVersion}`;
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('Invalid latest.json manifest: expected object.');
+  }
+  if (manifest.version !== expectedTag) {
+    throw new Error(`Invalid latest.json version: expected "${expectedTag}", got "${manifest.version}".`);
+  }
+  if (!manifest.assets || typeof manifest.assets !== 'object' || Array.isArray(manifest.assets)) {
+    throw new Error('Invalid latest.json assets: expected object.');
+  }
+  for (const key of Object.keys(manifest.assets)) {
+    if (!(key in RELEASE_ASSET_SUFFIXES)) {
+      throw new Error(`Unexpected asset key in latest.json: "${key}".`);
+    }
+  }
+  for (const target of requiredTargets) {
+    if (!(target in manifest.assets)) {
+      throw new Error(`Missing required asset "${target}" in latest.json.`);
+    }
+  }
+  for (const [target, asset] of Object.entries(manifest.assets)) {
+    const expectedFile = `Osmat-${expectedTag}-${RELEASE_ASSET_SUFFIXES[target]}`;
+    if (
+      !asset ||
+      typeof asset !== 'object' ||
+      Array.isArray(asset) ||
+      asset.file !== expectedFile ||
+      typeof asset.size !== 'number' ||
+      !Number.isSafeInteger(asset.size) ||
+      asset.size <= 0 ||
+      typeof asset.sha256 !== 'string' ||
+      !SHA256_HEX_RE.test(asset.sha256)
+    ) {
+      throw new Error(`Invalid latest.json asset entry for "${target}".`);
+    }
+  }
+}
+
+function resolveWindowsOnlyAndroidAssets(deliverablesDir, version) {
+  const tag = `v${version}`;
+  const latestPath = join(deliverablesDir, 'latest.json');
+  const preserved = {};
+  let existingSameVersionAssets = null;
+
+  if (existsSync(latestPath)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(latestPath, 'utf8'));
+    } catch (err) {
+      throw new Error(`Existing ${latestPath} is not valid JSON: ${err.message}`);
+    }
+    if (parsed && typeof parsed === 'object' && parsed.version === tag && parsed.assets && typeof parsed.assets === 'object') {
+      existingSameVersionAssets = parsed.assets;
+    }
   }
 
-  const zipName = `Osmat-v${version}-windows-x64.zip`;
-  const zipPath = join(deliverablesDir, zipName);
-  if (existsSync(zipPath)) rmSync(zipPath, { force: true });
+  for (const target of ANDROID_ASSET_KEYS) {
+    const expectedFile = `Osmat-${tag}-${RELEASE_ASSET_SUFFIXES[target]}`;
+    const diskPath = join(deliverablesDir, expectedFile);
+    const existingEntry = existingSameVersionAssets?.[target];
+
+    if (existingEntry !== undefined) {
+      if (!existsSync(diskPath)) {
+        throw new Error(
+          `Cannot archive --windows-only for ${tag}: existing latest.json references missing Android asset ${expectedFile}.`,
+        );
+      }
+      assertApkVersion(diskPath, version);
+      const actual = computeFileIntegrity(diskPath);
+      if (
+        !existingEntry ||
+        typeof existingEntry !== 'object' ||
+        existingEntry.file !== expectedFile ||
+        existingEntry.size !== actual.size ||
+        String(existingEntry.sha256).toLowerCase() !== actual.sha256
+      ) {
+        throw new Error(
+          `Cannot archive --windows-only for ${tag}: existing latest.json entry for ${expectedFile} does not match file on disk.`,
+        );
+      }
+      preserved[target] = { file: expectedFile, size: actual.size, sha256: actual.sha256 };
+    } else if (existsSync(diskPath)) {
+      assertApkVersion(diskPath, version);
+      const actual = computeFileIntegrity(diskPath);
+      preserved[target] = { file: expectedFile, size: actual.size, sha256: actual.sha256 };
+    }
+  }
+
+  return preserved;
+}
+
+function writeLatestManifestAtomic(deliverablesDir, manifest, expectedVersion, requiredTargets) {
+  validateReleaseManifest(manifest, expectedVersion, requiredTargets);
+  const latestPath = join(deliverablesDir, 'latest.json');
+  const tmpPath = join(deliverablesDir, `.latest.json.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, latestPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+
+  const verified = JSON.parse(readFileSync(latestPath, 'utf8'));
+  validateReleaseManifest(verified, expectedVersion, requiredTargets);
+  for (const asset of Object.values(verified.assets)) {
+    const assetPath = join(deliverablesDir, asset.file);
+    if (!existsSync(assetPath) || statSync(assetPath).size !== asset.size) {
+      throw new Error(`Verified latest.json references missing or size-mismatched file: ${asset.file}`);
+    }
+  }
+  return latestPath;
+}
+
+function createDefaultWindowsZip(rootDir, winDir, zipPath) {
   const archiveFiles = [
     'osmat-desktop.exe', 'osmat-runner-native.exe', 'osmat-win-driver.exe', 'icon.ico',
     'hub/osmat-hub.mjs', 'hub/osmat-control.mjs', 'hub/quickjs.wasm', 'hub/node.exe', 'hub/NODE-LICENSE.txt',
@@ -214,56 +446,156 @@ function archiveDeliverables() {
   ].join('\n');
   const enc = Buffer.from(psZip, 'utf16le').toString('base64');
   const zipRes = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', enc], {
-    cwd: ROOT,
+    cwd: rootDir,
     stdio: 'inherit',
     shell: false,
   });
   if (zipRes.status !== 0) throw new Error(`PowerShell zip packaging failed (${zipRes.status})`);
+}
+
+export function archiveDeliverables(options = {}) {
+  const rootDir = options.rootDir ?? ROOT;
+  const isWindowsOnly = options.windowsOnly ?? windowsOnly;
+  const version = JSON.parse(readLf('package.json', rootDir)).version;
+  if (!SEMVER_CORE_RE.test(version)) {
+    throw new Error(`Invalid package.json version "${version}". Expected X.Y.Z.`);
+  }
+  const winDir = join(rootDir, 'apps/desktop-win');
+  const androidDir = join(rootDir, 'apps/android-edge');
+  const deliverablesDir = options.deliverablesDir ?? resolve(rootDir, '../../Deliverables/osmat');
+
+  const androidFiles = [
+    ['androidArm64', join(androidDir, 'app/build/outputs/apk/arm64/release/app-arm64-release.apk'), `Osmat-v${version}-${RELEASE_ASSET_SUFFIXES.androidArm64}`],
+    ['androidX86_64', join(androidDir, 'app/build/outputs/apk/x86_64/release/app-x86_64-release.apk'), `Osmat-v${version}-${RELEASE_ASSET_SUFFIXES.androidX86_64}`],
+  ];
+  const copied = [
+    ...(isWindowsOnly ? [] : androidFiles.map(([, src, dstName]) => [src, dstName])),
+    [join(winDir, 'target/release/osmat-desktop.exe'), `Osmat-v${version}-windows-x64-desktop.exe`],
+    [join(winDir, 'target/release/osmat-win-driver.exe'), `Osmat-v${version}-windows-x64-win-driver.exe`],
+  ];
+
+  // Validate embedded version freshness and required inputs BEFORE copying or deleting anything.
+  assertHubBundleVersion(join(winDir, 'target/release/hub/osmat-hub.mjs'), version);
+  if (!isWindowsOnly) {
+    for (const [, apkPath] of androidFiles) {
+      assertApkVersion(apkPath, version);
+    }
+  }
+  for (const [src] of copied) {
+    if (!existsSync(src) || statSync(src).size <= 0) throw new Error(`Missing build output: ${src}`);
+  }
+  const preservedAndroidAssets = isWindowsOnly
+    ? resolveWindowsOnlyAndroidAssets(deliverablesDir, version)
+    : {};
+
+  mkdirSync(deliverablesDir, { recursive: true });
+  for (const [src, dstName] of copied) {
+    copyFileSync(src, join(deliverablesDir, dstName));
+  }
+
+  const zipName = `Osmat-v${version}-${RELEASE_ASSET_SUFFIXES.windowsDesktop}`;
+  const zipPath = join(deliverablesDir, zipName);
+  if (existsSync(zipPath)) rmSync(zipPath, { force: true });
+  const zipBuilder = options.createWindowsZip ?? createDefaultWindowsZip;
+  zipBuilder(rootDir, winDir, zipPath);
 
   const keepSet = new Set([...copied.map(([, n]) => n), zipName]);
   for (const name of keepSet) {
     const p = join(deliverablesDir, name);
     if (!existsSync(p) || statSync(p).size <= 0) throw new Error(`Deliverable verification failed: ${name}`);
   }
+
+  const assets = {
+    windowsDesktop: {
+      file: zipName,
+      ...computeFileIntegrity(zipPath),
+    },
+  };
+  if (isWindowsOnly) {
+    Object.assign(assets, preservedAndroidAssets);
+  } else {
+    for (const [target, , dstName] of androidFiles) {
+      assets[target] = {
+        file: dstName,
+        ...computeFileIntegrity(join(deliverablesDir, dstName)),
+      };
+    }
+  }
+
+  const requiredTargets = isWindowsOnly
+    ? ['windowsDesktop', ...Object.keys(preservedAndroidAssets)]
+    : ['windowsDesktop', ...ANDROID_ASSET_KEYS];
+  const manifest = { version: `v${version}`, assets };
+  const latestPath = writeLatestManifestAtomic(deliverablesDir, manifest, version, requiredTargets);
+
+  // Clean older Osmat-v* files ONLY after latest.json is atomically written and verified on disk.
   for (const existing of readdirSync(deliverablesDir)) {
-    if (windowsOnly && !/^Osmat-v\d+\.\d+\.\d+-windows-x64(?:-desktop\.exe|-win-driver\.exe|\.zip)$/.test(existing)) continue;
+    if (isWindowsOnly && !/^Osmat-v\d+\.\d+\.\d+-windows-x64(?:-desktop\.exe|-win-driver\.exe|\.zip)$/.test(existing)) continue;
     if (/^Osmat-v\d+\.\d+\.\d+-/.test(existing) && !keepSet.has(existing)) {
       rmSync(join(deliverablesDir, existing), { force: true });
     }
   }
-  console.log(`[OK] Archived ${keepSet.size} verified v${version} deliverables to ${deliverablesDir} and cleaned prior versions.`);
+  console.log(`[OK] Archived ${keepSet.size} verified v${version} deliverables and wrote ${latestPath}.`);
+  return { deliverablesDir, latestPath, manifest };
 }
 
-function readConfiguredReleaseBase() {
-  if (process.env.VITE_OSMAT_RELEASE_BASE !== undefined) {
-    return { value: process.env.VITE_OSMAT_RELEASE_BASE.trim(), source: 'env' };
+function parseEnvValue(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    let end = -1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (quote === '"' && trimmed[i] === '\\') {
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === quote) {
+        end = i;
+        break;
+      }
+    }
+    if (end !== -1) {
+      const rest = trimmed.slice(end + 1).trim();
+      if (!rest || rest.startsWith('#')) {
+        return trimmed.slice(1, end).trim();
+      }
+    }
+    return trimmed;
+  }
+  const commentIdx = trimmed.indexOf('#');
+  return (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
+}
+
+export function readConfiguredReleaseBase(options = {}) {
+  const rootDir = options.rootDir ?? ROOT;
+  const env = options.env ?? process.env;
+  if (env.VITE_OSMAT_RELEASE_BASE !== undefined) {
+    return { value: env.VITE_OSMAT_RELEASE_BASE.trim(), source: 'env' };
   }
   for (const name of ['.env.production.local', '.env.local', '.env.production', '.env']) {
     const rel = `apps/web/${name}`;
-    if (!existsSync(join(ROOT, rel))) continue;
+    if (!existsSync(join(rootDir, rel))) continue;
     let found = null;
-    for (const rawLine of readLf(rel).split('\n')) {
+    for (const rawLine of readLf(rel, rootDir).split('\n')) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#')) continue;
-      const m = /^VITE_OSMAT_RELEASE_BASE\s*=\s*(.*)$/.exec(line);
+      const m = /^(?:export\s+)?VITE_OSMAT_RELEASE_BASE\s*=\s*(.*)$/.exec(line);
       if (!m) continue;
-      let val = m[1].trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1).trim();
-      }
-      found = val;
+      found = parseEnvValue(m[1]);
     }
     if (found !== null) return { value: found, source: rel };
   }
   return { value: '', source: '' };
 }
 
-function assertClientReleaseBaseConfigured() {
-  const { value, source } = readConfiguredReleaseBase();
+export function assertClientReleaseBaseConfigured(options = {}) {
+  const allowRelative = options.allowRelative ?? args.includes('--allow-relative-release-base');
+  const { value, source } = readConfiguredReleaseBase(options);
   if (!value) {
-    if (args.includes('--allow-relative-release-base')) {
+    if (allowRelative) {
       console.warn('[WARN] VITE_OSMAT_RELEASE_BASE is unset; standalone clients will use /releases/osmat/.');
-      return;
+      return '';
     }
     throw new Error(
       'Missing VITE_OSMAT_RELEASE_BASE (set env var or apps/web/.env.local before --build-all; pass --allow-relative-release-base to keep /releases/osmat/).',
@@ -278,7 +610,9 @@ function assertClientReleaseBaseConfigured() {
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
     throw new Error(`Invalid VITE_OSMAT_RELEASE_BASE from ${source}: must be https:// without credentials, query, or hash.`);
   }
-  console.log(`[release-sync] Client release base (${source}): ${url.href.replace(/\/+$/, '')}/`);
+  const normalized = `${url.href.replace(/\/+$/, '')}/`;
+  console.log(`[release-sync] Client release base (${source}): ${normalized}`);
+  return normalized;
 }
 
 function buildAllAndArchive() {
@@ -300,20 +634,23 @@ function buildAllAndArchive() {
   archiveDeliverables();
 }
 
-try {
-  const bumpIdx = args.indexOf('--bump');
-  if (bumpIdx >= 0) {
-    if (!args[bumpIdx + 1]) throw new Error('Missing SemVer after --bump');
-    bumpAllVersions(args[bumpIdx + 1]);
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  try {
+    const bumpIdx = args.indexOf('--bump');
+    if (bumpIdx >= 0) {
+      if (!args[bumpIdx + 1]) throw new Error('Missing SemVer after --bump');
+      bumpAllVersions(args[bumpIdx + 1]);
+    }
+    if (args.includes('--check')) checkAlignment();
+    if (args.includes('--verify-all')) verifyAll();
+    if (args.includes('--build-all')) buildAllAndArchive();
+    if (args.includes('--archive-only')) archiveDeliverables();
+    if (args.length === 0) {
+      console.log('Usage: node scripts/release-sync.mjs [--bump X.Y.Z] [--check] [--verify-all] [--build-all [--allow-relative-release-base]] [--archive-only]');
+    }
+  } catch (err) {
+    console.error(`[FAIL] release-sync: ${err.message}`);
+    process.exit(1);
   }
-  if (args.includes('--check')) checkAlignment();
-  if (args.includes('--verify-all')) verifyAll();
-  if (args.includes('--build-all')) buildAllAndArchive();
-  if (args.includes('--archive-only')) archiveDeliverables();
-  if (args.length === 0) {
-    console.log('Usage: node scripts/release-sync.mjs [--bump X.Y.Z] [--check] [--verify-all] [--build-all [--allow-relative-release-base]] [--archive-only]');
-  }
-} catch (err) {
-  console.error(`[FAIL] release-sync: ${err.message}`);
-  process.exit(1);
 }

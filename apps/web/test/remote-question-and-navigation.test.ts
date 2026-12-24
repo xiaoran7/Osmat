@@ -1,15 +1,26 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, expect, it, vi } from 'vitest';
+import { dispatchRemoteCommand } from '../src/lib/agenthubRemoteClient';
 import { foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
+import { AgentHubQuestionCard } from '../src/components/AgentHubQuestionCard';
 import {
   applyGlobalStreamFrameToInterventions, extractInitialGlobalInterventions, mergeGlobalPendingQuestions,
+  questionAttemptKey,
   type AgentHubControlPhase,
 } from '../src/state/agentHubFsm';
+import {
+  clearAllQuestionDrafts, getQuestionCommandMeta, getQuestionDraft, pruneQuestionDraftsForRunners, setQuestionDraft,
+  type QuestionAnswerOutcome,
+} from '../src/state/questionDraftStore';
 import { useAgentHubActions, type UseAgentHubActionsParams } from '../src/state/useAgentHubActions';
 import { createIdempotencyGuard } from '../src/utils/experienceContinuity';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  clearAllQuestionDrafts();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 const question = {
   questionId: 'same', hubSessionId: 'hub', turnId: 't', hostGeneration: 'gen',
@@ -51,14 +62,17 @@ function setup(startPrompt = false, controlled = false) {
 }
 
 it.each([
-  ['accepted', false, false], ['accepted', undefined, false], ['failed', true, false],
-  ['rejected', true, false], ['accepted', true, true],
-] as const)('requires explicit delivery on HTTP, SSE and replay (%s, %s)', async (status, sent, delivered) => {
+  ['accepted', false, false, 'pending'],
+  ['accepted', undefined, false, 'pending'],
+  ['failed', true, false, 'failed'],
+  ['rejected', true, false, 'failed'],
+  ['accepted', true, true, 'confirmed'],
+] as const)('requires explicit delivery on HTTP, SSE and replay (%s, %s)', async (status, sent, delivered, expectedOutcome) => {
   const { state, params, actions, stream } = setup();
   const receipt = { status, result: { question_id: 'same', response_sent: sent, turn: { id: 't' } } };
   vi.stubGlobal('fetch', async () => Response.json({ receipt }));
   const questions = () => Object.values(state.questions).map(q => q.runnerId).sort();
-  expect(await actions.answerQuestion(question, 'answer', 'b')).toBe(delivered);
+  expect(await actions.answerQuestion(question, 'answer', 'b')).toBe(expectedOutcome);
   expect(questions()).toEqual(delivered ? ['a'] : ['a', 'b']);
   stream('b', ready);
   expect(mergeGlobalPendingQuestions(state.questions, params.activeSession, [question], new Map())).toHaveLength(2);
@@ -106,7 +120,7 @@ it('isolates concurrent answers and ignores a late receipt after the question wa
   const reply = Promise.withResolvers<Response>();
   const request = vi.fn(() => reply.promise.then(response => response.clone()));
   vi.stubGlobal('fetch', request);
-  expect(await actions.answerQuestion({ ...question, hostGeneration: 'old' }, 'x', 'b')).toBe(false);
+  expect(await actions.answerQuestion({ ...question, hostGeneration: 'old' }, 'x', 'b')).toBe('failed');
   expect(params.refreshSnapshot).toHaveBeenCalledWith({ silent: true, forceHello: true });
   const first = actions.answerQuestion(question, 'a', 'a');
   const second = actions.answerQuestion(question, 'b', 'b');
@@ -115,7 +129,7 @@ it('isolates concurrent answers and ignores a late receipt after the question wa
   stream('b', { receipt: { ...receipt, result: { ...receipt.result, turn_id: 't' } } });
   stream('b', { event: { kind: 'turn/completed', hub_session_id: 'hub', raw: { params: { turn: { id: 't' } } } } });
   reply.resolve(Response.json({ receipt }));
-  expect(await Promise.all([first, second])).toEqual([true, true]);
+  expect(await Promise.all([first, second])).toEqual(['confirmed', 'confirmed']);
   expect(request).toHaveBeenCalledTimes(2);
   expect(Object.values(state.questions)).toMatchObject([{ runnerId: 'b', turnId: 'new' }]);
 });
@@ -173,7 +187,10 @@ it('clears stale question_not_pending races with refresh, light haptic, and neut
   vi.stubGlobal('fetch', async () => Response.json({ receipt: { status: 'rejected', code: 'question_not_pending' } }));
 
   const { state, params, actions } = setup();
-  expect(await actions.answerQuestion(question, 'answer', 'b')).toBe(true);
+  const attemptKey = questionAttemptKey('b', question);
+  setQuestionDraft(attemptKey, { picked: ['Opt A'], custom: 'keep until resolved', preferCustom: true });
+  expect(await actions.answerQuestion(question, 'answer', 'b')).toBe('already_resolved');
+  expect(getQuestionDraft(attemptKey)).toBeUndefined();
   expect(Object.values(state.questions).map(q => q.runnerId)).toEqual(['a']);
   expect(performHaptic).toHaveBeenCalledWith('light');
   expect(params.onToastRef.current).toHaveBeenCalledWith('该提问已在其他端处理或已失效');
@@ -186,10 +203,11 @@ it('clears stale question_not_pending races with refresh, light haptic, and neut
 });
 
 it.each([
-  ['question_unconfirmed', () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same', response_sent: false } } }), true],
-  ['command_outcome_unknown', () => new Response('boom', { status: 500 }), true],
-  ['command_rejected', () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), false],
-] as const)('returns false and preserves question state on %s', async (_kind, makeResponse, expectsRefresh) => {
+  ['question_unconfirmed', () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same', response_sent: false } } }), 'pending', 'tick', true],
+  ['command_outcome_unknown', () => new Response('boom', { status: 500 }), 'pending', 'tick', true],
+  ['indeterminate', () => Response.json({ receipt: { status: 'indeterminate' } }), 'pending', 'tick', true],
+  ['command_rejected', () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), 'failed', 'reject', false],
+] as const)('returns %s outcome and preserves question + draft state on %s', async (_kind, makeResponse, expectedOutcome, expectedHaptic, expectsRefresh) => {
   const performHaptic = vi.fn();
   vi.stubGlobal('window', {
     location: new URL('http://localhost/'), addEventListener: vi.fn(), OsmatAndroidBridge: { performHaptic },
@@ -197,9 +215,12 @@ it.each([
   vi.stubGlobal('fetch', async () => makeResponse());
 
   const { state, params, actions } = setup();
-  expect(await actions.answerQuestion(question, 'draft answer', 'b')).toBe(false);
+  const attemptKey = questionAttemptKey('b', question);
+  setQuestionDraft(attemptKey, { picked: [], custom: 'draft answer', preferCustom: true });
+  expect(await actions.answerQuestion(question, 'draft answer', 'b')).toBe(expectedOutcome);
+  expect(getQuestionDraft(attemptKey)).toEqual({ picked: [], custom: 'draft answer', preferCustom: true });
   expect(Object.values(state.questions).map(q => q.runnerId).sort()).toEqual(['a', 'b']);
-  expect(performHaptic).toHaveBeenCalledWith('reject');
+  expect(performHaptic).toHaveBeenCalledWith(expectedHaptic);
   const scheduleMock = params.timersRef.current.schedule as ReturnType<typeof vi.fn>;
   if (expectsRefresh) {
     expect(scheduleMock).toHaveBeenCalledWith('question:b', expect.any(Function), 500);
@@ -207,3 +228,148 @@ it.each([
     expect(scheduleMock).not.toHaveBeenCalled();
   }
 });
+
+it('preserves question drafts across unmount, session switch, and host_lost reconnect, and clears them on terminal resolution or reset', () => {
+  const { state, stream, actions } = setup();
+  const keyA = questionAttemptKey('a', question);
+  const keyB = questionAttemptKey('b', question);
+  setQuestionDraft(keyA, { picked: ['Prod'], custom: 'deploy carefully', preferCustom: true });
+  setQuestionDraft(keyB, { picked: ['Staging'], custom: '', preferCustom: false });
+
+  // Unmount / remount via SSR renders restores the store-backed draft without loss.
+  const htmlBefore = renderToStaticMarkup(createElement(AgentHubQuestionCard, {
+    question: { ...question, options: [{ label: 'Prod' }, { label: 'Dev' }] },
+    busy: false,
+    isEn: true,
+    draft: getQuestionDraft(keyA),
+    onDraftChange: next => setQuestionDraft(keyA, next),
+    onAnswer: async () => 'confirmed',
+  }));
+  expect(htmlBefore).toContain('value="deploy carefully"');
+
+  // host_lost deletes pendingQuestions for runner 'a' (triggering card unmount), but draft survives reconnect!
+  stream('a', { type: 'host_lost' });
+  expect(Object.values(state.questions).map(q => q.runnerId)).toEqual(['b']);
+  expect(getQuestionDraft(keyA)).toEqual({ picked: ['Prod'], custom: 'deploy carefully', preferCustom: true });
+
+  // Runner reconnects with same hostGeneration and question attempt -> draft is restored verbatim.
+  stream('a', ready);
+  const htmlAfterReconnect = renderToStaticMarkup(createElement(AgentHubQuestionCard, {
+    question: { ...question, options: [{ label: 'Prod' }, { label: 'Dev' }] },
+    busy: false,
+    isEn: true,
+    draft: getQuestionDraft(keyA),
+    onDraftChange: next => setQuestionDraft(keyA, next),
+    onAnswer: async () => 'confirmed',
+  }));
+  expect(htmlAfterReconnect).toContain('value="deploy carefully"');
+
+  // question_resolved clears only the resolved attempt.
+  stream('a', { type: 'event', event: { kind: 'question_resolved', hub_session_id: 'hub', question_id: 'same' } });
+  expect(getQuestionDraft(keyA)).toBeUndefined();
+  expect(getQuestionDraft(keyB)).toEqual({ picked: ['Staging'], custom: '', preferCustom: false });
+
+  // turn/completed clears matching turn drafts.
+  setQuestionDraft(keyA, { picked: [], custom: 'turn draft', preferCustom: true });
+  stream('a', { type: 'event', event: { kind: 'turn/completed', hub_session_id: 'hub', raw: { params: { turn: { id: 't' } } } } });
+  expect(getQuestionDraft(keyA)).toBeUndefined();
+
+  // hostGeneration change prunes stale drafts for that runner only.
+  setQuestionDraft(keyA, { picked: [], custom: 'old gen draft', preferCustom: true });
+  pruneQuestionDraftsForRunners([{ id: 'a', hostGeneration: 'gen-2' }, { id: 'b', hostGeneration: 'gen' }]);
+  expect(getQuestionDraft(keyA)).toBeUndefined();
+  expect(getQuestionDraft(keyB)).toEqual({ picked: ['Staging'], custom: '', preferCustom: false });
+
+  // resetActionState / resetConnection clears all drafts and command metadata.
+  actions.resetActionState();
+  expect(getQuestionDraft(keyB)).toBeUndefined();
+});
+
+it('reuses stable client_cmd_id across retries after unknown/indeterminate/unconfirmed outcomes and mints a fresh ID only after terminal failure with edited answer', async () => {
+  vi.useFakeTimers();
+  const sentCmdIds: string[] = [];
+  const responses = [
+    () => new Response('boom', { status: 500 }), // command_outcome_unknown
+    () => Response.json({ receipt: { status: 'indeterminate' } }), // indeterminate
+    () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same', response_sent: false } } }), // question_unconfirmed
+    () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), // explicit terminal failure
+    () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), // retry same answer after failure
+    () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same', response_sent: true } } }), // edited answer succeeds
+  ];
+  // Verify dispatchRemoteCommand still returns ok: false for indeterminate receipts.
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ receipt: { status: 'indeterminate' } })));
+  const directIndeterminate = await dispatchRemoteCommand('b', 'hub', 'gen', {
+    action: 'answer_question', question_id: 'same', answer: 'probe',
+  }, 'probe-cmd');
+  expect(directIndeterminate.ok).toBe(false);
+  expect(directIndeterminate.errorCode).toBe('indeterminate');
+
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { client_cmd_id: string };
+    sentCmdIds.push(body.client_cmd_id);
+    return responses.shift()!();
+  }));
+
+  const { actions } = setup();
+  const attemptKey = questionAttemptKey('b', question);
+  setQuestionDraft(attemptKey, { picked: [], custom: 'initial answer', preferCustom: true });
+
+  expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('pending');
+  vi.advanceTimersByTime(1500);
+  expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('pending');
+  vi.advanceTimersByTime(1500);
+  expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('pending');
+  vi.advanceTimersByTime(1500);
+
+  // All three unknown/indeterminate/unconfirmed retries reuse the exact same client_cmd_id.
+  expect(sentCmdIds).toHaveLength(3);
+  expect(new Set(sentCmdIds).size).toBe(1);
+  const stableId = sentCmdIds[0]!;
+
+  // Explicit terminal rejection marks terminalFailure, preserves draft, and reuses ID if answer is unchanged.
+  expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('failed');
+  expect(sentCmdIds[3]).toBe(stableId);
+  expect(getQuestionCommandMeta(attemptKey)?.terminalFailure).toBe(true);
+  expect(getQuestionDraft(attemptKey)?.custom).toBe('initial answer');
+
+  expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('failed');
+  expect(sentCmdIds[4]).toBe(stableId);
+
+  // Editing the answer after an explicit terminal failure mints a fresh client_cmd_id.
+  expect(await actions.answerQuestion(question, 'edited answer', 'b')).toBe('confirmed');
+  expect(sentCmdIds[5]).not.toBe(stableId);
+  expect(getQuestionDraft(attemptKey)).toBeUndefined();
+  expect(getQuestionCommandMeta(attemptKey)).toBeUndefined();
+});
+
+it('renders offline status banner and disables submission while offline in AgentHubQuestionCard', () => {
+  const key = questionAttemptKey('a', question);
+  setQuestionDraft(key, { picked: ['Option A'], custom: 'saved while offline', preferCustom: true });
+  const offlineHtml = renderToStaticMarkup(createElement(AgentHubQuestionCard, {
+    question: { ...question, options: [{ label: 'Option A' }] },
+    busy: false,
+    offline: true,
+    isEn: true,
+    draft: getQuestionDraft(key),
+    onDraftChange: next => setQuestionDraft(key, next),
+    onAnswer: async (): Promise<QuestionAnswerOutcome> => 'confirmed',
+  }));
+  expect(offlineHtml).toContain('role="status"');
+  expect(offlineHtml).toContain('Waiting for connection');
+  expect(offlineHtml).toContain('value="saved while offline"');
+  expect(offlineHtml).toMatch(/<button[^>]*type="submit"[^>]*disabled=""/);
+
+  const onlineHtml = renderToStaticMarkup(createElement(AgentHubQuestionCard, {
+    question: { ...question, options: [{ label: 'Option A' }] },
+    busy: false,
+    offline: false,
+    isEn: true,
+    draft: getQuestionDraft(key),
+    onDraftChange: next => setQuestionDraft(key, next),
+    onAnswer: async (): Promise<QuestionAnswerOutcome> => 'confirmed',
+  }));
+  expect(onlineHtml).not.toContain('Waiting for connection');
+  expect(onlineHtml).toContain('value="saved while offline"');
+  expect(onlineHtml).not.toMatch(/<button[^>]*type="submit"[^>]*disabled=""/);
+});
+

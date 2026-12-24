@@ -22,7 +22,16 @@ interface HookHarness {
   stateUpdates: number;
 }
 
-const harnessBox = vi.hoisted(() => ({ current: null as HookHarness | null }));
+const harnessBox = vi.hoisted(() => ({ current: null as HookHarness | null, highlightCalls: 0 }));
+
+vi.mock('../src/components/MarkdownExtras', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/MarkdownExtras')>();
+  const highlightCodeTokens: typeof actual.highlightCodeTokens = (code, cleanLang) => {
+    harnessBox.highlightCalls += 1;
+    return actual.highlightCodeTokens(code, cleanLang);
+  };
+  return { ...actual, highlightCodeTokens };
+});
 
 function sameDeps(a?: unknown[], b?: unknown[]): boolean {
   if (!a || !b || a.length !== b.length) return false;
@@ -96,6 +105,9 @@ vi.mock('react', async (importOriginal) => {
     useContext(ctx: { _currentValue?: unknown }) {
       return harnessBox.current ? ctx._currentValue : actual.useContext(ctx as never);
     },
+    useSyncExternalStore(sub: () => () => void, getSnap: () => unknown, getServer?: () => unknown) {
+      return harnessBox.current ? (typeof document !== 'undefined' ? getSnap() : (getServer ?? getSnap)()) : actual.useSyncExternalStore(sub, getSnap, getServer);
+    },
   };
 });
 
@@ -126,7 +138,7 @@ import {
   saveScrollPosition,
   yieldToMain,
 } from '../src/utils/experienceContinuity';
-import { renderInlineMarkdown } from '../src/components/MarkdownCodeAndBlocks';
+import { FencedCodeBlock, MarkdownBlockItem, renderInlineMarkdown } from '../src/components/MarkdownCodeAndBlocks';
 import { stepStreamingMarkdownCache } from '../src/components/MarkdownView';
 
 describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
@@ -742,6 +754,46 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
       expect(remoteHtml).not.toContain('ah-tool-body');
     } finally {
       stringifySpy.mockRestore();
+    }
+  });
+
+  it('bypasses syntax highlighting and cache eviction while FencedCodeBlock streams, preserving copy, wrap, findQuery, and diff', async () => {
+    const renderCode = (code: string, isStreaming: boolean, lang = 'ts', findQuery = '') =>
+      renderToStaticMarkup(createElement(FencedCodeBlock, { lang, code, isStreaming, findQuery }));
+    harnessBox.highlightCalls = 0;
+    const settledCode = 'export const settledToken = 42;';
+    expect(renderCode(settledCode, false)).toContain('md-tok-keyword');
+    let streamed = '';
+    let streamingHtml = '';
+    for (let i = 0; i < 135; i += 1) {
+      streamed += `${i ? '\n' : ''}const line_${i} = ${i};`;
+      streamingHtml = renderCode(streamed, true);
+    }
+    expect(harnessBox.highlightCalls).toBe(1);
+    expect(streamingHtml).not.toContain('md-tok-');
+    expect(streamingHtml).toContain('const line_134 = 134;');
+    expect(renderCode(settledCode, false)).toContain('md-tok-keyword');
+    expect(harnessBox.highlightCalls).toBe(1);
+    expect(renderCode(streamed, false)).toContain('md-tok-keyword');
+    expect(renderToStaticMarkup(createElement(MarkdownBlockItem, { block: '```ts\nconst closed = 1;\n```', findQuery: '', blockKey: 'cf', isStreaming: true }))).toContain('md-tok-keyword');
+    expect(renderCode('const needle = 1;', true, 'ts', 'needle')).toContain('<mark class="chat-find-mark">needle</mark>');
+    expect(renderCode('-old\n+new', true, 'diff')).toContain('md-diff-line add');
+    expect(harnessBox.highlightCalls).toBe(3);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    vi.stubGlobal('window', { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout });
+    const props = { lang: 'ts', code: 'const copyMe = true;', isStreaming: true, findQuery: '' };
+    const h = createHarness();
+    try {
+      (collectElements(renderWithHarness(FencedCodeBlock, props, h), 'button')[0]!.props as { onClick: () => void }).onClick();
+      const btns = collectElements(renderWithHarness(FencedCodeBlock, props, h), 'button');
+      expect((btns[0]!.props as { 'aria-pressed'?: boolean })['aria-pressed']).toBe(true);
+      (btns[1]!.props as { onClick: () => void }).onClick();
+      await Promise.resolve().then(() => {});
+      expect(writeText).toHaveBeenCalledWith(props.code);
+    } finally {
+      unmountHarness(h);
+      vi.unstubAllGlobals();
     }
   });
 });

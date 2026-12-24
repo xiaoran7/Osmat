@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { describe, expect, it, vi } from 'vitest';
-import { OSMAT_FRESH_SOCKET_SYMBOL } from '../src/http-resilience.js';
+import { describeFetchError, fetchWithIdempotentRetry, OSMAT_FRESH_SOCKET_SYMBOL } from '../src/http-resilience.js';
 import { MagpieCloudClient, MagpieCloudError, validateMagpieEndpoint } from '../src/magpie-cloud-client.js';
 import {
   asNum,
@@ -673,5 +673,125 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
       activeRequests: 3,
       todayCostUsd: 0.42,
     });
+  });
+
+  it('aggregates series bucket tokens/errors/byAccount, falls back to totals on non-ISO series, caps nested timeout retries, guards NaN retries, clamps limits, and extracts MCP string/empty errors', async () => {
+    const jsonRes = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    // 1. Bucket token/error/byAccount aggregation without pre-summed tokens
+    const recentIso = new Date(Date.now() - 3600_000).toISOString();
+    const bucketPayload = {
+      series: [
+        {
+          time: recentIso, calls: 3, input: 1200, output: 300, cache_read: 400, cost: 0.12, errors: 1,
+          by: {
+            model: { 'claude-opus-4-6': { calls: 2, input: 1000, output: 200, cache_read: 400, cost: 0.1, errors: 1 } },
+            provider: { anthropic: { calls: 2, input: 1000, output: 200, cache_read: 400, cost: 0.1, errors: 1 } },
+            account: { 'acc-main': { calls: 3, input: 1200, output: 300, cache_read: 400, cost: 0.12, errors: 1 } },
+          },
+        },
+        {
+          time: recentIso, calls: 1, input: 500, output: 100, cost: 0.03,
+          by: {
+            model: { 'claude-opus-4-6': { calls: 1, input: 500, output: 100, cost: 0.03, errors: 2 } },
+            account: { 'acc-main': { calls: 1, input: 500, output: 100, cost: 0.03 } },
+          },
+        },
+      ],
+    };
+    const usageClient = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async () => jsonRes(bucketPayload)) as typeof fetch,
+    });
+    const usage = await usageClient.getUsage('24h');
+    expect(usage.byModel[0]).toMatchObject({
+      key: 'claude-opus-4-6', requests: 3, inputTokens: 1500, outputTokens: 300, cacheReadTokens: 400, totalTokens: 1800, errors: 3,
+    });
+    expect(usage.byAccount[0]).toMatchObject({
+      key: 'acc-main', requests: 4, inputTokens: 1700, outputTokens: 400, cacheReadTokens: 400, totalTokens: 2100, errors: 1,
+    });
+
+    // 2. Non-ISO series falls back to totals/summary
+    const nonIsoPayload = {
+      series: [{ time: '2026-W52', calls: 5, input: 999, output: 111 }],
+      totals: { requests: 12, input_tokens: 4000, output_tokens: 1000, cost_usd: 0.45 },
+      by_account: [{ account: 'acc-fallback', requests: 12, input_tokens: 4000, output_tokens: 1000, cost_usd: 0.45 }],
+    };
+    expect(summarizeUsageWindowFromSeries(nonIsoPayload, '24h')).toBeNull();
+    const fallbackClient = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async () => jsonRes(nonIsoPayload)) as typeof fetch,
+    });
+    const fallbackUsage = await fallbackClient.getUsage('24h');
+    expect(fallbackUsage).toMatchObject({ requests: 12, totalTokens: 5000, costUsd: 0.45 });
+    expect(fallbackUsage.byAccount[0]?.key).toBe('acc-fallback');
+
+    // 3. Nested TimeoutError in cause & AggregateError caps retries at 2 total attempts; NaN maxRetries falls back to 1
+    const wrappedTimeout = new TypeError('fetch failed', { cause: new DOMException('timed out', 'TimeoutError') });
+    expect(describeFetchError(wrappedTimeout, 5000).timedOut).toBe(true);
+    const aggTimeout = new AggregateError([new Error('connect failed'), new DOMException('aborted', 'AbortError')], 'all failed');
+    expect(describeFetchError(aggTimeout, 5000).timedOut).toBe(true);
+
+    let timeoutAttempts = 0;
+    await expect(
+      fetchWithIdempotentRetry({
+        fetchImpl: (async () => {
+          timeoutAttempts += 1;
+          throw wrappedTimeout;
+        }) as typeof fetch,
+        url: 'http://127.0.0.1:3425/api/hello',
+        init: { method: 'GET' },
+        timeoutMs: 1000,
+        maxRetries: 3,
+        retryBaseDelayMs: 0,
+      }),
+    ).rejects.toThrow('fetch failed');
+    expect(timeoutAttempts).toBe(2);
+
+    let nanAttempts = 0;
+    await expect(
+      fetchWithIdempotentRetry({
+        fetchImpl: (async () => {
+          nanAttempts += 1;
+          throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('socket drop'), { code: 'UND_ERR_SOCKET' }) });
+        }) as typeof fetch,
+        url: 'http://127.0.0.1:3425/api/hello',
+        init: { method: 'GET' },
+        timeoutMs: 1000,
+        maxRetries: Number.NaN,
+        retryBaseDelayMs: Number.NaN,
+      }),
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(nanAttempts).toBe(2);
+
+    // 4. Integer limit clamping on getUsageRequests & getTrace + MCP string/empty JSON-RPC errors
+    const seenUrls: string[] = [];
+    const guardClient = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async (input, init) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes('/v1/magpie/mcp/')) {
+          const req = JSON.parse(String(init?.body ?? '{}')) as { id: string; method: string; params?: { name?: string } };
+          const error = req.method === 'tools/list' ? 'server busy' : req.params?.name === 'empty_msg' ? { code: -32000, message: '   ' } : 'tool denied';
+          return jsonRes({ jsonrpc: '2.0', id: req.id, error });
+        }
+        return jsonRes({ items: [], entries: [] });
+      }) as typeof fetch,
+    });
+    await guardClient.getUsageRequests({ limit: Number.NaN });
+    await guardClient.getUsageRequests({ limit: 12.9 });
+    await guardClient.getTrace(Number.NaN);
+    await guardClient.getTrace(250.4);
+    expect(seenUrls.slice(0, 4)).toEqual([
+      'http://127.0.0.1:3425/v1/magpie/usage/requests?limit=30',
+      'http://127.0.0.1:3425/v1/magpie/usage/requests?limit=12',
+      'http://127.0.0.1:3425/v1/magpie/trace?limit=30',
+      'http://127.0.0.1:3425/v1/magpie/trace?limit=100',
+    ]);
+    expect(await guardClient.listMcpTools('demo')).toMatchObject({ ok: false, error: 'server busy' });
+    expect(await guardClient.callMcpTool('demo', 'run', {})).toMatchObject({ ok: false, error: 'tool denied' });
+    expect(await guardClient.callMcpTool('demo', 'empty_msg', {})).toMatchObject({ ok: false, error: 'MCP error' });
   });
 });

@@ -1,5 +1,7 @@
 package dev.tanner.osmat
 
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.keepalive.GatewayStreamHub
 import dev.tanner.osmat.keepalive.LoopbackControlServer
@@ -9,6 +11,7 @@ import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
+import dev.tanner.osmat.privilege.ShizukuRuntimeProbe
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -23,6 +26,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -507,9 +511,33 @@ class LoopbackControlServerTest {
         val tempRoot = Files.createTempDirectory("osmat-arm-endpoint-").toFile()
         val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
         val enrolledKp = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        var binderAlive = true
+        var permissionGranted = true
+        var keyguardLocked = false
+        val readyProbe = object : ShizukuRuntimeProbe {
+            override fun isPackageInstalled(): Boolean = true
+            override fun pingBinder(): Boolean = binderAlive
+            override fun getVersion(): Int = 13
+            override fun getUid(): Int = 2000
+            override fun isPreV11(): Boolean = false
+            override fun checkSelfPermission(): Int =
+                if (permissionGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+            override fun requestPermission(requestCode: Int) {}
+            override fun bindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection): Boolean = false
+            override fun unbindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection, remove: Boolean) {}
+            override fun registerListeners(
+                onBinderReceived: Shizuku.OnBinderReceivedListener,
+                onBinderDead: Shizuku.OnBinderDeadListener,
+                onPermissionResult: Shizuku.OnRequestPermissionResultListener,
+            ) {}
+        }
         val shizukuMgr = ShizukuBinderManager(
             context = null,
-            controller = ShizukuController(hardwarePublicKeyProvider = { enrolledKp.public }),
+            controller = ShizukuController(
+                isKeyguardLockedProvider = { keyguardLocked },
+                hardwarePublicKeyProvider = { enrolledKp.public },
+            ),
+            probe = readyProbe,
         )
         try {
             LoopbackControlServer(
@@ -561,7 +589,45 @@ class LoopbackControlServerTest {
                 }.joinToString("") { "%02x".format(it) }
                 val (armedCode, armedBody) = rawSocketHttp(port, "POST", "/v1/android/shizuku/arm", body = """{"signatureHex":"$realSigHex"}""")
                 assertEquals(200, armedCode)
-                assertEquals(true, json.parseToJsonElement(armedBody).jsonObject["armed"]?.jsonPrimitive?.booleanOrNull)
+                val armedJson = json.parseToJsonElement(armedBody).jsonObject
+                assertEquals(true, armedJson["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(true, armedJson["armed"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(true, armedJson["shizuku"]?.jsonObject?.get("armed")?.jsonPrimitive?.booleanOrNull)
+
+                // 4b. Unready states (dead binder, missing permission, locked keyguard) MUST return 409 fail-closed
+                fun requestSignedArm(): Pair<Int, String> {
+                    val (_, chBody) = rawSocketHttp(port, "POST", "/v1/android/shizuku/challenge", body = "{}")
+                    val chBytes = Base64.getUrlDecoder().decode(
+                        json.parseToJsonElement(chBody).jsonObject["challengeBase64"]!!.jsonPrimitive.content,
+                    )
+                    val sigHex = Signature.getInstance("SHA256withECDSA").run {
+                        initSign(enrolledKp.private); update(chBytes); sign()
+                    }.joinToString("") { "%02x".format(it) }
+                    return rawSocketHttp(port, "POST", "/v1/android/shizuku/arm", body = """{"signatureHex":"$sigHex"}""")
+                }
+                fun assertArmRejected409(expectedCode: String) {
+                    val (code, body) = requestSignedArm()
+                    assertEquals(409, code)
+                    val obj = json.parseToJsonElement(body).jsonObject
+                    assertEquals(false, obj["ok"]?.jsonPrimitive?.booleanOrNull)
+                    assertEquals(false, obj["armed"]?.jsonPrimitive?.booleanOrNull)
+                    assertEquals(false, obj["shizuku"]?.jsonObject?.get("armed")?.jsonPrimitive?.booleanOrNull)
+                    assertEquals(expectedCode, obj["code"]?.jsonPrimitive?.content)
+                    assertFalse(server.shizukuManager.controller.isArmed)
+                }
+
+                server.shizukuManager.controller.disarm()
+                binderAlive = false
+                assertArmRejected409("SHIZUKU_NOT_RUNNING")
+
+                binderAlive = true
+                permissionGranted = false
+                assertArmRejected409("SHIZUKU_PERMISSION_NEEDED")
+
+                permissionGranted = true
+                keyguardLocked = true
+                assertArmRejected409("USER_UNLOCK_REQUIRED")
+                keyguardLocked = false
 
                 // 5. HTTP /v1/config preserves stored API key unless clearApiKey = true
                 rawSocketHttp(port, "POST", "/v1/config", body = """{"apiBaseUrl":"http://127.0.0.1:3425","apiKey":"sk-keep-via-http-9999"}""")
