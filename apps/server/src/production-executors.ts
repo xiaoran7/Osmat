@@ -236,7 +236,7 @@ export type ServerHostToolWorkspace = Pick<WorkspaceOperations, 'readFile'> & {
 
 export interface InteractiveTerminalContext {
   workspace: Pick<ServerHostToolWorkspace, 'rootDir'>;
-  shellError?: (command: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined;
   sessionCwds: Map<string, string>;
   skipAdbProbe?: boolean;
   adbBinPath?: string;
@@ -269,7 +269,7 @@ export async function executeInteractiveTerminal(
     };
   }
 
-  const blocked = ctx.shellError?.(command);
+  const blocked = ctx.shellError?.(command, activeCwd);
   if (blocked) {
     return { ok: false, engine, cwd: activeCwd, exitCode: 126, stdout: '', stderr: blocked, durationMs: 0, timedOut: false };
   }
@@ -404,7 +404,7 @@ export async function executeInteractiveTerminal(
 
 export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHandlers> {
   workspace: ServerHostToolWorkspace;
-  shellError?: (command: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined;
   desktopBridge?: DesktopNativeBridge;
   sessionId?: string;
   sessionCwds?: Map<string, string>;
