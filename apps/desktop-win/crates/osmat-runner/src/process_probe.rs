@@ -500,6 +500,23 @@ pub fn backup_and_disable_legacy_startup_files(
     Ok(moved)
 }
 
+/// Disables legacy Startup launchers only after `osmat-runner` has started successfully.
+/// Leaves legacy Startup files untouched when `start_ok` or `disable_legacy_autostart` is false.
+pub fn disable_legacy_startup_after_start(
+    start_ok: bool,
+    disable_legacy_autostart: bool,
+    startup_dir: Option<&Path>,
+    backup_dir: &Path,
+) -> Result<Vec<String>, String> {
+    if !start_ok || !disable_legacy_autostart {
+        return Ok(Vec::new());
+    }
+    let Some(dir) = startup_dir else {
+        return Ok(Vec::new());
+    };
+    backup_and_disable_legacy_startup_files(dir, backup_dir)
+}
+
 pub fn probe_local_runner_live(
     port: u16,
     osmat_dir: &Path,
