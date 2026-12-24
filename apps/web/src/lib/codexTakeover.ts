@@ -130,6 +130,32 @@ export async function releaseSessionControl(
   return { ...session, controlConnected: false, executionState: binding.execution_state, currentTurnId: binding.current_turn_id };
 }
 
+function isSettleablePreview(session: RemoteSessionInfo, runner: RemoteRunnerInfo): boolean {
+  const pid = session.providerSessionId?.trim().toLowerCase();
+  if (!pid || session.executionState !== 'unknown' || session.controlConnected ||
+      session.currentTurnId !== null || session.desktopActive) return false;
+  const candidate = runner.candidates.find(c => c.providerSessionId.trim().toLowerCase() === pid);
+  return candidate?.desktopActive === false;
+}
+
+function enrichTakeoverSessions(
+  sessions: readonly RemoteSessionInfo[],
+  runner: RemoteRunnerInfo,
+): RemoteSessionInfo[] {
+  return enrichSessionsWithRunners(sessions, [runner]).map((item, idx) => {
+    const raw = sessions[idx]!;
+    if (isSettleablePreview(raw, runner)) return { ...item, online: raw.online && item.online };
+    return {
+      ...item,
+      online: raw.online && item.online,
+      executionState: raw.executionState,
+      controlConnected: raw.controlConnected,
+      currentTurnId: raw.currentTurnId,
+      desktopActive: raw.desktopActive,
+    };
+  });
+}
+
 export async function takeOverIdleCodex(
   target: RemoteSessionInfo, signal: AbortSignal, progress: (phase: ControlProgress) => void, localDirect = false,
 ) {
@@ -163,15 +189,13 @@ export async function takeOverIdleCodex(
       runner = hello.runner ?? undefined;
     }
     const matches = snapshot.sessions.filter(item => item.runnerId === target.runnerId &&
-      item.providerSessionId?.toLowerCase() === target.providerSessionId?.toLowerCase());
-    const session = matches.find(item => item.hubSessionId === target.hubSessionId);
-    if (!runner || runner.hostGeneration !== target.hostGeneration || !session) throw Error('无法确认当前会话，已停止接管');
+      item.providerSessionId?.trim().toLowerCase() === target.providerSessionId?.trim().toLowerCase());
+    if (!runner || runner.hostGeneration !== target.hostGeneration) throw Error('无法确认当前会话，已停止接管');
     // Runner preview bindings are stored as unknown. Only fresh, explicit desktop inactivity can settle a preview.
-    const candidate = runner.candidates.find(c => c.providerSessionId.trim().toLowerCase() === session.providerSessionId?.trim().toLowerCase());
-    const preview = session.executionState === 'unknown' && !session.controlConnected && session.currentTurnId === null &&
-      !session.desktopActive && candidate?.desktopActive === false;
-    const active = preview ? enrichSessionsWithRunners([session], [runner])[0]! : session;
-    const binding = idleCodexBinding(active, runner, matches.filter(item => item !== session));
+    const enriched = enrichTakeoverSessions(matches, runner);
+    const active = enriched.find(item => item.hubSessionId === target.hubSessionId);
+    if (!active) throw Error('无法确认当前会话，已停止接管');
+    const binding = idleCodexBinding(active, runner, enriched.filter(item => item !== active));
     if (!binding) throw Error('无法确认会话空闲，已停止接管');
     signal.throwIfAborted();
     if (binding.controlConnected) return binding;
