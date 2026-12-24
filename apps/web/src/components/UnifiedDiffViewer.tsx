@@ -9,6 +9,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { ParsedDiffLine } from '../lib/universalDiffParser';
 import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { IconCheck, IconCopy } from './Icons';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 export interface UnifiedDiffViewerProps {
   lines: ReadonlyArray<ParsedDiffLine>;
@@ -64,7 +65,11 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
           </button>
         </div>
       ) : null}
-      <div className="ah-diff-viewer mono">
+      <ScrollableCodeRegion
+        as="div"
+        className="ah-diff-viewer mono"
+        aria-label={isEn ? 'Unified diff' : '代码差异'}
+      >
         {visibleLines.map((line, idx) => (
           <div key={idx} className={`ah-diff-line is-${line.kind}${hasLineNums ? ' has-gutter' : ''}`}>
             {hasLineNums ? (
@@ -91,7 +96,7 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
             </button>
           </div>
         ) : null}
-      </div>
+      </ScrollableCodeRegion>
     </div>
   );
 });

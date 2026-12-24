@@ -67,6 +67,16 @@ export interface ModelDescriptor {
     input: Array<'text' | 'image' | 'pdf' | 'audio'>;
     output: Array<'text' | 'image'>;
   };
+  /** True when the upstream gateway omitted input modality metadata and Osmat fell back locally. */
+  modalitiesUnknown?: boolean;
+  /** True when the upstream gateway omitted context window metadata and Osmat fell back locally. */
+  contextWindowUnknown?: boolean;
+  /** True when the upstream gateway omitted max output token metadata and Osmat fell back locally. */
+  maxOutputTokensUnknown?: boolean;
+  /** True when the upstream gateway omitted reasoning capability metadata and Osmat fell back locally. */
+  reasoningUnknown?: boolean;
+  /** True when the upstream gateway omitted reasoning effort metadata and Osmat fell back locally. */
+  supportedEffortsUnknown?: boolean;
   preferredWireApi: WireProtocol;
   isVirtualGroup?: boolean;
   price?: ModelPricePerMillion;
