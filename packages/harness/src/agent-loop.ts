@@ -589,16 +589,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const repeatCheck = evaluateRepeatCallStep({
         call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: decision.enabledGuards,
       });
-      lastCallSig = repeatCheck.lastCallSig;
-      const recordCall = () => {
-        consecutiveRepeats = repeatCheck.candidateRepeats;
-        lastCallName = call.name;
-        lastCallInput = call.input;
-        lastCallSig = repeatCheck.currentSig;
-      };
+      consecutiveRepeats = repeatCheck.candidateRepeats;
+      lastCallName = call.name;
+      lastCallInput = call.input;
+      lastCallSig = repeatCheck.currentSig;
 
       if (repeatCheck.blocked && repeatCheck.blockedMessage) {
-        recordCall();
         recordGuard('repeat-call-circuit-breaker');
         emitToolExchange(call, 'blocked', repeatCheck.blockedMessage, true);
         emitToolEnd(turn, call, 'blocked', true, repeatCheck.blockedMessage, toolStartMs);
@@ -636,14 +632,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
       let pauseForApproval: { code: string; reason: string } | undefined;
       if (call.name === 'tool_search') {
-        recordCall();
         const payload = executeProgressiveToolSearch({
           call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry,
         });
         emitToolExchange(call, 'completed', payload, false);
         emitToolEnd(turn, call, 'completed', false, payload, toolStartMs);
       } else if (call.name === 'context_checkpoint') {
-        recordCall();
         const cp = evaluateContextCheckpointCall({
           input: call.input, entries, leaf: lastEntryId, prompt, keepRecentTurns,
           hasPending: Boolean(pendingCheckpoint), meter,
@@ -652,7 +646,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolExchange(call, 'completed', cp.content, false);
         emitToolEnd(turn, call, 'completed', false, cp.content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
-        recordCall();
         if (prefetchedSub) consumedSubagentIndices.add(callIdx);
         const subOutcome = prefetchedSub
           ? await prefetchedSub.promise
@@ -682,12 +675,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         const executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']> = originalExtraName
           ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
           : options.extraToolExecutor;
-        const ranExtra = await executeExtraToolSafely({
+        await executeExtraToolSafely({
           call, executor, signal,
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });
-        if (ranExtra) recordCall();
       } else {
         let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
         if (prefetchedEntry) {
@@ -713,8 +705,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           lastCallInput = null;
           lastCallSig = null;
           consecutiveRepeats = 0;
-        } else {
-          recordCall();
         }
 
         if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);

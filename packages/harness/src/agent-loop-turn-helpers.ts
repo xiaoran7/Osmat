@@ -503,7 +503,7 @@ export function resolveRepeatCallBlockThreshold(call: {
 }
 
 export function evaluateRepeatCallStep(params: {
-  call: { name: string; input: Record<string, unknown> };
+  call: { name: string; input: Record<string, unknown>; inputJson?: string; parseError?: string };
   lastCallName: string;
   lastCallInput: unknown;
   lastCallSig: string | null;
@@ -520,7 +520,13 @@ export function evaluateRepeatCallStep(params: {
   let lastCallSig = params.lastCallSig;
   let currentSig: string | null = null;
   let isSameAsLast = false;
-  if (call.name === lastCallName) {
+  if (call.parseError) {
+    currentSig = `${call.name}:parseError:${JSON.stringify(call.inputJson ?? '')}:${JSON.stringify(call.parseError)}`;
+    if (call.name === lastCallName) {
+      if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
+      isSameAsLast = currentSig === lastCallSig;
+    }
+  } else if (call.name === lastCallName) {
     if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
     currentSig = `${call.name}:${stableJson(call.input)}`;
     isSameAsLast = currentSig === lastCallSig;
