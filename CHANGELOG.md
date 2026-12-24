@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 发版归档与桌面 Hub 打包加固（`scripts/release-sync.mjs`、`scripts/bundle-desktop-hub.mjs`）：`archiveDeliverables` 新增内嵌版本新鲜度校验（归档与清理旧包前先验证 `hub/osmat-hub.mjs` 与双 ABI Android APK `AndroidManifest.xml` 匹配 `package.json` 版本），计算字节大小与 64 位小写十六进制 SHA-256，校验后以临时文件重命名方式原子写入并回读验证 `latest.json`，验证通过后再清理旧 `Osmat-v*` 安装包；`--windows-only` 安全保留同版本且磁盘校验一致的 Android 资产条目，并在 `latest.json` 指向已删或失配 APK 时快速失败；`readConfiguredReleaseBase` 支持剥离可选前导 `export ` 前缀与未加引号行内 `#` 注释（保留单/双引号内 `#`）；`bundle-desktop-hub.mjs` 拷贝 `playwright-core` 前先清理双目标目录残留文件，且默认强制要求 `target/release/osmat-win-driver.exe`（仅显式传 `--allow-debug-driver` 或 `OSMAT_ALLOW_DEBUG_DRIVER=1` 允许回退调试驱动）。
+
 ### 2026-12-23 · 远端会话推荐后续追问对齐与纯黑底板背景冲突提示
 
 - `AgentHubMainStage` 接入 `chatPrefs.suggestedReplies` 并复用 `buildContextualFollowups` 与 `.timeline-followup-row`/`.timeline-followup-chip`：在最后一轮已完成的最终助手回复下展示上下文后续追问，点击后通过 `dispatchPayload` 发送 `{ prompt: chip }`，在会话运行中、流式输出、展示"继续这一步"或正文为空时自动隐藏，无法立即投递时禁用按钮。
