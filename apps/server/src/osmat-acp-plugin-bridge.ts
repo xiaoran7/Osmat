@@ -125,7 +125,10 @@ const VERSION = ${safeVersion};
 const DEFAULT_DATA_DIR = ${safeDataDir};
 const activeRuns = new Map();
 const cancelGenerations = new Map();
+const sessionChains = new Map();
 const MAX_CANCEL_GENERATIONS = 256;
+let stdinClosed = false;
+process.stdout.on('error', () => {});
 
 function bumpCancelGeneration(sid) {
   if (!sid) return 0;
@@ -405,7 +408,7 @@ async function handleRequest(req) {
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
     const expectedCancelGen = typeof req._cancelGen === 'number' ? req._cancelGen : (cancelGenerations.get(sid) || 0);
-    if ((cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+    if (stdinClosed || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
       sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       return;
     }
@@ -416,7 +419,7 @@ async function handleRequest(req) {
       if (!reg.ok) { sendErr(id, -32602, reg.message); return; }
       workspacePath = reg.path;
     }
-    if ((cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+    if (stdinClosed || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
       sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       return;
     }
@@ -496,6 +499,30 @@ async function handleRequest(req) {
                 content: [{ type: 'content', content: { type: 'text', text } }],
               });
             }
+          } else if (evType === 'approval_needed') {
+            const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
+            if (approvalId && !runState.cancelled && !ac.signal.aborted) {
+              const toolName = typeof payload?.toolName === 'string' && payload.toolName.trim() ? payload.toolName.trim() : 'tool';
+              const code = typeof payload?.code === 'string' && payload.code.trim() ? payload.code.trim() : 'APPROVAL_REQUIRED';
+              const resolvedRunId = runState.runId || (typeof payload?.runId === 'string' ? payload.runId.trim() : '');
+              try {
+                const denyRes = await hubFetch('/v1/approvals/' + encodeURIComponent(approvalId), {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    approved: false,
+                    sessionId: sid,
+                    ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+                    reason: 'ACP plugin bridge does not support interactive approvals (capabilities.approvals=false); denied ' + toolName + ' (' + code + ').',
+                  }),
+                }, 4000);
+                if (!denyRes.ok && denyRes.status !== 404 && denyRes.status !== 409) {
+                  throw new Error('Failed to deny approval ' + approvalId + ' (HTTP ' + denyRes.status + ')');
+                }
+              } catch (denyErr) {
+                if (!runState.cancelled && !ac.signal.aborted) throw denyErr;
+              }
+            }
           } else if (evType === 'run_error') {
             if (payload?.aborted === true) {
               abortedExternally = true;
@@ -526,7 +553,6 @@ async function handleRequest(req) {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -536,8 +562,39 @@ rl.on('line', (line) => {
   if (parsed?.method === 'session/prompt') {
     const sid = stripPrefix(parsed?.params?.sessionId || parsed?.params?.session_id || '');
     parsed._cancelGen = cancelGenerations.get(sid) || 0;
+    const queueKey = sid || '__global__';
+    const prev = sessionChains.get(queueKey) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => handleRequest(parsed))
+      .catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
+    sessionChains.set(queueKey, next);
+    void next.finally(() => {
+      if (sessionChains.get(queueKey) === next) sessionChains.delete(queueKey);
+    });
+    return;
   }
-  chain = chain.then(() => handleRequest(parsed)).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
+  void handleRequest(parsed).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
+});
+rl.on('close', () => {
+  stdinClosed = true;
+  for (const [sid, rec] of activeRuns.entries()) {
+    bumpCancelGeneration(sid);
+    rec.cancelled = true;
+    if (rec.runId) {
+      if (rec.headerAbortTimer) { clearTimeout(rec.headerAbortTimer); rec.headerAbortTimer = null; }
+      if (!rec.abortSent) {
+        rec.abortSent = true;
+        void hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+      }
+      rec.ac.abort();
+    } else if (!rec.headerAbortTimer) {
+      rec.headerAbortTimer = setTimeout(() => {
+        if (!rec.runId) rec.ac.abort();
+      }, 1500);
+      rec.headerAbortTimer.unref?.();
+    }
+  }
 });
 `;
 }

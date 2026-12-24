@@ -301,6 +301,34 @@ describe('CommandPaletteModal & CheckpointsModal accessibility', () => {
     expect(checkpointsHtml).toMatch(/aria-pressed="true"[^>]*>Current session/);
     expect(checkpointsHtml).toMatch(/aria-pressed="false"[^>]*>All checkpoints/);
   });
+
+  it('ignores IME composing Enter in CommandPaletteModal and executes active command only on confirmed Enter', () => {
+    const openContextSidebar = vi.fn();
+    const store = makeStubStore({ openContextSidebar });
+    let paletteTree: ReactNode = null;
+    function PaletteInspector() {
+      paletteTree = CommandPaletteModal({ store, themeMode: 'light', onToggleQuickTheme: () => {} });
+      return null;
+    }
+    renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: () => {} }, createElement(PaletteInspector)));
+
+    const input = findElement(paletteTree, (el) => el.type === 'input' && el.props.type === 'search')!;
+    const onKeyDown = input.props.onKeyDown as (e: Record<string, unknown>) => void;
+
+    // 1. IME composing Enter (isComposing / keyCode 229 / key='Process') must NOT trigger command or preventDefault
+    const preventComposing = vi.fn();
+    onKeyDown({ key: 'Enter', isComposing: true, preventDefault: preventComposing, timeStamp: 100 });
+    onKeyDown({ key: 'Enter', nativeEvent: { keyCode: 229 }, preventDefault: preventComposing, timeStamp: 110 });
+    onKeyDown({ key: 'Process', preventDefault: preventComposing, timeStamp: 120 });
+    expect(preventComposing).not.toHaveBeenCalled();
+    expect(openContextSidebar).not.toHaveBeenCalled();
+
+    // 2. Real Enter executes the active command
+    const preventReal = vi.fn();
+    onKeyDown({ key: 'Enter', isComposing: false, nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault: preventReal, timeStamp: 500 });
+    expect(preventReal).toHaveBeenCalledTimes(1);
+    expect(openContextSidebar).toHaveBeenCalledWith('overview');
+  });
 });
 
 describe('ComposerSlashAndFileMenu & dual-track composer combobox parity', () => {

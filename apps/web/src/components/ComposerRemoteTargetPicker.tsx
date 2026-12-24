@@ -443,7 +443,8 @@ export function ComposerRemoteAgentPopover({
     panelRef,
     triggerRef: anchorRef,
     initialFocus: () =>
-      panelRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not(:disabled), [role="option"]:not(:disabled)') ??
+      panelRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not(:disabled)') ??
+      panelRef.current?.querySelector<HTMLElement>('[role="option"]:not(:disabled)') ??
       panelRef.current,
   });
   const devices = [...runners].sort((left, right) =>

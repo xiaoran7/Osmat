@@ -18,6 +18,7 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Dispatch,
+  type MutableRefObject,
   type SetStateAction,
 } from 'react';
 import { MESSAGES } from '../i18n/messages';
@@ -114,6 +115,7 @@ export interface AgentHubComposerProps {
   onEditQueued: () => void;
   onCancelQueued: () => void;
   onToast?: (message: string) => void;
+  isInputActiveRef?: MutableRefObject<() => boolean>;
 }
 
 export type RemoteAttachmentSizeStatus = 'ok' | 'empty' | 'too_large';
@@ -279,6 +281,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   onEditQueued,
   onCancelQueued,
   onToast,
+  isInputActiveRef,
 }: AgentHubComposerProps) {
   const inputId = useId();
   const locale = isEn ? 'en' : 'zh';
@@ -305,6 +308,17 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
   if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
   const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? sessionScopeKey : null });
+  const voiceActiveRef = useRef(voice.active);
+  voiceActiveRef.current = voice.active;
+  useEffect(() => {
+    if (!isInputActiveRef) return;
+    isInputActiveRef.current = () => {
+      if (imeGuard.isComposing() || voiceActiveRef.current) return true;
+      const el = textareaRef.current;
+      return Boolean(el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd);
+    };
+    return () => { isInputActiveRef.current = () => false; };
+  }, [imeGuard, isInputActiveRef]);
 
   const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {

@@ -295,6 +295,7 @@ export interface OsmatProductStore {
   terminalHistory: TerminalHistoryItem[];
   commandHistoryRing: string[];
   execTerminalCommand: (command: string, engineOverride?: TerminalEngineKind) => Promise<TerminalExecResult>;
+  cancelTerminalCommand: () => void;
   clearTerminalHistory: () => void;
   sendTerminalToChat: (item: TerminalHistoryItem) => void;
   androidStatus: Record<string, unknown> | null;

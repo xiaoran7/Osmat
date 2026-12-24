@@ -725,3 +725,51 @@ export function writeBootstrapSwrSnapshot(
     lastBootstrapSwrAt = now;
   } catch { /* ignore quota errors */ }
 }
+
+export function abortedTerminalExecResult(engine: TerminalEngineKind, cwd: string): TerminalExecResult {
+  return { ok: false, engine, cwd, exitCode: 130, stdout: '', stderr: '命令已取消。', durationMs: 0, timedOut: false };
+}
+
+export interface ProductTerminalExecParams {
+  engine: TerminalEngineKind;
+  command: string;
+  cwd?: string;
+  workspacePath?: string;
+  sessionId?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export async function runProductTerminalExec(
+  params: ProductTerminalExecParams,
+  deps: {
+    mode: ConnectionRuntimeMode;
+    resolveHubApiUrl: (path: string) => string;
+    resolveAndroidNativeUrl: (path: string) => string | null;
+    fetchJson: (url: string, init?: RequestInit, timeoutMs?: number) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }>;
+    jsonPost: (method: string, body: unknown) => RequestInit;
+  },
+): Promise<TerminalExecResult> {
+  const { signal, ...payload } = params;
+  const abortedResult = () => abortedTerminalExecResult(params.engine, params.cwd ?? '');
+  if (signal?.aborted) return abortedResult();
+  const reqInit = (body: unknown): RequestInit => (signal ? { ...deps.jsonPost('POST', body), signal } : deps.jsonPost('POST', body));
+  if (deps.mode === 'server-hub') {
+    const res = await deps.fetchJson(deps.resolveHubApiUrl('/v1/terminal/exec'), reqInit(payload), params.timeoutMs ?? 25_000);
+    if (signal?.aborted) return abortedResult();
+    if (res.data && typeof res.data.exitCode === 'number') return res.data as unknown as TerminalExecResult;
+  }
+  const androidTarget = deps.resolveAndroidNativeUrl(params.engine === 'termux' ? '/v1/android/termux/exec' : '/v1/android/terminal/exec');
+  if (androidTarget) {
+    const body = params.engine === 'termux'
+      ? { command: params.command, workdir: params.cwd, timeoutMs: params.timeoutMs }
+      : { command: params.command, sessionId: params.sessionId ?? 'default', engine: params.engine === 'shizuku-shell' ? 'shizuku-shell' : 'posix', timeoutMs: params.timeoutMs };
+    const res = await deps.fetchJson(androidTarget, reqInit(body), params.timeoutMs ?? 25_000);
+    if (signal?.aborted) return abortedResult();
+    if (res.data) return formatAndroidTerminalExecResult(params.engine, params.cwd ?? '', res.data);
+  }
+  return {
+    ok: false, engine: params.engine, cwd: params.cwd || '', exitCode: 127, stdout: '',
+    stderr: '尚未连接本机服务或手机端服务，无法执行命令。', durationMs: 0, timedOut: false,
+  };
+}
