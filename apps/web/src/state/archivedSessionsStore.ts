@@ -135,6 +135,12 @@ export function isUnsupportedArchiveGatewayError(error: unknown): boolean {
   return codes.some((code) => UNSUPPORTED_CODE_RE.test(code));
 }
 
+export function formatArchiveSyncFailureToast(kind?: ArchiveFailureKind): string {
+  return kind === 'unsupported'
+    ? '当前网关不支持跨设备归档同步，归档仅保存在本机'
+    : '归档已保存在本机，稍后重试同步';
+}
+
 export function getArchiveSyncCapability(): ArchiveSyncCapability {
   return cachedCapabilitySnapshot;
 }

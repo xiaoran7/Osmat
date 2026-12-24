@@ -31,6 +31,7 @@ describe('local-runner-protocol event & host_generation helpers', () => {
         ok: true,
         local_direct: true,
         truncated: true,
+        snapshot_required: true,
         events: [],
         cursor: 120,
         server_cursor: 120,

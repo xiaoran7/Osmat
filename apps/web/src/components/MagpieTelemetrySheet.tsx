@@ -9,7 +9,7 @@
  * Adheres to `ui-design` Rules 1, 10, 11 and `modern-web-guidance` accessible `tabs` pattern.
  * Author: Tanner
  */
-import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import '../styles/magpie-plugin.css';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
 import {
@@ -56,11 +56,27 @@ export function MagpieTelemetrySheet({
   const [activeTab, setActiveTab] = useState<MagpieTabId>('quotas');
   const [mcpTestOutput, setMcpTestOutput] = useState<string>('');
   const [testingServer, setTestingServer] = useState<string | null>(null);
+  const mcpProbeAbortRef = useRef<AbortController | null>(null);
+  const mcpProbeSeqRef = useRef<number>(0);
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
   const isConnected = Boolean(dashboard?.ok) && !refreshError;
   const errorMessage = refreshError || dashboard?.error || null;
+
+  useEffect(() => {
+    mcpProbeSeqRef.current += 1;
+    mcpProbeAbortRef.current?.abort();
+    mcpProbeAbortRef.current = null;
+    setTestingServer(null);
+    setMcpTestOutput('');
+  }, [config.enabled, config.effectiveBaseUrl]);
+
+  useEffect(() => () => {
+    mcpProbeSeqRef.current += 1;
+    mcpProbeAbortRef.current?.abort();
+    mcpProbeAbortRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!inline || !config.enabled) return;
@@ -81,12 +97,22 @@ export function MagpieTelemetrySheet({
   };
 
   const handleQuickMcpPing = async (serverName: string) => {
+    if (!config.enabled || !config.effectiveBaseUrl) return;
+    const seq = ++mcpProbeSeqRef.current;
+    mcpProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    mcpProbeAbortRef.current = controller;
     setTestingServer(serverName);
     setMcpTestOutput('');
     try {
-      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, await magpiePlugin.listMcpTools(serverName)));
+      const res = await magpiePlugin.listMcpTools(serverName, { signal: controller.signal });
+      if (seq !== mcpProbeSeqRef.current || controller.signal.aborted) return;
+      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res));
     } finally {
-      setTestingServer(null);
+      if (seq === mcpProbeSeqRef.current) {
+        if (mcpProbeAbortRef.current === controller) mcpProbeAbortRef.current = null;
+        setTestingServer(null);
+      }
     }
   };
 
@@ -125,7 +151,7 @@ export function MagpieTelemetrySheet({
               type="button"
               className="btn btn-compact btn-subtle"
               disabled={loadingDashboard}
-              onClick={() => void magpiePlugin.refreshDashboard()}
+              onClick={() => void magpiePlugin.refreshDashboard(win, { forceRefresh: true })}
             >
               <IconRefresh size={13} />
               <span>{loadingDashboard ? '同步中…' : '刷新'}</span>

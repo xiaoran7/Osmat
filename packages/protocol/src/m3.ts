@@ -44,4 +44,5 @@ export interface AndroidEdgeBuildReport {
   embeddedTermuxBundled: boolean;
   purifiedModules: string[];
   connectedDevices: ConnectedAdbDeviceInfo[];
+  sampledAt?: string;
 }

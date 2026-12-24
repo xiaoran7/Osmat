@@ -10,7 +10,16 @@ import { runInNewContext } from 'node:vm';
 import type { LocalIntegrationCandidate } from '@osmat/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeUnconnectedFingerprint } from '../src/components/LocalIntegrationPromptDialog';
-import { foldRemoteEvents, type RemoteEventEnvelope } from '../src/lib/agenthubRemoteClient';
+import {
+  foldRemoteEvents,
+  type RemoteEventEnvelope,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
+  type SnapshotBindingUpdate,
+} from '../src/lib/agenthubRemoteClient';
+import { applyAcceptedTurnStartToSessions, canApplyTurnStart } from '../src/lib/remoteCommandRetry';
+import { stabilizeSessions } from '../src/state/agentHubDiff';
+import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import {
   MAX_REMOTE_TURN_ANCHORS,
   REMOTE_TURN_IDLE_FLICKER_GRACE_MS,
@@ -579,5 +588,161 @@ describe('UI preferences migrations, notifications FSM & live turn progress', ()
     expect(resolveAnchoredRemoteTurnStart('scope-0', 't-0', true, null, 200_000)).toBe(200_000);
     expect(resolveAnchoredRemoteTurnStart(`scope-${MAX_REMOTE_TURN_ANCHORS + 4}`, `t-${MAX_REMOTE_TURN_ANCHORS + 4}`, true, null, 200_000))
       .toBe(100_000 + MAX_REMOTE_TURN_ANCHORS + 4);
+  });
+});
+
+describe('Remote binding fencing and functional snapshot commits', () => {
+  const runner: RemoteRunnerInfo = {
+    id: 'ws-a',
+    deviceName: 'Workstation A',
+    online: true,
+    hostGeneration: 'gen-1',
+    workspaces: ['/work/osmat'],
+    workspaceLabels: { '/work/osmat': 'osmat' },
+    candidates: [],
+    hasFullDiscovery: true,
+  };
+
+  const makeSession = (overrides: Partial<RemoteSessionInfo> = {}): RemoteSessionInfo => ({
+    hubSessionId: 'hub-1',
+    runnerId: 'ws-a',
+    title: 'Osmat session',
+    agent: 'codex',
+    workspacePath: '/work/osmat',
+    executionState: 'running',
+    controlConnected: true,
+    hostGeneration: 'gen-1',
+    online: true,
+    providerSessionId: 'prov-1',
+    currentTurnId: 'turn-1',
+    bindingStateAtMs: 2_000,
+    ...overrides,
+  });
+
+  const makeBindingUpdate = (
+    bindingOverrides: Record<string, unknown> = {},
+  ): SnapshotBindingUpdate => ({
+    runnerId: 'ws-a',
+    provider: 'codex',
+    binding: {
+      hub_session_id: 'hub-1',
+      provider_session_id: 'prov-1',
+      workspace_path: '/work/osmat',
+      host_generation: 'gen-1',
+      execution_state: 'idle',
+      control_connected: true,
+      current_turn_id: null,
+      ...bindingOverrides,
+    } as SnapshotBindingUpdate['binding'],
+  });
+
+  it('rejects stale idle binding updates and keeps bindingStateAtMs monotonic across identity changes', () => {
+    const running = makeSession();
+    const afterStale = applyBindingUpdatesToSessions([running], [makeBindingUpdate()], [runner], 1_000);
+    expect(afterStale).toEqual([running]);
+    expect(afterStale[0]?.executionState).toBe('running');
+    expect(afterStale[0]?.currentTurnId).toBe('turn-1');
+    expect(afterStale[0]?.bindingStateAtMs).toBe(2_000);
+
+    // Legitimate newer idle transition converges and advances the fence
+    const afterDone = applyBindingUpdatesToSessions(afterStale, [makeBindingUpdate()], [runner], 3_000);
+    expect(afterDone[0]?.executionState).toBe('idle');
+    expect(afterDone[0]?.currentTurnId).toBeNull();
+    expect(afterDone[0]?.bindingStateAtMs).toBe(3_000);
+
+    // New hostGeneration or new providerSessionId bypasses the old fence without rewinding bindingStateAtMs
+    const runnerGen2: RemoteRunnerInfo = { ...runner, hostGeneration: 'gen-2' };
+    const afterNewGen = applyBindingUpdatesToSessions(
+      [running],
+      [makeBindingUpdate({ host_generation: 'gen-2' })],
+      [runnerGen2],
+      1_000,
+    );
+    expect(afterNewGen[0]?.hostGeneration).toBe('gen-2');
+    expect(afterNewGen[0]?.executionState).toBe('idle');
+    expect(afterNewGen[0]?.bindingStateAtMs).toBe(2_000);
+
+    const afterNewProvider = applyBindingUpdatesToSessions(
+      [running],
+      [makeBindingUpdate({ provider_session_id: 'prov-2' })],
+      [runner],
+      1_000,
+    );
+    expect(afterNewProvider[0]?.providerSessionId).toBe('prov-2');
+    expect(afterNewProvider[0]?.executionState).toBe('idle');
+    expect(afterNewProvider[0]?.bindingStateAtMs).toBe(2_000);
+  });
+
+  it('advances bindingStateAtMs monotonically on control takeover without turnId and fences older snapshots', () => {
+    const beforeNow = Date.now();
+    const uncontrolled = makeSession({
+      controlConnected: false,
+      executionState: 'idle',
+      currentTurnId: null,
+      bindingStateAtMs: undefined,
+    });
+    const takenOver = applyAcceptedTurnStartToSessions(
+      [uncontrolled],
+      'ws-a',
+      'hub-1',
+      'gen-1',
+      beforeNow,
+      undefined,
+      canApplyTurnStart,
+    );
+    expect(takenOver[0]?.controlConnected).toBe(true);
+    expect(takenOver[0]?.bindingStateAtMs).toBeGreaterThanOrEqual(beforeNow);
+
+    // An in-flight snapshot started before takeover must not flip controlConnected back to false
+    const afterStaleSnap = stabilizeSessions(takenOver, [uncontrolled], beforeNow - 500);
+    expect(afterStaleSnap).toBe(takenOver);
+    expect(afterStaleSnap[0]?.controlConnected).toBe(true);
+
+    // Never rewinds an already-higher bindingStateAtMs when taking over or setting turnId
+    const futureFence = beforeNow + 60_000;
+    const futureSession = makeSession({
+      controlConnected: false,
+      executionState: 'idle',
+      currentTurnId: null,
+      bindingStateAtMs: futureFence,
+    });
+    const takenOverFuture = applyAcceptedTurnStartToSessions(
+      [futureSession],
+      'ws-a',
+      'hub-1',
+      'gen-1',
+      futureFence,
+      'turn-2',
+      canApplyTurnStart,
+    );
+    expect(takenOverFuture[0]?.bindingStateAtMs).toBe(futureFence);
+    expect(takenOverFuture[0]?.currentTurnId).toBe('turn-2');
+  });
+
+  it('preserves queued optimistic turn start when a stale snapshot commits via functional updater', () => {
+    const baseIdle = makeSession({
+      controlConnected: false,
+      executionState: 'idle',
+      currentTurnId: null,
+      bindingStateAtMs: undefined,
+    });
+    const snapshotStartedAt = Date.now() - 250;
+    const queuedUpdaters: Array<(prev: RemoteSessionInfo[]) => RemoteSessionInfo[]> = [];
+
+    // 1. Optimistic turn start queues a functional setSessions updater while snapshot is in flight
+    queuedUpdaters.push((prev) =>
+      applyAcceptedTurnStartToSessions(prev, 'ws-a', 'hub-1', 'gen-1', Date.now(), 'turn-9', canApplyTurnStart),
+    );
+    // 2. Stale snapshot completes before React flushes and queues its own functional reconciliation
+    const prevRefAtSnap = [baseIdle];
+    const preview = stabilizeSessions(prevRefAtSnap, [baseIdle], snapshotStartedAt);
+    queuedUpdaters.push((prev) =>
+      prev === prevRefAtSnap ? preview : stabilizeSessions(prev, [baseIdle], snapshotStartedAt),
+    );
+
+    const finalSessions = queuedUpdaters.reduce((acc, updater) => updater(acc), [baseIdle]);
+    expect(finalSessions[0]?.controlConnected).toBe(true);
+    expect(finalSessions[0]?.executionState).toBe('running');
+    expect(finalSessions[0]?.currentTurnId).toBe('turn-9');
   });
 });

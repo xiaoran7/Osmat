@@ -18,7 +18,7 @@ import { MagpieCloudError, validateMagpieEndpoint } from '@osmat/plugins';
 import { maskSecretKey, type ProductStore } from './product-store.js';
 import { extractNormalizedOrigin, stripCredentialCrLf } from './product-store-helpers.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
-import { hasSameUrlOrigin } from './routes-v2.js';
+import { hasSameUrlOrigin, isMaskedApiKeyPlaceholder } from './routes-v2.js';
 
 export function magpieToolSchema(allowedServers: string[]): WireToolSchema {
   return {
@@ -95,11 +95,9 @@ export class MagpiePluginStore {
   }
 
   private resolveTargetBaseUrl(cfg: Pick<MagpiePluginConfig, 'reusePrimaryEndpoint' | 'baseUrl'>): string {
-    const customBase = cfg.baseUrl.trim();
-    if (!cfg.reusePrimaryEndpoint) return customBase;
+    if (!cfg.reusePrimaryEndpoint) return cfg.baseUrl.trim();
     const primary = this.productStore.getSettings();
-    const primaryBase = (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '').trim();
-    return customBase || primaryBase;
+    return (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '').trim();
   }
 
   private load(): StoredMagpiePluginConfig {
@@ -157,13 +155,10 @@ export class MagpiePluginStore {
       override?.reusePrimaryEndpoint !== undefined
         ? override.reusePrimaryEndpoint
         : this.config.reusePrimaryEndpoint;
-    const baseUrl =
-      override?.reusePrimaryEndpoint === true
-        ? primaryBase
-        : this.resolveTargetBaseUrl({
-            reusePrimaryEndpoint: effectiveReusePrimary,
-            baseUrl: this.config.baseUrl,
-          });
+    const baseUrl = this.resolveTargetBaseUrl({
+      reusePrimaryEndpoint: effectiveReusePrimary,
+      baseUrl: this.config.baseUrl,
+    });
     const currentOrigin = extractNormalizedOrigin(baseUrl);
     const storedCredsMatchOrigin = Boolean(
       currentOrigin &&
@@ -227,7 +222,9 @@ export class MagpiePluginStore {
     const credOriginChanged = Boolean(this.config.credentialOrigin && this.config.credentialOrigin !== nextOrigin);
     const clearStaleCreds = originChanged || credOriginChanged;
 
-    const cleanApiKey = typeof patch.apiKey === 'string' ? stripCredentialCrLf(patch.apiKey) : '';
+    const rawApiKey = typeof patch.apiKey === 'string' ? stripCredentialCrLf(patch.apiKey) : '';
+    const cleanApiKey =
+      rawApiKey && !isMaskedApiKeyPlaceholder(rawApiKey, maskSecretKey(this.config.apiKey)) ? rawApiKey : '';
     let nextApiKey = this.config.apiKey;
     if (patch.clearApiKey || (clearStaleCreds && !cleanApiKey)) {
       nextApiKey = '';
@@ -243,7 +240,11 @@ export class MagpiePluginStore {
       nextCfClientId = '';
     }
 
-    const cleanCfSecret = typeof patch.cfClientSecret === 'string' ? stripCredentialCrLf(patch.cfClientSecret) : '';
+    const rawCfSecret = typeof patch.cfClientSecret === 'string' ? stripCredentialCrLf(patch.cfClientSecret) : '';
+    const cleanCfSecret =
+      rawCfSecret && !isMaskedApiKeyPlaceholder(rawCfSecret, maskSecretKey(this.config.cfClientSecret))
+        ? rawCfSecret
+        : '';
     let nextCfClientSecret = this.config.cfClientSecret;
     if (patch.clearCfSecret || (clearStaleCreds && !cleanCfSecret)) {
       nextCfClientSecret = '';

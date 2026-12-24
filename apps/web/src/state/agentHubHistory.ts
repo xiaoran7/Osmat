@@ -55,6 +55,17 @@ export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
 
+export function shouldPreferLocalBackgroundPoll(params: {
+  session: Pick<RemoteSessionInfo, 'agent' | 'controlConnected'> | null | undefined;
+  runner: Pick<RemoteRunnerInfo, 'localDirect'> | null | undefined;
+  activeSessionRunning: boolean;
+  events: readonly RemoteEventEnvelope[];
+}): boolean {
+  if (params.session?.agent !== 'codex' || !params.runner?.localDirect) return false;
+  if (!params.session.controlConnected) return true;
+  return !params.activeSessionRunning && !finalAnswerTurn(params.events);
+}
+
 interface PendingHistoryRetryState {
   key: string;
   count: number;
@@ -627,8 +638,18 @@ export function mergeHistoryWithLiveEvents(
   if (live === history) return history;
   if (previous?.direct && live[0]?.cursor !== 0) return history;
   const merged = mergeTranscriptEvents(history, live, cursorMeta.cursor);
-  const last = merged.at(-1);
-  return last && missingStreamContent(live, last) ? null : merged;
+  if (!truncatedReset && merged.length === 0 && hasTranscriptContent(live)) return null;
+  const lastSnapshotIndex = merged.findLastIndex(event => extractSnapshotItemsArray(event));
+  if (lastSnapshotIndex < 0) return merged;
+  const lastSnapshot = merged[lastSnapshotIndex]!;
+  const liveForCheck = lastSnapshotIndex === merged.length - 1
+    ? live
+    : (() => {
+      const preservedCursors = new Set<number>();
+      for (let i = lastSnapshotIndex + 1; i < merged.length; i++) preservedCursors.add(merged[i]!.cursor);
+      return live.filter(event => !preservedCursors.has(event.cursor));
+    })();
+  return missingStreamContent(liveForCheck, lastSnapshot) ? null : merged;
 }
 
 export function reconcileHistoryRefresh(params: {

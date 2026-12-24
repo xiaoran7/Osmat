@@ -7,10 +7,14 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import dev.tanner.osmat.BuildConfig
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 internal fun computeAgentHubFcmSyncFingerprint(
@@ -51,9 +55,16 @@ internal object OsmatPushManager {
     private const val KEY_FCM_TOKEN = "fcm_token"
     private const val KEY_TOKEN_UPDATED_AT = "fcm_token_updated_at"
     private const val KEY_AGENTHUB_FCM_SYNC = "agenthub_fcm_sync_enabled"
+    internal const val UNREGISTER_CONNECT_TIMEOUT_MS = 1_500
+    internal const val UNREGISTER_READ_TIMEOUT_MS = 1_500
 
     private val syncLock = Any()
     @Volatile private var lastSyncedAgentHubFingerprint: String? = null
+    private var agentHubSyncGeneration: Long = 0L
+    private var agentHubSyncAttemptSeq: Long = 0L
+    private var agentHubSyncInFlightFingerprint: String? = null
+    private var agentHubSyncInFlightGeneration: Long = -1L
+    private var agentHubSyncInFlightAttemptSeq: Long = 0L
     @Volatile private var onTokenReadyListener: ((String) -> Unit)? = null
 
     fun setOnTokenReadyListener(listener: ((String) -> Unit)?) {
@@ -68,9 +79,27 @@ internal object OsmatPushManager {
             .getBoolean(KEY_AGENTHUB_FCM_SYNC, false)
     }.getOrDefault(false)
 
+    fun resetAgentHubSyncState(): Long = synchronized(syncLock) {
+        lastSyncedAgentHubFingerprint = null
+        agentHubSyncInFlightFingerprint = null
+        agentHubSyncInFlightGeneration = -1L
+        agentHubSyncInFlightAttemptSeq = 0L
+        agentHubSyncAttemptSeq += 1L
+        agentHubSyncGeneration += 1L
+        agentHubSyncGeneration
+    }
+
+    internal fun lastSyncedAgentHubFingerprintForTest(): String? = synchronized(syncLock) {
+        lastSyncedAgentHubFingerprint
+    }
+
+    internal fun agentHubSyncGenerationForTest(): Long = synchronized(syncLock) {
+        agentHubSyncGeneration
+    }
+
     fun setAgentHubFcmSyncEnabled(context: Context, enabled: Boolean) {
         if (!enabled) {
-            synchronized(syncLock) { lastSyncedAgentHubFingerprint = null }
+            resetAgentHubSyncState()
         }
         runCatching {
             context.applicationContext
@@ -78,6 +107,64 @@ internal object OsmatPushManager {
                 .edit()
                 .putBoolean(KEY_AGENTHUB_FCM_SYNC, enabled)
                 .apply()
+        }
+    }
+
+    fun unregisterCachedTokenBestEffort(
+        context: Context?,
+        previousConfig: SecureConfigStore.AgentHubGatewayConfig,
+    ): Boolean {
+        val cachedToken = context?.let(::getCachedToken).orEmpty()
+        if (cachedToken.isEmpty()) return false
+        return unregisterTokenFromAgentHubBestEffort(previousConfig, cachedToken)
+    }
+
+    internal fun unregisterTokenFromAgentHubBestEffort(
+        previousConfig: SecureConfigStore.AgentHubGatewayConfig,
+        fcmToken: String,
+        connectTimeoutMs: Int = UNREGISTER_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = UNREGISTER_READ_TIMEOUT_MS,
+        openConnection: (String) -> HttpURLConnection = { URI(it).toURL().openConnection() as HttpURLConnection },
+    ): Boolean {
+        val cleanToken = fcmToken.trim()
+        if (cleanToken.isEmpty()) return false
+        val validated = AgentHubGatewayClient.validateBaseUrl(previousConfig.baseUrl) ?: return false
+        val hasBearer = previousConfig.token.isNotBlank()
+        val hasCookie = previousConfig.cookie.isNotBlank() &&
+            (!previousConfig.cookie.startsWith("__Host-") || validated.isHttps)
+        if (!hasBearer && !hasCookie) return false
+        val targetUrl = "${validated.baseUrl}/v3/remote/push/fcm/unregister"
+        val payload = buildJsonObject { put("token", cleanToken) }.toString()
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConnection(targetUrl).apply {
+                requestMethod = "POST"
+                instanceFollowRedirects = false
+                connectTimeout = connectTimeoutMs.coerceAtLeast(100)
+                readTimeout = readTimeoutMs.coerceAtLeast(100)
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (hasBearer) {
+                    setRequestProperty("Authorization", "Bearer ${previousConfig.token}")
+                } else {
+                    setRequestProperty("Cookie", previousConfig.cookie)
+                }
+                if (validated.isHttps && previousConfig.cfClientId.isNotBlank() && previousConfig.cfClientSecret.isNotBlank()) {
+                    setRequestProperty("CF-Access-Client-Id", previousConfig.cfClientId)
+                    setRequestProperty("CF-Access-Client-Secret", previousConfig.cfClientSecret)
+                }
+            }
+            conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
+            val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            runCatching { stream?.use { it.readBytes() } }
+            code in 200..299
+        } catch (err: Exception) {
+            Log.w(TAG, "Best-effort AgentHub FCM unregister skipped: ${err.message}")
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -173,33 +260,79 @@ internal object OsmatPushManager {
         }
     }
 
+    internal fun syncTokenToAgentHubNow(
+        enabled: Boolean,
+        cfg: SecureConfigStore.AgentHubGatewayConfig,
+        token: String,
+        force: Boolean = false,
+        registerRequest: (String) -> AgentHubGatewayClient.GatewayCallResult,
+    ): Boolean {
+        val claimed = synchronized(syncLock) {
+            val generation = agentHubSyncGeneration
+            val nextFp = computeAgentHubFcmSyncFingerprint(
+                enabled = enabled,
+                baseUrl = cfg.baseUrl,
+                cookie = cfg.cookie,
+                accessToken = cfg.token,
+                fcmToken = token,
+                lastSyncedFingerprint = lastSyncedAgentHubFingerprint,
+                force = force,
+            ) ?: return false
+            if (!force &&
+                agentHubSyncInFlightAttemptSeq != 0L &&
+                agentHubSyncInFlightGeneration == generation &&
+                agentHubSyncInFlightFingerprint == nextFp
+            ) {
+                return false
+            }
+            val attemptSeq = ++agentHubSyncAttemptSeq
+            agentHubSyncInFlightFingerprint = nextFp
+            agentHubSyncInFlightGeneration = generation
+            agentHubSyncInFlightAttemptSeq = attemptSeq
+            Triple(nextFp, generation, attemptSeq)
+        }
+        val (nextFp, generation, attemptSeq) = claimed
+        return try {
+            val body = buildJsonObject {
+                put("token", token)
+                put("device_label", "Osmat · ${deviceDisplayName()}")
+                put("platform", "android")
+            }.toString()
+            val res = registerRequest(body)
+            if (res.ok) {
+                synchronized(syncLock) {
+                    if (agentHubSyncGeneration == generation && agentHubSyncAttemptSeq == attemptSeq) {
+                        lastSyncedAgentHubFingerprint = nextFp
+                    }
+                }
+            }
+            Log.i(TAG, "FCM token synced to AgentHub Gateway (status=${res.status})")
+            res.ok
+        } finally {
+            synchronized(syncLock) {
+                if (agentHubSyncInFlightAttemptSeq == attemptSeq) {
+                    agentHubSyncInFlightFingerprint = null
+                    agentHubSyncInFlightGeneration = -1L
+                    agentHubSyncInFlightAttemptSeq = 0L
+                }
+            }
+        }
+    }
+
     private fun syncTokenToAgentHubAsync(context: Context, token: String, force: Boolean = false) {
         Thread(
             {
                 runCatching {
                     val store = SecureConfigStore.getInstance(context)
                     val cfg = store.getAgentHubConfig()
-                    val nextFp = synchronized(syncLock) {
-                        computeAgentHubFcmSyncFingerprint(
-                            enabled = isAgentHubFcmSyncEnabled(context),
-                            baseUrl = cfg.baseUrl,
-                            cookie = cfg.cookie,
-                            accessToken = cfg.token,
-                            fcmToken = token,
-                            lastSyncedFingerprint = lastSyncedAgentHubFingerprint,
-                            force = force,
-                        )
-                    } ?: return@runCatching
-                    val body = buildJsonObject {
-                        put("token", token)
-                        put("device_label", "Osmat · ${deviceDisplayName()}")
-                        put("platform", "android")
-                    }.toString()
-                    val res = AgentHubGatewayClient(store).proxyJson("POST", "/v3/remote/push/fcm/register", body)
-                    if (res.ok) {
-                        synchronized(syncLock) { lastSyncedAgentHubFingerprint = nextFp }
+                    syncTokenToAgentHubNow(
+                        enabled = isAgentHubFcmSyncEnabled(context),
+                        cfg = cfg,
+                        token = token,
+                        force = force,
+                    ) { body ->
+                        AgentHubGatewayClient(store).proxyJson("POST", "/v3/remote/push/fcm/register", body)
                     }
-                    Log.i(TAG, "FCM token synced to AgentHub Gateway (status=${res.status})")
                 }.onFailure { err ->
                     Log.w(TAG, "AgentHub FCM token re-sync skipped: ${err.message}")
                 }

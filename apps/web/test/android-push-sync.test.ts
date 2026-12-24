@@ -56,6 +56,7 @@ import {
   parseAndroidDeepLinkSessionKey,
   resetAndroidPushSyncCacheForTest,
   syncAndroidAgentHubFcmIfEnabled,
+  syncAndroidFcmToHub,
   useAndroidPushAndDeepLink,
 } from '../src/state/androidPushSync';
 import { dispatchOsmatNotification } from '../src/state/notificationsBridge';
@@ -600,6 +601,101 @@ describe('androidPushSync account-scoped FCM sync', () => {
       ['Osmat · 旧版 APK', '兼容两参桥接', 'sess_legacy_7'],
       ['Osmat · 旧版 APK', '兼容两参桥接'],
     ]);
+  });
+});
+
+describe('syncAndroidFcmToHub concurrency and origin-switch fencing', () => {
+  function createDeferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it('reuses in-flight promise for identical syncKey when force is false', async () => {
+    harness.connectionMode = 'server-hub';
+    harness.hubOrigin = 'http://hub-a.local:4391';
+    createAndroidWindow(null, 'fcm-hub-tok-1');
+    const first = createDeferred<{ ok: boolean; count: number }>();
+    const regSpy = vi.spyOn(productConfigActions, 'registerFcmDeviceToken').mockReturnValueOnce(first.promise);
+
+    const p1 = syncAndroidFcmToHub(false);
+    const p2 = syncAndroidFcmToHub(false);
+    expect(regSpy).toHaveBeenCalledTimes(1);
+
+    first.resolve({ ok: true, count: 1 });
+    expect(await Promise.all([p1, p2])).toEqual([true, true]);
+
+    // Steady-state cached key skips redundant registration
+    expect(await syncAndroidFcmToHub(false)).toBe(true);
+    expect(regSpy).toHaveBeenCalledTimes(1);
+    regSpy.mockRestore();
+  });
+
+  it('triggers a fresh registration on mid-flight hubOrigin switch and ignores stale completion', async () => {
+    harness.connectionMode = 'server-hub';
+    harness.hubOrigin = 'http://hub-a.local:4391';
+    createAndroidWindow(null, 'fcm-hub-tok-1');
+    const hubADeferred = createDeferred<{ ok: boolean; count: number }>();
+    const hubBDeferred = createDeferred<{ ok: boolean; count: number }>();
+    const regSpy = vi
+      .spyOn(productConfigActions, 'registerFcmDeviceToken')
+      .mockReturnValueOnce(hubADeferred.promise)
+      .mockReturnValueOnce(hubBDeferred.promise)
+      .mockResolvedValueOnce({ ok: true, count: 1 });
+
+    const pA = syncAndroidFcmToHub(false);
+    expect(regSpy).toHaveBeenCalledTimes(1);
+
+    // Switch hubOrigin while hub-a registration is still in flight
+    harness.hubOrigin = 'http://hub-b.local:4391';
+    const pB = syncAndroidFcmToHub(false);
+    expect(regSpy).toHaveBeenCalledTimes(2);
+
+    // Newer hub-b finishes first, then stale hub-a resolves later
+    hubBDeferred.resolve({ ok: true, count: 1 });
+    expect(await pB).toBe(true);
+    hubADeferred.resolve({ ok: true, count: 1 });
+    expect(await pA).toBe(true);
+
+    // hub-b remains cached (stale hub-a completion did not overwrite lastAutoSyncedHubKey)
+    expect(await syncAndroidFcmToHub(false)).toBe(true);
+    expect(regSpy).toHaveBeenCalledTimes(2);
+
+    // Returning to hub-a must register again rather than trusting stale completion
+    harness.hubOrigin = 'http://hub-a.local:4391';
+    expect(await syncAndroidFcmToHub(false)).toBe(true);
+    expect(regSpy).toHaveBeenCalledTimes(3);
+    regSpy.mockRestore();
+  });
+
+  it('bypasses in-flight promise when force=true and ignores stale earlier completion', async () => {
+    harness.connectionMode = 'server-hub';
+    harness.hubOrigin = 'http://hub-a.local:4391';
+    createAndroidWindow(null, 'fcm-hub-tok-1');
+    const first = createDeferred<{ ok: boolean; count: number }>();
+    const forced = createDeferred<{ ok: boolean; count: number }>();
+    const regSpy = vi
+      .spyOn(productConfigActions, 'registerFcmDeviceToken')
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(forced.promise)
+      .mockResolvedValueOnce({ ok: true, count: 1 });
+
+    const p1 = syncAndroidFcmToHub(false);
+    const p2 = syncAndroidFcmToHub(true);
+    expect(regSpy).toHaveBeenCalledTimes(2);
+
+    // Newer forced call fails; stale first call succeeds afterwards and must not mark key as synced
+    forced.resolve({ ok: false, count: 0 });
+    expect(await p2).toBe(false);
+    first.resolve({ ok: true, count: 1 });
+    expect(await p1).toBe(true);
+
+    // Subsequent call must still register because the latest sequence did not succeed
+    expect(await syncAndroidFcmToHub(false)).toBe(true);
+    expect(regSpy).toHaveBeenCalledTimes(3);
+    regSpy.mockRestore();
   });
 });
 
