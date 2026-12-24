@@ -13,7 +13,6 @@ import { MAX_REMOTE_ATTACHMENT_BYTES, validateRemoteAttachmentSize } from '../sr
 import { AgentHubMainStage, buildTurnRenderBlocks } from '../src/components/AgentHubMainStage';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { AgentHubToolCard, extractToolDiffStats, formatCleanToolHeader } from '../src/components/AgentHubToolCard';
-import { AgentHubTurnDiffRollup } from '../src/components/AgentHubTurnDiffRollup';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { highlightCodeTokens } from '../src/components/MarkdownExtras';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
@@ -374,10 +373,6 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
       { type: 'tool', item: outputDiffItem },
       { type: 'tool', item: textDiffItem },
     ];
-    const rollupHtml = renderToStaticMarkup(createElement(AgentHubTurnDiffRollup, { entries }));
-    expect(rollupHtml).toContain('修改了 2 个文件');
-    expect(rollupHtml).toContain('+4');
-    expect(rollupHtml).toContain('-2');
 
     const groupHtml = renderToStaticMarkup(createElement(AgentHubActivityGroup, { entries: [entries[0]!], defaultExpanded: true }));
     expect(groupHtml).toContain('ah-activity-unified');

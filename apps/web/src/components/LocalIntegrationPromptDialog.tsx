@@ -10,6 +10,7 @@ import type { LocalIntegrationCandidate, LocalIntegrationId } from '@osmat/proto
 import { useI18n } from '../i18n/messages';
 import { connectLocalIntegration, discoverLocalIntegrations } from '../state/productConfigActions';
 import type { OsmatProductStore } from '../types/product';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { IconCheck, IconClose, IconPlug, IconRefresh, IconSpark } from './Icons';
 import { SettingsDivider, SettingsSection } from './Primitives';
 
@@ -195,41 +196,10 @@ export function LocalIntegrationPromptDialog({
     };
   }, [store.connectionMode, store.hostCapabilities.platform]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open) {
-      if (!dialog.open) {
-        try {
-          dialog.showModal();
-        } catch { /* ignore in test/headless DOM */ }
-      }
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  // Fallback light-dismiss when `<dialog closedby="any">` is unavailable
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog || !open || typeof HTMLDialogElement === 'undefined') return;
-    if ('closedBy' in HTMLDialogElement.prototype) return;
-    let pressedOutside = false;
-    const isOutside = (e: PointerEvent) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    const onDown = (e: PointerEvent) => { pressedOutside = isOutside(e); };
-    const onUp = (e: PointerEvent) => {
-      if (pressedOutside && isOutside(e)) dialog.close('dismiss');
-    };
-    dialog.addEventListener('pointerdown', onDown);
-    dialog.addEventListener('pointerup', onUp);
-    return () => {
-      dialog.removeEventListener('pointerdown', onDown);
-      dialog.removeEventListener('pointerup', onUp);
-    };
-  }, [open]);
+  const isVisible = open && candidates.length > 0;
+  useNativeModalDialog(dialogRef, isVisible, () => setOpen(false), {
+    resetReturnValue: true,
+  });
 
   const handleClose = useCallback(() => {
     const dialog = dialogRef.current;
@@ -268,7 +238,7 @@ export function LocalIntegrationPromptDialog({
     setOpen(false);
   };
 
-  if (!open || candidates.length === 0) return null;
+  if (!isVisible) return null;
 
   return (
     <dialog
@@ -276,7 +246,6 @@ export function LocalIntegrationPromptDialog({
       className="v2-dialog local-int-dialog"
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as Record<string, string>)}
-      onClose={handleClose}
     >
       <div className="local-int-dialog-head">
         <h2 id={titleId} className="local-int-dialog-title">
