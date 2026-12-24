@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
-import { makeClientCmdId, requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import {
+  makeClientCmdId,
+  requestRemoteV3Json,
+  type RemoteSessionDetail,
+  type RemoteSessionInfo,
+} from '../lib/agenthubRemoteClient';
 import { remotePermissionSettings } from '../lib/composerPermissions';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import type { SendRemotePromptOptions } from './useAgentHubActions';
@@ -85,6 +90,38 @@ function validateQueueSnapshot(result: RemoteQueueSnapshot, revision: string | u
   }
 }
 
+function parseQueueSessionTarget(path: string): { detailPath: string; hubSessionId: string } | null {
+  const match = /^(?:\/v3\/remote)?\/sessions\/([^/]+)\/([^/]+)\/queue$/.exec(path);
+  if (!match) return null;
+  try {
+    return {
+      detailPath: `/sessions/${match[1]}/${match[2]}?osmat_gateway=1`,
+      hubSessionId: decodeURIComponent(match[2]!),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasAcceptedSteerReceipt(
+  detail: Pick<RemoteSessionDetail, 'commands'> | null | undefined,
+  clientCmdId: string,
+  expectedTurnId: string,
+  hubSessionId: string,
+): boolean {
+  if (!detail || !Array.isArray(detail.commands)) return false;
+  return detail.commands.some(({ command, receipt }) => {
+    if (!command || command.client_cmd_id !== clientCmdId) return false;
+    if (command.hub_session_id && command.hub_session_id !== hubSessionId) return false;
+    const action = command.command;
+    if (!action || action.action !== 'send_prompt' || action.expected_turn_id !== expectedTurnId) return false;
+    const status = receipt?.status?.trim().toLowerCase();
+    if (status !== 'accepted' && status !== 'succeeded') return false;
+    const turnId = receipt?.result?.turn?.id;
+    return !turnId || turnId === expectedTurnId;
+  });
+}
+
 export async function executeRemoteQueueRequest(
   path: string,
   scope: RemoteQueueScope,
@@ -143,9 +180,25 @@ export async function executeRemoteQueueRequest(
               const present = refreshed.items.some(item => item.id === body.id);
               if (
                 (body.action === 'enqueue' && present) ||
-                ((body.action === 'remove' || body.action === 'steer') && !present && (revision === undefined || refreshed.revision !== revision))
+                (body.action === 'remove' && !present && (revision === undefined || refreshed.revision !== revision))
               ) {
                 return true;
+              }
+              if (body.action === 'steer' && !present && body.turn) {
+                const sessionTarget = parseQueueSessionTarget(path);
+                if (sessionTarget) {
+                  const detail = await requestJson<RemoteSessionDetail>(
+                    sessionTarget.detailPath,
+                    undefined,
+                    undefined,
+                    undefined,
+                    AbortSignal.timeout(18_000),
+                    false,
+                  );
+                  if (deps.isCurrentScope() && hasAcceptedSteerReceipt(detail, body.id, body.turn, sessionTarget.hubSessionId)) {
+                    return true;
+                  }
+                }
               }
             }
           }
