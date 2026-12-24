@@ -130,7 +130,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     () => {
       const items = session.agent === 'codex' ? activeItems.map(getCachedCodexDisplayItem) : activeItems;
       const grouped = groupVisibleIntoTurns(items, 0, (item) => item.kind === 'user');
-      const optsKey = `${mergeAdjacentTools ? 1 : 0}${showReasoning ? 1 : 0}${showToolActivity ? 1 : 0}`;
+      const baseOptsKey = `${mergeAdjacentTools ? 1 : 0}${showReasoning ? 1 : 0}${showToolActivity ? 1 : 0}`;
       const prevCache = turnBlocksCacheRef.current;
       const nextCache = new Map<string, {
         items: readonly MergedRemoteTranscriptItem[];
@@ -138,7 +138,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         blocks: TurnRenderBlock[];
         retryPayload?: AgentHubComposerSubmitPayload;
       }>();
-      const built = grouped.turns.map(turn => {
+      const built = grouped.turns.map((turn, turnIdx) => {
+        const isTailStreaming = turnIdx === grouped.turns.length - 1 && isRemoteRunning;
+        const optsKey = `${baseOptsKey}${isTailStreaming ? 1 : 0}`;
         const hit = prevCache.get(turn.key);
         const sameItems = Boolean(
           hit &&
@@ -147,7 +149,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         );
         const blocks = sameItems && hit!.optsKey === optsKey
           ? hit!.blocks
-          : buildTurnRenderBlocks(turn.items, { mergeAdjacentTools, showReasoning, showToolActivity });
+          : buildTurnRenderBlocks(turn.items, { mergeAdjacentTools, showReasoning, showToolActivity, isStreaming: isTailStreaming });
         const cachedRetry = sameItems
           ? hit!.retryPayload
           : retryPayload(turn.items.find(item => item.kind === 'user'));
@@ -157,7 +159,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       turnBlocksCacheRef.current = nextCache;
       return built;
     },
-    [activeItems, session.agent, mergeAdjacentTools, showReasoning, showToolActivity],
+    [activeItems, session.agent, mergeAdjacentTools, showReasoning, showToolActivity, isRemoteRunning],
   );
   const hiddenEarlierCount = Math.min(
     readHistoryStart(sessionScopeKey) ?? allTurns.length,
@@ -570,6 +572,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               isEn={isEn}
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
+                              isTurnActive={isLastTurn && isRemoteRunning}
                             />
                           );
                         }

@@ -32,11 +32,12 @@ function mergeAssistantTextSegments(prevText: string, nextText: string): string 
 
 export function buildTurnRenderBlocks(
   items: ReadonlyArray<MergedRemoteTranscriptItem>,
-  options: { mergeAdjacentTools?: boolean; showReasoning?: boolean; showToolActivity?: boolean } = {},
+  options: { mergeAdjacentTools?: boolean; showReasoning?: boolean; showToolActivity?: boolean; isStreaming?: boolean } = {},
 ): TurnRenderBlock[] {
   const mergeAdjacent = options.mergeAdjacentTools !== false;
   const includeReasoning = options.showReasoning !== false;
   const includeToolActivity = options.showToolActivity !== false;
+  const isTurnStreaming = options.isStreaming === true;
   const blocks: TurnRenderBlock[] = [];
   const replies = new Map<string, number>();
   let buffer: MergedRemoteTranscriptItem[] = [];
@@ -91,7 +92,7 @@ export function buildTurnRenderBlocks(
     blocks.push(block);
   };
 
-  const flushBuffer = () => {
+  const flushBuffer = (isFinalFlush = false) => {
     if (buffer.length === 0) return;
     const byId = new Map(buffer.map((it) => [it.id, it]));
     const grouped = groupConversationItems(buffer as ConversationItem[]);
@@ -119,7 +120,7 @@ export function buildTurnRenderBlocks(
       }
       if (g.item.kind === 'assistant') {
         const rawText = g.answerText !== undefined ? g.answerText : g.item.text;
-        const parsed = splitThinkingContent(rawText, false);
+        const parsed = splitThinkingContent(rawText, isTurnStreaming && isFinalFlush && i === grouped.length - 1);
         const hasImages = Boolean(g.item.images && g.item.images.length > 0);
         if (parsed.thinking && !parsed.cleanText.trim() && !hasImages) {
           pushActivity(`th:${g.item.id}`, [{ type: 'thinking', id: `th:${g.item.id}`, text: parsed.thinking, unclosed: parsed.isThinkingLive }]);
@@ -171,6 +172,6 @@ export function buildTurnRenderBlocks(
       buffer.push(item);
     }
   }
-  flushBuffer();
+  flushBuffer(true);
   return blocks;
 }
