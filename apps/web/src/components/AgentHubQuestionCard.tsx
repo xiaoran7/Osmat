@@ -1,12 +1,24 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { RemotePendingQuestion, RemoteQuestionOption } from '../lib/agenthubRemoteFold';
+import {
+  EMPTY_QUESTION_DRAFT,
+  type QuestionAnswerOutcome,
+  type QuestionDraft,
+} from '../state/questionDraftStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+
+type QuestionCardStatus = 'submitting' | QuestionAnswerOutcome | null;
 
 interface QuestionCardProps {
   question: RemotePendingQuestion;
   busy: boolean;
   isEn: boolean;
-  onAnswer: (answer: string | string[]) => Promise<boolean>;
+  offline?: boolean;
+  draft?: QuestionDraft;
+  onDraftChange?: (draft: QuestionDraft) => void;
+  onAnswer: (answer: string | string[]) => Promise<QuestionAnswerOutcome | boolean>;
+  refreshSnapshot?: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
+  refreshActiveHistory?: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
 }
 
 // Some agents put the recommendation and path in the wire label. Keep that label
@@ -23,12 +35,20 @@ function optionText({ label: rawLabel, description }: RemoteQuestionOption) {
   };
 }
 
-export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: QuestionCardProps) {
+export function AgentHubQuestionCard({
+  question,
+  busy,
+  isEn,
+  offline = false,
+  draft,
+  onDraftChange,
+  onAnswer,
+  refreshSnapshot,
+  refreshActiveHistory,
+}: QuestionCardProps) {
   const id = useId();
-  const [picked, setPicked] = useState<string[]>([]);
-  const [custom, setCustom] = useState('');
-  const [preferCustom, setPreferCustom] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [localDraft, setLocalDraft] = useState<QuestionDraft>(EMPTY_QUESTION_DRAFT);
+  const [status, setStatus] = useState<QuestionCardStatus>(null);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -37,47 +57,75 @@ export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: Questio
     return () => { mountedRef.current = false; };
   }, []);
 
+  useEffect(() => {
+    if (offline || status !== 'pending') return;
+    const timer = setInterval(() => {
+      void refreshSnapshot?.({ silent: true, forceHello: true });
+      void refreshActiveHistory?.(false, { background: true });
+    }, 3000);
+    const deadline = setTimeout(() => {
+      if (mountedRef.current) setStatus('failed');
+    }, 15000);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(deadline);
+    };
+  }, [offline, status, refreshSnapshot, refreshActiveHistory]);
+
+  const activeDraft = draft ?? localDraft;
+  const { picked, custom, preferCustom } = activeDraft;
   const { header, prompt, options, multiSelect } = question;
   const text = custom.trim();
-  const effectiveBusy = busy || submitting;
-  const disabled = effectiveBusy || (!picked.length && !text);
+  const effectiveBusy = busy || status === 'submitting';
+  const controlsDisabled = offline || effectiveBusy || status === 'pending';
+  const disabled = controlsDisabled || (!picked.length && !text);
   let placeholder = isEn ? 'Your answer' : '输入回答';
   if (options.length) {
     placeholder = multiSelect ? (isEn ? 'Add details' : '补充说明') : (isEn ? 'Or type another answer' : '或输入其他回答');
   }
 
+  function updateDraft(next: QuestionDraft) {
+    if (onDraftChange) onDraftChange(next);
+    else setLocalDraft(next);
+  }
+
   function select(label: string, checked: boolean) {
     triggerTactileFeedback('tick');
     if (!multiSelect) {
-      setPicked([label]);
-      setPreferCustom(false);
+      updateDraft({ ...activeDraft, picked: [label], preferCustom: false });
       return;
     }
-    setPicked(previous => checked ? [...previous, label] : previous.filter(item => item !== label));
+    const nextPicked = checked
+      ? (picked.includes(label) ? picked : [...picked, label])
+      : picked.filter(item => item !== label);
+    updateDraft({ ...activeDraft, picked: nextPicked });
   }
 
   function changeCustom(value: string) {
-    setCustom(value);
-    setPreferCustom(value.trim().length > 0);
+    updateDraft({ ...activeDraft, custom: value, preferCustom: value.trim().length > 0 });
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (submittingRef.current || disabled) return;
     submittingRef.current = true;
-    setSubmitting(true);
+    setStatus('submitting');
     const answer = multiSelect
       ? [...picked, ...(text ? [text] : [])]
       : (preferCustom && text) ? text : (picked[0] || text);
     try {
-      if (await onAnswer(answer) && mountedRef.current) {
-        setCustom('');
-        setPicked([]);
-        setPreferCustom(false);
+      const raw = await onAnswer(answer);
+      const outcome: QuestionAnswerOutcome = raw === true ? 'confirmed' : raw === false ? 'failed' : raw;
+      if (mountedRef.current) {
+        setStatus(outcome);
+        if ((outcome === 'confirmed' || outcome === 'already_resolved') && !onDraftChange) {
+          setLocalDraft(EMPTY_QUESTION_DRAFT);
+        }
       }
+    } catch {
+      if (mountedRef.current) setStatus('failed');
     } finally {
       submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
     }
   }
 
@@ -92,7 +140,7 @@ export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: Questio
           return (
             <label className="ah-question-option" key={`${index}:${option.label}`}>
               <input type={multiSelect ? 'checkbox' : 'radio'} name={id} checked={selected}
-                disabled={effectiveBusy} onChange={event => select(option.label, event.target.checked)} />
+                disabled={controlsDisabled} onChange={event => select(option.label, event.target.checked)} />
               <span>
                 {display.title}
                 {display.recommended && <span className="ah-question-recommended">{isEn ? 'Recommended' : '推荐'}</span>}
@@ -103,9 +151,23 @@ export function AgentHubQuestionCard({ question, busy, isEn, onAnswer }: Questio
           );
         })}
       </div>
+      {offline || status === 'pending' ? (
+        <div className="ah-approval-actions">
+          <span role="status" className={status === 'pending' && !offline ? 'osmat-text-shimmer is-inline' : ''}>
+            {offline
+              ? (isEn ? 'Waiting for connection' : '等待工作站重新连接')
+              : (isEn ? 'Syncing answer…' : '正在同步回复…')}
+          </span>
+        </div>
+      ) : null}
+      {!offline && status === 'failed' ? (
+        <span role="alert" className="ah-opt-failed">
+          {isEn ? 'Answer was not confirmed. Try again.' : '回复未获确认，可重试'}
+        </span>
+      ) : null}
       <div className="ah-question-input-row">
         <input type="text" className="field-input" placeholder={placeholder} aria-label={placeholder}
-          value={custom} disabled={effectiveBusy} onChange={event => changeCustom(event.target.value)} />
+          value={custom} disabled={controlsDisabled} onChange={event => changeCustom(event.target.value)} />
         <button type="submit" className="btn btn-primary ah-touch-btn" disabled={disabled}>
           {effectiveBusy ? (isEn ? 'Sending…' : '提交中…') : (isEn ? 'Submit' : '提交')}
         </button>

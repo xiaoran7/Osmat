@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远端提问卡片草稿持久化、幂等重试与状态反馈对齐：新增 `apps/web/src/state/questionDraftStore.ts` 按 `questionAttemptKey` 持久化提问选项与自定义输入草稿，在切换会话、卡片卸载与 `host_lost` 断线重连期间保留用户输入，仅在确认送达、`already_resolved`、`question_resolved`、`turn/completed`、`hostGeneration` 变更以及 `resetConnection`/`resetActionState` 时清理；`answerQuestion` 返回结构化状态（`confirmed` / `pending` / `already_resolved` / `failed`）并在 `command_outcome_unknown`、`question_unconfirmed` 与 `indeterminate` 重试时沿用稳定 `client_cmd_id`（仅明确失败后修改回答才生成新 ID）；`AgentHubQuestionCard` 补齐离线状态（`role="status"`）、3 秒/15 秒有界对账轮询与行内失败提示（`role="alert"` / `.ah-opt-failed`）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
