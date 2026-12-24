@@ -26,6 +26,8 @@ export interface SkillInstallCandidate {
   installed: boolean;
   /** Files of the installed copy changed since it was installed; installing discards those changes. */
   modified: boolean;
+  /** Content of the installed copy; sent back when installing so later edits are not lost unseen. */
+  localDigest?: string;
 }
 
 export interface SkillInstallPreview {

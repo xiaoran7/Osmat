@@ -52,7 +52,7 @@ export function SkillInstallPanel({ onInstalled }: { onInstalled: () => void }) 
 
   const install = async () => {
     if (!preview) return;
-    const data = await request('install', '/install', jsonPost('POST', { repo: preview.repo, commit: preview.commit, paths: chosen }));
+    const data = await request('install', '/install', jsonPost('POST', { repo: preview.repo, commit: preview.commit, paths: chosen, localDigests: Object.fromEntries(preview.skills.map((skill) => [skill.path, skill.localDigest])) }));
     if (!data) return;
     setOrigins(data.origins as Origin[]);
     setLatest((prev) => ({ ...prev, [preview.repo]: { commit: preview.commit } }));

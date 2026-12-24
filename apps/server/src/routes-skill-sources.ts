@@ -24,8 +24,8 @@ export async function handleSkillSourcesRoute(req: IncomingMessage, res: ServerR
     } else if (match[1] === 'preview' && req.method === 'POST') {
       sendJson(res, 200, { ok: true, preview: await installer.preview((await readJsonBody(req)).repo) });
     } else if (match[1] === 'install' && req.method === 'POST') {
-      const { repo, commit, paths } = await readJsonBody(req);
-      const installed = await installer.install(repo, commit, paths);
+      const { repo, commit, paths, localDigests } = await readJsonBody(req);
+      const installed = await installer.install(repo, commit, paths, localDigests);
       sendJson(res, 200, { ok: true, installed, origins: installer.origins(), skills: productStore.listSkills({ skipSync: true }) });
     } else {
       sendJson(res, 405, { ok: false, error: 'method_not_allowed' });

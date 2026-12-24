@@ -133,8 +133,8 @@ export class SkillInstaller {
     return this.withClone(repo, async (root, commit) => ({ repo, commit, skills: this.inspect(repo, root).map(({ candidate }) => candidate) }));
   }
 
-  /** `commit` is the one the user looked at; a repository that moved on since has to be looked at again. */
-  async install(input: unknown, commit: unknown, paths: unknown): Promise<string[]> {
+  /** `commit` and `localDigests` (by path) are what the user looked at; anything that changed since has to be looked at again. */
+  async install(input: unknown, commit: unknown, paths: unknown, localDigests: unknown = {}): Promise<string[]> {
     const repo = normalizeSkillRepo(input);
     const skillsDir = this.skillsDir;
     if (!skillsDir) throw new SkillInstallError('当前服务没有数据目录，不能安装技能。');
@@ -146,12 +146,15 @@ export class SkillInstaller {
         const match = found.find(({ candidate }) => candidate.path === path);
         if (!match) throw new SkillInstallError(`仓库里没有 "${String(path)}"。`);
         if (match.candidate.problem) throw new SkillInstallError(`"${match.candidate.name}" 不能安装：${match.candidate.problem}`);
+        const seen = localDigests && typeof localDigests === 'object' ? (localDigests as Record<string, unknown>)[match.candidate.path] : undefined;
+        if (match.candidate.localDigest !== seen) throw new SkillInstallError(`"${match.candidate.name}" 在你查看之后有改动，请重新查看再安装。`);
         return match;
       });
+      // Nothing else runs between the check above and the last replacement.
       for (const { dir, candidate } of chosen) {
         this.place(skillsDir, dir, candidate, { repo, path: candidate.path, commit: head, installedAt: new Date().toISOString(), digest: digestOf(dir) });
-        await this.host.reload();
       }
+      await this.host.reload();
       return chosen.map(({ candidate }) => candidate.id);
     });
   }
@@ -180,6 +183,7 @@ export class SkillInstaller {
       const blocked = findings.some((finding) => finding.includes('[BLOCKED]'));
       const origin = this.originOf(id);
       const installed = origin?.repo === repo && origin.path === path;
+      const localDigest = installed ? digestOf(join(this.skillsDir!, id)) : undefined;
       const existing = this.host.getSkill(id);
       const problem = !parsed || Buffer.byteLength(raw) > MAX_SKILL_MD_BYTES ? 'SKILL.md 为空或超过 256 KB。'
         : files.length > MAX_FILES || totalBytes > MAX_TOTAL_BYTES ? `文件超过 ${MAX_FILES} 个或 ${MAX_TOTAL_BYTES / 1024 / 1024} MB。`
@@ -194,7 +198,7 @@ export class SkillInstaller {
         candidate: {
           id, name: parsed?.name ?? id, summary: parsed?.summary ?? '', path, fileCount: files.length,
           scanStatus: blocked ? 'blocked' : findings.length > 0 ? 'warn' : 'clean', scanFindings: findings, problem, installed,
-          modified: installed && digestOf(join(this.skillsDir!, id)) !== origin.digest,
+          modified: installed && localDigest !== origin.digest, localDigest,
         },
       };
     });

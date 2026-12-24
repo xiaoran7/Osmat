@@ -72,7 +72,12 @@ describe('SkillInstaller', () => {
     const next = commit();
     expect(await installer.latestCommits()).toEqual({ [REPO]: { commit: next } });
     await expect(installer.install(REPO, head, ['skills/report'])).rejects.toThrow('重新查看');
-    await installer.install(REPO, next, ['skills/report']);
+    const seen = { 'skills/report': (await installer.preview(REPO)).skills[0]!.localDigest };
+    store.patchSkill('report', { content: '# 查看之后又改了' });
+    await expect(installer.install(REPO, next, ['skills/report'], seen)).rejects.toThrow('重新查看');
+    expect(store.getSkill('report')!.content).toBe('# 查看之后又改了');
+    const { localDigest } = (await installer.preview(REPO)).skills[0]!;
+    await installer.install(REPO, next, ['skills/report'], { 'skills/report': localDigest });
     expect(store.getSkill('report')).toMatchObject({ content: '新版', enabled: false });
     expect(existsSync(join(store.skillsDir!, 'report/scripts'))).toBe(false);
   });
