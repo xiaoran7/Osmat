@@ -402,6 +402,7 @@ export class FcmPushService {
     const cleanSessionId = input.sessionId?.trim() || '';
     const cleanRunId = input.runId?.trim() || '';
     const cleanApprovalId = input.approvalId?.trim() || '';
+    const cleanDeviceId = input.deviceId?.trim() || '';
 
     if (input.suppressWhenPcActive && pushType !== 'test' && !isCancelApproval && this.pcActivityProvider) {
       try {
@@ -433,8 +434,8 @@ export class FcmPushService {
     if (pushType !== 'test') {
       const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
       dedupKey = isCancelApproval
-        ? `cancel_approval|${cleanApprovalId}`
-        : `${pushType}|${cleanSessionId}|${cleanRunId}|${cleanApprovalId}|${cleanTitle}|${normalizedBody}`;
+        ? `cancel_approval|${cleanApprovalId}|${cleanDeviceId}`
+        : `${pushType}|${cleanSessionId}|${cleanRunId}|${cleanApprovalId}|${cleanTitle}|${normalizedBody}|${cleanDeviceId}`;
       if (this.hasRecentDispatch(dedupKey)) {
         return {
           ok: true,
@@ -462,8 +463,8 @@ export class FcmPushService {
       };
     }
 
-    const targets = input.deviceId?.trim()
-      ? Array.from(this.devices.values()).filter((d) => d.id === input.deviceId!.trim())
+    const targets = cleanDeviceId
+      ? Array.from(this.devices.values()).filter((d) => d.id === cleanDeviceId)
       : Array.from(this.devices.values());
 
     if (targets.length === 0) {
@@ -534,8 +535,24 @@ export class FcmPushService {
               ...(cleanApprovalId ? { approvalId: cleanApprovalId, approval_id: cleanApprovalId } : {}),
             };
 
-        for (const dev of targets) {
-          const payload = {
+        const sendFcmRequest = (bodyJson: string) =>
+          this.fetchImpl(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: bodyJson,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(FCM_REQUEST_TIMEOUT_MS),
+          });
+
+        let refreshedAfter401 = false;
+
+        for (let i = 0; i < targets.length; i += 1) {
+          const dev = targets[i]!;
+          const bodyJson = JSON.stringify({
             message: {
               token: dev.token,
               data,
@@ -544,20 +561,26 @@ export class FcmPushService {
                 ttl: '3600s',
               },
             },
-          };
+          });
 
           try {
-            const res = await this.fetchImpl(endpoint, {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                'Content-Type': 'application/json',
-                Accept: 'application/json',
-              },
-              body: JSON.stringify(payload),
-              redirect: 'manual',
-              signal: AbortSignal.timeout(FCM_REQUEST_TIMEOUT_MS),
-            });
+            let res = await sendFcmRequest(bodyJson);
+            if (res.status === 401 && !refreshedAfter401) {
+              refreshedAfter401 = true;
+              if (this.cachedAccessToken?.token === accessToken) {
+                this.cachedAccessToken = null;
+              }
+              await res.body?.cancel().catch(() => undefined);
+              try {
+                accessToken = await this.getAccessToken(sa);
+              } catch (err) {
+                failed += targets.length - i;
+                lastErr = err instanceof Error ? err.message : 'Firebase OAuth2 鉴权失败';
+                console.warn(`[osmat-fcm] oauth refresh after 401 failed (${dev.id}, ${input.type ?? 'alert'}): ${lastErr}`);
+                break;
+              }
+              res = await sendFcmRequest(bodyJson);
+            }
             if (res.status >= 300 && res.status < 400) {
               await res.body?.cancel().catch(() => undefined);
               failed += 1;
@@ -569,7 +592,7 @@ export class FcmPushService {
               sent += 1;
               continue;
             }
-            if (res.status === 401) {
+            if (res.status === 401 && this.cachedAccessToken?.token === accessToken) {
               this.cachedAccessToken = null;
             }
             failed += 1;
@@ -584,6 +607,10 @@ export class FcmPushService {
             }
             lastErr = `HTTP ${res.status}`;
             console.warn(`[osmat-fcm] send failed (${dev.id}, ${input.type ?? 'alert'}): HTTP ${res.status} ${errText.slice(0, 160)}`);
+            if (res.status === 401) {
+              failed += targets.length - i - 1;
+              break;
+            }
           } catch (err) {
             failed += 1;
             const info = describeFetchError(err, FCM_REQUEST_TIMEOUT_MS);

@@ -58,6 +58,26 @@ export function evaluateModalShortcutGate(
   };
 }
 
+export interface EscapeKeyEventLike {
+  defaultPrevented: boolean;
+  isComposing: boolean;
+  preventDefault(): void;
+}
+
+export function handleGlobalEscapePrecheck(
+  event: EscapeKeyEventLike,
+  consumeTopOverlayBack: () => boolean,
+  doc: ModalShortcutDocLike | null = getDefaultDocument(),
+): boolean {
+  if (event.defaultPrevented || event.isComposing) return true;
+  if (doc?.querySelector(ANY_OPEN_DIALOG_SELECTOR)) return true;
+  if (consumeTopOverlayBack()) {
+    event.preventDefault();
+    return true;
+  }
+  return false;
+}
+
 export function resolveGlobalShortcutAction(
   event: GlobalShortcutKeyEventLike,
   context: GlobalShortcutContext,

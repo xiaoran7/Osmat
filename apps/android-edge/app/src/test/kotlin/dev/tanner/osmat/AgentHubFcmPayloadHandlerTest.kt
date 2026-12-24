@@ -362,6 +362,44 @@ class AgentHubFcmPayloadHandlerTest {
         assertEquals(1, deliveredCount)
     }
 
+    @Test
+    fun `handleIncoming dispatches cancel_question with targetId, sessionKey, and turnId and records tombstone`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        val cancelled = mutableListOf<Triple<String, String?, String>>()
+
+        AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "cancel_question",
+                "question_id" to "q-42",
+                "runner_id" to "pc-1",
+                "hub_session_id" to "hub-7",
+                "turn_id" to "turn-9",
+            ),
+            onRemoteQuestionCancelled = { id, key, turn -> cancelled.add(Triple(id, key, turn)) },
+        )
+        assertEquals(listOf(Triple<String, String?, String>("q-42", "ah:pc-1::hub-7", "turn-9")), cancelled)
+        assertTrue(AgentHubFcmPayloadHandler.isCanceledTombstone("question", "q-42"))
+
+        // Runnerless cancel_question preserves ah::<hubSessionId> sessionKey and blank turnId
+        AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "cancel_question",
+                "question_id" to "q-43",
+                "hub_session_id" to "hub-8",
+            ),
+            onRemoteQuestionCancelled = { id, key, turn -> cancelled.add(Triple(id, key, turn)) },
+        )
+        assertEquals(
+            listOf(
+                Triple<String, String?, String>("q-42", "ah:pc-1::hub-7", "turn-9"),
+                Triple<String, String?, String>("q-43", "ah::hub-8", ""),
+            ),
+            cancelled,
+        )
+    }
+
     private class TestPrefsContext(private val prefs: SharedPreferences) : Activity() {
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
     }

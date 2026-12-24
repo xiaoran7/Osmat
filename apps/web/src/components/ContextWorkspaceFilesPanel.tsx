@@ -15,6 +15,7 @@ import {
   IconFileText,
   IconSend,
 } from './Icons';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 export function ContextWorkspaceFilesPanel({
   store,
@@ -193,7 +194,7 @@ export function ContextWorkspaceFilesPanel({
           </div>
           {preview ? (
             <>
-              <pre className="ctx-file-preview">{preview.content}</pre>
+              <ScrollableCodeRegion className="ctx-file-preview" aria-label={`文件预览：${preview.path}`}>{preview.content}</ScrollableCodeRegion>
               {preview.truncated ? <span className="ctx-muted-meta">文件较大，仅显示开头部分</span> : null}
             </>
           ) : (
