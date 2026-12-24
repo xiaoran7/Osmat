@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const WINDOW_THEME_FILE: &str = "window-theme.json";
@@ -20,10 +20,18 @@ pub const DARK_BG_RGB: (u8, u8, u8) = (14, 18, 27);
 
 // Lock-free hot-path atomic read by WM_ERASEBKGND & window creation.
 static IS_DARK: AtomicBool = AtomicBool::new(false);
-// Encodes last recorded/persisted (mode, dark); 0 means none persisted yet.
-static PERSISTED_THEME_STATE: AtomicU8 = AtomicU8::new(0);
-static THEME_PERSIST_GEN: AtomicU64 = AtomicU64::new(0);
 static THEME_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ThemeSyncState {
+    latest: Option<PersistedWindowTheme>,
+    gen: u64,
+}
+
+fn theme_sync_state() -> &'static Mutex<ThemeSyncState> {
+    static STATE: OnceLock<Mutex<ThemeSyncState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ThemeSyncState::default()))
+}
 
 fn persist_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -58,14 +66,6 @@ impl WindowThemeMode {
             Some(s) if s.eq_ignore_ascii_case("dark") => Self::Dark,
             Some(s) if s.eq_ignore_ascii_case("system") => Self::System,
             _ => Self::from_dark(dark),
-        }
-    }
-
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Light => 1,
-            Self::Dark => 2,
-            Self::System => 3,
         }
     }
 }
@@ -103,10 +103,6 @@ impl<'de> Deserialize<'de> for PersistedWindowTheme {
     }
 }
 
-const fn encode_persisted_state(mode: WindowThemeMode, dark: bool) -> u8 {
-    (mode.to_u8() << 1) | (dark as u8)
-}
-
 pub fn is_dark_theme_enabled() -> bool {
     IS_DARK.load(Ordering::Relaxed)
 }
@@ -115,8 +111,8 @@ pub fn set_theme_preference_only(dark: bool) {
     IS_DARK.store(dark, Ordering::Relaxed);
 }
 
-/// Updates lock-free in-memory theme state and returns `(resolved_dark, Some((gen, persisted)))`
-/// only when the `(mode, dark)` pair changed relative to the last recorded/persisted state.
+/// Updates in-memory theme state atomically under `theme_sync_state()` and returns
+/// `(resolved_dark, Some((gen, persisted)))` only when `(mode, dark)` changed.
 pub fn record_theme_preference(
     dark: bool,
     mode: Option<&str>,
@@ -127,23 +123,18 @@ pub fn record_theme_preference(
         WindowThemeMode::Dark => true,
         WindowThemeMode::System => dark,
     };
+    let next = PersistedWindowTheme {
+        mode: resolved_mode,
+        dark: resolved_dark,
+    };
+    let mut state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
     IS_DARK.store(resolved_dark, Ordering::Relaxed);
-    let encoded = encode_persisted_state(resolved_mode, resolved_dark);
-    let prev = PERSISTED_THEME_STATE.swap(encoded, Ordering::AcqRel);
-    if prev == encoded {
+    if state.latest == Some(next) {
         return (resolved_dark, None);
     }
-    let gen = THEME_PERSIST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    (
-        resolved_dark,
-        Some((
-            gen,
-            PersistedWindowTheme {
-                mode: resolved_mode,
-                dark: resolved_dark,
-            },
-        )),
-    )
+    state.latest = Some(next);
+    state.gen = state.gen.saturating_add(1);
+    (resolved_dark, Some((state.gen, next)))
 }
 
 pub fn load_persisted_window_theme_from(base_dir: &Path) -> Option<PersistedWindowTheme> {
@@ -181,15 +172,19 @@ pub fn persist_window_theme_to_if_latest(
     gen: u64,
     theme: PersistedWindowTheme,
 ) -> bool {
-    let _guard = persist_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if THEME_PERSIST_GEN.load(Ordering::Acquire) != gen {
-        return false;
+    let _io_guard = persist_lock().lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.gen != gen {
+            return false;
+        }
     }
     let ok = save_persisted_window_theme_to(base_dir, theme);
     if !ok {
-        let encoded = encode_persisted_state(theme.mode, theme.dark);
-        let _ =
-            PERSISTED_THEME_STATE.compare_exchange(encoded, 0, Ordering::AcqRel, Ordering::Relaxed);
+        let mut state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.gen == gen {
+            state.latest = None;
+        }
     }
     ok
 }
@@ -256,11 +251,14 @@ fn read_windows_apps_dark_theme() -> Option<bool> {
     None
 }
 
-pub fn resolve_initial_dark_theme_with<F>(base_dir: &Path, system_dark_probe: F) -> bool
+fn resolve_dark_from_persisted<F>(
+    persisted: Option<PersistedWindowTheme>,
+    system_dark_probe: F,
+) -> bool
 where
     F: FnOnce() -> Option<bool>,
 {
-    match load_persisted_window_theme_from(base_dir) {
+    match persisted {
         Some(PersistedWindowTheme {
             mode: WindowThemeMode::Light,
             ..
@@ -277,36 +275,52 @@ where
     }
 }
 
+pub fn resolve_initial_dark_theme_with<F>(base_dir: &Path, system_dark_probe: F) -> bool
+where
+    F: FnOnce() -> Option<bool>,
+{
+    resolve_dark_from_persisted(
+        load_persisted_window_theme_from(base_dir),
+        system_dark_probe,
+    )
+}
+
 pub fn init_theme_preference_from_with<F>(base_dir: &Path, system_dark_probe: F) -> bool
 where
     F: FnOnce() -> Option<bool>,
 {
-    let persisted = load_persisted_window_theme_from(base_dir);
-    let dark = match persisted {
-        Some(PersistedWindowTheme {
-            mode: WindowThemeMode::Light,
-            ..
-        }) => false,
-        Some(PersistedWindowTheme {
-            mode: WindowThemeMode::Dark,
-            ..
-        }) => true,
-        Some(PersistedWindowTheme {
+    let snapshot = {
+        let state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
+        (state.gen, state.latest)
+    };
+    if snapshot.0 > 0 {
+        // Runtime theme state already exists (an async disk write may still be queued).
+        // Never overwrite in-memory state from a potentially stale disk file; only re-probe
+        // the OS registry when the authoritative in-memory mode is `System`.
+        if let Some(PersistedWindowTheme {
             mode: WindowThemeMode::System,
             dark: fallback_dark,
-        }) => system_dark_probe().unwrap_or(fallback_dark),
-        None => system_dark_probe().unwrap_or(false),
-    };
-    IS_DARK.store(dark, Ordering::Relaxed);
-    if let Some(pref) = persisted {
-        PERSISTED_THEME_STATE.store(
-            encode_persisted_state(pref.mode, pref.dark),
-            Ordering::Release,
-        );
-    } else {
-        PERSISTED_THEME_STATE.store(0, Ordering::Release);
+        }) = snapshot.1
+        {
+            let probed = system_dark_probe().unwrap_or(fallback_dark);
+            let state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
+            if state.gen == snapshot.0 {
+                IS_DARK.store(probed, Ordering::Relaxed);
+                return probed;
+            }
+        }
+        return IS_DARK.load(Ordering::Relaxed);
     }
-    dark
+
+    let persisted = load_persisted_window_theme_from(base_dir);
+    let dark = resolve_dark_from_persisted(persisted, system_dark_probe);
+    let mut state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.gen == 0 {
+        IS_DARK.store(dark, Ordering::Relaxed);
+        state.latest = persisted;
+        return dark;
+    }
+    IS_DARK.load(Ordering::Relaxed)
 }
 
 pub fn init_theme_preference_from(base_dir: &Path) -> bool {
@@ -414,8 +428,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_state_lock() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let guard = TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
+        *state = ThemeSyncState::default();
+        IS_DARK.store(false, Ordering::Relaxed);
+        guard
+    }
+
     #[test]
     fn repeated_init_reprobes_system_theme_and_skips_redundant_writes() {
+        let _serial = test_state_lock();
         let dir = unique_test_dir("reprobe");
         let _ = fs::remove_dir_all(&dir);
 
@@ -438,7 +465,7 @@ mod tests {
         assert!(!init_theme_preference_from_with(&dir, || Some(false)));
         assert!(!is_dark_theme_enabled());
 
-        // Syncing the new (system, false) schedules a write because disk still holds (system, true).
+        // Syncing the new (system, false) schedules a write because state still holds (system, true).
         let (resolved_dark, pending) = record_theme_preference(false, Some("system"));
         assert!(!resolved_dark);
         let (gen, next_theme) = pending.expect("should schedule write for updated system dark");
@@ -452,6 +479,10 @@ mod tests {
         assert!(persist_window_theme_to_if_latest(&dir, gen, next_theme));
         assert_eq!(load_persisted_window_theme_from(&dir), Some(next_theme));
 
+        // Even after gen > 0, system mode still re-probes OS theme on tray reopen without clobbering state.
+        assert!(init_theme_preference_from_with(&dir, || Some(true)));
+        assert!(is_dark_theme_enabled());
+
         // Optional mode defaults to explicit light/dark for legacy callers.
         let (resolved_dark, pending) = record_theme_preference(true, None);
         assert!(resolved_dark);
@@ -463,6 +494,83 @@ mod tests {
                 dark: true,
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_init_does_not_clobber_pending_in_memory_theme_with_stale_disk() {
+        let _serial = test_state_lock();
+        let dir = unique_test_dir("pending-init");
+        let _ = fs::remove_dir_all(&dir);
+
+        let disk_light = PersistedWindowTheme {
+            mode: WindowThemeMode::Light,
+            dark: false,
+        };
+        assert!(save_persisted_window_theme_to(&dir, disk_light));
+        assert!(!init_theme_preference_from_with(&dir, || Some(false)));
+
+        // Runtime switches to dark, but async persistence has not flushed to disk yet.
+        let (resolved_dark, pending) = record_theme_preference(true, Some("dark"));
+        assert!(resolved_dark);
+        let (gen, pending_dark) = pending.expect("should schedule dark write");
+
+        // Re-running init while disk still has Light must preserve in-memory Dark.
+        assert!(init_theme_preference_from_with(&dir, || Some(false)));
+        assert!(is_dark_theme_enabled());
+
+        // Redundant sync with Dark still skips write because in-memory state was not clobbered.
+        let (_, dup) = record_theme_preference(true, Some("dark"));
+        assert!(dup.is_none());
+
+        // Pending write now flushes cleanly.
+        assert!(persist_window_theme_to_if_latest(&dir, gen, pending_dark));
+        assert_eq!(load_persisted_window_theme_from(&dir), Some(pending_dark));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_gen_cannot_overwrite_newer_theme_and_failed_write_does_not_clear_newer_same_value() {
+        let _serial = test_state_lock();
+        let dir = unique_test_dir("gen-order");
+        let _ = fs::remove_dir_all(&dir);
+
+        let (_, pending1) = record_theme_preference(true, Some("dark"));
+        let (gen1, dark1) = pending1.expect("first dark");
+        let (_, pending2) = record_theme_preference(false, Some("light"));
+        let (gen2, light2) = pending2.expect("second light");
+        assert!(gen2 > gen1);
+
+        // Stale gen1 must not write over newer gen2.
+        assert!(!persist_window_theme_to_if_latest(&dir, gen1, dark1));
+        assert_eq!(load_persisted_window_theme_from(&dir), None);
+
+        // Latest gen2 writes cleanly.
+        assert!(persist_window_theme_to_if_latest(&dir, gen2, light2));
+        assert_eq!(load_persisted_window_theme_from(&dir), Some(light2));
+
+        // Transition back to Dark (gen3) with same value as gen1; a failed write for stale gen1
+        // or a write to a non-directory path for gen3 only clears state when gen matches.
+        let (_, pending3) = record_theme_preference(true, Some("dark"));
+        let (gen3, dark3) = pending3.expect("third dark");
+        assert!(gen3 > gen2);
+
+        // Failing write on current gen3 (blocking path is a regular file) resets latest so retry works.
+        fs::create_dir_all(&dir).expect("create test dir");
+        let blocking_file = dir.join("not-a-dir");
+        fs::write(&blocking_file, b"file").expect("create blocking file");
+        assert!(!persist_window_theme_to_if_latest(
+            &blocking_file,
+            gen3,
+            dark3
+        ));
+        let (_, retry) = record_theme_preference(true, Some("dark"));
+        let (gen4, dark4) = retry.expect("failed latest write should allow retry");
+        assert!(gen4 > gen3);
+        assert!(persist_window_theme_to_if_latest(&dir, gen4, dark4));
+        assert_eq!(load_persisted_window_theme_from(&dir), Some(dark4));
 
         let _ = fs::remove_dir_all(&dir);
     }

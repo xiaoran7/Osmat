@@ -190,7 +190,7 @@ function resolveExecutionPlane(
     };
   }
 
-  if (profile.requiresMobileActuation && !profile.requiresRepoOrShell) {
+  if (profile.targetSurface === 'android' && profile.requiresMobileActuation && !profile.requiresRepoOrShell) {
     return {
       plane: 'phone-direct-api',
       reason: '检测到本地移动端控屏/媒体/购物意图且无需重型仓库环境，路由至手机直连 API 平面。'

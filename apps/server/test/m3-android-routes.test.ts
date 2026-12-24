@@ -18,6 +18,9 @@ import {
   parseUiAutomatorXml, probeConnectedAdbDevices, type AdbExecInvocation, type OsmatServerHandle,
 } from '../src/index.js';
 import { isSafeAdbShellCommand } from '../src/adb-screen-executor.js';
+import {
+  inspectAndroidEdgeBuild, listConnectedAdbDevicesFast, redactAdbSerial,
+} from '../src/android-apk-inspector.js';
 
 interface SyntheticZipEntry { name: string; data: Buffer | string; storeOnly?: boolean }
 
@@ -158,6 +161,8 @@ describe('@osmat/server v0.6.0 M3 Android APK byte inspector & coexistence route
     expect(unbuiltBody).toMatchObject({
       ok: true, built: false, under6MbBudget: false, zeroChaquopyVerified: false, connectedDevices: [],
     });
+    expect(unbuiltBody.sampledAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(unbuiltBody.report.sampledAt).toBe(unbuiltBody.sampledAt);
 
     const buildDir = await makeTempDir('osmat-m3-dual-abi-');
     const arm64Out = join(buildDir, 'arm64/release');
@@ -195,6 +200,8 @@ describe('@osmat/server v0.6.0 M3 Android APK byte inspector & coexistence route
     expect(body.arm64Apk?.hasEmbeddedTermuxBootstrap).toBe(true);
     expect(body.x86_64Apk?.variant).toBe('x86_64');
     expect(body.report.embeddedTermuxBundled).toBe(true);
+    expect(body.sampledAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(body.report.sampledAt).toBe(body.sampledAt);
   });
 
   it('flags bloated > 6 MB Chaquopy libpython3.11.so negative fixtures via inspectApkZipFile and HTTP route', async () => {
@@ -226,33 +233,72 @@ describe('@osmat/server v0.6.0 M3 Android APK byte inspector & coexistence route
     expect(body.arm64Apk?.hasChaquopyPayload).toBe(true);
   });
 
-  it('probes connected adb devices strictly read-only with windowsHide: true and 2500ms timeout', async () => {
+  it('probes connected adb devices strictly read-only, redacts serials to usb-<8hex>, keeps listConnectedAdbDevicesFast raw, and emits sampledAt', async () => {
     const recorded: AdbExecInvocation[] = [];
-    const devices = await probeConnectedAdbDevices({
-      adbBinPath: 'adb',
-      adbRunner: async (inv) => {
-        recorded.push(inv);
-        const key = inv.args.join(' ');
-        if (key === 'devices') {
-          const stdout = 'List of devices attached\n* daemon started\nV2405A_SERIAL\tdevice\nemulator-5554\toffline\n';
-          return { exitCode: 0, stderr: '', stdout };
-        }
-        if (key === '-s V2405A_SERIAL shell getprop ro.product.model') return { exitCode: 0, stderr: '', stdout: 'V2405A\r\n' };
-        if (key === '-s V2405A_SERIAL shell getprop ro.build.version.release') return { exitCode: 0, stderr: '', stdout: '17\r\n' };
-        if (key === '-s V2405A_SERIAL shell pm list packages dev.tanner') {
-          return { exitCode: 0, stderr: '', stdout: 'package:dev.tanner.hermesmobile\npackage:dev.tanner.osmat\n' };
-        }
-        return { exitCode: 1, stderr: 'unexpected command', stdout: '' };
-      },
-    });
+    const runner = async (inv: AdbExecInvocation) => {
+      recorded.push(inv);
+      const key = inv.args.join(' ');
+      if (key === 'devices') {
+        const stdout = [
+          'List of devices attached',
+          '* daemon started',
+          'V2405A_SERIAL\tdevice',
+          'UNAUTH_RAW_999\tunauthorized',
+          'emulator-5554\toffline',
+          '',
+        ].join('\n');
+        return { exitCode: 0, stderr: '', stdout };
+      }
+      if (key === '-s V2405A_SERIAL shell getprop ro.product.model') return { exitCode: 0, stderr: '', stdout: 'V2405A\r\n' };
+      if (key === '-s V2405A_SERIAL shell getprop ro.build.version.release') return { exitCode: 0, stderr: '', stdout: '17\r\n' };
+      if (key === '-s V2405A_SERIAL shell pm list packages dev.tanner') {
+        return { exitCode: 0, stderr: '', stdout: 'package:dev.tanner.hermesmobile\npackage:dev.tanner.osmat\n' };
+      }
+      return { exitCode: 1, stderr: 'unexpected command', stdout: '' };
+    };
+
+    const devices = await probeConnectedAdbDevices({ adbBinPath: 'adb', adbRunner: runner });
 
     expect(devices).toEqual([
-      { serial: 'V2405A_SERIAL', state: 'device', model: 'V2405A', androidRelease: '17', hermesMobileInstalled: true, osmatInstalled: true },
-      { serial: 'emulator-5554', state: 'offline' },
+      {
+        serial: redactAdbSerial('V2405A_SERIAL'),
+        state: 'device',
+        model: 'V2405A',
+        androidRelease: '17',
+        hermesMobileInstalled: true,
+        osmatInstalled: true,
+      },
+      { serial: redactAdbSerial('UNAUTH_RAW_999'), state: 'unauthorized' },
+      { serial: redactAdbSerial('emulator-5554'), state: 'offline' },
     ]);
+    for (const dev of devices) {
+      expect(dev.serial).toMatch(/^usb-[0-9a-f]{8}$/);
+    }
+    const serialized = JSON.stringify(devices);
+    expect(serialized).not.toContain('V2405A_SERIAL');
+    expect(serialized).not.toContain('UNAUTH_RAW_999');
+    expect(serialized).not.toContain('emulator-5554');
+
     expect(recorded).toHaveLength(4);
     expect(recorded.every((r) => r.windowsHide === true && r.timeoutMs === 2500)).toBe(true);
     expect(recorded.some((r) => r.args.includes('install') || r.args.includes('uninstall'))).toBe(false);
+
+    // Internal fast listing MUST preserve raw serials for adb-screen-executor.ts
+    const fastDevices = await listConnectedAdbDevicesFast({ adbBinPath: 'adb', adbRunner: runner });
+    expect(fastDevices).toEqual([
+      { serial: 'V2405A_SERIAL', state: 'device' },
+      { serial: 'UNAUTH_RAW_999', state: 'unauthorized' },
+      { serial: 'emulator-5554', state: 'offline' },
+    ]);
+
+    // inspectAndroidEdgeBuild emits ISO 8601 sampledAt and redacted device serials
+    const emptyDir = await makeTempDir('osmat-m3-sampled-');
+    const report = await inspectAndroidEdgeBuild({ apkSearchDir: emptyDir, adbBinPath: 'adb', adbRunner: runner });
+    expect(report.sampledAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    const reportJson = JSON.stringify(report);
+    expect(reportJson).not.toContain('V2405A_SERIAL');
+    expect(reportJson).not.toContain('UNAUTH_RAW_999');
+    expect(reportJson).not.toContain('emulator-5554');
   });
 
   it('enforces ADB shell command allowlist, strips type-action control chars, cleans uiautomator dump, and decodes UI XML entities', async () => {

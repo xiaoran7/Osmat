@@ -696,4 +696,97 @@ data: [DONE]
             server.stop(0)
         }
     }
+
+    @Test
+    fun parseSse_handlesUtf8BomCrOnlyCoalescedFramesAndMultilineJson() {
+        val bomAnthropic = "\uFEFFevent: message_start\rdata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\r\r" +
+            "event: content_block_delta\rdata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"bom-cr\"}}\r\r" +
+            "event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r"
+        val bomRes = wire.parseSsePayloadForTest(bomAnthropic, PhoneDirectWireClient.WireProtocol.MESSAGES)
+        assertTrue(bomRes.ok)
+        assertEquals("bom-cr", bomRes.text)
+        assertEquals(7, bomRes.usage.inputTokens)
+
+        val coalescedChat = "data: {\"choices\":[{\"delta\":{\"content\":\"hi \"}}]}\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\"there\"}}]}\n" +
+            "data: [DONE]\n\n"
+        val coalRes = wire.parseSsePayloadForTest(coalescedChat, PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS)
+        assertTrue(coalRes.ok)
+        assertEquals("hi there", coalRes.text)
+
+        val prettyChat = "data: {\ndata:   \"choices\": [{\"delta\": {\"content\": \"pretty\"}, \"finish_reason\": \"stop\"}]\ndata: }\n\n"
+        val prettyRes = wire.parseSsePayloadForTest(prettyChat, PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS)
+        assertTrue(prettyRes.ok)
+        assertEquals("pretty", prettyRes.text)
+    }
+
+    @Test
+    fun parseAnthropicSse_ordersThinkingBlocksByIndexWhenStopOmitted() {
+        val sse = listOf(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig0\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"red1\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ).joinToString("")
+        val res = wire.parseSsePayloadForTest(sse, PhoneDirectWireClient.WireProtocol.MESSAGES)
+        assertTrue(res.ok)
+        assertEquals(2, res.thinkingBlocks.size)
+        assertEquals("first", res.thinkingBlocks[0].thinking)
+        assertEquals("sig0", res.thinkingBlocks[0].signature)
+        assertEquals("red1", res.thinkingBlocks[1].redactedData)
+    }
+
+    @Test
+    fun buildAnthropicPayload_normalizesToolIdsAndSkipsEmptyUserCacheControl() {
+        val validRegex = Regex("^[a-zA-Z0-9_-]+$")
+        val raw = wire.buildAgentPayload(
+            PhoneDirectWireClient.AgentWireRequest(
+                baseUrl = "https://api.anthropic.com",
+                apiKey = "k",
+                modelId = "claude-sonnet-4-6",
+                protocol = PhoneDirectWireClient.WireProtocol.MESSAGES,
+                messages = listOf(
+                    PhoneDirectWireClient.AgentMessage.User("run"),
+                    PhoneDirectWireClient.AgentMessage.Assistant(
+                        content = "",
+                        toolCalls = listOf(
+                            PhoneDirectWireClient.AgentToolCall("toolu_valid-1", "t0", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("a_b", "t1", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("functions.read_file:0", "read_file", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("a.b", "t2", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("a:b", "t3", "{}", buildJsonObject {}),
+                        ),
+                    ),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("toolu_valid-1", "r0"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("a_b", "r1"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("functions.read_file:0", "r2"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("a.b", "r3"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("a:b", "r4"),
+                ),
+            ),
+        )
+        val msgs = Json.parseToJsonElement(raw).jsonObject["messages"]!!.jsonArray
+        val toolUseIds = msgs[1].jsonObject["content"]!!.jsonArray.map { it.jsonObject["id"]!!.jsonPrimitive.content }
+        val toolResultIds = msgs[2].jsonObject["content"]!!.jsonArray.map { it.jsonObject["tool_use_id"]!!.jsonPrimitive.content }
+        assertEquals("toolu_valid-1", toolUseIds[0])
+        assertEquals("a_b", toolUseIds[1])
+        assertEquals(toolUseIds, toolResultIds)
+        assertEquals(toolUseIds.size, toolUseIds.toSet().size)
+        assertTrue(toolUseIds.all { validRegex.matches(it) })
+
+        val emptyUserRaw = wire.buildAgentPayload(
+            PhoneDirectWireClient.AgentWireRequest(
+                baseUrl = "https://api.anthropic.com",
+                apiKey = "k",
+                modelId = "claude-sonnet-4-6",
+                protocol = PhoneDirectWireClient.WireProtocol.MESSAGES,
+                messages = listOf(PhoneDirectWireClient.AgentMessage.User("")),
+            ),
+        )
+        val emptyMsg = Json.parseToJsonElement(emptyUserRaw).jsonObject["messages"]!!.jsonArray[0].jsonObject
+        assertEquals("", emptyMsg["content"]!!.jsonPrimitive.content)
+        assertFalse(emptyUserRaw.contains("\"cache_control\""))
+    }
 }

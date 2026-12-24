@@ -12,7 +12,7 @@ import {
 import {
   applyTitlesToRunners, buildConnectingSessionPlaceholder, buildSessionTitleMap, computeAgentHubBackoffMs,
   includePendingLaunches, isStaleHelloResponse, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
-  finalAnswerTurn, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
+  resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
   stabilizeCommands, stabilizeEvents, stabilizeRecordMap, stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems,
   type AgentHubGlobalStore,
 } from './agentHubDiff';
@@ -35,7 +35,7 @@ import {
 } from './agentHubPreload';
 import {
   applyHistoryRetryDecision, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
-  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry,
+  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, shouldPreferLocalBackgroundPoll,
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
@@ -55,6 +55,7 @@ import {
 } from './useAgentHubActions';
 import { createAgentHubWakeController } from './agentHubWake';
 import { applyExplicitRemoteSelection } from './agentHubNativeHandoff';
+import { clearAllQuestionDrafts, pruneQuestionDraftsForRunners } from './questionDraftStore';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -182,6 +183,7 @@ export function useAgentHubStore(params: {
     pendingRefresh.current = null;
     clearCachedRemoteSessionEvents();
     clearAgentHubInsightsCache();
+    clearAllQuestionDrafts();
     backoffAttemptRef.current = 0;
     globalCursorRef.current = 0;
     snapshotCursorRef.current = 0;
@@ -235,6 +237,7 @@ export function useAgentHubStore(params: {
         if (nextRunners !== runnersRef.current) {
           runnersRef.current = nextRunners;
           setRunners(nextRunners);
+          pruneQuestionDraftsForRunners(nextRunners);
           writeCache({
             cachedAt: Date.now(),
             configured: true,
@@ -290,17 +293,23 @@ export function useAgentHubStore(params: {
       const prevRunners = runnersRef.current;
       const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
       const nextRunners = stabilizeRunners(prevRunners, merged);
-      const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions, snapshotStartedAt);
+      const prevSessions = sessionsRef.current;
+      const previewSessions = stabilizeSessions(prevSessions, snap.sessions, snapshotStartedAt);
       const runnersChanged = nextRunners !== prevRunners;
-      const sessionsChanged = nextSessions !== sessionsRef.current;
+      let sessionsChanged = previewSessions !== prevSessions;
+      let committedSessions = previewSessions;
       if (runnersChanged) {
         runnersRef.current = nextRunners;
         setRunners(nextRunners);
+        pruneQuestionDraftsForRunners(nextRunners);
       }
-      if (sessionsChanged) {
-        sessionsRef.current = nextSessions;
-        setSessions(nextSessions);
-      }
+      setSessions((prev) => {
+        const next = prev === prevSessions ? previewSessions : stabilizeSessions(prev, snap.sessions, snapshotStartedAt);
+        if (next !== prev) sessionsChanged = true;
+        committedSessions = next;
+        sessionsRef.current = next;
+        return next;
+      });
 
       const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
       setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
@@ -319,7 +328,7 @@ export function useAgentHubStore(params: {
       if (runnersChanged || sessionsChanged || fromCacheRef.current) {
         writeCache({
           cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
-          runners: nextRunners, sessions: nextSessions,
+          runners: nextRunners, sessions: committedSessions,
         });
       }
       if (!snap.gateway && nextRunners.some((r) => r.online)) {
@@ -669,11 +678,13 @@ export function useAgentHubStore(params: {
     const needsCatchUp = activeSessionRunning && (!activeSession.controlConnected || streamState !== 'connected' || historyState === 'failed');
     const id = window.setInterval(() => {
       if (inBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
-      const preferLocal = !activeSessionRunning && activeSession.agent === 'codex' && !finalAnswerTurn(activeEventsRef.current);
+      const preferLocal = shouldPreferLocalBackgroundPoll({
+        session: activeSession, runner: activeRunner, activeSessionRunning, events: activeEventsRef.current,
+      });
       void refreshActiveHistory(false, { background: true, preferLocal });
     }, needsCatchUp ? 3_500 : VISIBLE_SYNC_INTERVAL_MS);
     return () => window.clearInterval(id);
-  }, [activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
+  }, [activeRunner?.localDirect, activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
 
   const activeContext = useMemo(() => {
     if (!activeSession) return null;
@@ -724,7 +735,7 @@ export function useAgentHubStore(params: {
   const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
     activeSession, optimisticPrompts, pushToast);
   const actions = useAgentHubActions({
-    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
+    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
     setSessions, setActiveTarget, setControlPhase, setGlobalApprovals, setGlobalQuestions,
     refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef, migrateAttachments: queue.migrateAttachments, draftScope,
   });
