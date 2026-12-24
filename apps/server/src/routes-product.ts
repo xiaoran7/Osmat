@@ -23,7 +23,6 @@ import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
-import { handleSkillSourcesRoute } from './routes-skill-sources.js';
 import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
@@ -36,6 +35,7 @@ import {
   readJsonBody,
   sendJson,
 } from './routes-v2.js';
+import { handleSkillSourcesRoute } from './routes-skill-sources.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
