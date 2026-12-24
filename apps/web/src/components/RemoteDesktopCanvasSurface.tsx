@@ -215,9 +215,13 @@ export function RemoteDesktopCanvasSurface({
     dispatchTouchActions(actions);
   }, [dispatchTouchActions]);
 
-  const releaseAllInputs = useCallback(() => {
+  const cancelPendingInputs = useCallback(() => {
     resetPendingDesktopWheel();
     resetPendingTouchState();
+  }, [resetPendingDesktopWheel, resetPendingTouchState]);
+
+  const releaseAllInputs = useCallback(() => {
+    cancelPendingInputs();
     if (draggingRef.current) {
       draggingRef.current = false;
       if (lastNormPtRef.current) {
@@ -230,7 +234,7 @@ export function RemoteDesktopCanvasSurface({
       }
     }
     flushDirectTouchDrag();
-  }, [flushDirectTouchDrag, onSendInput, resetPendingDesktopWheel, resetPendingTouchState]);
+  }, [cancelPendingInputs, flushDirectTouchDrag, onSendInput]);
 
   const releaseAllInputsRef = useRef(releaseAllInputs);
   releaseAllInputsRef.current = releaseAllInputs;
@@ -279,7 +283,7 @@ export function RemoteDesktopCanvasSurface({
   useImperativeHandle(
     surfaceControlRef,
     () => ({
-      cancelPendingInputs: resetPendingTouchState,
+      cancelPendingInputs,
       releaseAllInputs,
       sendMouse: (action) => {
         const point = trackpadNormRef.current;
@@ -290,7 +294,7 @@ export function RemoteDesktopCanvasSurface({
         }
       },
     }),
-    [onSendInput, releaseAllInputs, resetPendingTouchState],
+    [cancelPendingInputs, onSendInput, releaseAllInputs],
   );
 
   const handleTouchStart = (e: ReactTouchEvent<HTMLCanvasElement>) => {
