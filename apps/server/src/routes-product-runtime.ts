@@ -64,7 +64,7 @@ function sessionToolRuntimes(
       signal,
     }),
     buildBgProcessToolsRuntime({ workspaceRoot, shellError: lease?.shellError, readonly: lease?.mode === 'readonly' }),
-    buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl }),
+    buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl, workspace: lease?.workspace }),
     buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
   ];
 }
