@@ -23,6 +23,7 @@ import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import { parseModelProfilesPatchFromBody, resolveProfileApiKeyForProbe } from './model-provider-profiles.js';
 import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
@@ -356,15 +357,23 @@ export async function handleOsmatProductRoute(
       ? options.magpiePluginStore.resolveEffectiveConnection()
       : undefined;
     const sameOriginWithPlugin = Boolean(effMagpie?.baseUrl && hasSameUrlOrigin(effectiveBase, effMagpie.baseUrl));
+    const profileSavedKey = resolveProfileApiKeyForProbe({
+      profiles: saved.modelProfiles ?? [],
+      profileId: typeof body.profileId === 'string' ? body.profileId : undefined,
+      effectiveBase,
+      hasSameOrigin: hasSameUrlOrigin,
+    });
     const effectiveKey = hasExplicitKey
       ? rawBodyKey
       : clearApiKey
         ? ''
-        : sameOriginWithPrimary && saved.upstreamApiKey
-          ? saved.upstreamApiKey
-          : sameOriginWithPlugin && effMagpie?.apiKey
-            ? effMagpie.apiKey
-            : '';
+        : profileSavedKey
+          ? profileSavedKey
+          : sameOriginWithPrimary && saved.upstreamApiKey
+            ? saved.upstreamApiKey
+            : sameOriginWithPlugin && effMagpie?.apiKey
+              ? effMagpie.apiKey
+              : '';
 
     let extraHeaders: Record<string, string> | undefined;
     if (
@@ -436,7 +445,8 @@ export async function handleOsmatProductRoute(
       rawHubCfSecret && !isMaskedApiKeyPlaceholder(rawHubCfSecret, maskSecretKey(current.agentHubCfClientSecret))
         ? rawHubCfSecret
         : '';
-    const patch: Partial<ProductSettings> = {
+    const profilesPatch = parseModelProfilesPatchFromBody(body);
+    const patch: Partial<ProductSettings> & { modelProfilePatches?: ReturnType<typeof parseModelProfilesPatchFromBody>['modelProfiles'] } = {
       ...(typeof body.startInstruction === 'string' ? { startInstruction: body.startInstruction } : {}),
       ...(typeof body.defaultModelId === 'string' ? { defaultModelId: body.defaultModelId } : {}),
       ...(typeof body.defaultHarnessMode === 'string' ? { defaultHarnessMode: body.defaultHarnessMode as HarnessMode } : {}),
@@ -447,6 +457,8 @@ export async function handleOsmatProductRoute(
           ? { upstreamBaseUrl: body.apiBaseUrl }
           : {}),
       ...(clearKey ? { upstreamApiKey: '' } : nextUpstreamKey ? { upstreamApiKey: nextUpstreamKey } : {}),
+      ...(profilesPatch.modelProfiles !== undefined ? { modelProfilePatches: profilesPatch.modelProfiles } : {}),
+      ...(profilesPatch.activeModelProfileId !== undefined ? { activeModelProfileId: profilesPatch.activeModelProfileId } : {}),
       ...(typeof body.agentHubBaseUrl === 'string' ? { agentHubBaseUrl: body.agentHubBaseUrl } : {}),
       ...(clearHubToken ? { agentHubToken: '' } : nextHubToken ? { agentHubToken: nextHubToken } : {}),
       ...(clearHubCookie ? { agentHubCookie: '' } : nextHubCookie ? { agentHubCookie: nextHubCookie } : {}),

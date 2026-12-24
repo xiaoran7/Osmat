@@ -16,6 +16,7 @@ import type {
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
+import { normalizeModelProviderProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
@@ -62,7 +63,7 @@ const VALID_PLANES = new Set<ExecutionPlane>(['phone-direct-api', 'cloud-hub', '
 export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   startInstruction: '', defaultModelId: '', defaultHarnessMode: 'pi-sovereign',
   defaultExecutionPlane: 'hybrid-auto', upstreamBaseUrl: '', upstreamApiKey: '',
-  hasUpstreamApiKey: false, upstreamApiKeyMasked: '',
+  hasUpstreamApiKey: false, upstreamApiKeyMasked: '', modelProfiles: [], activeModelProfileId: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
   smartPcActiveMute: true,
   fcmEnabled: true,
@@ -139,11 +140,7 @@ export async function mutateStandaloneSkills(
 }
 
 export function sanitizeSettingsForStorage(settings: ProductSettingsState): ProductSettingsState {
-  return {
-    ...settings,
-    upstreamApiKey: '',
-    agentHubToken: '',
-  };
+  return { ...settings, upstreamApiKey: '', agentHubToken: '', modelProfiles: sanitizeProfilesForStorage(settings.modelProfiles) };
 }
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
@@ -203,35 +200,30 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
         : hasAgentHubAuth
           ? savedStr(saved.agentHubAuthFingerprint, '')
           : '';
+  const upstreamBaseUrl = pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, savedStr(saved.upstreamBaseUrl, DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl));
+  const defaultModelId = pickExactStr(src.defaultModelId, src.defaultModel, savedStr(saved.defaultModelId, DEFAULT_PRODUCT_SETTINGS.defaultModelId));
+  const { modelProfiles, activeModelProfileId } = normalizeModelProviderProfiles({
+    rawProfiles: src.modelProfiles, rawActiveId: src.activeModelProfileId,
+    savedProfiles: saved.modelProfiles, savedActiveId: saved.activeModelProfileId,
+    fallback: { upstreamBaseUrl, upstreamApiKey, hasUpstreamApiKey: hasKeyFromSrc, upstreamApiKeyMasked: maskedFromSrc, defaultModelId },
+  });
   return {
     startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : savedStr(saved.startInstruction, DEFAULT_PRODUCT_SETTINGS.startInstruction),
-    defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, savedStr(saved.defaultModelId, DEFAULT_PRODUCT_SETTINGS.defaultModelId)),
+    defaultModelId,
     defaultHarnessMode: isHarnessMode(src.defaultHarnessMode) ? src.defaultHarnessMode
       : isHarnessMode(saved.defaultHarnessMode) ? saved.defaultHarnessMode : DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode,
     defaultExecutionPlane: typeof src.defaultExecutionPlane === 'string' && VALID_PLANES.has(src.defaultExecutionPlane as ExecutionPlane)
       ? (src.defaultExecutionPlane as ExecutionPlane)
       : typeof saved.defaultExecutionPlane === 'string' && VALID_PLANES.has(saved.defaultExecutionPlane as ExecutionPlane)
-        ? (saved.defaultExecutionPlane as ExecutionPlane)
-        : DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane,
-    upstreamBaseUrl: pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, savedStr(saved.upstreamBaseUrl, DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl)),
-    upstreamApiKey,
-    hasUpstreamApiKey: hasKeyFromSrc,
-    upstreamApiKeyMasked: maskedFromSrc,
+        ? (saved.defaultExecutionPlane as ExecutionPlane) : DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane,
+    upstreamBaseUrl, upstreamApiKey, hasUpstreamApiKey: hasKeyFromSrc, upstreamApiKeyMasked: maskedFromSrc,
+    modelProfiles, activeModelProfileId,
     agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, savedStr(saved.agentHubBaseUrl, '')),
-    agentHubToken,
-    hasAgentHubAuth,
-    agentHubTokenMasked,
-    agentHubAuthFingerprint,
+    agentHubToken, hasAgentHubAuth, agentHubTokenMasked, agentHubAuthFingerprint,
     sidebarPages: pages.length > 0 ? pages : [...DEFAULT_PRODUCT_SETTINGS.sidebarPages],
-    smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean'
-      ? src.smartPcActiveMute
-      : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
-    fcmEnabled: typeof src.fcmEnabled === 'boolean'
-      ? src.fcmEnabled
-      : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
-    notificationsEnabled: typeof src.notificationsEnabled === 'boolean'
-      ? src.notificationsEnabled
-      : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
+    smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean' ? src.smartPcActiveMute : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
+    fcmEnabled: typeof src.fcmEnabled === 'boolean' ? src.fcmEnabled : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
+    notificationsEnabled: typeof src.notificationsEnabled === 'boolean' ? src.notificationsEnabled : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
   };
 }
 

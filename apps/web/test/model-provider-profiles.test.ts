@@ -1,0 +1,333 @@
+/**
+ * Model Provider Presets, Saved Profiles Migration/Switching & Connection Test Unit Tests.
+ * Author: Tanner
+ */
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  MODEL_PROVIDER_PRESETS,
+  getModelProviderPreset,
+  inferPresetIdFromBaseUrl,
+} from '../src/constants/modelProviderPresets';
+import { SettingsModelConfigSubView } from '../src/components/SettingsModelConfigSubView';
+import { testModelProviderConnection } from '../src/state/modelConnectionTest';
+import {
+  MIGRATED_PROFILE_ID,
+  createProfileFromPreset,
+  duplicateModelProfile,
+  mergeLocalProfilesPatch,
+  normalizeModelProviderProfiles,
+  removeModelProfile,
+  sanitizeProfilesForStorage,
+} from '../src/state/modelProviderProfiles';
+import { fetchProductBootstrap, updateProductSettings } from '../src/state/productApiClient';
+import { DEFAULT_PRODUCT_SETTINGS, normalizeProductSettings } from '../src/state/productSseClient';
+import type { OsmatProductStore } from '../src/types/product';
+
+describe('Model provider presets, saved profiles, and connection test', () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+    vi.restoreAllMocks();
+  });
+
+  function mockBrowserLocalWindow() {
+    const storage = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: '127.0.0.1', port: '4390', protocol: 'http:', origin: 'http://127.0.0.1:4390', pathname: '/', search: '' },
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+        removeItem: (k: string) => storage.delete(k),
+      },
+    };
+    return storage;
+  }
+
+  it('exposes all 8 built-in provider presets with expected base URLs and API key optionality', () => {
+    const ids = MODEL_PROVIDER_PRESETS.map((p) => p.id);
+    expect(ids).toEqual(['openai', 'anthropic', 'gemini', 'deepseek', 'openrouter', 'ollama', 'lmstudio', 'custom']);
+
+    expect(getModelProviderPreset('openai').defaultBaseUrl).toBe('https://api.openai.com');
+    expect(getModelProviderPreset('openai').apiKeyOptional).toBe(false);
+    expect(getModelProviderPreset('anthropic').defaultBaseUrl).toBe('https://api.anthropic.com');
+    expect(getModelProviderPreset('gemini').defaultBaseUrl).toBe('https://generativelanguage.googleapis.com/v1beta/openai');
+    expect(getModelProviderPreset('deepseek').defaultBaseUrl).toBe('https://api.deepseek.com');
+    expect(getModelProviderPreset('openrouter').defaultBaseUrl).toBe('https://openrouter.ai/api/v1');
+    expect(getModelProviderPreset('ollama').defaultBaseUrl).toBe('http://127.0.0.1:11434');
+    expect(getModelProviderPreset('ollama').apiKeyOptional).toBe(true);
+    expect(getModelProviderPreset('lmstudio').defaultBaseUrl).toBe('http://127.0.0.1:1234');
+    expect(getModelProviderPreset('lmstudio').apiKeyOptional).toBe(true);
+    expect(getModelProviderPreset('custom').defaultBaseUrl).toBe('');
+
+    expect(inferPresetIdFromBaseUrl('https://api.deepseek.com/v1')).toBe('deepseek');
+    expect(inferPresetIdFromBaseUrl('http://127.0.0.1:11434/v1')).toBe('ollama');
+    expect(inferPresetIdFromBaseUrl('http://localhost:1234')).toBe('lmstudio');
+    expect(inferPresetIdFromBaseUrl('https://relay.example.com')).toBe('custom');
+  });
+
+  it('migrates legacy single-endpoint settings into an initial active profile without losing credentials or custom URL', () => {
+    mockBrowserLocalWindow();
+    const migrated = normalizeProductSettings({
+      upstreamBaseUrl: 'https://relay.example.com/v1',
+      upstreamApiKey: '',
+      hasUpstreamApiKey: true,
+      upstreamApiKeyMasked: 'sk-r••••9999',
+      defaultModelId: 'openai/gpt-5.4',
+    });
+
+    expect(migrated.activeModelProfileId).toBe(MIGRATED_PROFILE_ID);
+    expect(migrated.modelProfiles).toHaveLength(1);
+    expect(migrated.modelProfiles?.[0]).toMatchObject({
+      id: MIGRATED_PROFILE_ID,
+      presetId: 'custom',
+      baseUrl: 'https://relay.example.com/v1',
+      hasApiKey: true,
+      apiKeyMasked: 'sk-r••••9999',
+      defaultModelId: 'openai/gpt-5.4',
+    });
+
+    const migratedOpenAi = normalizeModelProviderProfiles({
+      rawProfiles: undefined,
+      rawActiveId: undefined,
+      fallback: {
+        upstreamBaseUrl: 'https://api.openai.com',
+        upstreamApiKey: 'sk-live-secret-1234',
+        hasUpstreamApiKey: true,
+        upstreamApiKeyMasked: '',
+        defaultModelId: 'gpt-4o',
+      },
+    });
+    expect(migratedOpenAi.modelProfiles[0]?.presetId).toBe('openai');
+    expect(migratedOpenAi.modelProfiles[0]?.apiKey).toBe('sk-live-secret-1234');
+    expect(migratedOpenAi.modelProfiles[0]?.apiKeyMasked).toBe('sk-l••••1234');
+  });
+
+  it('switches, duplicates, and deletes saved profiles without overwriting another profile credentials', async () => {
+    const storage = mockBrowserLocalWindow();
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('local hub offline');
+    }) as typeof fetch;
+    await fetchProductBootstrap();
+
+    const openaiProfile = createProfileFromPreset('openai', [], true);
+    const ollamaProfile = createProfileFromPreset('ollama', [openaiProfile], true);
+
+    const savedTwo = await updateProductSettings(
+      {
+        modelProfiles: [
+          {
+            id: openaiProfile.id,
+            name: 'Work OpenAI',
+            presetId: 'openai',
+            baseUrl: 'https://api.openai.com',
+            apiKey: 'sk-openai-work-secret-8888',
+            defaultModelId: 'gpt-4o',
+          },
+          {
+            id: ollamaProfile.id,
+            name: 'Local Ollama',
+            presetId: 'ollama',
+            baseUrl: 'http://127.0.0.1:11434',
+            defaultModelId: 'llama3.2',
+          },
+        ],
+        activeModelProfileId: openaiProfile.id,
+      },
+      DEFAULT_PRODUCT_SETTINGS,
+    );
+
+    expect(savedTwo.ok).toBe(true);
+    expect(savedTwo.settings.activeModelProfileId).toBe(openaiProfile.id);
+    expect(savedTwo.settings.upstreamBaseUrl).toBe('https://api.openai.com');
+    expect(savedTwo.settings.defaultModelId).toBe('gpt-4o');
+
+    // LocalStorage must never persist plaintext API keys
+    const rawStored = storage.get('osmat.product.settings.v1') ?? '';
+    expect(rawStored).not.toContain('sk-openai-work-secret-8888');
+
+    // Switch to Ollama and back to OpenAI: OpenAI credentials remain intact
+    const switchedToOllama = await updateProductSettings(
+      { activeModelProfileId: ollamaProfile.id },
+      savedTwo.settings,
+    );
+    expect(switchedToOllama.settings.activeModelProfileId).toBe(ollamaProfile.id);
+    expect(switchedToOllama.settings.upstreamBaseUrl).toBe('http://127.0.0.1:11434');
+    expect(switchedToOllama.settings.defaultModelId).toBe('llama3.2');
+
+    const switchedBack = await updateProductSettings(
+      { activeModelProfileId: openaiProfile.id },
+      switchedToOllama.settings,
+    );
+    expect(switchedBack.settings.upstreamBaseUrl).toBe('https://api.openai.com');
+    expect(switchedBack.settings.upstreamApiKey).toBe('sk-openai-work-secret-8888');
+    expect(switchedBack.settings.defaultModelId).toBe('gpt-4o');
+
+    // Duplicate & delete helpers preserve remaining profiles
+    const { profiles: withDup, duplicated } = duplicateModelProfile(switchedBack.settings.modelProfiles ?? [], openaiProfile.id, true);
+    expect(duplicated?.name).toBe('Work OpenAI (Copy)');
+    expect(withDup).toHaveLength(3);
+
+    const removed = removeModelProfile(withDup, duplicated!.id, duplicated!.id);
+    expect(removed.profiles).toHaveLength(2);
+    expect(removed.activeModelProfileId).toBe(openaiProfile.id);
+
+    const sanitized = sanitizeProfilesForStorage(switchedBack.settings.modelProfiles);
+    expect(sanitized.every((p) => p.apiKey === '')).toBe(true);
+    expect(sanitized[0]?.hasApiKey).toBe(true);
+    expect(sanitized[0]?.apiKeyMasked).toContain('sk-o');
+
+    // mergeLocalProfilesPatch clears key only on clearApiKey: true
+    const cleared = mergeLocalProfilesPatch(switchedBack.settings.modelProfiles, [
+      { id: openaiProfile.id, name: 'Work OpenAI', presetId: 'openai', baseUrl: 'https://api.openai.com', clearApiKey: true, defaultModelId: 'gpt-4o' },
+    ], openaiProfile.id);
+    expect(cleared.activeProfile?.hasApiKey).toBe(false);
+    expect(cleared.activeProfile?.apiKey).toBe('');
+  });
+
+  it('reports latency, localized EN/ZH pass & fail diagnostics, and redacts API keys in testModelProviderConnection', async () => {
+    mockBrowserLocalWindow();
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) throw new Error('local hub offline');
+      if (url === 'https://api.openai.com/v1/models') {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'gpt-4o', owned_by: 'openai' }, { id: 'o3-mini', owned_by: 'openai' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://auth-fail.example.com/v1/models') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Invalid key sk-secret-should-not-leak-9999' } }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    // Missing URL validation (EN & ZH)
+    const missingEn = await testModelProviderConnection({ baseUrl: '', isEn: true });
+    expect(missingEn.ok).toBe(false);
+    expect(missingEn.kind).toBe('invalid');
+    expect(missingEn.headline).toContain('Missing API Base URL');
+
+    const missingZh = await testModelProviderConnection({ baseUrl: '', isEn: false });
+    expect(missingZh.ok).toBe(false);
+    expect(missingZh.headline).toContain('未填写模型接口地址');
+
+    // Successful connection (EN & ZH)
+    const okEn = await testModelProviderConnection({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-valid-key-1234',
+      isEn: true,
+    });
+    expect(okEn.ok).toBe(true);
+    expect(okEn.kind).toBe('ok');
+    expect(okEn.latencyMs).toBeGreaterThanOrEqual(1);
+    expect(okEn.modelCount).toBe(2);
+    expect(okEn.headline).toMatch(/Connected \(\d+ ms\)/);
+    expect(okEn.detail).toContain('2 available models');
+
+    const okZh = await testModelProviderConnection({
+      baseUrl: 'https://api.openai.com',
+      apiKey: 'sk-valid-key-1234',
+      isEn: false,
+    });
+    expect(okZh.ok).toBe(true);
+    expect(okZh.headline).toMatch(/连接成功（\d+ ms）/);
+    expect(okZh.detail).toContain('2 个可用模型');
+
+    // Auth failure redacts secret and returns localized actionable message
+    const failEn = await testModelProviderConnection({
+      baseUrl: 'https://auth-fail.example.com',
+      apiKey: 'sk-secret-should-not-leak-9999',
+      isEn: true,
+    });
+    expect(failEn.ok).toBe(false);
+    expect(failEn.kind).toBe('auth');
+    expect(failEn.headline).toContain('Authentication failed');
+    expect(failEn.detail).not.toContain('sk-secret-should-not-leak-9999');
+
+    const failZh = await testModelProviderConnection({
+      baseUrl: 'https://auth-fail.example.com',
+      apiKey: 'sk-secret-should-not-leak-9999',
+      isEn: false,
+    });
+    expect(failZh.ok).toBe(false);
+    expect(failZh.kind).toBe('auth');
+    expect(failZh.headline).toContain('鉴权失败');
+    expect(failZh.detail).not.toContain('sk-secret-should-not-leak-9999');
+  });
+
+  it('renders presets, saved profile cards, masked password field by default, and Test Connection button', () => {
+    mockBrowserLocalWindow();
+    const store = {
+      settings: {
+        ...DEFAULT_PRODUCT_SETTINGS,
+        upstreamBaseUrl: 'https://api.openai.com',
+        hasUpstreamApiKey: true,
+        upstreamApiKeyMasked: 'sk-a••••9999',
+        defaultModelId: 'gpt-4o',
+        activeModelProfileId: 'prof_1',
+        modelProfiles: [
+          {
+            id: 'prof_1',
+            name: 'OpenAI Primary',
+            presetId: 'openai' as const,
+            baseUrl: 'https://api.openai.com',
+            apiKey: '',
+            hasApiKey: true,
+            apiKeyMasked: 'sk-a••••9999',
+            defaultModelId: 'gpt-4o',
+          },
+          {
+            id: 'prof_2',
+            name: 'Local Ollama',
+            presetId: 'ollama' as const,
+            baseUrl: 'http://127.0.0.1:11434',
+            apiKey: '',
+            hasApiKey: false,
+            apiKeyMasked: '',
+            defaultModelId: 'llama3.2',
+          },
+        ],
+      },
+      models: [],
+      updateSettings: vi.fn(),
+      refreshBootstrap: vi.fn(),
+      setSelectedModelId: vi.fn(),
+    } as unknown as OsmatProductStore;
+
+    const html = renderToStaticMarkup(
+      createElement(SettingsModelConfigSubView, {
+        store,
+        settingsOpen: true,
+        isEn: true,
+        baseId: 'test-model',
+        busy: false,
+        busyRef: { current: false },
+        setBusy: () => {},
+        pushUniqueToast: () => {},
+        onBack: () => {},
+      }),
+    );
+
+    expect(html).toContain('OpenAI Primary');
+    expect(html).toContain('Local Ollama');
+    expect(html).toContain('LM Studio');
+    expect(html).toContain('OpenRouter');
+    expect(html).toContain('Test Connection');
+    expect(html).toContain('type="password"');
+    expect(html).toContain('sk-a••••9999');
+  });
+});

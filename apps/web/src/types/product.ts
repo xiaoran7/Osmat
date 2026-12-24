@@ -10,8 +10,9 @@ import type {
   WireImageAttachment, WorkspaceBrowseResult, WorkspaceDirectoryEntry, WorkspaceTreeFileItem,
 } from '@osmat/protocol';
 import type { QueuedFollowUpItem } from '../state/productSessionTree';
+import type { ModelProviderProfile, ModelProviderProfilePatch } from '../state/modelProviderProfiles';
 
-export type { QueuedFollowUpItem };
+export type { QueuedFollowUpItem, ModelProviderProfile, ModelProviderProfilePatch };
 
 export type MainPageId = 'chat' | 'terminal' | 'prompts' | 'devices';
 export type RightSidebarTabId = 'overview' | 'collab' | 'review' | 'files' | 'terminal' | 'prompts' | 'devices';
@@ -43,6 +44,8 @@ export interface ProductSettingsState {
   upstreamApiKey: string;
   hasUpstreamApiKey?: boolean;
   upstreamApiKeyMasked?: string;
+  modelProfiles?: ModelProviderProfile[];
+  activeModelProfileId?: string;
   agentHubBaseUrl?: string;
   agentHubToken?: string;
   hasAgentHubAuth?: boolean;
@@ -54,7 +57,8 @@ export interface ProductSettingsState {
   notificationsEnabled?: boolean;
 }
 
-export type ProductSettingsPatch = Partial<ProductSettingsState> & {
+export type ProductSettingsPatch = Omit<Partial<ProductSettingsState>, 'modelProfiles'> & {
+  modelProfiles?: ModelProviderProfilePatch[];
   clearUpstreamApiKey?: boolean;
   clearAgentHubToken?: boolean;
   clearAgentHubCookie?: boolean;

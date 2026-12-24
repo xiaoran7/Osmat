@@ -13,6 +13,7 @@ import type {
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
+import { mergeLocalProfilesPatch } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
@@ -385,9 +386,24 @@ export async function updateProductSettings(
 ): Promise<{ ok: boolean; settings: ProductSettingsState; error?: string }> {
   const base = currentSettings ?? normalizeProductSettings(null);
   const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, ...restPatch } = patch;
+  const profileMerge =
+    Array.isArray(restPatch.modelProfiles) || typeof restPatch.activeModelProfileId === 'string'
+      ? mergeLocalProfilesPatch(base.modelProfiles, restPatch.modelProfiles, restPatch.activeModelProfileId ?? base.activeModelProfileId)
+      : null;
   const nextLocal = normalizeProductSettings({
     ...base,
     ...restPatch,
+    ...(profileMerge
+      ? {
+          modelProfiles: profileMerge.modelProfiles,
+          activeModelProfileId: profileMerge.activeModelProfileId,
+          upstreamBaseUrl: profileMerge.activeProfile?.baseUrl ?? '',
+          upstreamApiKey: profileMerge.activeProfile?.apiKey ?? '',
+          hasUpstreamApiKey: profileMerge.activeProfile?.hasApiKey ?? false,
+          upstreamApiKeyMasked: profileMerge.activeProfile?.apiKeyMasked ?? '',
+          defaultModelId: profileMerge.activeProfile?.defaultModelId ?? '',
+        }
+      : {}),
     ...(clearUpstreamApiKey ? { upstreamApiKey: '', hasUpstreamApiKey: false, upstreamApiKeyMasked: '' } : {}),
     ...(clearAgentHubToken || clearAgentHubCookie ? { agentHubToken: '', hasAgentHubAuth: false, agentHubTokenMasked: '', agentHubAuthFingerprint: '' } : {}),
   });
