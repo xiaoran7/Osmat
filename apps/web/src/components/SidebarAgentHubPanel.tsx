@@ -18,14 +18,14 @@ import {
   type Conversation,
 } from '../lib/conversationList';
 import {
-  buildRemoteArchiveKeys,
-  getActiveArchiveScope,
-  popArchiveUndoForScope,
-  pushArchiveUndo,
   syncMirroredArchives,
   useArchivedRemoteSessions,
   type ArchiveUndoEntry,
 } from '../state/archivedSessionsStore';
+import {
+  createSidebarArchiveController,
+  type SidebarArchiveDeps,
+} from '../state/sidebarArchiveController';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -334,68 +334,40 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   }, [toggleBatchKey]);
 
   const archiveLocation = archiveStore.localOnly ? (isEn ? ' on this device' : '（本机）') : '';
-  const undoLabel = isEn ? 'Undo' : '撤销';
-  const runLatestUndo = useCallback(async () => {
-    const entry = popArchiveUndoForScope(undoStackRef.current, getActiveArchiveScope());
-    if (!entry) return;
-    if (entry.remoteRefs.length > 0) {
-      if (entry.targetArchived) archiveStore.archiveMany(entry.remoteRefs);
-      else archiveStore.unarchiveMany(entry.remoteRefs);
-    }
-    for (let i = entry.localSessionIds.length - 1; i >= 0; i -= 1) {
-      await store.archiveSession(entry.localSessionIds[i]!, entry.targetArchived, true);
-    }
-  }, [archiveStore, store]);
-
-  const archiveDepsRef = useRef({
+  const archiveDeps: SidebarArchiveDeps = {
     showArchived,
     isEn,
     archiveLocation,
-    undoLabel,
-    runLatestUndo,
+    activeSessionId: store.activeSessionId,
+    isRemoteArchived: archiveStore.isArchived,
     archiveOne: archiveStore.archiveOne,
     unarchiveOne: archiveStore.unarchiveOne,
-    pushToast: store.pushToast,
-  });
-  archiveDepsRef.current = {
-    showArchived,
-    isEn,
-    archiveLocation,
-    undoLabel,
-    runLatestUndo,
-    archiveOne: archiveStore.archiveOne,
-    unarchiveOne: archiveStore.unarchiveOne,
+    archiveMany: archiveStore.archiveMany,
+    unarchiveMany: archiveStore.unarchiveMany,
+    archiveLocalSession: store.archiveSession,
+    selectSession: store.selectSession,
     pushToast: store.pushToast,
   };
+  const archiveDepsRef = useRef(archiveDeps);
+  archiveDepsRef.current = archiveDeps;
+
+  const archiveControllerRef = useRef<ReturnType<typeof createSidebarArchiveController> | null>(null);
+  if (!archiveControllerRef.current) {
+    archiveControllerRef.current = createSidebarArchiveController(
+      undoStackRef.current,
+      () => archiveDepsRef.current,
+    );
+  }
 
   const handleToggleSingleArchive = useCallback((item: AgentHubSidebarItem) => {
-    const deps = archiveDepsRef.current;
-    triggerTactileFeedback('tick');
-    const capturedScope = getActiveArchiveScope();
-    if (deps.showArchived) {
-      if (!deps.unarchiveOne(item)) return;
-      pushArchiveUndo(undoStackRef.current, {
-        scope: capturedScope,
-        targetArchived: true,
-        remoteRefs: [item],
-        localSessionIds: [],
-      });
-      deps.pushToast((deps.isEn ? 'Session restored' : '已恢复会话') + deps.archiveLocation, deps.undoLabel, () => {
-        void deps.runLatestUndo();
-      });
-    } else {
-      if (!deps.archiveOne(item)) return;
-      pushArchiveUndo(undoStackRef.current, {
-        scope: capturedScope,
-        targetArchived: false,
-        remoteRefs: [item],
-        localSessionIds: [],
-      });
-      deps.pushToast((deps.isEn ? 'Session archived' : '已归档会话') + deps.archiveLocation, deps.undoLabel, () => {
-        void deps.runLatestUndo();
-      });
-    }
+    archiveControllerRef.current?.toggleRemoteArchive(item);
   }, []);
+
+  const handleLocalArchiveSession = useCallback(
+    (sessionId: string, archived?: boolean, fromMirror?: boolean) =>
+      archiveControllerRef.current?.archiveLocalSession(sessionId, archived, fromMirror) ?? Promise.resolve(false),
+    [],
+  );
 
   const handleStartRename = useCallback((sessionId: string) => setRenamingId(sessionId), []);
   const handleCloseRename = useCallback(() => setRenamingId(null), []);
@@ -405,52 +377,18 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       renameSession: store.renameSession,
       togglePinSession: store.togglePinSession,
       exportSessionMarkdown: store.exportSessionMarkdown,
-      archiveSession: store.archiveSession,
+      archiveSession: handleLocalArchiveSession,
       deleteSession: store.deleteSession,
     }),
-    [store.renameSession, store.togglePinSession, store.exportSessionMarkdown, store.archiveSession, store.deleteSession],
+    [store.renameSession, store.togglePinSession, store.exportSessionMarkdown, handleLocalArchiveSession, store.deleteSession],
   );
 
   const handleApplyBatchArchive = async () => {
     const picked = selectedVisibleItems;
     if (picked.length === 0) return;
-    triggerTactileFeedback('confirm');
     setBatchSelectedKeys(new Set());
     setBatchMode(false);
-    const capturedScope = getActiveArchiveScope();
-    const targetArchived = !showArchived;
-    const remoteItems = picked.filter((item): item is AgentHubSidebarItem => item.kind !== 'local');
-    const appliedRemoteRefs = remoteItems.filter((ref) =>
-      buildRemoteArchiveKeys(ref).length > 0 && (targetArchived ? !archiveStore.isArchived(ref) : archiveStore.isArchived(ref)),
-    );
-    const remoteCount = targetArchived
-      ? archiveStore.archiveMany(appliedRemoteRefs)
-      : archiveStore.unarchiveMany(appliedRemoteRefs);
-    const appliedLocalIds: string[] = [];
-    for (const item of picked) {
-      if (item.kind === 'local') {
-        const ok = await store.archiveSession(item.session.sessionId, targetArchived, true);
-        if (ok) {
-          appliedLocalIds.push(item.session.sessionId);
-          if (targetArchived && store.activeSessionId === item.session.sessionId) {
-            store.selectSession('');
-          }
-        }
-      }
-    }
-    const totalCount = remoteCount + appliedLocalIds.length;
-    if (totalCount === 0) return;
-    pushArchiveUndo(undoStackRef.current, {
-      scope: capturedScope,
-      targetArchived: !targetArchived,
-      remoteRefs: remoteCount > 0 ? appliedRemoteRefs : [],
-      localSessionIds: appliedLocalIds,
-    });
-    store.pushToast((showArchived
-      ? (isEn ? `Restored ${totalCount} conversations` : `已恢复 ${totalCount} 个对话`)
-      : (isEn ? `Archived ${totalCount} conversations` : `已归档 ${totalCount} 个对话`)) + archiveLocation, undoLabel, () => {
-      void runLatestUndo();
-    });
+    await archiveControllerRef.current?.applyBatchArchive(picked);
   };
 
   const handleSelectSearchHit = useCallback((hit: SessionSearchHit) => {

@@ -605,6 +605,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
       diy,
       promptCache,
       workspace,
+      hostCapabilities: { platform: 'windows', workspaceRoot: '/mock/ws', adbDevicesCount: 1 },
       phoneScreenAct: async () => { hostActCalled = true; return { ok: true }; },
       streamTurn: barrierStream,
     });
@@ -770,7 +771,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
         expect(nudge).not.toContain('no verification command');
         return { toolCalls: [makeCall('n4', 'exec_shell', { command: 'npx vitest run retry' })] };
       },
-      () => ({ toolCalls: [makeCall('n5', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h2}`, newText: 'export const n = 3;' })] }),
+      () => ({ toolCalls: [makeCall('n5a', 'read_file', { path: 'src/retry.ts' }), makeCall('n5', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h2}`, newText: 'export const n = 3;' })] }),
       () => ({ text: '再次修改已完成！' }),
       (req) => {
         const nudge = String(req.messages.at(-1)?.content ?? '');

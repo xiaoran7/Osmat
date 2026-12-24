@@ -8,6 +8,7 @@ export {
 } from './adaptive-router.js';
 
 export {
+  ESTIMATED_TOKENS_PER_IMAGE,
   buildPiSovereignSections,
   buildPiSystemDelta,
   estimateEntryTokens,
