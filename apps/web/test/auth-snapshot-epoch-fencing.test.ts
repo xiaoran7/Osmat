@@ -159,6 +159,11 @@ vi.mock('react', async (importOriginal) => {
       const idx = h.cursor++;
       h.pendingPassiveEffects.push({ index: idx, create, deps });
     },
+    useSyncExternalStore<T>(subscribe: (onStoreChange: () => void) => () => void, getSnapshot: () => T) {
+      const h = activeHarness;
+      if (!h) return actual.useSyncExternalStore(subscribe, getSnapshot);
+      return getSnapshot();
+    },
   };
 });
 
@@ -515,5 +520,34 @@ describe('Snapshot abort and connection-epoch fencing across account switches', 
     const cached = readCachedAgentHubSnapshot();
     expect(cached?.endpoint).toEqual(endpointA);
     expect(cached?.endpoint?.account).not.toBe(endpointB.account);
+  });
+
+  it('clears loading to false when a current snapshot returns configured:false', async () => {
+    const settings = {
+      gatewayBaseUrl: 'https://osmat.example.org',
+      agentHubBaseUrl: '',
+      hasAgentHubAuth: false,
+      onToast: vi.fn(),
+    };
+    const snapDeferred = deferred<RemoteSessionsSnapshot>();
+    mockFetchRemoteSessionsSnapshot.mockReturnValueOnce(snapDeferred.promise);
+
+    const renderStore = () => {
+      harness.cursor = 0;
+      return useAgentHubStore(settings);
+    };
+
+    renderStore();
+    flushQueue(harness, harness.pendingLayoutEffects);
+    flushQueue(harness, harness.pendingPassiveEffects);
+    expect(renderStore().loading).toBe(true);
+
+    snapDeferred.resolve({ configured: false, cursor: 0, runners: [], sessions: [] });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const after = renderStore();
+    expect(after.configured).toBe(false);
+    expect(after.loading).toBe(false);
   });
 });

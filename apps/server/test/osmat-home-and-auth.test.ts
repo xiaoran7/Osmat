@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient, validateAgentHubBaseUrl } from '../src/agenthub-client.js';
+import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
 import { createOsmatServer, ProductStore } from '../src/index.js';
+import * as osmatHome from '../src/osmat-home.js';
 import { buildOsmatHomeLayout, readOsmatConfigOverrides } from '../src/osmat-home.js';
 import { loadPersistedSessions, safeFileSlug } from '../src/product-store-io.js';
 import { resolveEffectiveUpstreamBase } from '../src/routes-v2.js';
@@ -517,5 +519,112 @@ describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardeni
     expect(existsSync(join(validDir, 'sessions', `${safeFileSlug('sess_legacy_001')}.json`))).toBe(true);
     expect(readdirSync(validDir).filter((f) => f.endsWith('.bak'))).toHaveLength(0);
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('mirrors legacy custom skills to skills/ on first boot and preserves them across reconcile and reboot', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-legacy-skills-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const dataDir = join(tmpRoot, 'legacy-data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'product-skills.json'), JSON.stringify([{
+      id: 'deploy-playbook',
+      name: 'Deploy Playbook',
+      category: 'operations',
+      summary: 'Deployment checklist',
+      content: 'Run verification gates before deploy.',
+      builtin: false,
+      enabled: true,
+      autoLoad: false,
+      requiresTools: [],
+      scanStatus: 'clean',
+      scanFindings: [],
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+    }]), 'utf8');
+
+    const boot1 = new ProductStore({ dataDir });
+    cleanups.push(() => boot1.close());
+    const mirroredFile = join(dataDir, 'skills', 'deploy-playbook.md');
+    expect(existsSync(mirroredFile)).toBe(true);
+    expect(boot1.skillsRegistry.list().filter((s) => !s.builtin).map((s) => s.id)).toEqual(['deploy-playbook']);
+
+    // Forced reconcileIfStale must retain the mirrored skill
+    (boot1 as unknown as { syncDiskSkillsIfStale: (force?: boolean) => void }).syncDiskSkillsIfStale(true);
+    expect(boot1.listSkills().filter((s) => !s.builtin).map((s) => s.id)).toEqual(['deploy-playbook']);
+    boot1.close();
+
+    // Boot 2 retains the migrated custom skill
+    const boot2 = new ProductStore({ dataDir });
+    cleanups.push(() => boot2.close());
+    expect(boot2.listSkills().filter((s) => !s.builtin).map((s) => s.id)).toEqual(['deploy-playbook']);
+    boot2.close();
+
+    // Subsequent disk deletion is respected on Boot 3
+    rmSync(mirroredFile, { force: true });
+    const boot3 = new ProductStore({ dataDir });
+    cleanups.push(() => boot3.close());
+    expect(boot3.listSkills().filter((s) => !s.builtin).map((s) => s.id)).toEqual([]);
+  });
+
+  it('respects cleared 0-byte canonical memory files without resurrecting legacy root MEMORY.md or USER.md', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-legacy-memory-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const dotOsmat = join(tmpRoot, '.Osmat');
+    mkdirSync(dotOsmat, { recursive: true });
+    const legacyMemPath = join(dotOsmat, 'MEMORY.md');
+    const legacyUserPath = join(dotOsmat, 'USER.md');
+    writeFileSync(legacyMemPath, '- Legacy note to delete\n', 'utf8');
+    writeFileSync(legacyUserPath, '- Legacy user pref to delete\n', 'utf8');
+
+    const boot1 = new ProductStore({ dataDir: dotOsmat });
+    cleanups.push(() => boot1.close());
+    expect(boot1.getMemoryState().memoryEntries).toEqual(['- Legacy note to delete']);
+    expect(boot1.getMemoryState().userEntries).toEqual(['- Legacy user pref to delete']);
+
+    expect(boot1.memoryStore.mutate({ action: 'remove', target: 'MEMORY.md', oldText: 'Legacy note to delete' }).ok).toBe(true);
+    expect(boot1.memoryStore.mutate({ action: 'remove', target: 'USER.md', oldText: 'Legacy user pref to delete' }).ok).toBe(true);
+    boot1.persistMemoryFiles();
+    expect(readFileSync(join(dotOsmat, 'memory', 'MEMORY.md'), 'utf8')).toBe('');
+    expect(readFileSync(join(dotOsmat, 'memory', 'USER.md'), 'utf8')).toBe('');
+    boot1.close();
+
+    // Boot 2 ProductStore and bootstrapScopedAgentContext both load zero entries
+    const boot2 = new ProductStore({ dataDir: dotOsmat });
+    cleanups.push(() => boot2.close());
+    expect(boot2.getMemoryState().memoryEntries).toEqual([]);
+    expect(boot2.getMemoryState().userEntries).toEqual([]);
+
+    const scoped = bootstrapScopedAgentContext({ osmatHomeDir: dotOsmat, workspaceDir: tmpRoot });
+    expect(scoped.memoryStore.getState().memoryEntries).toEqual([]);
+    expect(scoped.memoryStore.getState().userEntries).toEqual([]);
+
+    // Legacy root files remain untouched as user backups
+    expect(readFileSync(legacyMemPath, 'utf8')).toBe('- Legacy note to delete\n');
+    expect(readFileSync(legacyUserPath, 'utf8')).toBe('- Legacy user pref to delete\n');
+  });
+
+  it('does not add extra config.json reads during ProductStore startup', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-config-reads-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const dataDir = join(tmpRoot, '.Osmat');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ defaultModelId: 'openai/gpt-5.4' }), 'utf8');
+
+    const readSpy = vi.spyOn(osmatHome, 'readOsmatConfigOverrides');
+    cleanups.push(() => readSpy.mockRestore());
+
+    const boot1 = new ProductStore({ dataDir });
+    cleanups.push(() => boot1.close());
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    boot1.updateSettings({ defaultModelId: 'openai/gpt-5.4' });
+    boot1.close();
+
+    readSpy.mockClear();
+    const boot2 = new ProductStore({ dataDir });
+    cleanups.push(() => boot2.close());
+    expect(readSpy).toHaveBeenCalledTimes(0);
   });
 });

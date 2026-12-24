@@ -73,7 +73,7 @@ export function computeRemoteEndpointScope(
   return { endpoint, account, explicitAccount };
 }
 
-export function useAgentHubEndpoint(settings: AgentHubEndpointSettings) {
+export function useAgentHubEndpoint(settings: AgentHubEndpointSettings, onEndpointChange?: () => void) {
   const gateway = usePlatformGateway();
   const tenant: AgentHubTenantScope = {
     enabled: gateway.enabled,
@@ -96,9 +96,13 @@ export function useAgentHubEndpoint(settings: AgentHubEndpointSettings) {
     () => computeRemoteEndpointScope(settings, tenant, stableAccount),
     [settings.agentHubBaseUrl, settings.gatewayBaseUrl, settings.hasAgentHubAuth, tenant.enabled, tenant.userId, stableAccount],
   );
+  const onEndpointChangeRef = useRef(onEndpointChange);
+  onEndpointChangeRef.current = onEndpointChange;
   useLayoutEffect(() => {
+    const prevRevision = previous.current.revision;
     previous.current = { hub, account: stableAccount, revision };
     setRemotePreferenceScope(draftScope);
+    if (revision !== prevRevision) onEndpointChangeRef.current?.();
   }, [hub, stableAccount, revision, draftScope]);
   const writeCache = useCallback((snapshot: CachedAgentHubSnapshot) => {
     writeCachedAgentHubSnapshot({ ...snapshot, endpoint: { hub, account: stableAccount } });
