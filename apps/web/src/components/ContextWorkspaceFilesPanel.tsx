@@ -36,9 +36,9 @@ export function ContextWorkspaceFilesPanel({
   const [truncated, setTruncated] = useState(false);
   const previewRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
-  const [retryCount, setRetryCount] = useState<number>(0);
   const [preview, setPreview] = useState<{ path: string; content: string; truncated: boolean } | null>(null);
   const [previewLoadingPath, setPreviewLoadingPath] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState<number>(0);
   const { listWorkspaceTree, selectedWorkspacePath } = store;
   const runnerId = remote?.runnerId;
   const hubSessionId = remote?.hubSessionId;
