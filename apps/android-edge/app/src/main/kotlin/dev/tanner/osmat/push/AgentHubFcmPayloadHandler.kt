@@ -395,8 +395,12 @@ internal object AgentHubFcmPayloadHandler {
                         .setAutoCancel(true)
                         .setContentIntent(pending)
                         .apply {
-                            if (isIntervention) {
-                                addExtras(Bundle().apply { putBoolean(EXTRA_AGENTHUB_INTERVENTION, true) })
+                            val cleanSession = action.sessionKey?.trim()?.takeIf { it.isNotEmpty() }
+                            if (isIntervention || cleanSession != null) {
+                                addExtras(Bundle().apply {
+                                    if (isIntervention) putBoolean(EXTRA_AGENTHUB_INTERVENTION, true)
+                                    if (cleanSession != null) putString(OsmatNotificationHelper.EXTRA_SESSION_ID, cleanSession)
+                                })
                             }
                         }
                         .build()
