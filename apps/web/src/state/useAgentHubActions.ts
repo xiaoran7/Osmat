@@ -60,6 +60,7 @@ import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission }
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
 import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
+import { migrateCachedRemoteSessionEvents } from './agentHubPreload';
 
 export { canApplyTurnStart };
 
@@ -406,9 +407,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
       const ownerId = confirmed.hubSessionId;
-      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, Date.now()));
+      const observedAt = Date.now();
+      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, observedAt);
+      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, observedAt));
       if (ownerId !== hubSessionId) {
-        // An idle sibling can already own this native thread. Keep unsent messages, drafts, and attachments.
+        // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
+        migrateCachedRemoteSessionEvents(runnerId, hubSessionId, ownerId);
         flushDraft?.();
         const draftKey = (id: string) => draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
         migrateSessionDraft(draftKey(hubSessionId), draftKey(ownerId));

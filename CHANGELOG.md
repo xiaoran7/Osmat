@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复空闲 Codex 会话接管在存在 `execution_state="unknown"` 兄弟预览/已释放绑定时误拒，以及接管命中兄弟 `ownerId` 时闪烁"正在连接远端会话…"与空白历史帧的问题：`takeOverIdleCodex` 改为经 `enrichTakeoverSessions` 统一丰富全部匹配绑定（仅对显式桌面非活跃的 `unknown` 预览绑定结算为空闲，严守 `running`/`awaiting_permission`/`awaiting_input`/`releasing_control`/`desktopActive`/`hostGeneration` 失配的单写入阻断）；`applyConfirmedControlToSessions` 在 `ownerId` 尚未进入本地 `sessions` 时即时 upsert 确认绑定，并在 `changeSessionControl` 切换目标前经 `migrateCachedRemoteSessionEvents` 将 `sessionEventCache` 事件与指令以复位游标安全迁移至 `ownerId`。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
