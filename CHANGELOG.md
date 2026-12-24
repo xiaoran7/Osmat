@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Windows 桌面端窗口销毁串行化与二次启动前台移交
+
+- Windows 宿主抽离 `apps/desktop-win/src-tauri/src/window_lifecycle.rs`：新增有界 `WindowDestroyGate`（上限 `1500ms`）与 UI 线程守卫（`register_ui_thread` / `is_ui_thread`），确保销毁等待仅在后台工作线程执行而不阻塞 Win32 UI 事件循环，在 `release_main_webview` 持有 `window_create_lock()` 期间等待 `WindowEvent::Destroyed` 完成，消除关闭到托盘后立即点击托盘图标重开时的窗口销毁/重建竞态。
+- 扩展已鉴权单实例 IPC 回执为 `OSMAT_ACK <host_pid>`（向下兼容无 PID 的旧版 `OSMAT_ACK`），二次非静默启动先经 `PING` 验权获取运行中宿主 PID，调用 `AllowSetForegroundWindow(host_pid)`（旧版回执回退 `ASFW_ANY`）后再发送 `SHOW`，解决 Windows 11 二次启动仅闪烁任务栏而非置前的问题。
+
 - 修复 Osmat ACP 插件桥与独立 ACP stdio 服务的三项并发/生命周期故障：在保持 `capabilities.approvals: false` 与不放宽审批护栏的前提下，桥接流收到 `approval_needed` 时通过 `POST /v1/approvals/:approvalId` 自动拒绝（容忍良性 404/409）以避免 `auto`/`strict` 策略死锁；将全局串行 `chain` 替换为按会话串行 `session/prompt` 与并发派发探活/跨会话请求；补充 `rl.on('close')`（含 `OsmatAcpServer.abortAllActiveRuns()`）在 stdin 关闭时中止全部活跃运行并清理待审批，避免孤儿运行残留。
 
 - 修复远端共享草稿在活跃输入（CJK IME 组合、语音听写、非空选区）期间被拉取覆盖的问题，改为延后至输入结束后再对账；修复发送途中切会话卸载 `AgentHubComposerDock` 后 `sharedDraft.clear()` 漏写 `dirty: true` 导致已发提示复活，以及匿名/本机作用域清空草稿时遗留旧键（`ah:<runnerId>::<hubSessionId>`）的问题。
