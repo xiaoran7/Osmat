@@ -6,12 +6,12 @@
 
 ## [Unreleased]
 
-
 ### 2026-12-23 · 桌面启动开关、ntfy 校验与服务端 FCM 门控修复
 
 - 桌面启动开关与 IPC 回执：`setDesktopRunnerAutoStart` 与 `setDesktopLaunchAtLogin` 返回带 `ok`/`error` 的结构化结果；`SettingsSystemPanel` 为双开关新增独立 pending 禁用锁与单调请求序号，防止迟到状态加载或连续点击覆盖用户选择，IPC 失败时自动回滚状态并弹出错误提示（同步修复 `AgentHubRunnerSidecarCard` 失败误报）。
 - ntfy 校验、测试提醒与徽章门控：抽离 `notificationValidation.ts` 与 `SettingsNtfySubPanel.tsx`，在保存与 `dispatchOsmatNotification` 派发前严格校验 `http:`/`https:` 协议；`handleSendTestPush` 尊重 `ntfyEnabled` 且按桌面/Android/浏览器宿主输出准确回退文案；空 Topic 时阻止开启 ntfy 开关，保存提示与真实 `ntfyEnabled` 一致；总通知关闭时 ntfy/FCM 渠道徽章统一显示已暂停静音态。
 - 服务端 FCM 开关同步与送达后去重：`ProductSettings`（含 `osmat-home` `config.json` 与 `PATCH /v1/product/settings`）持久化 `fcmEnabled` 与 `notificationsEnabled`（默认 `true`），Web 在 `server-hub` 模式下同步写入；服务端回复、异常与审批推送统一受 `isServerFcmPushEnabled` 门控；`FcmPushService` 保留 `cancel_approval` 按 `approvalId` 稳定去重语义，新增在途发送合并（`inFlightDispatches`）并仅在 `sent > 0` 后写入 `recentDispatches`，避免并发重复推送且失败可立即重试。
+
 ### 2026-12-23 · ACP 隔离、私密记忆深层脱敏与生命周期加固
 
 - 加固 ACP 私密记忆脱敏（`acp-memory-redaction.ts` 与 `osmat-acp-plugin-bridge.ts`）：支持有界递归（深度 `<= 4`）扫描嵌套对象、数组与顶层/内层字符串化 JSON 载荷；当有界扫描触及深度上限或 JSON 截断无法确认时回退识别残余记忆标记并脱敏，阻止私密记忆正文外泄。
