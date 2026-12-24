@@ -22,7 +22,8 @@ use host_runtime::{
     stop_managed_hub_child, LocalHubBootStatus,
 };
 use single_instance::{
-    load_or_create_instance_token, send_single_instance_command_with_ack_retry,
+    load_or_create_instance_token, notify_single_instance_handoff_failed,
+    send_single_instance_command_with_ack_retry, should_notify_handoff_failure,
     SingleInstanceServer, SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
@@ -601,6 +602,9 @@ pub fn run_desktop_host() {
                     eprintln!(
                         "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
                     );
+                    if should_notify_handoff_failure(handed_off, opts.headless_tray) {
+                        notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
+                    }
                 }
                 return;
             }

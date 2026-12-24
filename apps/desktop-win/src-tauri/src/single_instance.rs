@@ -224,6 +224,43 @@ pub fn send_single_instance_command_with_ack_retry(cmd: &str) -> Option<SingleIn
     )
 }
 
+pub fn should_notify_handoff_failure(handed_off: bool, headless_tray: bool) -> bool {
+    !handed_off && !headless_tray
+}
+
+pub fn format_handoff_failure_dialog(port: u16) -> (&'static str, String) {
+    let body = format!(
+        "本地单实例端口 127.0.0.1:{port} 已被占用，且无法与已运行的 Osmat 实例通信。\n\n\
+         可能原因：\n\
+         1. 端口 {port} 被其他程序占用；\n\
+         2. 旧的 Osmat 进程无响应，或单实例令牌（instance.token）已损坏。\n\n\
+         请检查系统托盘与任务管理器中的 Osmat 进程，或排查占用端口 {port} 的程序后重试。"
+    );
+    ("Osmat 启动受阻", body)
+}
+
+#[cfg(windows)]
+pub fn notify_single_instance_handoff_failed(port: u16) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    };
+    let (title, body) = format_handoff_failure_dialog(port);
+    let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn notify_single_instance_handoff_failed(_port: u16) {}
+
 enum DispatchState {
     Pending {
         show_pending: bool,
@@ -532,5 +569,18 @@ mod tests {
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handoff_failure_dialog_gates_on_interactive_failure_and_explains_causes() {
+        assert!(should_notify_handoff_failure(false, false));
+        assert!(!should_notify_handoff_failure(false, true));
+        assert!(!should_notify_handoff_failure(true, false));
+        assert!(!should_notify_handoff_failure(true, true));
+
+        let (title, body) = format_handoff_failure_dialog(SINGLE_INSTANCE_PORT);
+        assert!(title.contains("Osmat"));
+        assert!(body.contains(&SINGLE_INSTANCE_PORT.to_string()));
+        assert!(body.contains("instance.token"));
     }
 }
