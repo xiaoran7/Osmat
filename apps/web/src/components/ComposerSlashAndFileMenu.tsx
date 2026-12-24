@@ -222,6 +222,18 @@ export function computeAcceptedSlashDismissKey(nextText: string, nextCursor: num
   return m ? `slash:0:${(m[1] ?? '').trim().toLowerCase()}` : null;
 }
 
+export function computeOpenSlashDraft(draft: string): { nextText: string; nextCursor: number } {
+  const trimmedStart = draft.trimStart();
+  if (trimmedStart.startsWith('/')) {
+    const wsIdx = trimmedStart.search(/\s/);
+    return {
+      nextText: trimmedStart,
+      nextCursor: wsIdx >= 0 ? wsIdx : trimmedStart.length,
+    };
+  }
+  return { nextText: `/${draft}`, nextCursor: 1 };
+}
+
 export function applyAutocompleteSelectionToText(
   text: string,
   match: ComposerAutocompleteMatch,

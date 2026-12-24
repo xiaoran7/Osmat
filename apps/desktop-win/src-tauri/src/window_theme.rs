@@ -6,6 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use tauri::webview::Color;
+use tauri::{AppHandle, Manager};
 
 const WINDOW_THEME_FILE: &str = "window-theme.json";
 #[cfg(windows)]
@@ -41,6 +43,11 @@ fn persist_lock() -> &'static Mutex<()> {
 pub const fn initial_window_bg_rgba(dark: bool) -> (u8, u8, u8, u8) {
     let (r, g, b) = if dark { DARK_BG_RGB } else { LIGHT_BG_RGB };
     (r, g, b, 255)
+}
+
+pub fn initial_window_bg_color() -> Color {
+    let (r, g, b, a) = initial_window_bg_rgba(is_dark_theme_enabled());
+    Color(r, g, b, a)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,6 +338,33 @@ pub fn init_theme_preference() -> bool {
     init_theme_preference_from(&crate::host_runtime::osmat_local_data_dir())
 }
 
+#[tauri::command]
+pub fn osmat_set_window_theme(app: AppHandle, dark: bool, mode: Option<String>) -> bool {
+    let (resolved_dark, pending_persist) = record_theme_preference(dark, mode.as_deref());
+    if let Some((gen, persisted)) = pending_persist {
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = persist_window_theme_if_latest(gen, persisted);
+        });
+    }
+    if app.get_webview_window("main").is_some() {
+        let (r, g, b, a) = initial_window_bg_rgba(resolved_dark);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(live_win) = handle.get_webview_window("main") {
+                if let Ok(hwnd) = live_win.hwnd() {
+                    let _ = crate::win32_shell::set_window_dark_theme_raw(
+                        hwnd.0 as usize,
+                        resolved_dark,
+                    );
+                }
+                let _ = live_win.set_background_color(Some(Color(r, g, b, a)));
+            }
+        });
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +377,16 @@ mod tests {
             "osmat-window-theme-{tag}-{}-{n}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn initial_bg_color_matches_win32_shell_theme_palette() {
+        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
+        let light = Color(lr, lg, lb, la);
+        assert_eq!((light.0, light.1, light.2, light.3), (247, 249, 252, 255));
+        let (dr, dg, db, da) = initial_window_bg_rgba(true);
+        let dark = Color(dr, dg, db, da);
+        assert_eq!((dark.0, dark.1, dark.2, dark.3), (14, 18, 27, 255));
     }
 
     #[test]

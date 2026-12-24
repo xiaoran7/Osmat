@@ -541,15 +541,23 @@ internal object PhoneWireGeminiAndPayloads {
         else -> element
     }
 
-    private class GeminiContentTurn(val role: String, val parts: MutableList<JsonObject>)
+    private class GeminiContentTurn(
+        val role: String,
+        val parts: MutableList<JsonObject>,
+        val isFunctionResponse: Boolean = false,
+    )
 
     internal fun buildGeminiPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val contents = ArrayList<GeminiContentTurn>(req.messages.size)
         val pendingImages = mutableListOf<JsonObject>()
-        fun pushOrMerge(role: String, parts: List<JsonObject>) {
+        fun pushOrMerge(role: String, parts: List<JsonObject>, isFunctionResponse: Boolean = false) {
             if (parts.isEmpty()) return
             val prev = contents.lastOrNull()
-            if (prev != null && prev.role == role) prev.parts.addAll(parts) else contents.add(GeminiContentTurn(role, parts.toMutableList()))
+            if (prev != null && prev.role == role && prev.isFunctionResponse == isFunctionResponse) {
+                prev.parts.addAll(parts)
+            } else {
+                contents.add(GeminiContentTurn(role, parts.toMutableList(), isFunctionResponse))
+            }
         }
 
         for ((index, msg) in req.messages.withIndex()) {
@@ -602,22 +610,25 @@ internal object PhoneWireGeminiAndPayloads {
                     pushOrMerge("model", parts)
                 }
                 is PhoneDirectWireClient.AgentMessage.ToolResult -> {
-                    val parts = ArrayList<JsonObject>(msg.images.size + 1)
-                    parts.add(buildJsonObject {
+                    val toolName = msg.toolName.ifBlank { "tool" }
+                    val fnPart = buildJsonObject {
                         put("functionResponse", buildJsonObject {
                             put("id", msg.toolCallId)
-                            put("name", msg.toolName.ifBlank { "tool" })
+                            put("name", toolName)
                             put("response", buildJsonObject { if (msg.isError) put("error", msg.content) else put("result", msg.content) })
                         })
-                    })
-                    msg.images.forEach { img ->
-                        pendingImages.add(buildJsonObject { put("inlineData", buildJsonObject { put("mimeType", img.mediaType); put("data", img.dataBase64) }) })
                     }
-                    if (req.messages.getOrNull(index + 1) !is PhoneDirectWireClient.AgentMessage.ToolResult) {
-                        parts.addAll(pendingImages)
+                    pushOrMerge("user", listOf(fnPart), isFunctionResponse = true)
+                    if (msg.images.isNotEmpty()) {
+                        pendingImages.add(buildJsonObject { put("text", "[Visual output from tool $toolName]") })
+                        msg.images.forEach { img ->
+                            pendingImages.add(buildJsonObject { put("inlineData", buildJsonObject { put("mimeType", img.mediaType); put("data", img.dataBase64) }) })
+                        }
+                    }
+                    if (req.messages.getOrNull(index + 1) !is PhoneDirectWireClient.AgentMessage.ToolResult && pendingImages.isNotEmpty()) {
+                        pushOrMerge("user", pendingImages.toList(), isFunctionResponse = false)
                         pendingImages.clear()
                     }
-                    pushOrMerge("user", parts)
                 }
             }
         }
