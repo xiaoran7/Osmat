@@ -552,7 +552,12 @@ export async function handleCollabRoute(
     }
     if (action === 'check') {
       const result = runtime.arbiter.checkWriteAllowed({
-        runId, repoKey: id.repoKey, relPath, fileExists: disk.exists, currentDiskHash: hash || undefined,
+        runId,
+        repoKey: id.repoKey,
+        workspacePath: authWs,
+        relPath,
+        fileExists: disk.exists,
+        currentDiskHash: hash || undefined,
         expectedReadHash: typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined,
       });
       sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
@@ -560,6 +565,7 @@ export async function handleCollabRoute(
     }
     const entry = runtime.arbiter.recordFileChange({
       repoKey: id.repoKey,
+      workspacePath: authWs,
       relPath,
       prevHash: typeof body.prevHash === 'string' ? body.prevHash : '',
       nextHash: hash,

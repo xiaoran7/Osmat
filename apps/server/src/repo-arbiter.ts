@@ -6,9 +6,9 @@
  * - Wraps `WorkspaceOperations` via `ArbiterWorkspaceOps` without bloating `workspace-ops.ts`
  * Author: Tanner
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   ArbiterWriteCheckResult,
   CollabDispatchMode,
@@ -28,78 +28,22 @@ import {
   normalizeCollabRelPath,
 } from '@osmat/harness';
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
+import {
+  ensureCollabSchema,
+  normalizeWorkspacePath,
+  resolveCanonicalRepoIdentity,
+  rowToDecision,
+  rowToLease,
+  rowToLedgerEntry,
+  rowToResourceLock,
+  type RepoIdentity,
+} from './repo-arbiter-schema.js';
 export { ArbiterWorkspaceOps, type ArbiterWorkspaceOpsOptions } from './arbiter-workspace-ops.js';
+export { normalizeWorkspacePath, resolveCanonicalRepoIdentity, type RepoIdentity };
 
 const DEFAULT_LEASE_TTL_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_RESOURCE_TTL_MS = 10 * 60 * 1000;
 const MAX_LEDGER_PER_REPO = 1000;
-
-export interface RepoIdentity {
-  repoKey: string;
-  repoRoot: string;
-  isGitRepo: boolean;
-}
-
-/**
- * Resolves the canonical Git common root across main checkouts and linked worktrees so
- * every worktree of the same repository shares a single `repoKey`.
- */
-export function resolveCanonicalRepoIdentity(rawPath: string): RepoIdentity {
-  const abs = resolve(rawPath);
-  let real = abs;
-  try {
-    if (existsSync(abs)) real = realpathSync(abs);
-  } catch { /* fallback to abs */ }
-
-  let cursor = real;
-  let gitCommonRoot: string | null = null;
-  for (let depth = 0; depth < 32; depth += 1) {
-    const dotGit = join(cursor, '.git');
-    if (existsSync(dotGit)) {
-      try {
-        const st = statSync(dotGit);
-        if (st.isDirectory()) {
-          gitCommonRoot = cursor;
-          break;
-        }
-        if (st.isFile()) {
-          const ptr = readFileSync(dotGit, 'utf8').trim();
-          if (ptr.startsWith('gitdir:')) {
-            const gitDir = resolve(cursor, ptr.slice(7).trim());
-            const commonDirFile = join(gitDir, 'commondir');
-            if (existsSync(commonDirFile)) {
-              const relCommon = readFileSync(commonDirFile, 'utf8').trim();
-              const commonDir = resolve(gitDir, relCommon);
-              gitCommonRoot = dirname(commonDir);
-            } else {
-              gitCommonRoot = dirname(gitDir);
-            }
-            break;
-          }
-        }
-      } catch {
-        gitCommonRoot = cursor;
-        break;
-      }
-    }
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-
-  const repoRoot = gitCommonRoot ?? real;
-  let canonicalRoot = repoRoot;
-  try {
-    if (existsSync(repoRoot)) canonicalRoot = realpathSync(repoRoot);
-  } catch { /* fallback */ }
-  const normalizedForHash = (process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot).replaceAll('\\', '/');
-  const repoKey = `repo-${createHash('sha256').update(normalizedForHash).digest('hex').slice(0, 16)}`;
-  return {
-    repoKey,
-    repoRoot: canonicalRoot,
-    isGitRepo: gitCommonRoot !== null,
-  };
-}
 
 export interface AcquireLeaseInput {
   runId: string;
@@ -126,6 +70,7 @@ export interface AcquireLeaseOutcome {
 
 export interface RecordChangeInput {
   repoKey: string;
+  workspacePath?: string;
   relPath: string;
   prevHash: string;
   nextHash: string;
@@ -136,168 +81,6 @@ export interface RecordChangeInput {
   additions?: number;
   deletions?: number;
   changedSummary?: string;
-}
-
-const COLLAB_DDL_SQL = `
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = NORMAL;
-  PRAGMA busy_timeout = 5000;
-  PRAGMA temp_store = MEMORY;
-
-  CREATE TABLE IF NOT EXISTS write_leases (
-    run_id TEXT PRIMARY KEY,
-    lease_id TEXT NOT NULL,
-    session_id TEXT,
-    repo_key TEXT NOT NULL,
-    workspace_path TEXT NOT NULL,
-    slot_id TEXT,
-    mode TEXT NOT NULL,
-    agent_label TEXT NOT NULL,
-    task_title TEXT NOT NULL,
-    intent_summary TEXT NOT NULL,
-    write_scope_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_write_leases_repo ON write_leases(repo_key, expires_at);
-
-  CREATE TABLE IF NOT EXISTS run_read_snapshots (
-    run_id TEXT NOT NULL,
-    repo_key TEXT NOT NULL,
-    rel_path TEXT NOT NULL,
-    read_hash TEXT NOT NULL,
-    read_at TEXT NOT NULL,
-    PRIMARY KEY (run_id, repo_key, rel_path)
-  );
-
-  CREATE TABLE IF NOT EXISTS file_change_ledger (
-    id TEXT PRIMARY KEY,
-    repo_key TEXT NOT NULL,
-    rel_path TEXT NOT NULL,
-    prev_hash TEXT NOT NULL,
-    next_hash TEXT NOT NULL,
-    author_run_id TEXT NOT NULL,
-    author_label TEXT NOT NULL,
-    task_title TEXT NOT NULL,
-    intent_summary TEXT NOT NULL,
-    additions INTEGER NOT NULL DEFAULT 0,
-    deletions INTEGER NOT NULL DEFAULT 0,
-    changed_summary TEXT,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_change_ledger_lookup ON file_change_ledger(repo_key, rel_path, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS workspace_decisions (
-    decision_id TEXT PRIMARY KEY,
-    repo_key TEXT NOT NULL,
-    scope_globs_json TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    do_not_revert INTEGER NOT NULL DEFAULT 1,
-    author_run_id TEXT,
-    author_label TEXT,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_workspace_decisions_repo ON workspace_decisions(repo_key, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS resource_locks (
-    lock_key TEXT PRIMARY KEY,
-    repo_key TEXT NOT NULL,
-    resource_name TEXT NOT NULL,
-    holder_run_id TEXT NOT NULL,
-    holder_label TEXT NOT NULL,
-    acquired_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_resource_locks_repo ON resource_locks(repo_key, expires_at);
-`;
-
-function parseJsonArrayStrings(raw: unknown): string[] {
-  if (typeof raw !== 'string' || !raw.trim()) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseWriteScopeJson(raw: unknown): WriteScopeSpec {
-  if (typeof raw !== 'string' || !raw.trim()) return { allowGlobs: ['**'] };
-  try {
-    const parsed = JSON.parse(raw) as Partial<WriteScopeSpec>;
-    return {
-      allowGlobs: Array.isArray(parsed.allowGlobs)
-        ? parsed.allowGlobs.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
-        : ['**'],
-      ...(Array.isArray(parsed.protectedHotspots) ? { protectedHotspots: parsed.protectedHotspots.map(String) } : {}),
-      ...(parsed.allowHotspots === true ? { allowHotspots: true } : {}),
-    };
-  } catch {
-    return { allowGlobs: ['**'] };
-  }
-}
-
-function rowToLease(row: Record<string, unknown>): CollabWriteLease {
-  return {
-    leaseId: String(row.lease_id),
-    runId: String(row.run_id),
-    ...(typeof row.session_id === 'string' && row.session_id ? { sessionId: row.session_id } : {}),
-    repoKey: String(row.repo_key),
-    workspacePath: String(row.workspace_path),
-    ...(typeof row.slot_id === 'string' && row.slot_id ? { slotId: row.slot_id } : {}),
-    mode: String(row.mode) as CollabDispatchMode,
-    agentLabel: String(row.agent_label),
-    taskTitle: String(row.task_title),
-    intentSummary: String(row.intent_summary),
-    writeScope: parseWriteScopeJson(row.write_scope_json),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-    expiresAt: String(row.expires_at),
-  };
-}
-
-function rowToLedgerEntry(row: Record<string, unknown>): FileChangeLedgerEntry {
-  return {
-    id: String(row.id),
-    repoKey: String(row.repo_key),
-    relPath: String(row.rel_path),
-    prevHash: String(row.prev_hash),
-    nextHash: String(row.next_hash),
-    authorRunId: String(row.author_run_id),
-    authorLabel: String(row.author_label),
-    taskTitle: String(row.task_title),
-    intentSummary: String(row.intent_summary),
-    additions: Number(row.additions ?? 0),
-    deletions: Number(row.deletions ?? 0),
-    ...(typeof row.changed_summary === 'string' && row.changed_summary ? { changedSummary: row.changed_summary } : {}),
-    createdAt: String(row.created_at),
-  };
-}
-
-function rowToDecision(row: Record<string, unknown>): WorkspaceDecisionRecord {
-  return {
-    decisionId: String(row.decision_id),
-    repoKey: String(row.repo_key),
-    scopeGlobs: parseJsonArrayStrings(row.scope_globs_json),
-    summary: String(row.summary),
-    doNotRevert: Number(row.do_not_revert ?? 1) === 1,
-    ...(typeof row.author_run_id === 'string' && row.author_run_id ? { authorRunId: row.author_run_id } : {}),
-    ...(typeof row.author_label === 'string' && row.author_label ? { authorLabel: row.author_label } : {}),
-    createdAt: String(row.created_at),
-  };
-}
-
-function rowToResourceLock(row: Record<string, unknown>): ResourceLockLease {
-  return {
-    lockKey: String(row.lock_key),
-    repoKey: String(row.repo_key),
-    resourceName: String(row.resource_name),
-    holderRunId: String(row.holder_run_id),
-    holderLabel: String(row.holder_label),
-    acquiredAt: String(row.acquired_at),
-    expiresAt: String(row.expires_at),
-  };
 }
 
 export class RepoArbiter {
@@ -319,7 +102,7 @@ export class RepoArbiter {
     if (this.dbPath !== ':memory:') {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
-    this.db.exec(COLLAB_DDL_SQL);
+    ensureCollabSchema(this.db);
   }
 
   close(): void {
@@ -328,10 +111,16 @@ export class RepoArbiter {
     try { this.db.close(); } catch { /* ignore */ }
   }
 
-  async withRepoPathLock<T>(repoKey: string, relPath: string, fn: () => Promise<T>): Promise<T> {
+  async withRepoPathLock<T>(
+    repoKey: string,
+    relPath: string,
+    fn: () => Promise<T>,
+    workspacePath?: string,
+  ): Promise<T> {
     const norm = normalizeCollabRelPath(relPath);
     const pathKey = process.platform === 'win32' ? norm.toLowerCase() : norm;
-    const lockKey = `${repoKey}::${pathKey}`;
+    const wsKey = normalizeWorkspacePath(workspacePath);
+    const lockKey = `${repoKey}::${wsKey}::${pathKey}`;
     const prior = this.pathLocks.get(lockKey) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolveLock) => {
@@ -477,24 +266,36 @@ export class RepoArbiter {
     return typeof row?.read_hash === 'string' ? row.read_hash : null;
   }
 
-  listRecentChanges(repoKey: string, relPath?: string, limit = 30): FileChangeLedgerEntry[] {
+  listRecentChanges(repoKey: string, relPath?: string, limit = 30, workspacePath?: string): FileChangeLedgerEntry[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const scopedWorkspace = workspacePath !== undefined ? normalizeWorkspacePath(workspacePath) : undefined;
     if (relPath) {
       const norm = normalizeCollabRelPath(relPath);
-      const rows = this.db
-        .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? AND rel_path = ? ORDER BY created_at DESC LIMIT ?')
-        .all(repoKey, norm, clamped);
+      const rows = scopedWorkspace !== undefined
+        ? this.db
+            .prepare(
+              'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? AND rel_path = ? ORDER BY created_at DESC LIMIT ?',
+            )
+            .all(repoKey, scopedWorkspace, norm, clamped)
+        : this.db
+            .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? AND rel_path = ? ORDER BY created_at DESC LIMIT ?')
+            .all(repoKey, norm, clamped);
       return rows.map(rowToLedgerEntry);
     }
-    const rows = this.db
-      .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC LIMIT ?')
-      .all(repoKey, clamped);
+    const rows = scopedWorkspace !== undefined
+      ? this.db
+          .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? ORDER BY created_at DESC LIMIT ?')
+          .all(repoKey, scopedWorkspace, clamped)
+      : this.db
+          .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC LIMIT ?')
+          .all(repoKey, clamped);
     return rows.map(rowToLedgerEntry);
   }
 
   checkWriteAllowed(params: {
     runId: string;
     repoKey: string;
+    workspacePath?: string;
     relPath: string;
     currentDiskHash?: string;
     expectedReadHash?: string;
@@ -555,21 +356,34 @@ export class RepoArbiter {
       }
     }
 
-    // Intent-CAS stale-read detection (works across both shared runs and sequential edits on same repo!)
+    // Intent-CAS stale-read detection scoped to the caller's normalized working tree
+    const targetWorkspacePath = normalizeWorkspacePath(
+      params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
+    );
     const effectiveDiskHash = params.fileExists === false ? 'DELETED' : params.currentDiskHash;
     if (effectiveDiskHash) {
       const recordedHash = params.expectedReadHash ?? this.getReadSnapshot(params.runId, params.repoKey, normPath);
-      const siblingChanges = this.listRecentChanges(params.repoKey, normPath, 8).filter(
-        (e) => e.authorRunId !== params.runId,
-      );
+      const scopedChanges = this.listRecentChanges(params.repoKey, normPath, 8, targetWorkspacePath);
+      const legacyChanges = targetWorkspacePath
+        ? this.listRecentChanges(params.repoKey, normPath, 8, '')
+        : [];
+      const siblingChanges = [...scopedChanges, ...legacyChanges]
+        .filter((e) => e.authorRunId !== params.runId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 8);
       const isStaleRead = Boolean(recordedHash && recordedHash !== effectiveDiskHash);
       const latestSibling = siblingChanges[0];
       const activeDeleter = params.fileExists === false && latestSibling?.nextHash === 'DELETED'
         ? this.getLease(latestSibling.authorRunId)
         : null;
+      const activeDeleterWorkspace = activeDeleter ? normalizeWorkspacePath(activeDeleter.workspacePath) : '';
       const unreadSiblingEdited = !recordedHash && (
         params.fileExists === false
-          ? Boolean(activeDeleter && activeDeleter.repoKey === params.repoKey)
+          ? Boolean(
+              activeDeleter &&
+                activeDeleter.repoKey === params.repoKey &&
+                activeDeleterWorkspace === targetWorkspacePath,
+            )
           : siblingChanges.length > 0
       );
       if (isStaleRead || unreadSiblingEdited) {
@@ -592,6 +406,9 @@ export class RepoArbiter {
     const normPath = normalizeCollabRelPath(input.relPath);
     if (!normPath) throw new Error('Expected a valid workspace-relative path.');
     const lease = this.getLease(input.authorRunId);
+    const workspacePath = normalizeWorkspacePath(
+      input.workspacePath?.trim() ? input.workspacePath : lease?.workspacePath,
+    );
     const id = `chg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const createdAt = new Date().toISOString();
     const authorLabel = input.authorLabel?.trim() || lease?.agentLabel || 'osmat';
@@ -602,12 +419,13 @@ export class RepoArbiter {
 
     this.db.prepare(`
       INSERT INTO file_change_ledger (
-        id, repo_key, rel_path, prev_hash, next_hash, author_run_id,
+        id, repo_key, workspace_path, rel_path, prev_hash, next_hash, author_run_id,
         author_label, task_title, intent_summary, additions, deletions, changed_summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.repoKey,
+      workspacePath,
       normPath,
       input.prevHash,
       input.nextHash,
@@ -640,6 +458,7 @@ export class RepoArbiter {
     return {
       id,
       repoKey: input.repoKey,
+      ...(workspacePath ? { workspacePath } : {}),
       relPath: normPath,
       prevHash: input.prevHash,
       nextHash: input.nextHash,
