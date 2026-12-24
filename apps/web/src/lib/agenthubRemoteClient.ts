@@ -30,8 +30,8 @@ import {
 import {
   resolveHubApiUrl,
   resolveLoopbackStreamAuthHeaders,
-  withAndroidLoopbackAuth,
 } from '../state/productApiClient';
+import { fetchRemoteJson } from './agenthubRemoteFetch';
 import {
   formatRemoteErrorCode,
   parseRunnerHelloData,
@@ -51,6 +51,8 @@ import {
   type UsagePeriod,
 } from './agenthubRemoteFold';
 import { sanitizeSessionTitle } from './agenthubSessionTree';
+import { parseParentProviderSessionId } from './agenthubSubagentTree';
+import { classifyRemoteCommandResult, isBrowserOffline } from './remoteCommandRetry';
 import { createGuardedStreamFetch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import {
@@ -90,27 +92,6 @@ export function makeClientCmdId(): string {
     return crypto.randomUUID();
   }
   return `osmat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-async function fetchRemoteJson<T>(
-  path: string,
-  init: RequestInit = {},
-): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string; errorPayload?: Record<string, unknown> }> {
-  const url = resolveHubApiUrl(path);
-  const reqInit: RequestInit = { credentials: init.credentials ?? 'same-origin', ...(init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) }) };
-  const res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
-  if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
-  if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
-    return { ok: false, status: res.status, data: null, errorCode: `HTTP_${res.status}`, errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})` };
-  }
-  const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!raw) return { ok: false, status: res.status, data: null, errorCode: 'INVALID_JSON', errorMessage: '解析网关响应失败' };
-  if (!res.ok) {
-    const code = String(raw.error ?? raw.code ?? `HTTP_${res.status}`);
-    const fallback = typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim() : code;
-    return { ok: false, status: res.status, data: null, errorCode: code, errorMessage: formatRemoteErrorCode(code, fallback), errorPayload: raw };
-  }
-  return { ok: true, status: res.status, data: raw as unknown as T };
 }
 
 export async function requestRemoteV3Json<T>(
@@ -277,6 +258,7 @@ export async function fetchRemoteSessionsSnapshot(
           : typeof s.provider_session_id === 'string'
             ? s.provider_session_id
             : undefined,
+      parentProviderSessionId: parseParentProviderSessionId(binding) ?? parseParentProviderSessionId(s),
       currentTurnId:
         typeof binding?.current_turn_id === 'string' || binding?.current_turn_id === null
           ? (binding.current_turn_id as string | null)
@@ -392,13 +374,21 @@ export async function dispatchRemoteCommand(
     command,
   });
   if (exceedsUtf8Bytes(payload)) {
-    return { ok: false, status: 413, data: null, errorCode: 'payload_too_large', errorMessage: '远端单条消息的附件总量过大，请移除部分附件后重试' };
+    return { ok: false, status: 413, data: null, errorCode: 'payload_too_large', errorMessage: '远端单条消息的附件总量过大，请移除部分附件后重试', outcome: 'not_delivered' as const, clientCmdId };
+  }
+  if (isBrowserOffline()) {
+    return { ok: false, status: 0, data: null, errorCode: 'network_offline', errorMessage: formatRemoteErrorCode('network_offline'), outcome: 'not_delivered' as const, clientCmdId };
+  }
+  if (signal?.aborted) {
+    return { ok: false, status: 0, data: null, errorCode: 'request_aborted', errorMessage: formatRemoteErrorCode('request_aborted'), outcome: 'not_delivered' as const, clientCmdId };
   }
   const result = await fetchRemoteJson<{
     receipt?: RemoteEvent['payload']['receipt'];
     hub_session_id?: string;
     status?: string;
     client_cmd_id?: string;
+    indeterminate?: boolean;
+    error?: string;
   }>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/commands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -406,26 +396,13 @@ export async function dispatchRemoteCommand(
     signal,
     ...(!exceedsUtf8Bytes(payload, 60 * 1024) ? { keepalive: true } : {}),
   }).catch(() => null);
-  if (!result || (!result.ok && (result.status >= 500 || result.status === 408 || result.status < 400))) {
-    return { ok: false, status: result?.status ?? 0, data: null, errorCode: 'command_outcome_unknown',
-      errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。' };
-  }
-  const receipt = result.data?.receipt;
-  if (receipt?.status === 'indeterminate') {
-    return { ...result, ok: false, errorCode: 'indeterminate', errorMessage: formatRemoteErrorCode('indeterminate') };
-  }
-  if (receipt?.status === 'rejected' || receipt?.status === 'failed' ||
-      (command.action === 'resolve_approval' && receipt?.result?.response_sent === false)) {
-    const errorCode = receipt.code || 'command_rejected';
-    return { ...result, ok: false, errorCode, errorMessage: formatRemoteErrorCode(errorCode) };
-  }
-  if (result.ok && command.action === 'answer_question' &&
-      (!command.question_id || deliveredQuestionId(receipt?.status, receipt?.result) !== command.question_id ||
-       (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||
-       (receipt?.client_cmd_id && receipt.client_cmd_id !== clientCmdId))) {
-    return { ...result, ok: false, errorCode: 'question_unconfirmed', errorMessage: '工作站尚未确认回复送达' };
-  }
-  return result;
+  return classifyRemoteCommandResult({
+    result,
+    command,
+    hubSessionId,
+    clientCmdId,
+    deliveredQuestionId,
+  });
 }
 
 export async function fetchRemoteEventsPage(
@@ -620,6 +597,8 @@ export async function browseRemoteFsDirs(runnerId: string, path?: string, signal
   return fetchRemoteJson<RemoteFsDirsResponse>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/fs/dirs${qs}`, { signal: remoteRequestSignal(signal) });
 }
 
+const MISSING_ROUTE_404_CODE_RE = /^(?:HTTP_404|INVALID_JSON|not_found|route_not_found|unsupported_endpoint|not_implemented|unsupported|unknown_action|invalid_action)$/i;
+
 export async function fetchSessionFiles(
   runnerId: string, hubSessionId: string, action: 'list' | 'read', path: string, signal?: AbortSignal,
 ) {
@@ -631,13 +610,18 @@ export async function fetchSessionFiles(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hub_session_id: hubSessionId, action, path }),
-    signal,
+    signal: remoteRequestSignal(signal),
   });
   if (result.ok && result.data) return result.data;
-  if (result.status === 404 || result.status === 501 || result.errorCode === 'unsupported_host_rpc_action') {
+  const errorCode = result.errorCode?.trim();
+  if (
+    result.status === 501 ||
+    errorCode === 'unsupported_host_rpc_action' ||
+    (result.status === 404 && (!errorCode || MISSING_ROUTE_404_CODE_RE.test(errorCode)))
+  ) {
     throw new Error('当前网关或工作站不支持项目文件，请升级后重试');
   }
-  switch (result.errorCode) {
+  switch (errorCode) {
     case 'session_not_bound': throw new Error('请先连接该远端会话，再查看项目文件');
     case 'binary_file': throw new Error('仅支持预览 UTF-8 文本文件');
     case 'workspace_path_forbidden':

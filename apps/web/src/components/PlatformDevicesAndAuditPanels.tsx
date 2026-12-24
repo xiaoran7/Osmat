@@ -331,6 +331,19 @@ export function PlatformDevicesPanel({
   );
 }
 
+export function formatPlatformWebPushLabel(
+  pushStatus: PlatformWebPushStatus | 'loading',
+  isEn: boolean,
+): string {
+  if (pushStatus === 'loading') return isEn ? 'Checking…' : '检测中…';
+  if (pushStatus === 'subscribed') return isEn ? 'Active on this browser' : '已在当前浏览器开启';
+  if (pushStatus === 'denied') return isEn ? 'Blocked by browser' : '浏览器已拦截权限';
+  if (pushStatus === 'disabled') return isEn ? 'Not enabled on server' : '服务端未配置 VAPID';
+  if (pushStatus === 'unsupported') return isEn ? 'Unsupported browser' : '当前浏览器不支持';
+  if (pushStatus === 'error') return isEn ? 'Status check failed, toggle to retry' : '状态检查失败，点击开关重试';
+  return isEn ? 'Receive approval & reply alerts in background' : '工作站待审批或回复完成时发送浏览器推送';
+}
+
 export function PlatformNotificationsPanel({
   store,
   prefs,
@@ -372,18 +385,7 @@ export function PlatformNotificationsPanel({
     }
   };
 
-  const pushLabel =
-    pushStatus === 'loading'
-      ? (isEn ? 'Checking…' : '检测中…')
-      : pushStatus === 'subscribed'
-        ? (isEn ? 'Active on this browser' : '已在当前浏览器开启')
-        : pushStatus === 'denied'
-          ? (isEn ? 'Blocked by browser' : '浏览器已拦截权限')
-          : pushStatus === 'disabled'
-            ? (isEn ? 'Not enabled on server' : '服务端未配置 VAPID')
-            : pushStatus === 'unsupported'
-              ? (isEn ? 'Unsupported browser' : '当前浏览器不支持')
-              : (isEn ? 'Receive approval & reply alerts in background' : '工作站待审批或回复完成时发送浏览器推送');
+  const pushLabel = formatPlatformWebPushLabel(pushStatus, isEn);
 
   return (
     <div className="settings-pane-stack">

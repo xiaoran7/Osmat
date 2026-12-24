@@ -19,12 +19,14 @@ import {
   type RunnerDesktopWindow,
 } from '../lib/remoteDesktopClient';
 import {
+  coalesceStageWheelInput,
   computeIdleBackoffMs,
   drawJpegBase64ToCanvas,
   formatRunnerRemoteBadge,
   isLatestRequest,
   pruneAndComputeHudFps,
   shouldFallbackToFullScreenCapture,
+  type PendingStageWheel,
   type RemoteQualityPreset,
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
@@ -63,6 +65,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const inputEpochRef = useRef(0);
   const inputAbortRef = useRef<AbortController | null>(null);
   const latestMove = useRef<RunnerDesktopInputPayload | null>(null);
+  const pendingWheelRef = useRef<PendingStageWheel | null>(null);
   const [windows, setWindows] = useState<RunnerDesktopWindow[]>([]);
   const [activeHwnd, setActiveHwnd] = useState<number | null>(null);
   const [windowsDrawerOpen, setWindowsDrawerOpen] = useState(false);
@@ -158,6 +161,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const cancelPendingInputs = useCallback(() => {
     inputEpochRef.current += 1;
     latestMove.current = null;
+    pendingWheelRef.current = null;
+    surfaceControlRef.current?.cancelPendingInputs();
     inputAbortRef.current?.abort();
     inputAbortRef.current = null;
   }, []);
@@ -547,13 +552,27 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       const hwnd = activeHwndRef.current;
       const isRelease = input.kind === 'mouseup';
       const epoch = inputEpochRef.current;
-      if (input.kind === 'move') latestMove.current = input;
+      let wheelEntry: PendingStageWheel | null = null;
+      if (input.kind === 'wheel') {
+        const next = coalesceStageWheelInput(pendingWheelRef.current, input, hwnd, epoch);
+        pendingWheelRef.current = next.entry;
+        if (next.merged) return inputQueue.current;
+        wheelEntry = next.entry;
+      } else {
+        pendingWheelRef.current = null;
+        if (input.kind === 'move') latestMove.current = input;
+      }
       inputQueue.current = inputQueue.current.then(async () => {
+        if (wheelEntry && pendingWheelRef.current === wheelEntry) pendingWheelRef.current = null;
         if (!runnerId || (!isRelease && (hwnd !== activeHwndRef.current || !overlayRef.current))) return false;
         if (!isRelease && (epoch !== inputEpochRef.current || (typeof document !== 'undefined' && document.hidden))) {
           return false;
         }
-        if (input.kind === 'move' && input !== latestMove.current) return false;
+        const activeInput = wheelEntry ? wheelEntry.payload : input;
+        if (activeInput.kind === 'move' && activeInput !== latestMove.current) return false;
+        if (activeInput.kind === 'wheel' && (activeInput.delta_x ?? 0) === 0 && (activeInput.delta_y ?? 0) === 0) {
+          return true;
+        }
         let signal: AbortSignal | undefined;
         if (!isRelease) {
           let controller = inputAbortRef.current;
@@ -563,7 +582,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           }
           signal = controller.signal;
         }
-        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...input, hwnd } : input, signal);
+        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...activeInput, hwnd } : activeInput, signal);
         if (!isRelease && (result.error === 'aborted' || epoch !== inputEpochRef.current)) {
           return false;
         }
@@ -574,7 +593,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           return false;
         }
         if (overlayRef.current) {
-          if (input.kind !== 'move') setInputError('');
+          if (activeInput.kind !== 'move') setInputError('');
           idleStreakRef.current = 0;
           wakeCaptureLoop();
         }
@@ -609,7 +628,6 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       windowSwitchAbortRef.current?.abort();
       const ctrl = new AbortController();
       windowSwitchAbortRef.current = ctrl;
-      releaseInputsBeforeTransition();
       try {
         const result = await focusRunnerDesktopWindow(runnerId, win.hwnd, ctrl.signal);
         if (!isLatestRequest(seq, windowSwitchSeqRef.current, ctrl.signal, mountedRef.current)) return;
@@ -617,6 +635,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           setInputError(result.error || (isEn ? 'Cannot focus window' : '无法切换到该窗口'));
           return;
         }
+        releaseInputsBeforeTransition();
         activeHwndRef.current = win.hwnd;
         setActiveHwnd(win.hwnd);
         setInputError('');

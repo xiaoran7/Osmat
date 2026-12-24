@@ -340,13 +340,19 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     await flushMicrotasks();
     tree = renderStage((m) => toasts.push(m));
 
-    // Attach surfaceControlRef & overlayRef to verify releaseAllInputs is called on fallback
+    // Attach surfaceControlRef & overlayRef to verify releaseAllInputs & cancelPendingInputs run on fallback
     const canvasEl = findElementByType(tree, RemoteDesktopCanvasSurface);
     expect(canvasEl).not.toBeNull();
     const onSendInput = canvasEl!.props.onSendInput as (input: RunnerDesktopInputPayload) => void;
-    const surfaceRef = canvasEl!.props.surfaceControlRef as { current: { releaseAllInputs: () => void; sendMouse: () => void } | null };
+    const surfaceRef = canvasEl!.props.surfaceControlRef as {
+      current: { cancelPendingInputs: () => void; releaseAllInputs: () => void; sendMouse: () => void } | null;
+    };
     let releasedCount = 0;
+    let cancelledTouchCount = 0;
     surfaceRef.current = {
+      cancelPendingInputs: () => {
+        cancelledTouchCount += 1;
+      },
       releaseAllInputs: () => {
         releasedCount += 1;
         onSendInput({ kind: 'mouseup', x: 0.4, y: 0.5, button: 'left' });
@@ -367,9 +373,12 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     tree = renderStage((m) => toasts.push(m));
     expect(findElementByType(tree, RemoteDesktopTopbar)!.props.activeTitle).toBe(WIN_A.title);
 
-    // Now close Window A so the next capture returns window_not_found
+    // Now close Window A while a wheel input is queued so the next capture returns window_not_found
     const listsBeforeClose = listCalls;
     const releasedBeforeClose = releasedCount;
+    const cancelledBeforeClose = cancelledTouchCount;
+    inputPayloads.length = 0;
+    onSendInput({ kind: 'wheel', x: 0.5, y: 0.5, delta_x: 0, delta_y: -120 });
     captureHwnds.length = 0;
     releaseCapture = false;
     closeWinA = true;
@@ -384,6 +393,8 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     expect(findElementByType(tree, RemoteDesktopTopbar)!.props.activeTitle).toContain('整屏桌面');
     expect(listCalls).toBeGreaterThan(listsBeforeClose);
     expect(releasedCount).toBeGreaterThan(releasedBeforeClose);
+    expect(cancelledTouchCount).toBeGreaterThan(cancelledBeforeClose);
+    expect(inputPayloads.some((p) => p.hwnd === undefined)).toBe(false);
     expect(toasts.some((t) => t.includes('整屏桌面'))).toBe(true);
 
     firstFullFallbackGate.resolve(
@@ -444,16 +455,24 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     await flushMicrotasks();
     tree = renderStage((m) => toasts.push(m));
 
-    // Wire surfaceControlRef to emit mouseup when releaseAllInputs is called
+    // Wire surfaceControlRef to emit mouseup when releaseAllInputs is called and track cancelPendingInputs
     const canvasEl = findElementByType(tree, RemoteDesktopCanvasSurface)!;
     const onSendInput = canvasEl.props.onSendInput as (input: RunnerDesktopInputPayload) => void;
-    const surfaceRef = canvasEl.props.surfaceControlRef as { current: { releaseAllInputs: () => void; sendMouse: () => void } | null };
+    const surfaceRef = canvasEl.props.surfaceControlRef as {
+      current: { cancelPendingInputs: () => void; releaseAllInputs: () => void; sendMouse: () => void } | null;
+    };
+    let cancelCount = 0;
     surfaceRef.current = {
+      cancelPendingInputs: () => {
+        cancelCount += 1;
+      },
       releaseAllInputs: () => {
         onSendInput({ kind: 'mouseup', x: 0.5, y: 0.5, button: 'left' });
       },
       sendMouse: () => {},
     };
+    const overlayRef = (tree.props as { ref?: { current: unknown } }).ref;
+    if (overlayRef) overlayRef.current = {};
 
     // Open drawer -> triggers list_windows #1 (stale), then manually refresh -> list_windows #2 (fresh)
     (findElementByType(tree, RemoteDesktopTopbar)!.props.onToggleWindows as () => void)();
@@ -490,12 +509,15 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     tree = renderStage((m) => toasts.push(m));
     expect(findElementByType(tree, RemoteDesktopTopbar)!.props.activeTitle).toBe(WIN_B.title);
 
-    // Switching to Full Screen emits mouseup with old hwnd (1002) and resets activeTitle to full desktop
+    // Switching to Full Screen emits mouseup with old hwnd (1002), cancels pending inputs, and resets activeTitle
     eventOrder.length = 0;
+    const cancelBeforeFull = cancelCount;
     (findElementByType(tree, RemoteDesktopTopbar)!.props.onFullScreen as () => void)();
     await flushMicrotasks();
     tree = renderStage((m) => toasts.push(m));
+    expect(cancelCount).toBeGreaterThan(cancelBeforeFull);
     expect(eventOrder).toContain(`input:mouseup:${WIN_B.hwnd}`);
+    expect(eventOrder.some((e) => e.endsWith(':full'))).toBe(false);
     expect(findElementByType(tree, RemoteDesktopTopbar)!.props.activeTitle).toContain('整屏桌面');
 
     // Start another focus + list request, then unmount -> both signals must abort
@@ -585,5 +607,108 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     expect(failCount).toBe(6);
     expect(findElementByType(tree, RemoteDesktopStatusCard)).not.toBeNull();
     expect(String(findElementByType(tree, RemoteDesktopStatusCard)!.props.errorText)).toContain('受保护的窗口');
+  });
+
+  it('releases drag on old window, cancels touch trailing flush, and clears wheel queue without leaking old inputs to new window', async () => {
+    const toasts: string[] = [];
+    const sentInputs: Array<RunnerDesktopInputPayload & { hwnd?: number }> = [];
+    let firstInputGate = deferred<Response>();
+    let blockNextInput = false;
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (req.action === 'screen_info') {
+        return Response.json({ ok: true, width: 1280, height: 720, os: 'windows' });
+      }
+      if (req.action === 'list_windows') {
+        return Response.json({ ok: true, windows: [WIN_A, WIN_B] });
+      }
+      if (req.action === 'focus_window') {
+        return Response.json({ ok: true, focused: true });
+      }
+      if (req.action === 'input') {
+        if (blockNextInput) {
+          blockNextInput = false;
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            firstInputGate.reject(err);
+          }, { once: true });
+          return await firstInputGate.promise;
+        }
+        sentInputs.push(req as unknown as RunnerDesktopInputPayload & { hwnd?: number });
+        return Response.json({ ok: true, dispatched: true });
+      }
+      return Response.json({ ok: true, unchanged: true, hash: 'h-1', width: 1280, height: 720 });
+    }) as typeof fetch;
+
+    let tree = renderStage((m) => toasts.push(m));
+    await flushMicrotasks();
+    tree = renderStage((m) => toasts.push(m));
+
+    const canvasEl = findElementByType(tree, RemoteDesktopCanvasSurface)!;
+    const onSendInput = canvasEl.props.onSendInput as (input: RunnerDesktopInputPayload) => void;
+    const surfaceRef = canvasEl.props.surfaceControlRef as {
+      current: { cancelPendingInputs: () => void; releaseAllInputs: () => void; sendMouse: () => void } | null;
+    };
+    const overlayRef = (tree.props as { ref?: { current: unknown } }).ref;
+    if (overlayRef) overlayRef.current = {};
+
+    let cancelledTouchFlush = 0;
+    let releasedDrag = 0;
+    surfaceRef.current = {
+      cancelPendingInputs: () => {
+        cancelledTouchFlush += 1;
+      },
+      releaseAllInputs: () => {
+        releasedDrag += 1;
+        onSendInput({ kind: 'mouseup', x: 0.3, y: 0.4, button: 'left' });
+      },
+      sendMouse: () => {},
+    };
+
+    // Focus Window A first
+    (findElementByType(tree, RemoteDesktopTopbar)!.props.onToggleWindows as () => void)();
+    tree = renderStage((m) => toasts.push(m));
+    const drawer = findElementByType(tree, RemoteDesktopWindowsDrawer)!;
+    const selectWindow = drawer.props.onSelectWindow as (w: RunnerDesktopWindow) => Promise<void>;
+    await selectWindow(WIN_A);
+    await flushMicrotasks();
+    tree = renderStage((m) => toasts.push(m));
+    expect(findElementByType(tree, RemoteDesktopTopbar)!.props.activeTitle).toBe(WIN_A.title);
+
+    // Block in-flight wheel on Window A, then enqueue coalesced wheel deltas + move while dragging
+    sentInputs.length = 0;
+    cancelledTouchFlush = 0;
+    releasedDrag = 0;
+    blockNextInput = true;
+    firstInputGate = deferred<Response>();
+    onSendInput({ kind: 'wheel', x: 0.2, y: 0.2, delta_x: 0, delta_y: -40 });
+    await Promise.resolve();
+    onSendInput({ kind: 'wheel', x: 0.25, y: 0.25, delta_x: 0, delta_y: -80 });
+    onSendInput({ kind: 'wheel', x: 0.3, y: 0.3, delta_x: 0, delta_y: -120 });
+    onSendInput({ kind: 'move', x: 0.35, y: 0.35 });
+
+    // Switch mid-drag to Window B
+    await selectWindow(WIN_B);
+    await flushMicrotasks();
+    tree = renderStage((m) => toasts.push(m));
+
+    expect(findElementByType(tree, RemoteDesktopTopbar)!.props.activeTitle).toBe(WIN_B.title);
+    expect(releasedDrag).toBe(1);
+    expect(cancelledTouchFlush).toBeGreaterThanOrEqual(1);
+    // Old window received mouseup release; NO old wheel/move/mouseup leaked to Window B
+    expect(sentInputs).toEqual([
+      expect.objectContaining({ kind: 'mouseup', hwnd: WIN_A.hwnd, button: 'left' }),
+    ]);
+    expect(sentInputs.some((p) => p.hwnd === WIN_B.hwnd)).toBe(false);
+
+    // Fresh wheel on Window B carries ONLY Window B's delta (proving pendingWheelRef was cleared)
+    sentInputs.length = 0;
+    onSendInput({ kind: 'wheel', x: 0.6, y: 0.6, delta_x: 0, delta_y: -60 });
+    await flushMicrotasks();
+    expect(sentInputs).toEqual([
+      expect.objectContaining({ kind: 'wheel', hwnd: WIN_B.hwnd, delta_y: -60 }),
+    ]);
   });
 });

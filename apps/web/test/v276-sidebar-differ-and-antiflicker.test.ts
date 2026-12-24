@@ -289,6 +289,66 @@ describe('Universal Multi-Agent Differ (ALL Agents + Osmat Native)', () => {
     const combined = aggregateFileDiffs(sessionDiffs);
     expect(combined).toHaveLength(1);
   });
+
+  it('strips GNU/BSD tab-separated timestamps and quotes from unified diff headers and merges repeated edits', () => {
+    const modFirst = [
+      '--- a/src/app.ts\t2026-12-23 08:00:00.000000000 +0800',
+      '+++ b/src/app.ts\t2026-12-23 08:01:00.000000000 +0800',
+      '@@ -1,1 +1,1 @@',
+      '-const v = 1;',
+      '+const v = 2;',
+    ].join('\n');
+    const modSecond = [
+      '--- a/src/app.ts\t2026-12-23 08:05:00.000000000 +0800',
+      '+++ b/src/app.ts\t2026-12-23 08:06:00.000000000 +0800',
+      '@@ -2,1 +2,2 @@',
+      ' const keep = true;',
+      '+const extra = 3;',
+    ].join('\n');
+    const addedPatch = [
+      '--- /dev/null\t1970-01-01 00:00:00.000000000 +0000',
+      '+++ b/src/new.ts\t2026-12-23 08:01:00.000000000 +0800',
+      '@@ -0,0 +1,1 @@',
+      '+export const created = true;',
+    ].join('\n');
+    const deletedPatch = [
+      '--- a/src/old.ts\t2026-12-23 08:00:00.000000000 +0800',
+      '+++ /dev/null\t1970-01-01 00:00:00.000000000 +0000',
+      '@@ -1,1 +0,0 @@',
+      '-export const removed = true;',
+    ].join('\n');
+    const quotedCjkPatch = [
+      '--- "a/docs/中文 指南.md"\t2026-12-23 08:00:00 +0800',
+      '+++ "b/docs/中文 指南.md"\t2026-12-23 08:02:00 +0800',
+      '@@ -1,1 +1,1 @@',
+      '-旧内容',
+      '+新内容',
+    ].join('\n');
+    const spacedQuotedPatch = [
+      '--- "a/docs/my notes.md"\t2026-12-23 08:00:00 +0800',
+      '+++ "b/docs/my notes.md"\t2026-12-23 08:02:00 +0800',
+      '@@ -1,1 +1,1 @@',
+      '-hello',
+      '+world',
+    ].join('\n');
+
+    const first = extractAllToolDiffs({ title: 'diff', diff: modFirst })?.diffs[0];
+    const second = extractAllToolDiffs({ title: 'diff', diff: modSecond })?.diffs[0];
+    const added = extractAllToolDiffs({ title: 'diff', diff: addedPatch })?.diffs[0];
+    const deleted = extractAllToolDiffs({ title: 'diff', diff: deletedPatch })?.diffs[0];
+    const cjk = extractAllToolDiffs({ title: 'diff', diff: quotedCjkPatch })?.diffs[0];
+    const spaced = extractAllToolDiffs({ title: 'diff', diff: spacedQuotedPatch })?.diffs[0];
+
+    expect(first).toMatchObject({ filePath: 'src/app.ts', status: 'modified', added: 1, removed: 1 });
+    expect(added).toMatchObject({ filePath: 'src/new.ts', status: 'added', added: 1, removed: 0 });
+    expect(deleted).toMatchObject({ filePath: 'src/old.ts', status: 'deleted', added: 0, removed: 1 });
+    expect(cjk).toMatchObject({ filePath: 'docs/中文 指南.md', status: 'modified' });
+    expect(spaced).toMatchObject({ filePath: 'docs/my notes.md', status: 'modified' });
+
+    const merged = aggregateFileDiffs([first!, second!]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ filePath: 'src/app.ts', status: 'modified', added: 2, removed: 1 });
+  });
 });
 
 describe('Live turn anti-flicker stability', () => {

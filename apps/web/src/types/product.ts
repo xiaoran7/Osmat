@@ -178,8 +178,8 @@ export interface OsmatProductStore {
   selectWorkspacePath: (path: string, signal?: AbortSignal) => Promise<{ ok: boolean; error?: string }>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
-  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) => Promise<WorkspaceTreeFileItem[]>;
-  readWorkspaceFile: (relPath: string) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
+  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) => Promise<WorkspaceTreeFileItem[]>;
+  readWorkspaceFile: (relPath: string, signal?: AbortSignal) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
 
   // Sessions
@@ -285,7 +285,7 @@ export interface OsmatProductStore {
     autoLoad?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
-  deleteSkill: (id: string) => Promise<void>;
+  deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Built-in Terminal, Shizuku, Termux & Media
   terminalEngine: TerminalEngineKind;
@@ -295,6 +295,7 @@ export interface OsmatProductStore {
   terminalHistory: TerminalHistoryItem[];
   commandHistoryRing: string[];
   execTerminalCommand: (command: string, engineOverride?: TerminalEngineKind) => Promise<TerminalExecResult>;
+  cancelTerminalCommand: () => void;
   clearTerminalHistory: () => void;
   sendTerminalToChat: (item: TerminalHistoryItem) => void;
   androidStatus: Record<string, unknown> | null;
