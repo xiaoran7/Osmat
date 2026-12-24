@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 补齐本机直连 `/v3/remote/events` 的 `snapshot_required` 契约与缓存失效：`translateLocalEventsResponse` 严格按有限非负整数解析 `snapshot.cursor`（缺失或非法时回退 `afterCursor`）并补充返回 `snapshot_required: true`、`truncated: true`、`has_more: false`；`LocalOsmatRunnerDirectClient.fetchLocalEventsFallback` 收到 `snapshot_required` 时同步失效本机 light/live 快照缓存，确保客户端随后的 `after=0` 快照重置读取最新工作站状态。
+
 ### 2026-12-23 · Dovet 历史分页、撤回同步、未读计数与阅读锚点修复
 
 - 抽离纯分页/合并/撤回过滤模型至 `apps/web/src/state/dovetRoomPageModel.ts`，保持 `useDovetPluginStore.ts` 与 `DovetStage.tsx` 远低于 800 行门禁。

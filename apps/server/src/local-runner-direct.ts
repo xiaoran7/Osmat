@@ -649,7 +649,11 @@ export class LocalOsmatRunnerDirectClient {
     if (res.status === 499 || signal?.aborted) return clientAbortedHttpResult(false);
     if (!res.ok || !res.json) return { handled: false, status: res.status || 502, body: {} };
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
-    return translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
+    const translated = translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
+    if (translated.body.snapshot_required === true) {
+      this.invalidateSnapshotCaches();
+    }
+    return translated;
   }
 
   public async fetchLocalConversationSnapshotFallback(
