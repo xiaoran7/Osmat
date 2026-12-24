@@ -76,6 +76,64 @@ export function canonicalWorkspacePathKey(raw: string): string {
   return norm;
 }
 
+export function mergeRunnerWorkspaces(
+  cloudWorkspacesRaw: unknown,
+  cloudLabelsRaw: Record<string, string> | null | undefined,
+  localWorkspacesList: ReadonlyArray<string>,
+  localLabels: Record<string, string>,
+): { workspaces: string[]; workspaceLabels: Record<string, string> } {
+  const workspaces: string[] = [];
+  const seenIds = new Set<string>();
+  const seenPaths = new Set<string>();
+  const workspaceLabels: Record<string, string> = {};
+  const cloudLabelById = new Map<string, string>();
+
+  if (cloudLabelsRaw) {
+    for (const [id, label] of Object.entries(cloudLabelsRaw)) {
+      const cleanId = id.trim();
+      if (!cleanId || typeof label !== 'string') continue;
+      cloudLabelById.set(cleanId, label);
+    }
+  }
+  for (const item of Array.isArray(cloudWorkspacesRaw) ? cloudWorkspacesRaw : []) {
+    if (typeof item !== 'string') continue;
+    const ws = item.trim();
+    if (!ws || seenIds.has(ws)) continue;
+    seenIds.add(ws);
+    workspaces.push(ws);
+    const cloudLabel = cloudLabelById.get(ws);
+    if (cloudLabel) {
+      workspaceLabels[ws] = cloudLabel;
+      const key = canonicalWorkspacePathKey(cloudLabel);
+      if (key) seenPaths.add(key);
+    }
+    if (!isRemoteWorkspaceId(ws)) {
+      const key = canonicalWorkspacePathKey(ws);
+      if (key) seenPaths.add(key);
+    }
+  }
+  for (const item of localWorkspacesList) {
+    const ws = item.trim();
+    if (!ws) continue;
+    const label = typeof localLabels[ws] === 'string' ? localLabels[ws] : '';
+    if (seenIds.has(ws)) {
+      if (!workspaceLabels[ws] && label) {
+        workspaceLabels[ws] = label;
+        const labelKey = canonicalWorkspacePathKey(label);
+        if (labelKey) seenPaths.add(labelKey);
+      }
+      continue;
+    }
+    const pathKey = canonicalWorkspacePathKey(label || (isRemoteWorkspaceId(ws) ? '' : ws));
+    if (pathKey && seenPaths.has(pathKey)) continue;
+    seenIds.add(ws);
+    workspaces.push(ws);
+    if (pathKey) seenPaths.add(pathKey);
+    if (label) workspaceLabels[ws] = label;
+  }
+  return { workspaces, workspaceLabels };
+}
+
 export function buildWorkspacePathToIdMap(
   labels?: Record<string, string> | null,
   extraCandidates?: ReadonlyArray<Record<string, unknown>>,
@@ -293,9 +351,20 @@ export function mergeDiscoveryCandidates(
   localCandidates: Array<Record<string, unknown>>,
   osmatCandidates: Array<Record<string, unknown>>,
   pathToWsId: ReadonlyMap<string, string> = new Map(),
+  localComplete = false,
 ): Array<Record<string, unknown>> {
+  const survivingIds = localComplete
+    ? new Set(
+        [...localCandidates, ...osmatCandidates]
+          .map((item) => normalizeProviderSessionKey(item.provider_session_id))
+          .filter(Boolean),
+      )
+    : null;
+  const effectiveCloud = survivingIds
+    ? cloudCandidates.filter((item) => survivingIds.has(normalizeProviderSessionKey(item.provider_session_id)))
+    : cloudCandidates;
   const byId = new Map<string, Record<string, unknown>>();
-  for (const list of [cloudCandidates, localCandidates, osmatCandidates]) {
+  for (const list of [effectiveCloud, localCandidates, osmatCandidates]) {
     for (const item of list) {
       const key = normalizeProviderSessionKey(item.provider_session_id);
       if (!key) continue;

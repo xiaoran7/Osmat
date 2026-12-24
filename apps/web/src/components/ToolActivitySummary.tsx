@@ -2,6 +2,7 @@ import { useId, useMemo, useState, type ReactNode } from 'react';
 import { aggregateFileDiffs, extractAllToolDiffs, type DiffableToolItem, type ParsedDiffStats } from '../lib/universalDiffParser';
 import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 import { IconChevronRight, IconCodeLab, IconEdit, IconFileText, IconGlobe, IconPlugins, IconSearch, IconTerminal } from './Icons';
 
@@ -80,7 +81,7 @@ export function ToolCodeSection({ label, text, output = false }: { label: string
   return (
     <div className="ah-tool-section">
       <div className="ah-tool-section-label">{label}</div>
-      <pre className={output ? 'ah-output-pre mono' : 'ah-code-pre mono'} tabIndex={0} aria-label={label}>{text}</pre>
+      <ScrollableCodeRegion className={output ? 'ah-output-pre mono' : 'ah-code-pre mono'} aria-label={label}>{text}</ScrollableCodeRegion>
     </div>
   );
 }

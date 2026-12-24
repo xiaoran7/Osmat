@@ -38,6 +38,7 @@ import {
 import { MagpiePluginSheet } from './MagpiePluginSheet';
 import { MagpieStageQuotasTab, MagpieStageUsageTab } from './MagpieStageTabs';
 import { ModelVendorIcon } from './ModelVendorIcon';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 export interface MagpieStageProps {
   store: OsmatProductStore;
@@ -593,7 +594,7 @@ export function MagpieStage({
                     })}
                   </div>
                 )}
-                {mcpTestOutput ? <pre className="mp-mcp-output mono">{mcpTestOutput}</pre> : null}
+                {mcpTestOutput ? <ScrollableCodeRegion className="mp-mcp-output mono" aria-label={isEn ? 'MCP test output' : 'MCP 测试输出'}>{mcpTestOutput}</ScrollableCodeRegion> : null}
               </div>
             </div>
           ) : null}
