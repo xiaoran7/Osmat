@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固远端历史合并守卫（`mergeHistoryWithLiveEvents`）：检查 `merged` 中最后一个 `history/snapshot`（排除其后已保留在 `merged` 尾部的实时游标事件），防止迟到旧快照后紧跟 `turn/completed`/`error` 尾帧时误覆盖实时回复；同时拒绝非 `truncatedReset` 且 `live` 已有正文时的空快速恢复页，保留 `truncatedReset === true` 与 `replay_epoch` 变更重置语义（`apps/web/test/history-merge-guards.test.ts`）。
+
 - 修复云网关 Web Push 通知点击在认证子路由与未登录/启动态丢失远端会话深链的问题：`apps/web/public/sw.js` 优先将通知投递至已打开的工作台标签页，仅存在 `/verify-email` 或 `/reset-password` 标签页时改用 `client.navigate(targetUrl)` 并聚焦（不可用或失败时回退 `clients.openWindow(targetUrl)`）；`PlatformGatewayShell` 在未登录、启动骨架与网关错误态下监听并校验同源 `osmat:open-remote-session` 消息，经 `syncRemoteDeepLinkTargetToWindow` 写入 `window.location.search` 保留至登录完成由 `useWebPushDeepLink` 消费，并在登录挂载后自动卸载预认证监听。
 
 - 修复 `@osmat/plugins` Magpie 遥测聚合、重试分类、模型分级与 MCP 边界守卫：`summarizeUsageWindowFromSeries` 补齐分桶 `inputTokens`/`outputTokens`/`cacheReadTokens`/`errors` 与 `byAccount` 聚合（并在全序列无合法时间戳时返回 `null` 以回退 `totals`/`summary`），`MagpieCloudClient.getUsage` 返回真实 `windowed.byAccount`；`describeFetchError` 遍历完整 `cause`/`AggregateError.errors` 链识别嵌套 `TimeoutError`/`AbortError` 使超时重试封顶 2 次，同时 `fetchWithIdempotentRetry` 与 `MagpieCloudClient` 对非有限 `maxRetries`/`retryBaseDelayMs` 做有限值守卫；`resolveWireProtocol` 统一小写匹配 `provider` 且 `classifyMagpieModel` 仅基于 `raw.id` 判定 `FAST_WEAK_TOKENS`；新增 `clampQueryLimit` 与 `extractMcpRpcError` 修复 `getUsageRequests`/`getTrace` 整数 `limit` 裁剪及 `listMcpTools`/`callMcpTool` 字符串或空消息 JSON-RPC 错误透出。
