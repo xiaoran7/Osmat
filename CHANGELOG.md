@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · OMO DAG 编排状态收敛与退出清理
+
+- 修复 `@osmat/harness` OMO DAG 编排状态收敛与退出清理：`advanceDagFrontier` 改为不动点循环传播多跳传递性 `skipped` 并在收敛后再计算 `depsSatisfied` 与 `maxResident` 配额；新增同构纯函数 `finalizeDagNodes` 与 `unskipDownstreamDagNodes`，修复 Wave 1 混合部分失败恢复遗漏 `dag-mobile-op` 等下游节点，以及 Wave 1 中止、主循环 `finishAborted`、wire 流错误与 `maxTurns` 退出路径的活跃节点泄漏。
+
 ### 2026-12-23 · Harness Claim-Receipt 配对与按编辑重触发加固
 
 - 修复 `verifyClaimReceipt` 对非相邻/交错 shell `tool_call`/`tool_result` 的配对逻辑（优先按 `toolCallId`，其次按最近未匹配兼容 `toolName`），要求已完成 `tool_result`（忽略 `running` 且不把未配对 `tool_call` 当作通过证明），并在 `inferExitCode` 中将 `isError === true` 判定为退出码 `1`。

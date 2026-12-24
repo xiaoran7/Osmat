@@ -57,7 +57,7 @@ import {
 } from './agent-loop-turn-helpers.js';
 import { dispatchWorkspaceOrCodemodeTool } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
-import { cloneDagNodes } from './omo-dag.js';
+import { cloneDagNodes, finalizeDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
@@ -362,7 +362,15 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     });
   };
 
+  const finalizeLiveDag = (outcome: 'completed' | 'failed' | 'aborted', entry?: SessionTreeEntry): void => {
+    if (!liveDagNodes) return;
+    liveDagNodes = finalizeDagNodes(liveDagNodes, outcome);
+    if (entry) entry.dagSnapshot = cloneDagNodes(liveDagNodes);
+    onLoopEvent?.({ type: 'dag_update', sessionId, nodes: cloneDagNodes(liveDagNodes) });
+  };
+
   const finishAborted = (turn: number) => {
+    finalizeLiveDag('aborted');
     const message = '已停止当前生成';
     onLoopEvent?.({ type: 'run_error', sessionId, turn, message, aborted: true });
     return buildResult(false, turnsExecuted > 0, message);
@@ -470,7 +478,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (signal?.aborted) return finishAborted(turn);
     if (!turnRes.ok) {
       const errMsg = turnRes.errorMessage ?? 'Wire stream turn failed.';
-      appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
+      const errEntry = appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
+      finalizeLiveDag('failed', errEntry);
       onLoopEvent?.({ type: 'run_error', sessionId, turn, message: errMsg });
       return buildResult(false, turnsExecuted > 1, errMsg);
     }
@@ -518,15 +527,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       ) {
         continue;
       }
-      if (liveDagNodes) {
-        liveDagNodes = liveDagNodes.map((n) =>
-          n.status === 'escalated' || n.status === 'failed' || n.status === 'skipped'
-            ? n
-            : { ...n, status: 'completed', residency: 'persisted_only' },
-        );
-        assistantEntry.dagSnapshot = cloneDagNodes(liveDagNodes);
-        onLoopEvent?.({ type: 'dag_update', sessionId, nodes: cloneDagNodes(liveDagNodes) });
-      }
+      finalizeLiveDag('completed', assistantEntry);
       emitRunDone(turnsExecuted);
       return buildResult(true, true);
     }
@@ -781,6 +782,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (turn < maxTurns) applyPendingSteerMessages(turn);
   }
 
+  finalizeLiveDag('failed');
   const maxTurnMsg = `Reached maxTurns (${maxTurns}) before model produced a final response.`;
   onLoopEvent?.({ type: 'run_error', sessionId, turn: maxTurns, message: maxTurnMsg });
   return buildResult(false, turnsExecuted > 0, maxTurnMsg);
