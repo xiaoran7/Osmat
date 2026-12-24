@@ -38,6 +38,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
@@ -404,6 +405,11 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     if (dismissedSlashKey && slashTokenKey !== dismissedSlashKey) setDismissedSlashKey(null);
   }, [dismissedSlashKey, slashTokenKey]);
   const slashMatch = voice.active || (slashTokenKey && slashTokenKey === dismissedSlashKey) ? null : rawSlashMatch;
+  const slashCombobox = useComboboxAria({
+    open: Boolean(slashMatch && slashMatch.items.length > 0),
+    activeIndex: slashIndex,
+    itemCount: slashMatch?.items.length ?? 0,
+  });
 
   const syncCursor = (el?: HTMLTextAreaElement | null) => {
     const target = el ?? textareaRef.current;
@@ -627,6 +633,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         onSelect={applySlashItem}
         isEn={isEn}
         agentId={session.agent}
+        listboxId={slashCombobox.listboxId}
+        getOptionId={slashCombobox.getOptionId}
       />
 
       <form ref={formRef} className="remote-composer-card ah-composer-card" onSubmit={handleFormSubmit}
@@ -700,6 +708,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             ref={textareaRef}
             id={inputId}
             rows={1}
+            {...slashCombobox.comboboxProps}
             placeholder={
               desktopOccupied && writeBlockedReason
                 ? writeBlockedReason
