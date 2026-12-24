@@ -146,7 +146,7 @@ export class SkillInstaller {
         const match = found.find(({ candidate }) => candidate.path === path);
         if (!match) throw new SkillInstallError(`仓库里没有 "${String(path)}"。`);
         if (match.candidate.problem) throw new SkillInstallError(`"${match.candidate.name}" 不能安装：${match.candidate.problem}`);
-        const seen = localDigests && typeof localDigests === 'object' ? (localDigests as Record<string, unknown>)[match.candidate.path] : undefined;
+        const seen = Object.entries(localDigests ?? {}).find(([path]) => path === match.candidate.path)?.[1];
         if (match.candidate.localDigest !== seen) throw new SkillInstallError(`"${match.candidate.name}" 在你查看之后有改动，请重新查看再安装。`);
         return match;
       });
