@@ -493,10 +493,13 @@ export function submitRemoteWorkspaceLaunch(params: {
         writeSessionDraft(submittedScopeKey, '');
         store.setComposerText('');
       }
-    } else if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
-      writeSessionDraft(submittedScopeKey, '');
+      if (store.quotes.length > 0) store.clearQuotes();
+    } else {
+      if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
+        writeSessionDraft(submittedScopeKey, '');
+      }
+      if (store.quotes.length > 0) store.clearQuotes('');
     }
-    if (store.quotes.length > 0) store.clearQuotes();
     for (const image of attachedImages) store.removeImageAttachment?.(image.id);
   };
   launchingRemoteRef.current = true;

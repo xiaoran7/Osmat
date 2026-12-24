@@ -554,6 +554,7 @@ describe('Remote v3 command status check before retry', () => {
       };
       const refreshedTargets: Array<ActiveRemoteTarget | null> = [];
       const setControlPhase = vi.fn();
+      const setSessions = vi.fn();
       let resolveDetail!: (res: Response) => void;
       vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => {
         if (init?.method === 'POST') {
@@ -577,7 +578,7 @@ describe('Remote v3 command status check before retry', () => {
         setOptimisticPrompts: (updater) => {
           prompts = typeof updater === 'function' ? updater(prompts) : updater;
         },
-        setSessions: vi.fn(),
+        setSessions,
         setActiveTarget: vi.fn(),
         setControlPhase,
         setGlobalApprovals: vi.fn(),
@@ -616,12 +617,13 @@ describe('Remote v3 command status check before retry', () => {
 
       expect(await retryPromise).toBe(true);
       expect(prompts[0]?.status).toBe('sent');
+      expect(setSessions).toHaveBeenCalledTimes(1); // onReconciled / onResentAccepted updated session A turn state
       expect(refreshedTargets).toEqual([]);
       expect(setControlPhase).not.toHaveBeenCalled();
     }
   });
 
-  it('drops stale optimistic updates, haptics, toasts, and onResentAccepted when connection epoch advances mid-retry', async () => {
+  it('drops stale optimistic updates, haptics, toasts, onReconciled, and onResentAccepted when connection epoch advances or offline', async () => {
     const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '切号重连' } };
     const failedPrompt: OptimisticRemotePrompt = {
       id: 'opt_epoch',
@@ -632,38 +634,69 @@ describe('Remote v3 command status check before retry', () => {
       createdAt: 1,
       status: 'failed',
       errorCode: 'command_outcome_unknown',
+      acquireControl: true,
       retryCommand,
     };
 
-    // 1) Connection epoch advances during fetchDetail (reconcile path)
+    // 0) Offline interception fires when connection is current, and stays silent when connection is already stale
+    vi.stubGlobal('navigator', { onLine: false });
+    const offToast = vi.fn();
+    const offHaptic = vi.fn();
+    expect(await executeUnknownOutcomeRetry({
+      prompt: failedPrompt, inFlightIds: new Set(), setOptimisticPrompts: vi.fn(),
+      refreshActiveHistory: vi.fn(async () => {}), isConnectionCurrent: () => false, onHaptic: offHaptic, onToast: offToast,
+    })).toBe('resent_failed');
+    expect(offHaptic).not.toHaveBeenCalled();
+    expect(offToast).not.toHaveBeenCalled();
+    expect(await executeUnknownOutcomeRetry({
+      prompt: failedPrompt, inFlightIds: new Set(), setOptimisticPrompts: vi.fn(),
+      refreshActiveHistory: vi.fn(async () => {}), isConnectionCurrent: () => true, onHaptic: offHaptic, onToast: offToast,
+    })).toBe('resent_failed');
+    expect(offHaptic).toHaveBeenCalledWith('reject');
+    expect(offToast).toHaveBeenCalledTimes(1);
+    vi.stubGlobal('navigator', { onLine: true });
+
+    // 1) Accepted with late receipt (reconcile path): calls onReconciled when current, suppresses when connection epoch advances
+    const onReconciledCurrent = vi.fn();
+    expect(await executeUnknownOutcomeRetry({
+      prompt: failedPrompt, inFlightIds: new Set(), setOptimisticPrompts: vi.fn(),
+      refreshActiveHistory: vi.fn(async () => {}), isConnectionCurrent: () => true, canRefreshActiveHistory: () => true,
+      onReconciled: onReconciledCurrent,
+      fetchDetail: async () => ({
+        ok: true, status: 200,
+        data: {
+          binding: { hub_session_id: 'hub_a', execution_state: 'running', control_connected: true },
+          cursor: 2,
+          commands: [{
+            command: { client_cmd_id: 'cmd_epoch_1', hub_session_id: 'hub_a', host_generation: 'g1', command: retryCommand.command },
+            receipt: { status: 'accepted', result: { turn: { id: 't_late_ok' } } },
+          }],
+        },
+      }),
+    })).toBe('reconciled');
+    expect(onReconciledCurrent).toHaveBeenCalledWith('t_late_ok', expect.objectContaining({ hub_session_id: 'hub_a' }));
+
     let connEpoch = 1;
     const setPromptsReconcile = vi.fn();
     const hapticReconcile = vi.fn();
     const toastReconcile = vi.fn();
     const refreshReconcile = vi.fn(async () => {});
     const onAcceptedReconcile = vi.fn();
+    const onReconciledStale = vi.fn();
     let resolveDetail!: (value: { ok: boolean; status: number; data: { binding: null; cursor: number; commands: unknown[] } }) => void;
 
     const p1 = executeUnknownOutcomeRetry({
-      prompt: failedPrompt,
-      inFlightIds: new Set(),
-      setOptimisticPrompts: setPromptsReconcile,
-      refreshActiveHistory: refreshReconcile,
-      isConnectionCurrent: () => connEpoch === 1,
-      canRefreshActiveHistory: () => true,
-      onHaptic: hapticReconcile,
-      onToast: toastReconcile,
-      onResentAccepted: onAcceptedReconcile,
+      prompt: failedPrompt, inFlightIds: new Set(), setOptimisticPrompts: setPromptsReconcile,
+      refreshActiveHistory: refreshReconcile, isConnectionCurrent: () => connEpoch === 1, canRefreshActiveHistory: () => true,
+      onHaptic: hapticReconcile, onToast: toastReconcile, onResentAccepted: onAcceptedReconcile, onReconciled: onReconciledStale,
       fetchDetail: async () => new Promise((resolve) => { resolveDetail = resolve as typeof resolveDetail; }),
     });
     expect(setPromptsReconcile).toHaveBeenCalledTimes(1); // initial failed -> sending
     connEpoch = 2;
     resolveDetail({
-      ok: true,
-      status: 200,
+      ok: true, status: 200,
       data: {
-        binding: null,
-        cursor: 1,
+        binding: null, cursor: 1,
         commands: [{
           command: { client_cmd_id: 'cmd_epoch_1', hub_session_id: 'hub_a', host_generation: 'g1', command: retryCommand.command },
           receipt: { status: 'succeeded', result: { turn: { id: 't_stale' } } },
@@ -674,6 +707,7 @@ describe('Remote v3 command status check before retry', () => {
     expect(setPromptsReconcile).toHaveBeenCalledTimes(1);
     expect(hapticReconcile).not.toHaveBeenCalled();
     expect(toastReconcile).not.toHaveBeenCalled();
+    expect(onReconciledStale).not.toHaveBeenCalled();
     expect(onAcceptedReconcile).not.toHaveBeenCalled();
     expect(refreshReconcile).not.toHaveBeenCalled();
 
@@ -688,15 +722,9 @@ describe('Remote v3 command status check before retry', () => {
       let settleDispatch!: () => void;
 
       const attempt = executeUnknownOutcomeRetry({
-        prompt: failedPrompt,
-        inFlightIds: new Set(),
-        setOptimisticPrompts: setPrompts,
-        refreshActiveHistory: refresh,
-        isConnectionCurrent: () => epoch === 1,
-        canRefreshActiveHistory: () => true,
-        onHaptic,
-        onToast,
-        onResentAccepted,
+        prompt: failedPrompt, inFlightIds: new Set(), setOptimisticPrompts: setPrompts, refreshActiveHistory: refresh,
+        isConnectionCurrent: () => epoch === 1, canRefreshActiveHistory: () => true,
+        onHaptic, onToast, onResentAccepted,
         fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 0, commands: [] } }),
         dispatchCommand: () => new Promise((resolve, reject) => {
           settleDispatch = () => {
@@ -716,5 +744,45 @@ describe('Remote v3 command status check before retry', () => {
       expect(onResentAccepted).not.toHaveBeenCalled();
       expect(refresh).not.toHaveBeenCalled();
     }
+
+    // 3) retryOptimisticPrompt suppresses stale onReconciled/onResentAccepted/refresh when connectionEpochRef advances mid-retry
+    const sessionA: RemoteSessionInfo = {
+      runnerId: 'pc', hubSessionId: 'hub_a', runnerName: 'PC', online: true, hostGeneration: 'g1',
+      workspacePath: 'ws-1', agent: 'codex', controlConnected: true, executionState: 'idle', providerSessionId: 'prov_a',
+    };
+    const connectionEpochRef = { current: 1 };
+    const navigationEpochRef = { current: 1 };
+    const activeTargetRef: { current: ActiveRemoteTarget | null } = { current: { runnerId: 'pc', hubSessionId: 'hub_a' } };
+    const setSessions = vi.fn();
+    const setControlPhase = vi.fn();
+    const refreshActiveHistory = vi.fn(async () => {});
+    const onToast = vi.fn();
+    let resolveHookDetail!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveHookDetail = resolve; })));
+
+    let retryOptimisticPrompt!: ReturnType<typeof useAgentHubActions>['retryOptimisticPrompt'];
+    renderToStaticMarkup(createElement(function Harness() {
+      retryOptimisticPrompt = useAgentHubActions({
+        runners: [], sessionsRef: { current: [sessionA] }, navigationEpochRef, connectionEpochRef, activeTargetRef,
+        activeSession: sessionA, activeRunner: null, canonicalItems: [], optimisticPrompts: [failedPrompt],
+        setOptimisticPrompts: vi.fn(), setSessions, setActiveTarget: vi.fn(), setControlPhase,
+        setGlobalApprovals: vi.fn(), setGlobalQuestions: vi.fn(), refreshSnapshot: vi.fn(async () => {}),
+        refreshActiveHistory, idempotencyRef: { current: createIdempotencyGuard() },
+        timersRef: { current: createTimerBag() }, onToastRef: { current: onToast },
+      }).retryOptimisticPrompt;
+      return null;
+    }));
+    const hookRetry = retryOptimisticPrompt('opt_epoch');
+    await vi.waitFor(() => expect(resolveHookDetail).toBeTypeOf('function'));
+    connectionEpochRef.current += 1;
+    resolveHookDetail(Response.json({
+      binding: null, cursor: 5,
+      commands: [{ command: { client_cmd_id: 'cmd_epoch_1', hub_session_id: 'hub_a', host_generation: 'g1', command: retryCommand.command }, receipt: { status: 'accepted', result: { turn: { id: 't_hook_stale' } } } }],
+    }));
+    expect(await hookRetry).toBe(false);
+    expect(setSessions).not.toHaveBeenCalled();
+    expect(setControlPhase).not.toHaveBeenCalled();
+    expect(refreshActiveHistory).not.toHaveBeenCalled();
+    expect(onToast).not.toHaveBeenCalled();
   });
 });
