@@ -388,7 +388,9 @@ class OnDeviceRuntimeAndSecurityTest {
         try {
             val memoryCanary = "OSMAT_ANDROID_MEMORY_SECRET_9912"
             val userCanary = "OSMAT_ANDROID_USER_SECRET_8823"
-            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            val storeKey = SecureConfigStore.generateJvmTestKey()
+            val storeDir = File(tempRoot, "store")
+            val store = SecureConfigStore(storeKey, storageDir = storeDir)
             store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:4391")
             store.manageMemory("memory", "write", "Private note: $memoryCanary")
 
@@ -493,8 +495,29 @@ class OnDeviceRuntimeAndSecurityTest {
                 assertEquals(outEnv, previewEnv)
             }
 
-            // 3. Persisted tool messages in SecureConfigStore must contain redacted envelopes and zero canaries
-            val persistedTools = store.getSession("s_mem")?.messages?.filter { it.role == "tool" }.orEmpty()
+            // 3. Reload session from disk and verify persisted assistant toolCalls.argumentsJson, tool outputs,
+            //    projected session JSON, and markdown export all contain redacted envelopes and zero canaries.
+            val reloadedStore = SecureConfigStore(storeKey, storageDir = storeDir)
+            val reloadedSession = reloadedStore.getSession("s_mem")
+            assertNotNull("Persisted session must reload from disk", reloadedSession)
+
+            val persistedAssistantCalls = reloadedSession!!.messages
+                .filter { it.role == "assistant" }
+                .flatMap { it.toolCalls }
+            assertEquals(2, persistedAssistantCalls.size)
+            assertEquals(listOf("memory_manage", "memory_manage"), persistedAssistantCalls.map { it.name })
+            persistedAssistantCalls.forEachIndexed { idx, tc ->
+                assertFalse("Persisted StoredToolCall.argumentsJson leaked MEMORY.md canary", tc.argumentsJson.contains(memoryCanary))
+                assertFalse("Persisted StoredToolCall.argumentsJson leaked USER.md canary", tc.argumentsJson.contains(userCanary))
+                val argEnv = Json.parseToJsonElement(tc.argumentsJson).jsonObject
+                val expectedName = if (idx == 0) "MEMORY.md" else "USER.md"
+                assertEquals(true, argEnv["redacted"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(expectedName, argEnv["name"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("GET /v1/memory", argEnv["view"]?.jsonPrimitive?.contentOrNull)
+                assertTrue(argEnv["summary"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+            }
+
+            val persistedTools = reloadedSession.messages.filter { it.role == "tool" }
             assertEquals(2, persistedTools.size)
             persistedTools.forEach { msg ->
                 assertFalse("Persisted tool output leaked MEMORY.md canary", msg.content.contains(memoryCanary))
@@ -503,6 +526,17 @@ class OnDeviceRuntimeAndSecurityTest {
                 assertEquals(true, persistedEnv["redacted"]?.jsonPrimitive?.booleanOrNull)
                 assertEquals("GET /v1/memory", persistedEnv["view"]?.jsonPrimitive?.contentOrNull)
             }
+
+            val projectedJson = reloadedSession.toJson(includeEntries = true).toString()
+            assertFalse("Reloaded session JSON leaked MEMORY.md canary", projectedJson.contains(memoryCanary))
+            assertFalse("Reloaded session JSON leaked USER.md canary", projectedJson.contains(userCanary))
+            val exportedMd = reloadedStore.exportSessionMarkdown("s_mem")?.second.orEmpty()
+            assertFalse("Exported session markdown leaked MEMORY.md canary", exportedMd.contains(memoryCanary))
+            assertFalse("Exported session markdown leaked USER.md canary", exportedMd.contains(userCanary))
+
+            // 4. Actual USER.md memory write must still have succeeded on disk
+            val userMemJson = reloadedStore.manageMemory("user", "read", "").toString()
+            assertTrue("memory_manage write must persist to USER.md", userMemJson.contains(userCanary))
         } finally {
             tempRoot.deleteRecursively()
         }

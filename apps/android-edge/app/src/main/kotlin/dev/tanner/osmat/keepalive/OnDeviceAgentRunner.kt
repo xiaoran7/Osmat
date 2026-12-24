@@ -388,7 +388,14 @@ class OnDeviceAgentRunner(
                     entryId = assistantEntryId, thinking = turnOutcome.thinking,
                     thinkingBlocks = turnOutcome.thinkingBlocks.map { SecureConfigStore.StoredThinkingBlock(it.thinking, it.signature, it.redactedData) },
                     reasoningContent = turnOutcome.reasoningContent,
-                    toolCalls = normalizedCalls.map { SecureConfigStore.StoredToolCall(it.id, it.name, it.argumentsJson, it.thoughtSignature) },
+                    toolCalls = normalizedCalls.map {
+                        val persistedArgs = if (isMemoryManageToolName(it.name)) {
+                            buildRedactedMemoryEnvelope(it.arguments).toString()
+                        } else {
+                            it.argumentsJson
+                        }
+                        SecureConfigStore.StoredToolCall(it.id, it.name, persistedArgs, it.thoughtSignature)
+                    },
                 ))
 
                 if (normalizedCalls.isEmpty()) {
