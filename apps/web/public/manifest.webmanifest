@@ -9,18 +9,8 @@
   "theme_color": "#b8591e",
   "icons": [
     {
-      "src": "/icons/osma-icon-64.png",
-      "sizes": "64x64",
-      "type": "image/png"
-    },
-    {
       "src": "/icons/osma-icon-128.png",
       "sizes": "128x128",
-      "type": "image/png"
-    },
-    {
-      "src": "/icons/osma-icon-192.png",
-      "sizes": "192x192",
       "type": "image/png",
       "purpose": "any maskable"
     }

@@ -15,6 +15,17 @@ import {
 import { highlightMatch } from './TimelineToolGroupCard';
 
 const SEARCH_DEBOUNCE_MS = 200;
+const SNIPPET_LEAD_CONTEXT = 36;
+
+export function trimSnippetAroundMatch(snippet: string, query: string): string {
+  const clean = snippet.trim();
+  const q = query.trim().toLowerCase();
+  if (!clean || !q) return clean;
+  const idx = clean.toLowerCase().indexOf(q);
+  if (idx <= SNIPPET_LEAD_CONTEXT) return clean;
+  const start = Math.max(0, idx - SNIPPET_LEAD_CONTEXT);
+  return `…${clean.slice(start).trimStart()}`;
+}
 
 function formatHitTime(raw: string, isEn: boolean): string {
   if (!raw) return '';
@@ -181,7 +192,7 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
                   {timeLabel ? <span className="ah-sb-hit-time tabular">{timeLabel}</span> : null}
                 </div>
                 {hit.snippet ? (
-                  <p className="ah-sb-hit-snippet">{highlightMatch(hit.snippet, cleanQuery)}</p>
+                  <p className="ah-sb-hit-snippet">{highlightMatch(trimSnippetAroundMatch(hit.snippet, cleanQuery), cleanQuery)}</p>
                 ) : null}
               </button>
             );

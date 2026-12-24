@@ -143,16 +143,24 @@ export async function takeOverIdleCodex(
       if (isAbortError(err, signal)) throw err;
       throw Error('无法获取工作站状态，请检查网络或刷新后重试');
     }
+    if (snapshot.gateway?.error === 'NETWORK_ERROR' || snapshot.gateway?.error === 'REQUEST_TIMEOUT') {
+      throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+    }
     let runner = snapshot.runners.find(r => r.id === target.runnerId);
     if (!runner?.online || runner.hostGeneration !== target.hostGeneration) throw Error('工作站状态已变化，请刷新后重试');
     if (localDirect !== !!runner.localDirect) throw Error('工作站连接已变化，请刷新后重试');
     if (!localDirect && !runner.hasFullDiscovery) {
+      let hello;
       try {
-        runner = (await fetchRemoteRunnerHello(runner.id, signal)).runner ?? undefined;
+        hello = await fetchRemoteRunnerHello(runner.id, signal);
       } catch (err) {
         if (isAbortError(err, signal)) throw err;
         throw Error('无法获取工作站状态，请检查网络或刷新后重试');
       }
+      if (!hello.ok && (hello.errorCode === 'NETWORK_ERROR' || hello.errorCode === 'REQUEST_TIMEOUT')) {
+        throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+      }
+      runner = hello.runner ?? undefined;
     }
     const matches = snapshot.sessions.filter(item => item.runnerId === target.runnerId &&
       item.providerSessionId?.toLowerCase() === target.providerSessionId?.toLowerCase());

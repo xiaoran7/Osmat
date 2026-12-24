@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionTreeEntry } from '@osmat/protocol';
+import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import {
   dedupeAndAppendSearchHits,
   searchProductSessions,
   supportsCrossSessionSearch,
   type SessionSearchHit,
 } from '../src/state/sessionSearchClient';
-import { resolveLeafIdContainingEntry } from '../src/state/productSessionTree';
+import {
+  mergeLoadedSessionIntoList,
+  resolveLeafIdContainingEntry,
+} from '../src/state/productSessionTree';
 
 describe('cross-session search client and branch jump resolution', () => {
   const originalFetch = globalThis.fetch;
@@ -189,5 +192,53 @@ describe('cross-session search client and branch jump resolution', () => {
       onActiveBranch: false,
       targetLeafId: null,
     });
+  });
+
+  it('preserves live streaming messages when search jump reloads session history', () => {
+    const mk = (id: string, parentId: string | null, kind: 'user' | 'assistant', content: string): SessionTreeEntry => ({
+      id,
+      parentId,
+      timestamp: '2026-12-23T10:00:00.000Z',
+      kind,
+      harnessMode: 'pi-sovereign',
+      content,
+    });
+    const baseSession: PersistentChatSession = {
+      sessionId: 'sess-stream',
+      title: 'Streaming session',
+      createdAt: '2026-12-23T10:00:00.000Z',
+      updatedAt: '2026-12-23T10:01:00.000Z',
+      pinned: false,
+      archived: false,
+      workspaceLabel: '',
+      modelId: 'gpt-5',
+      agentId: 'osmat',
+      strengthProfile: 'auto',
+      harnessMode: 'pi-sovereign',
+      executionPlane: 'host',
+      activeLeafId: 'a1',
+      entries: [mk('u1', null, 'user', 'find SQLite'), mk('a1', 'u1', 'assistant', 'SQLite hit')],
+      todos: [],
+    };
+    const liveEntries: SessionTreeEntry[] = [
+      mk('u2', 'a1', 'user', 'follow-up question'),
+      mk('a2-live', 'u2', 'assistant', 'streaming partial response...'),
+    ];
+    const currentInStore: PersistentChatSession = {
+      ...baseSession,
+      activeLeafId: 'a2-live',
+      entries: [...baseSession.entries, ...liveEntries],
+    };
+
+    const { sessions, resolved } = mergeLoadedSessionIntoList(
+      [currentInStore],
+      baseSession,
+      currentInStore,
+      liveEntries,
+    );
+
+    expect(resolved.entries.map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2-live']);
+    expect(resolved.activeLeafId).toBe('a2-live');
+    expect(sessions[0]?.entries.map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2-live']);
   });
 });

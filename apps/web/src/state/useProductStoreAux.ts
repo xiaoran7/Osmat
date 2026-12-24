@@ -38,6 +38,7 @@ import {
   deleteProductSkill,
   execProductTerminal,
   fetchAgentHubOverview,
+  fetchHubSessionSummaries,
   fetchProductAndroidStatus,
   fetchProductWorkspaceFiles,
   fetchProductWorkspaceGit,
@@ -47,11 +48,20 @@ import {
   mutateProductMemory,
   patchProductSkill,
   readProductWorkspaceFile,
+  resolveHubApiUrl,
   selectProductWorkspace,
+  sortSessionsList,
   toggleProductSkill,
   updateProductSession,
 } from './productApiClient';
-import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import {
+  EMPTY_DECLARATIVE_MEMORY,
+  LS_PRODUCT_KEYS,
+  type AndroidSessionOverlay,
+  mapAndroidRecordToSession,
+  readLocalJson,
+  withAndroidLoopbackAuth,
+} from './productSseClient';
 import { fetchProductSkills } from './productSkillsApi';
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
@@ -166,10 +176,14 @@ export function mergeBootstrapSessionsPreservingEntries(
   let anyChanged = prev.length !== incoming.length;
   const merged = incoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
-    const nextItem =
-      item.entries.length === 0 && existing && existing.entries.length > 0
-        ? { ...item, entries: existing.entries }
-        : item;
+    const canPreserveEntries =
+      item.entries.length === 0 &&
+      Boolean(existing) &&
+      existing!.entries.length > 0 &&
+      existing!.updatedAt === item.updatedAt &&
+      existing!.activeLeafId === item.activeLeafId &&
+      (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId));
+    const nextItem = canPreserveEntries ? { ...item, entries: existing!.entries } : item;
     if (
       existing &&
       existing.title === nextItem.title &&
@@ -193,6 +207,102 @@ export function mergeBootstrapSessionsPreservingEntries(
     return nextItem;
   });
   return anyChanged ? merged : prev;
+}
+
+export async function fetchWakeSessionSummaries(
+  connectionMode: ConnectionRuntimeMode,
+): Promise<PersistentChatSession[] | null> {
+  if (connectionMode === 'server-hub') return fetchHubSessionSummaries();
+  if (connectionMode !== 'android-standalone') return null;
+  const url = resolveHubApiUrl('/v1/sessions?summary=1');
+  try {
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(3_500) }));
+    if (!res.ok || !(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) return null;
+    const data = (await res.json()) as { sessions?: unknown };
+    if (!Array.isArray(data?.sessions)) return null;
+    const overlay = readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    return sortSessionsList(
+      data.sessions.map((record) => mapAndroidRecordToSession(record as Record<string, unknown>, overlay)),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function shouldReloadActiveSessionOnWake(
+  before: PersistentChatSession | undefined,
+  incoming: PersistentChatSession | undefined,
+  current: PersistentChatSession | undefined,
+): boolean {
+  const target = current ?? before;
+  if (!incoming) return Boolean(target && target.entries.length === 0);
+  if (!before) return incoming.entries.length === 0;
+  if (before.updatedAt !== incoming.updatedAt || before.activeLeafId !== incoming.activeLeafId) {
+    return incoming.entries.length === 0;
+  }
+  if (!target || target.entries.length === 0) return true;
+  if (incoming.activeLeafId && !target.entries.some((e) => e.id === incoming.activeLeafId)) return true;
+  return false;
+}
+
+export function registerWakeFreshnessListeners(params: {
+  connectionMode: ConnectionRuntimeMode;
+  sessionsRef: MutableRefObject<PersistentChatSession[]>;
+  activeSessionIdRef: MutableRefObject<string>;
+  streamingRunRef: MutableRefObject<unknown>;
+  startingRunRef: MutableRefObject<boolean>;
+  deletedSessionIdsRef: MutableRefObject<Set<string>>;
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
+  loadHistory: (sessionId: string) => Promise<unknown>;
+}): () => void {
+  if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
+    return () => {};
+  }
+  let refreshing = false;
+  let disposed = false;
+  let lastWakeAt = 0;
+  const onWake = (ev?: Event) => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+    lastWakeAt = now;
+    const sid = params.activeSessionIdRef.current;
+    const reattachPromise = sid && !params.streamingRunRef.current
+      ? params.reattachActiveSessionRun(sid)
+      : Promise.resolve(Boolean(params.streamingRunRef.current));
+    if (refreshing) return;
+    refreshing = true;
+    const before = params.sessionsRef.current;
+    const beforeActive = sid ? before.find((s) => s.sessionId === sid) : undefined;
+    void fetchWakeSessionSummaries(params.connectionMode)
+      .finally(() => { refreshing = false; })
+      .then(async (rows) => {
+        if (disposed) return;
+        if (rows) {
+          params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            : prev));
+        }
+        const attached = await reattachPromise;
+        if (disposed || attached || !sid || params.activeSessionIdRef.current !== sid || params.deletedSessionIdsRef.current.has(sid)) return;
+        if (params.streamingRunRef.current || params.startingRunRef.current) return;
+        const incomingActive = rows?.find((s) => s.sessionId === sid);
+        const currentActive = params.sessionsRef.current.find((s) => s.sessionId === sid);
+        if (shouldReloadActiveSessionOnWake(beforeActive, incomingActive, currentActive)) {
+          void params.loadHistory(sid);
+        }
+      });
+  };
+  window.addEventListener('focus', onWake);
+  window.addEventListener('online', onWake);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', onWake);
+    window.removeEventListener('online', onWake);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+  };
 }
 
 const MAX_RETAINED_SESSION_ENTRIES = 10;
@@ -291,6 +401,16 @@ export function useProductStoreAux(params: {
   const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryItem[]>([]);
   const [commandHistoryRing, setCommandHistoryRing] = useState<string[]>([]);
   const [androidStatus, setAndroidStatus] = useState<Record<string, unknown> | null>(null);
+  const terminalAbortRef = useRef<AbortController | null>(null);
+  const terminalExecSeqRef = useRef(0);
+
+  const cancelTerminalCommand = useCallback(() => {
+    terminalAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => () => {
+    terminalAbortRef.current?.abort();
+  }, []);
 
   const refreshAgentHub = useCallback(async (force = false) => {
     const ov = await fetchAgentHubOverview(force);
@@ -303,8 +423,10 @@ export function useProductStoreAux(params: {
     const sid = activeSessionIdRef.current;
     const clean = path.trim();
     if (!clean) {
+      cancelTerminalCommand();
       if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
       setSelectedWorkspacePathState('');
+      setTerminalCwd('');
       safeSetStorage('local', composerKey('workspace'), '');
       if (sid) {
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
@@ -320,6 +442,7 @@ export function useProductStoreAux(params: {
       pushToast(error);
       return { ok: false, error };
     }
+    cancelTerminalCommand();
     if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
     setSelectedWorkspacePathState(res.workspace.path);
     safeSetStorage('local', composerKey('workspace'), res.workspace.path);
@@ -336,7 +459,7 @@ export function useProductStoreAux(params: {
         : `已切换工作区：${res.workspace.label}${gitSuffix}`,
     );
     return { ok: true };
-  }, [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
+  }, [activeSessionIdRef, cancelTerminalCommand, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
     const target = (path ?? selectedWorkspacePath).trim();
@@ -464,35 +587,47 @@ export function useProductStoreAux(params: {
       if (!clean) {
         return { ok: false, engine, cwd: terminalCwd, exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false };
       }
+      terminalAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      terminalAbortRef.current = ctrl;
+      const seq = ++terminalExecSeqRef.current;
+      const startedCwd = terminalCwd;
       setTerminalBusy(true);
       setCommandHistoryRing((prev) => (prev[0] === clean ? prev : [clean, ...prev].slice(0, 50)));
       try {
         const res = await execProductTerminal({
           engine,
           command: clean,
-          cwd: terminalCwd,
+          cwd: startedCwd,
           workspacePath: selectedWorkspacePath || undefined,
           sessionId: activeSessionIdRef.current || 'default',
+          signal: ctrl.signal,
         });
-        if (res.cwd) setTerminalCwd(res.cwd);
-        setTerminalHistory((prev) => [
-          ...prev.slice(-99),
-          {
-            id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-            engine: res.engine,
-            command: clean,
-            cwd: res.cwd || terminalCwd,
-            exitCode: res.exitCode,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            durationMs: res.durationMs,
-            timedOut: res.timedOut,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        const isCurrent = seq === terminalExecSeqRef.current;
+        if (isCurrent && !ctrl.signal.aborted && res.cwd) setTerminalCwd(res.cwd);
+        if (isCurrent) {
+          setTerminalHistory((prev) => [
+            ...prev.slice(-99),
+            {
+              id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              engine: res.engine,
+              command: clean,
+              cwd: res.cwd || startedCwd,
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              durationMs: res.durationMs,
+              timedOut: res.timedOut,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
         return res;
       } finally {
-        setTerminalBusy(false);
+        if (terminalAbortRef.current === ctrl) {
+          terminalAbortRef.current = null;
+          setTerminalBusy(false);
+        }
       }
     },
     [terminalEngine, terminalCwd, selectedWorkspacePath, activeSessionIdRef],
@@ -552,7 +687,7 @@ export function useProductStoreAux(params: {
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   };
 }

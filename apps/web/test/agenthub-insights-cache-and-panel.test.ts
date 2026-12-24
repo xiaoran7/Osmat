@@ -75,14 +75,20 @@ import {
   flattenRemotePlugins,
   formatInsightsFetchedAt,
 } from '../src/components/AgentHubInsightsPanel';
-import type {
-  RemoteCapabilitiesResponse,
-  RemotePluginsResponse,
-  RemoteRunnerInfo,
-  RemoteRunnerUsageResponse,
-  RemoteUsageDigest,
-  RemoteUsageSummaryResponse,
+import {
+  dispatchRemoteCommand,
+  fetchRemotePlugins,
+  fetchRemoteRunnerCapabilities,
+  fetchRemoteRunnerUsage,
+  fetchRemoteUsageSummary,
+  type RemoteCapabilitiesResponse,
+  type RemotePluginsResponse,
+  type RemoteRunnerInfo,
+  type RemoteRunnerUsageResponse,
+  type RemoteUsageDigest,
+  type RemoteUsageSummaryResponse,
 } from '../src/lib/agenthubRemoteClient';
+import { fetchRemoteJson } from '../src/lib/agenthubRemoteFetch';
 
 function makeDigest(tokens: number, cost = 0.25): RemoteUsageDigest {
   return {
@@ -384,5 +390,295 @@ describe('AgentHubInsightsPanel scoped state, unmount guard, plugin flattening &
     expect(html).toContain(`更新于 ${formatInsightsFetchedAt(t0)}`);
     expect(html).toContain('缓存已过期');
     expect(html).toContain('6.1K');
+  });
+
+  it('normalizes TypeError and TimeoutError across insights fetchers, preserves caller abort, and keeps command_outcome_unknown', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('Failed to fetch'))));
+    const netResults = await Promise.all([
+      fetchRemoteUsageSummary('7d'),
+      fetchRemoteRunnerUsage('runner-a', '7d'),
+      fetchRemoteRunnerCapabilities('runner-a'),
+      fetchRemotePlugins('runner-a'),
+    ]);
+    for (const res of netResults) {
+      expect(res).toMatchObject({ ok: false, status: 0, data: null, errorCode: 'NETWORK_ERROR' });
+      expect(res.errorMessage).toContain('网络连接失败');
+    }
+    const netCmd = await dispatchRemoteCommand('runner-a', 'hub-1', 'g1', { action: 'send_prompt', text: 'hi' }, 'cmd-net');
+    expect(netCmd).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-net',
+    });
+
+    const timeoutErr = new DOMException('The operation timed out', 'TimeoutError');
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(timeoutErr)));
+    const timeoutResults = await Promise.all([
+      fetchRemoteUsageSummary('7d'),
+      fetchRemoteRunnerUsage('runner-a', '7d'),
+      fetchRemoteRunnerCapabilities('runner-a'),
+      fetchRemotePlugins('runner-a'),
+    ]);
+    for (const res of timeoutResults) {
+      expect(res).toMatchObject({ ok: false, status: 408, data: null, errorCode: 'REQUEST_TIMEOUT' });
+      expect(res.errorMessage).toContain('请求超时');
+    }
+    const timeoutCmd = await dispatchRemoteCommand('runner-a', 'hub-1', 'g1', { action: 'send_prompt', text: 'hi' }, 'cmd-to');
+    expect(timeoutCmd).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-to',
+    });
+
+    const controller = new AbortController();
+    const abortErr = new DOMException('Aborted by caller', 'AbortError');
+    vi.stubGlobal('fetch', vi.fn(() => {
+      controller.abort(abortErr);
+      return Promise.reject(abortErr);
+    }));
+    await expect(fetchRemoteJson('/v3/remote/usage/summary?period=7d', { signal: controller.signal }))
+      .rejects.toThrow('Aborted by caller');
+  });
+
+  it('renders role="alert" with retry on transport failures both without cache and while preserving cached metrics', async () => {
+    vi.useFakeTimers();
+    const t0 = new Date('2026-12-22T14:00:00Z').getTime();
+    vi.setSystemTime(t0);
+
+    let mode: 'network' | 'ok' | 'timeout' = 'network';
+    vi.stubGlobal('fetch', vi.fn(() => {
+      if (mode === 'network') return Promise.reject(new TypeError('socket hang up'));
+      if (mode === 'timeout') return Promise.reject(new DOMException('timed out', 'TimeoutError'));
+      return Promise.resolve(jsonResponse(makeSummary(4800)));
+    }));
+
+    const h: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], cleanups: [] };
+    harnessBox.current = h;
+    const render = () => {
+      h.stateIdx = 0; h.refIdx = 0; h.effects = [];
+      return AgentHubInsightsPanel({ runners, onToast: () => {} });
+    };
+    const runEffects = () => {
+      for (const fx of h.effects) { const c = fx(); if (typeof c === 'function') h.cleanups.push(c); }
+    };
+
+    render();
+    runEffects();
+    await vi.advanceTimersByTimeAsync(0);
+    const noCacheHtml = renderToStaticMarkup(render());
+    expect(noCacheHtml).toContain('role="alert"');
+    expect(noCacheHtml).toContain('拉取失败');
+    expect(noCacheHtml).toContain('socket hang up');
+    expect(noCacheHtml).toContain('重试');
+    expect(noCacheHtml).not.toContain('暂无统计数据。');
+
+    // Now succeed and cache data, then expire and fail with timeout -> cached metrics + alert banner stay visible
+    mode = 'ok';
+    render();
+    runEffects();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((h.states[7] as RemoteUsageDigest | null)?.tokens).toBe(4800);
+
+    vi.setSystemTime(t0 + INSIGHTS_FRESH_TTL_MS + 3000);
+    mode = 'timeout';
+    render();
+    runEffects();
+    await vi.advanceTimersByTimeAsync(0);
+    const cachedErrHtml = renderToStaticMarkup(render());
+    expect(cachedErrHtml).toContain('role="alert"');
+    expect(cachedErrHtml).toContain('刷新失败');
+    expect(cachedErrHtml).toContain('请求超时');
+    expect(cachedErrHtml).toContain('重试');
+    expect(cachedErrHtml).toContain('4.8K');
+    expect(cachedErrHtml).toContain('缓存已过期');
+  });
+
+  it('clears pluginBusyId and reports errors via onToast when plugin toggle or refresh fails', async () => {
+    const toasts: string[] = [];
+    const pluginList: RemotePluginsResponse = {
+      plugins: [{ id: 'plug-alpha', name: 'Alpha', enabled: true }],
+    };
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/toggle') || url.includes('/plugins/action')) {
+        return Promise.reject(new TypeError('gateway unreachable'));
+      }
+      return Promise.resolve(jsonResponse(pluginList));
+    }));
+    await fetchCachedRemotePlugins(undefined, false);
+
+    const h: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], cleanups: [] };
+    harnessBox.current = h;
+    const render = () => {
+      h.stateIdx = 0; h.refIdx = 0; h.effects = [];
+      return AgentHubInsightsPanel({ runners, onToast: (m) => toasts.push(m) });
+    };
+    render();
+    h.states[0] = 'plugins';
+    h.states[10] = pluginList.plugins;
+    const tree = render();
+
+    const findButtons = (node: unknown, acc: Array<{ text: string; onClick?: () => unknown }> = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const child of node) findButtons(child, acc);
+        return acc;
+      }
+      const el = node as { type?: unknown; props?: { children?: unknown; onClick?: () => unknown } };
+      if (el.type === 'button') {
+        const text = renderToStaticMarkup(el as never);
+        acc.push({ text, onClick: el.props?.onClick });
+      }
+      if (el.props?.children) findButtons(el.props.children, acc);
+      return acc;
+    };
+
+    const buttons = findButtons(tree);
+    const syncBtn = buttons.find((b) => b.text.includes('同步工作站插件'));
+    const toggleBtn = buttons.find((b) => b.text.includes('停用'));
+    expect(syncBtn?.onClick).toBeTypeOf('function');
+    expect(toggleBtn?.onClick).toBeTypeOf('function');
+
+    toggleBtn?.onClick?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.states[11]).toBeNull();
+    expect(toasts[0]).toContain('gateway unreachable');
+
+    syncBtn?.onClick?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.states[11]).toBeNull();
+    expect(toasts[1]).toContain('gateway unreachable');
+  });
+
+  it('flips isStale live after 60s timer and on visibilitychange / online events without remount', async () => {
+    vi.useFakeTimers();
+    const t0 = new Date('2026-12-22T15:00:00Z').getTime();
+    vi.setSystemTime(t0);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(makeSummary(2500)))));
+
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const fakeDoc = {
+      visibilityState: 'visible',
+      addEventListener: (type: string, fn: () => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => { docListeners.get(type)?.delete(fn); },
+    };
+    const fakeWin = {
+      location: { origin: 'http://localhost', protocol: 'http:', hostname: 'localhost', href: 'http://localhost/' },
+      addEventListener: (type: string, fn: () => void) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => { winListeners.get(type)?.delete(fn); },
+    };
+    const h: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], cleanups: [] };
+    harnessBox.current = h;
+    const render = () => {
+      h.stateIdx = 0; h.refIdx = 0; h.effects = [];
+      return AgentHubInsightsPanel({ runners, onToast: () => {} });
+    };
+    const runEffects = () => {
+      for (const fx of h.effects) { const c = fx(); if (typeof c === 'function') h.cleanups.push(c); }
+    };
+
+    // 1. Load fresh data, then mount staleness effect and advance timer past 60s
+    render();
+    runEffects();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.states[12]).toBe(t0);
+    expect(h.states[13]).toBe(false);
+
+    vi.stubGlobal('document', fakeDoc);
+    vi.stubGlobal('window', fakeWin);
+
+    render();
+    const cleanupTimer = h.effects[1](); // staleness effect with fresh lastFetchedAt
+    await vi.advanceTimersByTimeAsync(INSIGHTS_FRESH_TTL_MS + 1);
+    expect(h.states[13]).toBe(true);
+    expect(renderToStaticMarkup(render())).toContain('缓存已过期');
+    if (typeof cleanupTimer === 'function') cleanupTimer();
+
+    // 2. Re-evaluate on visibilitychange after clock jump
+    const t1 = t0 + 120_000;
+    vi.setSystemTime(t1);
+    h.states[12] = t1;
+    h.states[13] = false;
+    render();
+    const cleanupVis = h.effects[1]();
+    vi.setSystemTime(t1 + INSIGHTS_FRESH_TTL_MS + 2000);
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+    expect(h.states[13]).toBe(true);
+    if (typeof cleanupVis === 'function') cleanupVis();
+    expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+
+    // 3. Re-evaluate on online event after clock jump
+    const t2 = t1 + 120_000;
+    vi.setSystemTime(t2);
+    h.states[12] = t2;
+    h.states[13] = false;
+    render();
+    const cleanupOnline = h.effects[1]();
+    vi.setSystemTime(t2 + INSIGHTS_FRESH_TTL_MS + 2000);
+    for (const fn of winListeners.get('online') ?? []) fn();
+    expect(h.states[13]).toBe(true);
+    if (typeof cleanupOnline === 'function') cleanupOnline();
+    expect(winListeners.get('online')?.size ?? 0).toBe(0);
+  });
+
+  it('appends 6-character runner ID suffixes for duplicate workstation names in scope select, capability fallback, and contribution rows', async () => {
+    const dupRunners: RemoteRunnerInfo[] = [
+      {
+        id: 'runner-alpha-111111', deviceName: 'Workstation-A', online: true, hostGeneration: 'g1',
+        universalPreview: true, hasFullDiscovery: true, workspaces: [], workspaceLabels: {},
+        remoteFsSupported: true, candidates: [],
+      },
+      {
+        id: 'runner-beta-222222', deviceName: 'Workstation-A', online: false, hostGeneration: 'g2',
+        universalPreview: true, hasFullDiscovery: true, workspaces: [], workspaceLabels: {},
+        remoteFsSupported: true, candidates: [],
+      },
+      {
+        id: 'runner-gamma-333333', deviceName: 'Lab-Linux', online: true, hostGeneration: 'g3',
+        universalPreview: true, hasFullDiscovery: true, workspaces: [], workspaceLabels: {},
+        remoteFsSupported: true, candidates: [],
+      },
+    ];
+    const dupSummary: RemoteUsageSummaryResponse = {
+      period: '7d',
+      runners: [
+        { runner: 'runner-alpha-111111', device_name: 'Workstation-A', online: true, usage: makeDigest(2000, 0.2) },
+        { runner: 'runner-beta-222222', device_name: 'Workstation-A', online: false, usage: makeDigest(1000, 0.1) },
+        { runner: 'runner-gamma-333333', device_name: 'Lab-Linux', online: true, usage: makeDigest(500, 0.05) },
+      ],
+      aggregate: makeDigest(3500, 0.35),
+    };
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(dupSummary))));
+    await fetchCachedUsageSummary('7d', false);
+
+    const html = renderToStaticMarkup(createElement(AgentHubInsightsPanel, { runners: dupRunners, onToast: () => {} }));
+    expect(html).toContain('Workstation-A (111111) (在线)');
+    expect(html).toContain('Workstation-A (222222) (离线)');
+    expect(html).toContain('Lab-Linux (在线)');
+    expect(html).not.toContain('Lab-Linux (333333)');
+    expect(html).toContain('<span>Workstation-A (111111)</span>');
+    expect(html).toContain('<span>Workstation-A (222222)</span>');
+
+    const h: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], cleanups: [] };
+    harnessBox.current = h;
+    const render = () => {
+      h.stateIdx = 0; h.refIdx = 0; h.effects = [];
+      return AgentHubInsightsPanel({ runners: dupRunners, onToast: () => {} });
+    };
+    render();
+    h.states[0] = 'capabilities';
+    const capHtml = renderToStaticMarkup(render());
+    expect(capHtml).toContain('默认工作站：Workstation-A (111111)');
   });
 });

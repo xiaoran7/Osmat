@@ -383,7 +383,9 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.45); color: #3b2600; padd
   background: color-mix(in oklab, var(--warn-tint, rgba(246, 200, 95, 0.18)) 65%, var(--remote-surface));
   box-shadow: var(--cds-shadow-sm);
 }
-.search-hit-badge { margin-left: auto; font-size: 11px; font-weight: 500; color: var(--warn-ink, #8a5600); }
+.search-hit-badge { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: var(--warn-ink, #8a5600); }
+.search-hit-dismiss { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; opacity: 0.78; }
+.search-hit-dismiss:hover { opacity: 1; background: color-mix(in oklab, currentColor 12%, transparent); }
 :root[data-theme="dark"] .search-hit-badge { color: #f6cb6b; }
 
 .product-toast-viewport {

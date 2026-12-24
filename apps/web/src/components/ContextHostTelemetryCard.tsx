@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { collectDuplicateRunnerNames, shortRunnerDisambiguator } from '../lib/agenthubRunnerLabels';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import {
   fetchLocalDesktopSystemStatus,
@@ -89,12 +90,6 @@ function shortCpuLabel(model: string, cores: number, isEn: boolean): string {
   return clean.length > 26 ? `${clean.slice(0, 26).trim()}… · ${coreText}` : `${clean} · ${coreText}`;
 }
 
-function shortRunnerDisambiguator(runnerId?: string): string | undefined {
-  const clean = (runnerId ?? '').trim();
-  if (!clean) return undefined;
-  return clean.length > 6 ? clean.slice(-6) : clean;
-}
-
 export function buildHostTelemetryTargets(params: {
   canQueryLocalHost: boolean;
   isEn: boolean;
@@ -152,14 +147,10 @@ export function buildHostTelemetryTargets(params: {
     });
   }
 
-  const nameCounts = new Map<string, number>();
+  const duplicateNames = collectDuplicateRunnerNames(list.map((item) => item.deviceName));
   for (const item of list) {
     const norm = item.deviceName.trim().toLowerCase();
-    if (norm) nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
-  }
-  for (const item of list) {
-    const norm = item.deviceName.trim().toLowerCase();
-    if ((nameCounts.get(norm) ?? 0) > 1) {
+    if (duplicateNames.has(norm)) {
       item.disambiguator = item.isLocalHost
         ? (isEn ? 'Local' : '本机')
         : shortRunnerDisambiguator(item.runnerId ?? item.deviceKey);

@@ -385,7 +385,19 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             ) : null}
             {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
             {isJumpHit ? (
-              <span className="search-hit-badge">{locale === 'en' ? 'Search match' : '搜索定位结果'}</span>
+              <span className="search-hit-badge">
+                <span>{locale === 'en' ? 'Search match' : '搜索定位结果'}</span>
+                {store.clearSearchJumpTarget ? (
+                  <button
+                    type="button"
+                    className="search-hit-dismiss"
+                    aria-label={locale === 'en' ? 'Clear search highlight' : '清除搜索定位'}
+                    onClick={() => store.clearSearchJumpTarget?.()}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                ) : null}
+              </span>
             ) : null}
           </footer>}
           {showSuggestedReplies && isLatestAssistant && !findQuery ? (
