@@ -6,7 +6,13 @@
 
 ## [Unreleased]
 
-- 修复 `apps/server/src/outbound-http.ts` 两项代理与重定向缺陷：`requestViaFreshNodeHttp` 在 HTTPS `CONNECT` 隧道中向 `tlsConnect` 显式透传 `host: rawHost`（IP 字面量仍按 RFC 6066 省略 `servername`），并移除 `httpsRequest` 中遮蔽 `createConnection` 的 `agent: false`，使 IPv4/IPv6 字面量证书按目标 IP 校验并真实走隧道；`toWebResponse` 仅对 `204`/`205`/`304`/`HEAD` 返回空体响应以保留 3xx 流控与销毁句柄；`createProxyAwareServerFetch` 移除 `redirect: 'follow'` 回退 `NATIVE_GLOBAL_FETCH` 的旁路逻辑，改为在单跳 `requestViaFreshNodeHttp` 外层完整规范化 `Request` 与 `init` 请求体（已消费/已锁定或 `GET`/`HEAD` 携带请求体抛 `TypeError`，`init.body` 优先覆盖，307/308 重放原请求体），按 `redirect` 模式（默认 `'follow'`，上限 20 跳）在跟随下一跳及抛错前统一取消丢弃的中间 `Response.body` 以即时释放底层流、socket 与 `AbortSignal` 监听器，逐跳重算 `resolveEnvProxyUrl`、拦截非 HTTP(S) 跳转、跨源剥离 `authorization`/`cookie`/`proxy-authorization`/`host`、按标准将 301/302 `POST` 与 303 非 `GET`/`HEAD` 改写为 `GET` 并清空请求体与内容头，保留 `'manual'` 原始 3xx 返回与 `'error'` 抛 `TypeError` 语义（新增 `apps/server/test/outbound-http.test.ts`）。
+### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
+
+- 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
+- 服务端与协作稳健性（`#370`、`#390`、`#405`）：代理 CONNECT 透传 TLS 主机与重定向体销毁；ADB `AbortSignal`/超时与同步 spawn 容错；按规范化 `workspacePath` 隔离 Intent-CAS 账本/读快照与锁。
+- Web 会话、恢复与清理（`#379`、`#381`、`#400`、`#403`、`#407`、`#409`、`#411`、`#413`、`#416`）：活跃会话缓存固定防驱逐与直连重试去重；活跃回合尾部思考流光精确门控；抽离 `useNativeModalDialog` 与 `LazyStageSlot` 并完整整合 `#408` 错误边界双语与凭据脱敏诊断复制；补齐 `DovetStage`/工作区文件行内错误恢复、SSE 续接终态审批核对与时间线行内编辑/分支；清理不可达终端页与孤立 `AgentHubTurnDiffRollup`/`copyLabels`。
+- Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
+- Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
