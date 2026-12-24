@@ -18,12 +18,11 @@ import type {
   QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SessionFilterKind,
 } from '../types/product';
 import {
-  appendQueuedItemToRecord, clearScopedItemsInRecord, clearSessionQueueInRecord, createQueuedFollowUpItem,
-  mergeLoadedSessionIntoList, removeQueuedItemFromRecord, resolveAttachmentScopeKey,
-  WELCOME_ATTACHMENT_SCOPE,
+  appendQueuedItemToRecord, buildLiveRunPlaceholderSession, clearScopedItemsInRecord, clearSessionQueueInRecord,
+  createQueuedFollowUpItem, mergeLoadedSessionIntoList, migrateScopedItemsInRecord, removeQueuedItemFromRecord,
+  resolveAttachmentScopeKey, WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { useSessionSearchJump } from './useSessionSearchJump';
-import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
@@ -33,7 +32,7 @@ import {
   rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
   updateProductSession, updateProductSettings,
 } from './productApiClient';
-import { abortActiveProductRun, fetchActiveProductRuns, setDesktopHubToken } from './productSseClient';
+import { abortActiveProductRun, fetchActiveProductRuns } from './productSseClient';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
@@ -42,14 +41,17 @@ import {
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession,
-  registerWakeFreshnessListeners, resolveActiveQueuedPrompt,
-  useProductLayoutState, useProductStoreAux, useProductToasts,
+  registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession,
+  useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { useVisibleApprovals } from './useVisibleApprovals';
 
 export { resolveActiveQueuedPrompt };
 
-export function useProductStore(options?: { onOpenModelSettings?: () => void }): OsmatProductStore {
+export function useProductStore(options?: {
+  onOpenModelSettings?: () => void;
+  initialLocalSessionId?: string | null;
+}): OsmatProductStore {
   const [activePageState, setActivePageState] = useState<MainPageId>('chat');
   const {
     sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
@@ -103,7 +105,9 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
   // Until the first live list arrives, cached sessions are for display only.
   const [sessionsUnavailable, setSessionsUnavailable] = useState<boolean>();
   const [history, setHistory] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const initialLocalSessionId = options?.initialLocalSessionId?.trim() || null;
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
+  const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
   const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? DEFAULT_PRODUCT_SETTINGS);
@@ -138,6 +142,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     else setSettingsOpen(true);
   }, [setSettingsOpen]);
   const activeSessionIdRef = useRef<string>('');
+  const pendingRestoreSessionIdRef = useRef<string | null>(initialLocalSessionId);
   const sessionsRef = useRef<PersistentChatSession[]>([]);
   const streamingRunRef = useRef<ActiveStreamingRun | null>(null);
   const queuedBySessionRef = useRef<Record<string, QueuedFollowUpItem[]>>({});
@@ -168,7 +173,16 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
   quotesByScopeRef.current = quotesByScope;
   imagesByScopeRef.current = imagesByScope;
   queuedBySessionRef.current = queuedBySession;
-  const setActiveSessionId = useCallback((id: string) => { activeSessionIdRef.current = id; setActiveSessionIdState(id); }, []);
+  const setPendingRestoreSessionId = useCallback((id: string | null) => {
+    const next = id?.trim() || null;
+    pendingRestoreSessionIdRef.current = next;
+    setPendingRestoreSessionIdState(next);
+  }, []);
+  const setActiveSessionId = useCallback((id: string) => {
+    activeSessionIdRef.current = id;
+    setActiveSessionIdState(id);
+    if (pendingRestoreSessionIdRef.current !== null) setPendingRestoreSessionId(null);
+  }, [setPendingRestoreSessionId]);
   useEffect(() => () => { runAbortRef.current?.abort(); }, []);
 
   const activeAttachmentScope = resolveAttachmentScopeKey(activeSessionId);
@@ -249,6 +263,23 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     return resolvedSession;
   }, []);
 
+  const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
+    if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
+    setEffortLevelState(s.effort ?? '');
+    setHarnessModeState(s.harnessMode);
+    setExecutionPlaneState(s.executionPlane);
+    setSelectedAgentIdState(s.agentId || 'osmat');
+    setStrengthProfileState(s.strengthProfile ?? 'auto');
+    if (s.workspacePath) {
+      if (trackClearedWorkspace) workspaceExplicitlyClearedRef.current = false;
+      setSelectedWorkspacePathState(s.workspacePath);
+      setTerminalCwd(s.workspacePath);
+    } else if (trackClearedWorkspace && s.workspaceLabel === '') {
+      workspaceExplicitlyClearedRef.current = true;
+      setSelectedWorkspacePathState('');
+    }
+  }, [setTerminalCwd]);
+
   const refreshBootstrap = useCallback(async () => {
     const seq = ++bootstrapSeqRef.current;
     const requestScope = resolveBootstrapSwrScopeKey();
@@ -273,7 +304,8 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     const defaults = localComposerDefaults(boot);
     const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
-    if (!bootstrappedOnceRef.current) {
+    const firstBootstrap = !bootstrappedOnceRef.current;
+    if (firstBootstrap) {
       bootstrappedOnceRef.current = true;
       setBootstrapped(true);
       composerRef.current = { ...composerRef.current, agentId: defaults.agentId, modelId: defaults.modelId, effort: defaults.effort };
@@ -281,57 +313,6 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
       setExecutionPlaneState(boot.settings.defaultExecutionPlane);
       setSelectedWorkspacePathState(defaultWs);
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
-      try {
-        const qSession = new URLSearchParams(window.location.search).get('session')?.trim();
-        const found = qSession ? boot.sessions.find((s) => s.sessionId === qSession) : undefined;
-        if (found) {
-          setActiveSessionId(found.sessionId);
-          setEffortLevelState(found.effort ?? '');
-          if (found.modelId) setSelectedModelIdState(found.modelId);
-          setHarnessModeState(found.harnessMode);
-          setExecutionPlaneState(found.executionPlane);
-          setSelectedAgentIdState(found.agentId || 'osmat');
-          setStrengthProfileState(found.strengthProfile ?? 'auto');
-          if (found.workspacePath) {
-            setSelectedWorkspacePathState(found.workspacePath);
-            setTerminalCwd(found.workspacePath);
-          }
-          if (found.entries.length === 0) void loadHistory(found.sessionId);
-        } else if (boot.connectionMode === 'android-standalone' || boot.connectionMode === 'server-hub') {
-          const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
-          void fetchActiveProductRuns(base).then((runs) => {
-            if (!isCurrentBootstrap()) return;
-            const live = runs.find((r) => !r.finished && r.sessionId);
-            if (!live || activeSessionIdRef.current || deletedSessionIdsRef.current.has(live.sessionId)) return;
-            const liveSession = sessionsRef.current.find((s) => s.sessionId === live.sessionId)
-              ?? boot.sessions.find((s) => s.sessionId === live.sessionId);
-            if (!liveSession) {
-              const nowIso = live.startedAt || new Date().toISOString();
-              const placeholder: PersistentChatSession = {
-                sessionId: live.sessionId, title: '正在执行的对话', createdAt: nowIso, updatedAt: nowIso,
-                pinned: false, archived: false, workspaceLabel: '',
-                modelId: boot.settings.defaultModelId || boot.models[0]?.id || '', agentId: 'osmat',
-                strengthProfile: 'auto', harnessMode: boot.settings.defaultHarnessMode,
-                executionPlane: boot.settings.defaultExecutionPlane, entries: [], todos: [],
-              };
-              setSessions((prev) => (prev.some((s) => s.sessionId === live.sessionId) ? prev : sortSessionsList([placeholder, ...prev])));
-            } else {
-              if (liveSession.modelId) setSelectedModelIdState(liveSession.modelId);
-              setHarnessModeState(liveSession.harnessMode);
-              setExecutionPlaneState(liveSession.executionPlane);
-              setSelectedAgentIdState(liveSession.agentId || 'osmat');
-              setStrengthProfileState(liveSession.strengthProfile ?? 'auto');
-              if (liveSession.workspacePath) {
-                setSelectedWorkspacePathState(liveSession.workspacePath);
-                setTerminalCwd(liveSession.workspacePath);
-              }
-            }
-            setEffortLevelState(liveSession?.effort ?? '');
-            setActiveSessionId(live.sessionId);
-            if (!liveSession?.entries.length) void loadHistory(live.sessionId);
-          });
-        }
-      } catch { /* ignore */ }
     } else {
       applyBootstrapModelReconciliation({
         models: boot.models,
@@ -346,6 +327,49 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
+    if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !activeSessionIdRef.current) {
+      try {
+        const qSession = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('session')?.trim() : null;
+        const resolved = resolveBootstrapLocalSession({
+          sessions: boot.sessions,
+          querySessionId: qSession,
+          pendingSessionId: pendingRestoreSessionIdRef.current,
+          deletedSessionIds: deletedSessionIdsRef.current,
+          connectionMode: boot.connectionMode,
+          sessionsUnavailable: boot.sessionsUnavailable,
+        });
+        if (resolved.session) {
+          setActiveSessionId(resolved.session.sessionId);
+          applyRestoredSessionConfig(resolved.session);
+          if (resolved.session.entries.length === 0) void loadHistory(resolved.session.sessionId);
+        } else {
+          if (!resolved.keepPending && pendingRestoreSessionIdRef.current !== null) setPendingRestoreSessionId(null);
+          if (firstBootstrap && (boot.connectionMode === 'android-standalone' || boot.connectionMode === 'server-hub')) {
+            const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
+            void fetchActiveProductRuns(base).then((runs) => {
+              if (!isCurrentBootstrap()) return;
+              const live = runs.find((r) => !r.finished && r.sessionId);
+              if (!live || activeSessionIdRef.current || deletedSessionIdsRef.current.has(live.sessionId)) return;
+              const liveSession = sessionsRef.current.find((s) => s.sessionId === live.sessionId)
+                ?? boot.sessions.find((s) => s.sessionId === live.sessionId);
+              if (!liveSession) {
+                const placeholder = buildLiveRunPlaceholderSession(live, {
+                  modelId: boot.settings.defaultModelId || boot.models[0]?.id || '',
+                  harnessMode: boot.settings.defaultHarnessMode,
+                  executionPlane: boot.settings.defaultExecutionPlane,
+                });
+                setSessions((prev) => (prev.some((s) => s.sessionId === live.sessionId) ? prev : sortSessionsList([placeholder, ...prev])));
+                setEffortLevelState('');
+              } else {
+                applyRestoredSessionConfig(liveSession);
+              }
+              setActiveSessionId(live.sessionId);
+              if (!liveSession?.entries.length) void loadHistory(live.sessionId);
+            });
+          }
+        }
+      } catch { /* ignore */ }
+    }
     } catch (err) {
       if (!isCurrentBootstrap()) return;
       console.warn('[osmat] Failed to refresh bootstrap:', err);
@@ -357,23 +381,9 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
       }
       pushToast('初始化连接失败，已切换到本地模式');
     }
-  }, [loadHistory, pushToast, restoreComposer, setActiveSessionId]);
+  }, [applyRestoredSessionConfig, loadHistory, pushToast, restoreComposer, setActiveSessionId, setPendingRestoreSessionId]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
-  useEffect(() => {
-    if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
-    let cancelled = false;
-    const wakeAndRefresh = async () => {
-      const st = await ensureDesktopLocalHub();
-      const tok = st?.apiToken || st?.api_token;
-      if (tok) setDesktopHubToken(tok);
-      if (!cancelled) await refreshBootstrap();
-    };
-    const timers = [400, 1_100, 2_400, 4_800].map((delay) => window.setTimeout(() => { void wakeAndRefresh(); }, delay));
-    return () => {
-      cancelled = true;
-      for (const id of timers) window.clearTimeout(id);
-    };
-  }, [connectionMode, refreshBootstrap]);
+  useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
   const refreshCompiledPrompt = useCallback(async (invalidate = false, overrideLeafId?: string | null) => {
     const seq = ++promptCompileSeqRef.current;
@@ -421,23 +431,8 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
   const applySessionSelection = useCallback((id: string) => {
     setActiveSessionId(id); setActivePageState('chat'); setDrawerOpen(false);
     const found = sessionsRef.current.find((s) => s.sessionId === id);
-    if (found) {
-      setSelectedModelIdState(found.modelId);
-      setEffortLevelState(found.effort ?? '');
-      setHarnessModeState(found.harnessMode);
-      setExecutionPlaneState(found.executionPlane);
-      setSelectedAgentIdState(found.agentId || 'osmat');
-      setStrengthProfileState(found.strengthProfile ?? 'auto');
-      if (found.workspacePath) {
-        workspaceExplicitlyClearedRef.current = false;
-        setSelectedWorkspacePathState(found.workspacePath);
-        setTerminalCwd(found.workspacePath);
-      } else if (found.workspaceLabel === '') {
-        workspaceExplicitlyClearedRef.current = true;
-        setSelectedWorkspacePathState('');
-      }
-    }
-  }, [setActiveSessionId, setDrawerOpen]);
+    if (found) applyRestoredSessionConfig(found, true);
+  }, [applyRestoredSessionConfig, setActiveSessionId, setDrawerOpen]);
 
   const { searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry } = useSessionSearchJump({
     applySessionSelection, loadHistory, switchSessionBranchLeaf, sessionsRef, activeSessionIdRef, streamingRunRef,
@@ -620,21 +615,11 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     });
     deletedSessionIdsRef.current.delete(created.sessionId);
     if (!activeSessionIdRef.current) {
-      const welcomeQuotes = quotesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE];
-      if (welcomeQuotes && welcomeQuotes.length > 0) {
-        setQuotesByScope((prev) => {
-          const next = { ...prev, [created.sessionId]: [...(prev[created.sessionId] ?? []), ...welcomeQuotes] };
-          delete next[WELCOME_ATTACHMENT_SCOPE];
-          return next;
-        });
+      if (quotesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE]?.length) {
+        setQuotesByScope((prev) => migrateScopedItemsInRecord(prev, WELCOME_ATTACHMENT_SCOPE, created.sessionId));
       }
-      const welcomeImages = imagesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE];
-      if (welcomeImages && welcomeImages.length > 0) {
-        setImagesByScope((prev) => {
-          const next = { ...prev, [created.sessionId]: [...(prev[created.sessionId] ?? []), ...welcomeImages] };
-          delete next[WELCOME_ATTACHMENT_SCOPE];
-          return next;
-        });
+      if (imagesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE]?.length) {
+        setImagesByScope((prev) => migrateScopedItemsInRecord(prev, WELCOME_ATTACHMENT_SCOPE, created.sessionId));
       }
     }
     setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== created.sessionId)]));
@@ -673,10 +658,11 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     setSessions(prev => sortSessionsList(prev.map(s => s.sessionId === id ? { ...s, archived } : s)));
     if (fromMirror) return true;
     if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
+    else if (archived && pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
     if (archived) pushToast('对话已移入归档', '撤销', () => { void archiveSession(id, false); });
     else pushToast('已恢复对话');
     return true;
-  }, [pushToast, setActiveSessionId]);
+  }, [pushToast, setActiveSessionId, setPendingRestoreSessionId]);
   const deleteSession = useCallback(async (id: string) => {
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
@@ -690,6 +676,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     setPendingApproval((prev) => (prev?.sessionId === id ? null : prev));
     setSessions((prev) => prev.filter((s) => s.sessionId !== id));
     if (wasActive) setActiveSessionId('');
+    else if (pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
     if (streamingRunRef.current?.sessionId === id) {
       const cur = streamingRunRef.current;
       const settling = activeRunSettledRef.current;
@@ -709,7 +696,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
       return;
     }
     pushToast('已删除该对话');
-  }, [connectionMode, pushToast, setActiveSessionId]);
+  }, [connectionMode, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
   const branchFromEntry = useCallback(async (sessionId: string, entryId: string) => {
     const branched = await branchProductSession(sessionId, entryId, sessionsRef.current.find((s) => s.sessionId === sessionId));
     if (!branched) { pushToast('无法从此处创建分支'); return; }
@@ -745,6 +732,8 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     return false;
   }, [pushToast]);
 
+  const persistedLocalSessionId = activeSessionId || pendingRestoreSessionId || null;
+
   return useMemo<OsmatProductStore>(() => ({
     activePage: activePageState, setActivePage, sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     drawerOpen: modals.drawer, setDrawerOpen, rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth, rightSidebarTab, setRightSidebarTab,
@@ -755,7 +744,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     hostCapabilities, osmatHome, models, magpieConnected, bootstrapped, refreshBootstrap, agents, selectedAgentId, setSelectedAgentId,
     workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     refreshAgentHub,
-    sessions, sessionsUnavailable, activeSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
+    sessions, sessionsUnavailable, activeSessionId, persistedLocalSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
     sessionHistory: history?.id === activeSessionId ? history.state : undefined,
     setSessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession,
     archiveSession, deleteSession, branchFromEntry, switchSessionBranchLeaf,
@@ -781,7 +770,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl, hostCapabilities, osmatHome, models, magpieConnected, bootstrapped, refreshBootstrap,
     agents, selectedAgentId, setSelectedAgentId, workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit,
     browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
-    sessions, sessionsUnavailable, activeSessionId, activeSession, sessionFilter, history,
+    sessions, sessionsUnavailable, activeSessionId, persistedLocalSessionId, activeSession, sessionFilter, history,
     sessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession, archiveSession,
     deleteSession, branchFromEntry, switchSessionBranchLeaf,
     searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, selectedModelId, setSelectedModelId, strengthProfile,

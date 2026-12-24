@@ -28,10 +28,12 @@ import {
   buildExternalRunnerReusedResult,
   buildHostSupervisedNotRunningResult,
   buildHostSupervisedStartBlockedResult,
+  buildRunnerBindKey,
   buildRunnerPortConflictResult,
   buildRunnerStartFailedResult,
   formatRunnerPortConflictMessage,
   isRunnerSupervisedByHost,
+  KeyedSerialQueue,
   probeLocalRunnerStatus,
   resolveHostSupervisedWaitMs,
   resolveRunnerSupervisor,
@@ -106,7 +108,7 @@ export class AgentHubRunnerSidecarManager {
   private cachedStatus: { at: number; value: DesktopRunnerStatus } | null = null;
   private statusInFlight: Promise<DesktopRunnerStatus> | null = null;
   private startInFlight: Promise<RunnerActionResult> | null = null;
-  private bindInFlight: Promise<RunnerBindOutcome> | null = null;
+  private readonly bindQueue = new KeyedSerialQueue<RunnerBindOutcome>();
   private shuttingDown = false;
   private lifecycleGen = 0;
 
@@ -630,12 +632,8 @@ export class AgentHubRunnerSidecarManager {
     bindingCode: string,
     options: { forceRebind?: boolean; authFingerprint?: string } = {},
   ): Promise<RunnerBindOutcome> {
-    if (this.bindInFlight) return this.bindInFlight;
-    const run = this.doAutoBindToGateway(gatewayUrl, bindingCode, options).finally(() => {
-      if (this.bindInFlight === run) this.bindInFlight = null;
-    });
-    this.bindInFlight = run;
-    return run;
+    const key = buildRunnerBindKey(gatewayUrl, options);
+    return this.bindQueue.enqueue(key, () => this.doAutoBindToGateway(gatewayUrl, bindingCode, options));
   }
 
   private async doAutoBindToGateway(
@@ -645,6 +643,7 @@ export class AgentHubRunnerSidecarManager {
   ): Promise<RunnerBindOutcome> {
     const cleanGateway = gatewayUrl.trim().replace(/\/+$/, '');
     const cleanCode = bindingCode.trim();
+    const cleanFp = options.authFingerprint?.trim() ?? '';
     if (!cleanGateway || !cleanCode) {
       return {
         ok: false,
@@ -655,13 +654,14 @@ export class AgentHubRunnerSidecarManager {
     }
 
     let current = await this.getStatus(true);
-    const confirmed = this.hasConfirmedBindingFor(cleanGateway, options.authFingerprint);
+    const confirmed = this.hasConfirmedBindingFor(cleanGateway, cleanFp || undefined);
     if (!options.forceRebind && confirmed.bound && confirmed.deviceId) {
       return {
         ok: true,
         alreadyBound: true,
         deviceId: confirmed.deviceId,
         boundGateway: confirmed.boundGateway,
+        ...(cleanFp ? { authFingerprint: cleanFp } : {}),
         status: current,
         message: '本机 osmat-runner 已绑定至同一平台网关',
       };
@@ -755,22 +755,24 @@ export class AgentHubRunnerSidecarManager {
       } catch {
         parsed = {};
       }
-      this.cachedStatus = null;
-      const nextStatus = await this.getStatus(true);
       if (!resp.ok) {
+        this.cachedStatus = null;
         return {
           ok: false,
-          status: nextStatus,
+          status: await this.getStatus(true),
           error: typeof parsed.error === 'string' ? parsed.error : `HTTP_${resp.status}`,
           message: typeof parsed.message === 'string' ? parsed.message : `Runner 自动绑定失败 (HTTP ${resp.status})`,
         };
       }
+      this.syncGatewayHint(cleanGateway, cleanFp || undefined);
+      const nextStatus = await this.getStatus(true);
       const binding = (parsed.binding && typeof parsed.binding === 'object' ? parsed.binding : parsed) as Record<string, unknown>;
       return {
         ok: true,
         alreadyBound: false,
         deviceId: typeof binding.device_id === 'string' ? binding.device_id : nextStatus.deviceId,
         boundGateway: cleanGateway,
+        ...(cleanFp ? { authFingerprint: cleanFp } : {}),
         status: nextStatus,
         message: '已自动复用平台账号完成本机 osmat-runner 绑定',
       };

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { estimateTextTokens, type PersistentChatSession, type SessionTreeEntry, type SkillDocument } from '@osmat/protocol';
 import { appendLiveEntry, getSessionActiveBranchEntries, mergeStreamingSessionHistory } from '../src/state/productSessionTree';
-import { createBranchSwitcher } from '../src/state/useProductStoreAux';
+import { createBranchSwitcher, resolveBootstrapLocalSession } from '../src/state/useProductStoreAux';
 import {
   fetchCheckpointDiffs, fetchProductBootstrap, fetchProductSession, loadSkillForEdit, patchProductSkill,
 } from '../src/state/productApiClient';
@@ -123,4 +123,213 @@ it('keeps context estimates and fetches only the requested session’s diffs aft
   expect(await fetchCheckpointDiffs('a b', signal)).toBeNull();
   expect(await fetchCheckpointDiffs('a b', signal)).toEqual(new Map([['1', '+ok']]));
   expect(fetch.mock.calls[1]![0]).toMatch(/checkpoints\?sessionId=a%20b$/);
+});
+
+function chatSession(sessionId: string, overrides: Partial<PersistentChatSession> = {}): PersistentChatSession {
+  return {
+    sessionId,
+    title: `Chat ${sessionId}`,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T00:00:00Z',
+    pinned: false,
+    archived: false,
+    workspaceLabel: '',
+    modelId: 'gpt-5',
+    agentId: 'osmat',
+    strengthProfile: 'auto',
+    harnessMode: 'auto',
+    executionPlane: 'server-hub',
+    entries: [],
+    todos: [],
+    ...overrides,
+  };
+}
+
+it('resolves bootstrap local session with ?session= priority, archived/deleted guards, and deferred retries', () => {
+  const s1 = chatSession('sess-1');
+  const s2 = chatSession('sess-2');
+  const archived = chatSession('sess-archived', { archived: true });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [s1, s2],
+    querySessionId: 'sess-1',
+    pendingSessionId: 'sess-2',
+    connectionMode: 'server-hub',
+  })).toEqual({ session: s1, source: 'query', keepPending: false });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [s1, s2],
+    pendingSessionId: 'sess-2',
+    connectionMode: 'server-hub',
+  })).toEqual({ session: s2, source: 'persisted', keepPending: false });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [s1, archived],
+    pendingSessionId: 'sess-archived',
+    connectionMode: 'server-hub',
+  })).toEqual({ session: null, source: null, keepPending: false });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [s1, s2],
+    pendingSessionId: 'sess-2',
+    deletedSessionIds: new Set(['sess-2']),
+    connectionMode: 'server-hub',
+  })).toEqual({ session: null, source: null, keepPending: false });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [],
+    pendingSessionId: 'sess-2',
+    connectionMode: 'android-standalone',
+    sessionsUnavailable: true,
+  })).toEqual({ session: null, source: null, keepPending: true });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [],
+    pendingSessionId: 'sess-2',
+    connectionMode: 'browser-local',
+  })).toEqual({ session: null, source: null, keepPending: true });
+
+  expect(resolveBootstrapLocalSession({
+    sessions: [s1],
+    pendingSessionId: 'sess-missing',
+    connectionMode: 'server-hub',
+  })).toEqual({ session: null, source: null, keepPending: false });
+});
+
+it('restores pending local session across browser-local retry, loads history, and clears on New Chat and gateway switch', async () => {
+  vi.resetModules();
+  const storageMap = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { storageMap.set(k, v); },
+    removeItem: (k: string) => { storageMap.delete(k); },
+    clear: () => { storageMap.clear(); },
+  };
+  vi.stubGlobal('localStorage', mockStorage);
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost:4390', href: 'http://localhost:4390/', search: '', pathname: '/' },
+    localStorage: mockStorage,
+    sessionStorage: mockStorage,
+    matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: () => 0,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+
+  const targetSession = chatSession('sess-idle-1');
+  const hydratedSession = chatSession('sess-idle-1', { entries: [entry('m1', null, 'user')] });
+  let phase: 'offline' | 'hub-ready' | 'gateway-b' = 'offline';
+  const fetchedHistoryIds: string[] = [];
+
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes('/v1/product/bootstrap')) {
+      if (phase === 'offline') return Response.json({ ok: false }, { status: 503 });
+      const sessions = phase === 'hub-ready' ? [targetSession] : [chatSession('sess-other-gw')];
+      return Response.json({ ok: true, sessions, memory: {}, skills: [], settings: {}, models: [], agents: [], workspaces: [] });
+    }
+    if (url.includes('/v1/sessions/sess-idle-1')) {
+      fetchedHistoryIds.push('sess-idle-1');
+      return Response.json({ ok: true, session: hydratedSession });
+    }
+    if (url.includes('/v1/runs/active')) return Response.json({ ok: true, runs: [] });
+    return Response.json({ ok: true });
+  }));
+
+  const stateSlots: unknown[] = [];
+  const refSlots: Array<{ current: unknown }> = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  vi.doMock('react', async () => {
+    const actual = await vi.importActual<typeof import('react')>('react');
+    return {
+      ...actual,
+      useState: <T,>(initial: T | (() => T)) => {
+        const i = stateIdx++;
+        if (!(i in stateSlots)) stateSlots[i] = typeof initial === 'function' ? (initial as () => T)() : initial;
+        const setter = (next: T | ((prev: T) => T)) => {
+          stateSlots[i] = typeof next === 'function' ? (next as (prev: T) => T)(stateSlots[i] as T) : next;
+        };
+        return [stateSlots[i] as T, setter] as const;
+      },
+      useRef: <T,>(initial: T) => {
+        const i = refIdx++;
+        if (!(i in refSlots)) refSlots[i] = { current: initial };
+        return refSlots[i] as { current: T };
+      },
+      useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+      useMemo: <T,>(fn: () => T) => fn(),
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+    };
+  });
+
+  try {
+    const { useProductStore } = await import('../src/state/useProductStore');
+    const renderStore = (): OsmatProductStore => {
+      stateIdx = 0;
+      refIdx = 0;
+      return useProductStore({ initialLocalSessionId: 'sess-idle-1' });
+    };
+
+    // Cold-start mount preserves pending local session ID before bootstrap resolves
+    let store = renderStore();
+    expect(store.activeSessionId).toBe('');
+    expect(store.persistedLocalSessionId).toBe('sess-idle-1');
+
+    // Initial browser-local fallback (while hub wakes) keeps pending restore ID
+    await store.refreshBootstrap();
+    store = renderStore();
+    expect(store.connectionMode).toBe('browser-local');
+    expect(store.activeSessionId).toBe('');
+    expect(store.persistedLocalSessionId).toBe('sess-idle-1');
+
+    // Subsequent live hub bootstrap restores the idle local session and loads history
+    phase = 'hub-ready';
+    await store.refreshBootstrap();
+    await Promise.resolve();
+    store = renderStore();
+    expect(store.activeSessionId).toBe('sess-idle-1');
+    expect(store.persistedLocalSessionId).toBe('sess-idle-1');
+    expect(fetchedHistoryIds).toEqual(['sess-idle-1']);
+
+    // Explicit New Chat clears persistedLocalSessionId to null
+    store.openWelcome();
+    store = renderStore();
+    expect(store.activeSessionId).toBe('');
+    expect(store.persistedLocalSessionId).toBeNull();
+
+    // Archiving the active session clears persistedLocalSessionId to null
+    store.selectSession('sess-idle-1');
+    store = renderStore();
+    expect(store.persistedLocalSessionId).toBe('sess-idle-1');
+    await store.archiveSession('sess-idle-1', true);
+    store = renderStore();
+    expect(store.activeSessionId).toBe('');
+    expect(store.persistedLocalSessionId).toBeNull();
+
+    // Deleting the active session clears persistedLocalSessionId to null
+    store.selectSession('sess-idle-1');
+    store = renderStore();
+    expect(store.persistedLocalSessionId).toBe('sess-idle-1');
+    await store.deleteSession('sess-idle-1');
+    store = renderStore();
+    expect(store.activeSessionId).toBe('');
+    expect(store.persistedLocalSessionId).toBeNull();
+
+    // Switching gateway clears active and persisted local session ID
+    store.selectSession('sess-idle-1');
+    store = renderStore();
+    expect(store.persistedLocalSessionId).toBe('sess-idle-1');
+    phase = 'gateway-b';
+    await store.saveGatewayBaseUrl('https://gateway-b.example.com');
+    store = renderStore();
+    expect(store.activeSessionId).toBe('');
+    expect(store.persistedLocalSessionId).toBeNull();
+  } finally {
+    vi.doUnmock('react');
+    vi.resetModules();
+  }
 });

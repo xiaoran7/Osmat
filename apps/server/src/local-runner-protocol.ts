@@ -205,9 +205,9 @@ export function translateLocalEventsResponse(
   if (unwrapped?.status === 'snapshot_required') {
     const snap = asObj(unwrapped.snapshot);
     const cursor =
-      typeof snap?.cursor === 'number' && Number.isFinite(snap.cursor)
+      typeof snap?.cursor === 'number' && Number.isInteger(snap.cursor) && snap.cursor >= 0
         ? snap.cursor
-        : typeof unwrapped.cursor === 'number' && Number.isFinite(unwrapped.cursor)
+        : typeof unwrapped.cursor === 'number' && Number.isInteger(unwrapped.cursor) && unwrapped.cursor >= 0
           ? unwrapped.cursor
           : afterCursor;
     return {
@@ -217,6 +217,7 @@ export function translateLocalEventsResponse(
         ok: true,
         local_direct: true,
         truncated: true,
+        snapshot_required: true,
         events: [],
         cursor,
         server_cursor: cursor,

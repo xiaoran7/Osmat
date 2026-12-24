@@ -34,9 +34,23 @@ interface VoiceHost extends Window {
   };
 }
 
-export function dictationLanguage(locale: OsmatLocale, preferences: readonly string[]) {
-  const match = preferences.find(tag => tag.toLowerCase().startsWith(`${locale}-`));
-  const language = new Intl.Locale(match ?? locale);
+function parseLocaleTag(tag: string): Intl.Locale | null {
+  try {
+    return new Intl.Locale(tag);
+  } catch {
+    return null;
+  }
+}
+
+export function dictationLanguage(locale: OsmatLocale, preferences?: readonly string[] | null) {
+  const prefix = `${locale}-`;
+  let language: Intl.Locale | null = null;
+  for (const tag of preferences ?? []) {
+    if (typeof tag !== 'string' || !tag.toLowerCase().startsWith(prefix)) continue;
+    language = parseLocaleTag(tag);
+    if (language) break;
+  }
+  language ??= new Intl.Locale(locale);
   if (language.region) return language.baseName;
   return new Intl.Locale(language, { region: language.maximize().region }).baseName;
 }
@@ -82,7 +96,7 @@ function browserDictation(host: VoiceHost, language: string, notify: Notify): Di
   recognition.onerror = ({ error }) => {
     if (finished) return;
     finish();
-    if (preview && (error === 'audio-capture' || error === 'aborted' || (stopping && error === 'no-speech'))) {
+    if (preview.trim() && (error === 'audio-capture' || error === 'aborted' || error === 'no-speech')) {
       notify({ phase: 'final', text: preview });
       return;
     }
@@ -91,7 +105,7 @@ function browserDictation(host: VoiceHost, language: string, notify: Notify): Di
   recognition.onend = () => {
     if (finished) return;
     finish();
-    notify(stopping && preview ? { phase: 'final', text: preview } : { phase: 'error', text: 'no-speech' });
+    notify(preview.trim() ? { phase: 'final', text: preview } : { phase: 'error', text: 'no-speech' });
   };
   recognition.start();
   return {

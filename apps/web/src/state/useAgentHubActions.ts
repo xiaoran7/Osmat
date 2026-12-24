@@ -26,6 +26,7 @@ import {
   canApplyTurnStart,
   canInterruptAfterStart,
   clearMatchingSessionDraft,
+  createUnknownOutcomeRetryFences,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
   hasPendingAsyncStart,
@@ -60,6 +61,10 @@ import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission }
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
 import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
+import {
+  clearAllQuestionDrafts, deleteQuestionDraft, getOrCreateQuestionCmdId, settleQuestionDispatch,
+  type QuestionAnswerOutcome,
+} from './questionDraftStore';
 
 export { canApplyTurnStart };
 
@@ -77,6 +82,7 @@ export interface LaunchWorkspaceOptions {
   agentType?: string;
   initialPrompt?: string;
   onOpen?: (runnerId: string, hubSessionId: string) => void;
+  onPromptDispatched?: () => void;
   attachments?: SendRemotePromptOptions['attachments'];
   model?: string;
   effort?: string;
@@ -102,6 +108,7 @@ export interface UseAgentHubActionsParams {
   sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
   navigationEpochRef: MutableRefObject<number>;
   connectionEpochRef?: MutableRefObject<number>;
+  activeTargetRef?: MutableRefObject<ActiveRemoteTarget | null>;
   activeSession: RemoteSessionInfo | null;
   activeRunner: RemoteRunnerInfo | null;
   canonicalItems: readonly RemoteTranscriptItem[];
@@ -123,27 +130,10 @@ export interface UseAgentHubActionsParams {
 
 export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const {
-    runners,
-    sessionsRef,
-    navigationEpochRef,
-    connectionEpochRef,
-    activeSession,
-    activeRunner,
-    canonicalItems,
-    optimisticPrompts,
-    setOptimisticPrompts,
-    setSessions,
-    setActiveTarget,
-    setControlPhase,
-    setGlobalApprovals,
-    setGlobalQuestions,
-    refreshSnapshot,
-    refreshActiveHistory,
-    idempotencyRef,
-    timersRef,
-    onToastRef,
-    migrateAttachments,
-    draftScope,
+    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner,
+    canonicalItems, optimisticPrompts, setOptimisticPrompts, setSessions, setActiveTarget, setControlPhase,
+    setGlobalApprovals, setGlobalQuestions, refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef,
+    onToastRef, migrateAttachments, draftScope,
   } = params;
 
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
@@ -154,6 +144,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const candidateCmdIdsRef = useRef<Map<string, PendingCandidateConnect>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
+  const fallbackActiveTargetRef = useRef<ActiveRemoteTarget | null>(null);
+  fallbackActiveTargetRef.current = activeSession ? { runnerId: activeSession.runnerId, hubSessionId: activeSession.hubSessionId } : null;
+  const currentTargetRef = activeTargetRef ?? fallbackActiveTargetRef;
   const activeCommands = commands.filter(item =>
     item.runnerId === activeSession?.runnerId && item.hubSessionId === activeSession.hubSessionId);
   const start = activeCommands.find(item => item.startId);
@@ -163,6 +156,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
     approvalCmdIdsRef.current.clear();
+    clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
       candidateCmdIdsRef.current.clear();
@@ -272,6 +266,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (firstPrompt) {
           const separate = !supportsAtomicInitialPrompt && created.ok;
           const promptCommand = separate ? initialPromptCommand : command;
+          if (separate || (supportsAtomicInitialPrompt && succeeded)) opts?.onPromptDispatched?.();
           const result = separate
             ? await dispatch(runner.id, newHubId, hostGeneration, promptCommand, firstId) : created;
           if (connEpoch !== activeConnectionEpochRef.current) return null;
@@ -597,15 +592,18 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!found || found.status !== 'failed' || found.hubSessionId !== activeSession?.hubSessionId ||
           found.runnerId !== activeSession.runnerId) return false;
       if (isUnknownOutcomeError(found.errorCode) && found.clientCmdId) {
-        const epoch = navigationEpochRef.current;
+        const { isConnectionCurrent, canRefreshActiveHistory } = createUnknownOutcomeRetryFences({
+          connectionEpochRef: activeConnectionEpochRef, navigationEpochRef, activeTargetRef: currentTargetRef, target: found,
+        });
         const startedAt = Date.now();
         const hostGen = resolveLiveRetryHostGeneration(
           found.runnerId, runners, activeRunner, activeSession.hostGeneration, found.retryCommand?.hostGeneration,
         );
         const onAccepted = (turnId?: string) => {
+          if (!isConnectionCurrent()) return;
           clearMatchingSessionDraft(buildSessionDraftScopeKey(found, draftScope), found.rawText ?? found.text);
           if (found.acquireControl) {
-            if (epoch === navigationEpochRef.current) {
+            if (canRefreshActiveHistory()) {
               setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
             }
             setSessions(prev => applyAcceptedTurnStartToSessions(prev, found.runnerId, found.hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
@@ -614,12 +612,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         };
         const outcome = await executeUnknownOutcomeRetry({
           prompt: found, currentHostGeneration: hostGen, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts,
-          refreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
+          refreshActiveHistory, isConnectionCurrent, canRefreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
           onToast: (message) => onToastRef.current(message), onResentAccepted: onAccepted, onReconciled: onAccepted,
         });
         if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
-        if (outcome === 'fallback') {
-          void refreshActiveHistory(true);
+        if (outcome === 'fallback' && isConnectionCurrent()) {
+          if (canRefreshActiveHistory()) void refreshActiveHistory(true);
           onToastRef.current(found.errorMessage ?? '执行结果未知，请先核对对话，避免重复发送。');
         }
         return false;
@@ -653,9 +651,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
-    [activeRunner, activeSession, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession, navigationEpochRef, onToastRef,
-      optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt, setControlPhase,
-      setOptimisticPrompts, setSessions, timersRef],
+    [activeConnectionEpochRef, activeRunner, activeSession, currentTargetRef, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession,
+      navigationEpochRef, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt,
+      setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const resolveApproval = useCallback(
@@ -705,20 +703,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   );
 
   const answerQuestion = useCallback(
-    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => {
+    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string): Promise<QuestionAnswerOutcome> => {
       const owner = 'runnerId' in question && typeof question.runnerId === 'string' ? question.runnerId : '';
       const rid = owner || runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
       const hostGen = runner?.hostGeneration || question.hostGeneration;
+      const guardKey = questionAttemptKey(rid, question);
       if (!rid || !question.hubSessionId || !hostGen || (runnerIdOverride && runnerIdOverride !== rid) ||
           (question.hostGeneration && hostGen !== question.hostGeneration)) {
+        if (rid && question.hostGeneration && hostGen && hostGen !== question.hostGeneration) deleteQuestionDraft(guardKey);
         void refreshSnapshot({ silent: true, forceHello: true });
         onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
-        return false;
+        return 'failed';
       }
-      const guardKey = questionAttemptKey(rid, question);
-      if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
+      if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
+      const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
       setResolvingIds((prev) => new Set(prev).add(guardKey));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -727,25 +727,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           action: 'answer_question',
           question_id: question.questionId,
           answer,
-        });
-        if (epoch !== activeConnectionEpochRef.current) return false;
-        const staleRace = !res.ok && res.errorCode === 'question_not_pending';
-        if (res.ok || staleRace || res.errorCode === 'question_unconfirmed' || res.errorCode === 'command_outcome_unknown') {
+        }, clientCmdId);
+        if (epoch !== activeConnectionEpochRef.current) return 'failed';
+        const settled = settleQuestionDispatch(guardKey, res);
+        succeeded = settled.succeeded;
+        if (settled.scheduleRefresh) {
           timersRef.current.schedule(`question:${rid}`, () => {
             void refreshSnapshot({ silent: true, forceHello: true });
             void refreshActiveHistory(false, { background: true });
           }, 500);
         }
-        if (res.ok || staleRace) {
-          succeeded = true;
-          triggerTactileFeedback(staleRace ? 'light' : 'confirm');
+        triggerTactileFeedback(settled.tactile);
+        if (settled.removeQuestion) {
           setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
-          onToastRef.current(staleRace ? '该提问已在其他端处理或已失效' : '已回复远端提问');
-          return true;
         }
-        triggerTactileFeedback('reject');
-        onToastRef.current(res.errorMessage ?? '工作站尚未确认回复送达');
-        return false;
+        if (settled.toast) onToastRef.current(settled.toast);
+        return settled.outcome;
       } finally {
         if (epoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);

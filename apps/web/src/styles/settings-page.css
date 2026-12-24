@@ -108,6 +108,9 @@
   flex-direction: column;
   gap: 24px;
 }
+.settings-md-detail-inner:focus {
+  outline: none;
+}
 @media (prefers-reduced-motion: no-preference) {
   .settings-md-detail-inner { animation: osmat-stage-fade var(--dur-base) var(--ease-out) both; }
   .settings-md-detail-inner[data-dir="forward"] { animation: settings-slide-in-right var(--dur-base) var(--ease-out) both; }
