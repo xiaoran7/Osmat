@@ -280,7 +280,6 @@ export function attachAcpStdioServer(
         exitFn(exitCode);
       };
       const timer = setTimeout(finishExit, timeoutMs);
-      timer.unref?.();
       void disposePromise.finally(finishExit);
     }
   };

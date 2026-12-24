@@ -1,7 +1,10 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -35,6 +38,13 @@ function isPidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+function buildHoldCommand(holdScript: string, pidFile: string): string {
+  const base = `"${process.execPath}" "${holdScript}" "${pidFile}"`;
+  // On Windows, bg-process-manager and interactive-terminal execute via powershell.exe -Command,
+  // which requires the call operator (&) before a quoted executable path.
+  return process.platform === 'win32' ? `& ${base}` : base;
 }
 
 function writeHoldScript(dir: string, filename = 'hold.mjs'): string {
@@ -115,7 +125,7 @@ async function startActiveAcpWorkload(mode: 'direct' | 'stdio'): Promise<ActiveA
   // 1) Start a real background task in sharedBgProcessManager
   const bgRes = sharedBgProcessManager.startTask({
     workspaceRoot: projDir,
-    command: `"${process.execPath}" "${holdScript}" "${bgPidFile}"`,
+    command: buildHoldCommand(holdScript, bgPidFile),
     label: 'acp-shutdown-bg',
   });
   expect(bgRes.ok).toBe(true);
@@ -155,7 +165,7 @@ async function startActiveAcpWorkload(mode: 'direct' | 'stdio'): Promise<ActiveA
               id: 'tc-shell-hold',
               name: 'exec_shell',
               input: {
-                command: `"${process.execPath}" "${holdScript}" "${shellPidFile}"`,
+                command: buildHoldCommand(holdScript, shellPidFile),
               },
             },
           ],
@@ -410,4 +420,84 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       rl.close();
     }
   });
+
+  // On Windows, process.kill(pid, 'SIGTERM') calls TerminateProcess and cannot be caught in JS.
+  it.skipIf(process.platform === 'win32').each([
+    { signal: 'SIGTERM' as const, expectedCode: 143 },
+    { signal: 'SIGINT' as const, expectedCode: 130 },
+  ])(
+    'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
+    async ({ signal, expectedCode }) => {
+      const root = makeTempDir('osmat-acp-real-signal-');
+      const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+      for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
+        const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
+          compilerOptions: {
+            module: ts.ModuleKind.ESNext,
+            target: ts.ScriptTarget.ES2023,
+          },
+        });
+        writeFileSync(join(root, file.replace(/\.ts$/, '.js')), compiled.outputText, 'utf8');
+      }
+
+      const runnerScript = join(root, 'runner.mjs');
+      writeFileSync(
+        runnerScript,
+        [
+          "import { attachAcpStdioServer } from './acp-session-helpers.js';",
+          'attachAcpStdioServer(',
+          '  {',
+          '    handleRpcLine: async () => [],',
+          '    abortAllActiveRuns: () => 0,',
+          '    dispose: () => new Promise(() => {}),',
+          '  },',
+          '  process.stdin,',
+          '  process.stdout,',
+          '  { registerSignals: true, shutdownTimeoutMs: 250 },',
+          ');',
+          "process.stdout.write('READY\\n');",
+        ].join('\n'),
+        'utf8',
+      );
+
+      const child = spawn(process.execPath, [runnerScript], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      if (child.pid) spawnedPids.add(child.pid);
+
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let out = '';
+        let errOut = '';
+        const readyTimer = setTimeout(() => {
+          rejectReady(new Error(`Child did not become ready. stdout=${out} stderr=${errOut}`));
+        }, 5_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          if (out.includes('READY')) {
+            clearTimeout(readyTimer);
+            resolveReady();
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          errOut += chunk.toString('utf8');
+        });
+        child.once('exit', (code, sig) => {
+          clearTimeout(readyTimer);
+          rejectReady(new Error(`Child exited before READY (code=${code}, signal=${sig}) stderr=${errOut}`));
+        });
+      });
+
+      const startedAt = Date.now();
+      const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+        child.once('exit', (code, sig) => resolveExit({ code, signal: sig }));
+        child.kill(signal);
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(exitResult).toEqual({ code: expectedCode, signal: null });
+      expect(elapsedMs).toBeGreaterThanOrEqual(180);
+      expect(elapsedMs).toBeLessThan(2_000);
+    },
+  );
 });
