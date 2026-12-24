@@ -675,7 +675,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         }
         if (signal?.aborted) break;
         const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
-        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok);
+        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
         emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
       } else if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
         const originalExtraName = extraToolAliases.get(call.name);

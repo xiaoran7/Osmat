@@ -22,7 +22,7 @@ import {
 } from './agent-loop-helpers.js';
 import { buildHarnessToolSchemas, dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';
-import { buildPiSystemDelta, projectSessionBranch, sessionBranch } from './pi-sovereign.js';
+import { buildPiSystemDelta, sessionBranch } from './pi-sovereign.js';
 import { buildToolSearchSchema } from './production-tool-schemas.js';
 import { rankDeferredTools } from './tool-search.js';
 
@@ -267,7 +267,7 @@ export function evaluatePostTurnCompletionGuards(params: {
 
   if (decision.enabledGuards.includes('claim-receipt-verifier')) {
     const leafId = resolveEffectiveLeafId(entries, activeLeafId);
-    const branchEntries = leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
+    const branchEntries = leafId === null ? [] : sessionBranch(entries, leafId);
     const receipt = verifyClaimReceipt(turnText, branchEntries);
     assistantEntry.receiptCheck = receipt;
     if (!state.receiptNudgeSent && receipt.claimDetected && !receipt.passed && turn < maxTurns) {
