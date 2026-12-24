@@ -22,6 +22,7 @@ import {
   IconFileText,
   IconPlus,
 } from './Icons';
+import { SkillInstallPanel } from './SkillInstallPanel';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
 type HubTabId = 'skills' | 'tools';
@@ -610,6 +611,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                       );
                     })}
                   </div>
+
+                  {store.connectionMode === 'server-hub' ? (
+                    <SkillInstallPanel onInstalled={() => { void store.refreshBootstrap().then(() => store.refreshCompiledPrompt(true)); }} />
+                  ) : null}
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                     <button

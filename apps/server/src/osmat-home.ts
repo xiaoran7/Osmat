@@ -443,7 +443,7 @@ export const SKILL_ORIGIN_FILE = '.osmat-origin.json';
 
 const VALID_SKILL_CATS = new Set<SkillCategory>(['mobile', 'code', 'desktop', 'devops', 'custom']);
 
-export function sanitizeSkillSlug(raw: string): string {
+function sanitizeSkillSlug(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'custom-skill';
 }
 
@@ -672,7 +672,7 @@ export function loadDiskSkillsFromOsmatHome(
       const parsed = parseSkillMarkdownFile(readFileSync(cand.filePath, 'utf8'), cand.fallbackId, st.mtime.toISOString(), source);
       if (parsed && !seen.has(parsed.id)) {
         seen.add(parsed.id);
-        out.push(cand.isNested ? { ...parsed, directory: dirname(cand.filePath) } : parsed);
+        out.push(cand.isNested ? { ...parsed, directory: resolve(dirname(cand.filePath)) } : parsed);
       }
     } catch { /* ignore unreadable skill file */ }
   }
@@ -696,7 +696,7 @@ export async function loadDiskSkillsFromOsmatHomeAsync(
       const parsed = parseSkillMarkdownFile(raw, cand.fallbackId, st.mtime.toISOString(), source);
       if (parsed && !seen.has(parsed.id)) {
         seen.add(parsed.id);
-        out.push(cand.isNested ? { ...parsed, directory: dirname(cand.filePath) } : parsed);
+        out.push(cand.isNested ? { ...parsed, directory: resolve(dirname(cand.filePath)) } : parsed);
       }
     } catch { /* ignore unreadable skill file */ }
   }

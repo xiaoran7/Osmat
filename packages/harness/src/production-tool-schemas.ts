@@ -293,7 +293,7 @@ export function buildExtendedDeviceAndStateSchemas(): WireToolSchema[] {
     },
     {
       name: 'skill_view',
-      description: 'Load the full Markdown playbook for an available skill by skillId.',
+      description: 'Load the full Markdown playbook for an available skill by skillId. Files the playbook mentions are under the returned `directory`; read or run them with a shell command, since file tools only reach the workspace.',
       inputSchema: {
         type: 'object',
         properties: { skillId: { type: 'string', description: 'Skill identifier from <available_skills>.' } },
