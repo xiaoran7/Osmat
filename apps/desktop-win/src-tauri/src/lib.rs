@@ -151,29 +151,42 @@ fn write_recovery_crash_log(reason: &str) {
 }
 
 fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
-    let Some(win) = app.get_webview_window("main") else {
+    if app.get_webview_window("main").is_none() {
+        UNCLOAKED_READY.store(false, Ordering::SeqCst);
         return false;
-    };
-    let _ = win.unminimize();
-    let should_maximize = window_state::take_pending_restore_maximized();
-    if should_maximize && activate_focus {
-        let _ = win.maximize();
-    } else {
-        let _ = win.show();
     }
+    let expected_gen = WINDOW_GEN.load(Ordering::SeqCst);
+    let plan = window_state::plan_window_reveal(
+        window_state::take_pending_restore_maximized(),
+        activate_focus,
+    );
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(live_win) = handle.get_webview_window("main") {
+    app.run_on_main_thread(move || {
+        if WINDOW_GEN.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        let Some(live_win) = handle.get_webview_window("main") else {
+            UNCLOAKED_READY.store(false, Ordering::SeqCst);
+            return;
+        };
+        let _ = live_win.unminimize();
+        if plan.maximize {
+            let _ = live_win.maximize();
+        }
+        if plan.show {
+            let _ = live_win.show();
+        }
+        if plan.uncloak {
             if let Ok(hwnd) = live_win.hwnd() {
-                force_reveal_and_focus_hwnd_raw(hwnd.0 as usize, activate_focus);
+                force_reveal_and_focus_hwnd_raw(hwnd.0 as usize, plan.focus);
             }
         }
-    });
-    if activate_focus {
-        let _ = win.set_focus();
-    }
-    UNCLOAKED_READY.store(true, Ordering::SeqCst);
-    true
+        if plan.focus {
+            let _ = live_win.set_focus();
+        }
+        UNCLOAKED_READY.store(true, Ordering::SeqCst);
+    })
+    .is_ok()
 }
 
 pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Result<bool, String> {
@@ -287,14 +300,15 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     WINDOW_GEN.fetch_add(1, Ordering::SeqCst);
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
     reset_pending_activate_focus(false);
-    window_state::set_pending_restore_maximized(false);
     reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
+        window_state::set_pending_restore_maximized(false);
         let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         win.destroy().is_ok()
     } else {
+        window_state::set_pending_restore_maximized(false);
         true
     }
 }

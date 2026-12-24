@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Windows 宿主窗口恢复与主线程显窗加固：`window_state.rs` 新增 `APPLYING_SAVED_PLACEMENT` 与 `should_skip_window_event_update` 守卫，防止初始 `set_position`/`set_size` 及待恢复期间的未最大化事件覆盖已持久化的 `maximized: true`（并在未显窗前释放时保留最大化状态）；`uncloak_and_reveal_main` 改为在单一 `run_on_main_thread` 闭包内按序执行 `unminimize -> maximize -> show -> uncloak -> focus`，非聚焦显窗同样保留最大化恢复。
+
 - 本机 Agent 运行注册表与 SSE 重放加固：为 `ProductRunRegistry` 的 `pushRunEvent`、`setPendingApproval` 与 `drainSteer` 及 `ProductStore`/`createDetachedRunEventSink`/`routes-product-runtime.ts` 补齐 `expectedCtrl` 控制器身份围栏，阻止被替代旧运行在清理期污染同名 `runId` 新运行；移除重放缓冲区内对 `tool_output_delta` 的原地 `seq` 改写并改为增量优先淘汰（保留 `run_start`/`tool_start`/`approval_needed` 等生命周期帧），修复断线按 `after`/`Last-Event-ID` 续传时的壳输出重复问题。
 
 - 修复 SQLite 会话检索在 FTS5 分页越界返回空页时回退全表 `LIKE` 扫描并混用结果集的问题；同时将 `initProductSqliteSchema` 升级至 `user_version = 8`，在事务内为已有 `v1..v7` 数据库（含曾用旧版升至 v7 后已有新索引但漏建旧会话记录的库）提供一次性 `session_fts` 与 `session_title_fts_map` 清理回填修复路径。
