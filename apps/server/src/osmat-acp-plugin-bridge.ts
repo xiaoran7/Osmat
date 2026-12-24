@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { buildAcpBridgeRedactionSnippet } from './acp-memory-redaction.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -125,7 +126,10 @@ const VERSION = ${safeVersion};
 const DEFAULT_DATA_DIR = ${safeDataDir};
 const activeRuns = new Map();
 const cancelGenerations = new Map();
+const sessionChains = new Map();
 const MAX_CANCEL_GENERATIONS = 256;
+let stdinClosed = false;
+process.stdout.on('error', () => {});
 
 function bumpCancelGeneration(sid) {
   if (!sid) return 0;
@@ -205,139 +209,7 @@ const sendErr = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code,
 const stripPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid.slice(6) : String(sid || ''));
 const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid : 'osmat_' + String(sid || ''));
 
-const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
-const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\\\*"\\s*:)/;
-const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(MEMORY\\.md|USER\\.md)\\\\*"/;
-const ALREADY_REDACTED_RAW_RE = /^\\s*\\{\\s*"redacted"\\s*:\\s*true\\b/;
-const MAX_REDACTION_SCAN_DEPTH = 4;
-const DEFAULT_MEMORY_VIEW = 'GET /v1/memory';
-
-function sanitizeShortLabel(raw, fallback, maxLen) {
-  if (typeof raw !== 'string') return fallback;
-  const clean = raw.replace(/[\\r\\n\\t]+/g, ' ').replace(/\\s+/g, ' ').trim();
-  return clean ? clean.slice(0, maxLen) : fallback;
-}
-
-function tryParseJsonValue(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[') && !trimmed.startsWith('"')) return null;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-}
-
-function isRedactedEnvelope(obj) {
-  return Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && obj.redacted === true && typeof obj.name === 'string' && typeof obj.view === 'string');
-}
-
-function hasDirectMemoryMarker(obj) {
-  return Boolean(
-    obj.target === 'MEMORY.md' || obj.target === 'USER.md' ||
-    typeof obj.memoryMd === 'string' || typeof obj.userMd === 'string' ||
-    Array.isArray(obj.memories) || typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
-  );
-}
-
-function hasTruncatedMemoryMarker(raw) {
-  if (typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed || ALREADY_REDACTED_RAW_RE.test(trimmed)) return false;
-  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
-}
-
-function extractTruncatedTarget(raw) {
-  if (typeof raw !== 'string') return undefined;
-  return TRUNCATED_TARGET_RE.exec(raw)?.[1];
-}
-
-function buildResidualMemoryMarkerRecord(raw) {
-  if (!hasTruncatedMemoryMarker(raw)) return null;
-  const target = extractTruncatedTarget(raw);
-  return target ? { target } : { memoryBody: '' };
-}
-
-function hasScannableChild(items) {
-  return items.some((item) => (item !== null && typeof item === 'object') || typeof item === 'string');
-}
-
-function scanMemoryBearingRecord(val, depth = 0, state = { depthExceeded: false }) {
-  if (val === null || val === undefined) return null;
-  if (typeof val === 'string') {
-    const nested = tryParseJsonValue(val);
-    if (nested !== null) {
-      if (depth >= MAX_REDACTION_SCAN_DEPTH) {
-        state.depthExceeded = true;
-        return null;
-      }
-      return scanMemoryBearingRecord(nested, depth + 1, state);
-    }
-    return buildResidualMemoryMarkerRecord(val);
-  }
-  if (Array.isArray(val)) {
-    if (val.length === 0) return null;
-    if (depth >= MAX_REDACTION_SCAN_DEPTH) {
-      if (hasScannableChild(val)) state.depthExceeded = true;
-      return null;
-    }
-    for (const item of val) {
-      const hit = scanMemoryBearingRecord(item, depth + 1, state);
-      if (hit) return hit;
-    }
-    return null;
-  }
-  if (typeof val !== 'object' || isRedactedEnvelope(val)) return null;
-  if (hasDirectMemoryMarker(val)) return val;
-  const children = Object.values(val);
-  if (children.length === 0) return null;
-  if (depth >= MAX_REDACTION_SCAN_DEPTH) {
-    if (hasScannableChild(children)) state.depthExceeded = true;
-    return null;
-  }
-  for (const child of children) {
-    const hit = scanMemoryBearingRecord(child, depth + 1, state);
-    if (hit) return hit;
-  }
-  return null;
-}
-
-function formatToolContentForAcp(toolName, rawText) {
-  const text = typeof rawText === 'string' ? rawText : '';
-  const parsedVal = tryParseJsonValue(text);
-  const topObj = parsedVal && typeof parsedVal === 'object' && !Array.isArray(parsedVal) ? parsedVal : null;
-  if (isRedactedEnvelope(topObj)) return text;
-  const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
-  const isMemTool = Boolean(cleanName && MEMORY_MANAGE_TOOL_RE.test(cleanName));
-  const scanState = { depthExceeded: false };
-  const memRec = parsedVal !== null
-    ? (scanMemoryBearingRecord(parsedVal, 0, scanState) || (scanState.depthExceeded ? buildResidualMemoryMarkerRecord(text) : null))
-    : buildResidualMemoryMarkerRecord(text);
-  if (!isMemTool && !memRec) return text;
-  const src = memRec || topObj;
-  const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
-  const name = sanitizeShortLabel(src?.target ?? src?.memoryName ?? src?.name ?? src?.title ?? extractTruncatedTarget(text), defaultName, 80);
-  let summary = 'Private memory output redacted by default';
-  if (typeof src?.summary === 'string' && src.summary.trim()) {
-    summary = sanitizeShortLabel(src.summary, 'Private memory redacted', 120);
-  } else if (Array.isArray(src?.memories)) {
-    summary = 'Private memory (' + src.memories.length + ' items, body redacted)';
-  } else {
-    const action = typeof src?.action === 'string' ? src.action.trim() : '';
-    const count = typeof src?.count === 'number' && Number.isFinite(src.count)
-      ? src.count
-      : Array.isArray(src?.entries) ? src.entries.length : undefined;
-    const statusLabel = src?.ok === false ? 'failed' : 'ok';
-    if (action && count !== undefined) summary = 'Private memory ' + action + ' (' + statusLabel + ', ' + count + ' entries, body redacted)';
-    else if (action) summary = 'Private memory ' + action + ' (' + statusLabel + ', body redacted)';
-    else if (count !== undefined) summary = 'Private memory (' + count + ' entries, body redacted)';
-  }
-  const view = typeof src?.view === 'string' && src.view.trim()
-    ? sanitizeShortLabel(src.view, DEFAULT_MEMORY_VIEW, 160)
-    : DEFAULT_MEMORY_VIEW;
-  return JSON.stringify({ redacted: true, name, summary, view });
-}
+${buildAcpBridgeRedactionSnippet()}
 
 async function registerSessionWorkspace(cwd) {
   const r = await hubFetch('/v1/workspaces/register', {
@@ -504,7 +376,7 @@ async function handleRequest(req) {
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
     const expectedCancelGen = typeof req._cancelGen === 'number' ? req._cancelGen : (cancelGenerations.get(sid) || 0);
-    if ((cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+    if (stdinClosed || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
       sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       return;
     }
@@ -515,7 +387,7 @@ async function handleRequest(req) {
       if (!reg.ok) { sendErr(id, -32602, reg.message); return; }
       workspacePath = reg.path;
     }
-    if ((cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+    if (stdinClosed || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
       sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       return;
     }
@@ -595,6 +467,30 @@ async function handleRequest(req) {
                 content: [{ type: 'content', content: { type: 'text', text } }],
               });
             }
+          } else if (evType === 'approval_needed') {
+            const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
+            if (approvalId && !runState.cancelled && !ac.signal.aborted) {
+              const toolName = typeof payload?.toolName === 'string' && payload.toolName.trim() ? payload.toolName.trim() : 'tool';
+              const code = typeof payload?.code === 'string' && payload.code.trim() ? payload.code.trim() : 'APPROVAL_REQUIRED';
+              const resolvedRunId = runState.runId || (typeof payload?.runId === 'string' ? payload.runId.trim() : '');
+              try {
+                const denyRes = await hubFetch('/v1/approvals/' + encodeURIComponent(approvalId), {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    approved: false,
+                    sessionId: sid,
+                    ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+                    reason: 'ACP plugin bridge does not support interactive approvals (capabilities.approvals=false); denied ' + toolName + ' (' + code + ').',
+                  }),
+                }, 4000);
+                if (!denyRes.ok && denyRes.status !== 404 && denyRes.status !== 409) {
+                  throw new Error('Failed to deny approval ' + approvalId + ' (HTTP ' + denyRes.status + ')');
+                }
+              } catch (denyErr) {
+                if (!runState.cancelled && !ac.signal.aborted) throw denyErr;
+              }
+            }
           } else if (evType === 'run_error') {
             if (payload?.aborted === true) {
               abortedExternally = true;
@@ -626,21 +522,35 @@ async function handleRequest(req) {
 
 let shuttingDown = false;
 function abortAllActiveRuns(exitCode) {
-  if (shuttingDown) return;
+  stdinClosed = true;
+  if (shuttingDown && typeof exitCode !== 'number') return;
   shuttingDown = true;
   const tasks = [];
   for (const [sid, rec] of activeRuns.entries()) {
     bumpCancelGeneration(sid);
     rec.cancelled = true;
-    if (rec.headerAbortTimer) {
-      clearTimeout(rec.headerAbortTimer);
-      rec.headerAbortTimer = null;
+    if (rec.runId) {
+      if (rec.headerAbortTimer) {
+        clearTimeout(rec.headerAbortTimer);
+        rec.headerAbortTimer = null;
+      }
+      if (!rec.abortSent) {
+        rec.abortSent = true;
+        tasks.push(hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {}));
+      }
+      rec.ac.abort();
+    } else if (typeof exitCode === 'number') {
+      if (rec.headerAbortTimer) {
+        clearTimeout(rec.headerAbortTimer);
+        rec.headerAbortTimer = null;
+      }
+      rec.ac.abort();
+    } else if (!rec.headerAbortTimer) {
+      rec.headerAbortTimer = setTimeout(() => {
+        if (!rec.runId) rec.ac.abort();
+      }, 1500);
+      rec.headerAbortTimer.unref?.();
     }
-    if (rec.runId && !rec.abortSent) {
-      rec.abortSent = true;
-      tasks.push(hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 1500).catch(() => {}));
-    }
-    rec.ac.abort();
   }
   const done = Promise.allSettled(tasks);
   if (typeof exitCode === 'number') {
@@ -655,7 +565,6 @@ function abortAllActiveRuns(exitCode) {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -665,8 +574,19 @@ rl.on('line', (line) => {
   if (parsed?.method === 'session/prompt') {
     const sid = stripPrefix(parsed?.params?.sessionId || parsed?.params?.session_id || '');
     parsed._cancelGen = cancelGenerations.get(sid) || 0;
+    const queueKey = sid || '__global__';
+    const prev = sessionChains.get(queueKey) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => handleRequest(parsed))
+      .catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
+    sessionChains.set(queueKey, next);
+    void next.finally(() => {
+      if (sessionChains.get(queueKey) === next) sessionChains.delete(queueKey);
+    });
+    return;
   }
-  chain = chain.then(() => handleRequest(parsed)).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
+  void handleRequest(parsed).catch((err) => sendErr(parsed?.id ?? null, -32603, err instanceof Error ? err.message : String(err)));
 });
 rl.on('close', () => { void abortAllActiveRuns(); });
 process.on('SIGINT', () => { void abortAllActiveRuns(130); });

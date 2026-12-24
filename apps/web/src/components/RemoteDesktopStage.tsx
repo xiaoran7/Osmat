@@ -199,6 +199,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     inputEpochRef.current += 1;
     latestMove.current = null;
     pendingWheelRef.current = null;
+    surfaceControlRef.current?.cancelPendingInputs();
     inputAbortRef.current?.abort();
     inputAbortRef.current = null;
   }, []);
@@ -599,12 +600,13 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   );
 
   const handleSelectFullScreen = useCallback(() => {
+    cancelPendingInputs();
     activeHwndRef.current = null;
     setActiveHwnd(null);
     setInputError('');
     setWindowsDrawerOpen(false);
     interruptCapture();
-  }, [interruptCapture]);
+  }, [cancelPendingInputs, interruptCapture]);
 
   const toggleWindows = () => {
     setPanel(null);
@@ -621,13 +623,14 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         setInputError(result.error || (isEn ? 'Cannot focus window' : '无法切换到该窗口'));
         return;
       }
+      cancelPendingInputs();
       activeHwndRef.current = win.hwnd;
       setActiveHwnd(win.hwnd);
       setInputError('');
       setWindowsDrawerOpen(false);
       interruptCapture();
     },
-    [interruptCapture, isEn, runnerId],
+    [cancelPendingInputs, interruptCapture, isEn, runnerId],
   );
 
   const handleSyncClipboard = useCallback(async () => {

@@ -13,8 +13,7 @@ import {
   applyTitlesToRunners, buildConnectingSessionPlaceholder, buildSessionTitleMap, computeAgentHubBackoffMs,
   includePendingLaunches, isStaleHelloResponse, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
   finalAnswerTurn, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
-  shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeEvents, stabilizeRecordMap,
-  stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems, resolveEffectiveBindingStateAtMs,
+  stabilizeCommands, stabilizeEvents, stabilizeRecordMap, stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems,
   type AgentHubGlobalStore,
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
@@ -30,10 +29,14 @@ import {
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import {
-  cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader,
+  cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
+  type TaggedRemoteFrame,
 } from './agentHubPreload';
-import { hasLoadedHistory, isAcceptedReceiptForTarget, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, shouldWaitForInitialSnapshot } from './agentHubHistory';
+import {
+  hasLoadedHistory, isAcceptedReceiptForTarget, readRemoteHistory, reconcileHistoryRefresh,
+  shouldWaitForInitialSnapshot,
+} from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
@@ -56,11 +59,6 @@ export type {
   GlobalRemoteApproval, GlobalRemoteQuestion, LaunchWorkspaceOptions,
   MergedRemoteTranscriptItem, SendRemotePromptOptions,
 };
-
-interface TaggedRemoteFrame {
-  targetKey: string;
-  frame: RemoteEventEnvelope;
-}
 
 const VISIBLE_SYNC_INTERVAL_MS = 20_000;
 
@@ -389,14 +387,13 @@ export function useAgentHubStore(params: {
       }, opts?.preferLocal, false, opts?.reconcileGap);
       if (request.signal.aborted || activeTargetRef.current !== target || !result) return;
       const { detail, commands: nextCommands, cursorMeta } = result;
-      const merged = mergeHistoryWithLiveEvents(result, cachedHit, activeEventsRef.current);
+      const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
+      const { bindingUpdate, nextEvents: merged } = reconcileHistoryRefresh({
+        result, cachedHit, liveEvents: activeEventsRef.current, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
+      });
+      if (bindingUpdate) applyBindings([bindingUpdate], detailRequestedAt);
       outcome = 'ready';
       if (!merged) return;
-      if (isBackground && !result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(activeEventsRef.current, merged, result.direct || cachedHit?.direct)) return;
-      const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
-      if (detail?.binding && resolveEffectiveBindingStateAtMs(current) <= detailRequestedAt) {
-        applyBindings([{ runnerId: target.runnerId, binding: detail.binding, provider: detail.provider }], detailRequestedAt);
-      }
 
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
       const nextEvents = stabilizeEvents(activeEventsRef.current, merged);
@@ -499,20 +496,10 @@ export function useAgentHubStore(params: {
     let disposed = false;
     const frameBatcher = createRafBatcher<TaggedRemoteFrame>((batch) => {
       if (disposed || batch.length === 0) return;
-      const curTarget = activeTargetRef.current;
-      if (!curTarget) return;
-      const expectedKey = remoteSessionCacheKey(curTarget.runnerId, curTarget.hubSessionId);
-      const matching = batch.filter((item) => item.targetKey === expectedKey).map((item) => item.frame);
-      if (matching.length === 0) return;
-      const cached = getCachedRemoteSessionEvents(curTarget.runnerId, curTarget.hubSessionId);
-      const next = mergeStreamFrames(cached, activeEventsRef.current, matching);
-      if (next === activeEventsRef.current) return;
+      const next = flushTaggedRemoteFrames(batch, activeTargetRef.current, activeEventsRef.current, globalCursorRef.current);
+      if (!next) return;
       activeEventsRef.current = next;
       setActiveEvents(next);
-      // Preserve HTTP-verified cursorMeta.cursor so live SSE bursts never advance httpCursor past an unfetched snapshot.
-      setCachedRemoteSessionEvents(curTarget.runnerId, curTarget.hubSessionId, next, globalCursorRef.current, {
-        preserveHttpCursor: true,
-      });
     });
 
     const unsub = subscribeRemoteStream(
@@ -548,7 +535,7 @@ export function useAgentHubStore(params: {
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
         if (activeTargetRef.current) {
-          void refreshActiveHistory(false, { background: true });
+          void refreshActiveHistory(false, { background: true, reconcileGap: true });
         }
       },
       (bindingUpdates) => {
@@ -577,7 +564,14 @@ export function useAgentHubStore(params: {
         if (batch.events.length > 0) {
           const targetKey = remoteSessionCacheKey(curTarget.runnerId, curTarget.hubSessionId);
           for (const ev of batch.events) {
-            if (isRemoteFrameForSession(ev, curTarget)) frameBatcher.push({ targetKey, frame: ev as unknown as RemoteEventEnvelope });
+            if (isRemoteFrameForSession(ev, curTarget)) {
+              frameBatcher.push({
+                runnerId: curTarget.runnerId,
+                hubSessionId: curTarget.hubSessionId,
+                targetKey,
+                frame: ev as unknown as RemoteEventEnvelope,
+              });
+            }
           }
         }
         if (batch.events.some(event => event.payload.event?.kind === 'turn/completed' && isRemoteFrameForSession(event, curTarget))) {
@@ -604,7 +598,7 @@ export function useAgentHubStore(params: {
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
         if (activeTargetRef.current) {
-          void refreshActiveHistory(false, { background: true });
+          void refreshActiveHistory(false, { background: true, reconcileGap: true });
         }
       },
     }).attach();

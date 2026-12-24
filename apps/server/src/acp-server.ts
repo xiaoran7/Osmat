@@ -21,10 +21,10 @@ import {
 import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
 import {
   appendLoopEntriesToAcpHistory,
+  attachAcpStdioServer,
   normalizeAcpSessionId,
   redactAcpHistoryItems,
   resolveAcpSession,
-  runAcpStdioCli,
 } from './acp-session-helpers.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { bootstrapScopedAgentContext, type ScopedAgentContext } from './context-bootstrap.js';
@@ -223,14 +223,28 @@ export class OsmatAcpServer {
     return resolveAcpSession(this.sessions, sessionId)?.session;
   }
 
-  dispose(): void {
-    for (const [sid, ctrl] of this.activeAborts.entries()) {
-      this.cancelGenerations.set(sid, (this.cancelGenerations.get(sid) ?? 0) + 1);
-      const session = this.sessions.get(sid);
-      if (session) session.cancelled = true;
-      ctrl.abort();
+  abortAllActiveRuns(): number {
+    const targetIds = new Set<string>([...this.activeAborts.keys(), ...this.sessionLocks.keys()]);
+    let abortedCount = 0;
+    const now = new Date().toISOString();
+    for (const sessionId of targetIds) {
+      this.cancelGenerations.set(sessionId, (this.cancelGenerations.get(sessionId) ?? 0) + 1);
+      const session = this.sessions.get(sessionId);
+      if (session) {
+        session.cancelled = true;
+        session.updatedAt = now;
+      }
+      const controller = this.activeAborts.get(sessionId);
+      if (controller) {
+        if (!controller.signal.aborted) controller.abort();
+        abortedCount += 1;
+      }
     }
-    this.activeAborts.clear();
+    return abortedCount;
+  }
+
+  dispose(): void {
+    this.abortAllActiveRuns();
     disposeLocalMcpPool();
   }
 
@@ -772,5 +786,5 @@ const isAcpMain =
 
 if (isAcpMain) {
   const acp = new OsmatAcpServer(undefined, { dataDir: process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir() });
-  runAcpStdioCli(acp);
+  attachAcpStdioServer(acp, process.stdin, process.stdout, { registerSignals: true });
 }

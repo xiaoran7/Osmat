@@ -21,7 +21,8 @@ import {
   unwrapDaemonResult,
 } from './local-runner-merge.js';
 import {
-  mapLocalFallbackEventFrames,
+  detectBindingHostGenerationMismatch,
+  translateLocalEventsResponse,
   translateLocalExecuteResponse,
   type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
@@ -303,7 +304,7 @@ export class LocalOsmatRunnerDirectClient {
       if (cached) return cached;
       if (this.inFlightLightSnap) return this.inFlightLightSnap;
     }
-    const gen = this.snapGeneration;
+    let cacheGen = this.snapGeneration;
     const run = (async (): Promise<LocalRunnerLightSnapshot | null> => {
       const status = await this.getVerifiedLocalRunnerStatus();
       if (!status) return null;
@@ -313,17 +314,25 @@ export class LocalOsmatRunnerDirectClient {
       const sessions = Array.isArray(snapObj.sessions)
         ? snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s))
         : [];
+      let resolvedStatus = status;
+      if (detectBindingHostGenerationMismatch(status.hostGeneration, sessions)) {
+        const beforeInv = this.snapGeneration;
+        this.invalidateRunnerStatusCache();
+        if (cacheGen === beforeInv) cacheGen = this.snapGeneration;
+        const refreshed = await this.getVerifiedLocalRunnerStatus();
+        if (refreshed) resolvedStatus = refreshed;
+      }
       const snap: LocalRunnerLightSnapshot = {
-        runnerId: status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID,
-        deviceName: status.deviceName?.trim() || '本机 osmat-runner',
-        hostGeneration: status.hostGeneration,
-        port: status.port,
+        runnerId: resolvedStatus.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID,
+        deviceName: resolvedStatus.deviceName?.trim() || '本机 osmat-runner',
+        hostGeneration: resolvedStatus.hostGeneration,
+        port: resolvedStatus.port,
         sessions,
         pendingApprovals: Array.isArray(snapObj.pending_approvals) ? snapObj.pending_approvals : [],
         pendingQuestions: Array.isArray(snapObj.pending_questions) ? snapObj.pending_questions : [],
         cursor: typeof snapObj.cursor === 'number' ? snapObj.cursor : 0,
       };
-      if (gen === this.snapGeneration) this.cachedLightSnap = { at: Date.now(), snap };
+      if (cacheGen === this.snapGeneration) this.cachedLightSnap = { at: Date.now(), snap };
       return snap;
     })().finally(() => { if (this.inFlightLightSnap === run) this.inFlightLightSnap = null; });
     if (!bypassCache) this.inFlightLightSnap = run;
@@ -647,24 +656,17 @@ export class LocalOsmatRunnerDirectClient {
     }
     const status = await this.getVerifiedLocalRunnerStatus();
     if (!status) return { handled: false, status: 503, body: {} };
+    const clampedLimit = Math.max(1, Math.min(500, limit));
     const res = await this.requestLocalApi(
       status.port,
       'GET',
-      `/api/events?after=${Math.max(0, Math.trunc(afterCursor))}&limit=${Math.max(1, Math.min(500, limit))}`,
+      `/api/events?after=${Math.max(0, Math.trunc(afterCursor))}&limit=${clampedLimit}`,
       undefined,
       3_000,
     );
     if (!res.ok || !res.json) return { handled: false, status: res.status || 502, body: {} };
-    const unwrapped = unwrapDaemonResult(res.json);
-    const rawEvents = Array.isArray(unwrapped?.events) ? unwrapped.events : [];
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
-    const mapped = mapLocalFallbackEventFrames(rawEvents, localId, hubSessionId);
-    const cursor = typeof unwrapped?.cursor === 'number' ? unwrapped.cursor : afterCursor;
-    return {
-      handled: true,
-      status: 200,
-      body: { ok: true, local_direct: true, events: mapped, cursor, server_cursor: cursor, has_more: false },
-    };
+    return translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
   }
 
   public async fetchLocalConversationSnapshotFallback(

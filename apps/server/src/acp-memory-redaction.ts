@@ -252,3 +252,143 @@ export function redactMemoryToolInput(
   }
   return buildRedactedMemoryEnvelope(toolName, memRec ?? asRecord(input) ?? undefined);
 }
+
+/**
+ * Generates the self-contained zero-dependency JS redaction helpers embedded into
+ * the standalone ACP plugin bridge (`index.mjs`), mirroring `formatToolContentForAcp`.
+ */
+export function buildAcpBridgeRedactionSnippet(): string {
+  return `const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
+const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\\\*"\\s*:)/;
+const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(MEMORY\\.md|USER\\.md)\\\\*"/;
+const ALREADY_REDACTED_RAW_RE = /^\\s*\\{\\s*"redacted"\\s*:\\s*true\\b/;
+const MAX_REDACTION_SCAN_DEPTH = 4;
+const DEFAULT_MEMORY_VIEW = 'GET /v1/memory';
+
+function sanitizeShortLabel(raw, fallback, maxLen) {
+  if (typeof raw !== 'string') return fallback;
+  const clean = raw.replace(/[\\r\\n\\t]+/g, ' ').replace(/\\s+/g, ' ').trim();
+  return clean ? clean.slice(0, maxLen) : fallback;
+}
+
+function tryParseJsonValue(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[') && !trimmed.startsWith('"')) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function isRedactedEnvelope(obj) {
+  return Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && obj.redacted === true && typeof obj.name === 'string' && typeof obj.view === 'string');
+}
+
+function hasDirectMemoryMarker(obj) {
+  return Boolean(
+    obj.target === 'MEMORY.md' || obj.target === 'USER.md' ||
+    typeof obj.memoryMd === 'string' || typeof obj.userMd === 'string' ||
+    Array.isArray(obj.memories) || typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
+  );
+}
+
+function hasTruncatedMemoryMarker(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || ALREADY_REDACTED_RAW_RE.test(trimmed)) return false;
+  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
+}
+
+function extractTruncatedTarget(raw) {
+  if (typeof raw !== 'string') return undefined;
+  return TRUNCATED_TARGET_RE.exec(raw)?.[1];
+}
+
+function buildResidualMemoryMarkerRecord(raw) {
+  if (!hasTruncatedMemoryMarker(raw)) return null;
+  const target = extractTruncatedTarget(raw);
+  return target ? { target } : { memoryBody: '' };
+}
+
+function hasScannableChild(items) {
+  return items.some((item) => (item !== null && typeof item === 'object') || typeof item === 'string');
+}
+
+function scanMemoryBearingRecord(val, depth = 0, state = { depthExceeded: false }) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string') {
+    const nested = tryParseJsonValue(val);
+    if (nested !== null) {
+      if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+        state.depthExceeded = true;
+        return null;
+      }
+      return scanMemoryBearingRecord(nested, depth + 1, state);
+    }
+    return buildResidualMemoryMarkerRecord(val);
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return null;
+    if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+      if (hasScannableChild(val)) state.depthExceeded = true;
+      return null;
+    }
+    for (const item of val) {
+      const hit = scanMemoryBearingRecord(item, depth + 1, state);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof val !== 'object' || isRedactedEnvelope(val)) return null;
+  if (hasDirectMemoryMarker(val)) return val;
+  const children = Object.values(val);
+  if (children.length === 0) return null;
+  if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+    if (hasScannableChild(children)) state.depthExceeded = true;
+    return null;
+  }
+  for (const child of children) {
+    const hit = scanMemoryBearingRecord(child, depth + 1, state);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function formatToolContentForAcp(toolName, rawText) {
+  const text = typeof rawText === 'string' ? rawText : '';
+  const parsedVal = tryParseJsonValue(text);
+  const topObj = parsedVal && typeof parsedVal === 'object' && !Array.isArray(parsedVal) ? parsedVal : null;
+  if (isRedactedEnvelope(topObj)) return text;
+  const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
+  const isMemTool = Boolean(cleanName && MEMORY_MANAGE_TOOL_RE.test(cleanName));
+  const scanState = { depthExceeded: false };
+  const memRec = parsedVal !== null
+    ? (scanMemoryBearingRecord(parsedVal, 0, scanState) || (scanState.depthExceeded ? buildResidualMemoryMarkerRecord(text) : null))
+    : buildResidualMemoryMarkerRecord(text);
+  if (!isMemTool && !memRec) return text;
+  const src = memRec || topObj;
+  const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
+  const name = sanitizeShortLabel(src?.target ?? src?.memoryName ?? src?.name ?? src?.title ?? extractTruncatedTarget(text), defaultName, 80);
+  let summary = 'Private memory output redacted by default';
+  if (typeof src?.summary === 'string' && src.summary.trim()) {
+    summary = sanitizeShortLabel(src.summary, 'Private memory redacted', 120);
+  } else if (Array.isArray(src?.memories)) {
+    summary = 'Private memory (' + src.memories.length + ' items, body redacted)';
+  } else {
+    const action = typeof src?.action === 'string' ? src.action.trim() : '';
+    const count = typeof src?.count === 'number' && Number.isFinite(src.count)
+      ? src.count
+      : Array.isArray(src?.entries) ? src.entries.length : undefined;
+    const statusLabel = src?.ok === false ? 'failed' : 'ok';
+    if (action && count !== undefined) summary = 'Private memory ' + action + ' (' + statusLabel + ', ' + count + ' entries, body redacted)';
+    else if (action) summary = 'Private memory ' + action + ' (' + statusLabel + ', body redacted)';
+    else if (count !== undefined) summary = 'Private memory (' + count + ' entries, body redacted)';
+  }
+  const view = typeof src?.view === 'string' && src.view.trim()
+    ? sanitizeShortLabel(src.view, DEFAULT_MEMORY_VIEW, 160)
+    : DEFAULT_MEMORY_VIEW;
+  return JSON.stringify({ redacted: true, name, summary, view });
+}`;
+}

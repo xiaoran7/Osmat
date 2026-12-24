@@ -10,7 +10,7 @@ import type { ModelDescriptor, WireTurnRequest, WireTurnResult } from '@osmat/pr
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { formatToolContentForAcp, isMemoryBearingPayload, redactMemoryToolInput } from '../src/acp-memory-redaction.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
-import { runAcpStdioCli } from '../src/acp-session-helpers.js';
+import { attachAcpStdioServer } from '../src/acp-session-helpers.js';
 import { ArbiterWorkspaceOps } from '../src/arbiter-workspace-ops.js';
 import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
@@ -679,7 +679,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     const outlineRes = await handlers.codeOutline!({ path: 'sample.ts' });
     expect(outlineRes.ok).toBe(true);
 
-    // Verify runAcpStdioCli disposes server (aborting active runs & disposing MCP pool) on stdin close
+    // Verify attachAcpStdioServer disposes server (aborting active runs & disposing MCP pool) on stdin close
     let aborted = false;
     let promptStartedResolve: (() => void) | null = null;
     const promptStarted = new Promise<void>((resolve) => { promptStartedResolve = resolve; });
@@ -702,7 +702,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     const output = new PassThrough();
     const outChunks: string[] = [];
     output.on('data', (c: Buffer) => outChunks.push(c.toString('utf8')));
-    const cli = runAcpStdioCli(acp, { input, output, registerSignals: false });
+    const rl = attachAcpStdioServer(acp, input, output);
     try {
       input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: projDir } })}\n`);
       const deadline = Date.now() + 3_000;
@@ -723,7 +723,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
       }
       expect(aborted).toBe(true);
     } finally {
-      cli.close();
+      rl.close();
     }
   });
 });
