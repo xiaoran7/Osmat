@@ -167,6 +167,38 @@ describe('ScheduleService', () => {
     log.mockRestore();
   });
 
+  it('runs two due tasks for one conversation one after the other', async () => {
+    const started: string[] = [];
+    let finish = (): void => {};
+    let now = Date.parse('2026-12-25T00:00:00Z');
+    const service = new ScheduleService({
+      prepareSession: (task) => task.sessionId!, isSessionBusy: () => false, sessionExists: () => true, resolveWorkspace: (path) => path, abort: () => {},
+      run: (task) => new Promise((resolve) => { started.push(task.name); finish = () => resolve({ ok: true }); }),
+    }, null, () => now);
+    for (const name of ['a', 'b']) service.create({ name, prompt: 'x', kind: 'at', schedule: '1m', target: 'session', sessionId: 'chat' });
+    now += 60_000;
+    service.tick();
+    expect(started).toEqual(['a']);
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    service.tick();
+    expect(started).toEqual(['a', 'b']);
+    service.dispose();
+  });
+
+  it('keeps a running entry when skipped runs fill the history', () => {
+    let now = Date.parse('2026-12-25T00:00:00Z');
+    const service = new ScheduleService({
+      prepareSession: () => 's', isSessionBusy: () => false, sessionExists: () => true, resolveWorkspace: (path) => path, abort: () => {},
+      run: () => new Promise(() => {}),
+    }, null, () => now);
+    const { id } = service.create({ prompt: 'x', kind: 'every', schedule: '1m' });
+    for (let round = 0; round < 30; round += 1) { now += 60_000; service.tick(); }
+    expect(service.history(id)).toHaveLength(20);
+    expect(service.history(id).at(-1)!.status).toBe('running');
+    service.dispose();
+  });
+
   it('refuses scheduling from inside a scheduled run', async () => {
     const { open } = harness();
     const service = open();

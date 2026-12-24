@@ -101,13 +101,15 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
     // The form drops seconds from one-time tasks, so an untouched time is not sent back.
     const timingUnchanged = editing !== 'new' && kind === editing.kind && schedule === toFormValue(editing);
     const fields = { name, prompt, modelId, ...(timingUnchanged ? {} : { kind, schedule: toScheduleValue(kind, schedule) }) };
+    // A one-time task switches itself off after running; giving it a new time means running it again.
+    const alreadyRan = editing !== 'new' && editing.kind === 'at' && Date.parse(editing.schedule) <= Date.now();
     const error = editing === 'new'
       ? await send('/v1/schedules', jsonPost('POST', {
         ...fields,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         ...(store.activeSession?.workspacePath ? { workspacePath: store.activeSession.workspacePath } : {}),
       }))
-      : await send(`/v1/schedules/${editing.id}`, jsonPost('PATCH', { ...fields, ...(kind === 'at' && !timingUnchanged ? { enabled: true } : {}) }));
+      : await send(`/v1/schedules/${editing.id}`, jsonPost('PATCH', { ...fields, ...(alreadyRan && !timingUnchanged ? { enabled: true } : {}) }));
     if (error) setFormError(error);
     else setEditing(null);
   };

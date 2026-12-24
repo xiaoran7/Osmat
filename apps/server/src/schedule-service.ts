@@ -212,7 +212,7 @@ export class ScheduleService {
   }
 
   private isTargetBusy(task: ScheduledTask): boolean {
-    return task.target === 'session' && this.host.isSessionBusy(task.sessionId!);
+    return task.target === 'session' && (this.isScheduledSession(task.sessionId!) || this.host.isSessionBusy(task.sessionId!));
   }
 
   private require(id: string): ScheduledTask {
@@ -228,7 +228,7 @@ export class ScheduleService {
   private record(run: ScheduleRunRecord): void {
     this.runs.push(run);
     const own = this.runs.filter((item) => item.taskId === run.taskId);
-    if (own.length > MAX_RUNS_PER_TASK) this.runs.splice(this.runs.indexOf(own[0]!), 1);
+    if (own.length > MAX_RUNS_PER_TASK) this.runs.splice(this.runs.indexOf(own.find((item) => item.status !== 'running')!), 1);
   }
 
   private commit(): void {
