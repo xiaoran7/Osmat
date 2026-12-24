@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `mergeDedupedRemoteSessions` 合并本机 runner 快照时未对账缺失会话的问题：当 `liveRunnerId` 非空且 Cloud 列表中的本机 runner 会话未出现在 `liveSessions` 中（如 runner 重启或会话释放）时，保留原行及 `gateway_history` 元数据，同时将顶层与嵌套 `binding` 同步收敛为 `execution_state: 'idle'`、`control_connected: false`、`current_turn_id: null` 并更新 `host_generation`，其他 runner、已匹配会话及空 `liveRunnerId` 保持不变。
+
 ### 2026-12-23 · Android 离线中文听写中断冲刷与有界 Vosk 模型复用
 
 - 修复 Android 离线中文听写（`MandarinDictation` / `OsmatDictation`）在来电抢占音频（`audio.read <= 0`）、`MainActivity.onPause()` 或 `AudioFocus` 丢失时直接丢弃已识别文本的问题：改为保留有界冲刷窗口并冲刷 `confirmed + recognizer.finalResult`，仅在无任何识别文本时上报 `audio-capture` 或超时 `aborted`，同时确保最终文本至多插入原草稿一次且音频全程仅驻留内存不落盘。

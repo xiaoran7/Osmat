@@ -397,6 +397,7 @@ export function mergeDedupedRemoteSessions(
   }
 
   const liveHostGen = liveHostGeneration.trim();
+  const matchedBaseIndices = new Set<number>();
   for (const binding of liveSessions) {
     const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
     if (!hid) continue;
@@ -408,6 +409,7 @@ export function mergeDedupedRemoteSessions(
       sessionIdxByKey.get(hubKey) ??
       (provKey ? sessionIdxByProviderKey.get(provKey) : undefined);
     if (existingIdx !== undefined) {
+      if (existingIdx >= 0) matchedBaseIndices.add(existingIdx);
       const prev = getAt(existingIdx);
       const prevBinding = asObj(prev.binding) ?? {};
       const sameHubId = (prevBinding.hub_session_id ?? prev.hub_session_id) === hid;
@@ -501,6 +503,26 @@ export function mergeDedupedRemoteSessions(
       }));
       sessionIdxByKey.set(hubKey, negIdx);
       if (provKey) sessionIdxByProviderKey.set(provKey, negIdx);
+    }
+  }
+
+  if (liveRunnerId.trim()) {
+    const reconciled = {
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+    };
+    for (let i = 0; i < merged.length; i++) {
+      if (matchedBaseIndices.has(i)) continue;
+      const entry = merged[i]!;
+      if (String(entry.runner_id ?? entry.runnerId ?? '') !== liveRunnerId) continue;
+      const binding = asObj(entry.binding);
+      merged[i] = {
+        ...entry,
+        ...reconciled,
+        ...(binding ? { binding: { ...binding, ...reconciled } } : {}),
+      };
     }
   }
 
