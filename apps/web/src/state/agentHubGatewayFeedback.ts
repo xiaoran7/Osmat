@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import type { RemoteSessionInfo, RemoteSessionsSnapshot } from '../lib/agenthubRemoteFold';
-import { isLiveRunningExecutionState } from '../lib/agenthubSessionTree';
+import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 
 export type GatewayState = 'pending' | 'unavailable' | 'partial';
 
@@ -43,7 +43,7 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
     if (!fresh) {
       sessions.push(offline ? {
         ...old, online: false, controlConnected: false, desktopActive: false,
-        ...(isLiveRunningExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
+        ...(isAnyLiveExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
       } : old);
       continue;
     }
@@ -176,13 +176,15 @@ export function resolveGatewaySnapshotFeedback(
       cacheCursor: currentGlobalCursor,
     };
   }
+  const nextGlobalCursor = Math.max(currentGlobalCursor, incomingCursor);
+  const nextSnapshotCursor = Math.max(currentSnapshotCursor, incomingCursor);
   return {
     pending: false,
     offline: false,
     nextBackoffAttempt: 0,
     nextError: '',
-    nextGlobalCursor: incomingCursor,
-    nextSnapshotCursor: incomingCursor,
-    cacheCursor: incomingCursor,
+    nextGlobalCursor,
+    nextSnapshotCursor,
+    cacheCursor: nextGlobalCursor,
   };
 }

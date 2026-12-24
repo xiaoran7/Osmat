@@ -11,6 +11,7 @@ import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiCl
 export interface FetchDeviceTelemetryResult {
   ok: boolean;
   snapshot: DeviceSystemSnapshot | null;
+  receivedAtMs?: number;
   unsupported?: boolean;
   aborted?: boolean;
   timedOut?: boolean;
@@ -378,6 +379,7 @@ export function sanitizeDeviceSystemSnapshot(
 export function getTelemetryFreshness(
   snapshot: Pick<DeviceSystemSnapshot, 'sampledAt' | 'cached' | 'staleAfterMs'>,
   nowMs = Date.now(),
+  receivedAtMs?: number | null,
 ): TelemetryFreshness {
   const staleAfterMs =
     typeof snapshot.staleAfterMs === 'number' && Number.isFinite(snapshot.staleAfterMs) && snapshot.staleAfterMs > 0
@@ -385,8 +387,15 @@ export function getTelemetryFreshness(
       : DEFAULT_TELEMETRY_STALE_AFTER_MS;
   const parsed = snapshot.sampledAt ? Date.parse(snapshot.sampledAt) : Number.NaN;
   const sampledAtMs = Number.isFinite(parsed) ? parsed : null;
-  const ageMs = sampledAtMs !== null ? Math.max(0, nowMs - sampledAtMs) : null;
-  return { sampledAtMs, ageMs, staleAfterMs, isStale: ageMs !== null && ageMs >= staleAfterMs, cached: Boolean(snapshot.cached) };
+  const hasReceipt = typeof receivedAtMs === 'number' && Number.isFinite(receivedAtMs);
+  const ageMs = hasReceipt ? Math.max(0, nowMs - receivedAtMs) : null;
+  return {
+    sampledAtMs,
+    ageMs,
+    staleAfterMs,
+    isStale: ageMs === null || ageMs >= staleAfterMs,
+    cached: Boolean(snapshot.cached),
+  };
 }
 
 export function formatSampledAtLabel(sampledAt: string): string {
@@ -408,7 +417,7 @@ export async function fetchLocalDesktopSystemStatus(
     const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.ok && data) {
       const snapshot = sanitizeDeviceSystemSnapshot(data, 'osmat-node');
-      if (snapshot) return { ok: true, snapshot };
+      if (snapshot) return { ok: true, snapshot, receivedAtMs: Date.now() };
     }
     return {
       ok: false,
@@ -434,7 +443,7 @@ export async function fetchRemoteRunnerSystemStatus(
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.ok && raw) {
       const snapshot = sanitizeDeviceSystemSnapshot(raw.system ?? raw, 'agenthub-runner');
-      if (snapshot) return { ok: true, snapshot };
+      if (snapshot) return { ok: true, snapshot, receivedAtMs: Date.now() };
     }
     const errCode = typeof raw?.error === 'string' ? raw.error : '';
     const unsupported =

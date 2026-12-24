@@ -7,11 +7,12 @@
  * Author: Tanner
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
-import { deflateSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { deflate } from 'node:zlib';
 import type {
   DesktopInspectAction,
   ExtendedHostToolHandlers,
@@ -106,7 +107,10 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return out;
 }
 
+const deflateAsync = promisify(deflate);
+
 interface ConvertedPngCapture {
+  pngBuffer: Buffer;
   base64: string;
   sourceWidth: number;
   sourceHeight: number;
@@ -116,7 +120,7 @@ interface ConvertedPngCapture {
 }
 
 /** Zero-dependency 32-bit/24-bit BMP -> compact PNG converter (downscales if > 1280px wide for multimodal LLM budgets). */
-function convertBmpBufferToPngInfo(bmp: Buffer): ConvertedPngCapture | null {
+async function convertBmpBufferToPngInfo(bmp: Buffer): Promise<ConvertedPngCapture | null> {
   if (bmp.length < 54 || bmp[0] !== 0x42 || bmp[1] !== 0x4d) return null;
   const pixelOffset = bmp.readUInt32LE(10);
   const srcW = bmp.readInt32LE(18);
@@ -150,9 +154,11 @@ function convertBmpBufferToPngInfo(bmp: Buffer): ConvertedPngCapture | null {
   ihdr.writeUInt32BE(dstH, 4);
   ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  const png = Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(rawScanlines, { level: 6 })), pngChunk('IEND', Buffer.alloc(0))]);
+  const compressed = await deflateAsync(rawScanlines, { level: 6 });
+  const png = Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', compressed), pngChunk('IEND', Buffer.alloc(0))]);
   if (png.length > 4 * 1024 * 1024) return null;
   return {
+    pngBuffer: png,
     base64: png.toString('base64'),
     sourceWidth: srcW,
     sourceHeight: srcH,
@@ -165,18 +171,30 @@ function convertBmpBufferToPngInfo(bmp: Buffer): ConvertedPngCapture | null {
 const CAPTURE_FILE_RE = /^osmat-win-capture-\d+\.(?:bmp|png)$/i;
 const FORBIDDEN_CWD_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
 
-function pruneCapturesDir(capturesDir: string, maxKeep = 16): void {
+async function pruneCapturesDir(capturesDir: string, maxKeep = 16): Promise<void> {
   try {
-    const items = readdirSync(capturesDir)
-      .filter((f) => CAPTURE_FILE_RE.test(f))
-      .map((name) => {
+    const names = (await readdir(capturesDir)).filter((f) => CAPTURE_FILE_RE.test(f));
+    const entries = await Promise.all(
+      names.map(async (name) => {
         const full = join(capturesDir, name);
-        return { full, mtimeMs: statSync(full).mtimeMs };
-      })
+        try {
+          const st = await stat(full);
+          return { full, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const items = entries
+      .filter((entry): entry is { full: string; mtimeMs: number } => entry !== null)
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (let i = maxKeep; i < items.length; i += 1) {
-      try { rmSync(items[i]!.full, { force: true }); } catch { /* ignore */ }
-    }
+    await Promise.all(
+      items.slice(maxKeep).map(async (item) => {
+        try {
+          await rm(item.full, { force: true });
+        } catch { /* ignore */ }
+      }),
+    );
   } catch { /* ignore */ }
 }
 
@@ -415,27 +433,40 @@ export function createDesktopHandlers(desktopBridge?: DesktopNativeBridge): Exte
       }
       // Store transient window screenshots outside user workspace so we never pollute or prune user `captures/` files!
       const capturesDir = join(tmpdir(), 'osmat-captures');
-      mkdirSync(capturesDir, { recursive: true });
+      await mkdir(capturesDir, { recursive: true });
       const absBmp = join(capturesDir, `osmat-win-capture-${hwndNum}.bmp`);
       const cap = await desktopBridge.captureWindow(hwndNum, absBmp);
       let pngInfo: ConvertedPngCapture | null = null;
       let capturePath = absBmp;
       let windowRect: { left: number; top: number; right: number; bottom: number } | undefined;
-      if (cap.ok && existsSync(absBmp)) {
+      if (cap.ok) {
+        let bmpBuf: Buffer | null = null;
+        let bmpMissing = false;
         try {
-          pngInfo = convertBmpBufferToPngInfo(readFileSync(absBmp));
-          if (pngInfo) {
-            const absPng = join(capturesDir, `osmat-win-capture-${hwndNum}.png`);
-            writeFileSync(absPng, Buffer.from(pngInfo.base64, 'base64'));
-            capturePath = absPng;
+          bmpBuf = await readFile(absBmp);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            bmpMissing = true;
           }
-        } catch { /* keep BMP fallback */ }
-        try {
-          const listed = await desktopBridge.listWindows();
-          const matched = listed.windows?.find((w) => w.hwnd === hwndNum);
-          if (matched?.rect) windowRect = matched.rect;
-        } catch { /* optional coordinate metadata */ }
-        pruneCapturesDir(capturesDir, 16);
+        }
+        if (!bmpMissing) {
+          if (bmpBuf) {
+            try {
+              pngInfo = await convertBmpBufferToPngInfo(bmpBuf);
+              if (pngInfo) {
+                const absPng = join(capturesDir, `osmat-win-capture-${hwndNum}.png`);
+                await writeFile(absPng, pngInfo.pngBuffer);
+                capturePath = absPng;
+              }
+            } catch { /* keep BMP fallback */ }
+          }
+          try {
+            const listed = await desktopBridge.listWindows();
+            const matched = listed.windows?.find((w) => w.hwnd === hwndNum);
+            if (matched?.rect) windowRect = matched.rect;
+          } catch { /* optional coordinate metadata */ }
+          await pruneCapturesDir(capturesDir, 16);
+        }
       }
       const scaleFactor = pngInfo?.scaleFactor ?? 1;
       const coordinateHint = windowRect

@@ -532,15 +532,30 @@ export class OsmatAcpServer {
     let pendingTurnThinking = '';
     let release: (() => void) | undefined;
     try {
+      const requestedSlotId = typeof params.slotId === 'string' && params.slotId.trim() ? params.slotId.trim() : undefined;
+      const requestedCollabMode = parseDispatchMode(params.collabMode);
+      const target = collab.resolveRunWorkspaceTarget({
+        workspaceRoot: workspace.rootDir,
+        slotId: requestedSlotId,
+        collabMode: requestedCollabMode,
+      });
+      if (!target.ok) {
+        emit(formatRpcError(reqId, -32602, target.error));
+        return out;
+      }
+      const runWorkspace = target.effectiveRoot === workspace.rootDir
+        ? workspace
+        : this.resolveWorkspace(target.effectiveRoot, session.context.osmatHomeDir);
       const prep = collab.prepareRunWorkspace({
         runId: randomUUID(),
         sessionId: session.sessionId,
-        workspaceRoot: workspace.rootDir,
-        baseWorkspace: workspace,
+        workspaceRoot: runWorkspace.rootDir,
+        baseWorkspace: runWorkspace,
         agentLabel: 'osmat-acp',
         taskTitle: session.title,
-        collabMode: parseDispatchMode(params.collabMode),
+        collabMode: requestedCollabMode,
         writeScope: parseWriteScopeInput(params.writeScope),
+        slotId: requestedSlotId,
       });
       if (!prep.ok) {
         emit(formatRpcError(reqId, -32602, prep.error || 'Workspace collaboration lease rejected.'));

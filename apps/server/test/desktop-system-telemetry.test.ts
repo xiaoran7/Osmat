@@ -188,4 +188,50 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     expect(snap?.memory.usedPct).toBe(50);
     expect(snap?.disk).toEqual({ mount: 'C:\\', totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null });
   });
+
+  it('isolates forced probes from non-forced inFlight, coalesces concurrent forced calls, and blocks stale cache overwrites', async () => {
+    const frozenCpu = [{ model: 'Test CPU', speed: 3000, times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 } }];
+    let memCall = 0;
+    const freememByCall = [100 * 1024 ** 2, 200 * 1024 ** 2];
+    const svc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.7',
+      probes: {
+        cpus: () => frozenCpu,
+        totalmem: () => 1024 * 1024 ** 2,
+        freemem: () => freememByCall[memCall++] ?? 300 * 1024 ** 2,
+        statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1000, bfree: 500, bavail: 500, files: 0, ffree: 0 }),
+      },
+    });
+
+    const origSetTimeout = globalThis.setTimeout;
+    let sampleDelayIdx = 0;
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (ms === 140) {
+        const adjusted = sampleDelayIdx++ === 0 ? 180 : 20;
+        return origSetTimeout(fn, adjusted, ...args);
+      }
+      return origSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout;
+
+    try {
+      const nonForcedPromise = svc.getSnapshot(false);
+      const forcedPromise1 = svc.getSnapshot(true);
+      const forcedPromise2 = svc.getSnapshot(true);
+      const [forced1, forced2] = await Promise.all([forcedPromise1, forcedPromise2]);
+      expect(forced1.memory.availableBytes).toBe(100 * 1024 ** 2);
+      expect(forced2.sampledAt).toBe(forced1.sampledAt);
+
+      const slowerNonForced = await nonForcedPromise;
+      expect(slowerNonForced.memory.availableBytes).toBe(200 * 1024 ** 2);
+      expect(memCall).toBe(2);
+
+      // Slower non-forced probe completing after the newer forced probe must not overwrite cached forced metrics.
+      const cached = await svc.getSnapshot(false);
+      expect(cached.cached).toBe(true);
+      expect(cached.memory.availableBytes).toBe(100 * 1024 ** 2);
+      expect(cached.sampledAt).toBe(forced1.sampledAt);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
 });
