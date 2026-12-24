@@ -7,7 +7,10 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
+import { SettingsChatPanel } from '../src/components/SettingsChatAndNotifPanels';
+import { I18nProvider } from '../src/i18n/messages';
 import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import {
   getPendingPreferenceCount,
@@ -17,6 +20,7 @@ import {
   resetRemotePreferenceStateForTest,
   sessionChoice,
   setRemotePreferenceScope,
+  subscribeRemoteComposerSyncStatus,
   syncPendingChoices,
   syncSessionChoice,
 } from '../src/state/remoteSessionPreferences';
@@ -34,10 +38,12 @@ import {
   readScopedSessionDraft,
   resetDraftEndpointCapabilities,
   setDraftEndpointCapability,
+  subscribeDraftEndpointCapability,
   type SharedDraftErrorKind,
   type SharedDraftSnapshot,
   type SharedDraftStatus,
 } from '../src/state/useSharedDraft';
+import type { OsmatProductStore } from '../src/types/product';
 import { writeSessionDraft } from '../src/utils/experienceContinuity';
 
 function stubStorageWindow() {
@@ -58,6 +64,7 @@ function stubStorageWindow() {
   });
   vi.stubGlobal('document', {
     hidden: false,
+    documentElement: { lang: 'zh-CN' },
     addEventListener: (ev: string, fn: () => void) => { (docListeners.get(ev) ?? docListeners.set(ev, new Set()).get(ev)!).add(fn); },
     removeEventListener: (ev: string, fn: () => void) => { docListeners.get(ev)?.delete(fn); },
   });
@@ -198,6 +205,85 @@ describe('Remote preferences (#90) — partitioning, revision/ABA guards & 404 b
     expect(a.explicitAccount).toBe(true);
     expect(a.account).toBeTruthy();
     expect(a.account).not.toBe(b.account);
+  });
+
+  it('notifies subscribers on capability/scope transitions and renders AgentHubComposer notice only on unsupported gateways', async () => {
+    const listener = vi.fn();
+    const unsub = subscribeRemoteComposerSyncStatus(listener);
+    const baseSession: RemoteSessionInfo = {
+      runnerId: 'pc',
+      hubSessionId: 'hub-ui-1',
+      agent: 'codex',
+      workspacePath: '/repo',
+      title: 'Composer Notice Check',
+      online: true,
+      controlConnected: true,
+      executionState: 'idle',
+      composer: { revision: 1, model: 'o3', effort: 'low', permissionMode: 'auto' },
+    };
+    const renderComposer = (session: RemoteSessionInfo, isEn = false) => renderToStaticMarkup(createElement(AgentHubComposer, {
+      session,
+      runnerLabel: 'demo-pc',
+      isMobile: false,
+      isEn,
+      isRemoteRunning: false,
+      cmdBusy: false,
+      browserOnline: true,
+      promptDraft: '',
+      queuedPrompt: '',
+      attachments: [],
+      setAttachments: vi.fn(),
+      onPromptDraftChange: vi.fn(),
+      onSubmitPrompt: async () => {},
+      onInterrupt: vi.fn(),
+      onFlushQueuedNow: vi.fn(),
+      onEditQueued: vi.fn(),
+      onCancelQueued: vi.fn(),
+    }));
+
+    setRemotePreferenceScope({ endpoint: 'https://modern.example', account: 'acct-1' });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(renderComposer(baseSession)).not.toContain('data-composer-sync-capability="unsupported"');
+
+    // Business 404s never mark gateway unsupported and never show the unsupported notice
+    for (const code of ['session_not_found', 'device_not_found', 'runner_not_found']) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ error: code }, { status: 404 })));
+      rememberRemoteSession(baseSession.runnerId, baseSession.hubSessionId, { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' });
+      await syncSessionChoice(baseSession);
+      expect(getRemoteComposerSyncStatus()).toBe('supported');
+      expect(renderComposer(baseSession)).not.toContain('data-composer-sync-capability="unsupported"');
+    }
+
+    // Omitted session.composer notifies subscribers and renders bilingual local-only notice
+    const oldSession: RemoteSessionInfo = { ...baseSession, composer: undefined };
+    setRemotePreferenceScope({ endpoint: 'https://legacy-omit.example', account: 'acct-1' });
+    const countBeforeOmit = listener.mock.calls.length;
+    syncPendingChoices([oldSession]);
+    expect(listener.mock.calls.length).toBe(countBeforeOmit + 1);
+    const zhHtml = renderComposer(oldSession, false);
+    expect(zhHtml).toContain('role="status"');
+    expect(zhHtml).toContain('data-composer-sync-capability="unsupported"');
+    expect(zhHtml).toContain('仅保存在本机');
+    const enHtml = renderComposer(oldSession, true);
+    expect(enHtml).toContain('data-composer-sync-capability="unsupported"');
+    expect(enHtml).toContain('Model, effort &amp; permission changes stay on this device');
+
+    // HTTP 404 (route_not_found), 405, 501 notify subscribers and render unsupported notice
+    for (const [status, code] of [[404, 'route_not_found'], [405, 'method_not_allowed'], [501, 'not_implemented']] as const) {
+      setRemotePreferenceScope({ endpoint: `https://legacy-${status}.example`, account: 'acct-1' });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ error: code }, { status })));
+      rememberRemoteSession(baseSession.runnerId, baseSession.hubSessionId, { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' });
+      const countBeforeErr = listener.mock.calls.length;
+      await syncSessionChoice(baseSession);
+      expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+      expect(listener.mock.calls.length).toBeGreaterThan(countBeforeErr);
+      expect(renderComposer(baseSession, true)).toContain('data-composer-sync-capability="unsupported"');
+    }
+
+    unsub();
+    const callsAfterUnsub = listener.mock.calls.length;
+    setRemotePreferenceScope({ endpoint: 'https://other.example', account: 'acct-2' });
+    expect(listener.mock.calls.length).toBe(callsAfterUnsub);
   });
 });
 
@@ -412,5 +498,77 @@ describe('Shared draft sync (#94) — scoped isolation, single-POST writes & 404
       onDispatchPayload: async () => true,
     }));
     expect(disabledHtml).not.toContain('data-draft-capability="unsupported"');
+  });
+
+  it('notifies draft capability subscribers and renders inline SettingsChatPanel notice only when active gateway is unsupported', async () => {
+    vi.useFakeTimers();
+    const endpoint = 'https://settings-gw.example.com';
+    const listener = vi.fn();
+    const unsub = subscribeDraftEndpointCapability(listener);
+
+    const fakeStore = {
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'web' },
+      settings: { startInstruction: '' },
+      skills: [],
+      pushToast: vi.fn(),
+      updateSettings: vi.fn(async () => true),
+    } as unknown as OsmatProductStore;
+
+    const renderSettingsChat = (locale: 'zh' | 'en' = 'zh') => renderToStaticMarkup(
+      createElement(I18nProvider, {
+        locale,
+        children: createElement(SettingsChatPanel, {
+          store: fakeStore,
+          prefs: DEFAULT_UI_PREFS,
+          updateUiPrefs: vi.fn(),
+          draftEndpoint: endpoint,
+        }),
+      }),
+    );
+
+    expect(renderSettingsChat('zh')).not.toContain('data-draft-capability="unsupported"');
+
+    // Business 404s must never trigger unsupported notice in Settings
+    for (const code of ['session_not_found', 'device_not_found', 'runner_not_found']) {
+      const engine = createSharedDraftSync({
+        path: '/sessions/pc/hub/queue',
+        storageKey: buildDraftStorageKey('/sessions/pc/hub/queue', { endpoint, account: 'user:alice' }),
+        endpoint,
+        getText: () => '',
+        setText: () => {},
+        onConflict: () => {},
+        onStatus: () => {},
+        requestFn: async () => { throw Object.assign(new Error(code), { status: 404, code }); },
+      });
+      engine.start();
+      await vi.advanceTimersByTimeAsync(0);
+      engine.stop();
+      expect(getDraftEndpointCapability(endpoint)).not.toBe('unsupported');
+      expect(renderSettingsChat('zh')).not.toContain('data-draft-capability="unsupported"');
+    }
+
+    // Marking endpoint unsupported notifies listeners and renders inline notice in Settings
+    setDraftEndpointCapability(endpoint, 'unsupported');
+    expect(listener).toHaveBeenCalledTimes(1);
+    setDraftEndpointCapability(endpoint, 'unsupported');
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const zhHtml = renderSettingsChat('zh');
+    expect(zhHtml).toContain('role="status"');
+    expect(zhHtml).toContain('data-draft-capability="unsupported"');
+    expect(zhHtml).toContain('当前网关不支持草稿同步');
+
+    const enHtml = renderSettingsChat('en');
+    expect(enHtml).toContain('data-draft-capability="unsupported"');
+    expect(enHtml).toContain('Active gateway does not support shared drafts');
+
+    resetDraftEndpointCapabilities();
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(renderSettingsChat('zh')).not.toContain('data-draft-capability="unsupported"');
+
+    unsub();
+    setDraftEndpointCapability(endpoint, 'unsupported');
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 });
