@@ -5,6 +5,7 @@ use crate::safety_gate::{
     collect_self_set_and_exe_map, evaluate_window_gate,
     extract_exe_basename_lower, get_process_integrity, get_self_pid_and_integrity_cached,
 };
+use crate::uia_pid_gate::UiaPidGate;
 pub use crate::window_capture::{
     capture_window_printwindow, two_hop_barrier_probe, DesktopPrintWindowResult,
 };
@@ -606,45 +607,12 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
 
     let walk_result = with_thread_uia(|session| unsafe {
         let (uia, walker, cache_req) = session.refs();
-        let mut pid_gate_cache: HashMap<u32, Result<(), String>> = HashMap::with_capacity(4);
-        let mut verify_elem_pid = |pid_res: windows::core::Result<i32>| -> Result<(), String> {
-            let pid_i32 = pid_res
-                .map_err(|e| format!("Gate4_UiaProcessIdUnavailable: CachedProcessId failed: {e}"))?;
-            if pid_i32 <= 0 {
-                return Err("Gate4_UiaProcessIdInvalid: non-positive element ProcessId".to_string());
-            }
-            let elem_pid = pid_i32 as u32;
-            pid_gate_cache
-                .entry(elem_pid)
-                .or_insert_with(|| {
-                    let exe_name = exe_by_pid
-                        .get(&elem_pid)
-                        .cloned()
-                        .unwrap_or_else(|| query_process_exe_name(elem_pid));
-                    let (_, target_rid) = resolve_target_integrity(elem_pid);
-                    let gate = evaluate_window_gate(
-                        &exe_name,
-                        "Windows.UI.Core.CoreWindow",
-                        elem_pid,
-                        target_rid,
-                        self_rid,
-                        &self_set_pids,
-                    );
-                    if gate.gate_allowed {
-                        Ok(())
-                    } else {
-                        Err(gate.blocked_reason.unwrap_or_else(|| {
-                            "Blocked by UIA CachedProcessId safety gate".to_string()
-                        }))
-                    }
-                })
-                .clone()
-        };
+        let mut pid_gate = UiaPidGate::new(&self_set_pids, &exe_by_pid, self_rid);
 
         let root = uia
             .ElementFromHandleBuildCache(hwnd, cache_req)
             .map_err(|e| format!("ElementFromHandleBuildCache failed: {e}"))?;
-        verify_elem_pid(root.CachedProcessId())?;
+        pid_gate.verify_elem_pid(root.CachedProcessId())?;
 
         // Bounded BFS with single-IPC CacheRequest per element: stops immediately at `cap`
         // instead of traversing thousands of descendants via uncached `FindAll(TreeScope_Descendants)`.
@@ -672,7 +640,7 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
                         }
                     }
                 }
-                verify_elem_pid(child_pid_res)?;
+                pid_gate.verify_elem_pid(child_pid_res)?;
 
                 // Fail-closed: if CachedIsPassword fails over COM, treat field as password and redact.
                 let is_password = child
