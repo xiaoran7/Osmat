@@ -1,0 +1,571 @@
+/**
+ * Behavioral regression tests for `useAgentHubStore` auth-expired polling pause and recovery.
+ * Verifies:
+ * - HTTP 401/403 stop background `/v3/remote/sessions` polling (0 polls over 5 minutes) and `preloader.resync()`.
+ * - Background wake skips refresh while `authPaused` is true, while manual `refreshSnapshot` still runs.
+ * - `osmat:hub-token-ready` clears `authPaused`, resets backoff, and triggers immediate refresh.
+ * - HTTP 429 and 5xx keep `authError: false` and continue normal exponential backoff polling.
+ * Author: Tanner
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+type Cleanup = (() => void) | void;
+interface EffectSlot {
+  deps?: unknown[];
+  cleanup?: Cleanup;
+}
+
+function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+const reactHarness = vi.hoisted(() => {
+  let states: unknown[] = [];
+  let refs: Array<{ current: unknown }> = [];
+  let memos: Array<{ deps?: unknown[]; value: unknown }> = [];
+  let effects: EffectSlot[] = [];
+  let pendingEffects: Array<{ idx: number; fn: () => Cleanup; deps?: unknown[] }> = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+  let renderFn: (() => unknown) | null = null;
+  let renderScheduled = false;
+  let latestResult: unknown = null;
+
+  const flushEffects = () => {
+    const batch = pendingEffects;
+    pendingEffects = [];
+    for (const item of batch) {
+      const slot = effects[item.idx];
+      if (slot?.cleanup) slot.cleanup();
+      effects[item.idx] = { deps: item.deps, cleanup: item.fn() };
+    }
+  };
+
+  const render = () => {
+    renderScheduled = false;
+    if (!renderFn) return latestResult;
+    stateIdx = 0;
+    refIdx = 0;
+    memoIdx = 0;
+    effectIdx = 0;
+    latestResult = renderFn();
+    flushEffects();
+    return latestResult;
+  };
+
+  const scheduleRender = () => {
+    if (renderScheduled || !renderFn) return;
+    renderScheduled = true;
+    queueMicrotask(() => {
+      if (renderScheduled) render();
+    });
+  };
+
+  return {
+    reset() {
+      for (const slot of effects) {
+        if (slot?.cleanup) slot.cleanup();
+      }
+      states = [];
+      refs = [];
+      memos = [];
+      effects = [];
+      pendingEffects = [];
+      renderFn = null;
+      renderScheduled = false;
+      latestResult = null;
+    },
+    mount<T>(fn: () => T): { get: () => T; rerender: () => T; unmount: () => void } {
+      this.reset();
+      renderFn = fn;
+      render();
+      return {
+        get: () => latestResult as T,
+        rerender: () => render() as T,
+        unmount: () => this.reset(),
+      };
+    },
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const idx = stateIdx++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        const prev = states[idx] as T;
+        const resolved = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+        if (Object.is(prev, resolved)) return;
+        states[idx] = resolved;
+        scheduleRender();
+      };
+      return [states[idx] as T, setState];
+    },
+    useRef<T>(initial: T): { current: T } {
+      const idx = refIdx++;
+      if (!(idx in refs)) refs[idx] = { current: initial };
+      return refs[idx] as { current: T };
+    },
+    useMemo<T>(factory: () => T, deps?: unknown[]): T {
+      const idx = memoIdx++;
+      const slot = memos[idx];
+      if (!slot || depsChanged(slot.deps, deps)) {
+        const value = factory();
+        memos[idx] = { deps, value };
+        return value;
+      }
+      return slot.value as T;
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]): T {
+      return this.useMemo(() => fn, deps);
+    },
+    useEffect(fn: () => Cleanup, deps?: unknown[]) {
+      const idx = effectIdx++;
+      const slot = effects[idx];
+      if (!slot || depsChanged(slot.deps, deps)) {
+        pendingEffects.push({ idx, fn, deps });
+      }
+    },
+    useSyncExternalStore<T>(subscribe: (onStoreChange: () => void) => () => void, getSnapshot: () => T): T {
+      const snap = getSnapshot();
+      this.useEffect(() => subscribe(() => scheduleRender()), [subscribe]);
+      return snap;
+    },
+  };
+});
+
+const preloaderSpy = vi.hoisted(() => ({
+  resync: vi.fn(),
+  clear: vi.fn(),
+  update: vi.fn(),
+  warm: vi.fn(),
+  accept: vi.fn(),
+  waitInFlight: vi.fn(async () => false),
+}));
+
+const wakeSpy = vi.hoisted(() => ({
+  trigger: null as ((args: { staleThresholdMs: number }) => void) | null,
+}));
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useState: reactHarness.useState.bind(reactHarness),
+    useRef: reactHarness.useRef.bind(reactHarness),
+    useMemo: reactHarness.useMemo.bind(reactHarness),
+    useCallback: reactHarness.useCallback.bind(reactHarness),
+    useEffect: reactHarness.useEffect.bind(reactHarness),
+    useLayoutEffect: reactHarness.useEffect.bind(reactHarness),
+    useSyncExternalStore: reactHarness.useSyncExternalStore.bind(reactHarness),
+    useContext: (ctx: { _currentValue?: unknown }) => ctx._currentValue,
+  };
+});
+
+vi.mock('../src/state/agentHubPreload', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/state/agentHubPreload')>();
+  return {
+    ...actual,
+    createRemotePreloader: () => preloaderSpy,
+  };
+});
+
+vi.mock('../src/state/agentHubWake', () => ({
+  createAgentHubWakeController: (opts: { onWake: (args: { staleThresholdMs: number }) => void }) => {
+    wakeSpy.trigger = opts.onWake;
+    return {
+      attach: () => () => {
+        if (wakeSpy.trigger === opts.onWake) wakeSpy.trigger = null;
+      },
+    };
+  },
+}));
+
+const streamSpy = vi.hoisted(() => ({
+  onEvent: null as ((env: Record<string, unknown>) => void) | null,
+}));
+
+vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/agenthubRemoteClient')>();
+  return {
+    ...actual,
+    subscribeRemoteStream: (_after: number, onEvent: (env: Record<string, unknown>) => void) => {
+      streamSpy.onEvent = onEvent;
+      return () => {
+        if (streamSpy.onEvent === onEvent) streamSpy.onEvent = null;
+      };
+    },
+    reviveRemoteStreams: vi.fn(() => true),
+  };
+});
+
+import { useAgentHubStore } from '../src/state/useAgentHubStore';
+
+function createMockWindow() {
+  const listeners = new Map<string, Set<EventListener>>();
+  return {
+    location: {
+      href: 'https://osmat.example.test/',
+      hostname: 'osmat.example.test',
+      protocol: 'https:',
+      origin: 'https://osmat.example.test',
+      port: '',
+      pathname: '/',
+    },
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    addEventListener(type: string, fn: EventListener) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: EventListener) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event: Event) {
+      const set = listeners.get(event.type);
+      if (!set) return true;
+      for (const fn of [...set]) fn(event);
+      return true;
+    },
+    listenerCount(type: string): number {
+      return listeners.get(type)?.size ?? 0;
+    },
+  };
+}
+
+function setupBrowserGlobals() {
+  const mockWin = createMockWindow();
+  vi.stubGlobal('window', mockWin);
+  vi.stubGlobal('document', {
+    hidden: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  });
+  vi.stubGlobal('navigator', { onLine: true });
+  return mockWin;
+}
+
+describe('useAgentHubStore auth-expired polling pause', () => {
+  afterEach(() => {
+    reactHarness.reset();
+    preloaderSpy.resync.mockReset();
+    preloaderSpy.clear.mockReset();
+    preloaderSpy.update.mockReset();
+    wakeSpy.trigger = null;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('stops background /v3/remote/sessions polling and preloader.resync on HTTP 401, skips wake, allows manual refresh, and resumes on osmat:hub-token-ready', async () => {
+    vi.useFakeTimers();
+    const mockWin = setupBrowserGlobals();
+
+    let mode: '401' | '200' = '401';
+    let sessionFetchCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/sessions')) {
+        sessionFetchCount += 1;
+        if (mode === '401') {
+          return Response.json({ error: 'unauthorized', message: 'Session expired' }, { status: 401 });
+        }
+        return Response.json({ ok: true, cursor: 42, runners: [], sessions: [] }, { status: 200 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test',
+      hasAgentHubAuth: true,
+      onToast: () => {},
+    }));
+
+    // Initial mount snapshot hits 401 and pauses background polling
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(1);
+    expect(mounted.get().error).toContain('401');
+    preloaderSpy.resync.mockClear();
+
+    // Advance 5 full minutes: 0 background polls and 0 preloader.resync() calls
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(sessionFetchCount).toBe(1);
+    expect(preloaderSpy.resync).not.toHaveBeenCalled();
+
+    // Background wake is skipped while authPaused is true
+    wakeSpy.trigger?.({ staleThresholdMs: 0 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionFetchCount).toBe(1);
+    expect(preloaderSpy.resync).not.toHaveBeenCalled();
+
+    // Explicit manual refreshSnapshot still runs
+    await mounted.get().refreshSnapshot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(2);
+
+    // Still paused after manual refresh returns 401
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sessionFetchCount).toBe(2);
+
+    // Re-authentication via osmat:hub-token-ready immediately resumes ONCE and clears error
+    mode = '200';
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(3);
+    expect(mounted.get().error).toBe('');
+
+    // Additional token-ready events while unpaused do not trigger redundant refreshes
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(3);
+
+    // After recovery, preloader.resync() interval resumes
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(preloaderSpy.resync).toHaveBeenCalled();
+
+    mounted.unmount();
+    expect(mockWin.listenerCount('osmat:hub-token-ready')).toBe(0);
+  });
+
+  it('stops background /v3/remote/sessions polling and preloader.resync on HTTP 403', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let sessionFetchCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/v3/remote/sessions')) {
+        sessionFetchCount += 1;
+        return Response.json({ error: 'forbidden', message: 'Access denied' }, { status: 403 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test',
+      hasAgentHubAuth: true,
+      onToast: () => {},
+    }));
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(1);
+    expect(mounted.get().error).toContain('403');
+    preloaderSpy.resync.mockClear();
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(sessionFetchCount).toBe(1);
+    expect(preloaderSpy.resync).not.toHaveBeenCalled();
+
+    mounted.unmount();
+  });
+
+  it('keeps normal exponential backoff polling active on HTTP 429 and 503', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    for (const status of [429, 503] as const) {
+      let sessionFetchCount = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes('/v3/remote/sessions')) {
+          sessionFetchCount += 1;
+          return Response.json(
+            { error: status === 429 ? 'rate_limited' : 'service_unavailable' },
+            { status },
+          );
+        }
+        return Response.json({ ok: true }, { status: 200 });
+      }));
+
+      const mounted = reactHarness.mount(() => useAgentHubStore({
+        agentHubBaseUrl: 'https://hub.example.test',
+        hasAgentHubAuth: true,
+        onToast: () => {},
+      }));
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionFetchCount).toBe(1);
+      preloaderSpy.resync.mockClear();
+
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(sessionFetchCount).toBeGreaterThanOrEqual(10);
+      expect(preloaderSpy.resync).toHaveBeenCalled();
+
+      mounted.unmount();
+    }
+  });
+
+  it('preserves pending-receipt waiting and active history loading on accepted receipt frames', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let detailFetches = 0;
+    let hasHistoryEvent = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/events')) {
+        return Response.json({
+          ok: true,
+          next_cursor: hasHistoryEvent ? 12 : 10,
+          has_more: false,
+          events: hasHistoryEvent
+            ? [{
+              cursor: 12,
+              runner_id: 'r1',
+              payload: {
+                event: {
+                  kind: 'item/agentMessage/delta',
+                  hub_session_id: 'hub-1',
+                  raw: { params: { delta: 'hello' } },
+                },
+              },
+            }]
+            : [],
+        }, { status: 200 });
+      }
+      if (url.includes('/v3/remote/sessions/r1/hub-1')) {
+        detailFetches += 1;
+        return Response.json({
+          ok: true,
+          cursor: hasHistoryEvent ? 12 : 10,
+          binding: {
+            runner_id: 'r1',
+            hub_session_id: 'hub-1',
+            provider_session_id: 'prov-1',
+            execution_state: 'running',
+            control_connected: true,
+          },
+          commands: hasHistoryEvent
+            ? [{
+              command: { client_cmd_id: 'cmd-1', status: 'executed', command: { action: 'send_prompt', text: 'hi' } },
+              receipt: { status: 'accepted', client_cmd_id: 'cmd-1' },
+            }]
+            : [{
+              command: { client_cmd_id: 'cmd-1', status: 'pending', command: { action: 'send_prompt', text: 'hi' } },
+              receipt: null,
+            }],
+        }, { status: 200 });
+      }
+      if (url.includes('/v3/remote/sessions')) {
+        return Response.json({
+          ok: true,
+          cursor: 10,
+          runners: [{ id: 'r1', online: true, host_generation: 'g1', device_name: 'PC', has_full_discovery: true, models: [] }],
+          sessions: [{
+            runner_id: 'r1',
+            hub_session_id: 'hub-1',
+            provider_session_id: 'prov-1',
+            online: true,
+            control_connected: true,
+            execution_state: 'running',
+          }],
+        }, { status: 200 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test',
+      hasAgentHubAuth: true,
+      initialTarget: { runnerId: 'r1', hubSessionId: 'hub-1' },
+      onToast: () => {},
+    }));
+
+    // Initial mount loads snapshot and session detail; pending command keeps loadingHistory true
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detailFetches).toBeGreaterThanOrEqual(1);
+    expect(mounted.get().loadingHistory).toBe(true);
+
+    // Accepted receipt frame triggers background history reload and settles loadingHistory to false
+    hasHistoryEvent = true;
+    const beforeReceiptFetches = detailFetches;
+    streamSpy.onEvent?.({
+      cursor: 11,
+      runner_id: 'r1',
+      payload: {
+        receipt: {
+          client_cmd_id: 'cmd-1',
+          hub_session_id: 'hub-1',
+          status: 'accepted',
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(detailFetches).toBeGreaterThan(beforeReceiptFetches);
+    expect(mounted.get().loadingHistory).toBe(false);
+    expect(mounted.get().historyFailed).toBe(false);
+
+    mounted.unmount();
+  });
+
+  it('aborts and epoch-fences old gateway snapshot responses on endpoint switch so stale 401/200 never writes back', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let resolveOldGateway: ((res: Response) => void) | null = null;
+    let oldSignal: AbortSignal | undefined;
+    let currentHub = 'https://hub-old.example.test';
+    let fetchCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/sessions')) {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          oldSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveOldGateway = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({
+          ok: true,
+          cursor: 88,
+          runners: [{ id: 'runner-new', online: true, host_generation: 'g-new', device_name: 'NewPC', has_full_discovery: true, models: [] }],
+          sessions: [],
+        }, { status: 200 }));
+      }
+      return Promise.resolve(Response.json({ ok: true }, { status: 200 }));
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: currentHub,
+      hasAgentHubAuth: true,
+      onToast: () => {},
+    }));
+
+    expect(fetchCount).toBe(1);
+    expect(oldSignal?.aborted).toBe(false);
+
+    // Switch to new gateway while old gateway snapshot is still in flight
+    currentHub = 'https://hub-new.example.test';
+    mounted.rerender();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Old gateway request signal must be aborted by createSnapshotRequestRunner
+    expect(oldSignal?.aborted).toBe(true);
+    expect(mounted.get().runners.map((r) => r.id)).toEqual(['runner-new']);
+    expect(mounted.get().error).toBe('');
+
+    // Even if old gateway resolves late with 401/runners despite abort, epoch + signal fencing blocks write-back and auth pause
+    resolveOldGateway?.(Response.json({ error: 'unauthorized', message: 'Old gateway expired' }, { status: 401 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mounted.get().runners.map((r) => r.id)).toEqual(['runner-new']);
+    expect(mounted.get().error).toBe('');
+
+    // New gateway poller must remain unpaused and keep working
+    preloaderSpy.resync.mockClear();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(preloaderSpy.resync).toHaveBeenCalled();
+
+    mounted.unmount();
+  });
+});
