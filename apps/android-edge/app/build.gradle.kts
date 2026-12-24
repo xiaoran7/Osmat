@@ -42,9 +42,22 @@ val prepareSpeechModel = tasks.register("prepareSpeechModel") {
     }
 }
 
-val webDistDir = rootProject.file("../../apps/web/dist")
-val webSrcDir = rootProject.file("../../apps/web/src")
-val webIndexFile = file("${webDistDir.absolutePath}/index.html")
+val repoRoot = rootProject.file("../..")
+val webDistDir = repoRoot.resolve("apps/web/dist")
+val webIndexFile = webDistDir.resolve("index.html")
+val webWatchedDirs = listOf(
+    repoRoot.resolve("apps/web/src"),
+    repoRoot.resolve("apps/web/public"),
+    repoRoot.resolve("packages/protocol/src"),
+    repoRoot.resolve("packages/harness/src"),
+    repoRoot.resolve("packages/mobile-bridge/src"),
+    repoRoot.resolve("packages/plugins/src"),
+)
+val webWatchedFiles = listOf(
+    repoRoot.resolve("apps/web/package.json"),
+    repoRoot.resolve("apps/web/index.html"),
+    repoRoot.resolve("apps/web/vite.config.ts"),
+)
 val webAssetStamp: String = if (webDistDir.isDirectory && webIndexFile.exists()) {
     val digest = MessageDigest.getInstance("SHA-256")
     val distFiles = webDistDir.walkTopDown()
@@ -71,32 +84,42 @@ val isPackagingBuild = gradle.startParameter.taskNames.any { taskName ->
         taskName.contains("install", ignoreCase = true)
 }
 
-val syncWebWorkbenchAssets = tasks.register<Sync>("syncWebWorkbenchAssets") {
-    doFirst {
-        if (isPackagingBuild) {
-            if (!webIndexFile.exists()) {
-                throw GradleException(
-                    "Missing apps/web/dist/index.html. Run `npm --workspace @osmat/web run build` before assembling Android APK.",
-                )
-            }
-            if (webAssetStamp == "missing") {
-                throw GradleException(
-                    "Invalid WEB_ASSET_STAMP=\"missing\" for packaging build. Run `npm --workspace @osmat/web run build` before invoking Gradle.",
-                )
-            }
-            if (webSrcDir.exists()) {
-                val distMtime = webIndexFile.lastModified()
-                val newestSrc = webSrcDir.walkTopDown()
-                    .filter { it.isFile }
-                    .maxByOrNull { it.lastModified() }
-                if (newestSrc != null && newestSrc.lastModified() > distMtime + 2_000L) {
-                    throw GradleException(
-                        "Stale apps/web/dist/index.html (older than ${newestSrc.name}). Run `npm --workspace @osmat/web run build` before assembling Android APK.",
-                    )
-                }
-            }
+val verifyWebWorkbenchAssetsFresh = tasks.register("verifyWebWorkbenchAssetsFresh") {
+    onlyIf {
+        isPackagingBuild || gradle.startParameter.taskNames.any {
+            it.endsWith("verifyWebWorkbenchAssetsFresh", ignoreCase = true)
         }
     }
+    outputs.upToDateWhen { false }
+    doLast {
+        if (!webIndexFile.exists()) {
+            throw GradleException(
+                "Missing apps/web/dist/index.html. Run `npm --workspace @osmat/web run build` before assembling Android APK.",
+            )
+        }
+        if (webAssetStamp == "missing") {
+            throw GradleException(
+                "Invalid WEB_ASSET_STAMP=\"missing\" for packaging build. Run `npm --workspace @osmat/web run build` before invoking Gradle.",
+            )
+        }
+        val distMtime = webIndexFile.lastModified()
+        val newestSrc = (
+            webWatchedDirs.asSequence()
+                .filter { it.isDirectory }
+                .flatMap { it.walkTopDown().filter { file -> file.isFile } } +
+                webWatchedFiles.asSequence().filter { it.isFile }
+            ).maxByOrNull { it.lastModified() }
+        if (newestSrc != null && newestSrc.lastModified() > distMtime + 2_000L) {
+            val relPath = newestSrc.relativeTo(repoRoot).invariantSeparatorsPath
+            throw GradleException(
+                "Stale apps/web/dist/index.html (older than $relPath). Run `npm --workspace @osmat/web run build` before assembling Android APK.",
+            )
+        }
+    }
+}
+
+val syncWebWorkbenchAssets = tasks.register<Sync>("syncWebWorkbenchAssets") {
+    dependsOn(verifyWebWorkbenchAssetsFresh)
     if (webDistDir.exists()) {
         from(webDistDir) {
             exclude("wallpapers/osma-desktop.webp")

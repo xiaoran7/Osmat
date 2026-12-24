@@ -154,4 +154,73 @@ class AgentHubFcmPayloadHandlerTest {
         )
         assertEquals(NotificationCompat.CATEGORY_MESSAGE, errAction.category)
     }
+
+    @Test
+    fun `parses server-hub dual-field and legacy camelCase approval and cancel_approval payloads`() {
+        val dualAppr1 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "approval",
+                    "sessionId" to "sess_1",
+                    "approval_id" to "appr-101",
+                    "approvalId" to "appr-101",
+                    "event_id" to "osmat:approval:appr-101",
+                    "title" to "等待确认：exec_shell",
+                    "body" to "POLICY: confirm 1",
+                ),
+            ),
+        )
+        val legacyAppr2 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "approval",
+                    "sessionId" to "sess_1",
+                    "approvalId" to "appr-102",
+                    "title" to "等待确认：exec_shell",
+                    "body" to "POLICY: confirm 2",
+                ),
+            ),
+        )
+        assertEquals("approval", dualAppr1.kind)
+        assertEquals("appr-101", dualAppr1.targetId)
+        assertEquals("approval", legacyAppr2.kind)
+        assertEquals("appr-102", legacyAppr2.targetId)
+        assertTrue(dualAppr1.notifId != legacyAppr2.notifId)
+
+        val cancelDual = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Cancel>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "cancel_approval", "approval_id" to "appr-101", "approvalId" to "appr-101", "sessionId" to "sess_1"),
+            ),
+        )
+        val cancelLegacy = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Cancel>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "cancel_approval", "approvalId" to "appr-102", "sessionId" to "sess_1"),
+            ),
+        )
+        assertEquals(dualAppr1.notifId, cancelDual.notifId)
+        assertEquals("approval", cancelDual.kind)
+        assertEquals("appr-101", cancelDual.targetId)
+        assertEquals(legacyAppr2.notifId, cancelLegacy.notifId)
+        assertEquals("approval", cancelLegacy.kind)
+        assertEquals("appr-102", cancelLegacy.targetId)
+    }
+
+    @Test
+    fun `reads turn_id with fallback to runId and separates rapid replies by event_id`() {
+        assertEquals("turn-1", AgentHubFcmPayloadHandler.readTurnId(mapOf("turn_id" to "turn-1", "runId" to "run-legacy")))
+        assertEquals("run-legacy", AgentHubFcmPayloadHandler.readTurnId(mapOf("runId" to "run-legacy")))
+        assertEquals("", AgentHubFcmPayloadHandler.readTurnId(emptyMap()))
+
+        val reply1 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "reply", "sessionId" to "sess_1", "event_id" to "osmat:reply:sess_1:run-1", "turn_id" to "run-1", "body" to "第一轮"),
+            ),
+        )
+        val reply2 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "reply", "sessionId" to "sess_1", "event_id" to "osmat:reply:sess_1:run-2", "turn_id" to "run-2", "body" to "第二轮"),
+            ),
+        )
+        assertTrue(reply1.notifId != reply2.notifId)
+    }
 }

@@ -24,6 +24,7 @@ import type {
   WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
+  ConnectionRuntimeMode,
   ProductToast,
   RightSidebarTabId,
   ScopedQueuedPrompt,
@@ -51,6 +52,7 @@ import {
   updateProductSession,
 } from './productApiClient';
 import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import { fetchProductSkills } from './productSkillsApi';
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
 export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
@@ -262,6 +264,8 @@ export function createBranchSwitcher(
 }
 
 export function useProductStoreAux(params: {
+  connectionMode: ConnectionRuntimeMode;
+  bootstrapSeq?: number;
   selectedWorkspacePath: string;
   setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
@@ -272,7 +276,7 @@ export function useProductStoreAux(params: {
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }) {
   const {
-    selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
     setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
   } = params;
 
@@ -352,16 +356,20 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) =>
       fetchProductWorkspaceFiles(
-        opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
+        opts?.workspacePath !== undefined ? opts.workspacePath : selectedWorkspacePath,
         subPath,
         opts?.recursive,
         opts?.onTruncated,
+        opts?.signal,
       ),
     [selectedWorkspacePath],
   );
-  const readWorkspaceFile = useCallback((relPath: string) => readProductWorkspaceFile(selectedWorkspacePath || undefined, relPath), [selectedWorkspacePath]);
+  const readWorkspaceFile = useCallback(
+    (relPath: string, signal?: AbortSignal) => readProductWorkspaceFile(selectedWorkspacePath, relPath, signal),
+    [selectedWorkspacePath],
+  );
 
   const mutateMemory = useCallback(
     async (input: {
@@ -378,42 +386,75 @@ export function useProductStoreAux(params: {
     [pushToast],
   );
 
+  const skillsSyncSeqRef = useRef(0);
+  useEffect(() => {
+    if (connectionMode !== 'server-hub') return;
+    const seq = ++skillsSyncSeqRef.current;
+    const ctrl = new AbortController();
+    void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
+      if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
+      setSkills(scoped);
+    });
+    return () => {
+      skillsSyncSeqRef.current += 1;
+      ctrl.abort();
+    };
+  }, [connectionMode, selectedWorkspacePath, bootstrapSeq]);
+
+  const syncScopedSkillsAfterMutation = useCallback(
+    async (fallbackSkills: SkillDocument[]) => {
+      const ws = selectedWorkspacePath.trim();
+      if (connectionMode === 'server-hub' && ws) {
+        const seq = ++skillsSyncSeqRef.current;
+        const scoped = await fetchProductSkills(ws);
+        if (seq !== skillsSyncSeqRef.current) return;
+        if (scoped) {
+          setSkills(scoped);
+          return;
+        }
+      }
+      setSkills(fallbackSkills);
+    },
+    [connectionMode, selectedWorkspacePath],
+  );
+
   const toggleSkill = useCallback(
     async (id: string, enabled: boolean) => {
       const res = await toggleProductSkill(id, enabled);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const createSkill = useCallback(
     async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
       const res = await createProductSkill(input);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const patchSkill = useCallback(
     async (id: string, patch: Partial<SkillDocument>) => {
       const res = await patchProductSkill(id, patch);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const deleteSkill = useCallback(
     async (id: string) => {
       const res = await deleteProductSkill(id);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const execTerminalCommand = useCallback(

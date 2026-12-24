@@ -355,10 +355,10 @@ export function deriveAgentHubSessionStatus(params: {
   const { executionState = '', controlConnected = false, desktopActive = false, online = true, pendingCount = 0, isEn = false } = params;
   const st = executionState.trim().toLowerCase();
 
-  if (pendingCount > 0 || st === 'awaiting_permission' || st === 'waiting_approval') {
+  if (pendingCount > 0 || (online && (st === 'awaiting_permission' || st === 'waiting_approval'))) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Approval' : '待审批', badgeKind: 'waiting' };
   }
-  if (st === 'awaiting_input' || st === 'waiting_input') {
+  if (online && (st === 'awaiting_input' || st === 'waiting_input')) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
   }
   if (isRemoteSessionRunning({ online, executionState: st, desktopActive, controlConnected })) {

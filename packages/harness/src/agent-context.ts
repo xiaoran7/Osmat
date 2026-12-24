@@ -11,6 +11,13 @@ import {
   messagesFromProjection,
 } from './agent-loop-helpers.js';
 import { estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
+import {
+  compactSingleLine,
+  extractAgedCheckpointSignals,
+  normalizeCompactionDoneItems,
+  selectBoundedDoneItems,
+  selectBoundedKeyDecisions,
+} from './checkpoint-extractor.js';
 
 export interface CheckpointRequest {
   trigger: CompactionPayload['trigger'];
@@ -19,6 +26,7 @@ export interface CheckpointRequest {
   keepRecentTurns: number;
   foldOnly?: boolean;
   nextSteps?: string[];
+  keyDecisions?: string[];
 }
 
 export function recallSession(entries: SessionTreeEntry[], leaf: string | null, query: string) {
@@ -191,17 +199,45 @@ export function prepareCheckpoint(params: {
   const first = branch.find(isCountedUserTurnEntry) ?? branch.find(entry => entry.kind === 'user' && !isManualCompactMetaEntry(entry));
   const primaryGoal = first?.content?.trim() || previous?.compaction?.goal?.trim() || request.goal.trim() || 'Continue the current task';
   const effectiveGoal = request.trigger === 'model-self-checkpoint' && request.goal.trim() ? request.goal.trim() : primaryGoal;
-  const focusSummary = request.trigger === 'manual' && request.summary.trim() ? `Focus: ${request.summary.trim()}` : request.summary.trim();
-  const notes = old
-    .filter(entry => entry.id !== first?.id && !isManualCompactMetaEntry(entry) && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
-    .slice(-6).map(entry => `${entry.kind}: ${entry.content!.slice(0, 180)}`);
-  const prior = previous?.compaction?.done.join('\n') ?? previous?.content;
-  const details = [...new Set([prior?.slice(-1200), ...notes, focusSummary, ...request.nextSteps ?? []].filter(Boolean))];
+  const trimmedSummary = request.summary.trim();
+  const focusNote = request.trigger === 'manual' && trimmedSummary ? `Focus: ${compactSingleLine(trimmedSummary, 220)}` : '';
+  const selfCheckpointNote = request.trigger === 'model-self-checkpoint' && trimmedSummary
+    ? `checkpoint: ${compactSingleLine(trimmedSummary, 240)}`
+    : '';
+  const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
+  const priorDone = normalizeCompactionDoneItems(previous?.compaction?.done, previous?.compaction ? undefined : previous?.content);
+  const done = selectBoundedDoneItems({
+    priorDone,
+    pinnedNew: [...aged.pinnedDone, ...(selfCheckpointNote ? [selfCheckpointNote] : [])],
+    genericNew: aged.genericNotes,
+  });
+  const keyDecisions = selectBoundedKeyDecisions({
+    priorDecisions: previous?.compaction?.keyDecisions,
+    newDecisions: [
+      ...aged.keyDecisions,
+      ...(focusNote ? [focusNote] : []),
+      ...(request.keyDecisions ?? []).map((item) => compactSingleLine(item, 220)).filter(Boolean),
+    ],
+  });
+  const inProgress = [
+    ...new Set(params.todos.filter((t) => t.status === 'in_progress').map((t) => t.title.trim()).filter(Boolean)),
+  ];
+  const nextSteps = [...new Set((request.nextSteps ?? []).map((s) => s.trim()).filter(Boolean))];
+  const mergedModifiedFiles = [
+    ...new Set([...(previous?.compaction?.modifiedFiles ?? []), ...params.modifiedFiles, ...aged.modifiedFiles]),
+  ];
   const resume = pcSessionNotes(branch);
-  if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${first.content.slice(0, 220)}`);
+  if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);
   const summary = buildStructuredCompactionSummary({
-    goal: effectiveGoal, customSummary: [...resume, ...details].join('\n'),
-    readFiles: params.readFiles, modifiedFiles: params.modifiedFiles, todos: params.todos,
+    goal: effectiveGoal,
+    keyDecisions,
+    done,
+    inProgress,
+    nextSteps,
+    resumeState: resume,
+    readFiles: params.readFiles,
+    modifiedFiles: mergedModifiedFiles,
+    todos: params.todos,
   });
 
   // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
@@ -232,8 +268,8 @@ export function prepareCheckpoint(params: {
   const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
   const compaction: CompactionPayload = {
     trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
-    done: [details.join('\n')], inProgress: [], keyDecisions: [], nextSteps: request.nextSteps ?? [],
-    readFiles: [...params.readFiles], modifiedFiles: params.modifiedFiles,
+    done, inProgress, keyDecisions, nextSteps,
+    readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
     tokensBefore, tokensAfter, firstKeptEntryId,
   };
   return { projected, edits, summary, compaction };
@@ -251,10 +287,13 @@ export function evaluateContextCheckpointCall(params: {
   meter: () => unknown;
 }): { content: string; queuedCheckpoint?: CheckpointRequest } {
   const { input, entries, leaf, prompt, keepRecentTurns, hasPending, meter } = params;
-  const { action, query, summary, goal, nextSteps } = input;
+  const { action, query, summary, goal, nextSteps, keyDecisions } = input;
   if (action === 'inspect') return { content: JSON.stringify(meter()) };
   if (action === 'recall') return { content: JSON.stringify(recallSession(entries, leaf, String(query))) };
   if (hasPending) return { content: JSON.stringify({ queued: false, reason: 'checkpoint_already_queued' }) };
+  const parsedKeyDecisions = Array.isArray(keyDecisions)
+    ? keyDecisions.map((item) => String(item).trim()).filter(Boolean)
+    : undefined;
   return {
     content: JSON.stringify({ queued: true }),
     queuedCheckpoint: {
@@ -264,6 +303,7 @@ export function evaluateContextCheckpointCall(params: {
       foldOnly: action === 'fold_outputs',
       keepRecentTurns: Number(input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
       nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
+      ...(parsedKeyDecisions && parsedKeyDecisions.length > 0 ? { keyDecisions: parsedKeyDecisions } : {}),
     },
   };
 }
