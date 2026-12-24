@@ -324,6 +324,14 @@ describe('lead mode', () => {
       entry('old', 'u', '另一分支'),
     ];
     expect(finalReplies({ entries, activeLeafId: 'e' }, 3)).toEqual(['答复', '完整汇报']);
+    // Stopped or out of turns: the run ends on a turn that still called a tool.
+    expect(finalReplies({ entries, activeLeafId: 'p3' }, 1)).toEqual(['完整汇报']);
+    const steered = [
+      ...entries,
+      entry('s', 'p3', '只改接口', { kind: 'user', title: 'Live Steer Instruction' }),
+      entry('f', 's', '只改了接口'),
+    ];
+    expect(finalReplies({ entries: steered, activeLeafId: 'f' }, 3)).toEqual(['答复', '完整汇报', '只改了接口']);
   });
 
   it('limits only the coordinator, and only while it is switched on', async () => {
