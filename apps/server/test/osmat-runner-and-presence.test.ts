@@ -5,12 +5,10 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { liveCodexEndpoint } from '../src/osmat-home.js';
-import { handleEmbeddedAgentHubRoute } from '../src/routes-agenthub-v3.js';
 import {
   AgentHubRunnerSidecarManager,
   FcmPushService,
@@ -718,82 +716,78 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     }
   });
 
-  it('fails fast with 409 RUNNER_PORT_CONFLICT on decoy port and 409 RUNNER_NOT_RUNNING when host-supervised stopped without minting binding codes or polling', async () => {
-    const root = makeTmp('osmat-autobind-fastfail-');
-    const osmatRunnerDir = join(root, '.Osmat', 'runner');
-    mkdirSync(osmatRunnerDir, { recursive: true });
-    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '1');
-
-    let mode: 'decoy' | 'stopped' = 'decoy';
-    const probeSpy = vi.fn(async () => {
-      if (mode === 'stopped') throw new Error('ECONNREFUSED');
-      return new Response('<html>decoy</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  it('aborts in-flight start during shutdown with zero orphan PIDs and rejects late starts with 503', async () => {
+    const wsDir = makeTmp('osmat-runner-shutdown-race-');
+    const pidFile = join(wsDir, 'spawned.log');
+    writeFileSync(join(wsDir, 'web'), `require('node:fs').appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n'); setInterval(() => {}, 1000);\n`, 'utf8');
+    let probeEntered!: () => void;
+    let releaseProbe!: () => void;
+    const probeEnteredP = new Promise<void>((r) => { probeEntered = r; });
+    const releaseProbeP = new Promise<void>((r) => { releaseProbe = r; });
+    let firstProbe = true;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 0,
+      startupTimeoutMs: 500,
+      osmatRunnerDir: join(wsDir, '.osmat-runner'),
+      agentHubHomeDir: join(wsDir, '.ah-home'),
+      fetchImpl: (async () => {
+        if (firstProbe) {
+          firstProbe = false;
+          probeEntered();
+          await releaseProbeP;
+        }
+        throw new Error('ECONNREFUSED');
+      }) as typeof fetch,
     });
+
+    const startP = sidecar.start(wsDir);
+    await probeEnteredP;
+    const shutdowns = [sidecar.shutdown(), sidecar.shutdown()];
+    releaseProbe();
+    const [startRes] = await Promise.all([startP, ...shutdowns]);
+
+    expect(startRes).toMatchObject({ ok: false, statusCode: 503, error: 'RUNNER_SHUTTING_DOWN' });
+    expect(existsSync(pidFile)).toBe(false);
+    expect(await sidecar.start(wsDir)).toMatchObject({ ok: false, statusCode: 503, error: 'RUNNER_SHUTTING_DOWN' });
+  });
+
+  it('forces a live probe on stop() so an exited external runner does not return stale 409 within cache TTL', async () => {
+    const root = makeTmp('osmat-runner-stop-live-');
+    let externalAlive = true;
     const sidecar = new AgentHubRunnerSidecarManager({
       defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
       port: 14212,
-      osmatRunnerDir,
-      agentHubHomeDir: join(root, '.agenthub'),
-      hostSupervisedWaitMs: 9_000,
-      fetchImpl: probeSpy as unknown as typeof fetch,
+      osmatRunnerDir: join(root, '.osmat-runner'),
+      agentHubHomeDir: join(root, '.ah-home'),
+      fetchImpl: (async () => {
+        if (!externalAlive) throw new Error('ECONNREFUSED');
+        return Response.json({ type: 'status', result: { host_generation: 'gen-live-1', remote_connected: true } });
+      }) as typeof fetch,
     });
 
-    // 1) Direct autoBindToGateway on decoy server returns 409 RUNNER_PORT_CONFLICT on first probe (0 retries)
-    const direct = await sidecar.autoBindToGateway('https://hub.example.test', 'BIND-FAST');
-    expect(direct.ok).toBe(false);
-    expect(direct.statusCode).toBe(409);
-    expect(direct.error).toBe('RUNNER_PORT_CONFLICT');
-    expect(direct.status.portOccupiedByOther).toBe(true);
-    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect((await sidecar.getStatus(true)).state).toBe('external_running');
+    externalAlive = false;
+    const stopped = await sidecar.stop();
+    expect(stopped).toMatchObject({ ok: true, statusCode: 200 });
+    expect(stopped.status.state).toBe('stopped');
+  });
 
-    // 2) POST /v1/desktop/osmat-runner/auto-bind returns 409 before minting any cloud binding code
-    const createDeviceBindingCode = vi.fn();
-    const httpSrv = createHttpServer((req, res) => {
-      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-      void handleEmbeddedAgentHubRoute(req, res, reqUrl, {
-        workspaceBrowser: {} as never,
-        productStore: {} as never,
-        runnerSidecar: sidecar,
-        agentHubClient: {
-          getStatusSummary: () => ({ configured: true, hasAuth: true, baseUrl: 'https://hub.example.test', authFingerprint: 'fp-1' }),
-          createDeviceBindingCode,
-        } as never,
-      });
+  it('deduplicates concurrent server.shutdown() calls and completes sidecar cleanup on ERR_SERVER_NOT_RUNNING', async () => {
+    const root = makeTmp('osmat-server-shutdown-');
+    const server = createOsmatServer({ dataDir: join(root, 'data'), workspaceRoot: root, autoStartRunner: false });
+    await server.start(0, '127.0.0.1');
+    const origClose = server.close.bind(server);
+    const sidecarSpy = vi.spyOn(server.runnerSidecar, 'shutdown');
+    const closeSpy = vi.spyOn(server, 'close').mockImplementation((cb?: (err?: Error) => void) => {
+      origClose(() => cb?.(Object.assign(new Error('Server is not running.'), { code: 'ERR_SERVER_NOT_RUNNING' })));
+      return server;
     });
-    await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
-    const addr = httpSrv.address();
-    if (!addr || typeof addr === 'string') throw new Error('missing http listener');
-    const base = `http://127.0.0.1:${addr.port}`;
-    try {
-      probeSpy.mockClear();
-      const conflictRes = await fetch(`${base}/v1/desktop/osmat-runner/auto-bind`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      const conflictJson = (await conflictRes.json()) as { ok: boolean; error?: string; status?: { portOccupiedByOther?: boolean } };
-      expect(conflictRes.status).toBe(409);
-      expect(conflictJson.ok).toBe(false);
-      expect(conflictJson.error).toBe('RUNNER_PORT_CONFLICT');
-      expect(conflictJson.status?.portOccupiedByOther).toBe(true);
-      expect(probeSpy).toHaveBeenCalledTimes(1);
-      expect(createDeviceBindingCode).not.toHaveBeenCalled();
 
-      mode = 'stopped';
-      probeSpy.mockClear();
-      const stoppedRes = await fetch(`${base}/v1/desktop/osmat-runner/auto-bind`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      const stoppedJson = (await stoppedRes.json()) as { ok: boolean; error?: string };
-      expect(stoppedRes.status).toBe(409);
-      expect(stoppedJson.ok).toBe(false);
-      expect(stoppedJson.error).toBe('RUNNER_NOT_RUNNING');
-      expect(probeSpy).toHaveBeenCalledTimes(1);
-      expect(createDeviceBindingCode).not.toHaveBeenCalled();
-    } finally {
-      await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
-    }
+    await Promise.all([server.shutdown(), server.shutdown()]);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(sidecarSpy).toHaveBeenCalledTimes(1);
   });
 });

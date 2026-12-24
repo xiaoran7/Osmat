@@ -96,6 +96,37 @@ export function formatRunnerPortConflictMessage(port: number): string {
   return `端口 127.0.0.1:${port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。`;
 }
 
+export function buildRunnerPortConflictResult(status: DesktopRunnerStatus): RunnerActionResult {
+  const message = formatRunnerPortConflictMessage(status.port);
+  return {
+    ok: false,
+    statusCode: 409,
+    status: { ...status, portOccupiedByOther: true, lastError: message },
+    error: 'RUNNER_PORT_CONFLICT',
+    message,
+  };
+}
+
+export function buildHostSupervisedNotRunningResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: false,
+    statusCode: 409,
+    status,
+    error: 'RUNNER_NOT_RUNNING',
+    message: '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
+  };
+}
+
+export function resolveAutoBindPreflightFailure(status: DesktopRunnerStatus): RunnerActionResult | null {
+  if (status.portOccupiedByOther) {
+    return buildRunnerPortConflictResult(status);
+  }
+  if (status.supervisedBy === 'tauri-host' && !status.running) {
+    return buildHostSupervisedNotRunningResult(status);
+  }
+  return null;
+}
+
 export function buildHostSupervisedStartBlockedResult(status: DesktopRunnerStatus): RunnerActionResult {
   return {
     ok: false,

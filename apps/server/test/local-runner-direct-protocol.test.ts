@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CrossDeviceBridge } from '../src/cross-device-bridge.js';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+import { handleEmbeddedAgentHubRoute, type AgentHubRouteContext } from '../src/routes-agenthub-v3.js';
 import {
   extractFrameHubSessionId,
   isHostGenerationMismatchCode,
@@ -380,5 +381,279 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
       [53, 'ready'],
       [54, 'host_lost'],
     ]);
+  });
+
+  it('starts a fresh fetchLiveSnapshot after 409 host_generation_mismatch instead of joining a stale in-flight promise', async () => {
+    const runnerId = 'runner_inflight_409';
+    let currentGen = 'gen-1';
+    let discoverCalls = 0;
+    let releaseFirstDiscover!: () => void;
+    let notifyFirstDiscoverArrived!: () => void;
+    const firstDiscoverArrived = new Promise<void>((resolve) => { notifyFirstDiscoverArrived = resolve; });
+    const firstDiscoverGate = new Promise<void>((resolve) => { releaseFirstDiscover = resolve; });
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html', 'X-AgentHub-Csrf': 'abcdef0123456789abcdef0123456789' });
+        res.end('<html></html>');
+        return;
+      }
+      if (url.pathname === '/api/status') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: currentGen, workspaces: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ cursor: currentGen === 'gen-1' ? 10 : 20, sessions: [] }));
+        return;
+      }
+      if (url.pathname === '/api/discover') {
+        discoverCalls += 1;
+        const callNum = discoverCalls;
+        if (callNum === 1) {
+          notifyFirstDiscoverArrived();
+          void firstDiscoverGate.then(() => {
+            res.writeHead(200, JSON_HEADERS);
+            res.end(JSON.stringify({ result: { candidates: [{ provider_session_id: 'stale_1' }], available_agents: [] } }));
+          });
+          return;
+        }
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ result: { candidates: [{ provider_session_id: 'fresh_2' }], available_agents: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/execute') {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({ type: 'error', result: { code: 'host_generation_mismatch' } }));
+        });
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        invalidateStatusCache: () => { currentGen = 'gen-2'; },
+        getStatus: async (force = false) => {
+          if (force) currentGen = 'gen-2';
+          return { running: true, port, deviceId: runnerId, hostGeneration: currentGen };
+        },
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const stalePromise = client.fetchLiveSnapshot();
+    await firstDiscoverArrived;
+
+    const cmdRes = await client.executeCommandDirect(runnerId, {
+      client_cmd_id: 'cmd_409',
+      hub_session_id: 'hub_1',
+      command: { action: 'interrupt' },
+    });
+    expect(cmdRes.status).toBe(409);
+
+    const freshSnap = await Promise.race([
+      client.fetchLiveSnapshot(),
+      new Promise<null>((_, reject) => setTimeout(() => reject(new Error('fresh fetchLiveSnapshot joined stale promise')), 1_500)),
+    ]);
+    expect(discoverCalls).toBe(2);
+    expect(freshSnap?.hostGeneration).toBe('gen-2');
+    expect(freshSnap?.cursor).toBe(20);
+    expect(freshSnap?.candidates).toEqual([{ provider_session_id: 'fresh_2' }]);
+
+    releaseFirstDiscover();
+    const staleSnap = await stalePromise;
+    expect(staleSnap?.cursor).toBe(10);
+
+    const cachedAfterStale = await client.fetchLiveSnapshot();
+    expect(cachedAfterStale?.hostGeneration).toBe('gen-2');
+    expect(cachedAfterStale?.cursor).toBe(20);
+  });
+
+  it('invalidates localRunnerDirect snapshot caches on desktop runner start and stop routes', async () => {
+    const runnerId = 'runner_lifecycle_1';
+    let snapshotCalls = 0;
+    let invalidateStatusCalls = 0;
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/status') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: `gen-${snapshotCalls + 1}`, workspaces: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/snapshot') {
+        snapshotCalls += 1;
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ cursor: snapshotCalls * 100, sessions: [] }));
+        return;
+      }
+      if (url.pathname === '/api/discover') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ result: { candidates: [], available_agents: [] } }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const runnerPort = (mockRunner.address() as AddressInfo).port;
+
+    const runnerSidecar = {
+      invalidateStatusCache: () => { invalidateStatusCalls += 1; },
+      getStatus: async () => ({ running: true, port: runnerPort, deviceId: runnerId, hostGeneration: `gen-${snapshotCalls + 1}` }),
+      getCandidateLocalWebTokens: () => [],
+      start: async () => ({ ok: true, statusCode: 200, status: { running: true, port: runnerPort } }),
+      stop: async () => ({ ok: true, statusCode: 200, status: { running: false, port: runnerPort } }),
+    };
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: runnerSidecar as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const routeCtx = {
+      workspaceBrowser: { resolveRegisteredWorkspacePath: () => null },
+      agentHubClient: {},
+      runnerSidecar,
+      localRunnerDirect: client,
+      productStore: {},
+    } as unknown as AgentHubRouteContext;
+
+    const apiServer = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      void handleEmbeddedAgentHubRoute(req, res, reqUrl, routeCtx).then((handled) => {
+        if (!handled) {
+          res.writeHead(404, JSON_HEADERS);
+          res.end(JSON.stringify({ error: 'not_found' }));
+        }
+      });
+    });
+    servers.push(apiServer);
+    await new Promise<void>((done) => apiServer.listen(0, '127.0.0.1', () => done()));
+    const apiPort = (apiServer.address() as AddressInfo).port;
+
+    const initial = await client.fetchLiveSnapshot();
+    expect(initial?.cursor).toBe(100);
+    expect(snapshotCalls).toBe(1);
+
+    const startRes = await fetch(`http://127.0.0.1:${apiPort}/v1/desktop/osmat-runner/start`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    });
+    expect(startRes.status).toBe(200);
+    const afterStart = await client.fetchLiveSnapshot();
+    expect(afterStart?.cursor).toBe(200);
+    expect(snapshotCalls).toBe(2);
+
+    const stopRes = await fetch(`http://127.0.0.1:${apiPort}/v1/desktop/osmat-runner/stop`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: '{}',
+    });
+    expect(stopRes.status).toBe(200);
+    const afterStop = await client.fetchLiveSnapshot();
+    expect(afterStop?.cursor).toBe(300);
+    expect(snapshotCalls).toBe(3);
+    expect(invalidateStatusCalls).toBe(2);
+  });
+
+  it('emits has_more:false and truncated:false for complete local discovery even when cloudDiscovery is partial', async () => {
+    const runnerId = 'runner_discovery_auth';
+    let localPartial = false;
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/status') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: 'gen-5', workspaces: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ cursor: 5, sessions: [] }));
+        return;
+      }
+      if (url.pathname === '/api/discover') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          result: {
+            candidates: [{ provider: 'codex', provider_session_id: 'local_1', title: 'Live', last_activity_at_ms: 2000 }],
+            has_more: localPartial,
+            truncated: false,
+            available_agents: [{ id: 'codex', available: true }],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port, deviceId: runnerId, hostGeneration: 'gen-5' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {
+        getSettings: () => ({ defaultModelId: '' }),
+        listSessionSummaries: () => [],
+        getActiveRun: () => undefined,
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const completeRes = await client.enrichRemoteRunnerHelloResponse(
+      runnerId,
+      200,
+      {
+        ok: true,
+        hello: {
+          discovery: {
+            candidates: [{ provider: 'codex', provider_session_id: 'cloud_1', last_activity_at_ms: 1000 }],
+            has_more: true,
+            truncated: true,
+          },
+        },
+      },
+      [],
+    );
+    const completeDiscovery = (completeRes.body.hello as Record<string, unknown>).discovery as Record<string, unknown>;
+    expect(completeDiscovery.has_more).toBe(false);
+    expect(completeDiscovery.truncated).toBe(false);
+
+    localPartial = true;
+    client.invalidateAccountCaches();
+    const partialRes = await client.enrichRemoteRunnerHelloResponse(
+      runnerId,
+      200,
+      {
+        ok: true,
+        hello: {
+          discovery: {
+            candidates: [],
+            has_more: false,
+            truncated: true,
+          },
+        },
+      },
+      [],
+    );
+    const partialDiscovery = (partialRes.body.hello as Record<string, unknown>).discovery as Record<string, unknown>;
+    expect(partialDiscovery.has_more).toBe(true);
+    expect(partialDiscovery.truncated).toBe(true);
   });
 });

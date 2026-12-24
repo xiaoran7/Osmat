@@ -747,7 +747,7 @@ describe('Osmat v2.5.0 100x Performance Engine (SQLite WAL + FTS5 + HTTP + Paral
         db: { prepare: (sql: string) => { all: (...a: unknown[]) => Array<Record<string, unknown>>; get: (...a: unknown[]) => Record<string, unknown> | undefined } };
         stSearchLike: { all: (...a: unknown[]) => Array<Record<string, unknown>> };
       };
-      expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(7);
+      expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(8);
 
       // Filenames/paths with -, ., / MUST hit FTS5 index without falling back to full-table LIKE scan
       const likeSpy = vi.spyOn(internal.stSearchLike, 'all');

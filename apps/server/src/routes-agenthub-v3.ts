@@ -24,7 +24,7 @@ import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import { handleWorkspaceRoute } from './routes-workspaces.js';
-import { formatRunnerPortConflictMessage } from './runner-status-probe.js';
+import { resolveAutoBindPreflightFailure } from './runner-status-probe.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
@@ -174,6 +174,7 @@ export async function handleEmbeddedAgentHubRoute(
       workspaceDir = registered;
     }
     const outcome = await runnerSidecar.start(workspaceDir);
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
       runner: outcome.status,
@@ -216,22 +217,9 @@ export async function handleEmbeddedAgentHubRoute(
       }
     }
     const runnerState = await runnerSidecar.getStatus(true);
-    if (runnerState.portOccupiedByOther) {
-      sendJson(res, 409, {
-        ok: false,
-        status: runnerState,
-        error: 'RUNNER_PORT_CONFLICT',
-        message: runnerState.lastError ?? formatRunnerPortConflictMessage(runnerState.port),
-      });
-      return true;
-    }
-    if (runnerState.supervisedBy === 'tauri-host' && !runnerState.running) {
-      sendJson(res, 409, {
-        ok: false,
-        status: runnerState,
-        error: 'RUNNER_NOT_RUNNING',
-        message: '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
-      });
+    const preflightFailure = resolveAutoBindPreflightFailure(runnerState);
+    if (preflightFailure) {
+      sendJson(res, preflightFailure.statusCode, preflightFailure);
       return true;
     }
     if (!runnerState.running && !runnerState.binaryFound) {
@@ -344,6 +332,7 @@ export async function handleEmbeddedAgentHubRoute(
     (pathname === '/v1/desktop/osmat-runner/stop' || pathname === '/v1/desktop/agenthub-runner/stop')
   ) {
     const outcome = await runnerSidecar.stop();
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
       runner: outcome.status,
@@ -676,8 +665,26 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     if (method === 'GET' || method === 'DELETE') {
+      const extraHeaders = safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined;
+      const isCoalescedGet =
+        method === 'GET' &&
+        (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath));
+      if (method === 'GET' && !isCoalescedGet) {
+        const clientAbort = new AbortController();
+        const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+        if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+        else res.once('close', onClose);
+        try {
+          if (clientAbort.signal.aborted) return true;
+          const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal: clientAbort.signal });
+          if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body, extraHeaders);
+          return true;
+        } finally {
+          res.off('close', onClose);
+        }
+      }
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`);
-      sendJson(res, proxied.status, proxied.body, safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined);
+      if (!res.writableEnded) sendJson(res, proxied.status, proxied.body, extraHeaders);
       return true;
     }
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
