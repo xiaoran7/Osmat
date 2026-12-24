@@ -443,8 +443,8 @@ export const SKILL_ORIGIN_FILE = '.osmat-origin.json';
 
 const VALID_SKILL_CATS = new Set<SkillCategory>(['mobile', 'code', 'desktop', 'devops', 'custom']);
 
-function sanitizeSkillSlug(raw: string): string {
-  return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+/, '').slice(0, 48).replace(/-+$/, '') || 'custom-skill';
+export function sanitizeSkillSlug(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'custom-skill';
 }
 
 export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {

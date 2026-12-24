@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { scanSkillContent } from '@osmat/harness';
 import type { SkillDocument, SkillGitOrigin, SkillInstallCandidate, SkillInstallPreview } from '@osmat/protocol';
-import { extractFrontmatterSkillId, parseSkillMarkdownFile, SKILL_ORIGIN_FILE, writeCustomSkillToOsmatHome } from './osmat-home.js';
+import { extractFrontmatterSkillId, parseSkillMarkdownFile, sanitizeSkillSlug, SKILL_ORIGIN_FILE, writeCustomSkillToOsmatHome } from './osmat-home.js';
 import { execGit } from './worktree-git-helpers.js';
 
 const CLONE_TIMEOUT_MS = 90_000;
@@ -162,7 +162,8 @@ export class SkillInstaller {
       const path = slashPath(root, dir);
       const files = listFiles(dir);
       const raw = readFileSync(join(dir, 'SKILL.md'), 'utf8');
-      const id = extractFrontmatterSkillId(raw, path ? basename(path) : basename(repo));
+      // An id cut at a dash changes when it is normalized again, and the folder must keep matching it.
+      const id = sanitizeSkillSlug(extractFrontmatterSkillId(raw, path ? basename(path) : basename(repo)));
       const parsed = parseSkillMarkdownFile(raw, id, '');
       const findings: string[] = [];
       let totalBytes = 0;
@@ -213,7 +214,7 @@ export class SkillInstaller {
       const before = this.host.getSkill(id);
       const skill = parseSkillMarkdownFile(readFileSync(join(from, 'SKILL.md'), 'utf8'), id, '')!;
       // A repository must not be able to put its skill into every conversation by itself.
-      writeCustomSkillToOsmatHome(staging, { ...skill, enabled: before?.enabled ?? true, autoLoad: before?.autoLoad ?? false });
+      writeCustomSkillToOsmatHome(staging, { ...skill, id, enabled: before?.enabled ?? true, autoLoad: before?.autoLoad ?? false });
       writeFileSync(join(next, SKILL_ORIGIN_FILE), `${JSON.stringify(origin, null, 2)}\n`);
       const previous = join(staging, '.previous');
       if (existsSync(target)) renameSync(target, previous);
