@@ -305,6 +305,21 @@ export function mergeDiscoveryCandidates(
   return Array.from(byId.values()).sort((a, b) => readActivityAtMs(b) - readActivityAtMs(a));
 }
 
+export function buildLocalDirectDiscovery(
+  cloudDiscovery: Record<string, unknown> | null,
+  live: { candidates: Array<Record<string, unknown>> | null; discoveryPartial: boolean; codexGoal: boolean },
+  mergedCandidates: Array<Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const localComplete = live.candidates !== null && !live.discoveryPartial;
+  return {
+    ...(cloudDiscovery ?? {}),
+    candidates: mergedCandidates,
+    has_more: !localComplete,
+    ...(localComplete ? { truncated: false } : {}),
+    codex_goal: live.codexGoal,
+  };
+}
+
 export function inferProviderFromBinding(binding: Record<string, unknown>): string {
   const explicit = typeof binding.provider === 'string' && binding.provider.trim()
     ? binding.provider.trim()
