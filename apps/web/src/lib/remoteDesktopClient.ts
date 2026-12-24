@@ -116,6 +116,10 @@ const desktopErrors: Record<string, string> = {
   invalid_desktop_input: '输入内容或位置无效',
 };
 
+export function describeDesktopError(code: string): string {
+  return desktopErrors[code] ?? `远端输入失败 (${code})`;
+}
+
 async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
   runnerId: string,
   payload: Record<string, unknown>,

@@ -1,0 +1,455 @@
+/**
+ * Pushed desktop video client (`GET /v3/remote/runners/:id/desktop/stream`).
+ * - Reads length-prefixed H.264 records from one long response and decodes them with WebCodecs.
+ * - Always paints the newest picture; a late decoder drops to the next keyframe instead of lagging.
+ * - Reconnects on its own, keeping the last picture on screen.
+ * Author: Tanner
+ */
+import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
+import type { RunnerDesktopInputPayload } from './remoteDesktopClient';
+
+const RECORD_HEADER_BYTES = 13;
+const RECORD_META = 0;
+const RECORD_KEY = 1;
+const MAX_RECORD_BYTES = 4 * 1024 * 1024;
+const OPEN_TIMEOUT_MS = 20_000;
+/** The gateway pings every 5s, so a longer silence means the path is dead. */
+const SILENCE_TIMEOUT_MS = 12_000;
+const ACK_INTERVAL_MS = 50;
+const STATS_INTERVAL_MS = 500;
+const MAX_DECODE_QUEUE = 8;
+const MAX_FAILED_OPENS = 6;
+/** Once a picture was shown, an outage of about a minute is worth waiting out. */
+const MAX_FAILED_REOPENS = 20;
+const MAX_DECODER_ERRORS = 3;
+const MAX_MEDIA_TIMEOUTS = 2;
+const RECONNECT_STEPS_MS = [150, 400, 1_000, 2_000, 4_000] as const;
+
+/** Codes that mean "this path cannot stream", so the per-frame JPEG path is used. */
+const UNSUPPORTED_CODES = new Set([
+  'desktop_stream_unsupported',
+  'h264_decoder_unavailable',
+  'h264_encoder_unavailable',
+  'media_foundation_unavailable',
+  'unsupported_host_rpc_action',
+  'unsupported_platform',
+]);
+const WINDOW_LOST_CODES = new Set(['window_not_found', 'window_protected']);
+
+export interface DesktopStreamConfig {
+  hwnd: number;
+  max_width: number;
+  fps: number;
+}
+
+export interface DesktopStreamRecord {
+  kind: number;
+  seq: number;
+  captureUs: number;
+  data: Uint8Array<ArrayBuffer>;
+}
+
+/** Reassembles records from arbitrarily split network chunks. */
+export class DesktopRecordReader {
+  private chunks: Uint8Array[] = [];
+  private buffered = 0;
+
+  push(chunk: Uint8Array): DesktopStreamRecord[] {
+    this.chunks.push(chunk);
+    this.buffered += chunk.byteLength;
+    const records: DesktopStreamRecord[] = [];
+    while (this.buffered >= 4) {
+      const head = this.peek(4);
+      const length = new DataView(head.buffer, head.byteOffset).getUint32(0);
+      if (length < RECORD_HEADER_BYTES || length > MAX_RECORD_BYTES) throw new Error('invalid_stream_record');
+      if (this.buffered < 4 + length) break;
+      const bytes = this.peek(4 + length);
+      const view = new DataView(bytes.buffer, bytes.byteOffset + 4, length);
+      records.push({
+        kind: view.getUint8(0),
+        seq: view.getUint32(1),
+        captureUs: Number(view.getBigUint64(5)),
+        data: bytes.slice(4 + RECORD_HEADER_BYTES, 4 + length),
+      });
+      const rest = this.chunks[0]!.subarray(4 + length);
+      this.buffered -= 4 + length;
+      this.chunks[0] = rest;
+      if (rest.byteLength === 0) this.chunks.shift();
+    }
+    return records;
+  }
+
+  /** Merges chunks only once enough bytes arrived, so large frames stay linear. */
+  private peek(length: number): Uint8Array<ArrayBuffer> {
+    if (this.chunks[0]!.byteLength < length) {
+      const merged = new Uint8Array(this.buffered);
+      let offset = 0;
+      for (const chunk of this.chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      this.chunks = [merged];
+    }
+    return this.chunks[0]! as Uint8Array<ArrayBuffer>;
+  }
+}
+
+/** Appends an input, letting a newer pointer position replace an unsent one. */
+export function enqueueDesktopInput(queue: RunnerDesktopInputPayload[], input: RunnerDesktopInputPayload): void {
+  const last = queue[queue.length - 1];
+  if (last && last.hwnd === input.hwnd) {
+    if (last.kind === 'move' && input.kind === 'move') {
+      queue[queue.length - 1] = input;
+      return;
+    }
+    if (last.kind === 'wheel' && input.kind === 'wheel') {
+      queue[queue.length - 1] = {
+        ...input,
+        delta_x: (last.delta_x ?? 0) + (input.delta_x ?? 0),
+        delta_y: (last.delta_y ?? 0) + (input.delta_y ?? 0),
+      };
+      return;
+    }
+  }
+  queue.push(input);
+}
+
+export interface DesktopStreamOptions {
+  runnerId: string;
+  signal: AbortSignal;
+  config: DesktopStreamConfig;
+  getCanvas: () => HTMLCanvasElement | null;
+  /** The first picture of the session is decoded and ready to show. */
+  onReady: () => void;
+  onReconnecting: (reconnecting: boolean) => void;
+  onStats: (stats: { fps: number; rttMs: number }) => void;
+  onInputError: (code: string) => void;
+  onWindowLost: () => void;
+}
+
+export type DesktopStreamOutcome = { kind: 'aborted' } | { kind: 'unsupported' } | { kind: 'failed'; code: string };
+
+export function isDesktopStreamSupported(): boolean {
+  return typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+}
+
+export class DesktopStream {
+  private streamId = '';
+  private connection: AbortController | null = null;
+  private config: DesktopStreamConfig;
+  private inputs: RunnerDesktopInputPayload[] = [];
+  private inputInFlight = false;
+  private ackInFlight = false;
+  private ackTimer: number | undefined;
+  private lastSeq = 0;
+  private ackedSeq = 0;
+  private decoder: VideoDecoder | null = null;
+  private decoderConfig: VideoDecoderConfig | null = null;
+  private decoderErrors = 0;
+  private awaitingKey = true;
+  private frame: VideoFrame | null = null;
+  private paintHandle = 0;
+  private painted = 0;
+  private statsAt = 0;
+  private rttMs = 0;
+  private ready = false;
+  private gotPicture = false;
+
+  constructor(private readonly opts: DesktopStreamOptions) {
+    this.config = opts.config;
+  }
+
+  async run(): Promise<DesktopStreamOutcome> {
+    if (!isDesktopStreamSupported()) return { kind: 'unsupported' };
+    let failures = 0;
+    let mediaTimeouts = 0;
+    try {
+      while (!this.opts.signal.aborted) {
+        await untilVisible(this.opts.signal);
+        if (this.opts.signal.aborted) break;
+        this.gotPicture = false;
+        const code = await this.connectOnce();
+        if (this.opts.signal.aborted) break;
+        if (code === 'hidden') continue;
+        if (UNSUPPORTED_CODES.has(code)) return { kind: 'unsupported' };
+        if (code === 'media_connect_timeout' && ++mediaTimeouts >= MAX_MEDIA_TIMEOUTS) return { kind: 'unsupported' };
+        if (code === 'access_revoked' || code === 'device_revoked') return { kind: 'failed', code };
+        if (WINDOW_LOST_CODES.has(code) && this.config.hwnd > 0) {
+          this.config = { ...this.config, hwnd: 0 };
+          this.opts.onWindowLost();
+          continue;
+        }
+        failures = this.gotPicture ? 0 : failures + 1;
+        if (failures >= (this.ready ? MAX_FAILED_REOPENS : MAX_FAILED_OPENS)) return { kind: 'failed', code };
+        this.opts.onReconnecting(true);
+        const step = RECONNECT_STEPS_MS[Math.min(failures, RECONNECT_STEPS_MS.length - 1)]!;
+        await sleep(step * (0.75 + Math.random() * 0.5), this.opts.signal);
+      }
+      return { kind: 'aborted' };
+    } finally {
+      this.closeDecoder();
+      cancelAnimationFrame(this.paintHandle);
+      this.frame?.close();
+      this.frame = null;
+    }
+  }
+
+  sendInput(input: RunnerDesktopInputPayload): void {
+    // While reconnecting nothing can be delivered; replaying it later would act on a changed screen.
+    if (!this.streamId) return;
+    enqueueDesktopInput(this.inputs, input);
+    this.flushInputs();
+  }
+
+  updateConfig(patch: Partial<DesktopStreamConfig>): void {
+    this.config = { ...this.config, ...patch };
+    if (this.streamId) void this.post({ config: this.config });
+  }
+
+  private async connectOnce(): Promise<string> {
+    const connection = new AbortController();
+    this.connection = connection;
+    const signal = AbortSignal.any([this.opts.signal, connection.signal]);
+    const onVisibility = () => {
+      if (document.hidden) connection.abort('hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    let watchdog = window.setTimeout(() => connection.abort('open_timeout'), OPEN_TIMEOUT_MS);
+    try {
+      const query = new URLSearchParams(Object.entries(this.config).map(([key, value]) => [key, String(value)]));
+      const url = resolveHubApiUrl(`${this.basePath()}?${query}`);
+      const res = await fetch(url, withAndroidLoopbackAuth(url, { signal, cache: 'no-store' }));
+      const isStream = (res.headers.get('content-type') ?? '').startsWith('application/octet-stream');
+      if (!res.ok || !res.body || !isStream) {
+        const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+        const code = typeof body?.error === 'string' ? body.error : '';
+        const missingRoute = res.status === 501 || res.ok || (res.status === 404 && code !== 'device_not_found');
+        return missingRoute ? 'desktop_stream_unsupported' : code || `http_${res.status}`;
+      }
+      const records = new DesktopRecordReader();
+      const reader = res.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return 'stream_closed';
+          window.clearTimeout(watchdog);
+          watchdog = window.setTimeout(() => connection.abort('stream_silent'), SILENCE_TIMEOUT_MS);
+          for (const record of records.push(value)) {
+            const ended = this.accept(record);
+            if (ended) return ended;
+          }
+        }
+      } finally {
+        void reader.cancel().catch(() => undefined);
+      }
+    } catch (err) {
+      if (connection.signal.aborted) return String(connection.signal.reason);
+      return err instanceof Error ? err.message : 'stream_failed';
+    } finally {
+      window.clearTimeout(watchdog);
+      window.clearTimeout(this.ackTimer);
+      this.ackTimer = undefined;
+      document.removeEventListener('visibilitychange', onVisibility);
+      this.connection = null;
+      this.streamId = '';
+      this.inputs = [];
+      this.lastSeq = 0;
+      this.ackedSeq = 0;
+      this.closeDecoder();
+      connection.abort();
+    }
+  }
+
+  /** Returns an end reason once the stream is over. */
+  private accept(record: DesktopStreamRecord): string | null {
+    if (record.kind === RECORD_META) {
+      return this.acceptMeta(JSON.parse(new TextDecoder().decode(record.data)) as Record<string, unknown>);
+    }
+    this.lastSeq = record.seq;
+    this.scheduleAck();
+    this.decode(record);
+    return null;
+  }
+
+  private acceptMeta(meta: Record<string, unknown>): string | null {
+    if (meta.type === 'stream') this.streamId = String(meta.stream_id);
+    else if (meta.type === 'config') {
+      this.decoderConfig = {
+        codec: String(meta.codec),
+        codedWidth: Number(meta.width),
+        codedHeight: Number(meta.height),
+        optimizeForLatency: true,
+        colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
+      };
+      this.closeDecoder();
+    } else if (meta.type === 'input_error') this.opts.onInputError(String(meta.code));
+    else if (meta.type === 'error') return String(meta.code);
+    else if (meta.type === 'end') return String(meta.reason);
+    return null;
+  }
+
+  private decode(record: DesktopStreamRecord): void {
+    const isKey = record.kind === RECORD_KEY;
+    if (this.awaitingKey && !isKey) return;
+    if (!isKey && (this.decoder?.decodeQueueSize ?? 0) > MAX_DECODE_QUEUE) {
+      this.requestKeyframe();
+      return;
+    }
+    if (!this.decoder) {
+      if (!this.decoderConfig) return;
+      this.decoder = new VideoDecoder({
+        output: (frame) => this.show(frame),
+        error: () => {
+          this.closeDecoder();
+          this.decoderErrors += 1;
+          if (this.decoderErrors >= MAX_DECODER_ERRORS) this.connection?.abort('h264_decoder_unavailable');
+          else this.requestKeyframe();
+        },
+      });
+      this.decoder.configure(this.decoderConfig);
+    }
+    this.awaitingKey = false;
+    this.decoder.decode(
+      new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: record.captureUs, data: record.data }),
+    );
+  }
+
+  private requestKeyframe(): void {
+    this.awaitingKey = true;
+    void this.post({ keyframe: true });
+  }
+
+  private closeDecoder(): void {
+    if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+    this.decoder = null;
+    this.awaitingKey = true;
+  }
+
+  private show(frame: VideoFrame): void {
+    this.frame?.close();
+    this.frame = frame;
+    this.decoderErrors = 0;
+    if (!this.gotPicture) {
+      this.gotPicture = true;
+      this.opts.onReconnecting(false);
+    }
+    if (!this.ready) {
+      this.ready = true;
+      this.opts.onReady();
+    }
+    if (!this.paintHandle) this.paintHandle = requestAnimationFrame(this.paint);
+  }
+
+  private readonly paint = (): void => {
+    this.paintHandle = 0;
+    if (!this.frame) return;
+    const canvas = this.opts.getCanvas();
+    if (!canvas) {
+      // React mounts the canvas shortly after `onReady`.
+      this.paintHandle = requestAnimationFrame(this.paint);
+      return;
+    }
+    const frame = this.frame;
+    this.frame = null;
+    const { displayWidth: width, displayHeight: height } = frame;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      canvas.parentElement?.style.setProperty('--rd-ratio', String(width / height));
+    }
+    canvas.getContext('2d')?.drawImage(frame, 0, 0, width, height);
+    frame.close();
+    this.reportStats();
+  };
+
+  private reportStats(): void {
+    const now = performance.now();
+    this.painted += 1;
+    if (now - this.statsAt < STATS_INTERVAL_MS) return;
+    const fps = this.statsAt ? Math.round((this.painted * 1000) / (now - this.statsAt)) : 0;
+    this.opts.onStats({ fps, rttMs: this.rttMs });
+    this.statsAt = now;
+    this.painted = 0;
+  }
+
+  private scheduleAck(): void {
+    if (this.ackTimer !== undefined || this.ackInFlight) return;
+    this.ackTimer = window.setTimeout(() => {
+      this.ackTimer = undefined;
+      void this.sendAck();
+    }, ACK_INTERVAL_MS);
+  }
+
+  private async sendAck(): Promise<void> {
+    if (this.ackInFlight || this.lastSeq === this.ackedSeq) return;
+    this.ackInFlight = true;
+    this.ackedSeq = this.lastSeq;
+    const started = performance.now();
+    if (await this.post({ ack: this.ackedSeq })) this.rttMs = Math.round(performance.now() - started);
+    this.ackInFlight = false;
+    if (this.streamId && this.lastSeq !== this.ackedSeq) this.scheduleAck();
+  }
+
+  /** One request at a time keeps press, move and release in order. */
+  private flushInputs(): void {
+    if (this.inputInFlight || this.inputs.length === 0) return;
+    this.inputInFlight = true;
+    const batch = this.inputs.splice(0, 64);
+    void this.post({ inputs: batch }).finally(() => {
+      this.inputInFlight = false;
+      this.flushInputs();
+    });
+  }
+
+  private basePath(): string {
+    return `/v3/remote/runners/${encodeURIComponent(this.opts.runnerId)}/desktop/stream`;
+  }
+
+  private async post(body: Record<string, unknown>): Promise<boolean> {
+    const connection = this.connection;
+    if (!connection || !this.streamId) return false;
+    const url = resolveHubApiUrl(`${this.basePath()}/${this.streamId}`);
+    try {
+      const res = await fetch(
+        url,
+        withAndroidLoopbackAuth(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: AbortSignal.any([connection.signal, AbortSignal.timeout(8_000)]),
+        }),
+      );
+      return res.ok;
+    } catch {
+      // Losing the control path is repaired by reconnecting, never by replaying input.
+      return false;
+    }
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = window.setTimeout(done, ms);
+    signal.addEventListener('abort', done);
+  });
+}
+
+function untilVisible(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (!document.hidden || signal.aborted) return resolve();
+    const done = () => {
+      if (document.hidden && !signal.aborted) return;
+      document.removeEventListener('visibilitychange', done);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    document.addEventListener('visibilitychange', done);
+    signal.addEventListener('abort', done);
+  });
+}

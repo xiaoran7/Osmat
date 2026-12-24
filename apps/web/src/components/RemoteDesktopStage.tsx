@@ -15,6 +15,7 @@ import {
   focusRunnerDesktopWindow,
   sendRunnerDesktopInput,
   writeRunnerDesktopClipboard,
+  describeDesktopError,
   type RunnerDesktopInputPayload,
   type RunnerDesktopWindow,
 } from '../lib/remoteDesktopClient';
@@ -30,8 +31,10 @@ import {
   type RemoteQualityPreset,
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
+import { DesktopStream } from '../lib/remoteDesktopStream';
 import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
 import { registerOverlayBackHandler } from './Primitives';
+import { useRemoteLandscape } from './useRemoteLandscape';
 import { RemoteDesktopCanvasSurface, type RemoteDesktopSurfaceHandle } from './RemoteDesktopCanvasSurface';
 import {
   RemoteDesktopMobileDock,
@@ -50,12 +53,12 @@ export interface RemoteDesktopStageProps {
 
 export { drawJpegBase64ToCanvas };
 
+const streamMaxWidth = (quality: RemoteQualityPreset): number => (quality === 'hd' ? 1920 : 1280);
+
 export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }: RemoteDesktopStageProps) {
   const runnerId = target.runnerId?.trim() ?? '';
   const [mobileControls] = useState(() => isMobile || window.matchMedia('(pointer: coarse)').matches);
   const [panel, setPanel] = useState<'keys' | 'mouse' | null>(null);
-  const [landscape, setLandscape] = useState(false);
-  const orientationBridge = (window as Window & { OsmatAndroidBridge?: { setRemoteLandscape?: (enabled: boolean) => void } }).OsmatAndroidBridge;
   const [connecting, setConnecting] = useState(true);
   const [connected, setConnected] = useState(false);
   const [statusText, setStatusText] = useState('');
@@ -74,6 +77,9 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const [rttMs, setRttMs] = useState(0);
   const [hudFps, setHudFps] = useState(0);
   const [sessionNonce, setSessionNonce] = useState(0);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const streamRef = useRef<DesktopStream | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -101,53 +107,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   qualityRef.current = quality;
   onToastRef.current = onToast;
 
-  useEffect(() => {
-    if (!mobileControls) return;
-    if (orientationBridge?.setRemoteLandscape) {
-      orientationBridge.setRemoteLandscape(true);
-      setLandscape(true);
-      const restore = () => orientationBridge.setRemoteLandscape?.(false);
-      window.addEventListener('pagehide', restore);
-      return () => {
-        window.removeEventListener('pagehide', restore);
-        restore();
-      };
-    }
-    const orientation = screen.orientation as ScreenOrientation & { lock?: (mode: 'landscape') => Promise<void> };
-    const overlay = overlayRef.current;
-    let disposed = false;
-    void orientation?.lock?.('landscape').then(() => {
-      if (disposed) orientation.unlock();
-      else setLandscape(true);
-    }).catch(() => setLandscape(false));
-    return () => {
-      disposed = true;
-      orientation?.unlock?.();
-      if (overlay && document.fullscreenElement === overlay) void document.exitFullscreen();
-    };
-  }, [mobileControls, orientationBridge]);
-
-  const toggleLandscape = async () => {
-    if (orientationBridge?.setRemoteLandscape) {
-      orientationBridge.setRemoteLandscape(!landscape);
-    } else {
-      const orientation = screen.orientation as ScreenOrientation & { lock: (mode: 'landscape') => Promise<void> };
-      if (landscape) {
-        orientation.unlock();
-        if (document.fullscreenElement === overlayRef.current) await document.exitFullscreen();
-      } else {
-        try {
-          if (!document.fullscreenElement) await overlayRef.current?.requestFullscreen();
-          await orientation.lock('landscape');
-        } catch {
-          if (document.fullscreenElement && document.fullscreenElement === overlayRef.current) await document.exitFullscreen();
-          onToast(isEn ? 'Rotate your device to landscape.' : '当前浏览器无法锁定横屏，请旋转设备。');
-          return;
-        }
-      }
-    }
-    setLandscape(!landscape);
-  };
+  const { landscape, toggleLandscape } = useRemoteLandscape(mobileControls, overlayRef, isEn, onToast);
 
   const wakeCaptureLoop = useCallback(() => {
     if (wakeTimerRef.current !== null) {
@@ -360,6 +320,14 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
 
+    const leaveClosedWindow = () => {
+      cancelPendingWindowSwitch();
+      releaseInputsBeforeTransition();
+      activeHwndRef.current = null;
+      setActiveHwnd(null);
+      onToastRef.current(isEn ? 'Target window closed; switched to full desktop.' : '目标窗口已关闭，已自动切换回整屏桌面');
+    };
+
     const runLoop = async () => {
       const infoRes = await fetchRunnerDesktopScreenInfo(runnerId, ctrl.signal);
       if (cancelled) return;
@@ -373,6 +341,42 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       setStatusText(isEn ? 'Loading first desktop frame…' : '正在拉取首帧桌面画面…');
       void refreshWindows();
 
+      const stream = new DesktopStream({
+        runnerId,
+        signal: ctrl.signal,
+        config: { hwnd: activeHwndRef.current ?? 0, max_width: streamMaxWidth(qualityRef.current), fps: 60 },
+        getCanvas: () => canvasRef.current,
+        onReady: () => {
+          setConnecting(false);
+          setConnected(true);
+          setStreaming(true);
+          setStatusText('');
+        },
+        onReconnecting: setReconnecting,
+        onStats: ({ fps, rttMs: rtt }) => {
+          setHudFps(fps);
+          setRttMs(rtt);
+        },
+        onInputError: (code) => setInputError(describeDesktopError(code)),
+        onWindowLost: () => {
+          leaveClosedWindow();
+          void refreshWindows();
+        },
+      });
+      streamRef.current = stream;
+      const outcome = await stream.run();
+      if (streamRef.current === stream) streamRef.current = null;
+      if (cancelled) return;
+      setStreaming(false);
+      setReconnecting(false);
+      if (outcome.kind === 'failed') {
+        setConnecting(false);
+        setConnected(false);
+        setErrorText(isEn ? 'Remote desktop stream interrupted' : '远端桌面画面中断，请检查网络后重试');
+        return;
+      }
+
+      // Older runners and browsers without WebCodecs keep the per-frame JPEG path.
       let consecutiveErrors = 0;
       let didOpen = false;
       let emaRttMs = 0;
@@ -421,15 +425,11 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
         if (!frameRes.ok || !frameRes.data) {
           if (shouldFallbackToFullScreenCapture(capturedWindow, frameRes)) {
-            cancelPendingWindowSwitch();
-            releaseInputsBeforeTransition();
-            activeHwndRef.current = null;
-            setActiveHwnd(null);
+            leaveClosedWindow();
             lastHashRef.current = '';
             idleStreakRef.current = 0;
             consecutiveErrors = 0;
             void refreshWindows();
-            onToastRef.current(isEn ? 'Target window closed; switched to full desktop.' : '目标窗口已关闭，已自动切换回整屏桌面');
             continue;
           }
           consecutiveErrors += 1;
@@ -551,6 +551,10 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     (input: RunnerDesktopInputPayload) => {
       idleStreakRef.current = 0;
       const hwnd = activeHwndRef.current;
+      if (streamRef.current) {
+        streamRef.current.sendInput(hwnd ? { ...input, hwnd } : input);
+        return Promise.resolve(true);
+      }
       const isRelease = input.kind === 'mouseup';
       const epoch = inputEpochRef.current;
       let wheelEntry: PendingStageWheel | null = null;
@@ -612,6 +616,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     setActiveHwnd(null);
     setInputError('');
     setWindowsDrawerOpen(false);
+    streamRef.current?.updateConfig({ hwnd: 0 });
     interruptCapture();
   }, [cancelPendingWindowSwitch, interruptCapture, releaseInputsBeforeTransition]);
 
@@ -641,6 +646,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         setActiveHwnd(win.hwnd);
         setInputError('');
         setWindowsDrawerOpen(false);
+        streamRef.current?.updateConfig({ hwnd: win.hwnd });
         interruptCapture();
       } finally {
         if (windowSwitchAbortRef.current === ctrl) {
@@ -695,6 +701,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           const nextQuality: RemoteQualityPreset = qualityRef.current === 'hd' ? 'smooth' : 'hd';
           qualityRef.current = nextQuality;
           setQuality(nextQuality);
+          streamRef.current?.updateConfig({ max_width: streamMaxWidth(nextQuality) });
           interruptCapture();
         }}
         onSendShortcut={shortcut => handleSendInput({ kind: 'key', key: shortcut === 'esc' ? 'Escape' : 'Meta', state: 'press' })}
@@ -739,7 +746,13 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
                 onSelectWindow={(win) => void handleSelectWindow(win)}
               />
             ) : null}
+            {reconnecting ? (
+              <div className="rd-input-error" role="status">
+                {isEn ? 'Connection lost, reconnecting…' : '连接中断，正在自动重连…'}
+              </div>
+            ) : null}
             <RemoteDesktopCanvasSurface
+              streaming={streaming}
               canvasRef={canvasRef}
               surfaceControlRef={surfaceControlRef}
               gestureMode={gestureMode}
