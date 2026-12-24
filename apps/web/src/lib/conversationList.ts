@@ -4,6 +4,7 @@ import {
   deriveAgentHubSessionStatus, getAgentBrandMeta, normalizeAgentProviderId,
   type AgentHubSidebarItem,
 } from './agenthubSessionTree';
+import { subItemMatchesQuery } from './agenthubSubagentTree';
 
 export const LOCAL_DEVICE = 'local:';
 
@@ -143,7 +144,8 @@ export function filterConversations(items: readonly Conversation[], device: stri
     items: pool.filter(item => {
       if (agent !== 'all' && agent !== item.normalizedAgent) return false;
       return !search || [item.title, item.workspaceLeaf, item.workspacePath, item.runnerLabel, item.agent,
-        getAgentBrandMeta(item.agent).label, item.model].join(' ').toLowerCase().includes(search);
+        getAgentBrandMeta(item.agent).label, item.model].join(' ').toLowerCase().includes(search) ||
+        (item.kind !== 'local' && Boolean(item.childItems?.some(sub => subItemMatchesQuery(sub, search))));
     }),
   };
 }

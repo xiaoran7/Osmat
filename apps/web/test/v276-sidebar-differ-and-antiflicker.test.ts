@@ -7,13 +7,7 @@ import {
   extractSessionDiffsFromItems,
 } from '../src/lib/universalDiffParser';
 import { computeStatusLabelTransitionDelayMs } from '../src/components/LiveTurnProgress';
-import { enrichSessionsWithRunners, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
-import {
-  conversationSelectionKey,
-  filterConversations,
-  partitionConversationsByTab,
-  pickVisibleBatchItems,
-} from '../src/lib/conversationList';
+import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import {
   buildConnectingSessionPlaceholder,
   mergeSlimRunnersWithoutFlash,
@@ -294,6 +288,66 @@ describe('Universal Multi-Agent Differ (ALL Agents + Osmat Native)', () => {
 
     const combined = aggregateFileDiffs(sessionDiffs);
     expect(combined).toHaveLength(1);
+  });
+
+  it('strips GNU/BSD tab-separated timestamps and quotes from unified diff headers and merges repeated edits', () => {
+    const modFirst = [
+      '--- a/src/app.ts\t2026-12-23 08:00:00.000000000 +0800',
+      '+++ b/src/app.ts\t2026-12-23 08:01:00.000000000 +0800',
+      '@@ -1,1 +1,1 @@',
+      '-const v = 1;',
+      '+const v = 2;',
+    ].join('\n');
+    const modSecond = [
+      '--- a/src/app.ts\t2026-12-23 08:05:00.000000000 +0800',
+      '+++ b/src/app.ts\t2026-12-23 08:06:00.000000000 +0800',
+      '@@ -2,1 +2,2 @@',
+      ' const keep = true;',
+      '+const extra = 3;',
+    ].join('\n');
+    const addedPatch = [
+      '--- /dev/null\t1970-01-01 00:00:00.000000000 +0000',
+      '+++ b/src/new.ts\t2026-12-23 08:01:00.000000000 +0800',
+      '@@ -0,0 +1,1 @@',
+      '+export const created = true;',
+    ].join('\n');
+    const deletedPatch = [
+      '--- a/src/old.ts\t2026-12-23 08:00:00.000000000 +0800',
+      '+++ /dev/null\t1970-01-01 00:00:00.000000000 +0000',
+      '@@ -1,1 +0,0 @@',
+      '-export const removed = true;',
+    ].join('\n');
+    const quotedCjkPatch = [
+      '--- "a/docs/中文 指南.md"\t2026-12-23 08:00:00 +0800',
+      '+++ "b/docs/中文 指南.md"\t2026-12-23 08:02:00 +0800',
+      '@@ -1,1 +1,1 @@',
+      '-旧内容',
+      '+新内容',
+    ].join('\n');
+    const spacedQuotedPatch = [
+      '--- "a/docs/my notes.md"\t2026-12-23 08:00:00 +0800',
+      '+++ "b/docs/my notes.md"\t2026-12-23 08:02:00 +0800',
+      '@@ -1,1 +1,1 @@',
+      '-hello',
+      '+world',
+    ].join('\n');
+
+    const first = extractAllToolDiffs({ title: 'diff', diff: modFirst })?.diffs[0];
+    const second = extractAllToolDiffs({ title: 'diff', diff: modSecond })?.diffs[0];
+    const added = extractAllToolDiffs({ title: 'diff', diff: addedPatch })?.diffs[0];
+    const deleted = extractAllToolDiffs({ title: 'diff', diff: deletedPatch })?.diffs[0];
+    const cjk = extractAllToolDiffs({ title: 'diff', diff: quotedCjkPatch })?.diffs[0];
+    const spaced = extractAllToolDiffs({ title: 'diff', diff: spacedQuotedPatch })?.diffs[0];
+
+    expect(first).toMatchObject({ filePath: 'src/app.ts', status: 'modified', added: 1, removed: 1 });
+    expect(added).toMatchObject({ filePath: 'src/new.ts', status: 'added', added: 1, removed: 0 });
+    expect(deleted).toMatchObject({ filePath: 'src/old.ts', status: 'deleted', added: 0, removed: 1 });
+    expect(cjk).toMatchObject({ filePath: 'docs/中文 指南.md', status: 'modified' });
+    expect(spaced).toMatchObject({ filePath: 'docs/my notes.md', status: 'modified' });
+
+    const merged = aggregateFileDiffs([first!, second!]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ filePath: 'src/app.ts', status: 'modified', added: 2, removed: 1 });
   });
 });
 
@@ -728,68 +782,5 @@ describe('Discovery metadata preservation, offline badge clearing, and hello TTL
     expect(tracker.finishAttempt('r3', fast2.token, true, t0 + 30)).toBe(true);
     expect(tracker.finishAttempt('r3', slow2.token, true, t0 + 10_000)).toBe(false);
     expect(tracker.isStale('r3', t0 + 30 + HELLO_TTL_MS)).toBe(true);
-  });
-});
-
-describe('Sidebar tab-scoped agent counts, visible batch actions & promotion-stable keys', () => {
-  const makeRemoteItem = (
-    idx: number,
-    agent: string,
-    kind: 'bound' | 'candidate' = 'bound',
-    providerSessionId: string | undefined = `Prov-${idx}`,
-  ): AgentHubSidebarItem => ({
-    key: kind === 'candidate' ? `cand:r1:${providerSessionId ?? idx}` : `bound:r1:hub-${idx}`,
-    kind,
-    runnerId: 'r1',
-    runnerLabel: 'Studio',
-    hubSessionId: kind === 'bound' ? `hub-${idx}` : undefined,
-    providerSessionId,
-    title: `Session ${idx}`,
-    agent,
-    normalizedAgent: agent,
-    workspacePath: '/repo',
-    workspaceLeaf: 'repo',
-    lastActivityAtMs: 10_000 - idx,
-    status: { dotClass: 'idle', badgeKind: 'none', badgeLabel: '' },
-    pendingCount: 0,
-    canOpen: true,
-  });
-
-  it('scopes agent dropdown counts to the active tab and retains 0 only for an explicitly selected absent agent', () => {
-    const items = [makeRemoteItem(1, 'codex'), makeRemoteItem(2, 'osmat'), makeRemoteItem(3, 'claude'), makeRemoteItem(4, 'claude')];
-    const archived = new Set(['bound:r1:hub-3', 'bound:r1:hub-4']);
-    const partitioned = partitionConversationsByTab(items, (it) => archived.has(it.key));
-
-    const activeAll = filterConversations(partitioned.active, 'all', 'all', '', true);
-    expect(activeAll.agentOptions.map((o) => [o.id, o.count])).toEqual([['all', 2], ['codex', 1], ['osmat', 1]]);
-
-    const activeSelectedClaude = filterConversations(partitioned.active, 'all', 'claude', '', true);
-    expect(activeSelectedClaude.agentOptions.find((o) => o.id === 'claude')?.count).toBe(0);
-    expect(activeSelectedClaude.items).toHaveLength(0);
-
-    const archivedAll = filterConversations(partitioned.archived, 'all', 'all', '', true);
-    expect(archivedAll.agentOptions.map((o) => [o.id, o.count])).toEqual([['all', 2], ['claude', 2]]);
-  });
-
-  it('excludes off-page checked rows pushed past PAGE_SIZE = 24 from batch execution', () => {
-    const pool = Array.from({ length: 26 }, (_, i) => makeRemoteItem(i, 'codex'));
-    const selected = new Set([conversationSelectionKey(pool[0]!), conversationSelectionKey(pool[23]!)]);
-    const shifted = [makeRemoteItem(99, 'codex'), ...pool];
-    const visible = shifted.slice(0, 24);
-    const picked = pickVisibleBatchItems(visible, selected);
-    expect(picked.map((it) => it.key)).toEqual([pool[0]!.key]);
-  });
-
-  it('preserves batch checked state across candidate-to-bound promotion and falls back to item.key when providerSessionId is absent', () => {
-    const cand = makeRemoteItem(7, 'codex', 'candidate', 'PROV-7');
-    const promoted = makeRemoteItem(7, 'codex', 'bound', 'prov-7');
-    const noProvider: AgentHubSidebarItem = { ...makeRemoteItem(8, 'codex', 'candidate'), providerSessionId: undefined };
-    expect(conversationSelectionKey(cand)).toBe('r1/prov-7');
-    expect(conversationSelectionKey(promoted)).toBe('r1/prov-7');
-    expect(conversationSelectionKey(noProvider)).toBe(noProvider.key);
-
-    const selected = new Set([conversationSelectionKey(cand), conversationSelectionKey(noProvider)]);
-    const picked = pickVisibleBatchItems([promoted, noProvider], selected);
-    expect(picked.map((it) => it.key)).toEqual([promoted.key, noProvider.key]);
   });
 });

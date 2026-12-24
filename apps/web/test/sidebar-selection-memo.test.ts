@@ -6,8 +6,14 @@ import { describe, expect, it } from 'vitest';
 import { I18nProvider } from '../src/i18n/messages';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
-import { buildAgentHubSidebarModel } from '../src/lib/agenthubSessionTree';
-import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { buildAgentHubSidebarModel, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import {
+  conversationSelectionKey,
+  filterConversations,
+  partitionConversationsByTab,
+  pickVisibleBatchItems,
+} from '../src/lib/conversationList';
+import type { RemoteDiscoveryCandidate, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { GlobalRemoteApproval, GlobalRemoteQuestion } from '../src/state/agentHubFsm';
 import { lookupPendingCount, stabilizePendingCounts } from '../src/state/useVisibleApprovals';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
@@ -271,5 +277,155 @@ describe('Sidebar selection decoupling & row memoization', () => {
     expect(activeHtml).not.toContain('ah-sb-agent-select');
     expect(activeHtml).not.toContain('Archived Local Claude');
     expect(archivedHtml).toContain('Archived Local Claude');
+  });
+
+  it('preserves main-session counts, selectedChild auto-expand, and archive tab isolation when a subagent is selected', () => {
+    const parentCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_p1',
+      workspacePath: '/repo',
+      title: 'Main Release Train',
+      provider: 'antigravity',
+      lastActivityAtMs: 5_000,
+      subagents: [
+        { id: 's1', providerSessionId: 'antigravity_s1', title: 'Check SQLite WAL', kind: 'verifier', executionState: 'running', lastActivityAtMs: 5_200 },
+        { id: 's2', providerSessionId: 'antigravity_s2', title: 'Audit CSS tokens', kind: 'reviewer', executionState: 'idle', lastActivityAtMs: 5_100 },
+      ],
+    };
+    const runner: RemoteRunnerInfo = { ...makeRunner('ws-a', 'Workstation A'), candidates: [parentCand] };
+    const activeChild = makeSession({
+      runnerId: 'ws-a',
+      hubSessionId: 'hub-s1',
+      providerSessionId: 'antigravity_s1',
+      title: 'Check SQLite WAL',
+      agent: 'antigravity',
+      executionState: 'running',
+      lastActivityAtMs: 5_200,
+    });
+    const normalCodex = makeSession({
+      runnerId: 'ws-a',
+      hubSessionId: 'hub-codex',
+      providerSessionId: 'codex-1',
+      title: 'Normal Codex',
+      agent: 'codex',
+      lastActivityAtMs: 4_000,
+    });
+    const localArchivedClaude = {
+      sessionId: 'loc-arch-claude',
+      title: 'Archived Local Claude',
+      agentId: 'claude',
+      archived: true,
+      updatedAt: '2026-12-23T00:00:00.000Z',
+    };
+    const stubHub = {
+      configured: true,
+      loading: false,
+      error: '',
+      runners: [runner],
+      onlineRunners: [runner],
+      sessions: [activeChild, normalCodex],
+      activeTarget: { runnerId: 'ws-a', hubSessionId: 'hub-s1' },
+      activeSession: activeChild,
+      allPendingApprovals: [],
+      allPendingQuestions: [],
+      pendingCountForSession: () => 0,
+      selectRemoteSession: () => {},
+      resumeCandidate: async () => {},
+    } as unknown as AgentHubGlobalStore;
+
+    const activeStore = { ...makeStubStore(), sessions: [localArchivedClaude], sessionFilter: 'all' } as unknown as OsmatProductStore;
+    const archivedStore = { ...makeStubStore(), sessions: [localArchivedClaude], sessionFilter: 'archived' } as unknown as OsmatProductStore;
+
+    const activeHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, { store: activeStore, agentHub: stubHub, isMobile: false })),
+    );
+    const archivedHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, { store: archivedStore, agentHub: stubHub, isMobile: false })),
+    );
+
+    // Active tab shows 2 main sessions (parent + codex), auto-expands selected subagent, and excludes archived-only Claude
+    expect(activeHtml.match(/class="ah-tree-slot"/g)).toHaveLength(2);
+    expect(activeHtml).toContain('<span class="tabular">2</span>');
+    expect(activeHtml).toContain('has-selected-child');
+    expect(activeHtml).toContain('ah-tree-sublist');
+    expect(activeHtml).toContain('Check SQLite WAL');
+    expect(activeHtml.match(/aria-current="page"/g)).toHaveLength(1);
+    expect(activeHtml).not.toContain('Archived Local Claude');
+
+    // Archived tab keeps main-session count (2) on All tab badge and shows only the archived session without leaking active sublists
+    expect(archivedHtml.match(/class="ah-tree-slot"/g)).toHaveLength(1);
+    expect(archivedHtml).toContain('<span class="tabular">2</span>');
+    expect(archivedHtml).toContain('Archived Local Claude');
+    expect(archivedHtml).not.toContain('ah-tree-sublist');
+    expect(archivedHtml).not.toContain('ah-sb-agent-select');
+  });
+});
+
+describe('Sidebar tab-scoped agent counts, visible batch actions & promotion-stable keys', () => {
+  const makeRemoteItem = (
+    idx: number,
+    agent: string,
+    kind: 'bound' | 'candidate' = 'bound',
+    providerSessionId: string | undefined = `Prov-${idx}`,
+  ): AgentHubSidebarItem => ({
+    key: kind === 'candidate' ? `cand:r1:${providerSessionId ?? idx}` : `bound:r1:hub-${idx}`,
+    kind,
+    runnerId: 'r1',
+    runnerLabel: 'Studio',
+    runnerOnline: true,
+    hubSessionId: kind === 'bound' ? `hub-${idx}` : undefined,
+    providerSessionId,
+    title: `Session ${idx}`,
+    agent,
+    normalizedAgent: agent,
+    workspacePath: '/repo',
+    workspaceLeaf: 'repo',
+    lastActivityAtMs: 10_000 - idx,
+    executionState: 'idle',
+    controlConnected: false,
+    desktopActive: false,
+    status: { dotClass: 'idle', badgeKind: 'none', badgeLabel: '' },
+    pendingCount: 0,
+    canOpen: true,
+    subagents: [],
+  });
+
+  it('scopes agent dropdown counts to the active tab and retains 0 only for an explicitly selected absent agent', () => {
+    const items = [makeRemoteItem(1, 'codex'), makeRemoteItem(2, 'osmat'), makeRemoteItem(3, 'claude'), makeRemoteItem(4, 'claude')];
+    const archived = new Set(['bound:r1:hub-3', 'bound:r1:hub-4']);
+    const partitioned = partitionConversationsByTab(items, (it) => archived.has(it.key));
+
+    const activeAll = filterConversations(partitioned.active, 'all', 'all', '', true);
+    expect(activeAll.agentOptions.map((o) => [o.id, o.count])).toEqual([['all', 2], ['codex', 1], ['osmat', 1]]);
+
+    const activeSelectedClaude = filterConversations(partitioned.active, 'all', 'claude', '', true);
+    expect(activeSelectedClaude.agentOptions.find((o) => o.id === 'claude')?.count).toBe(0);
+    expect(activeSelectedClaude.items).toHaveLength(0);
+
+    const archivedAll = filterConversations(partitioned.archived, 'all', 'all', '', true);
+    expect(archivedAll.agentOptions.map((o) => [o.id, o.count])).toEqual([['all', 2], ['claude', 2]]);
+  });
+
+  it('excludes off-page checked rows pushed past PAGE_SIZE = 24 from batch execution', () => {
+    const pool = Array.from({ length: 26 }, (_, i) => makeRemoteItem(i, 'codex'));
+    const selected = new Set([conversationSelectionKey(pool[0]!), conversationSelectionKey(pool[23]!)]);
+    const shifted = [makeRemoteItem(99, 'codex'), ...pool];
+    const visible = shifted.slice(0, 24);
+    const picked = pickVisibleBatchItems(visible, selected);
+    expect(picked.map((it) => it.key)).toEqual([pool[0]!.key]);
+  });
+
+  it('preserves batch checked state across candidate-to-bound promotion and falls back to item.key when providerSessionId is absent', () => {
+    const cand = makeRemoteItem(7, 'codex', 'candidate', 'PROV-7');
+    const promoted = makeRemoteItem(7, 'codex', 'bound', 'prov-7');
+    const noProvider: AgentHubSidebarItem = { ...makeRemoteItem(8, 'codex', 'candidate'), providerSessionId: undefined };
+    expect(conversationSelectionKey(cand)).toBe('r1/prov-7');
+    expect(conversationSelectionKey(promoted)).toBe('r1/prov-7');
+    expect(conversationSelectionKey(noProvider)).toBe(noProvider.key);
+
+    const selected = new Set([conversationSelectionKey(cand), conversationSelectionKey(noProvider)]);
+    const picked = pickVisibleBatchItems([promoted, noProvider], selected);
+    expect(picked.map((it) => it.key)).toEqual([promoted.key, noProvider.key]);
   });
 });
