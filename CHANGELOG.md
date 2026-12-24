@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubRunnerSidecarManager.autoBindToGateway` 并发绑定盲复用导致切号误绑与污染 `gateway-sync.json` 的问题：在 `runner-status-probe.ts` 抽离按归一化 `gatewayUrl`/`authFingerprint`/`forceRebind` 分键的 `KeyedSerialQueue` 与 `doesBindOutcomeMatchTarget`，同键并发合并一次（不共享单调用方 `AbortSignal`）、异键按 FIFO 串行执行并在结果严格匹配目标网关与指纹后才落盘 `gateway-sync.json`；同步在 `AgentHubRunnerSidecarCard` 补齐 `external_running` 远程离线告警徽章、同网关离线态一键 `forceRebind` 重新绑定按钮及 `agentHubAuthFingerprint`/`agentHubBaseUrl` 变更自动刷新，并在 `signInAgentHubGateway` 透出登录响应中的 `runnerBinding` 绑定失败原因。
+
 - 修复 Android 切换 AgentHub 账号、替换凭据或登出后旧账号仍绑定设备 FCM Token 导致跨账号推送串台的问题：`LoopbackV2Routes` 在 `/v1/config`、`/v1/agenthub/login`（仅新登录成功后）与 `/v1/agenthub/logout` 变更前捕获旧凭据，由 `OsmatPushManager` 以有界超时（1.5s）尽力发送 `POST /v3/remote/push/fcm/unregister`（保留 `agentHubFcmSyncEnabled` 开关，离线不阻塞）并调用 `resetAgentHubSyncState()` 递增同步代次；`OsmatPushManager.syncTokenToAgentHubAsync` 增加单飞与代次守卫防止旧线程覆盖指纹；`apps/web/src/state/androidPushSync.ts` 的 `syncAndroidFcmToHub` 新增 `hubSyncInFlightKey` 与 `hubSyncSeq` 围栏，避免强制同步或中途切换 `hubOrigin` 丢注册。
 
 - 修复快速切换工作站时旧绑定更新与快照提交覆盖远端会话实时态的问题：`applyBindingUpdatesToSessions` 接入 `resolveEffectiveBindingStateAtMs` 单调时间戳围栏，对同 `hostGeneration` 且同 `providerSessionId` 的过期绑定更新直接跳过并保持 `bindingStateAtMs` 单调递增（允许新 `hostGeneration` 或新 `providerSessionId` 正常更新）；`useAgentHubStore.refreshSnapshot` 改为函数式 `setSessions((prev) => ...)` 提交快照对账并同步 `sessionsRef.current` 与缓存写入，避免覆盖排队中的乐观/SSE 状态更新；`applyAcceptedTurnStartToSessions` 在无 `turnId` 接管控制权或设置 `turnId` 时同步推进单调 `bindingStateAtMs`。

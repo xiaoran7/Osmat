@@ -55,12 +55,36 @@ export function resolveRunnerStateBadge(status: DesktopOsmatRunnerStatus | null)
     return { cls: 'pill-ok', label: '内置运行中' };
   }
   if (status?.state === 'external_running') {
+    if (status.remoteConnected === false) {
+      return { cls: 'pill-warn', label: '外部运行 · 远程离线' };
+    }
     return { cls: 'pill-warn', label: '检测到外部独立 Runner' };
   }
   if (status?.state === 'stopped') {
     return { cls: 'pill-muted', label: '已内置 · 待启动' };
   }
   return { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+}
+
+export interface RunnerBindActionState {
+  forceRebind: boolean;
+  idleLabel: string;
+  busyLabel: string;
+}
+
+export function resolveRunnerBindAction(
+  status: DesktopOsmatRunnerStatus | null,
+  hasAgentHubAuth: boolean | undefined,
+  configuredBaseUrl: string | null | undefined,
+): RunnerBindActionState | null {
+  if (!hasAgentHubAuth || !status) return null;
+  if (!status.boundGateway) {
+    return { forceRebind: false, idleLabel: '复用平台账号一键绑定', busyLabel: '绑定中…' };
+  }
+  if (isGatewayMismatch(status.boundGateway, configuredBaseUrl) || status.remoteConnected === false) {
+    return { forceRebind: true, idleLabel: '重新绑定当前网关', busyLabel: '重新绑定中…' };
+  }
+  return null;
 }
 
 export async function requestAutoBindRunner(
@@ -204,9 +228,12 @@ export function AgentHubRunnerSidecarCard({
     }
   }, [inTauri, isAndroidStandalone]);
 
+  const agentHubAuthFingerprint = store.settings.agentHubAuthFingerprint ?? '';
+  const agentHubBaseUrl = store.settings.agentHubBaseUrl ?? '';
+
   useEffect(() => {
     void loadStatus();
-  }, [loadStatus]);
+  }, [loadStatus, agentHubAuthFingerprint, agentHubBaseUrl]);
 
   const triggerAction = async (action: 'start' | 'stop') => {
     setActionBusy(true);
@@ -374,6 +401,11 @@ export function AgentHubRunnerSidecarCard({
   const stateBadge = resolveRunnerStateBadge(status);
   const gatewayMismatch = isGatewayMismatch(status?.boundGateway, store.settings.agentHubBaseUrl);
   const configuredGateway = normalizeGatewayUrl(store.settings.agentHubBaseUrl);
+  const bindAction = resolveRunnerBindAction(
+    status,
+    store.settings.hasAgentHubAuth,
+    store.settings.agentHubBaseUrl,
+  );
 
   const configSourceText =
     status?.configSource === 'osmat-home'
@@ -510,22 +542,14 @@ export function AgentHubRunnerSidecarCard({
               <span>{actionBusy ? '停止中…' : '停止托管 Runner'}</span>
             </button>
           ) : null}
-          {store.settings.hasAgentHubAuth && status && (!status.boundGateway || gatewayMismatch) ? (
+          {bindAction && status ? (
             <button
               type="button"
               className="btn btn-compact btn-primary"
               disabled={actionBusy || (!status.running && !status.binaryFound)}
-              onClick={() => void handleAutoBindRunner(gatewayMismatch)}
+              onClick={() => void handleAutoBindRunner(bindAction.forceRebind)}
             >
-              <span>
-                {actionBusy
-                  ? gatewayMismatch
-                    ? '重新绑定中…'
-                    : '绑定中…'
-                  : gatewayMismatch
-                    ? '重新绑定当前网关'
-                    : '复用平台账号一键绑定'}
-              </span>
+              <span>{actionBusy ? bindAction.busyLabel : bindAction.idleLabel}</span>
             </button>
           ) : null}
           {status?.legacyMigrationAvailable ? (
