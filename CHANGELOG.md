@@ -6,6 +6,67 @@
 
 ## [Unreleased]
 
+- 修复 Osmat ACP 插件桥与独立 ACP stdio 服务的三项并发/生命周期故障：在保持 `capabilities.approvals: false` 与不放宽审批护栏的前提下，桥接流收到 `approval_needed` 时通过 `POST /v1/approvals/:approvalId` 自动拒绝（容忍良性 404/409）以避免 `auto`/`strict` 策略死锁；将全局串行 `chain` 替换为按会话串行 `session/prompt` 与并发派发探活/跨会话请求；补充 `rl.on('close')`（含 `OsmatAcpServer.abortAllActiveRuns()`）在 stdin 关闭时中止全部活跃运行并清理待审批，避免孤儿运行残留。
+
+- 修复远端共享草稿在活跃输入（CJK IME 组合、语音听写、非空选区）期间被拉取覆盖的问题，改为延后至输入结束后再对账；修复发送途中切会话卸载 `AgentHubComposerDock` 后 `sharedDraft.clear()` 漏写 `dirty: true` 导致已发提示复活，以及匿名/本机作用域清空草稿时遗留旧键（`ah:<runnerId>::<hubSessionId>`）的问题。
+
+- Web 远端洞察面板稳健性与标签区分：抽离 `agenthubRemoteFetch.ts` 将网络错误与 30s 超时归一为结构化结果（区分 `GET`/`HEAD` 超时返回 `408` 与已发出 `POST` 命令超时返回 `status: 0`，保留调用方 `AbortSignal` 取消语义与 `dispatchRemoteCommand` 的 `command_outcome_unknown`/`indeterminate` 及原 `clientCmdId` 契约）；为 `AgentHubInsightsPanel` 补齐 `loadData` 与插件操作 `catch` 保护、60s 实时过期计时与 `visibilitychange`/`online` 重检，并抽离 `agenthubRunnerLabels.ts` 在范围选择器、默认能力目标与各工作站贡献行中为重名工作站追加 6 位短 ID 后缀。
+
+### 2026-12-23 · Android 轮询审批提醒、FCM 驱逐门控与 SupervisorJob 作用域
+
+- Android 后台远端审批提醒与稳定性加固：`RemoteWorkMonitor` 新增带投递/去重结果返回值的 `onApproval` 回调，仅在成功提醒或确认已被有效去重/取消后才将 `approval.id` 记入 `notifiedApprovalIds`（切账号或 `bind(null)` 清空），通知关闭期间或投递失败的待审批项在重新启用/后续轮询时自动重试；`OsmatWorkOverlayManager.handlePolledApproval` 经 `cancel_approval` 墓碑、审批权限与共享 `duplicateApproval`（投递失败自动回滚去重键）后，通过 `osmat_alerts_v3`（与 FCM 共用确定性 `approvalNotificationId` 及活跃干预追踪，前台同会话仅提示音）发送横幅提醒；`AgentHubFcmPayloadHandler.handleIncoming` 将 `onRemotePushFinished` 移至权限与事件/完成去重门控之后，避免重复或被禁推送误驱逐监控项；`RemoteWorkMonitor.sync()` 改用可复用的 `SupervisorJob` + `CoroutineExceptionHandler` 作用域并仅取消子轮询协程。
+
+- 修复远端消息队列 `remove`/`steer` 写入遇网络超时等不确定错误后的对账逻辑：`remove` 在列表刷新确认条目已消失且 `revision` 推进（或初始未知）时返回成功，避免阻断"编辑已排队消息"草稿与附件恢复；`steer` 改为通过会话详情中可归属的 `send_prompt`（`expected_turn_id` 匹配）受理凭据确认插话成功，无法核实（如并发删除、队列正常消费或查询失败）时保留未知状态并提示。
+
+### 2026-12-23 · 编排器无障碍悬浮提示原语（WCAG 2.2 SC 1.4.13）
+
+- 抽离共用 `HoverTooltip` / `useHoverTooltip` 原语（`apps/web/src/components/HoverTooltip.tsx`），复用 `useHoverIntent` 与 `registerOverlayBackHandler`，提供捕获阶段 `Escape` 独立关闭（含 IME 守卫且不关闭父级浮层）、200ms 移出宽限期、透明悬停桥接与触屏指针忽略；同步接入 `ContextUsageButton`（覆盖原生与 AgentHub 远端上下文用量环）与 `ComposerEffortOptions` 持续档按钮，并移除 `.ah-effort-infinity::after` 伪元素提示规则。
+
+- 修复 Web/Android 独立端对话流式中断与后台唤醒陈旧缓存：`streamProductRun` 接入单调 `id: <seq>` 游标与 `GET /v1/runs/:runId/events?after=<seq>` + `Last-Event-ID` 无缝续传（显式 `AbortSignal` 中止不重试）；`mergeBootstrapSessionsPreservingEntries` 按服务端 `updatedAt`/`activeLeafId` 校验失效陈旧消息，唤醒时在 `server-hub` 与 `android-standalone` 双模式同步刷新摘要并自动重拉已完成回复的历史记录。
+
+- 修复远端审批 `resolve_approval` 不确定回执（`indeterminate`）对账与幂等重放：在统一 `classifyRemoteCommandResult` 中校验 `resolve_approval` 的 `hub_session_id` 及 `accepted` 回执的 `receipt.result.approval_id`（不匹配丢弃回执数据并返回 `approval_unconfirmed`，`client_cmd_id` 不匹配走统一 `command_outcome_unknown`/`indeterminate` 归类，保留 HTTP 202 与受理未完成响应进入轮询）；`resolveApproval` 复用 `isUnknownOutcomeError` 使 `indeterminate` 与 `command_outcome_unknown` 统一进入 `pending` 3s/15s 轮询对账，并按审批决策键复用稳定 `client_cmd_id`（与候选连接 `candidateCmdIdsRef` 各自独立并在 `resetActionState` 切号时统一清理）；`mergeGlobalPendingApprovals` 将 `indeterminate` 回执保持为 `pending` 态避免快照水合误翻为失败。
+
+- 修复旧版 `~/.agenthub/` Runner 配置迁移与自定义 `OSMAT_RUNNER_DIR` 传播：Node 与 Rust 双端迁移前校验 JSON 对象与 `identity.json` 的非空 `device_id`、禁止覆盖已有合法 `identity.json` 并改用临时文件原子落盘（含 `local-web.token` 非空校验）；新增直接目录级迁移/网关提示辅助函数，修复 `OSMAT_RUNNER_DIR` 被 `dataDir/runner` 覆盖或分裂写入兄弟 `runner/` 目录的问题，并在 Windows Tauri 宿主初始化身份失败时快速返回 `RUNNER_IDENTITY_INIT_FAILED`。
+
+- 远程操控输入生命周期加固：`RemoteDesktopMobileDock` 在关闭键盘面板、输入框失焦或卸载时重置 `composingRef`/`lastCompEndRef`，避免组合态中断后卡住后续 Enter/发送；`RemoteDesktopCanvasSurface` 暴露 `cancelPendingInputs` 清理 `trailingFlushTimerRef` 与待发触控缓冲，`RemoteDesktopStage` 切回整屏或成功切窗前主动取消待发输入，防止旧窗口触控滚轮泄漏到新目标。
+
+- 网关 Web Push 统一经 `platformFetch` 发送 `/v1/push/*` 请求以补齐 12 秒超时与 401 鉴权过期派发；`POST /v1/push/subscriptions` 失败时自动回滚新建的本地浏览器订阅，`inspectPlatformWebPush` 异常返回 `error` 并在通知面板提示点击重试；登出前尽最大努力退订服务端与本地推送，会话过期确认后仅清理本地浏览器订阅以防跨账号残留。
+
+### 2026-12-23 · 交互终端取消穿透、工作区 CWD 清理与滚动锚定
+
+- 服务端 `POST /v1/terminal/exec` 绑定响应关闭（`!res.writableEnded`）`AbortController` 穿透至 `executeInteractiveTerminal`，客户端取消或断连时即时清理子进程与孙进程树，消除残留孤儿进程。
+- Web 终端接入 `AbortSignal` 取消控制与运行态停止按钮（`IconStop`），中断后直接记录退出码 `130` 而不回退离线/回环路径；切换或清空工作区时取消在途终端命令并重置 `terminalCwd`，历史达 100 条裁剪时保持上翻阅读锚点不跳动。
+
+- Windows 遥测与远控端点安全加固：在 `osmat-win-driver`、`osmat-runner` 与 `@osmat/server` 统一复用 OpenUU URL 清洗逻辑（拦截内嵌凭据、8 个公共中继/STUN 域名及其子域、非 HTTP/WS 协议与超长输入，剥离 query/fragment），并在原生驱动与服务端桥接中统一隐藏本机 `binaryPath` 路径（保持 `installed` 布尔语义兼容）。
+
+- 无障碍侧栏宽度单指针控制：`SidebarResizer` 新增 4px 拖拽阈值识别与点击展开的同级步进浮层（收窄 `-32px` / 恢复默认 / 加宽 `+32px`，按钮 `28×28px`，支持右侧栏窄视口限宽、Esc/外部点击/双击复位关闭），满足 WCAG 2.2 SC 2.5.7 与 SC 2.5.8 并保留拖拽、双击复位与方向键微调。
+
+- 跨设备委派重置游标与 Android 裁剪折叠：Desktop（`validateAndEnrichReadSessionPage`）与 Android（`AndroidCrossDevicePcClient`）在网关返回严格布尔 `reset: true` 时接受 `cursor < after` 并保留 `reset: true`，非重置回退仍返回 `CURSOR_REGRESSION`；双端上下文检查点（`pcSessionNotes` / `sessionContext`）按 `reset: true` 重置游标并将并发会话保留上限由 3 扩至 8（优先保留未决 `commandId` 与 `running` 会话）；Android 160 条裁剪将丢弃的 `pc_control` 游标折叠进 `checkpointContext.pcSessions`（抽离 `PcSessionContextSupport.kt`），16 KiB 持久化压缩保留 `reset` 并在首条回复超限时截断预览附加 `replyTruncated: true`。
+
+- 修复 `@osmat/plugins` Magpie 归一化与云端客户端缺陷，并在 `@osmat/web` 复用共享 `normalizeQuotaWindow`：修正同时含 `amount` 与 `limit` 时的配额比例计算、卡片级 `used_pct` 对应 `remainingPct` 优先级与空字符串回退链、多行 MCP SSE `data:` 分块拼接与 `expectedId` 校验、部分接口降级时将 `accounts`/`concurrency`/`trace` 纳入 `fetchDashboardSnapshot` 可达性判定，以及结构化 `getStatusline` JSON 不再泄漏原始 JSON 字符串。
+
+### 2026-12-23 · 云端网关冷启动资源与预加载瘦身
+
+- 合并 `index.html`、`BrandLogo` 与 `agenthubSessionTree` 品牌图标为单一 `icons/osma-icon-128.png`，消除冷启动重复拉取 `osma-icon-192.png`/`osma-icon-64.png`/`favicon.ico`；网关构建默认改用系统字体栈（`VITE_OSMAT_REMOTE_FONTS=true` 可显式开启远程字体）；`scheduleIdlePreloads` 在网关模式下延后至首次用户交互后启动（保留悬停/聚焦 `intentPreloadHandlers`）；将 `context-sidebar.css`、`magpie-plugin.css`、`magpie-stage.css` 与 `settings-page.css` 拆分至对应懒加载组件，显著缩减首屏传输体积。
+
+- Android Edge Magpie 插件隔离、校验与统计对齐：模型探测对禁用插件 URL/Key 及空主网关同源判定加门禁；`SecureConfigStore` 持久化 `credentialOrigin`、切主网关源时清空旧 Magpie 凭据并取消 `reusePrimaryEndpoint = false` 回退主地址，`/v1/config` 保存后失效看板缓存；`/v1/plugins/magpie/probe` 透传 `reusePrimaryEndpoint` 并让 `clearApiKey`/`clearCfSecret` 优先覆盖（同时清 `cfClientId`）；`dashboard(forceRefresh = true)` 递增代次清理在途并回写新快照；拒绝 HTML/非 JSON 200 与空/畸形 MCP JSON-RPC 包络（返 502 `MAGPIE_INVALID_RESPONSE`）；空 `24h`/`7d` 用量窗口诚实归零并按 `resolveUsageTotalTokens` 避免重复计入缓存输入 token。
+
+### 2026-12-23 · Android 会话按文件原子持久化与无锁读
+
+- Android 会话持久化拆分单会话原子文件存储（`SessionDiskStore.kt`，`sessions/<sha256>.json`）并实现一次性幂等迁移、置顶/活跃/归档分层保留淘汰同步清理旧文件、`createSessionIfAbsent`、`memoryFileLock`/`sessionStateLock`/`sessionIoLock` 锁解耦与 `@Volatile sessionsSnapshot` 无锁读，消除 50 会话全量重写写放大与 `fsync` 阻塞并发读取；落盘 `fsync` 与删除失败均显式上抛并保留可恢复状态，且 `upsertSession` 拒绝旧时间戳快照覆盖新值。
+
+### 2026-12-23 · 跨设备桥接取消穿透、404/501 拆分与 HTTP 499 翻译加固
+
+- 服务端 `cross-device-bridge.ts` 为 `LocalPhoneExecutorAdapter.invoke` 补齐可选 `AbortSignal` 透传、预取消短路与中途取消穿透（避免取消后再次下发），并在 `/v3/remote/mobile-nodes/:id/invoke` 与 `cross-device-pc-actions.ts` 的 `system_status` 中严格拆分 HTTP 404 与 501（仅 501 返回 `UNSUPPORTED_GATEWAY_FEATURE`，404 保留业务错误码与 `status: 404`）；`local-runner-protocol.ts` 补齐 `translateLocalExecuteResponse` 对 HTTP 499 `CLIENT_ABORTED` 的显式翻译。
+
+- Web 远端会话补齐与切会话防丢帧：`onResync`、`onWake` 与 `preloader.resync()` 统一透传 `reconcileGap: true` 绕过同游标快路径以补齐断线/唤醒期间遗漏事件；抽离 `flushTaggedRemoteFrames`，在 `requestAnimationFrame` 前切换会话时将已入队帧按 `targetKey` 落盘至对应会话缓存并保持 `preserveHttpCursor: true`。
+
+- 修复侧栏 Agent 筛选计数跨 Active/Pinned/Archived 标签混算、批量归档/恢复作用于 `PAGE_SIZE = 24` 之外隐藏行以及候选会话晋升为绑定会话后批量勾选丢失的问题（新增 `conversationSelectionKey`、`partitionConversationsByTab` 与 `pickVisibleBatchItems` 统一键与可见范围）。
+
+- 本机直连事件与代次恢复：新增 `translateLocalEventsResponse` 与 `detectBindingHostGenerationMismatch`，将 `EventsAfter::SnapshotRequired` 映射为 `truncated: true` 并在 `/v3/remote/events` 短路返回、准确透传 `has_more` 防止分页丢事件，同时在 `fetchLocalSnapshotLight` 中检测到会话绑定代次不一致时强制刷新侧车状态并以最新已验证的 `hostGeneration` 为准，避免旧绑定回退在线工作站代次。
+
+- Windows 隔离浏览器发现异步化与缓存：`apps/server/src/control-browser.ts` 将 `registeredBrowsers` 改为异步 `execFile`、`executable` 改为 `fs/promises.stat`，`findControlBrowser` 优先扫描标准安装目录再回退 PowerShell 并缓存有效路径（文件缺失时自动失效、`OSMAT_CONTROL_BROWSER` 显式覆盖隔离、未找到不缓存），消除 `control_status` 并发检测时的事件循环阻塞。
+
 - 磁盘技能异步同步与 TTL/签名缓存：在 `osmat-home.ts` 新增基于 `node:fs/promises` 的异步签名与加载器，修复 `DiskSkillSynchronizer.reconcileIfStale()` 未变更签名超过 2s 仍全量重载的缺陷，新增 TTL 优先、并发单飞去重与变更代次防脏写的 `reconcileIfStaleAsync()` 及 32 项有界项目技能缓存 `resolveWorkspaceSkillsAsync()`，并将 `/v1/product/bootstrap`、`/v1/skills`、`/v1/prompt/compile` 与 `/v1/runs/stream` 热路径切换为异步无阻塞读取。
 
 - 设置页技能与工具预览同步：新增 `productSkillsApi.ts` 按工作区实时加载 `/v1/skills?workspacePath=...` 并在技能列表/详情页展示作用域徽章（项目/全局/内置）与项目级只读保护；`POST /v1/prompt/compile` 统一复用 `composeExtraToolRuntimes` 与 `/v1/runs/stream` 去重一致，Magpie/Dovet 插件配置变更即时失效服务端 `promptCache` 并刷新前端工具预览；修复 `skill_manage` 创建技能丢弃 `autoLoad`/`enabled`/`requiresTools` 的问题；技能表单改用 `ModernSwitch`、接入 `registerOverlayBackHandler` 逐层返回，并在删除失败时保留当前详情视图。
@@ -110,6 +171,8 @@
 
 - 对齐 Android 端用量归一化、`run_done` 事件与多协议 Wire 解析：`MagpiePayloadNormalizer` 引入 `resolveUsageTotalTokens` 避免重复计入包含式缓存并移除空 `24h`/`7d` 窗口旧数据回退，`OnDeviceAgentRunner` 补齐 `lastTurnUsage` 与 `totalInputTokens`，`PhoneDirectWireClient`/`PhoneWireGeminiAndPayloads` 修复 DeepSeek 仅 miss 缓存计数、Gemini 跨帧 `thoughtsTokenCount` 保持及 Chat Completions 输出上限字段。
 
+- Android 本机直连 Wire 对齐 TypeScript Wave-3.2 SSE 与重试语义：拆离 `PhoneWireSseProcessors.kt` 保持单文件 `<= 800` 行，补齐 HTTP 200 `Content-Type` 校验（含非 SSE/流错误脱敏）、零帧空流/注释流 EOF 报错、`520`/`522`/`524` 重试与 `retry-after-ms` 60s 上限、OpenAI Responses `function_call_arguments.done`/`response.cancelled`/`"{}"` 保护/`callIdByItemId` 去重，以及 Gemini `promptFeedback.blockReason`、异常 `finishReason`、非 thought 文本签名回放与分帧思考用量累计。
+
 - Android 原生保活 SSE 策略抽离与断连收敛：新增 `NativeAgentHubStreamPolicy.kt` 承接查询解析、非 2xx 状态分类与共享 `Retry-After`（数字秒 + RFC-1123，上限 60 秒）解析；`setNetworkAvailable(false)` 及上游 3xx/429/5xx 即时断开回环客户端（3xx 暂停后台重试直至 `refreshConnection()`），并在短暂 EOF/网络抖动时保留单次约 4 秒宽限窗，避免 28 秒假在线状态。
 
 - Android 会话存储与回环摘要对齐：新增 `SessionStoreSupport.retainSessions` 分级保留（置顶会话永不因 50 条上限淘汰，未置顶归档会话先于未置顶活跃会话淘汰），接入全部 5 条写入路径；归档会话保留原 `updatedAt` 不再抢占排序；`GET /v1/sessions` 支持 `includeArchived`、置顶优先排序及摘要模式 `entryCount`/`lastPreview`/`summaryOnly`，并同步更新 Web Android 独立启动请求与桥接映射。
@@ -187,6 +250,8 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+>>>>>>> origin/main
+>>>>>>> origin/main
 
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 

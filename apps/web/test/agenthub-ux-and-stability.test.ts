@@ -637,7 +637,7 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(mergeBootstrapSessionsPreservingEntries(prevList, unchangedSlim)).toBe(prevList);
     const bumpedSlim = [{ ...hydratedSession, updatedAt: '2026-12-09T12:01:00Z', entries: [] }];
     const mergedBumped = mergeBootstrapSessionsPreservingEntries(prevList, bumpedSlim);
-    expect(mergedBumped[0]?.entries).toBe(hydratedSession.entries);
+    expect(mergedBumped[0]?.entries).toEqual([]);
     expect(mergedBumped[0]?.updatedAt).toBe('2026-12-09T12:01:00Z');
 
     // 3. AgentHubRemoteCard & SidebarAgentHubPanel resolve deviceName instead of raw dev_... runnerId
