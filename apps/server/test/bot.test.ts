@@ -72,7 +72,11 @@ describe('standing assistants', () => {
       { name: 'schedule_manage', input: { action: 'create', name: '晨报', prompt: '写晨报', kind: 'cron', schedule: '0 9 * * *' } },
     ];
     await chat(bot.sessionId, '每天早上写晨报');
-    expect((await send('/v1/schedules')).data.tasks).toMatchObject([{ name: '晨报', target: 'session', sessionId: bot.sessionId }]);
+    const { data: { tasks } } = await send('/v1/schedules');
+    expect(tasks).toMatchObject([{ name: '晨报', target: 'session', sessionId: bot.sessionId }]);
+    // It follows the workspace and model of the conversation.
+    expect(tasks[0]).not.toHaveProperty('workspacePath');
+    expect(tasks[0]).not.toHaveProperty('modelId');
     const { data: { bot: moved } } = await send(`/v1/bots/${bot.id}/session`, 'POST', {});
     expect(moved.sessionId).not.toBe(bot.sessionId);
     expect(moved).toMatchObject({ modelId: 'claude-opus-4.6', schedules: [{ name: '晨报', enabled: true }] });

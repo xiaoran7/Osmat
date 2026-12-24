@@ -87,7 +87,7 @@ export function buildScheduleToolsRuntime(service: ScheduleService | undefined, 
         if (action === 'create') fields.target ??= defaults.target;
         const scoped = fields.target === 'session' ? { ...fields, sessionId } : fields;
         const result = action === 'list' ? { tasks: service.list() }
-          : action === 'create' ? { task: service.create({ workspacePath: defaults.workspacePath, ...(fields.target === 'session' ? {} : { modelId: defaults.modelId }), ...scoped }) }
+          : action === 'create' ? { task: service.create({ ...(fields.target === 'session' ? {} : { workspacePath: defaults.workspacePath, modelId: defaults.modelId }), ...scoped }) }
             : action === 'update' ? { task: service.update(id, scoped) }
               : action === 'delete' ? (service.remove(id), { deleted: id })
                 : action === 'run' ? { run: service.runNow(id) }
