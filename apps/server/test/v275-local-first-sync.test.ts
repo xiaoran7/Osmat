@@ -554,4 +554,44 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
       for (const timer of pendingTimers) clearTimeout(timer);
     }
   });
+
+  it('skips reconciliation and preserves cloud sessions when lightweight /api/snapshot omits sessions array', async () => {
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port: 4200, deviceId: 'runner', hostGeneration: 'gen-new' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+      fetchImpl: async (url) => {
+        if (new URL(String(url)).pathname === '/api/snapshot') {
+          return Response.json({ cursor: 1 });
+        }
+        return Response.json({}, { status: 404 });
+      },
+    });
+
+    const cloudBody = {
+      ok: true,
+      runners: [{ runner_id: 'runner', online: true }],
+      sessions: [
+        {
+          runner_id: 'runner',
+          hub_session_id: 'hub-active',
+          execution_state: 'running',
+          control_connected: true,
+          current_turn_id: 'turn-1',
+          host_generation: 'gen-old',
+        },
+      ],
+    };
+    const res = await client.enrichRemoteSessionsResponse(200, cloudBody);
+    expect(res.status).toBe(200);
+    expect((res.body.sessions as Array<Record<string, unknown>>)[0]).toMatchObject({
+      hub_session_id: 'hub-active',
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-1',
+      host_generation: 'gen-old',
+    });
+  });
 });

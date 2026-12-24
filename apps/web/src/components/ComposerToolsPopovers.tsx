@@ -111,6 +111,7 @@ export function ComposerAddMenuPopover({
   return createPortal(
     <div
       ref={popoverRef}
+      tabIndex={-1}
       data-composer-popover="add"
       className="composer-model-popover is-portaled composer-add-menu"
       role="dialog"
@@ -296,6 +297,7 @@ export function ComposerPermissionPopover({
   return createPortal(
     <div
       ref={popoverRef}
+      tabIndex={-1}
       data-composer-popover="permission"
       className="composer-model-popover is-portaled"
       role="dialog"
