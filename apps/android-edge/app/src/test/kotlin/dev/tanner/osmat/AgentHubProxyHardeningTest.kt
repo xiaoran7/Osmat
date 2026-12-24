@@ -382,4 +382,121 @@ class AgentHubProxyHardeningTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun rejectsDelayedSseRegistrationAfterLogoutAndAccountSwitch() {
+        val tempRoot = Files.createTempDirectory("osmat-ah-sse-race-").toFile()
+        val upstreamAuthHeaders = Collections.synchronizedList(mutableListOf<String>())
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val workerPool = Executors.newFixedThreadPool(2)
+        try {
+            upstream.createContext("/v3/remote/stream") { ex ->
+                upstreamAuthHeaders.add(ex.requestHeaders.getFirst("Authorization").orEmpty())
+                val body = "data: sse-event\n\n".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            upstream.start()
+
+            val baseUrl = "http://127.0.0.1:${upstream.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+
+            // Scenario 1: Account A stream pauses after reading cfg, before registering;
+            // logout + cleanup runs while registry is empty; delayed registration must fail without hitting upstream.
+            store.saveAgentHubConfig(baseUrl = baseUrl, token = "tok-account-a")
+            val logoutOpenEntered = CountDownLatch(1)
+            val logoutReleaseOpen = CountDownLatch(1)
+            val logoutClient = AgentHubGatewayClient(
+                configStore = store,
+                json = json,
+                openConnection = { url ->
+                    logoutOpenEntered.countDown()
+                    logoutReleaseOpen.await(5, TimeUnit.SECONDS)
+                    URI(url).toURL().openConnection() as HttpURLConnection
+                },
+            )
+            val logoutOut = ByteArrayOutputStream()
+            val logoutStreamDone = CountDownLatch(1)
+            workerPool.submit {
+                try {
+                    logoutClient.proxySseStream("", null, logoutOut, "127.0.0.1", 4391)
+                } finally {
+                    logoutStreamDone.countDown()
+                }
+            }
+            assertTrue("Account A stream should enter openConnection", logoutOpenEntered.await(3, TimeUnit.SECONDS))
+            assertEquals("Registry must be empty before delayed registration", 0, logoutClient.activeSseStreamCount())
+
+            logoutClient.logout()
+            // Simulate LoopbackV2Routes.cleanupAgentHubAccountState() second disconnect call
+            logoutClient.disconnectActiveSseStreams()
+            assertEquals(0, logoutClient.activeSseStreamCount())
+
+            logoutReleaseOpen.countDown()
+            assertTrue("Delayed Account A stream should abort immediately", logoutStreamDone.await(3, TimeUnit.SECONDS))
+            assertEquals("Stale Account A stream must never hit upstream after logout", 0, upstreamAuthHeaders.size)
+            val logoutResp = logoutOut.toString(StandardCharsets.UTF_8.name())
+            val logoutHeaders = logoutResp.substringBefore("\r\n\r\n")
+            assertTrue("Expected HTTP 503 on invalidated stream, got: $logoutResp", logoutHeaders.startsWith("HTTP/1.1 503 "))
+            assertFalse(logoutHeaders.contains("text/event-stream"))
+            assertFalse(logoutResp.contains("sse-event"))
+            val logoutJson = json.parseToJsonElement(logoutResp.substringAfter("\r\n\r\n")).jsonObject
+            assertEquals(false, logoutJson["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("SSE_STREAM_INVALIDATED", logoutJson["error"]?.jsonPrimitive?.content)
+            assertEquals(0, logoutClient.activeSseStreamCount())
+
+            // Scenario 2: Account A pauses before registration while config switches to Account B + cleanup runs;
+            // Account A's delayed connection is rejected, then Account B's fresh stream connects cleanly.
+            store.saveAgentHubConfig(baseUrl = baseUrl, token = "tok-account-a")
+            val switchOpenEntered = CountDownLatch(1)
+            val switchReleaseOpen = CountDownLatch(1)
+            val pauseNextOpen = AtomicInteger(1)
+            val switchClient = AgentHubGatewayClient(
+                configStore = store,
+                json = json,
+                openConnection = { url ->
+                    if (pauseNextOpen.getAndDecrement() > 0) {
+                        switchOpenEntered.countDown()
+                        switchReleaseOpen.await(5, TimeUnit.SECONDS)
+                    }
+                    URI(url).toURL().openConnection() as HttpURLConnection
+                },
+            )
+            val staleOut = ByteArrayOutputStream()
+            val staleDone = CountDownLatch(1)
+            workerPool.submit {
+                try {
+                    switchClient.proxySseStream("", null, staleOut, "127.0.0.1", 4391)
+                } finally {
+                    staleDone.countDown()
+                }
+            }
+            assertTrue("Account A stream should pause before register", switchOpenEntered.await(3, TimeUnit.SECONDS))
+            assertEquals(0, switchClient.activeSseStreamCount())
+
+            store.saveAgentHubConfig(baseUrl = baseUrl, token = "tok-account-b")
+            switchClient.disconnectActiveSseStreams()
+
+            switchReleaseOpen.countDown()
+            assertTrue("Stale Account A stream should abort after account switch", staleDone.await(3, TimeUnit.SECONDS))
+            assertEquals("Stale Account A credentials must not reach upstream", 0, upstreamAuthHeaders.size)
+            val staleResp = staleOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue("Expected HTTP 503 for stale Account A stream, got: $staleResp", staleResp.startsWith("HTTP/1.1 503 "))
+            assertEquals(0, switchClient.activeSseStreamCount())
+
+            // Account B's subsequent stream succeeds with Account B's token
+            val freshOut = ByteArrayOutputStream()
+            switchClient.proxySseStream("", null, freshOut, "127.0.0.1", 4391)
+            val freshResp = freshOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue("Account B stream should succeed, got: $freshResp", freshResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue(freshResp.contains("data: sse-event"))
+            assertEquals(listOf("Bearer tok-account-b"), upstreamAuthHeaders)
+            assertEquals(0, switchClient.activeSseStreamCount())
+        } finally {
+            workerPool.shutdownNow()
+            upstream.stop(0)
+            tempRoot.deleteRecursively()
+        }
+    }
 }

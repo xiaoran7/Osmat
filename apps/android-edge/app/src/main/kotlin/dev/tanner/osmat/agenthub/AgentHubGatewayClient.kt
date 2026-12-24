@@ -189,8 +189,6 @@ class AgentHubGatewayClient(
                 )
             }
 
-            inFlightGets.clear()
-            disconnectActiveSseStreams()
             configStore.saveAgentHubConfig(
                 baseUrl = validated.baseUrl,
                 token = if (cookie != null) null else bodyToken,
@@ -198,6 +196,8 @@ class AgentHubGatewayClient(
                 cfClientId = effCfId.ifBlank { null },
                 cfClientSecret = effCfSecret.ifBlank { null },
             )
+            inFlightGets.clear()
+            disconnectActiveSseStreams()
             GatewayCallResult(
                 ok = true,
                 status = 200,
@@ -227,9 +227,9 @@ class AgentHubGatewayClient(
     }
 
     fun logout() {
+        configStore.saveAgentHubConfig(clearAuth = true)
         inFlightGets.clear()
         disconnectActiveSseStreams()
-        configStore.saveAgentHubConfig(clearAuth = true)
     }
 
     fun proxyJson(
@@ -440,6 +440,7 @@ class AgentHubGatewayClient(
         loopbackHost: String,
         boundPort: Int,
     ) {
+        val streamGeneration = activeSseConnections.currentGeneration()
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
         if (validated == null) {
@@ -464,7 +465,17 @@ class AgentHubGatewayClient(
                 if (!lastEventId.isNullOrBlank()) setRequestProperty("Last-Event-ID", lastEventId)
                 attachCredentials(this, validated.isHttps, cfg)
             }
-            activeSseConnections.register(conn)
+            if (!activeSseConnections.registerIfCurrent(conn, streamGeneration)) {
+                headersWritten = true
+                writeRawJson(
+                    clientOutput,
+                    503,
+                    SSE_STREAM_INVALIDATED_JSON,
+                    loopbackHost,
+                    boundPort,
+                )
+                return
+            }
             val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
             if (code in 300..399) {
                 headersWritten = true
@@ -501,6 +512,17 @@ class AgentHubGatewayClient(
                 append("Access-Control-Allow-Origin: http://$loopbackHost:$boundPort\r\n")
                 append("\r\n")
             }
+            if (!activeSseConnections.isGenerationCurrent(streamGeneration)) {
+                headersWritten = true
+                writeRawJson(
+                    clientOutput,
+                    503,
+                    SSE_STREAM_INVALIDATED_JSON,
+                    loopbackHost,
+                    boundPort,
+                )
+                return
+            }
             headersWritten = true
             clientOutput.write(header.toByteArray(StandardCharsets.UTF_8))
             clientOutput.flush()
@@ -508,7 +530,7 @@ class AgentHubGatewayClient(
                 val buf = ByteArray(4096)
                 while (true) {
                     val n = input.read(buf)
-                    if (n <= 0) break
+                    if (n <= 0 || !activeSseConnections.isGenerationCurrent(streamGeneration)) break
                     clientOutput.write(buf, 0, n)
                     clientOutput.flush()
                 }
@@ -575,6 +597,8 @@ class AgentHubGatewayClient(
         internal val RETRYABLE_HTTP_STATUS = setOf(408, 429, 502, 503, 504, 520, 522, 524, 529)
         private const val HEX_CHARS = "0123456789abcdef"
         private val TRAILING_API_SUFFIX_RE = Regex("/(?:v1(?:/auth/login)?|v3/remote)$", RegexOption.IGNORE_CASE)
+        private const val SSE_STREAM_INVALIDATED_JSON =
+            """{"ok":false,"error":"SSE_STREAM_INVALIDATED","code":"SSE_STREAM_INVALIDATED","message":"AgentHub stream invalidated by account or network change."}"""
 
         internal fun computeRetryDelayMs(
             attempt: Int,

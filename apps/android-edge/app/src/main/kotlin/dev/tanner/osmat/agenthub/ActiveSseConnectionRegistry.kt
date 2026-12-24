@@ -1,44 +1,57 @@
 package dev.tanner.osmat.agenthub
 
 import java.net.HttpURLConnection
-import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Thread-safe registry tracking active direct SSE [HttpURLConnection] instances opened by
  * [AgentHubGatewayClient.proxySseStream] so network handovers, account switches, and loopback
- * shutdowns can disconnect stale sockets immediately instead of waiting for read timeout expiry.
+ * shutdowns can disconnect stale sockets immediately and reject delayed registrations created
+ * before an invalidation boundary.
  *
  * Author: Tanner
  */
 internal class ActiveSseConnectionRegistry {
 
-    private val activeConnections: MutableSet<HttpURLConnection> =
-        Collections.newSetFromMap(ConcurrentHashMap())
+    private val lock = Any()
+    private val activeConnections = LinkedHashSet<HttpURLConnection>()
+
+    @Volatile
+    private var generation: Long = 0L
 
     val activeCount: Int
-        get() = activeConnections.size
+        get() = synchronized(lock) { activeConnections.size }
 
-    fun register(connection: HttpURLConnection) {
-        activeConnections.add(connection)
+    fun currentGeneration(): Long = generation
+
+    fun isGenerationCurrent(expectedGeneration: Long): Boolean = generation == expectedGeneration
+
+    fun registerIfCurrent(connection: HttpURLConnection, expectedGeneration: Long): Boolean {
+        synchronized(lock) {
+            if (generation != expectedGeneration) return false
+            activeConnections.add(connection)
+            return true
+        }
     }
 
     fun unregister(connection: HttpURLConnection?) {
-        if (connection != null) {
+        if (connection == null) return
+        synchronized(lock) {
             activeConnections.remove(connection)
         }
     }
 
     fun disconnectAll(): Int {
-        val snapshot = activeConnections.toList()
-        if (snapshot.isEmpty()) return 0
-        var disconnected = 0
-        for (conn in snapshot) {
-            if (activeConnections.remove(conn)) {
-                runCatching { conn.disconnect() }
-                disconnected += 1
+        val snapshot = synchronized(lock) {
+            generation += 1L
+            if (activeConnections.isEmpty()) {
+                emptyList()
+            } else {
+                activeConnections.toList().also { activeConnections.clear() }
             }
         }
-        return disconnected
+        for (conn in snapshot) {
+            runCatching { conn.disconnect() }
+        }
+        return snapshot.size
     }
 }
