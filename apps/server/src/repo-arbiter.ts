@@ -666,11 +666,11 @@ export class RepoArbiter {
     if (!effectiveMode) return { allowed: true };
 
     // Only enforce shared-tree git guards when either readonly, isolated_worktree, or active concurrency/explicit scope
-    const check = detectDestructiveGitCommand(params.command, effectiveMode);
+    const check = detectDestructiveGitCommand(params.command, effectiveMode, lease?.writeScope);
     if (!check.blocked) return { allowed: true };
     return {
       allowed: false,
-      code: 'DESTRUCTIVE_GIT_BLOCKED',
+      code: check.code ?? 'DESTRUCTIVE_GIT_BLOCKED',
       reason: check.reason,
       recoveryInstruction: check.reason,
     };

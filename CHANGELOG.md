@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 多 Agent 协作 Shell 守卫补齐（`collab-shell-guard.ts`、`collab-guards.ts`、`repo-arbiter.ts`）：移除 `detectDestructiveGitCommand` 对非 `git` 命令的提前放行并新增可选 `writeScope` 参数与准确冲突码（`READONLY_MODE` / `OUT_OF_SCOPE` / `HOTSPOT_PROTECTED` / `DESTRUCTIVE_GIT_BLOCKED`）；`readonly` 模式拦截文件重定向（保留 `2>&1`、`/dev/null`）及常见写盘命令与内联脚本写盘，`scoped_shared` 模式经 `RepoArbiter.checkShellCommand` 透传 `lease?.writeScope` 校验 `git mv`/`git rm`/重定向/写盘目标路径并对动态或不可解析路径 fail-closed，统一覆盖 HTTP 与 ACP 下的 `exec_shell`、`bg_process`、`termux_exec`。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

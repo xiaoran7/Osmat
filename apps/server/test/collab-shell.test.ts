@@ -21,10 +21,13 @@ afterEach(() => {
 });
 
 it.each([
-  ['readonly', 'git commit -m blocked'],
-  ['scoped_shared', 'git reset --hard HEAD'],
-  ['isolated_worktree', 'git checkout main'],
-] as const)('uses the %s Git rule for shell, background and Termux commands over HTTP and ACP', async (collabMode, command) => {
+  ['readonly', 'git commit -m blocked', { allowGlobs: ['src/**'] }, 'DESTRUCTIVE_GIT_BLOCKED'],
+  ['readonly', 'echo leak > src/ui.ts', { allowGlobs: ['src/**'] }, 'READONLY_MODE'],
+  ['scoped_shared', 'git reset --hard HEAD', { allowGlobs: ['src/**'] }, 'DESTRUCTIVE_GIT_BLOCKED'],
+  ['scoped_shared', 'git mv docs/a.md docs/b.md', { allowGlobs: ['src/**'] }, 'OUT_OF_SCOPE'],
+  ['scoped_shared', 'echo "{}" > package.json', { allowGlobs: ['**'] }, 'HOTSPOT_PROTECTED'],
+  ['isolated_worktree', 'git checkout main', { allowGlobs: ['src/**'] }, 'DESTRUCTIVE_GIT_BLOCKED'],
+] as const)('enforces %s shell guard (%s -> %s) for shell, background and Termux commands over HTTP and ACP', async (collabMode, command, writeScope, expectedCode) => {
   const workspaceDir = tempDir();
   if (collabMode === 'isolated_worktree') {
     const git = (args: string[]) => execFileSync('git', args, { cwd: workspaceDir, windowsHide: true, stdio: 'pipe' });
@@ -63,7 +66,7 @@ it.each([
   const params = {
     prompt: 'Inspect workspace',
     collabMode,
-    writeScope: { allowGlobs: ['src/**'] },
+    writeScope,
     ...(slotId ? { slotId } : {}),
   };
   try {
@@ -73,14 +76,14 @@ it.each([
         disableApprovals: true, tieredTools: false }),
     });
     await response.text();
-    for (const name of tools) expect(results.get(name), `HTTP ${name}`).toContain('DESTRUCTIVE_GIT_BLOCKED');
+    for (const name of tools) expect(results.get(name), `HTTP ${name}`).toContain(expectedCode);
     results.clear();
 
     const acp = new OsmatAcpServer(undefined, { dataDir, streamTurn });
     const created = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: workspaceDir } }));
     const sessionId = JSON.parse(created[0]!).result.sessionId;
     await acp.handleRpcLine(JSON.stringify({ id: 2, method: 'session/prompt', params: { ...params, sessionId } }));
-    for (const name of tools) expect(results.get(name), `ACP ${name}`).toContain('DESTRUCTIVE_GIT_BLOCKED');
+    for (const name of tools) expect(results.get(name), `ACP ${name}`).toContain(expectedCode);
     expect(server.collab.arbiter.listActiveLeases(resolveCanonicalRepoIdentity(workspaceDir).repoKey)).toEqual([]);
   } finally {
     await server.shutdown();

@@ -141,6 +141,123 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     expect(detectDestructiveGitCommand('git checkout main', 'isolated_worktree').blocked).toBe(true);
   });
 
+  it('blocks non-git shell mutations in readonly mode with READONLY_MODE while preserving safe reads and tests', () => {
+    for (const cmd of [
+      'echo x > src/ui.ts',
+      'echo x >> src/ui.ts',
+      'printf hi | tee src/ui.ts',
+      'rm src/ui.ts',
+      'mv src/ui.ts src/ui2.ts',
+      'cp src/auth.ts src/ui.ts',
+      "sed -i 's/a/b/' src/ui.ts",
+      "perl -pi -e 's/a/b/' src/ui.ts",
+      'touch src/new.ts',
+      'mkdir -p src/newdir',
+      'chmod 644 src/ui.ts',
+      'chown root src/ui.ts',
+      'ln -s src/auth.ts src/link.ts',
+      'truncate -s 0 src/ui.ts',
+      'dd if=/dev/zero of=src/ui.ts bs=1 count=1',
+      'install src/auth.ts src/ui.ts',
+      'node -e "require(\'fs\').writeFileSync(\'src/ui.ts\', \'x\')"',
+      'python3 -c "open(\'src/ui.ts\', \'w\').write(\'x\')"',
+      'sh -c "echo x > src/ui.ts"',
+      'echo $(rm src/ui.ts)',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('READONLY_MODE');
+    }
+
+    // Mutating git commands in readonly keep DESTRUCTIVE_GIT_BLOCKED
+    expect(detectDestructiveGitCommand('git commit -m "x"', 'readonly').code).toBe('DESTRUCTIVE_GIT_BLOCKED');
+
+    // Safe read and test commands remain allowed
+    for (const cmd of [
+      'cat src/auth.ts',
+      'ls -la src',
+      'rg "login" src/',
+      'git status --short',
+      'git diff src/auth.ts',
+      'npm test',
+      'npx vitest run 2>&1',
+      'vitest run >/dev/null 2>&1',
+      'rg "foo > bar" src/ 2>/dev/null',
+      "sed -n '1,20p' src/auth.ts",
+      'node -e "console.log(1)"',
+      'sh -c "git status"',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, cmd).toBe(false);
+    }
+  });
+
+  it('enforces writeScope, protected hotspots, and fail-closed dynamic targets in scoped_shared mode', () => {
+    const authScope = { allowGlobs: ['src/auth.ts', 'src/auth/**'] };
+    const wildcardScope = { allowGlobs: ['**'] };
+
+    // In-scope mutations are allowed
+    for (const cmd of [
+      'echo x > src/auth.ts',
+      'echo x >> src/auth/helper.ts',
+      'printf hi | tee src/auth.ts',
+      "sed -i 's/v1/v2/' src/auth.ts",
+      'git mv src/auth.ts src/auth/main.ts',
+      'git rm src/auth/old.ts',
+      'cp src/ui.ts src/auth/copy.ts',
+      'rm src/auth/temp.ts',
+      'cat src/ui.ts 2>&1 >/dev/null',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', authScope).blocked, cmd).toBe(false);
+    }
+
+    // Out-of-scope mutations return OUT_OF_SCOPE
+    for (const cmd of [
+      'git mv src/ui.ts src/ui-renamed.ts',
+      'git mv src/auth.ts src/ui.ts',
+      'git rm src/ui.ts',
+      'echo x > src/ui.ts',
+      'echo x >> src/ui.ts',
+      'printf hi | tee src/ui.ts',
+      'rm src/ui.ts',
+      'mv src/ui.ts src/ui2.ts',
+      "sed -i 's/v1/v2/' src/ui.ts",
+      'cd src && rm ui.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', authScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // Protected hotspots under wildcard scope return HOTSPOT_PROTECTED
+    for (const cmd of [
+      'echo "{}" > package.json',
+      'git rm package.json',
+      'git mv src/auth.ts package.json',
+      "sed -i 's/1/2/' CHANGELOG.md",
+      'rm packages/protocol/src/collaboration.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', wildcardScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('HOTSPOT_PROTECTED');
+    }
+
+    // Unparseable / dynamic / inline-script targets fail closed with OUT_OF_SCOPE
+    for (const cmd of [
+      'echo x > "$TARGET"',
+      'rm $FILE',
+      'mv $(echo src/ui.ts) src/auth.ts',
+      'git rm src/*.ts',
+      'sh -c "$CMD"',
+      'node -e "require(\'fs\').writeFileSync(\'src/ui.ts\', \'x\')"',
+      'python3 -c "open(\'src/ui.ts\', \'w\').write(\'x\')"',
+      'find src | xargs rm',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', authScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+  });
+
   it('formats Intent-CAS anti-revert feedback and tail decision deltas cleanly', () => {
     const entries: FileChangeLedgerEntry[] = [
       {
