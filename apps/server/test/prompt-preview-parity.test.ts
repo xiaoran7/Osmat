@@ -347,7 +347,8 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     expect(capturedTurns[1]!.effort).toBe('low');
     expect(server.productStore.getSession(session.sessionId)?.effort).toBe('low');
 
-    // 3. Live discovery miss for a builtin ID ('anthropic/claude-opus-4-6' not in mock /v1/models) falls back to builtin catalog
+    // 3. Live discovery miss for a builtin ID ('anthropic/claude-opus-4-6' not in mock /v1/models) falls back to builtin capabilities
+    // while keeping openai-completions on a standard OpenAI-compatible gateway (no native protocol evidence)
     const stream3 = await fetch(`${url}/v1/runs/stream`, {
       method: 'POST',
       headers: JSON_HEADERS,
@@ -363,9 +364,134 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     await stream3.text();
     expect(capturedTurns[2]!.model.id).toBe('anthropic/claude-opus-4-6');
     expect(capturedTurns[2]!.model.contextWindow).toBe(1_000_000);
-    expect(capturedTurns[2]!.model.preferredWireApi).toBe('anthropic-messages');
+    expect(capturedTurns[2]!.model.preferredWireApi).toBe('openai-completions');
     expect(capturedTurns[2]!.effort).toBe('xhigh');
     // Custom fetchImpl intentionally bypasses the production 15s TTL cache; 1 compile + 3 stream runs probed live discovery
     expect(discoveryCalls).toBe(4);
+  });
+
+  it('preserves explicit 128000/8192 gateway limits during backfill and avoids native protocol on OpenAI-compatible discovery failure while honoring Magpie native evidence', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-limits-wire-data-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'osmat-limits-wire-ws-'));
+    tempDirs.push(dataDir, workspaceDir);
+
+    let mode: 'explicit-default-limits' | 'discovery-error' | 'magpie-native' = 'explicit-default-limits';
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/v1/models')) {
+        if (mode === 'discovery-error') {
+          return new Response('upstream unavailable', { status: 500 });
+        }
+        if (mode === 'magpie-native') {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: 'anthropic/claude-sonnet-4-6',
+                  owned_by: 'anthropic',
+                  native_endpoints: ['/v1/messages', '/v1/chat/completions'],
+                },
+              ],
+            }),
+            { status: 200, headers: JSON_HEADERS },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              // Gateway explicitly caps context_length=128000 and max_completion_tokens=8192 (equal to local fallback defaults)
+              {
+                id: 'anthropic/claude-sonnet-4-6',
+                owned_by: 'anthropic',
+                context_length: 128_000,
+                max_completion_tokens: 8_192,
+              },
+            ],
+          }),
+          { status: 200, headers: JSON_HEADERS },
+        );
+      }
+      return new Response('{}', { status: 404, headers: JSON_HEADERS });
+    };
+
+    const capturedTurns: WireTurnRequest[] = [];
+    const streamTurnOverride = async (req: WireTurnRequest): Promise<WireTurnResult> => {
+      capturedTurns.push(req);
+      return {
+        ok: true,
+        protocolUsed: req.model.preferredWireApi,
+        resolvedModel: req.model.id,
+        resolvedProvider: req.model.provider,
+        ttftMs: 2,
+        thinking: '',
+        text: 'ok',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        usage: { inputTokens: 80, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      };
+    };
+
+    server = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir,
+      skipAdbProbe: true,
+      magpieUrl: 'https://proxy.example.com/v1',
+      fetchImpl: mockFetch,
+      streamTurnOverride,
+    });
+    const { url } = await server.start(0, '127.0.0.1');
+
+    // 1. Explicit 128000/8192 limits from gateway must NOT be upgraded to builtin 200000/32000, while omitted modalities still backfill
+    const res1 = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId: 'sess_explicit_default_limits',
+        modelId: 'anthropic/claude-sonnet-4-6',
+        prompt: 'Respect explicit 128000/8192 caps',
+        disableApprovals: true,
+      }),
+    });
+    expect(res1.status).toBe(200);
+    await res1.text();
+    expect(capturedTurns[0]!.model.contextWindow).toBe(128_000);
+    expect(capturedTurns[0]!.model.maxOutputTokens).toBe(8_192);
+    expect(capturedTurns[0]!.model.modalities.input).toContain('image');
+    expect(capturedTurns[0]!.model.preferredWireApi).toBe('openai-completions');
+
+    // 2. Live discovery HTTP 500 on OpenAI-compatible gateway keeps builtin capability metadata but routes via openai-completions
+    mode = 'discovery-error';
+    const res2 = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId: 'sess_discovery_error_fallback',
+        modelId: 'anthropic/claude-opus-4-6',
+        prompt: 'Handle discovery failure safely',
+        disableApprovals: true,
+      }),
+    });
+    expect(res2.status).toBe(200);
+    await res2.text();
+    expect(capturedTurns[1]!.model.contextWindow).toBe(1_000_000);
+    expect(capturedTurns[1]!.model.preferredWireApi).toBe('openai-completions');
+
+    // 3. Live discovery miss on a gateway with native_endpoints evidence preserves anthropic-messages on builtin fallback
+    mode = 'magpie-native';
+    const res3 = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId: 'sess_magpie_native_fallback',
+        modelId: 'anthropic/claude-opus-4-6',
+        prompt: 'Preserve native protocol when gateway proves support',
+        disableApprovals: true,
+      }),
+    });
+    expect(res3.status).toBe(200);
+    await res3.text();
+    expect(capturedTurns[2]!.model.contextWindow).toBe(1_000_000);
+    expect(capturedTurns[2]!.model.preferredWireApi).toBe('anthropic-messages');
   });
 });

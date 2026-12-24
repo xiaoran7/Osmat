@@ -69,6 +69,10 @@ export interface ModelDescriptor {
   };
   /** True when the upstream gateway omitted input modality metadata and Osmat fell back locally. */
   modalitiesUnknown?: boolean;
+  /** True when the upstream gateway omitted context window metadata and Osmat fell back locally. */
+  contextWindowUnknown?: boolean;
+  /** True when the upstream gateway omitted max output token metadata and Osmat fell back locally. */
+  maxOutputTokensUnknown?: boolean;
   preferredWireApi: WireProtocol;
   isVirtualGroup?: boolean;
   price?: ModelPricePerMillion;

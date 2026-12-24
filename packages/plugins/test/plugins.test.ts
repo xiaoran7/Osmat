@@ -348,11 +348,24 @@ describe('@osmat/plugins', () => {
     const bareClaude = classifyMagpieModel({ id: 'anthropic/claude-sonnet-4-6', owned_by: 'anthropic' });
     expect(bareClaude.preferredWireApi).toBe('openai-completions');
     expect(bareClaude.modalitiesUnknown).toBe(true);
+    expect(bareClaude.contextWindowUnknown).toBe(true);
+    expect(bareClaude.maxOutputTokensUnknown).toBe(true);
     expect(bareClaude.supportedEfforts).toEqual([]);
 
     const bareGemini = classifyMagpieModel({ id: 'google/gemini-2.5-pro', owned_by: 'google' });
     expect(bareGemini.preferredWireApi).toBe('openai-completions');
     expect(bareGemini.modalitiesUnknown).toBe(true);
+
+    const explicitDefaultLimits = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      context_length: 128_000,
+      max_completion_tokens: 8_192,
+    });
+    expect(explicitDefaultLimits.contextWindow).toBe(128_000);
+    expect(explicitDefaultLimits.maxOutputTokens).toBe(8_192);
+    expect(explicitDefaultLimits.contextWindowUnknown).toBeUndefined();
+    expect(explicitDefaultLimits.maxOutputTokensUnknown).toBeUndefined();
 
     const openRouterModel = classifyMagpieModel({
       id: 'anthropic/claude-sonnet-4-6',
@@ -368,6 +381,8 @@ describe('@osmat/plugins', () => {
     expect(openRouterModel.preferredWireApi).toBe('openai-completions');
     expect(openRouterModel.contextWindow).toBe(200_000);
     expect(openRouterModel.maxOutputTokens).toBe(32_768);
+    expect(openRouterModel.contextWindowUnknown).toBeUndefined();
+    expect(openRouterModel.maxOutputTokensUnknown).toBeUndefined();
     expect(openRouterModel.modalities.input).toEqual(['text', 'image']);
     expect(openRouterModel.modalitiesUnknown).toBeUndefined();
     expect(openRouterModel.reasoning).toBe(true);

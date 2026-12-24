@@ -200,12 +200,21 @@ export function classifyMagpieModel(
   }
 
   // Signal 4: Context window & max output token capacity
-  const contextWindow =
-    firstPositiveFinite(raw.context_window, raw.context_length, raw.max_model_len, raw.top_provider?.context_length)
-    ?? 128_000;
-  const maxOutputTokens =
-    firstPositiveFinite(raw.max_output_tokens, raw.top_provider?.max_completion_tokens, raw.max_completion_tokens)
-    ?? 8_192;
+  const declaredContextWindow = firstPositiveFinite(
+    raw.context_window,
+    raw.context_length,
+    raw.max_model_len,
+    raw.top_provider?.context_length,
+  );
+  const contextWindowUnknown = declaredContextWindow === undefined;
+  const contextWindow = declaredContextWindow ?? 128_000;
+  const declaredMaxOutputTokens = firstPositiveFinite(
+    raw.max_output_tokens,
+    raw.top_provider?.max_completion_tokens,
+    raw.max_completion_tokens,
+  );
+  const maxOutputTokensUnknown = declaredMaxOutputTokens === undefined;
+  const maxOutputTokens = declaredMaxOutputTokens ?? 8_192;
   if (contextWindow >= 300_000 && maxOutputTokens >= 32_000) {
     score += 10;
     reasons.push(`capacity:large-context(${Math.round(contextWindow / 1000)}k)`);
@@ -284,6 +293,8 @@ export function classifyMagpieModel(
       output: outputModalities.length > 0 ? outputModalities : ['text'],
     },
     ...(modalitiesUnknown ? { modalitiesUnknown: true } : {}),
+    ...(contextWindowUnknown ? { contextWindowUnknown: true } : {}),
+    ...(maxOutputTokensUnknown ? { maxOutputTokensUnknown: true } : {}),
     preferredWireApi,
     ...(isVirtualGroup ? { isVirtualGroup: true } : {}),
     ...(price ? { price } : {}),

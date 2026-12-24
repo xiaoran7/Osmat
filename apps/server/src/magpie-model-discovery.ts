@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { MagpieDiscoveryResult, ModelDescriptor } from '@osmat/protocol';
+import type { MagpieDiscoveryResult, ModelDescriptor, WireProtocol } from '@osmat/protocol';
 import {
   classifyMagpieModel,
   getBuiltinModelCatalog,
+  isAnthropicEndpointBase,
+  isGeminiEndpointBase,
+  isOpenAiCompatEndpointBase,
   redactUrlSecretsInMessage,
   sanitizeUrlForError,
   validateMagpieEndpoint,
@@ -442,9 +445,6 @@ export async function discoverMagpieModelsReadOnly(
   return runProbe();
 }
 
-const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000;
-const DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS = 8_192;
-
 function backfillModelDescriptorFromBuiltin(
   live: ModelDescriptor,
   builtin: ModelDescriptor,
@@ -452,8 +452,8 @@ function backfillModelDescriptorFromBuiltin(
   const needsModalities = Boolean(live.modalitiesUnknown);
   const needsEfforts = live.supportedEfforts.length === 0 && builtin.supportedEfforts.length > 0;
   const needsReasoning = !live.reasoning && builtin.reasoning;
-  const needsContext = live.contextWindow === DEFAULT_FALLBACK_CONTEXT_WINDOW && builtin.contextWindow !== DEFAULT_FALLBACK_CONTEXT_WINDOW;
-  const needsMaxOut = live.maxOutputTokens === DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS && builtin.maxOutputTokens !== DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS;
+  const needsContext = Boolean(live.contextWindowUnknown);
+  const needsMaxOut = Boolean(live.maxOutputTokensUnknown);
   const needsDisplayName = live.displayName === live.id && builtin.displayName !== builtin.id;
   const needsPrice = live.price === undefined && builtin.price !== undefined;
 
@@ -475,7 +475,28 @@ function backfillModelDescriptorFromBuiltin(
     preferredWireApi: live.preferredWireApi,
   };
   if (needsModalities) delete merged.modalitiesUnknown;
+  if (needsContext) delete merged.contextWindowUnknown;
+  if (needsMaxOut) delete merged.maxOutputTokensUnknown;
   return merged;
+}
+
+function resolveFallbackWireApi(
+  builtin: ModelDescriptor,
+  upstreamBaseUrl: string,
+  discovered: MagpieDiscoveryOutcome | null,
+): WireProtocol {
+  const cleanBase = upstreamBaseUrl.trim();
+  if (!cleanBase) return builtin.preferredWireApi;
+  if (isOpenAiCompatEndpointBase(cleanBase)) return 'openai-completions';
+  if (isAnthropicEndpointBase(cleanBase)) return 'anthropic-messages';
+  if (isGeminiEndpointBase(cleanBase)) return 'gemini-generate-content';
+  if (
+    discovered?.connected &&
+    discovered.models.some((model) => model.preferredWireApi === builtin.preferredWireApi)
+  ) {
+    return builtin.preferredWireApi;
+  }
+  return 'openai-completions';
 }
 
 export async function resolveModelDescriptor(params: {
@@ -488,8 +509,9 @@ export async function resolveModelDescriptor(params: {
 }): Promise<ModelDescriptor> {
   const diy = params.store.getDiyProfile();
   const builtin = getBuiltinModelCatalog(diy.tierOverrides).find((m) => m.id === params.requestedModelId);
+  let discovered: MagpieDiscoveryOutcome | null = null;
   if (params.probeLiveMagpie) {
-    const discovered = await discoverMagpieModelsReadOnly(
+    discovered = await discoverMagpieModelsReadOnly(
       params.store,
       params.upstreamBaseUrl,
       params.upstreamApiKey,
@@ -500,7 +522,12 @@ export async function resolveModelDescriptor(params: {
       return builtin ? backfillModelDescriptorFromBuiltin(liveHit, builtin) : liveHit;
     }
   }
-  if (builtin) return builtin;
+  if (builtin) {
+    return {
+      ...builtin,
+      preferredWireApi: resolveFallbackWireApi(builtin, params.upstreamBaseUrl, discovered),
+    };
+  }
   return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
 }
 
