@@ -528,6 +528,63 @@
   color: var(--remote-secondary);
 }
 
+.dovet-empty-error {
+  border-color: color-mix(in oklab, var(--danger-ink) 28%, var(--remote-line));
+  background: color-mix(in oklab, var(--danger-ink) 6%, var(--remote-surface));
+}
+
+.dovet-empty-error .dovet-empty-mark {
+  background: color-mix(in oklab, var(--danger-ink) 12%, transparent);
+  color: var(--danger-ink);
+}
+
+.dovet-empty-actions {
+  margin-top: 16px;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dovet-stream-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in oklab, var(--danger-ink) 28%, var(--remote-line));
+  background: color-mix(in oklab, var(--danger-ink) 6%, var(--remote-surface));
+}
+
+.dovet-stream-error-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.dovet-stream-error-copy strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--remote-ink);
+}
+
+.dovet-stream-error-copy span {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--remote-secondary);
+}
+
+.dovet-stream-error-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .dovet-skeleton-stack {
   display: flex;
   flex-direction: column;
