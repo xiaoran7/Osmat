@@ -212,7 +212,7 @@ export class ScheduleService {
   }
 
   private isTargetBusy(task: ScheduledTask): boolean {
-    return task.target === 'session' && this.host.isSessionBusy(task.sessionId!);
+    return task.target === 'session' && (this.isScheduledSession(task.sessionId!) || this.host.isSessionBusy(task.sessionId!));
   }
 
   private require(id: string): ScheduledTask {
