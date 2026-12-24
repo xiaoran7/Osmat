@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 原生保活 SSE 策略抽离与断连收敛：新增 `NativeAgentHubStreamPolicy.kt` 承接查询解析、非 2xx 状态分类与共享 `Retry-After`（数字秒 + RFC-1123，上限 60 秒）解析；`setNetworkAvailable(false)` 及上游 3xx/429/5xx 即时断开回环客户端（3xx 暂停后台重试直至 `refreshConnection()`），并在短暂 EOF/网络抖动时保留单次约 4 秒宽限窗，避免 28 秒假在线状态。
+
 - Android 会话存储与回环摘要对齐：新增 `SessionStoreSupport.retainSessions` 分级保留（置顶会话永不因 50 条上限淘汰，未置顶归档会话先于未置顶活跃会话淘汰），接入全部 5 条写入路径；归档会话保留原 `updatedAt` 不再抢占排序；`GET /v1/sessions` 支持 `includeArchived`、置顶优先排序及摘要模式 `entryCount`/`lastPreview`/`summaryOnly`，并同步更新 Web Android 独立启动请求与桥接映射。
 
 ### 2026-12-23 · Android 线协议按模型推断与切源重置
