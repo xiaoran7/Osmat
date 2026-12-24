@@ -62,7 +62,7 @@ function createMemoryWorkspace(initialFiles: Record<string, string> = {}) {
     },
     async readFile(req) {
       const content = files.get(req.path);
-      if (content === undefined) return { ok: false, path: req.path, content: '', totalLines: 0, truncated: false, error: 'not found' };
+      if (content === undefined) return { ok: false, path: req.path, content: '', totalLines: 0, truncated: false, notFound: true, error: 'not found' };
       return { ok: true, path: req.path, content, totalLines: content.split('\n').length, truncated: false };
     },
     async writeFile(req) {
