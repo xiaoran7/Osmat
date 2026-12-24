@@ -13,7 +13,7 @@ import { buildDovetAgentToolsRuntime } from '../src/dovet-agent-tools.js';
 import { computeContentReadToken } from '../src/code-intel-and-edit.js';
 import { createArbiterDovetWriteGuard, pullDovetFileToWorkspace } from '../src/dovet-workspace-bridge.js';
 import { DovetPluginStore, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { ArbiterWorkspaceOps, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
 import { CollabRuntime } from '../src/routes-collab.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
@@ -65,11 +65,13 @@ function createMockDovetFetch(options?: {
 describe('dovet_pull RepoArbiter write guard', () => {
   const dirs: string[] = [];
   const servers: OsmatServerHandle[] = [];
-  const arbiters: RepoArbiter[] = [];
+  const collabs: CollabRuntime[] = [];
+  const releases: Array<() => void> = [];
 
   afterEach(async () => {
+    while (releases.length > 0) releases.pop()!();
     while (servers.length > 0) await servers.pop()!.shutdown();
-    while (arbiters.length > 0) arbiters.pop()!.close();
+    while (collabs.length > 0) collabs.pop()!.close();
     while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
   });
 
@@ -80,7 +82,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
   }
 
   function makeDovetStore(dataDir: string): DovetPluginStore {
-    const store = new DovetPluginStore(dataDir);
+    const store = new DovetPluginStore({ dataDir });
     store.updateConfig({
       enabled: true,
       serverUrl: 'http://127.0.0.1:18999',
@@ -98,7 +100,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
 
     const baseWs = new NodeWorkspaceOperations(workspaceDir, { dataDir });
     const collab = new CollabRuntime({ dataDir, workspace: baseWs });
-    arbiters.push(collab.arbiter);
+    collabs.push(collab);
     const prep = collab.prepareRunWorkspace({
       runId: 'run-readonly',
       sessionId: 'sess-ro',
@@ -109,6 +111,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
       collabMode: 'readonly',
     });
     expect(prep.ok).toBe(true);
+    releases.push(prep.release);
 
     const mock = createMockDovetFetch({ payload: '{"name":"hacked"}' });
     const runtime = buildDovetAgentToolsRuntime({
@@ -147,7 +150,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
 
     const baseWs = new NodeWorkspaceOperations(workspaceDir, { dataDir });
     const collab = new CollabRuntime({ dataDir, workspace: baseWs });
-    arbiters.push(collab.arbiter);
+    collabs.push(collab);
 
     // Sibling lease editing src/** so hotspots are protected for shared-tree workers.
     const sibling = collab.prepareRunWorkspace({
@@ -161,6 +164,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
       writeScope: { allowGlobs: ['src/**'] },
     });
     expect(sibling.ok).toBe(true);
+    releases.push(sibling.release);
 
     const docsWorker = collab.prepareRunWorkspace({
       runId: 'run-docs',
@@ -173,6 +177,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
       writeScope: { allowGlobs: ['docs/**'] },
     });
     expect(docsWorker.ok).toBe(true);
+    releases.push(docsWorker.release);
 
     // Default shared worker while sibling lease is active -> allowGlobs=['**'], allowHotspots=false
     const sharedWorker = collab.prepareRunWorkspace({
@@ -184,6 +189,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
       taskTitle: 'Shared pull',
     });
     expect(sharedWorker.ok).toBe(true);
+    releases.push(sharedWorker.release);
 
     const mock = createMockDovetFetch({ payload: 'doc-content-v1', fileName: 'reference.txt' });
     const store = makeDovetStore(dataDir);
@@ -273,7 +279,7 @@ describe('dovet_pull RepoArbiter write guard', () => {
 
     const baseWs = new NodeWorkspaceOperations(workspaceDir, { dataDir });
     const collab = new CollabRuntime({ dataDir, workspace: baseWs });
-    arbiters.push(collab.arbiter);
+    collabs.push(collab);
     const repoKey = resolveCanonicalRepoIdentity(workspaceDir).repoKey;
 
     const runA = new ArbiterWorkspaceOps(baseWs, { arbiter: collab.arbiter, runId: 'run-a', repoKey });
