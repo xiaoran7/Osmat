@@ -144,6 +144,7 @@ export class DesktopStream {
   /** Callers waiting on each queued input; a merged input answers all of its sources. */
   private inputWaiters = new Map<RunnerDesktopInputPayload, Array<(delivered: boolean) => void>>();
   private inputInFlight = false;
+  private lastInputId = 0;
   private ackInFlight = false;
   private ackTimer: number | undefined;
   private lastSeq = 0;
@@ -206,8 +207,9 @@ export class DesktopStream {
   }
 
   /**
-   * Resolves to whether the input was delivered. Input is only accepted for the picture the user
-   * is looking at: until this connection has painted the requested window, the canvas is stale.
+   * Resolves to whether the input was delivered; for text, whether the runner typed it, because the
+   * caller then discards the draft. Input is only accepted for the picture the user is looking at:
+   * until this connection has painted the requested window, the canvas is stale.
    */
   sendInput(input: RunnerDesktopInputPayload): Promise<boolean> {
     // The runner releases held buttons when a connection ends, so only a live one needs `mouseup`.
@@ -215,7 +217,7 @@ export class DesktopStream {
     if (!current) return Promise.resolve(false);
     const previous = this.inputs.at(-1);
     const queued = this.inputs.length;
-    enqueueDesktopInput(this.inputs, { ...input });
+    enqueueDesktopInput(this.inputs, input.kind === 'text' ? { ...input, id: ++this.lastInputId } : { ...input });
     let waiters: Array<(delivered: boolean) => void> = [];
     if (previous && this.inputs.length === queued) {
       waiters = this.inputWaiters.get(previous) ?? waiters;
@@ -238,6 +240,13 @@ export class DesktopStream {
       for (const settle of this.inputWaiters.get(input) ?? []) settle(delivered);
       this.inputWaiters.delete(input);
     }
+  }
+
+  /** Text the runner never answered may still have been typed, so the user has to look. */
+  private settleSent(inputs: RunnerDesktopInputPayload[], delivered: boolean): void {
+    const unanswered = inputs.some((input) => input.id !== undefined && this.inputWaiters.has(input));
+    if (!delivered && unanswered && !this.opts.signal.aborted) this.opts.onInputError('input_unconfirmed');
+    this.settleInputs(delivered ? inputs.filter((input) => input.id === undefined) : inputs, delivered);
   }
 
   updateConfig(patch: Partial<DesktopStreamConfig>): void {
@@ -305,6 +314,7 @@ export class DesktopStream {
       this.streamId = '';
       this.settleInputs(this.inputs, false);
       this.inputs = [];
+      this.settleSent([...this.inputWaiters.keys()], false);
       this.incomingHwnd = this.shownHwnd = null;
       this.lastSeq = 0;
       this.clockOffsetMs = null;
@@ -348,6 +358,10 @@ export class DesktopStream {
         this.frame?.close();
         this.frame = null;
       }
+    } else if (meta.type === 'input_result') {
+      const input = [...this.inputWaiters.keys()].find((sent) => sent.id === meta.id);
+      if (input) this.settleInputs([input], meta.code === null);
+      if (meta.code !== null) this.opts.onInputError(String(meta.code));
     } else if (meta.type === 'input_error') this.opts.onInputError(String(meta.code));
     else if (meta.type === 'error') return String(meta.code);
     else if (meta.type === 'end') return String(meta.reason);
@@ -463,7 +477,7 @@ export class DesktopStream {
     this.inputInFlight = true;
     const batch = this.inputs.splice(0, 64);
     void this.post({ inputs: batch }).then((delivered) => {
-      this.settleInputs(batch, delivered);
+      this.settleSent(batch, delivered);
       this.inputInFlight = false;
       this.flushInputs();
     });

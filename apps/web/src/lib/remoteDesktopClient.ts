@@ -93,6 +93,8 @@ export interface RunnerDesktopInputPayload {
   shift?: boolean;
   meta?: boolean;
   text?: string;
+  /** Stream only: the runner answers with an `input_result` carrying this id. */
+  id?: number;
 }
 
 export interface RunnerDesktopRpcResult<T> {
@@ -114,6 +116,7 @@ const desktopErrors: Record<string, string> = {
   desktop_input_partial: 'Windows 只接收了部分输入，请先核对电脑上的内容',
   unsupported_input_key: '工作站不支持该按键',
   invalid_desktop_input: '输入内容或位置无效',
+  input_unconfirmed: '未收到电脑的确认，文字可能已输入，请核对后再发送',
 };
 
 export function describeDesktopError(code: string): string {

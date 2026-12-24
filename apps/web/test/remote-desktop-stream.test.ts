@@ -159,13 +159,14 @@ describe('desktop stream control path', () => {
       close() { this.state = 'closed'; }
       decode() { this.init.output({ displayWidth: 4, displayHeight: 2, close: () => undefined }); }
     });
+    const errors: string[] = [];
     const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: () => undefined }) } as unknown as HTMLCanvasElement;
-    const stream = new DesktopStream({ ...options(abort.signal), getCanvas: () => canvas });
+    const stream = new DesktopStream({ ...options(abort.signal), getCanvas: () => canvas, onInputError: (code) => errors.push(code) });
     const done = stream.run();
     const meta = (value: object) => wire(0, 0, 0, [...new TextEncoder().encode(JSON.stringify(value))]);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
     return {
-      stream, posts, windows, held, connections, state, settle,
+      stream, posts, errors, windows, held, connections, state, settle,
       async open(index: number) {
         await vi.waitFor(() => expect(connections.length).toBe(index + 1), { timeout: 3_000 });
         connections[index]!.enqueue(meta({ type: 'stream', stream_id: `dst_${index}` }));
@@ -174,6 +175,10 @@ describe('desktop stream control path', () => {
       async picture(index: number, hwnd: number) {
         connections[index]!.enqueue(meta({ type: 'config', codec: 'avc1.4d402a', width: 4, height: 2, hwnd }));
         connections[index]!.enqueue(wire(1, 1, 1_000, [1]));
+        await settle();
+      },
+      async answer(index: number, id: number, code: string | null) {
+        connections[index]!.enqueue(meta({ type: 'input_result', id, code }));
         await settle();
       },
       async stop() {
@@ -250,6 +255,29 @@ describe('desktop stream control path', () => {
     expect(live.posts.map((post) => post.inputs?.length)).toEqual([1, 64, 1]);
     expect(await batch[0]).toBe(true);
     expect(await batch[64]).toBe(false);
+    await live.stop();
+  });
+
+  it('reports text as delivered only once the runner typed it', async () => {
+    const live = liveStream();
+    await live.open(0);
+    await live.picture(0, 7);
+    const results: Array<boolean | undefined> = [undefined, undefined, undefined];
+    ['typed', 'refused', 'cut off'].forEach((text, n) => {
+      void live.stream.sendInput({ kind: 'text', text }).then((ok) => (results[n] = ok));
+    });
+    await live.settle();
+    expect(live.posts.flatMap((post) => post.inputs)).toHaveLength(3);
+    expect(results).toEqual([undefined, undefined, undefined]);
+    await live.answer(0, 2, 'window_not_focused');
+    await live.answer(0, 1, null);
+    expect(results).toEqual([true, false, undefined]);
+    expect(live.errors).toEqual(['window_not_focused']);
+
+    live.connections[0]!.close();
+    await live.settle();
+    expect(results[2]).toBe(false);
+    expect(live.errors).toEqual(['window_not_focused', 'input_unconfirmed']);
     await live.stop();
   });
 
