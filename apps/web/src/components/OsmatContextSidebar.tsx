@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
 import { extractSessionDiffsFromItems } from '../lib/universalDiffParser';
@@ -149,7 +150,7 @@ export function OsmatContextSidebar({
     activeRemoteSession && agentHub
       ? (agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === activeRemoteSession.runnerId) ?? null)
       : null;
-  const rawWs = (store.selectedWorkspacePath || store.activeSession?.workspacePath || store.hostCapabilities.workspaceRoot || '').trim();
+  const rawWs = (store.selectedWorkspacePath || store.activeSession?.workspacePath || '').trim();
   const currentWsName = activeRemoteSession
     ? workspaceLeafLabel(activeRemoteSession.workspacePath, activeRemoteRunner?.workspaceLabels)
     : ((rawWs && rawWs !== '.' ? rawWs.split(/[/\\]/).filter(Boolean).pop() : '') ||

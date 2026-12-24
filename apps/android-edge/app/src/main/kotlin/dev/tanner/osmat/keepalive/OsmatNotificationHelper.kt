@@ -16,6 +16,7 @@ import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -91,6 +92,18 @@ internal fun evaluateOsmatAlertChannelReady(
     importance: Int,
     hasSound: Boolean,
 ): Boolean = hasPermission && importance >= NotificationManager.IMPORTANCE_HIGH && hasSound
+
+internal fun shouldCancelSessionNotification(
+    notificationId: Int,
+    notificationSessionId: String?,
+    targetSessionKey: String?,
+): Boolean {
+    if (notificationId == OsmatKeepAliveService.NOTIFICATION_ID) return false
+    val target = targetSessionKey?.trim().orEmpty()
+    if (target.isEmpty()) return false
+    val tagged = notificationSessionId?.trim().orEmpty()
+    return tagged.isNotEmpty() && tagged == target
+}
 
 /**
  * Shared Osma notification channel manager and heads-up alert dispatcher for [MainActivity]
@@ -664,6 +677,23 @@ internal object OsmatNotificationHelper {
         return LOCAL_ALERT_PI_BASE + 1 + ((clean.hashCode() and 0x7FFF_FFFF) % (LOCAL_ALERT_PI_RANGE - 1))
     }
 
+    fun cancelSessionNotifications(context: Context, sessionKey: String?): Int {
+        val target = sessionKey?.trim().orEmpty()
+        if (target.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return 0
+        return runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return 0
+            var canceled = 0
+            nm.activeNotifications?.forEach { sbn ->
+                val tagged = sbn.notification?.extras?.getString(EXTRA_SESSION_ID)
+                if (shouldCancelSessionNotification(sbn.id, tagged, target)) {
+                    nm.cancel(sbn.tag, sbn.id)
+                    canceled++
+                }
+            }
+            canceled
+        }.getOrDefault(0)
+    }
+
     fun postAlertNotification(
         context: Context,
         title: String,
@@ -671,13 +701,14 @@ internal object OsmatNotificationHelper {
         sessionId: String? = null,
     ): Boolean = runCatching {
         if (!isAlertsEnabled(context) || !isNotificationPermissionGranted(context)) return false
-        if (isSessionInForeground(sessionId)) return playAlertSound(context)
+        val cleanSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        if (isSessionInForeground(cleanSessionId)) return playAlertSound(context)
         val nm = ensureAlertChannel(context) ?: return false
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            if (!sessionId.isNullOrBlank()) putExtra(EXTRA_SESSION_ID, sessionId.trim())
+            if (cleanSessionId != null) putExtra(EXTRA_SESSION_ID, cleanSessionId)
         }
-        val requestCode = localAlertRequestCode(sessionId)
+        val requestCode = localAlertRequestCode(cleanSessionId)
         val pending = PendingIntent.getActivity(
             context,
             requestCode,
@@ -703,6 +734,11 @@ internal object OsmatNotificationHelper {
             .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(pending)
+            .apply {
+                if (cleanSessionId != null) {
+                    addExtras(Bundle().apply { putString(EXTRA_SESSION_ID, cleanSessionId) })
+                }
+            }
             .build()
         nm.notify(nextLocalAlertNotifId(), notification)
         playFallbackSoundIfChannelMuted(context, nm)

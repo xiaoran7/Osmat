@@ -569,4 +569,88 @@ describe('targeted cache invalidation and checkpoint truncation guards', () => {
     expect(cp?.beforeContent).toBe('line1-v2\nline2-v2');
     expect(cp?.afterContent).toBe('line1-v3\nline2-v3');
   });
+
+  it('invalidates caches in finally when exec_shell or termux_exec throws and restores codemode Map prototype methods cleanly', async () => {
+    const { workspace } = createMemoryWorkspace({ 'a.txt': 'v1' });
+    const decision = makeDecision(['read-before-write-lock']);
+    const readTokens = new Map<string, string>();
+    const lastKnown = new Map<string, string>();
+
+    // 1. exec_shell throwing mid-execution must still clear both caches
+    await dispatchWorkspaceOrCodemodeTool({
+      call: makeCall('t-r1', 'read_file', { path: 'a.txt' }),
+      decision,
+      workspace,
+      readTokensByPath: readTokens,
+      lastKnownContentByPath: lastKnown,
+    });
+    expect(readTokens.has('a.txt')).toBe(true);
+    expect(lastKnown.get('a.txt')).toBe('v1');
+
+    const throwingShellWorkspace: WorkspaceOperations = {
+      ...workspace,
+      async execShell() {
+        throw new Error('simulated shell abort after disk mutation');
+      },
+    };
+    const shellErrOut = await dispatchWorkspaceOrCodemodeTool({
+      call: makeCall('t-sh', 'exec_shell', { command: 'echo mutate > a.txt' }),
+      decision,
+      workspace: throwingShellWorkspace,
+      readTokensByPath: readTokens,
+      lastKnownContentByPath: lastKnown,
+    });
+    expect(shellErrOut.isError).toBe(true);
+    expect(readTokens.size).toBe(0);
+    expect(lastKnown.size).toBe(0);
+
+    // 2. termux_exec throwing mid-execution must still clear both caches
+    await dispatchWorkspaceOrCodemodeTool({
+      call: makeCall('t-r2', 'read_file', { path: 'a.txt' }),
+      decision,
+      workspace,
+      readTokensByPath: readTokens,
+      lastKnownContentByPath: lastKnown,
+    });
+    expect(readTokens.has('a.txt')).toBe(true);
+    expect(lastKnown.get('a.txt')).toBe('v1');
+
+    const termuxErrOut = await dispatchWorkspaceOrCodemodeTool({
+      call: makeCall('t-tx', 'termux_exec', { command: 'echo mutate > a.txt' }),
+      decision,
+      workspace,
+      readTokensByPath: readTokens,
+      lastKnownContentByPath: lastKnown,
+      hostHandlers: {
+        execTermux: async () => {
+          throw new Error('simulated termux abort after disk mutation');
+        },
+      },
+    });
+    expect(termuxErrOut.isError).toBe(true);
+    expect(readTokens.size).toBe(0);
+    expect(lastKnown.size).toBe(0);
+
+    // 3. Repeated codemode calls must not leave own set/delete properties on a plain Map
+    for (let i = 0; i < 3; i += 1) {
+      readTokens.set('stale.txt', `old-${i}`);
+      await dispatchWorkspaceOrCodemodeTool({
+        call: makeCall(`t-cm-${i}`, 'codemode', { code: 'return 1;' }),
+        decision,
+        workspace,
+        readTokensByPath: readTokens,
+        lastKnownContentByPath: lastKnown,
+        codemodeRunner: async (_code, opts) => {
+          opts?.readTokensByPath?.set('fresh.txt', `tok-${i}`);
+          return { ok: true, engine: 'quickjs-wasi', finalOutput: '1', consoleLogs: [], journal: [] };
+        },
+      });
+      expect(Object.prototype.hasOwnProperty.call(readTokens, 'set')).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(readTokens, 'delete')).toBe(false);
+      expect(readTokens.set).toBe(Map.prototype.set);
+      expect(readTokens.delete).toBe(Map.prototype.delete);
+      expect(readTokens.has('stale.txt')).toBe(false);
+      expect(readTokens.get('fresh.txt')).toBe(`tok-${i}`);
+    }
+  });
 });

@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
@@ -21,6 +21,7 @@ import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
   readOsmatConfigOverrides,
+  syncCustomSkillsWithOsmatHome,
   syncOsmatConfigFile,
   type OsmatHomeLayout,
 } from './osmat-home.js';
@@ -154,15 +155,21 @@ export class ProductStore {
     const userPath = homeLayout ? homeLayout.userMemoryFile : (this.dataDir ? join(this.dataDir, 'USER.md') : null);
     const legacyMemPath = this.dataDir ? join(this.dataDir, 'MEMORY.md') : null;
     const legacyUserPath = this.dataDir ? join(this.dataDir, 'USER.md') : null;
-    const memoryRaw =
-      (memoryPath && existsSync(memoryPath) ? readFileSync(memoryPath, 'utf8') : '') ||
-      (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
-    const userRaw =
-      (userPath && existsSync(userPath) ? readFileSync(userPath, 'utf8') : '') ||
-      (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    const memoryRaw = memoryPath && existsSync(memoryPath)
+      ? readFileSync(memoryPath, 'utf8')
+      : (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
+    const userRaw = userPath && existsSync(userPath)
+      ? readFileSync(userPath, 'utf8')
+      : (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
     this.memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
     const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir, 'global') : null;
     this.skillsRegistry = new SkillsRegistry(mergeSeedSkills(loadedSkills, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));
+    if (!skillsDirExisted && homeLayout) {
+      const migratedCustom = this.skillsRegistry.list().filter((s) => !s.builtin && s.source !== 'project');
+      if (migratedCustom.length > 0) {
+        syncCustomSkillsWithOsmatHome(homeLayout.skillsDir, migratedCustom);
+      }
+    }
     this.skillSync = new DiskSkillSynchronizer(homeLayout?.skillsDir ?? null);
   }
 
@@ -179,6 +186,10 @@ export class ProductStore {
 
   private syncDiskSkillsIfStale(force = false): void {
     this.skillSync.reconcileIfStale(this.skillsRegistry, this.commitGlobalSkills, force);
+  }
+
+  async syncDiskSkillsIfStaleAsync(force = false): Promise<boolean> {
+    return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
   getRevision(): number { return this.revision; }
@@ -292,6 +303,12 @@ export class ProductStore {
     return out.map((m) => summaryRowToSession(m, [], true));
   }
 
+  private cloneSessionWithBranchTodos(session: PersistentChatSession): PersistentChatSession {
+    const cloned = cloneSession(session);
+    cloned.todos = resolveBranchTodos(session.entries, session.activeLeafId, session.todos);
+    return cloned;
+  }
+
   listSessions(includeArchived = false): PersistentChatSession[] {
     const out: SessionSummaryRow[] = [];
     for (const meta of this.sessionMeta.values()) {
@@ -300,13 +317,13 @@ export class ProductStore {
     out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
     return out.map((m) => {
       const full = this.getOrLoadSessionRef(m.sessionId);
-      return full ? cloneSession(full) : summaryRowToSession(m, [], false);
+      return full ? this.cloneSessionWithBranchTodos(full) : summaryRowToSession(m, [], false);
     });
   }
 
   getSession(id: string): PersistentChatSession | undefined {
     const found = this.getOrLoadSessionRef(id.trim());
-    return found ? cloneSession(found) : undefined;
+    return found ? this.cloneSessionWithBranchTodos(found) : undefined;
   }
 
   /** Paginated window access for very long sessions. */
@@ -324,7 +341,7 @@ export class ProductStore {
     const offset = Math.max(0, opts?.offset ?? 0);
     const slice = opts?.limit !== undefined ? full.entries.slice(offset, offset + Math.max(1, opts.limit)) : full.entries;
     return {
-      session: { ...full, entries: slice.map(cloneEntry), todos: full.todos.map((t) => ({ ...t })) },
+      session: { ...full, entries: slice.map(cloneEntry), todos: resolveBranchTodos(full.entries, full.activeLeafId, full.todos) },
       totalEntries,
     };
   }
@@ -368,16 +385,22 @@ export class ProductStore {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
+    const prevLeafId = meta.activeLeafId;
     const hot = this.hotSessions.get(cleanId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
+    const full = hot ?? this.getOrLoadSessionRef(cleanId);
+    if (full && meta.activeLeafId !== prevLeafId && !Array.isArray(patch.todos)) {
+      const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
+      meta.todos = projected;
+      full.todos = projected.map((t) => ({ ...t }));
+    }
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
       this.bumpSessionRevision(cleanId);
       if (this.sqlite) this.sqlite.scheduleUpdateSessionMeta(meta);
       else this.writer?.markSessionDirty(cleanId);
     }
-    const full = hot ?? this.getOrLoadSessionRef(cleanId);
-    return full ? cloneSession(full) : undefined;
+    return full ? this.cloneSessionWithBranchTodos(full) : undefined;
   }
 
   /** Zero-copy hot-path todos update for streaming tool callbacks. */
@@ -472,6 +495,7 @@ export class ProductStore {
     const sliced = sliceEntriesUpToBranch(source.entries, entryId);
     if (sliced === null) return undefined;
     const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, source.todos);
     return this.createSession({
       title: newTitle?.trim() || `${source.title} (分支)`,
       workspaceLabel: source.workspaceLabel,
@@ -483,7 +507,7 @@ export class ProductStore {
       harnessMode: source.harnessMode,
       executionPlane: source.executionPlane,
       entries: sliced,
-      todos: source.todos,
+      todos: branchTodos,
       parentSessionId: source.sessionId,
       ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
       ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
@@ -500,6 +524,7 @@ export class ProductStore {
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
+    const hadTodoWrites = hasTodoWriteEntries(existing.entries);
     const pruned = truncateSessionTreeEntries(existing.entries, opts);
     if (!pruned) return undefined;
     existing.entries = pruned.entries;
@@ -509,6 +534,11 @@ export class ProductStore {
     } else {
       delete existing.activeLeafId;
       delete meta.activeLeafId;
+    }
+    if (hadTodoWrites) {
+      const projected = resolveBranchTodos(existing.entries, existing.activeLeafId, []);
+      existing.todos = projected;
+      meta.todos = projected.map((t) => ({ ...t }));
     }
     this.buildEntryIndex(cleanId, existing.entries);
     const now = new Date().toISOString();
@@ -634,8 +664,14 @@ export class ProductStore {
     return res;
   }
 
-  listSkills(): SkillDocument[] { this.syncDiskSkillsIfStale(); return this.skillsRegistry.list(); }
-  getSkill(id: string): SkillDocument | undefined { this.syncDiskSkillsIfStale(); return this.skillsRegistry.view(id); }
+  listSkills(options?: { skipSync?: boolean }): SkillDocument[] {
+    if (!options?.skipSync) this.syncDiskSkillsIfStale();
+    return this.skillsRegistry.list();
+  }
+  getSkill(id: string, options?: { skipSync?: boolean }): SkillDocument | undefined {
+    if (!options?.skipSync) this.syncDiskSkillsIfStale();
+    return this.skillsRegistry.view(id);
+  }
   createSkill(input: { id?: string; name: string; category?: SkillCategory; summary: string; content: string; autoLoad?: boolean; enabled?: boolean; requiresTools?: string[] }) {
     return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'create', input });
   }
@@ -683,16 +719,16 @@ export class ProductStore {
     return this.runRegistry.listActiveRuns(sessionId);
   }
 
-  pushRunEvent(runId: string, event: RunStreamSseEvent): number {
-    return this.runRegistry.pushRunEvent(runId, event);
+  pushRunEvent(runId: string, event: RunStreamSseEvent, expectedCtrl?: ActiveRunController): number {
+    return this.runRegistry.pushRunEvent(runId, event, expectedCtrl);
   }
 
   subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void) {
     return this.runRegistry.subscribeRun(runId, afterSeq, listener);
   }
 
-  setPendingApproval(runId: string, pending: PendingRunApprovalState): void {
-    this.runRegistry.setPendingApproval(runId, pending);
+  setPendingApproval(runId: string, pending: PendingRunApprovalState, expectedCtrl?: ActiveRunController): void {
+    this.runRegistry.setPendingApproval(runId, pending, expectedCtrl);
   }
 
   resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision, scope?: { sessionId?: string; runId?: string }) {
@@ -703,8 +739,8 @@ export class ProductStore {
     return this.runRegistry.enqueueSteer(runId, message);
   }
 
-  drainSteer(runId: string) {
-    return this.runRegistry.drainSteer(runId);
+  drainSteer(runId: string, expectedCtrl?: ActiveRunController) {
+    return this.runRegistry.drainSteer(runId, expectedCtrl);
   }
 
   abortRun(runId: string): { ok: boolean; sessionId?: string } {

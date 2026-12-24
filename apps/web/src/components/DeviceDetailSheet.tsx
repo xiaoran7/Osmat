@@ -72,6 +72,12 @@ function formatPowerLabel(snap: DeviceSystemSnapshot | null, isEn: boolean): str
   return null;
 }
 
+interface KeyedTelemetrySnapshot {
+  deviceKey: string;
+  snapshot: DeviceSystemSnapshot;
+  receivedAtMs: number;
+}
+
 export function DeviceDetailSheet({
   target,
   remoteDesktop,
@@ -86,15 +92,30 @@ export function DeviceDetailSheet({
   const abortRef = useRef<AbortController | null>(null);
   const prevTargetKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
-  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
+  const [snapshotEntry, setSnapshotEntry] = useState<KeyedTelemetrySnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [isStale, setIsStale] = useState(false);
+
+  const applySnapshot = useCallback(
+    (next: DeviceSystemSnapshot | null, atMs: number | null = null, deviceKey = '') => {
+      if (!next || !deviceKey) {
+        setSnapshotEntry(null);
+        return;
+      }
+      const receivedAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : Date.now();
+      setSnapshotEntry({ deviceKey, snapshot: next, receivedAtMs });
+    },
+    [],
+  );
 
   const hasTarget = Boolean(target);
   const targetDeviceKey = target?.deviceKey ?? '';
   const targetRunnerId = target?.runnerId ?? '';
   const targetIsLocalHost = Boolean(target?.isLocalHost);
   const targetOnline = Boolean(target?.online);
+  const activeEntry = snapshotEntry && snapshotEntry.deviceKey === targetDeviceKey ? snapshotEntry : null;
+  const activeSnapshot = activeEntry?.snapshot ?? null;
+  const activeReceivedAtMs = activeEntry?.receivedAtMs ?? null;
 
   useEffect(() => {
     return () => {
@@ -104,16 +125,6 @@ export function DeviceDetailSheet({
     };
   }, []);
 
-  useEffect(() => {
-    if (!hasTarget || !snapshot) { setIsStale(false); return; }
-    const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(snapshot);
-    if (alreadyStale) { setIsStale(true); return; }
-    setIsStale(false);
-    if (ageMs === null) return;
-    const timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
-    return () => window.clearTimeout(timer);
-  }, [hasTarget, snapshot]);
-
   const loadTelemetry = useCallback(
     async (force: boolean) => {
       abortRef.current?.abort();
@@ -121,17 +132,18 @@ export function DeviceDetailSheet({
       if (!hasTarget) {
         loadSeqRef.current += 1;
         prevTargetKeyRef.current = '';
+        applySnapshot(null);
         setLoading(false);
         return;
       }
       if (prevTargetKeyRef.current !== targetDeviceKey) {
         prevTargetKeyRef.current = targetDeviceKey;
-        setSnapshot(null);
+        applySnapshot(null);
       }
       if (!targetIsLocalHost && !targetRunnerId) {
         loadSeqRef.current += 1;
         setLoading(false);
-        setSnapshot(null);
+        applySnapshot(null);
         setErrorMsg(
           isEn
             ? 'This workstation is not bound to osmat-runner yet. Sign in and start Osmat on that computer first.'
@@ -142,7 +154,6 @@ export function DeviceDetailSheet({
       if (!force && !targetIsLocalHost && !targetOnline) {
         loadSeqRef.current += 1;
         setLoading(false);
-        setSnapshot(null);
         setErrorMsg(
           isEn
             ? 'Workstation is currently offline. Confirm Osmat is running on the computer, then retry.'
@@ -161,9 +172,8 @@ export function DeviceDetailSheet({
           const localRes = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (localRes.aborted || isStaleReq()) return;
           if (localRes.ok && localRes.snapshot) {
-            setSnapshot(localRes.snapshot);
+            applySnapshot(localRes.snapshot, localRes.receivedAtMs ?? Date.now(), targetDeviceKey);
           } else {
-            setSnapshot(null);
             setErrorMsg(
               localRes.timedOut
                 ? (isEn ? 'Local telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
@@ -176,10 +186,9 @@ export function DeviceDetailSheet({
           const remoteRes = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
           if (remoteRes.aborted || isStaleReq()) return;
           if (remoteRes.ok && remoteRes.snapshot) {
-            setSnapshot(remoteRes.snapshot);
+            applySnapshot(remoteRes.snapshot, remoteRes.receivedAtMs ?? Date.now(), targetDeviceKey);
             return;
           }
-          setSnapshot(null);
           setErrorMsg(
             remoteRes.timedOut
               ? (isEn ? 'Workstation telemetry timed out after 10s. Check connection and retry.' : '读取工作站硬件状态超时（10s），请检查连接后重试。')
@@ -196,8 +205,40 @@ export function DeviceDetailSheet({
         if (!isStaleReq()) setLoading(false);
       }
     },
-    [hasTarget, isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
+    [applySnapshot, hasTarget, isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
   );
+
+  useEffect(() => {
+    if (!hasTarget) { setIsStale(false); return; }
+    let timer: number | undefined;
+    const syncFreshness = () => {
+      if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
+      if (!activeSnapshot) { setIsStale(false); return false; }
+      const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(activeSnapshot, Date.now(), activeReceivedAtMs);
+      if (alreadyStale) { setIsStale(true); return true; }
+      setIsStale(false);
+      if (ageMs !== null) {
+        timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
+      }
+      return false;
+    };
+    syncFreshness();
+    const doc = typeof document !== 'undefined' ? document : null;
+    const win = typeof window !== 'undefined' ? window : null;
+    const handleResume = () => {
+      if (doc && doc.visibilityState !== 'visible') return;
+      if (syncFreshness() && (targetIsLocalHost || (Boolean(targetRunnerId) && targetOnline))) {
+        void loadTelemetry(false);
+      }
+    };
+    doc?.addEventListener?.('visibilitychange', handleResume);
+    win?.addEventListener?.('online', handleResume);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      doc?.removeEventListener?.('visibilitychange', handleResume);
+      win?.removeEventListener?.('online', handleResume);
+    };
+  }, [activeReceivedAtMs, activeSnapshot, hasTarget, loadTelemetry, targetIsLocalHost, targetOnline, targetRunnerId]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -221,7 +262,7 @@ export function DeviceDetailSheet({
       abortRef.current?.abort();
       abortRef.current = null;
       prevTargetKeyRef.current = '';
-      setSnapshot(null);
+      applySnapshot(null);
       setErrorMsg('');
       setLoading(false);
       return;
@@ -232,7 +273,7 @@ export function DeviceDetailSheet({
       abortRef.current?.abort();
       abortRef.current = null;
     };
-  }, [hasTarget, loadTelemetry]);
+  }, [applySnapshot, hasTarget, loadTelemetry]);
 
   useEffect(() => {
     if (!target) return;
@@ -282,16 +323,17 @@ export function DeviceDetailSheet({
     );
   }
 
-  const powerLabel = formatPowerLabel(snapshot, isEn);
-  const activityLabel = formatActivityLabel(snapshot, target.online, isEn);
-  const osSubtitle = snapshot
-    ? `${snapshot.osName}${snapshot.osVersion ? ` · ${snapshot.osVersion}` : ''}`
+  const powerLabel = formatPowerLabel(activeSnapshot, isEn);
+  const activityLabel = formatActivityLabel(activeSnapshot, target.online, isEn);
+  const osSubtitle = activeSnapshot
+    ? `${activeSnapshot.osName}${activeSnapshot.osVersion ? ` · ${activeSnapshot.osVersion}` : ''}`
     : (target.isLocalHost ? (isEn ? 'Local Workstation' : '本机工作站') : (isEn ? 'AgentHub Workstation' : 'AgentHub 远端工作站'));
 
-  const cpuPct = toNullablePct(snapshot?.cpu.usagePct);
-  const memPct = toNullablePct(snapshot?.memory.usedPct);
-  const diskPct = toNullablePct(snapshot?.disk.usedPct);
-  const sampledAtText = snapshot ? formatSampledAtLabel(snapshot.sampledAt) : '--';
+  const cpuPct = toNullablePct(activeSnapshot?.cpu.usagePct);
+  const memPct = toNullablePct(activeSnapshot?.memory.usedPct);
+  const diskPct = toNullablePct(activeSnapshot?.disk.usedPct);
+  const sampledAtText = activeSnapshot ? formatSampledAtLabel(activeSnapshot.sampledAt) : '--';
+  const showStale = Boolean(activeSnapshot) && (isStale || Boolean(errorMsg) || (!targetIsLocalHost && !targetOnline));
   const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const canLaunchRemote = Boolean(target.runnerId && target.online);
   const canRetryProbe = Boolean(target.isLocalHost || target.runnerId);
@@ -394,19 +436,47 @@ export function DeviceDetailSheet({
               </button>
             </div>
 
-            {snapshot ? (
+            {activeSnapshot ? (
               <div className="dev-telemetry-freshness" role="status">
-                <span className="dev-telemetry-source mono">{snapshot.source}</span>
+                <span className="dev-telemetry-source mono">{activeSnapshot.source}</span>
                 <span className="dev-telemetry-dot" aria-hidden="true">·</span>
-                <time className="tabular" dateTime={snapshot.sampledAt || undefined} title={snapshot.sampledAt || undefined}>
+                <time className="tabular" dateTime={activeSnapshot.sampledAt || undefined} title={activeSnapshot.sampledAt || undefined}>
                   {isEn ? `Sampled ${sampledAtText}` : `采样 ${sampledAtText}`}
                 </time>
-                {snapshot.cached ? <span className="dev-telemetry-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
-                {isStale ? <span className="dev-telemetry-pill is-stale">{isEn ? 'Stale' : '已过期'}</span> : null}
+                {activeSnapshot.cached ? <span className="dev-telemetry-pill">{isEn ? 'Cached' : '缓存'}</span> : null}
+                {showStale ? <span className="dev-telemetry-pill is-stale">{isEn ? 'Stale' : '已过期'}</span> : null}
               </div>
             ) : null}
 
-            {loading && !snapshot ? (
+            {activeSnapshot && errorMsg ? (
+              <div
+                className="dev-metric-card"
+                role="alert"
+                style={{ padding: '10px 12px', gap: 8, borderColor: 'var(--danger-border)' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 180px', fontSize: 12.5, lineHeight: 1.45 }}>
+                    <IconAlertFence size={14} />
+                    <span className="muted-text" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                      {errorMsg}
+                    </span>
+                  </div>
+                  {canRetryProbe ? (
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-subtle"
+                      disabled={loading}
+                      onClick={() => void loadTelemetry(true)}
+                    >
+                      <IconRefresh size={12} className={loading ? 'is-spinning' : undefined} />
+                      <span>{isEn ? 'Retry' : '重试'}</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {loading && !activeSnapshot ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} aria-busy="true">
                 <div className="osmat-skeleton-card" style={{ height: 112 }} />
                 <div className="dev-metric-grid">
@@ -414,7 +484,7 @@ export function DeviceDetailSheet({
                   <div className="osmat-skeleton-card" style={{ height: 108 }} />
                 </div>
               </div>
-            ) : snapshot ? (
+            ) : activeSnapshot ? (
               <>
                 <article className="dev-metric-card">
                   <div className="dev-metric-top">
@@ -423,7 +493,7 @@ export function DeviceDetailSheet({
                         <IconCpu size={14} />
                         <span>CPU</span>
                       </span>
-                      <div className="dev-metric-model" title={snapshot.cpu.model}>{snapshot.cpu.model}</div>
+                      <div className="dev-metric-model" title={activeSnapshot.cpu.model}>{activeSnapshot.cpu.model}</div>
                     </div>
                     <div className="dev-metric-big">{cpuPct !== null ? `${cpuPct}%` : '--'}</div>
                   </div>
@@ -436,7 +506,7 @@ export function DeviceDetailSheet({
                   />
                   <div className="dev-metric-foot">
                     <span>
-                      {snapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}
+                      {activeSnapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}
                       {cpuPct === null ? ` · ${unavailableText}` : ''}
                     </span>
                     <span className="dev-task-pill">
@@ -455,9 +525,9 @@ export function DeviceDetailSheet({
                       <span>{isEn ? 'Memory' : '内存'}</span>
                     </span>
                     <div>
-                      <span className="dev-metric-big">{formatStorageBytes(snapshot.memory.availableBytes)}</span>
+                      <span className="dev-metric-big">{formatStorageBytes(activeSnapshot.memory.availableBytes)}</span>
                       <span className="dev-metric-big-unit">
-                        {snapshot.memory.availableBytes !== null ? (isEn ? 'free' : '可用') : unavailableText}
+                        {activeSnapshot.memory.availableBytes !== null ? (isEn ? 'free' : '可用') : unavailableText}
                       </span>
                     </div>
                     <progress
@@ -469,8 +539,8 @@ export function DeviceDetailSheet({
                     />
                     <div className="dev-metric-foot">
                       <span>
-                        {snapshot.memory.totalBytes !== null
-                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(snapshot.memory.totalBytes)} · ${isEn ? 'Used' : '已用'} ${memPct !== null ? `${memPct}%` : '--'}`
+                        {activeSnapshot.memory.totalBytes !== null
+                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(activeSnapshot.memory.totalBytes)} · ${isEn ? 'Used' : '已用'} ${memPct !== null ? `${memPct}%` : '--'}`
                           : (isEn ? 'Memory probe unavailable' : '内存指标暂不可用')}
                       </span>
                     </div>
@@ -482,9 +552,9 @@ export function DeviceDetailSheet({
                       <span>{isEn ? 'Disk' : '磁盘'}</span>
                     </span>
                     <div>
-                      <span className="dev-metric-big">{formatStorageBytes(snapshot.disk.freeBytes)}</span>
+                      <span className="dev-metric-big">{formatStorageBytes(activeSnapshot.disk.freeBytes)}</span>
                       <span className="dev-metric-big-unit">
-                        {snapshot.disk.freeBytes !== null ? (isEn ? 'left' : '剩余') : unavailableText}
+                        {activeSnapshot.disk.freeBytes !== null ? (isEn ? 'left' : '剩余') : unavailableText}
                       </span>
                     </div>
                     <progress
@@ -496,8 +566,8 @@ export function DeviceDetailSheet({
                     />
                     <div className="dev-metric-foot">
                       <span>
-                        {snapshot.disk.totalBytes !== null
-                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(snapshot.disk.totalBytes)} · ${isEn ? 'Used' : '已用'} ${diskPct !== null ? `${diskPct}%` : '--'}`
+                        {activeSnapshot.disk.totalBytes !== null
+                          ? `${isEn ? 'Total' : '共'} ${formatStorageBytes(activeSnapshot.disk.totalBytes)} · ${isEn ? 'Used' : '已用'} ${diskPct !== null ? `${diskPct}%` : '--'}`
                           : (isEn ? 'Disk probe unavailable' : '磁盘指标暂不可用')}
                       </span>
                     </div>
@@ -554,17 +624,17 @@ export function DeviceDetailSheet({
             <span className="dev-detail-sec-label">{isEn ? 'System & Version' : '系统与版本'}</span>
             <div className="dev-sys-list">
               <div className="dev-sys-row">
-                <strong>{snapshot?.version.component === 'agenthub-runner' ? 'osmat-runner 版本' : 'Osmat 版本'}</strong>
+                <strong>{activeSnapshot?.version.component === 'agenthub-runner' ? 'osmat-runner 版本' : 'Osmat 版本'}</strong>
                 <span className="dev-sys-val">
-                  {snapshot?.version.upToDate === true ? (
+                  {activeSnapshot?.version.upToDate === true ? (
                     <span className="dev-sys-ok-icon" aria-hidden="true"><IconCheck size={14} /></span>
                   ) : null}
                   <span>
-                    {snapshot?.version.currentVersion
-                      ? `${snapshot.version.currentVersion}${
-                          snapshot.version.upToDate === false && snapshot.version.latestVersion
-                            ? (isEn ? ` · Update ${snapshot.version.latestVersion}` : ` · 可更新 ${snapshot.version.latestVersion}`)
-                            : snapshot.version.upToDate === true
+                    {activeSnapshot?.version.currentVersion
+                      ? `${activeSnapshot.version.currentVersion}${
+                          activeSnapshot.version.upToDate === false && activeSnapshot.version.latestVersion
+                            ? (isEn ? ` · Update ${activeSnapshot.version.latestVersion}` : ` · 可更新 ${activeSnapshot.version.latestVersion}`)
+                            : activeSnapshot.version.upToDate === true
                               ? (isEn ? ' · Up to date' : ' · 已是最新版本')
                               : ''
                         }`

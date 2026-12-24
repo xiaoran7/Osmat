@@ -280,8 +280,17 @@ export function SettingsFcmPushPanel({
               ? 'Send WeChat-style heads-up alerts (osmat_alerts_v3) to your registered Android phone when replies or approvals arrive.'
               : '收到回复完成或审批提醒时，通过 FCM 直接向已注册手机推送非驻留弹窗通知（无需常驻后台通知栏）。'
           }
-          checked={prefs.notifications.fcmEnabled !== false}
-          onChange={(on) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, fcmEnabled: on } }))}
+          checked={
+            store.connectionMode === 'server-hub'
+              ? store.settings.fcmEnabled !== false
+              : prefs.notifications.fcmEnabled !== false
+          }
+          onChange={(on) => {
+            updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, fcmEnabled: on } }));
+            if (store.connectionMode === 'server-hub') {
+              void store.updateSettings({ fcmEnabled: on });
+            }
+          }}
         />
         <SettingsDivider />
 

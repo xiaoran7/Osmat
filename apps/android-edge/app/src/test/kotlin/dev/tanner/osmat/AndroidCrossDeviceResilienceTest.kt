@@ -7,6 +7,7 @@ import dev.tanner.osmat.keepalive.compactPcControlForPersistence
 import dev.tanner.osmat.keepalive.sessionContext
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -439,5 +440,191 @@ class AndroidCrossDeviceResilienceTest {
             stopServer()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun resetCursorAcceptedSessionContextRetains8AndCompactionPreviewsOversizedFirstReply() {
+        val (server, stopServer) = startMockHub { method, target, _ ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-reset/replies?after=20" ->
+                    200 to """{"cursor":3,"reset":true,"state":"running","replies":[{"cursor":3,"text":"post-reset"}]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-reg-false/replies?after=20" ->
+                    200 to """{"cursor":3,"reset":false,"state":"running","replies":[]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-reg-str/replies?after=20" ->
+                    200 to """{"cursor":3,"reset":"true","state":"running","replies":[]}"""
+                else -> 404 to """{"ok":false,"error":"not_found"}"""
+            }
+        }
+        val tempDir = Files.createTempDirectory("osmat-reset-cursor-").toFile()
+        try {
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x37 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-rst")
+            val bridge = AndroidCrossDeviceBridge(
+                context = null,
+                configStore = configStore,
+                agentHubClient = AgentHubGatewayClient(configStore = configStore),
+                posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+
+            // 1. reset: true with cursor < after succeeds and preserves reset: true
+            val (okReset, resetBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-reset")
+                put("after", 20)
+            })!!
+            assertTrue(okReset)
+            val resetObj = json.parseToJsonElement(resetBody).jsonObject
+            assertEquals("3", resetObj["cursor"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(true, resetObj["reset"]?.jsonPrimitive?.booleanOrNull)
+
+            // 2. reset: false and non-boolean reset: "true" still fail closed with CURSOR_REGRESSION
+            for (hub in listOf("hub-reg-false", "hub-reg-str")) {
+                val (okReg, regBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                    put("runnerId", "pc-1")
+                    put("action", "read_session")
+                    put("hubSessionId", hub)
+                    put("after", 20)
+                })!!
+                assertFalse(okReg)
+                assertEquals("CURSOR_REGRESSION", json.parseToJsonElement(regBody).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+            }
+
+            // 3. sessionContext honors reset: true cursor and retains up to 8 prioritized concurrent sessions
+            val resetHistory = listOf(
+                SecureConfigStore.StoredSessionMessage("user", "delegate"),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-reset","cursor":20,"state":"running"}""",
+                    toolName = "pc_control",
+                ),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-reset","cursor":3,"reset":true,"state":"running"}""",
+                    toolName = "pc_control",
+                ),
+            )
+            val resetCtx = sessionContext(resetHistory)
+            assertEquals("3", resetCtx.pcSessions.single()["after"]?.jsonPrimitive?.contentOrNull)
+
+            val multiHistory = listOf(SecureConfigStore.StoredSessionMessage("user", "many")) + (1..10).map { i ->
+                val body = when (i) {
+                    1 -> """{"runnerId":"pc-1","hubSessionId":"hub-1","cursor":10,"commandId":"cmd-q","status":"queued","state":"idle"}"""
+                    2 -> """{"runnerId":"pc-1","hubSessionId":"hub-2","cursor":12,"state":"running"}"""
+                    else -> """{"runnerId":"pc-1","hubSessionId":"hub-$i","cursor":${10 + i},"state":"idle"}"""
+                }
+                SecureConfigStore.StoredSessionMessage("tool", body, toolName = "pc_control")
+            }
+            val multiCtx = sessionContext(multiHistory)
+            assertEquals(8, multiCtx.pcSessions.size)
+            val retainedHubs = multiCtx.pcSessions.mapNotNull { it["hubSessionId"]?.jsonPrimitive?.contentOrNull }.toSet()
+            assertTrue("hub-1" in retainedHubs)
+            assertTrue("hub-2" in retainedHubs)
+            assertTrue("hub-10" in retainedHubs)
+            assertFalse("hub-3" in retainedHubs)
+            assertFalse("hub-4" in retainedHubs)
+
+            // 4. Oversized replies[0] (>16 KiB) preserves bounded preview with replyTruncated: true and reset: true
+            val giantReply = buildJsonObject {
+                put("ok", true)
+                put("runnerId", "pc-1")
+                put("hubSessionId", "hub-reset")
+                put("cursor", 3)
+                put("reset", true)
+                put("state", "running")
+                put("replies", JsonArray(listOf(buildJsonObject {
+                    put("cursor", 3)
+                    put("text", "LINE-".repeat(5_000))
+                })))
+            }.toString()
+            assertTrue(giantReply.length > 16_000)
+            val compactedGiant = compactPcControlForPersistence(giantReply, 16_000)
+            assertTrue("Compacted oversized reply must fit within 16_000 chars", compactedGiant.length <= 16_000)
+            val parsedGiant = json.parseToJsonElement(compactedGiant).jsonObject
+            assertEquals(true, parsedGiant["reset"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, parsedGiant["truncated"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, parsedGiant["replyTruncated"]?.jsonPrimitive?.booleanOrNull)
+            val previewReplies = parsedGiant["replies"]!!.jsonArray
+            assertEquals(1, previewReplies.size)
+            val previewText = previewReplies[0].jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            assertTrue("Preview text must be non-empty", previewText.length > 1_000)
+            assertTrue(previewText.startsWith("LINE-"))
+        } finally {
+            stopServer()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun trimMessagesAtTurnBoundaryFoldsDroppedPcControlCursorsIntoCheckpointContext() {
+        // Case A: Existing compaction anchor + >160 messages with dropped pc_control updates
+        val existingAnchor = SecureConfigStore.StoredSessionMessage(
+            role = "compaction",
+            content = "earlier checkpoint",
+            checkpointContext = SecureConfigStore.StoredContext(
+                initialRequest = "track pc job",
+                tools = listOf("pc_control"),
+                pcSessions = listOf(buildJsonObject {
+                    put("runnerId", "pc-1")
+                    put("hubSessionId", "hub-trim")
+                    put("after", 5)
+                }),
+            ),
+        )
+        val droppedPcTurn = listOf(
+            SecureConfigStore.StoredSessionMessage("user", "poll status"),
+            SecureConfigStore.StoredSessionMessage(
+                "tool",
+                """{"runnerId":"pc-1","hubSessionId":"hub-trim","cursor":28,"commandId":"cmd-live","status":"queued","state":"running"}""",
+                toolName = "pc_control",
+            ),
+            SecureConfigStore.StoredSessionMessage("assistant", "still running"),
+        )
+        val fillerTurns = (1..60).flatMap { i ->
+            listOf(
+                SecureConfigStore.StoredSessionMessage("user", "turn-$i"),
+                SecureConfigStore.StoredSessionMessage("assistant", "ack-$i"),
+                SecureConfigStore.StoredSessionMessage("assistant", "note-$i"),
+            )
+        }
+        val trimmedWithAnchor = SessionStoreSupport.trimMessagesAtTurnBoundary(
+            listOf(existingAnchor) + droppedPcTurn + fillerTurns,
+            maxMessages = 160,
+        )
+        assertTrue(trimmedWithAnchor.size <= 160)
+        assertEquals("compaction", trimmedWithAnchor.first().role)
+        val foldedCtx = sessionContext(trimmedWithAnchor)
+        val foldedSession = foldedCtx.pcSessions.single()
+        assertEquals("pc-1", foldedSession["runnerId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("hub-trim", foldedSession["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("28", foldedSession["after"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("cmd-live", foldedSession["commandId"]?.jsonPrimitive?.contentOrNull)
+
+        // Case B: No existing compaction anchor, >160 messages via appendStructuredMessagesToList
+        val noAnchorMessages = listOf(
+            SecureConfigStore.StoredSessionMessage("user", "start pc task"),
+            SecureConfigStore.StoredSessionMessage(
+                "tool",
+                """{"runnerId":"pc-2","hubSessionId":"hub-auto","cursor":44,"state":"running"}""",
+                toolName = "pc_control",
+            ),
+            SecureConfigStore.StoredSessionMessage("assistant", "started"),
+        ) + fillerTurns
+        val (savedRecord, _) = SessionStoreSupport.appendStructuredMessagesToList(
+            existing = emptyList(),
+            sessionId = "sess-trim-pc",
+            modelId = "gpt-5",
+            newMessages = noAnchorMessages,
+        )
+        assertTrue(savedRecord.messages.size <= SessionStoreSupport.MAX_STRUCTURED_MESSAGES_PER_SESSION)
+        assertEquals("compaction", savedRecord.messages.first().role)
+        val autoCtx = sessionContext(savedRecord.messages)
+        val autoSession = autoCtx.pcSessions.single()
+        assertEquals("pc-2", autoSession["runnerId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("hub-auto", autoSession["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("44", autoSession["after"]?.jsonPrimitive?.contentOrNull)
     }
 }

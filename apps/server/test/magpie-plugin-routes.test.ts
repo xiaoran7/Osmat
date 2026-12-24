@@ -682,4 +682,97 @@ describe('@osmat/server /v1/plugins/magpie/* cloud-only read-only plugin routes'
       expect(afterInv.quotas?.cards[0]?.label).toBe(`fresh-${inv.name}`);
     }
   });
+
+  it('rejects unsafe or credential-bearing URLs on PATCH/PUT/POST /config (400), normalizes valid URLs, allows clearing, and strips legacy URL credentials', async () => {
+    const dataDir = makeDir('osmat-mp-val-data-');
+    const wsDir = makeDir('osmat-mp-val-ws-');
+    const srv = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    // Seed a valid config first so we can verify rejected writes do not overwrite it
+    const initRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true, reusePrimaryEndpoint: false, baseUrl: 'https://valid-gw.example.com/v1/' }),
+    });
+    expect(initRes.status).toBe(200);
+    const initJson = (await initRes.json()) as { config: { baseUrl: string; effectiveBaseUrl: string } };
+    expect(initJson.config.baseUrl).toBe('https://valid-gw.example.com');
+    expect(initJson.config.effectiveBaseUrl).toBe('https://valid-gw.example.com');
+
+    const badCases: Array<{ method: 'PATCH' | 'PUT' | 'POST'; body: Record<string, unknown>; code: string }> = [
+      { method: 'PATCH', body: { baseUrl: 'http://127.0.0.1:3430' }, code: 'MAGPIE_CONTROL_PORT_FORBIDDEN' },
+      { method: 'PUT', body: { baseUrl: 'http://public.example.com' }, code: 'MAGPIE_HTTPS_REQUIRED' },
+      { method: 'POST', body: { baseUrl: 'ftp://example.com' }, code: 'MAGPIE_INVALID_SCHEME' },
+      { method: 'PATCH', body: { baseUrl: 'https://admin:secret@gw.example.com' }, code: 'MAGPIE_CREDENTIALS_IN_URL' },
+      { method: 'PUT', body: { baseUrl: 'http://127.0.0.1:3425', cfClientId: 'cf-id', cfClientSecret: 'cf-sec' }, code: 'MAGPIE_CF_REQUIRES_HTTPS' },
+    ];
+    for (const c of badCases) {
+      const res = await fetch(`${url}/v1/plugins/magpie/config`, {
+        method: c.method,
+        headers: JSON_HEADERS,
+        body: JSON.stringify(c.body),
+      });
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as { ok: boolean; error: string; code: string };
+      expect(json.ok).toBe(false);
+      expect(json.code).toBe(c.code);
+    }
+
+    // Rejected writes must not mutate stored config
+    const afterBad = (await (await fetch(`${url}/v1/plugins/magpie/config`)).json()) as { config: { baseUrl: string } };
+    expect(afterBad.config.baseUrl).toBe('https://valid-gw.example.com');
+
+    // Empty string clears baseUrl
+    const clearRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ baseUrl: '' }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clearJson = (await clearRes.json()) as { config: { baseUrl: string } };
+    expect(clearJson.config.baseUrl).toBe('');
+
+    // Legacy magpie-plugin.json with embedded URL credentials loads cleanly and never leaks secrets
+    const legacyDir = makeDir('osmat-mp-legacy-cred-');
+    writeFileSync(
+      join(legacyDir, 'magpie-plugin.json'),
+      JSON.stringify({
+        enabled: true,
+        reusePrimaryEndpoint: false,
+        baseUrl: 'https://legacyUser:legacySecret@gw.example.com/v1',
+        apiKey: '',
+        cfClientId: '',
+        cfClientSecret: '',
+        pinnedAccount: '',
+        enabledMcpServers: [],
+      }),
+      'utf8',
+    );
+    const legacySrv = createOsmatServer({ port: 0, dataDir: legacyDir, workspaceDir: wsDir, skipAdbProbe: true });
+    servers.push(legacySrv);
+    const { url: legacyUrl } = await legacySrv.start(0, '127.0.0.1');
+    const legacyCfgRes = await fetch(`${legacyUrl}/v1/plugins/magpie/config`);
+    expect(legacyCfgRes.status).toBe(200);
+    const legacyCfgText = await legacyCfgRes.text();
+    expect(legacyCfgText).not.toContain('legacyUser');
+    expect(legacyCfgText).not.toContain('legacySecret');
+    const legacyCfg = JSON.parse(legacyCfgText) as { config: { baseUrl: string; effectiveBaseUrl: string } };
+    expect(legacyCfg.config.baseUrl).toBe('https://gw.example.com/v1');
+    expect(legacyCfg.config.effectiveBaseUrl).toBe('https://gw.example.com/v1');
+
+    // Primary endpoint fallback with embedded credentials is also stripped in effectiveBaseUrl
+    legacySrv.productStore.updateSettings({ upstreamBaseUrl: 'https://primUser:primPass@primary.example.com/v1' });
+    await fetch(`${legacyUrl}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ reusePrimaryEndpoint: true, baseUrl: '' }),
+    });
+    const inheritedText = await (await fetch(`${legacyUrl}/v1/plugins/magpie/config`)).text();
+    expect(inheritedText).not.toContain('primUser');
+    expect(inheritedText).not.toContain('primPass');
+    const inheritedCfg = JSON.parse(inheritedText) as { config: { effectiveBaseUrl: string } };
+    expect(inheritedCfg.config.effectiveBaseUrl).toBe('https://primary.example.com/v1');
+  });
 });

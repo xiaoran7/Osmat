@@ -6,9 +6,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
-import { clearSessionRunUsage } from './ephemeralStores';
 import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
+  CompiledSystemPrompt,
   DeclarativeMemoryState,
   EmbeddedAgentDescriptor,
   MemoryMutationResult,
@@ -24,6 +24,7 @@ import type {
   WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
+  ConnectionRuntimeMode,
   ProductToast,
   RightSidebarTabId,
   ScopedQueuedPrompt,
@@ -37,6 +38,7 @@ import {
   deleteProductSkill,
   execProductTerminal,
   fetchAgentHubOverview,
+  fetchHubSessionSummaries,
   fetchProductAndroidStatus,
   fetchProductWorkspaceFiles,
   fetchProductWorkspaceGit,
@@ -46,11 +48,24 @@ import {
   mutateProductMemory,
   patchProductSkill,
   readProductWorkspaceFile,
+  resolveHubApiUrl,
   selectProductWorkspace,
+  sortSessionsList,
   toggleProductSkill,
   updateProductSession,
 } from './productApiClient';
-import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import {
+  EMPTY_DECLARATIVE_MEMORY,
+  LS_PRODUCT_KEYS,
+  type AndroidSessionOverlay,
+  mapAndroidRecordToSession,
+  readLocalJson,
+  withAndroidLoopbackAuth,
+} from './productSseClient';
+import { fetchProductSkills } from './productSkillsApi';
+import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+
+export { createBranchSwitcher, type BranchSwitcherHooks };
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
 export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
@@ -164,10 +179,14 @@ export function mergeBootstrapSessionsPreservingEntries(
   let anyChanged = prev.length !== incoming.length;
   const merged = incoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
-    const nextItem =
-      item.entries.length === 0 && existing && existing.entries.length > 0
-        ? { ...item, entries: existing.entries }
-        : item;
+    const canPreserveEntries =
+      item.entries.length === 0 &&
+      Boolean(existing) &&
+      existing!.entries.length > 0 &&
+      existing!.updatedAt === item.updatedAt &&
+      existing!.activeLeafId === item.activeLeafId &&
+      (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId));
+    const nextItem = canPreserveEntries ? { ...item, entries: existing!.entries } : item;
     if (
       existing &&
       existing.title === nextItem.title &&
@@ -191,6 +210,102 @@ export function mergeBootstrapSessionsPreservingEntries(
     return nextItem;
   });
   return anyChanged ? merged : prev;
+}
+
+export async function fetchWakeSessionSummaries(
+  connectionMode: ConnectionRuntimeMode,
+): Promise<PersistentChatSession[] | null> {
+  if (connectionMode === 'server-hub') return fetchHubSessionSummaries();
+  if (connectionMode !== 'android-standalone') return null;
+  const url = resolveHubApiUrl('/v1/sessions?summary=1');
+  try {
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(3_500) }));
+    if (!res.ok || !(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) return null;
+    const data = (await res.json()) as { sessions?: unknown };
+    if (!Array.isArray(data?.sessions)) return null;
+    const overlay = readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    return sortSessionsList(
+      data.sessions.map((record) => mapAndroidRecordToSession(record as Record<string, unknown>, overlay)),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function shouldReloadActiveSessionOnWake(
+  before: PersistentChatSession | undefined,
+  incoming: PersistentChatSession | undefined,
+  current: PersistentChatSession | undefined,
+): boolean {
+  const target = current ?? before;
+  if (!incoming) return Boolean(target && target.entries.length === 0);
+  if (!before) return incoming.entries.length === 0;
+  if (before.updatedAt !== incoming.updatedAt || before.activeLeafId !== incoming.activeLeafId) {
+    return incoming.entries.length === 0;
+  }
+  if (!target || target.entries.length === 0) return true;
+  if (incoming.activeLeafId && !target.entries.some((e) => e.id === incoming.activeLeafId)) return true;
+  return false;
+}
+
+export function registerWakeFreshnessListeners(params: {
+  connectionMode: ConnectionRuntimeMode;
+  sessionsRef: MutableRefObject<PersistentChatSession[]>;
+  activeSessionIdRef: MutableRefObject<string>;
+  streamingRunRef: MutableRefObject<unknown>;
+  startingRunRef: MutableRefObject<boolean>;
+  deletedSessionIdsRef: MutableRefObject<Set<string>>;
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
+  loadHistory: (sessionId: string) => Promise<unknown>;
+}): () => void {
+  if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
+    return () => {};
+  }
+  let refreshing = false;
+  let disposed = false;
+  let lastWakeAt = 0;
+  const onWake = (ev?: Event) => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+    lastWakeAt = now;
+    const sid = params.activeSessionIdRef.current;
+    const reattachPromise = sid && !params.streamingRunRef.current
+      ? params.reattachActiveSessionRun(sid)
+      : Promise.resolve(Boolean(params.streamingRunRef.current));
+    if (refreshing) return;
+    refreshing = true;
+    const before = params.sessionsRef.current;
+    const beforeActive = sid ? before.find((s) => s.sessionId === sid) : undefined;
+    void fetchWakeSessionSummaries(params.connectionMode)
+      .finally(() => { refreshing = false; })
+      .then(async (rows) => {
+        if (disposed) return;
+        if (rows) {
+          params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            : prev));
+        }
+        const attached = await reattachPromise;
+        if (disposed || attached || !sid || params.activeSessionIdRef.current !== sid || params.deletedSessionIdsRef.current.has(sid)) return;
+        if (params.streamingRunRef.current || params.startingRunRef.current) return;
+        const incomingActive = rows?.find((s) => s.sessionId === sid);
+        const currentActive = params.sessionsRef.current.find((s) => s.sessionId === sid);
+        if (shouldReloadActiveSessionOnWake(beforeActive, incomingActive, currentActive)) {
+          void params.loadHistory(sid);
+        }
+      });
+  };
+  window.addEventListener('focus', onWake);
+  window.addEventListener('online', onWake);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', onWake);
+    window.removeEventListener('online', onWake);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+  };
 }
 
 const MAX_RETAINED_SESSION_ENTRIES = 10;
@@ -236,48 +351,36 @@ export function pruneCachedSessionEntries(
   return changed ? pruned : sessions;
 }
 
-// Serialize PATCH requests for each session so the last selection also wins on the server.
-export function createBranchSwitcher(
-  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>, pushToast: (message: string) => void,
-) {
-  const pending = new Map<string, Promise<void>>();
-  return async (sessionId: string, leafId: string) => {
-    const sid = sessionId.trim(), leaf = leafId.trim();
-    if (!sid || !leaf) return;
-    const save = async () => {
-      const updated = await updateProductSession(sid, { activeLeafId: leaf }).catch(() => null);
-      if (!updated || updated.sessionId !== sid || updated.activeLeafId !== leaf) {
-        pushToast('切换分支失败，请重试');
-        return;
-      }
-      clearSessionRunUsage(sid);
-      setSessions(prev => prev.map(s => s.sessionId === sid ? { ...s, activeLeafId: leaf } : s));
-    };
-    const previous = pending.get(sid);
-    const request = previous ? previous.then(save) : save();
-    pending.set(sid, request);
-    await request;
-    if (pending.get(sid) === request) pending.delete(sid);
-  };
-}
-
 export function useProductStoreAux(params: {
+  connectionMode: ConnectionRuntimeMode;
+  bootstrapSeq?: number;
   selectedWorkspacePath: string;
   setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
   setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
   addQuote: (label: string, text: string) => void;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }) {
   const {
-    selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+    connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setHostCapabilities, addQuote, pushToast,
   } = params;
 
   const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
-  const switchSessionBranchLeaf = useMemo(() => createBranchSwitcher(setSessions, pushToast), [setSessions, pushToast]);
+  const switchSessionBranchLeaf = useMemo(
+    () =>
+      createBranchSwitcher(setSessions, pushToast, {
+        activeSessionIdRef,
+        setCompiledPrompt,
+        refreshCompiledPrompt: (invalidate, overrideLeafId) => refreshCompiledPromptRef?.current(invalidate, overrideLeafId),
+      }),
+    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef],
+  );
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
   const [skills, setSkills] = useState<SkillDocument[]>([]);
@@ -287,6 +390,16 @@ export function useProductStoreAux(params: {
   const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryItem[]>([]);
   const [commandHistoryRing, setCommandHistoryRing] = useState<string[]>([]);
   const [androidStatus, setAndroidStatus] = useState<Record<string, unknown> | null>(null);
+  const terminalAbortRef = useRef<AbortController | null>(null);
+  const terminalExecSeqRef = useRef(0);
+
+  const cancelTerminalCommand = useCallback(() => {
+    terminalAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => () => {
+    terminalAbortRef.current?.abort();
+  }, []);
 
   const refreshAgentHub = useCallback(async (force = false) => {
     const ov = await fetchAgentHubOverview(force);
@@ -299,8 +412,10 @@ export function useProductStoreAux(params: {
     const sid = activeSessionIdRef.current;
     const clean = path.trim();
     if (!clean) {
+      cancelTerminalCommand();
       if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
       setSelectedWorkspacePathState('');
+      setTerminalCwd('');
       safeSetStorage('local', composerKey('workspace'), '');
       if (sid) {
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
@@ -316,6 +431,7 @@ export function useProductStoreAux(params: {
       pushToast(error);
       return { ok: false, error };
     }
+    cancelTerminalCommand();
     if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
     setSelectedWorkspacePathState(res.workspace.path);
     safeSetStorage('local', composerKey('workspace'), res.workspace.path);
@@ -332,7 +448,7 @@ export function useProductStoreAux(params: {
         : `已切换工作区：${res.workspace.label}${gitSuffix}`,
     );
     return { ok: true };
-  }, [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
+  }, [activeSessionIdRef, cancelTerminalCommand, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
     const target = (path ?? selectedWorkspacePath).trim();
@@ -352,16 +468,20 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) =>
       fetchProductWorkspaceFiles(
-        opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
+        opts?.workspacePath !== undefined ? opts.workspacePath : selectedWorkspacePath,
         subPath,
         opts?.recursive,
         opts?.onTruncated,
+        opts?.signal,
       ),
     [selectedWorkspacePath],
   );
-  const readWorkspaceFile = useCallback((relPath: string) => readProductWorkspaceFile(selectedWorkspacePath || undefined, relPath), [selectedWorkspacePath]);
+  const readWorkspaceFile = useCallback(
+    (relPath: string, signal?: AbortSignal) => readProductWorkspaceFile(selectedWorkspacePath, relPath, signal),
+    [selectedWorkspacePath],
+  );
 
   const mutateMemory = useCallback(
     async (input: {
@@ -378,42 +498,75 @@ export function useProductStoreAux(params: {
     [pushToast],
   );
 
+  const skillsSyncSeqRef = useRef(0);
+  useEffect(() => {
+    if (connectionMode !== 'server-hub') return;
+    const seq = ++skillsSyncSeqRef.current;
+    const ctrl = new AbortController();
+    void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
+      if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
+      setSkills(scoped);
+    });
+    return () => {
+      skillsSyncSeqRef.current += 1;
+      ctrl.abort();
+    };
+  }, [connectionMode, selectedWorkspacePath, bootstrapSeq]);
+
+  const syncScopedSkillsAfterMutation = useCallback(
+    async (fallbackSkills: SkillDocument[]) => {
+      const ws = selectedWorkspacePath.trim();
+      if (connectionMode === 'server-hub' && ws) {
+        const seq = ++skillsSyncSeqRef.current;
+        const scoped = await fetchProductSkills(ws);
+        if (seq !== skillsSyncSeqRef.current) return;
+        if (scoped) {
+          setSkills(scoped);
+          return;
+        }
+      }
+      setSkills(fallbackSkills);
+    },
+    [connectionMode, selectedWorkspacePath],
+  );
+
   const toggleSkill = useCallback(
     async (id: string, enabled: boolean) => {
       const res = await toggleProductSkill(id, enabled);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const createSkill = useCallback(
     async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
       const res = await createProductSkill(input);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const patchSkill = useCallback(
     async (id: string, patch: Partial<SkillDocument>) => {
       const res = await patchProductSkill(id, patch);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const deleteSkill = useCallback(
     async (id: string) => {
       const res = await deleteProductSkill(id);
-      if (res.ok) setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const execTerminalCommand = useCallback(
@@ -423,35 +576,47 @@ export function useProductStoreAux(params: {
       if (!clean) {
         return { ok: false, engine, cwd: terminalCwd, exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false };
       }
+      terminalAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      terminalAbortRef.current = ctrl;
+      const seq = ++terminalExecSeqRef.current;
+      const startedCwd = terminalCwd;
       setTerminalBusy(true);
       setCommandHistoryRing((prev) => (prev[0] === clean ? prev : [clean, ...prev].slice(0, 50)));
       try {
         const res = await execProductTerminal({
           engine,
           command: clean,
-          cwd: terminalCwd,
+          cwd: startedCwd,
           workspacePath: selectedWorkspacePath || undefined,
           sessionId: activeSessionIdRef.current || 'default',
+          signal: ctrl.signal,
         });
-        if (res.cwd) setTerminalCwd(res.cwd);
-        setTerminalHistory((prev) => [
-          ...prev.slice(-99),
-          {
-            id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-            engine: res.engine,
-            command: clean,
-            cwd: res.cwd || terminalCwd,
-            exitCode: res.exitCode,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            durationMs: res.durationMs,
-            timedOut: res.timedOut,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        const isCurrent = seq === terminalExecSeqRef.current;
+        if (isCurrent && !ctrl.signal.aborted && res.cwd) setTerminalCwd(res.cwd);
+        if (isCurrent) {
+          setTerminalHistory((prev) => [
+            ...prev.slice(-99),
+            {
+              id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              engine: res.engine,
+              command: clean,
+              cwd: res.cwd || startedCwd,
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              durationMs: res.durationMs,
+              timedOut: res.timedOut,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
         return res;
       } finally {
-        setTerminalBusy(false);
+        if (terminalAbortRef.current === ctrl) {
+          terminalAbortRef.current = null;
+          setTerminalBusy(false);
+        }
       }
     },
     [terminalEngine, terminalCwd, selectedWorkspacePath, activeSessionIdRef],
@@ -511,7 +676,7 @@ export function useProductStoreAux(params: {
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   };
 }

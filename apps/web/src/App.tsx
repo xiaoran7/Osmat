@@ -87,7 +87,8 @@ export function App() {
   const [settingsNavTarget, setSettingsNavTarget] = useState<SettingsExternalNavTarget | null>(null);
   const settingsNavSeqRef = useRef(0);
 
-  const store = useProductStore();
+  const openModelSettingsRef = useRef<() => void>(() => {});
+  const store = useProductStore({ onOpenModelSettings: () => openModelSettingsRef.current() });
   const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
     native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
@@ -102,11 +103,13 @@ export function App() {
     connectionMode: store.connectionMode,
     primaryBaseUrl: store.settings.upstreamBaseUrl,
     onToast: store.pushToast,
+    onToolsChanged: () => { void store.refreshCompiledPrompt(true); },
   });
   const dovetPlugin = useDovetPluginStore({
     connectionMode: store.connectionMode,
     isDovetStageActive: primaryStage === 'dovet',
     onToast: store.pushToast,
+    onToolsChanged: () => { void store.refreshCompiledPrompt(true); },
     onIncomingOsmatItem: (item) => {
       if (!prefsRef.current.notifications.notifyReplies) return;
       const body = item.type === 'file' ? (item.name || '新文件') : (item.text || '').slice(0, 80);
@@ -226,6 +229,7 @@ export function App() {
     },
     [store],
   );
+  openModelSettingsRef.current = () => openSettingsAt('connection', 'model');
 
   const switchPrimaryStage = useCallback(
     (nextStage: PrimaryStageId, opts?: { clearRemote?: boolean }) => {
@@ -664,6 +668,7 @@ export function App() {
                         isMobile={isMobile}
                         onOpenRemoteSession={openRemoteSessionWithTransition}
                         onOpenWorkstationSettings={() => openSettingsAt('plugins')}
+                        onOpenModelSettings={() => openSettingsAt('connection', 'model')}
                         composerSlot={
                           <OsmatRemoteComposer
                             store={store}
@@ -681,7 +686,7 @@ export function App() {
                         }
                       />
                     ) : (
-                      <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} />
+                      <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} onOpenModelSettings={() => openSettingsAt('connection', 'model')} />
                     )}
                   </div>
                 </div>

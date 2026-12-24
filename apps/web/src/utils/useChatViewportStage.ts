@@ -1,12 +1,12 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   computeAwayFromBottomState,
-  DETAIL_CLICK_SELECTOR,
   DETAIL_SCROLL_SELECTOR,
   prefersReducedMotion,
   resolveBottomEpsilon,
   resolveReadingTop,
   scrollToAsync,
+  shouldPauseFollowForClick,
   shouldPauseFollowForInnerScroll,
 } from './chatViewportStage';
 import { getActiveCssZoom } from './tauriHostBridge';
@@ -111,7 +111,7 @@ export function useOsmatChatViewportStage({
     };
     const readDetailsClick = (event: Event) => {
       const target = event.target;
-      if (target === host || !(target instanceof Element) || !target.closest(DETAIL_CLICK_SELECTOR)) return;
+      if (target === host || !(target instanceof Element) || !shouldPauseFollowForClick(target)) return;
       // Reading a disclosure pauses follow even at the live edge.
       pauseAtCurrentTop(event);
     };

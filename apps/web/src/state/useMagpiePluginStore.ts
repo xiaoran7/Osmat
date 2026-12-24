@@ -65,6 +65,8 @@ export interface MagpiePluginStore {
   config: PublicMagpiePluginConfig;
   statusline: MagpieStatuslinePayload | null;
   dashboard: MagpieDashboardSnapshot | null;
+  statuslineError?: string | null;
+  dashboardError?: string | null;
   window: MagpieUsageWindow;
   setWindow: (win: MagpieUsageWindow) => void;
   sheetOpen: boolean;
@@ -87,11 +89,14 @@ export function useMagpiePluginStore(params: {
   connectionMode: string;
   primaryBaseUrl: string;
   onToast: (message: string) => void;
+  onToolsChanged?: () => void;
 }): MagpiePluginStore {
-  const { connectionMode, primaryBaseUrl, onToast } = params;
+  const { connectionMode, primaryBaseUrl, onToast, onToolsChanged } = params;
   const [config, setConfig] = useState<PublicMagpiePluginConfig>(DEFAULT_MAGPIE_PUBLIC_CONFIG);
   const [statusline, setStatusline] = useState<MagpieStatuslinePayload | null>(null);
   const [dashboard, setDashboard] = useState<MagpieDashboardSnapshot | null>(null);
+  const [statuslineError, setStatuslineError] = useState<string | null>(null);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
   const [windowVal, setWindowVal] = useState<MagpieUsageWindow>('24h');
   const [sheetOpen, setSheetOpen] = useState<boolean>(false);
   const [loadingDashboard, setLoadingDashboard] = useState<boolean>(false);
@@ -100,6 +105,8 @@ export function useMagpiePluginStore(params: {
 
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const onToolsChangedRef = useRef(onToolsChanged);
+  onToolsChangedRef.current = onToolsChanged;
   const windowRef = useRef<MagpieUsageWindow>(windowVal);
   windowRef.current = windowVal;
   const configRef = useRef<PublicMagpiePluginConfig>(config);
@@ -113,6 +120,7 @@ export function useMagpiePluginStore(params: {
 
   const configGenRef = useRef<number>(0);
   const configAbortRef = useRef<AbortController | null>(null);
+  const saveSeqRef = useRef<number>(0);
   const statuslineGenRef = useRef<number>(0);
   const statuslineAbortRef = useRef<AbortController | null>(null);
   const dashboardGenRef = useRef<number>(0);
@@ -132,6 +140,8 @@ export function useMagpiePluginStore(params: {
     quotasAbortRef.current = null;
     setLoadingDashboard(false);
     setRefreshingQuotas(false);
+    setStatuslineError(null);
+    setDashboardError(null);
   }, []);
 
   const reloadConfig = useCallback(async () => {
@@ -178,6 +188,7 @@ export function useMagpiePluginStore(params: {
       statuslineAbortRef.current?.abort();
       statuslineAbortRef.current = null;
       setStatusline(null);
+      setStatuslineError(null);
       return;
     }
     const load = async () => {
@@ -190,16 +201,32 @@ export function useMagpiePluginStore(params: {
       if (gen !== statuslineGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (s) {
         setStatusline((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
+        setStatuslineError(null);
+      } else {
+        setStatuslineError('状态摘要刷新失败，当前显示可能已过期');
       }
     };
-    void load();
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void load();
+      }
+    };
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      void load();
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load();
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') void load();
     }, 45_000);
     return () => {
       statuslineGenRef.current += 1;
       statuslineAbortRef.current?.abort();
       statuslineAbortRef.current = null;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       window.clearInterval(timer);
     };
   }, [config.enabled, config.effectiveBaseUrl, connectionMode]);
@@ -220,7 +247,13 @@ export function useMagpiePluginStore(params: {
       if (gen !== dashboardGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (snap) {
         setDashboard(snap);
-        if (snap.statusline) setStatusline(snap.statusline);
+        setDashboardError(null);
+        if (snap.statusline) {
+          setStatusline(snap.statusline);
+          if (snap.statusline.ok) setStatuslineError(null);
+        }
+      } else {
+        setDashboardError('网关遥测刷新失败，当前显示可能已过期');
       }
     } finally {
       if (gen === dashboardGenRef.current) {
@@ -236,6 +269,7 @@ export function useMagpiePluginStore(params: {
   }, [sheetOpen, config.enabled, config.effectiveBaseUrl, connectionMode, windowVal, refreshDashboard]);
 
   const saveConfig = useCallback(async (patch: MagpiePluginConfigPatch) => {
+    const seq = ++saveSeqRef.current;
     setSavingConfig(true);
     configGenRef.current += 1;
     configAbortRef.current?.abort();
@@ -243,10 +277,14 @@ export function useMagpiePluginStore(params: {
     try {
       const prevConfig = configRef.current;
       const updated = await updateMagpiePluginConfig(patch);
+      if (seq !== saveSeqRef.current) {
+        return false;
+      }
       if (!updated) {
         onToastRef.current('保存 Magpie 插件配置失败');
         return false;
       }
+      configRef.current = updated;
       setConfig(updated);
       if (shouldClearMagpieTelemetryOnConfigChange(prevConfig, updated, patch)) {
         abortAndInvalidateTelemetry();
@@ -256,9 +294,19 @@ export function useMagpiePluginStore(params: {
       if (!updated.enabled) {
         setSheetOpen(false);
       }
+      if (
+        patch.enabled !== undefined ||
+        patch.enabledMcpServers !== undefined ||
+        patch.baseUrl !== undefined ||
+        patch.reusePrimaryEndpoint !== undefined
+      ) {
+        onToolsChangedRef.current?.();
+      }
       return true;
     } finally {
-      setSavingConfig(false);
+      if (seq === saveSeqRef.current) {
+        setSavingConfig(false);
+      }
     }
   }, [abortAndInvalidateTelemetry]);
 
@@ -294,7 +342,7 @@ export function useMagpiePluginStore(params: {
   }, []);
 
   const toggleMcpServer = useCallback(async (serverName: string) => {
-    const current = config.enabledMcpServers;
+    const current = configRef.current.enabledMcpServers;
     const next = current.includes(serverName)
       ? current.filter((s) => s !== serverName)
       : [...current, serverName];
@@ -302,7 +350,7 @@ export function useMagpiePluginStore(params: {
     if (ok) {
       onToastRef.current(next.includes(serverName) ? `已启用云端 MCP：${serverName}` : `已关闭云端 MCP：${serverName}`);
     }
-  }, [config.enabledMcpServers, saveConfig]);
+  }, [saveConfig]);
 
   const listMcpTools = useCallback((server: string) => listMagpieMcpToolsRemote(server), []);
 
@@ -320,6 +368,8 @@ export function useMagpiePluginStore(params: {
     config,
     statusline,
     dashboard,
+    statuslineError,
+    dashboardError,
     window: windowVal,
     setWindow: setWindowVal,
     sheetOpen,
@@ -337,7 +387,7 @@ export function useMagpiePluginStore(params: {
     invokeMcpTool,
     fetchSessionRoute,
   }), [
-    config, statusline, dashboard, windowVal, sheetOpen, loadingDashboard,
+    config, statusline, dashboard, statuslineError, dashboardError, windowVal, sheetOpen, loadingDashboard,
     refreshingQuotas, savingConfig, reloadConfig, saveConfig, probeConnection,
     refreshDashboard, refreshQuotas, toggleMcpServer, listMcpTools, invokeMcpTool, fetchSessionRoute,
   ]);

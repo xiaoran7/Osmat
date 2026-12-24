@@ -20,6 +20,7 @@ import {
   stopDesktopOsmatRunner,
   takeoverDesktopLegacyRunner,
   type DesktopOsmatRunnerStatus,
+  type DesktopRunnerActionOutcome,
 } from '../utils/tauriHostBridge';
 import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
 
@@ -94,6 +95,57 @@ export async function requestAutoBindRunner(
     message: data.message,
     error: data.error,
   };
+}
+
+export interface AutoBindRunnerDeps {
+  inTauri: boolean;
+  currentStatus: DesktopOsmatRunnerStatus | null;
+  workspacePath?: string;
+  forceRebind: boolean;
+  startDesktopRunner: (workspacePath?: string) => Promise<DesktopRunnerActionOutcome | null>;
+  requestAutoBind: (forceRebind: boolean) => Promise<Awaited<ReturnType<typeof requestAutoBindRunner>>>;
+  setStatus: (status: DesktopOsmatRunnerStatus) => void;
+  loadStatus: () => Promise<void>;
+  pushToast: (message: string) => void;
+}
+
+export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<void> {
+  const {
+    inTauri,
+    currentStatus,
+    workspacePath,
+    forceRebind,
+    startDesktopRunner,
+    requestAutoBind,
+    setStatus,
+    loadStatus,
+    pushToast,
+  } = deps;
+  if (inTauri && !currentStatus?.running) {
+    const started = await startDesktopRunner(workspacePath);
+    if (started?.status) setStatus(started.status);
+    if (!started || !started.ok || !started.status.running) {
+      pushToast(started?.message || started?.error || '启动 osmat-runner 失败');
+      return;
+    }
+  }
+  const data = await requestAutoBind(forceRebind);
+  if (inTauri) {
+    await loadStatus();
+  } else if (data.status) {
+    setStatus(data.status);
+  } else {
+    await loadStatus();
+  }
+  pushToast(
+    data.message ??
+      data.error ??
+      (data.ok
+        ? forceRebind
+          ? '已重新绑定本机 osmat-runner 至当前平台网关'
+          : '已复用平台账号绑定本机 osmat-runner'
+        : `绑定失败 (HTTP ${data.statusCode})`),
+  );
 }
 
 export function AgentHubRunnerSidecarCard({
@@ -202,18 +254,17 @@ export function AgentHubRunnerSidecarCard({
   const handleAutoBindRunner = async (forceRebind = false) => {
     setActionBusy(true);
     try {
-      const data = await requestAutoBindRunner(forceRebind);
-      if (data.status) setStatus(data.status);
-      else await loadStatus();
-      store.pushToast(
-        data.message ??
-          data.error ??
-          (data.ok
-            ? forceRebind
-              ? '已重新绑定本机 osmat-runner 至当前平台网关'
-              : '已复用平台账号绑定本机 osmat-runner'
-            : `绑定失败 (HTTP ${data.statusCode})`),
-      );
+      await executeAutoBindRunner({
+        inTauri,
+        currentStatus: status,
+        workspacePath: store.selectedWorkspacePath || undefined,
+        forceRebind,
+        startDesktopRunner: startDesktopOsmatRunner,
+        requestAutoBind: requestAutoBindRunner,
+        setStatus,
+        loadStatus,
+        pushToast: store.pushToast,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`复用平台账号绑定失败：${msg || '无法连接本机服务'}`);
@@ -250,13 +301,16 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleToggleAutoStart = async (next: boolean) => {
-    if (!inTauri) return;
+    if (!inTauri || actionBusy) return;
     setActionBusy(true);
     try {
-      const updated = await setDesktopRunnerAutoStart(next);
-      if (updated) {
-        setStatus(updated);
-        store.pushToast(next ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      const res = await setDesktopRunnerAutoStart(next);
+      if (res.ok && res.status) {
+        setStatus(res.status);
+        const applied = res.status.autoStartWithOsmat !== false;
+        store.pushToast(applied ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      } else {
+        store.pushToast(`更新自动启动配置失败：${res.error || '桌面端调用异常'}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -267,16 +321,20 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleToggleLoginAutostart = async (next: boolean) => {
-    if (!inTauri) return;
+    if (!inTauri || actionBusy) return;
     setActionBusy(true);
     try {
-      const applied = await setDesktopLaunchAtLogin(next);
-      setStatus((prev) => (prev ? { ...prev, launchAtLogin: applied } : prev));
-      store.pushToast(
-        applied
-          ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
-          : '已取消开机自启',
-      );
+      const res = await setDesktopLaunchAtLogin(next);
+      if (res.ok) {
+        setStatus((prev) => (prev ? { ...prev, launchAtLogin: res.enabled } : prev));
+        store.pushToast(
+          res.enabled
+            ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
+            : '已取消开机自启',
+        );
+      } else {
+        store.pushToast(`更新开机自启设置失败：${res.error || '桌面端调用异常'}`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`更新开机自启设置失败：${msg || '桌面端调用异常'}`);

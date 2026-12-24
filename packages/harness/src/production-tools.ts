@@ -317,8 +317,9 @@ export async function dispatchExtendedProductionTool(params: {
   memoryStore: DeclarativeMemoryStorePort;
   skillsRegistry: SkillsRegistryPort;
   signal?: AbortSignal;
+  onInvalidateFileCaches?: () => void;
 }): Promise<ToolDispatchOutcome | null> {
-  const { call, decision, workspace, hostHandlers, memoryStore, skillsRegistry, signal } = params;
+  const { call, decision, workspace, hostHandlers, memoryStore, skillsRegistry, signal, onInvalidateFileCaches } = params;
   const input = call.input;
 
   if (call.name === 'glob_files') {
@@ -488,7 +489,12 @@ export async function dispatchExtendedProductionTool(params: {
     const cwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : undefined;
 
     if (hostHandlers?.execTermux) {
-      const res = await hostHandlers.execTermux({ command, cwd, engine });
+      let res: Awaited<ReturnType<NonNullable<ExtendedHostToolHandlers['execTermux']>>>;
+      try {
+        res = await hostHandlers.execTermux({ command, cwd, engine });
+      } finally {
+        onInvalidateFileCaches?.();
+      }
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, invalidateFileCaches: true, content: JSON.stringify(res) };
     }
 

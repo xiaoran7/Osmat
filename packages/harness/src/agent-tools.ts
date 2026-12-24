@@ -225,6 +225,7 @@ export function buildHarnessToolSchemas(
           keepRecentTurns: { type: 'integer', minimum: 1, maximum: 20, description: 'Recent turns to keep in full.' },
           summary: { type: 'string', description: 'Findings and state to preserve when compacting.' },
           goal: { type: 'string', description: 'Optional restated or updated goal.' },
+          keyDecisions: { type: 'array', items: { type: 'string' }, description: 'Optional key architectural or execution decisions to preserve.' },
           nextSteps: { type: 'array', items: { type: 'string' }, description: 'Optional list of next actions.' },
         },
         required: ['action'],
@@ -418,7 +419,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           created: res.created,
           checkpointId: null,
           checkpointSkippedReason,
-          diffStat: { additions: res.diffStat.additions, deletions: res.diffStat.deletions },
+          diffStat: { additions: res.diffStat?.additions ?? 0, deletions: res.diffStat?.deletions ?? 0 },
         });
         return { toolStatus: 'completed', isError: false, diffStat: res.diffStat, modifiedPath: normPath, content };
       }
@@ -522,7 +523,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           lineEndingPreserved: res.lineEndingPreserved,
           checkpointId: null,
           checkpointSkippedReason,
-          diffStat: { additions: res.diffStat.additions, deletions: res.diffStat.deletions },
+          diffStat: { additions: res.diffStat?.additions ?? 0, deletions: res.diffStat?.deletions ?? 0 },
           ...(res.syntaxWarning ? { syntaxWarning: res.syntaxWarning } : {}),
           ...(res.lineCountWarning ? { lineCountWarning: res.lineCountWarning } : {}),
         });
@@ -608,16 +609,20 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       if (decision.enabledGuards.includes('no-sleep-polling-guard') && !sleepCheck.allowed) {
         return { toolStatus: 'blocked', isError: true, guardTriggered: 'no-sleep-polling-guard', content: `[GUARD:no-sleep-polling-guard] ${sleepCheck.reason ?? 'Sleep polling loops are prohibited.'}` };
       }
-      const res = await workspace.execShell({
-        command,
-        cwd,
-        timeoutMs: typeof input.timeoutMs === 'number' ? input.timeoutMs : undefined,
-        signal,
-        onOutputDelta: onShellOutputDelta,
-      });
-      // Shell commands can modify workspace files; clear cached pre-read contents and read tokens so future writes/checkpoints read fresh disk state
-      lastKnownContentByPath?.clear();
-      readTokensByPath.clear();
+      let res: Awaited<ReturnType<WorkspaceOperations['execShell']>>;
+      try {
+        res = await workspace.execShell({
+          command,
+          cwd,
+          timeoutMs: typeof input.timeoutMs === 'number' ? input.timeoutMs : undefined,
+          signal,
+          onOutputDelta: onShellOutputDelta,
+        });
+      } finally {
+        // Shell commands can modify workspace files even if aborted or throwing; clear cached pre-read contents and read tokens.
+        lastKnownContentByPath?.clear();
+        readTokensByPath.clear();
+      }
       const ok = res.ok && res.exitCode === 0 && !res.timedOut;
       const lines = [
         `exitCode=${res.exitCode} durationMs=${res.durationMs}${res.timedOut ? ' timedOut=true' : ''}`,
@@ -631,8 +636,12 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
     if (call.name === 'codemode') {
       const code = String(input.code ?? '');
       const updatedDuringCodemode = new Set<string>();
-      const rawSet = readTokensByPath.set.bind(readTokensByPath);
-      const rawDelete = readTokensByPath.delete.bind(readTokensByPath);
+      const hasOwnSet = Object.prototype.hasOwnProperty.call(readTokensByPath, 'set');
+      const hasOwnDelete = Object.prototype.hasOwnProperty.call(readTokensByPath, 'delete');
+      const prevSet = readTokensByPath.set;
+      const prevDelete = readTokensByPath.delete;
+      const rawSet = prevSet.bind(readTokensByPath);
+      const rawDelete = prevDelete.bind(readTokensByPath);
       readTokensByPath.set = (key, value) => {
         updatedDuringCodemode.add(key);
         return rawSet(key, value);
@@ -647,8 +656,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           ? await codemodeRunner(code, { signal, productionOnly: true, readTokensByPath })
           : await executeCustomCodemodeScript(code);
       } finally {
-        readTokensByPath.set = rawSet;
-        readTokensByPath.delete = rawDelete;
+        if (hasOwnSet) readTokensByPath.set = prevSet;
+        else delete (readTokensByPath as Partial<Map<string, string>>).set;
+        if (hasOwnDelete) readTokensByPath.delete = prevDelete;
+        else delete (readTokensByPath as Partial<Map<string, string>>).delete;
         lastKnownContentByPath?.clear();
         for (const key of Array.from(readTokensByPath.keys())) {
           if (!updatedDuringCodemode.has(key)) readTokensByPath.delete(key);
@@ -697,6 +708,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
 
     const needsMemory = call.name === 'memory_manage';
     const needsSkills = call.name === 'skill_view' || call.name === 'skill_manage';
+    const invalidateFileCaches = () => {
+      lastKnownContentByPath?.clear();
+      readTokensByPath.clear();
+    };
     const extOutcome = await dispatchExtendedProductionTool({
       call,
       decision,
@@ -705,12 +720,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       memoryStore: params.memoryStore ?? (needsMemory ? new DeclarativeMemoryStore() : (undefined as unknown as DeclarativeMemoryStorePort)),
       skillsRegistry: params.skillsRegistry ?? (needsSkills ? new SkillsRegistry() : (undefined as unknown as SkillsRegistryPort)),
       signal,
+      onInvalidateFileCaches: invalidateFileCaches,
     });
     if (extOutcome) {
-      if (extOutcome.invalidateFileCaches) {
-        lastKnownContentByPath?.clear();
-        readTokensByPath.clear();
-      }
+      if (extOutcome.invalidateFileCaches) invalidateFileCaches();
       return extOutcome;
     }
 

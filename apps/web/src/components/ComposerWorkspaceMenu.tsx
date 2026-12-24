@@ -26,8 +26,14 @@ import type { OsmatProductStore } from '../types/product';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import { computeWorkspacePopoverLayout, useComposerReflow } from './ComposerModelPopover';
 import { ComposerRemoteTargetPicker, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
+import { ComposerWorkspaceGitCard } from './ComposerWorkspaceGitCard';
 import {
-  IconBranch, IconCheck, IconChevronRight, IconClose, IconDovet, IconFileText,
+  confirmWorkspaceSelection,
+  filterSavedWorkspaces,
+  formatCompactPath,
+} from './composerWorkspaceSelection';
+import {
+  IconBranch, IconCheck, IconChevronRight, IconClose, IconDovet,
   IconFolder, IconFolderOff, IconFolderPlus, IconLayers, IconMonitor, IconRefresh,
   IconSearch, IconSpark,
 } from './Icons';
@@ -51,12 +57,6 @@ export interface ComposerWorkspaceMenuProps {
   onOpenGatewaySettings?: () => void;
   onDelegateToRunner?: (runner: RemoteRunnerInfo) => void;
   onClose: () => void;
-}
-
-function formatCompactPath(rawPath: string): string {
-  const parts = rawPath.split(/[/\\]+/).filter(Boolean);
-  if (parts.length <= 2) return rawPath;
-  return `…/${parts.slice(-2).join('/')}`;
 }
 
 export function ComposerWorkspaceMenu({
@@ -126,17 +126,10 @@ export function ComposerWorkspaceMenu({
     return registerOverlayBackHandler(() => setDirMode(dirMode === 'browse' ? 'workspaces' : dirMode === 'runners' ? runnerParent : 'menu'));
   }, [dirMode, initialMode, runnerParent]);
 
-  const filteredWorkspaces = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return store.workspaces;
-    return store.workspaces.filter(
-      (ws) =>
-        ws.label.toLowerCase().includes(q) ||
-        ws.path.toLowerCase().includes(q) ||
-        (ws.gitBranch ?? '').toLowerCase().includes(q) ||
-        (ws.gitRepoName ?? '').toLowerCase().includes(q),
-    );
-  }, [searchQuery, store.workspaces]);
+  const filteredWorkspaces = useMemo(
+    () => filterSavedWorkspaces(store.workspaces, searchQuery),
+    [searchQuery, store.workspaces],
+  );
 
   useEffect(() => {
     setHighlightIdx(0);
@@ -237,6 +230,26 @@ export function ComposerWorkspaceMenu({
   const isOfflineHub = store.connectionMode === 'browser-local';
   const canBrowseOrGit = store.connectionMode === 'server-hub';
 
+  const handleSelectLocalWorkspace = useCallback(async (targetPath: string, skipStoreSelect = false) => {
+    if (submission.current) return;
+    const request = new AbortController();
+    submission.current = request;
+    try {
+      await confirmWorkspaceSelection({
+        path: targetPath,
+        selectWorkspacePath: store.selectWorkspacePath,
+        onClearRemoteTarget: () => onSelectRemoteLaunchTarget?.(null),
+        onClose,
+        signal: request.signal,
+        skipStoreSelect,
+      });
+    } finally {
+      if (!request.signal.aborted && submission.current === request) {
+        submission.current = null;
+      }
+    }
+  }, [onClose, onSelectRemoteLaunchTarget, store.selectWorkspacePath]);
+
   const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (imeGuard.isComposingKeyEvent(e)) return;
     if (e.key === 'ArrowDown') {
@@ -252,9 +265,7 @@ export function ComposerWorkspaceMenu({
     } else if (e.key === 'Enter' && (keyboardNavActive || searchQuery.trim().length > 0) && filteredWorkspaces[safeHighlightIdx]) {
       e.preventDefault();
       imeGuard.reset();
-      onSelectRemoteLaunchTarget?.(null);
-      if (!isAndroidStandalone) void store.selectWorkspacePath(filteredWorkspaces[safeHighlightIdx]!.path);
-      onClose();
+      void handleSelectLocalWorkspace(filteredWorkspaces[safeHighlightIdx]!.path, isAndroidStandalone);
     }
   };
 
@@ -355,6 +366,7 @@ export function ComposerWorkspaceMenu({
         </>
       ) : dirMode === 'dovet' && dovetPlugin ? (
         <DovetComposerPicker
+          key={dovetPlugin.serviceRevision}
           store={store}
           dovetPlugin={dovetPlugin}
           onBack={() => setDirMode('menu')}
@@ -390,69 +402,22 @@ export function ComposerWorkspaceMenu({
           </div>
         </div>
       ) : dirMode === 'git' ? (
-        <div className="composer-ws-git-card">
-          <div className="composer-ws-head">
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-              <IconBranch size={14} />
-              <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {resolvedActiveWs?.gitRepoName || currentWsLabel || 'Git'}
-              </strong>
-            </span>
-            <button
-              type="button"
-              className="remote-card-mini-copy"
-              disabled={refreshingGit || !canBrowseOrGit}
-              onClick={() => void handleRefreshGit()}
-            >
-              <IconRefresh size={12} className={refreshingGit ? 'is-spinning' : undefined} />
-              <span>{refreshingGit ? (isEn ? 'Refreshing…' : '刷新中…') : (isEn ? 'Refresh' : '刷新')}</span>
-            </button>
-          </div>
-          <div className="composer-ws-git-meta">
-            <div className="composer-ws-git-row">
-              <span className="muted-text">{isEn ? 'Branch' : '当前分支'}</span>
-              <span className="mono" style={{ fontWeight: 600 }}>
-                {resolvedActiveWs?.gitBranch || store.hostCapabilities.gitBranch || 'HEAD'}
-              </span>
-            </div>
-            <div className="composer-ws-git-row">
-              <span className="muted-text">{isEn ? 'Working tree' : '工作区状态'}</span>
-              <span className="tabular">
-                {dirtyCount > 0
-                  ? (isEn ? dirtyCount + ' changed' : dirtyCount + ' 处未提交改动')
-                  : (isEn ? 'Clean' : '工作区干净')}
-              </span>
-            </div>
-            {(resolvedActiveWs?.gitAhead || resolvedActiveWs?.gitBehind) ? (
-              <div className="composer-ws-git-row">
-                <span className="muted-text">{isEn ? 'Sync' : '远端同步'}</span>
-                <span className="mono tabular">
-                  {resolvedActiveWs?.gitAhead ? `↑${resolvedActiveWs.gitAhead}` : ''}
-                  {resolvedActiveWs?.gitAhead && resolvedActiveWs?.gitBehind ? ' · ' : ''}
-                  {resolvedActiveWs?.gitBehind ? `↓${resolvedActiveWs.gitBehind}` : ''}
-                </span>
-              </div>
-            ) : null}
-            {resolvedActiveWs?.gitLastCommitSubject ? (
-              <div className="composer-ws-git-commit" title={resolvedActiveWs.gitLastCommitSubject}>
-                <span className="mono composer-ws-git-sha">{resolvedActiveWs.gitLastCommitHash}</span>
-                <span className="composer-ws-git-subj">{resolvedActiveWs.gitLastCommitSubject}</span>
-              </div>
-            ) : null}
-          </div>
-          <div className="composer-ws-footer">
-            {(['review', 'files'] as const).map(panel => (
-              <button key={panel} type="button" className="composer-ws-footer-btn"
-                onClick={() => {
-                  onClose();
-                  store.openContextSidebar(panel);
-                }}>
-                {panel === 'review' ? <IconLayers size={14} /> : <IconFileText size={14} />}
-                <span>{panel === 'review' ? t.tabReview : t.tabFiles}</span>
-              </button>
-            ))}
-          </div>
-        </div>
+        <ComposerWorkspaceGitCard
+          workspace={resolvedActiveWs}
+          fallbackLabel={currentWsLabel}
+          fallbackBranch={store.hostCapabilities.gitBranch || 'HEAD'}
+          dirtyCount={dirtyCount}
+          isEn={isEn}
+          canRefresh={canBrowseOrGit}
+          refreshing={refreshingGit}
+          tabReviewLabel={t.tabReview}
+          tabFilesLabel={t.tabFiles}
+          onRefresh={() => void handleRefreshGit()}
+          onOpenSidebar={(panel) => {
+            onClose();
+            store.openContextSidebar(panel);
+          }}
+        />
       ) : dirMode === 'workspaces' ? (
         <div className="composer-ws-picker">
           {allowRemoteCreate && onSelectRemoteLaunchTarget && !isPlatformGateway ? (
@@ -640,9 +605,7 @@ export function ComposerWorkspaceMenu({
                           setKeyboardNavActive(false);
                         }}
                         onClick={() => {
-                          onSelectRemoteLaunchTarget?.(null);
-                          void store.selectWorkspacePath(ws.path);
-                          onClose();
+                          void handleSelectLocalWorkspace(ws.path);
                         }}
                       >
                         <IconFolder size={15} className="composer-ws-item-icon" />
@@ -682,9 +645,7 @@ export function ComposerWorkspaceMenu({
                   type="button"
                   className={`composer-ws-footer-btn${!remoteLaunchTarget && !currentWsPath ? ' active' : ''}`}
                   onClick={() => {
-                    onSelectRemoteLaunchTarget?.(null);
-                    void store.selectWorkspacePath('');
-                    onClose();
+                    void handleSelectLocalWorkspace('');
                   }}
                 >
                   <IconFolderOff size={15} />

@@ -22,7 +22,7 @@ import {
 } from './agent-loop-helpers.js';
 import { buildHarnessToolSchemas, dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';
-import { buildPiSystemDelta, projectSessionBranch, sessionBranch } from './pi-sovereign.js';
+import { buildPiSystemDelta, sessionBranch } from './pi-sovereign.js';
 import { buildToolSearchSchema } from './production-tool-schemas.js';
 import { rankDeferredTools } from './tool-search.js';
 
@@ -271,7 +271,7 @@ export function skipRemainingBatchToolCalls(params: {
 }
 
 export interface PostTurnGuardState {
-  receiptNudgeSent: boolean;
+  lastReceiptNudgeKey: string | null;
   activeRunTodosUpdated: boolean;
   todoContinuationNudgesUsed: number;
   lastIncompleteTodoCount: number;
@@ -296,15 +296,17 @@ export function evaluatePostTurnCompletionGuards(params: {
 
   if (decision.enabledGuards.includes('claim-receipt-verifier')) {
     const leafId = resolveEffectiveLeafId(entries, activeLeafId);
-    const branchEntries = leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
+    const branchEntries = leafId === null ? [] : sessionBranch(entries, leafId);
     const receipt = verifyClaimReceipt(turnText, branchEntries);
     assistantEntry.receiptCheck = receipt;
-    if (!state.receiptNudgeSent && receipt.claimDetected && !receipt.passed && turn < maxTurns) {
-      state.receiptNudgeSent = true;
+    const receiptNudgeKey = receipt.lastEditEntryId ?? 'no-edit';
+    if (state.lastReceiptNudgeKey !== receiptNudgeKey && receipt.claimDetected && !receipt.passed && turn < maxTurns) {
+      state.lastReceiptNudgeKey = receiptNudgeKey;
       recordGuard('claim-receipt-verifier');
-      const nudge = workspaceFilesModified.length > 0
-        ? `[GUARD:claim-receipt-verifier] Files were modified (${workspaceFilesModified.join(', ')}), but no verification command or readback ran after the last edit. Run a quick verification check before concluding.`
-        : `[GUARD:claim-receipt-verifier] ${receipt.message} Run an actual verification command before claiming tests or checks passed.`;
+      const modifiedFilesNote = workspaceFilesModified.length > 0
+        ? ` Modified files: ${workspaceFilesModified.join(', ')}.`
+        : '';
+      const nudge = `[GUARD:claim-receipt-verifier] ${receipt.message}${modifiedFilesNote} Run a passing verification command before concluding.`;
       appendEntry({ kind: 'user', title: 'Claim-Receipt Verification Gate', content: nudge, toolStatus: 'blocked', receiptCheck: receipt });
       messages.push({ role: 'user', content: nudge });
       return true;
@@ -532,7 +534,7 @@ export function resolveRepeatCallBlockThreshold(call: {
 }
 
 export function evaluateRepeatCallStep(params: {
-  call: { name: string; input: Record<string, unknown> };
+  call: { name: string; input: Record<string, unknown>; inputJson?: string; parseError?: string };
   lastCallName: string;
   lastCallInput: unknown;
   lastCallSig: string | null;
@@ -549,7 +551,13 @@ export function evaluateRepeatCallStep(params: {
   let lastCallSig = params.lastCallSig;
   let currentSig: string | null = null;
   let isSameAsLast = false;
-  if (call.name === lastCallName) {
+  if (call.parseError) {
+    currentSig = `${call.name}:parseError:${JSON.stringify(call.inputJson ?? '')}:${JSON.stringify(call.parseError)}`;
+    if (call.name === lastCallName) {
+      if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
+      isSameAsLast = currentSig === lastCallSig;
+    }
+  } else if (call.name === lastCallName) {
     if (lastCallSig === null) lastCallSig = `${lastCallName}:${stableJson(lastCallInput)}`;
     currentSig = `${call.name}:${stableJson(call.input)}`;
     isSameAsLast = currentSig === lastCallSig;

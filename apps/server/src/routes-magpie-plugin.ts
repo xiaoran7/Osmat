@@ -17,6 +17,7 @@ import { HttpPayloadError, hasSameUrlOrigin, readJsonBody, sendJson } from './ro
 export interface MagpiePluginRouteContext {
   magpiePluginStore: MagpiePluginStore;
   fetchImpl?: typeof fetch;
+  onConfigChanged?: () => void;
 }
 
 function sendMagpieError(res: ServerResponse, err: unknown): void {
@@ -124,22 +125,27 @@ export async function handleMagpiePluginRoute(
   }
 
   if ((method === 'PATCH' || method === 'PUT' || method === 'POST') && pathname === '/v1/plugins/magpie/config') {
-    const body = await readJsonBody(req);
-    const patch: MagpiePluginConfigPatch = {
-      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
-      ...(typeof body.reusePrimaryEndpoint === 'boolean' ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint } : {}),
-      ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
-      ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
-      ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
-      ...(typeof body.cfClientId === 'string' ? { cfClientId: body.cfClientId } : {}),
-      ...(typeof body.cfClientSecret === 'string' ? { cfClientSecret: body.cfClientSecret } : {}),
-      ...(body.clearCfSecret === true ? { clearCfSecret: true } : {}),
-      ...(typeof body.pinnedAccount === 'string' ? { pinnedAccount: body.pinnedAccount } : {}),
-      ...(Array.isArray(body.enabledMcpServers) ? { enabledMcpServers: body.enabledMcpServers as string[] } : {}),
-    };
-    const updated = ctx.magpiePluginStore.updateConfig(patch);
-    invalidateMagpieDashboardCache(ctx.magpiePluginStore);
-    sendJson(res, 200, { ok: true, config: updated });
+    try {
+      const body = await readJsonBody(req);
+      const patch: MagpiePluginConfigPatch = {
+        ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+        ...(typeof body.reusePrimaryEndpoint === 'boolean' ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint } : {}),
+        ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
+        ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+        ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+        ...(typeof body.cfClientId === 'string' ? { cfClientId: body.cfClientId } : {}),
+        ...(typeof body.cfClientSecret === 'string' ? { cfClientSecret: body.cfClientSecret } : {}),
+        ...(body.clearCfSecret === true ? { clearCfSecret: true } : {}),
+        ...(typeof body.pinnedAccount === 'string' ? { pinnedAccount: body.pinnedAccount } : {}),
+        ...(Array.isArray(body.enabledMcpServers) ? { enabledMcpServers: body.enabledMcpServers as string[] } : {}),
+      };
+      const updated = ctx.magpiePluginStore.updateConfig(patch);
+      invalidateMagpieDashboardCache(ctx.magpiePluginStore);
+      ctx.onConfigChanged?.();
+      sendJson(res, 200, { ok: true, config: updated });
+    } catch (err) {
+      sendMagpieError(res, err);
+    }
     return true;
   }
 
