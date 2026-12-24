@@ -56,6 +56,7 @@ object OsmatWorkOverlayManager {
     private val json = Json { ignoreUnknownKeys = true }
     private val mainHandler: Handler? by lazy { runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull() }
     private val stealthHideDepth = AtomicInteger(0)
+    @Volatile private var fileChooserHidden = false
     private var appContext: Context? = null
     private var activity = WeakReference<MainActivity>(null)
     @Volatile private var sessionWindow: FloatingSessionWindow? = null
@@ -63,6 +64,7 @@ object OsmatWorkOverlayManager {
     private var colors: OverlayColors? = null
     @Volatile internal var showingSession = false
         private set
+    private var lastDockEdge = OsmatWorkOverlayView.Dock.RIGHT
     private var showTools = true
     private val localRuns = linkedMapOf<String, OverlaySnapshot>()
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -185,23 +187,77 @@ object OsmatWorkOverlayManager {
         activity.clear()
     }
 
+    internal fun shouldOpenSessionWindow(
+        hasExistingWindow: Boolean,
+        floatingSessionKey: String,
+        enabled: Boolean,
+        overlayPermissionGranted: Boolean,
+        keyguardLocked: Boolean,
+        fileChooserHidden: Boolean = false,
+    ): Boolean = !fileChooserHidden &&
+        !hasExistingWindow &&
+        floatingSessionKey.isNotBlank() &&
+        enabled &&
+        overlayPermissionGranted &&
+        !keyguardLocked
+
+    internal fun resolveInitialDockEdge(dock: OsmatWorkOverlayView.Dock = lastDockEdge): OsmatWorkOverlayView.Dock =
+        if (dock == OsmatWorkOverlayView.Dock.LEFT) {
+            OsmatWorkOverlayView.Dock.LEFT
+        } else {
+            OsmatWorkOverlayView.Dock.RIGHT
+        }
+
     private fun openSessionWindow() {
         val owner = activity.get() ?: return
-        if (sessionWindow != null || owner.floatingSessionKey.isBlank() || !isEnabled(owner) ||
-            !isOverlayPermissionGranted(owner) || owner.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
+        val keyguardLocked = owner.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        if (!shouldOpenSessionWindow(
+                hasExistingWindow = sessionWindow != null,
+                floatingSessionKey = owner.floatingSessionKey,
+                enabled = isEnabled(owner),
+                overlayPermissionGranted = isOverlayPermissionGranted(owner),
+                keyguardLocked = keyguardLocked,
+                fileChooserHidden = fileChooserHidden,
+            )
+        ) return
         val browser = owner.floatingBrowser() ?: return
-        val window = FloatingSessionWindow(owner, browser, colors ?: OverlayColors.system(owner),
-            onExpanded = { showingSession = it }, onClose = ::closeSessionWindow)
+        val initialDock = resolveInitialDockEdge()
+        val window = FloatingSessionWindow(
+            owner = owner,
+            browser = browser,
+            palette = colors ?: OverlayColors.system(owner),
+            initialDock = initialDock,
+            onExpanded = { showingSession = it },
+            onDockChanged = { edge ->
+                if (edge == OsmatWorkOverlayView.Dock.LEFT || edge == OsmatWorkOverlayView.Dock.RIGHT) {
+                    lastDockEdge = edge
+                }
+            },
+            onClose = ::closeSessionWindow,
+        )
         sessionWindow = window
-        showingSession = true
+        showingSession = false
         try {
-            window.show(stealthHideDepth.get() > 0)
+            window.show(isOverlayHiddenNow())
             updateHandle()
         } catch (error: RuntimeException) {
             android.util.Log.w("OsmatOverlay", "Unable to show conversation", error)
             closeSessionWindow()
         }
     }
+
+    internal fun setFileChooserHidden(hidden: Boolean) {
+        fileChooserHidden = hidden
+        val shouldHide = isOverlayHiddenNow()
+        val restoreFocus = !hidden && !shouldHide
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sessionWindow?.hideForCapture(shouldHide, restoreFocus = restoreFocus)
+        } else {
+            mainHandler?.post { sessionWindow?.hideForCapture(isOverlayHiddenNow(), restoreFocus = restoreFocus) }
+        }
+    }
+
+    internal fun isOverlayHiddenNow(): Boolean = stealthHideDepth.get() > 0 || fileChooserHidden
 
     internal fun closeSessionWindow() {
         val window = sessionWindow ?: return
@@ -483,6 +539,6 @@ object OsmatWorkOverlayManager {
     }
 
     private fun setCaptureVisibility(hidden: Boolean) {
-        sessionWindow?.hideForCapture(hidden)
+        sessionWindow?.hideForCapture(hidden || fileChooserHidden)
     }
 }

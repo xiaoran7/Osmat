@@ -160,6 +160,7 @@ export class AgentHubGatewayClient {
   private readonly hasCustomFetch: boolean;
   private readonly inFlightGets = new Map<string, Promise<AgentHubProxyResponse>>();
   private readonly retryAt = new Map<string, number>();
+  private readonly probing = new Set<string>();
 
   constructor(
     private readonly productStore: ProductStore,
@@ -227,7 +228,13 @@ export class AgentHubGatewayClient {
   private async sendRemote(base: string, path: string, request: UpstreamRequest): Promise<Response> {
     const routes = new Set(this.boundRoutes?.(base).map(tailnetOrigin));
     for (const route of routes) {
-      if (!route || route === base || (this.retryAt.get(route) ?? 0) > Date.now()) continue;
+      if (!route || route === base) continue;
+      const retryUntil = this.retryAt.get(route);
+      if (retryUntil !== undefined) {
+        if (retryUntil > Date.now()) continue;
+        if (request.method !== 'GET' || this.probing.has(route)) continue;
+        this.probing.add(route);
+      }
       const headers = { ...request.headers };
       delete headers['CF-Access-Client-Id'];
       delete headers['CF-Access-Client-Secret'];
@@ -275,6 +282,7 @@ export class AgentHubGatewayClient {
         if (request.method !== 'GET') throw err;
       } finally {
         clearTimeout(timer);
+        if (retryUntil !== undefined) this.probing.delete(route);
       }
     }
     return this.sendUpstream({ ...request, url: base + path });
