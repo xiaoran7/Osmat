@@ -85,10 +85,11 @@ export async function readImageFilesAsAttachments(
       rejected.push({ name: file.name || 'image', reason: file.size ? 'too_large' : 'empty' });
       continue;
     }
+    const name = file.name || `image.${mediaType.split('/')[1]}`;
     const bytes = remote ? 4 * Math.ceil(file.size / 3) : file.size;
-    if (!budgetTracker && total + bytes > maxBytes) {
-      rejected.push({ name: file.name || 'image', reason: 'limit_exceeded' });
-      continue;
+    if (budgetTracker ? !budgetTracker.canFitBase64Bytes(name, mediaType, file.size) : total + bytes > maxBytes) {
+      rejected.push({ name, reason: 'limit_exceeded' });
+      break;
     }
     try {
       const buf = typeof file.arrayBuffer === 'function' ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
@@ -96,11 +97,10 @@ export async function readImageFilesAsAttachments(
         rejected.push({ name: file.name || 'image', reason: 'empty' });
         continue;
       }
-      const name = file.name || `image.${mediaType.split('/')[1]}`;
       const dataBase64 = bytesToBase64(buf);
       if (budgetTracker && !budgetTracker.tryAppend({ name, media_type: mediaType, encoding: 'base64', data: dataBase64 })) {
         rejected.push({ name, reason: 'limit_exceeded' });
-        continue;
+        break;
       }
       images.push({
         id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -251,9 +251,7 @@ export function attachFilesToComposerQuotes(
         store.pushToast(reason
           ? (isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`)
           : (isEn ? `Cannot read ${rejected.name}. No images added.` : `无法读取 ${rejected.name}，本次图片未添加`));
-        return;
-      }
-      if (res.images.length > 0) {
+      } else if (res.images.length > 0) {
         options?.onCommitImages?.(res.images);
         store.addImageAttachments(res.images);
         attachedImgCount = res.images.length;
