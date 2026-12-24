@@ -13,4 +13,4 @@ export * from './dovet.js';
 export * from './device-telemetry.js';
 export * from './collaboration.js';
 export * from './session-tree.js';
-
+export * from './skill-install.js';

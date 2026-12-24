@@ -38,12 +38,12 @@ export interface GitExecResult {
   stderr: string;
 }
 
-export function execGit(cwd: string, args: string[], timeoutMs = 20_000): Promise<GitExecResult> {
+export function execGit(cwd: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<GitExecResult> {
   return new Promise((done) => {
     execFile(
       'git',
       args,
-      { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
+      { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, ...(env ? { env: { ...process.env, ...env } } : {}) },
       (err, stdout, stderr) => {
         const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
         const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
