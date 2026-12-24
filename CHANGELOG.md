@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复快速切换工作站时旧绑定更新与快照提交覆盖远端会话实时态的问题：`applyBindingUpdatesToSessions` 接入 `resolveEffectiveBindingStateAtMs` 单调时间戳围栏，对同 `hostGeneration` 且同 `providerSessionId` 的过期绑定更新直接跳过并保持 `bindingStateAtMs` 单调递增（允许新 `hostGeneration` 或新 `providerSessionId` 正常更新）；`useAgentHubStore.refreshSnapshot` 改为函数式 `setSessions((prev) => ...)` 提交快照对账并同步 `sessionsRef.current` 与缓存写入，避免覆盖排队中的乐观/SSE 状态更新；`applyAcceptedTurnStartToSessions` 在无 `turnId` 接管控制权或设置 `turnId` 时同步推进单调 `bindingStateAtMs`。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
