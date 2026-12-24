@@ -144,6 +144,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
       setWinDisclosureOpened(true);
     }
   }, [isWindowsDesktop]);
+  const [apkDisclosureOpen, setApkDisclosureOpen] = useState<boolean>(false);
   const [apkDisclosureOpened, setApkDisclosureOpened] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [mediaReceipt, setMediaReceipt] = useState<string>('');
@@ -397,7 +398,12 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
 
           <details
             className="workspace-disclosure"
-            onToggle={(e) => { if (e.currentTarget.open) setApkDisclosureOpened(true); }}
+            open={apkDisclosureOpen}
+            onToggle={(e) => {
+              const nextOpen = e.currentTarget.open;
+              setApkDisclosureOpen(nextOpen);
+              if (nextOpen) setApkDisclosureOpened(true);
+            }}
           >
             <summary className="workspace-summary">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -407,7 +413,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
               <span className="pill">按需展开</span>
             </summary>
             <div className="workspace-body" style={{ padding: 14 }}>
-              {apkDisclosureOpened ? <AndroidApkAuditCard /> : null}
+              {apkDisclosureOpened ? <AndroidApkAuditCard open={apkDisclosureOpen} /> : null}
             </div>
           </details>
         </>
