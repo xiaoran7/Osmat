@@ -98,6 +98,37 @@ export function resolveDeviceFilter(params: {
   return selectedRunnerId;
 }
 
+export function conversationSelectionKey(item: Conversation): string {
+  return item.kind !== 'local' && item.providerSessionId
+    ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/')
+    : item.key;
+}
+
+export function partitionConversationsByTab(
+  items: readonly Conversation[],
+  isRemoteArchived: (item: AgentHubSidebarItem) => boolean,
+): { active: Conversation[]; pinned: Conversation[]; archived: Conversation[] } {
+  const active: Conversation[] = [];
+  const pinned: Conversation[] = [];
+  const archived: Conversation[] = [];
+  for (const item of items) {
+    if (item.kind === 'local' ? item.session.archived : isRemoteArchived(item)) {
+      archived.push(item);
+    } else {
+      active.push(item);
+      if (item.kind === 'local' && item.session.pinned) pinned.push(item);
+    }
+  }
+  return { active, pinned, archived };
+}
+
+export function pickVisibleBatchItems(
+  visibleItems: readonly Conversation[],
+  selectedKeys: ReadonlySet<string>,
+): Conversation[] {
+  return visibleItems.filter((item) => selectedKeys.has(conversationSelectionKey(item)));
+}
+
 export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {
   const pool = device === 'all' ? items : items.filter(item => item.runnerId === device);
   const counts = new Map<string, number>();
