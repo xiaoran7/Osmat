@@ -151,7 +151,7 @@ export function useOsmatChatViewportStage({
   }, [contentVersion, getScrollHost, historyStart, notifyStreamingFrame, ready, remember, sessionScopeKey, submission]);
 
   // Capture the visible row before mounting earlier turns, including short conversations at the live edge.
-  const keepHistoryPosition = (start: number) => {
+  const keepHistoryPosition = (start?: number) => {
     const host = getScrollHost();
     if (!host) return;
     lastTop.current = host.scrollTop;

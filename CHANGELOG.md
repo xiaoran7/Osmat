@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Dovet 历史分页、撤回同步、未读计数与阅读锚点修复
+
+- 抽离纯分页/合并/撤回过滤模型至 `apps/web/src/state/dovetRoomPageModel.ts`，保持 `useDovetPluginStore.ts` 与 `DovetStage.tsx` 远低于 800 行门禁。
+- 修复 `loadOlderMessages` 在最旧消息在途被撤回时丢弃整页历史及 `hasMore` 更新的问题，并补齐按频道粒度的 `loadingOlder` 并发防重与按钮禁用态；修复 `refreshRoomPage` 在边界消息消失或新增超过 40 条时误清空更早历史页的问题，仅裁剪确认缺失于刷新窗口内的条目。
+- 为 `refreshRoom` 增加按频道单调刷新序号守卫与按频道隔离的已撤回 ID 集合（随 `serviceRevision` 与频道移除清理），阻止乱序刷新或迟到分页响应复活已撤回消息。
+- 修复 `unreadByRoom` 对自身发送与重复 SSE 帧误增未读的问题，并在 SSE 撤回未读消息时准确递减未读数；新增按频道 `historyLoaded` 标记，避免后台 SSE `receive` 跳过首次进入频道的 `readMessageAnchor` 历史回填。
+- 在 `DovetStage` 接入 `useOsmatChatViewportStage` 的 `keepHistoryPosition`（同步将 `start` 参数改为可选），加载更早记录前锁定当前阅读锚点，消除短列表前插历史跳底问题。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
