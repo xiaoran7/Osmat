@@ -7,25 +7,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { applyOsmatTheme, type OsmatThemeMode } from '../components/Primitives';
 import type { OsmatLocale } from '../i18n/messages';
-import {
-  dispatchOsmatNotification,
-  ensureNotificationPermission,
-  hasAndroidNotificationBridge,
-  openAutoStartSettingsAction,
-  openBackgroundPowerSettingsAction,
-  openSystemNotificationSettings,
-  readBatteryOptimizationIgnored,
-  readNotificationPermissionState,
-  requestIgnoreBatteryOptimizationsAction,
-  requestNotificationPermissionAction,
-  setCachedHapticsEnabled,
-  syncNativeAlertsEnabled,
-  type NotificationPermissionRequestResult,
-  type NotificationPermissionState,
-} from './notificationsBridge';
-
+import { setCachedHapticsEnabled } from './notificationsBridge';
 import { triggerTactileFeedback as triggerOsmatHaptic } from '../utils/interactionPhysics';
 import { LEGACY_GATEWAY_LOCALE_KEY, UI_PREFS_STORAGE_KEY, isPlainObject, readStoredLocale, syncDocumentLanguage } from '../utils/useDocumentMetadata';
+import { publicAssetUrl } from '../lib/platformGateway';
 
 export {
   dispatchOsmatNotification,
@@ -39,12 +24,10 @@ export {
   requestIgnoreBatteryOptimizationsAction,
   requestNotificationPermissionAction,
   syncNativeAlertsEnabled,
-  triggerOsmatHaptic,
   type NotificationPermissionRequestResult,
   type NotificationPermissionState,
-};
-
-import { publicAssetUrl } from '../lib/platformGateway';
+} from './notificationsBridge';
+export { triggerOsmatHaptic };
 
 export type SurfaceMaterialStyle = 'solid' | 'acrylic' | 'liquid';
 export type AccentPresetId = 'osmanthus' | 'forest' | 'teal' | 'blue' | 'violet' | 'amber' | 'rose';
@@ -725,6 +708,9 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
 
   useEffect(() => {
     applyOsmatTheme(themeMode);
+  }, [themeMode]);
+
+  useEffect(() => {
     applyUiPrefsToDom(prefs);
   }, [prefs, themeMode]);
 

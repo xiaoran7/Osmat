@@ -253,168 +253,175 @@ export class OsmatAcpServer {
     const method = parsed.method;
     const params = asObject(parsed.params);
 
-    if (method === 'initialized' || method === 'notifications/initialized') return out;
+    try {
+      if (method === 'initialized' || method === 'notifications/initialized') return out;
 
-    if (method === 'initialize') {
-      emit(
-        formatRpcResult(reqId, {
-          protocolVersion: '1.0',
-          serverInfo: { name: 'osmat', title: 'Osmat Adaptive Harness', version: SERVER_VERSION },
-          capabilities: { loadSession: true },
-        }),
-      );
-      return out;
-    }
+      if (method === 'initialize') {
+        emit(
+          formatRpcResult(reqId, {
+            protocolVersion: '1.0',
+            serverInfo: { name: 'osmat', title: 'Osmat Adaptive Harness', version: SERVER_VERSION },
+            capabilities: { loadSession: true },
+          }),
+        );
+        return out;
+      }
 
-    if (method === 'agenthub/probe') {
-      emit(formatRpcResult(reqId, { available: true, binary_path: process.execPath, version: SERVER_VERSION, error: null }));
-      return out;
-    }
+      if (method === 'agenthub/probe') {
+        emit(formatRpcResult(reqId, { available: true, binary_path: process.execPath, version: SERVER_VERSION, error: null }));
+        return out;
+      }
 
-    if (method === 'agenthub/models') {
-      const models = getBuiltinModelCatalog(this.diyProfile.tierOverrides).map((m) => ({
-        id: m.id,
-        name: m.id,
-        display_name: m.displayName,
-        context_window: m.contextWindow,
-      }));
-      emit(formatRpcResult(reqId, { models }));
-      return out;
-    }
-
-    if (method === 'agenthub/discover') {
-      const sessions = [...this.sessions.values()]
-        .filter((s) => s.sessionId.startsWith('osmat_'))
-        .map((s) => ({
-          sessionId: s.sessionId,
-          session_id: s.sessionId,
-          title: s.title,
-          cwd: s.cwd,
-          modelId: s.modelId,
-          cancelled: s.cancelled,
-          createdAt: s.createdAt,
-          updatedAt: s.updatedAt,
-          historyCount: s.history.length,
+      if (method === 'agenthub/models') {
+        const models = getBuiltinModelCatalog(this.diyProfile.tierOverrides).map((m) => ({
+          id: m.id,
+          name: m.id,
+          display_name: m.displayName,
+          context_window: m.contextWindow,
         }));
-      emit(formatRpcResult(reqId, { sessions }));
-      return out;
-    }
-
-    if (method === 'agenthub/history') {
-      const sid = readStringParam(params, 'sessionId', 'session_id');
-      const session = resolveAcpSession(this.sessions, sid)?.session;
-      if (!session) {
-        emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+        emit(formatRpcResult(reqId, { models }));
         return out;
       }
-      const items = redactAcpHistoryItems(session.history);
-      emit(formatRpcResult(reqId, { sessionId: session.sessionId, items, history: items }));
-      return out;
-    }
 
-    if (method === 'session/new') {
-      const explicitCwd = readStringParam(params, 'cwd');
-      if (explicitCwd && (!existsSync(explicitCwd) || !statSync(explicitCwd).isDirectory())) {
-        emit(formatRpcError(reqId, -32602, `Invalid params: cwd directory does not exist (${explicitCwd}).`));
+      if (method === 'agenthub/discover') {
+        const sessions = [...this.sessions.values()]
+          .filter((s) => s.sessionId.startsWith('osmat_'))
+          .map((s) => ({
+            sessionId: s.sessionId,
+            session_id: s.sessionId,
+            title: s.title,
+            cwd: s.cwd,
+            modelId: s.modelId,
+            cancelled: s.cancelled,
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            historyCount: s.history.length,
+          }));
+        emit(formatRpcResult(reqId, { sessions }));
         return out;
       }
-      const catalog = getBuiltinModelCatalog(this.diyProfile.tierOverrides);
-      const defaultModel = catalog[0]?.id ?? 'anthropic/claude-opus-4-6';
-      const requestedModel = readStringParam(params, 'modelId', 'model') || readAcpMetaString(params, 'model') || defaultModel;
-      const now = new Date().toISOString();
-      const sessionId = `osmat_${randomUUID()}`;
-      const sessionCwd = explicitCwd ? resolve(explicitCwd) : process.cwd();
-      const scopedContext = bootstrapScopedAgentContext({
-        osmatHomeDir: this.dataDir ?? resolveDefaultOsmatHomeDir(),
-        workspaceDir: sessionCwd,
-      });
-      const session: AcpSessionState = {
-        sessionId,
-        cwd: sessionCwd,
-        title: readStringParam(params, 'title') || 'Osmat ACP Session',
-        modelId: requestedModel,
-        harnessMode: typeof params.harnessMode === 'string' ? (params.harnessMode as HarnessMode) : 'auto',
-        cancelled: false,
-        createdAt: now,
-        updatedAt: now,
-        history: [],
-        entries: [],
-        memoryStore: scopedContext.memoryStore,
-        skillsRegistry: scopedContext.skillsRegistry,
-        context: scopedContext,
-      };
-      if (this.sessions.size >= MAX_ACP_SESSIONS) {
-        let evictId: string | undefined;
-        for (const existingKey of this.sessions.keys()) {
-          if (!this.activeAborts.has(existingKey)) {
-            evictId = existingKey;
-            break;
+
+      if (method === 'agenthub/history') {
+        const sid = readStringParam(params, 'sessionId', 'session_id');
+        const session = resolveAcpSession(this.sessions, sid)?.session;
+        if (!session) {
+          emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+          return out;
+        }
+        const items = redactAcpHistoryItems(session.history);
+        emit(formatRpcResult(reqId, { sessionId: session.sessionId, items, history: items }));
+        return out;
+      }
+
+      if (method === 'session/new') {
+        const explicitCwd = readStringParam(params, 'cwd');
+        if (explicitCwd && (!existsSync(explicitCwd) || !statSync(explicitCwd).isDirectory())) {
+          emit(formatRpcError(reqId, -32602, `Invalid params: cwd directory does not exist (${explicitCwd}).`));
+          return out;
+        }
+        const catalog = getBuiltinModelCatalog(this.diyProfile.tierOverrides);
+        const defaultModel = catalog[0]?.id ?? 'anthropic/claude-opus-4-6';
+        const requestedModel = readStringParam(params, 'modelId', 'model') || readAcpMetaString(params, 'model') || defaultModel;
+        const now = new Date().toISOString();
+        const sessionId = `osmat_${randomUUID()}`;
+        const sessionCwd = explicitCwd ? resolve(explicitCwd) : process.cwd();
+        const scopedContext = bootstrapScopedAgentContext({
+          osmatHomeDir: this.dataDir ?? resolveDefaultOsmatHomeDir(),
+          workspaceDir: sessionCwd,
+        });
+        const session: AcpSessionState = {
+          sessionId,
+          cwd: sessionCwd,
+          title: readStringParam(params, 'title') || 'Osmat ACP Session',
+          modelId: requestedModel,
+          harnessMode: typeof params.harnessMode === 'string' ? (params.harnessMode as HarnessMode) : 'auto',
+          cancelled: false,
+          createdAt: now,
+          updatedAt: now,
+          history: [],
+          entries: [],
+          memoryStore: scopedContext.memoryStore,
+          skillsRegistry: scopedContext.skillsRegistry,
+          context: scopedContext,
+        };
+        if (this.sessions.size >= MAX_ACP_SESSIONS) {
+          let evictId: string | undefined;
+          for (const existingKey of this.sessions.keys()) {
+            if (!this.activeAborts.has(existingKey)) {
+              evictId = existingKey;
+              break;
+            }
+          }
+          if (evictId === undefined) evictId = this.sessions.keys().next().value;
+          if (evictId !== undefined) {
+            this.activeAborts.get(evictId)?.abort();
+            this.activeAborts.delete(evictId);
+            this.cancelGenerations.delete(evictId);
+            this.sessionCwds.delete(evictId);
+            this.sessions.delete(evictId);
+            this.promptCache.invalidate(evictId);
           }
         }
-        if (evictId === undefined) evictId = this.sessions.keys().next().value;
-        if (evictId !== undefined) {
-          this.activeAborts.get(evictId)?.abort();
-          this.activeAborts.delete(evictId);
-          this.cancelGenerations.delete(evictId);
-          this.sessionCwds.delete(evictId);
-          this.sessions.delete(evictId);
-          this.promptCache.invalidate(evictId);
+        this.sessions.set(sessionId, session);
+        emit(formatRpcResult(reqId, { sessionId, cwd: session.cwd, modelId: session.modelId, createdAt: now }));
+        return out;
+      }
+
+      if (method === 'session/load') {
+        const sid = readStringParam(params, 'sessionId', 'session_id');
+        const session = resolveAcpSession(this.sessions, sid)?.session;
+        if (!session) {
+          emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+          return out;
         }
-      }
-      this.sessions.set(sessionId, session);
-      emit(formatRpcResult(reqId, { sessionId, cwd: session.cwd, modelId: session.modelId, createdAt: now }));
-      return out;
-    }
-
-    if (method === 'session/load') {
-      const sid = readStringParam(params, 'sessionId', 'session_id');
-      const session = resolveAcpSession(this.sessions, sid)?.session;
-      if (!session) {
-        emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+        emit(
+          formatRpcResult(reqId, {
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            title: session.title,
+            modelId: session.modelId,
+            cancelled: session.cancelled,
+            items: redactAcpHistoryItems(session.history),
+          }),
+        );
         return out;
       }
-      emit(
-        formatRpcResult(reqId, {
-          sessionId: session.sessionId,
-          cwd: session.cwd,
-          title: session.title,
-          modelId: session.modelId,
-          cancelled: session.cancelled,
-          items: redactAcpHistoryItems(session.history),
-        }),
-      );
-      return out;
-    }
 
-    if (method === 'session/cancel') {
-      const sid = readStringParam(params, 'sessionId', 'session_id');
-      const resolved = resolveAcpSession(this.sessions, sid);
-      if (!resolved) {
-        if (hasId) emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+      if (method === 'session/cancel') {
+        const sid = readStringParam(params, 'sessionId', 'session_id');
+        const resolved = resolveAcpSession(this.sessions, sid);
+        if (!resolved) {
+          if (hasId) emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
+          return out;
+        }
+        const { session } = resolved;
+        this.cancelGenerations.set(session.sessionId, (this.cancelGenerations.get(session.sessionId) ?? 0) + 1);
+        session.cancelled = true;
+        this.activeAborts.get(session.sessionId)?.abort();
+        session.updatedAt = new Date().toISOString();
+        if (hasId) {
+          emit(formatRpcResult(reqId, { sessionId: session.sessionId, cancelled: true, stopReason: 'cancelled' }));
+        }
         return out;
       }
-      const { session } = resolved;
-      this.cancelGenerations.set(session.sessionId, (this.cancelGenerations.get(session.sessionId) ?? 0) + 1);
-      session.cancelled = true;
-      this.activeAborts.get(session.sessionId)?.abort();
-      session.updatedAt = new Date().toISOString();
+
+      if (method === 'session/prompt') {
+        const sid = readStringParam(params, 'sessionId', 'session_id');
+        const lockKey = normalizeAcpSessionId(sid) || '__global__';
+        const cancelGen = this.cancelGenerations.get(lockKey) ?? 0;
+        return await this.withSessionLock(lockKey, () =>
+          this.handlePromptRequest(reqId, params, emit, out, cancelGen),
+        );
+    }
+
+      if (hasId) emit(formatRpcError(reqId, -32601, `Method not found: ${method}`));
+      return out;
+    } catch (err) {
       if (hasId) {
-        emit(formatRpcResult(reqId, { sessionId: session.sessionId, cancelled: true, stopReason: 'cancelled' }));
+        emit(formatRpcError(reqId, -32603, err instanceof Error ? err.message : String(err)));
       }
       return out;
     }
-
-    if (method === 'session/prompt') {
-      const sid = readStringParam(params, 'sessionId', 'session_id');
-      const lockKey = normalizeAcpSessionId(sid) || '__global__';
-      const cancelGen = this.cancelGenerations.get(lockKey) ?? 0;
-      return await this.withSessionLock(lockKey, () =>
-        this.handlePromptRequest(reqId, params, emit, out, cancelGen),
-      );
-    }
-
-    if (hasId) emit(formatRpcError(reqId, -32601, `Method not found: ${method}`));
-    return out;
   }
 
   private async handlePromptRequest(
@@ -756,6 +763,17 @@ export class OsmatAcpServer {
           ...(loopRes.pausedForApproval ? { pausedForApproval: loopRes.pausedForApproval } : {}),
         }),
       );
+      return out;
+    } catch (err) {
+      const wasCancelled =
+        session.cancelled ||
+        abort.signal.aborted ||
+        (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
+      if (wasCancelled) {
+        emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
+      } else {
+        emit(formatRpcError(reqId, -32603, err instanceof Error ? err.message : String(err)));
+      }
       return out;
     } finally {
       release?.();
