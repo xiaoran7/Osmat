@@ -46,7 +46,7 @@ use win32_shell::{
     clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw, get_zoom_factor,
     init_theme_preference, initial_window_bg_rgba, install_window_shell_hooks_raw,
     is_dark_theme_enabled, set_and_persist_theme_preference, set_caption_hit_rects,
-    set_system_resume_callback, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    set_window_dark_theme_raw, set_zoom_factor, CssRect,
 };
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
@@ -104,6 +104,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     let handle = app.clone();
     thread::spawn(move || {
         let _ = release_main_webview(&handle);
+        power_wake::unregister_system_power_listener();
         stop_managed_runner();
         stop_managed_hub_child();
         power_wake::notify_watchdog_wake();
@@ -674,7 +675,7 @@ pub fn run_desktop_host() {
             let handle = app.handle().clone();
             setup_tray_icon(&handle)?;
             let resume_handle = handle.clone();
-            set_system_resume_callback(move || {
+            power_wake::set_system_resume_callback(move || {
                 let eval_handle = resume_handle.clone();
                 thread::spawn(move || {
                     if let Some(win) = eval_handle.get_webview_window("main") {
@@ -682,6 +683,9 @@ pub fn run_desktop_host() {
                     }
                 });
             });
+            if let Err(code) = power_wake::register_system_power_listener() {
+                eprintln!("Osmat power resume listener registration failed: win32 error {code}");
+            }
             if let Some((listener, token)) = instance_listener {
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
@@ -732,12 +736,14 @@ pub fn run_desktop_host() {
             if !QUIT_REQUESTED.load(Ordering::SeqCst) {
                 api.prevent_exit();
             } else if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
+                power_wake::unregister_system_power_listener();
                 stop_managed_runner();
                 stop_managed_hub_child();
                 power_wake::notify_watchdog_wake();
             }
         }
         RunEvent::Exit => {
+            power_wake::unregister_system_power_listener();
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();
                 stop_managed_hub_child();
