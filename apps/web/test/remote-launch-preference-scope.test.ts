@@ -431,4 +431,76 @@ describe('Remote launch preference scope isolation & reactive reload', () => {
     expect(window.localStorage.getItem('osmat.composer.["target","https://gw::acct-a"]')).toBeNull();
     expect(window.localStorage.getItem('osmat.v24.ui-prefs')).toBe('{"theme":"dark"}');
   });
+
+  it('persists pre-folder auto permission under scoped key, restores on same-account reload, and isolates from another account', () => {
+    const scopeA = { endpoint: 'https://gw.example', account: 'acct-a', explicitAccount: true };
+    const scopeB = { endpoint: 'https://gw.example', account: 'acct-b', explicitAccount: true };
+    const modelOptions = [
+      { id: 'gpt-5.4-pro', displayName: 'GPT-5.4 Pro', reasoningEfforts: ['low', 'high', 'xhigh'] },
+      { id: 'o3', displayName: 'o3', reasoningEfforts: ['low', 'high'] },
+    ];
+
+    setRemotePreferenceScope(scopeA);
+    let workspacePath = '';
+    const firstMountA = mountHook(() => useRemoteComposerPreferences(
+      { runnerId: 'runner-a', agent: 'codex', workspacePath },
+      modelOptions,
+      true,
+    ));
+    expect(firstMountA.get().permissionMode).toBe('bypassPermissions');
+
+    // Select auto permission before choosing a folder; preserve across model/effort updates and '.'
+    firstMountA.get().setPermissionMode('auto');
+    firstMountA.render();
+    firstMountA.get().setSelectedModel('gpt-5.4-pro');
+    firstMountA.render();
+    firstMountA.get().setEffort('xhigh');
+    firstMountA.render();
+    workspacePath = '.';
+    firstMountA.render();
+    firstMountA.get().setSelectedModel('o3');
+    firstMountA.render();
+    expect(firstMountA.get().permissionMode).toBe('auto');
+
+    // Selecting a concrete folder persists 'auto' under Account A's scoped key (never legacy unscoped key)
+    workspacePath = '/repo/app';
+    firstMountA.render();
+    expect(firstMountA.get().permissionMode).toBe('auto');
+    expect(window.localStorage.getItem(composerKey('permission', 'https://gw.example::acct-a', 'runner-a', 'codex', '/repo/app'))).toBe('auto');
+    expect(window.localStorage.getItem(composerKey('permission', 'runner-a', 'codex', '/repo/app'))).toBeNull();
+    firstMountA.unmount();
+
+    // Actual reload (fresh remount) under the same Account A restores 'auto'
+    const reloadedA = mountHook(() => useRemoteComposerPreferences(
+      { runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo/app' },
+      modelOptions,
+      true,
+    ));
+    expect(reloadedA.get().permissionMode).toBe('auto');
+    expect(reloadedA.get().selectedModel).toBe('o3');
+    expect(readRemoteChoice({ runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo/app' }).permissionMode).toBe('auto');
+    reloadedA.unmount();
+
+    // Another explicit account cannot read Account A's persisted permission on fresh mount or direct read
+    setRemotePreferenceScope(scopeB);
+    const freshMountB = mountHook(() => useRemoteComposerPreferences(
+      { runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo/app' },
+      modelOptions,
+      true,
+    ));
+    expect(freshMountB.get().permissionMode).toBe('bypassPermissions');
+    expect(readRemoteChoice({ runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo/app' }).permissionMode).toBe('bypassPermissions');
+    expect(window.localStorage.getItem(composerKey('permission', 'https://gw.example::acct-b', 'runner-a', 'codex', '/repo/app'))).toBeNull();
+    freshMountB.unmount();
+
+    // Switching back and reloading Account A still restores 'auto'
+    setRemotePreferenceScope(scopeA);
+    const reloadedAAgain = mountHook(() => useRemoteComposerPreferences(
+      { runnerId: 'runner-a', agent: 'codex', workspacePath: '/repo/app' },
+      modelOptions,
+      true,
+    ));
+    expect(reloadedAAgain.get().permissionMode).toBe('auto');
+    reloadedAAgain.unmount();
+  });
 });
