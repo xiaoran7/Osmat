@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 抽离可复用 `LazyStageSlot` 组件并完成 Web 端错误恢复与懒加载占位双语化：在 `apps/web/src/components/LazyStageSlot.tsx` 统一组合作用域 `OsmatErrorBoundary` 与按容器形态匹配（`stage` / `sidebar` / `modal` / 自定义 `fallback`）的 `Suspense` 骨架占位，替换 `App.tsx` 中 `AgentHubMainStage`、`DovetStage`、`MagpieStage`、`OsmatContextSidebar`、`CommandPaletteModal`、`CheckpointsModal` 与 `OsmatSettingsPage` 的手工边界与空白占位，避免次级面板渲染异常冒泡至根边界冲毁当前对话；增强 `OsmatErrorBoundary` 支持 `locale` / `onDismiss` / `dismissLabel`、无 `I18nProvider` 根边界语言回退、保留单次 220ms 自动恢复、将原始 `error.message` 收纳至默认折叠的 `<details>` 技术详情面板，并同步本地化 `SettingsLoadingShell` 的 `aria-label` 与双语 Vitest 回归测试。
+- 抽离可复用 `LazyStageSlot` 组件并统一 Web 端错误恢复、脱敏诊断报告与懒加载占位双语化：在 `apps/web/src/components/LazyStageSlot.tsx` 统一组合作用域 `OsmatErrorBoundary` 与按容器形态匹配（`stage` / `sidebar` / `modal` / 自定义 `fallback`）的 `Suspense` 骨架占位，替换 `App.tsx` 中 `AgentHubMainStage`、`DovetStage`、`MagpieStage`、`OsmatContextSidebar`、`CommandPaletteModal`、`CheckpointsModal` 与 `OsmatSettingsPage` 的手工边界与空白占位，避免次级面板渲染异常冒泡至根边界冲毁当前对话；整合 `OsmatErrorBoundary` 与 `apps/web/src/components/errorBoundaryDiagnostics.ts`，支持 `locale` / `onDismiss` / `dismissLabel` / `variant`、在 `try/catch` 内依次安全读取 `localStorage`（`osmat.v24.ui-prefs` / `osmat.v26.ui-prefs`）、`document.documentElement.lang` 与 `navigator.language` 回退语种、保留单次 220ms 自动恢复、捕获并幂等脱敏 `error.message` / `error.stack` / `info.componentStack`（覆盖查询参数密钥、JSON 键值凭据、URL 凭据、私钥、Bearer/JWT/API Key/回环令牌）、提供默认折叠的技术详情与一键复制诊断报告（剪贴板受限时自动展开可选中只读文本框兜底），并同步本地化 `SettingsLoadingShell` 的 `aria-label` 与双语/诊断回归测试（`apps/web/test/lazy-stage-slot-recovery.test.ts`、`apps/web/test/osmat-error-boundary.test.ts`）。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 

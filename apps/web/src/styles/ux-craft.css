@@ -223,37 +223,51 @@
 .osmat-error-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: center;
   gap: 8px;
 }
-.osmat-error-details {
-  width: min(440px, 100%);
+.osmat-error-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.osmat-error-details-wrap {
+  width: min(520px, 100%);
   text-align: left;
-  border: 1px solid var(--remote-line);
-  border-radius: 10px;
-  background: var(--cds-surface-1);
-  padding: 8px 12px;
-  font-size: 0.78rem;
+  margin-top: 4px;
+}
+.osmat-error-details-panel {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.osmat-error-copy-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1.45;
   color: var(--remote-secondary);
 }
-.osmat-error-details summary {
-  cursor: pointer;
-  font-weight: 500;
+.osmat-error-details-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 140px;
+  max-height: 240px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface-strong, var(--cds-surface-1));
   color: var(--remote-ink);
-  user-select: none;
-}
-.osmat-error-details-body {
-  margin: 8px 0 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--remote-line);
   font-family: var(--font-mono);
   font-size: 0.75rem;
   font-weight: 400;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--remote-secondary);
-  max-height: 160px;
-  overflow: auto;
+  line-height: 1.5;
+  resize: vertical;
+  user-select: text;
+  overscroll-behavior: contain;
 }
 .osmat-lazy-fallback.is-stage {
   display: flex;

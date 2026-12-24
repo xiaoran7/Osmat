@@ -140,7 +140,15 @@ describe('LazyStageSlot & OsmatErrorBoundary localized recovery', () => {
     );
     expect(retryBtn).not.toBeNull();
     (retryBtn!.props.onClick as () => void)();
-    expect(boundary.state).toEqual({ hasError: false, errorMessage: '', autoRetryCount: 0 });
+    expect(boundary.state).toMatchObject({
+      hasError: false,
+      errorMessage: '',
+      errorStack: '',
+      componentStack: '',
+      autoRetryCount: 0,
+      detailsOpen: false,
+      copyStatus: 'idle',
+    });
 
     // Unmount clears pending timer cleanly
     boundary.state = {
@@ -152,7 +160,7 @@ describe('LazyStageSlot & OsmatErrorBoundary localized recovery', () => {
     expect(clearTimeoutSpy).toHaveBeenCalled();
   });
 
-  it('hides raw error.message inside a collapsed native <details> toggle and switches zh/en copy', () => {
+  it('hides raw error.message inside collapsed technical details by default and switches zh/en copy', () => {
     const rawMessage = 'TypeError: Cannot read properties of undefined (reading foo)';
     for (const locale of ['zh', 'en'] as const) {
       const boundary = createMountedBoundary({
@@ -169,25 +177,35 @@ describe('LazyStageSlot & OsmatErrorBoundary localized recovery', () => {
         autoRetryCount: 1,
       };
 
-      const html = renderToStaticMarkup(boundary.render());
+      const collapsedTree = boundary.render();
+      const html = renderToStaticMarkup(collapsedTree);
       expect(html).toContain('osmat-context-sidebar');
       expect(html).toContain(MESSAGES[locale].errorBoundaryTitle);
       expect(html).toContain(MESSAGES[locale].errorBoundaryDesc);
       expect(html).toContain(MESSAGES[locale].errorBoundaryRetry);
       expect(html).toContain(MESSAGES[locale].errorBoundaryClose);
       expect(html).toContain(MESSAGES[locale].errorBoundaryReload);
+      expect(html).toContain(MESSAGES[locale].errorBoundaryCopyReport);
 
-      // Raw error message must NOT appear in main alert description paragraph
+      // Raw error message must NOT appear in main alert description or collapsed DOM
       const descMatch = html.match(/<p class="osmat-error-desc">([\s\S]*?)<\/p>/);
       expect(descMatch?.[1]).toBe(MESSAGES[locale].errorBoundaryDesc);
       expect(descMatch?.[1]).not.toContain(rawMessage);
+      expect(html).toContain('aria-expanded="false"');
+      expect(html).not.toContain('<textarea');
 
-      // Raw error message IS inside collapsed <details> (no `open` attribute)
-      expect(html).toContain(
-        `<details class="osmat-error-details"><summary>${MESSAGES[locale].errorBoundaryTechnicalDetails}</summary>`,
+      // Expanding technical details reveals the read-only diagnostic report containing rawMessage
+      const toggleBtn = findElement(
+        collapsedTree,
+        (el) => el.type === 'button' && el.props['aria-expanded'] === false,
       );
-      expect(html).not.toContain('<details class="osmat-error-details" open');
-      expect(html).toContain(`<pre class="osmat-error-details-body">${rawMessage}</pre>`);
+      expect(toggleBtn).not.toBeNull();
+      (toggleBtn!.props.onClick as () => void)();
+      const expandedHtml = renderToStaticMarkup(boundary.render());
+      expect(expandedHtml).toContain('aria-expanded="true"');
+      expect(expandedHtml).toContain(MESSAGES[locale].errorBoundaryHideDetails);
+      expect(expandedHtml).toContain('<textarea');
+      expect(expandedHtml).toContain(rawMessage);
     }
   });
 
@@ -219,7 +237,15 @@ describe('LazyStageSlot & OsmatErrorBoundary localized recovery', () => {
     expect(closeBtn).not.toBeNull();
     (closeBtn!.props.onClick as () => void)();
     expect(onDismiss).toHaveBeenCalledTimes(1);
-    expect(withDismiss.state).toEqual({ hasError: false, errorMessage: '', autoRetryCount: 0 });
+    expect(withDismiss.state).toMatchObject({
+      hasError: false,
+      errorMessage: '',
+      errorStack: '',
+      componentStack: '',
+      autoRetryCount: 0,
+      detailsOpen: false,
+      copyStatus: 'idle',
+    });
 
     // Root boundary without onDismiss renders only Retry and Reload
     const rootBoundary = createMountedBoundary({
