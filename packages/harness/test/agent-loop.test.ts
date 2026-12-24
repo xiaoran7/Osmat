@@ -1,4 +1,4 @@
-import { findFirstKeptEntryId, seedPriorMessages } from '../src/agent-loop-helpers.js';
+import { findAssistantCutEntryId, findFirstKeptEntryId, seedPriorMessages } from '../src/agent-loop-helpers.js';
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import type {
@@ -369,6 +369,8 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(marker.compaction?.trigger).toBe('overflow-recovery');
     expect(marker.compaction?.firstKeptEntryId).toBe(findFirstKeptEntryId(history, 2, 10));
     expect(findFirstKeptEntryId(history, 2)).toBe(history[0]?.id);
+    expect(findAssistantCutEntryId(history, 1)).toBe(marker.compaction?.firstKeptEntryId);
+    expect(findAssistantCutEntryId(history, 2)).toBeNull();
     const retry = requests[3]!.messages;
     expect(retry).toMatchObject([
       { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复上下文压缩在用户轮次边界切分未能降低 Token 时（`overflow-recovery` / `threshold` 且非 `foldOnly`）跳过压缩或中止溢出错恢复的问题：在 `packages/harness/src/agent-loop-helpers.ts` 新增纯函数 `findAssistantCutEntryId`（保持 `findFirstKeptEntryId` 签名与默认返回值向后兼容），并在 `prepareCheckpoint`（`packages/harness/src/agent-context.ts`）于用户边界切分出现 `tokensAfter >= tokensBefore` 时单次重排至最新完整 `assistant` 批次边界，完整保留工具调用/结果配对与签名思考块（Gemini `thoughtSignature`、Anthropic `thinkingBlocks`），同时维持 `manual` / `model-self-checkpoint`、`tokensAfter < tokensBefore` 提交门禁及常规多轮压缩行为不变。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
