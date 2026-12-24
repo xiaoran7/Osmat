@@ -9,7 +9,7 @@ import type { MessageImage } from '../lib/agenthubRemoteClient';
 import { IconClose } from './Icons';
 
 export interface RemoteMessageImagesProps {
-  images?: ReadonlyArray<MessageImage>;
+  images?: ReadonlyArray<MessageImage & { id?: string }>;
   align?: 'user' | 'assistant' | 'composer';
   isEn?: boolean;
   onRemove?: (index: number) => void;
@@ -68,7 +68,7 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
         {images.map((img, idx) => {
           const src = `data:${img.media_type};base64,${img.data}`;
           const label = isEn ? `Image ${idx + 1}` : `图片 ${idx + 1}`;
-          const key = `${idx}-${img.name ?? img.media_type}-${img.data.length}`;
+          const key = img.id ?? `${idx}-${img.name ?? img.media_type}-${img.data.length}`;
           const thumbnail = (
             <button
               key={key}

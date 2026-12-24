@@ -94,6 +94,11 @@ export class PlatformAccountError extends Error {
   }
 }
 
+export function isPermanentVerificationTokenError(error: unknown): boolean {
+  return error instanceof PlatformAccountError
+    && (error.status === 400 || error.status === 404 || error.status === 410);
+}
+
 export interface PlatformGatewayContextValue {
   enabled: boolean;
   account: PlatformAccountView | null;

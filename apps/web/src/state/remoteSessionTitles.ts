@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   fetchRemoteEventsPage, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { hasTranscriptContent } from './agentHubDiff';
-import { setCachedRemoteSessionEvents } from './agentHubPreload';
+import { getPromptTitleVersion, setCachedRemoteSessionEvents, subscribePromptTitleVersion } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
+
+export function usePromptTitleVersion(): number {
+  return useSyncExternalStore(subscribePromptTitleVersion, getPromptTitleVersion, getPromptTitleVersion);
+}
 
 const MAX_TITLE_PROBES = 12;
 
