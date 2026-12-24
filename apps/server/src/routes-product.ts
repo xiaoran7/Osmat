@@ -457,7 +457,7 @@ export async function handleOsmatProductRoute(
       ...(typeof body.notificationsEnabled === 'boolean' ? { notificationsEnabled: body.notificationsEnabled } : {}),
     };
     productStore.updateSettings(patch);
-    invalidateMagpieDiscoveryCache();
+    invalidateMagpieDiscoveryCache(store);
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;

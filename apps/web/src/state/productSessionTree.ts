@@ -166,6 +166,47 @@ export function buildSiblingBranchIndex(
   return index;
 }
 
+export interface EntryBranchResolution {
+  found: boolean;
+  onActiveBranch: boolean;
+  targetLeafId: string | null;
+}
+
+/**
+ * Resolves whether `entryId` is already on the active branch or lives on an inactive branch,
+ * returning the deepest descendant leaf ID so jumping to `entryId` preserves downstream turns.
+ */
+export function resolveLeafIdContainingEntry(
+  entries: ReadonlyArray<SessionTreeEntry>,
+  entryId: string,
+  activeLeafId?: string | null,
+): EntryBranchResolution {
+  const target = entryId.trim();
+  if (!target || entries.length === 0) {
+    return { found: false, onActiveBranch: false, targetLeafId: null };
+  }
+  if (!entries.some((e) => e.id === target)) {
+    return { found: false, onActiveBranch: false, targetLeafId: null };
+  }
+  const activeBranch = getSessionActiveBranchEntries(entries, activeLeafId);
+  if (activeBranch.some((e) => e.id === target)) {
+    return { found: true, onActiveBranch: true, targetLeafId: null };
+  }
+  const lastChild = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.parentId) lastChild.set(entry.parentId, entry.id);
+  }
+  let current = target;
+  const seen = new Set<string>();
+  while (lastChild.has(current)) {
+    seen.add(current);
+    const next = lastChild.get(current)!;
+    if (seen.has(next)) break;
+    current = next;
+  }
+  return { found: true, onActiveBranch: false, targetLeafId: current };
+}
+
 function activeLeaf(session: PersistentChatSession): string | null {
   const { entries, activeLeafId } = session;
   if (activeLeafId === null) return null;
@@ -293,4 +334,34 @@ export function settleSessionQueue(queues: Record<string, QueuedFollowUpItem[]>,
   const heads = Object.values(queues).flatMap(items => items[0] && !items[0].paused ? [items[0]] : []);
   const next = pending?.[0] ?? heads.sort((left, right) => left.createdAt - right.createdAt)[0];
   return { queues, next: paused ? undefined : next };
+}
+
+export function mergeLoadedSessionIntoList(
+  previous: readonly PersistentChatSession[],
+  fresh: PersistentChatSession,
+  before: PersistentChatSession | undefined,
+  live: readonly SessionTreeEntry[] | null,
+): { sessions: PersistentChatSession[]; resolved: PersistentChatSession } {
+  const id = fresh.sessionId;
+  let resolved: PersistentChatSession = fresh;
+  const exists = previous.some((session) => session.sessionId === id);
+  const sessions = exists
+    ? previous.map((session) => {
+        if (session.sessionId !== id) return session;
+        if (live) {
+          resolved = mergeStreamingSessionHistory(fresh, session, live);
+          return resolved;
+        }
+        if (session.activeLeafId !== before?.activeLeafId && session.entries.length) {
+          if (!before?.entries.length && session.entries[0]?.kind !== 'user') {
+            resolved = mergeStreamingSessionHistory(fresh, session, session.entries);
+            return resolved;
+          }
+          resolved = session;
+          return session;
+        }
+        return fresh;
+      })
+    : [fresh, ...previous];
+  return { sessions, resolved };
 }
