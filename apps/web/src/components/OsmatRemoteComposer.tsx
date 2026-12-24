@@ -8,6 +8,7 @@ import { localComposerPermission } from '../lib/composerPermissions';
 import {
   clearAcceptedLocalDraft,
   formatQuotedPrompt,
+  shouldClearSubmittedDraft,
   submitRemoteWorkspaceLaunch,
 } from '../lib/composerSubmitPreflight';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
@@ -338,16 +339,25 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     const queuedImgs = attachedImages.length > 0
       ? attachedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }))
       : undefined;
-    composerTextRef.current = '';
-    writeSessionDraft(draftScopeKey, '');
-    store.setComposerText('');
-    if (store.quotes.length > 0) store.clearQuotes();
-    if (queuedImgs) store.clearImageAttachments?.();
+    const submittedDraft = composerTextRef.current;
+    const submittedScopeKey = draftScopeKey;
+    const submittedSessionId = activeSid ?? '';
+    const submittedQuoteIds = store.quotes.map((q) => q.id);
+    const submittedImageIds = attachedImages.map((img) => img.id);
+    const clearSubmitted = () => {
+      const clearLiveText = draftScopeKeyRef.current === submittedScopeKey
+        && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
+      clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
+      if (clearLiveText) store.setComposerText('');
+      if (submittedQuoteIds.length > 0) store.clearQuotes(submittedSessionId, submittedQuoteIds);
+      if (submittedImageIds.length > 0) store.clearImageAttachments?.(submittedSessionId, submittedImageIds);
+    };
     if (runningSendIntent(runningSend, alternate) === 'queue') {
       store.enqueuePrompt(fullText, activeSid, queuedImgs);
+      clearSubmitted();
       store.pushToast(locale === 'en' ? 'Queued for next turn' : '已排入下一轮自动发送');
     } else {
-      void store.steerActiveRun(fullText, queuedImgs);
+      void store.steerActiveRun(fullText, queuedImgs, { targetSessionId: activeSid, onAccepted: clearSubmitted });
     }
   };
 
@@ -363,7 +373,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     if (activeRemoteLaunch) {
       submitRemoteWorkspaceLaunch({
         activeRemoteLaunch, activeRemoteAgentId, agentHub, desktop, isPlatformGateway, isEn, store, composerText,
-        composerTextRef, draftScopeKey, attachedImages, remoteModelId, effectiveRemoteEffort,
+        composerTextRef, draftScopeKey, draftScopeKeyRef, attachedImages, remoteModelId, effectiveRemoteEffort,
         remotePermissionMode, launchingRemoteRef, setLaunchingRemote, setOpenMenu, onOpenRemoteSession,
       });
       return;

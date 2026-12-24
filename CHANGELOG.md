@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机流式插话（`steerActiveRun`）受理前误清草稿/引用/图片及流结算竞态丢消息问题，并在受理回执时按已提交的引用/图片 ID 精确清理，保留延迟受理期间同会话新增的引用与图片；补齐远端 `AgentHubComposer` 发送前 10 MiB 信封预算预检；按提交作用域与已提交 ID 隔离远端工作区启动 `onOpen` 清理，避免跨会话或同会话延迟受理误清。
+
 - 修复 Web 远端多页历史加载在首页渐进渲染后、后续分页失败（如 HTTP 502）时提前写入已验证游标与缓存新鲜时间戳导致静默截断的问题：`onPage` 写入缓存改为 `preserveHttpCursor: true`，在未中止的后续分页失败时自动调度有界后台重试（最多 5 次，抽离 `planHistoryRetry` / `resolveFailedHistoryRetry` / `resolveLoadedHistoryRetry` / `applyHistoryRetryDecision` 保持 `useAgentHubStore.ts <= 800` 行），重试耗尽后转为 `historyFailed` 保留已渲染首页内容且支持手动重载恢复；切换会话或手动重载时显式取消旧会话待执行的 `pending-hist:` 重试计时器，并保留首次快照加载失败的错误出口。
 
 - 首次启动引导与无模型错误恢复：`server-hub` 首次引导完成后若未发现模型且未配置上游地址/密钥，欢迎页展示 `.welcome-gateway-banner` 并直达「设置 → 连接与模型」；`run_error` 新增可选 `code: "no_model"`，前端缺失模型报错切换为中英双语提示并在 Toast 与时间线消息内提供一键前往模型设置入口。
@@ -261,6 +263,7 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+>>>>>>> origin/main
 >>>>>>> origin/main
 >>>>>>> origin/main
 

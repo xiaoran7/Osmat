@@ -42,6 +42,12 @@ export interface SendPromptOptions {
   onAccepted?: () => void;
 }
 
+export interface SteerActiveRunOptions {
+  queuedId?: string;
+  targetSessionId?: string;
+  onAccepted?: () => void;
+}
+
 export interface ProductRunActionsDeps {
   connectionMode: ConnectionRuntimeMode;
   settings: ProductSettingsState;
@@ -468,21 +474,46 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, activeRunSettledRef, manualAbortedRef,
   ]);
 
-  const steerActiveRun = useCallback(async (text: string, images?: WireImageAttachment[], queuedId?: string) => {
+  const steerActiveRun = useCallback(async (
+    text: string,
+    images?: WireImageAttachment[],
+    optsOrQueuedId?: string | SteerActiveRunOptions,
+  ): Promise<boolean> => {
+    const opts = typeof optsOrQueuedId === 'string' ? { queuedId: optsOrQueuedId } : optsOrQueuedId;
+    const queuedId = opts?.queuedId;
     const clean = text.trim() || (images?.length ? '请分析附带的图片。' : '');
+    if (!clean || promoting.current) return false;
     const cur = streamingRunRef.current;
-    if (!clean || !cur || (queuedId && promoting.current)) return;
-    const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
-    const sending = steerActiveProductRun(base, connectionMode, cur.runId, clean, images);
-    if (queuedId) promoting.current = sending;
-    if (await sending) {
-      if (queuedId) removeQueuedPrompt(queuedId);
-    } else {
-      if (!queuedId) enqueuePrompt(clean, cur.sessionId, images);
-      pushToast('未能立即发送，消息已保留在队列中');
+    if (!cur) {
+      const targetSid = opts?.targetSessionId ?? activeSessionIdRef.current;
+      if (queuedId || !targetSid) return false;
+      return sendPromptRef.current(clean, targetSid, {
+        ...(images?.length ? { images } : {}),
+        onAccepted: opts?.onAccepted,
+      });
     }
-    if (queuedId) promoting.current = null;
-  }, [connectionMode, enqueuePrompt, pushToast, removeQueuedPrompt, streamingRunRef]);
+    const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
+    const work = (async (): Promise<boolean> => {
+      const ok = await steerActiveProductRun(base, connectionMode, cur.runId, clean, images).catch(() => false);
+      if (ok) {
+        if (queuedId) removeQueuedPrompt(queuedId);
+        opts?.onAccepted?.();
+        return true;
+      }
+      if (!queuedId) {
+        enqueuePrompt(clean, cur.sessionId, images);
+        opts?.onAccepted?.();
+      }
+      pushToast('未能立即发送，消息已保留在队列中');
+      return !queuedId;
+    })();
+    promoting.current = work;
+    try {
+      return await work;
+    } finally {
+      if (promoting.current === work) promoting.current = null;
+    }
+  }, [activeSessionIdRef, connectionMode, enqueuePrompt, pushToast, removeQueuedPrompt, sendPromptRef, streamingRunRef]);
 
   const abortRun = useCallback(async () => {
     const cur = streamingRunRef.current;

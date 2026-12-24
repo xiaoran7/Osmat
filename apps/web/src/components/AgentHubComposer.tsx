@@ -50,6 +50,11 @@ import {
   syncRemoveRemoteAttachmentById,
   type SerializedAttachmentQueue,
 } from '../lib/composerAttachmentIntake';
+import {
+  exceedsRemoteCommandBudget,
+  REMOTE_PAYLOAD_TOO_LARGE_EN,
+  REMOTE_PAYLOAD_TOO_LARGE_ZH,
+} from '../lib/composerSubmitPreflight';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
@@ -484,15 +489,32 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
       return;
     }
+    const prompt = text || (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。');
+    const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
+    const resolvedEffort = effectiveEffort || undefined;
+    const wireAttachments = attachments.length > 0 ? attachments : undefined;
+    if (exceedsRemoteCommandBudget({
+      mode: 'send_prompt',
+      hubSessionId: session.hubSessionId,
+      hostGeneration: session.hostGeneration ?? null,
+      promptText: prompt,
+      attachments: wireAttachments,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      permissionMode,
+    })) {
+      onToast?.(isEn ? REMOTE_PAYLOAD_TOO_LARGE_EN : REMOTE_PAYLOAD_TOO_LARGE_ZH);
+      return;
+    }
     imeGuard.reset();
     submitting.current = true;
     setOpenPopover(null);
     void onSubmitPrompt({
-      prompt: text || (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'),
-      model: selectedModel || (session.agent === 'codex' ? session.model : undefined),
+      prompt,
+      model: resolvedModel,
       permissionMode,
-      effort: effectiveEffort || undefined,
-      attachments: attachments.length > 0 ? attachments : undefined,
+      effort: resolvedEffort,
+      attachments: wireAttachments,
     }, runningSendIntent(runningSend, alternate) === 'queue').finally(() => { submitting.current = false; });
   };
 
