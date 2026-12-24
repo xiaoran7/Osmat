@@ -30,7 +30,10 @@ export function describeTurnFailure(result: WireTurnResult, resumesUsed: number)
   return `${message} (stream interrupted ${resumesUsed + 1} times in a row; stopped resuming. Try smaller steps or another model.)`;
 }
 
-const ANNOUNCE_ZH = /^(?:好的?|嗯|行|那么?|接下来|然后)?(?:我|让我)(?:这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|^(?:这就|马上|立刻|立即|接下来)(?:去|来|开始|处理)|^正在|^(?:好的?|那么?|接下来|然后)?我(?:会|将)(?:先|再|继续|接着)?(?:运行|执行|检查|查看|修复|修改|更新|读取|搜索|测试|验证|分析|实现|添加|编写)/;
+const STEP_ZH = '(?:(?:这就|马上|立刻|立即|现在|先|再|来|去|开始|接着|继续)(?:把.{1,30}?)?)*';
+/** Only work that needs a tool: summarizing, explaining or giving an example is done by the reply itself. */
+const ACTION_ZH = '(?:(?:运行|执行|检查|排查|查看|查找|查|看|读取?|搜索?|找|定位|打开|修复|修改|修正|修|改|更新|处理|测试|测|跑|验证|确认|分析|调研|实现|添加|新增|补|编写|写|创建|新建|删除?|清理|重构|重试|安装|构建|编译|部署|提交|推送|拉取|下载|启动|重启)(?!不)|(?:开始|继续)$)';
+const ANNOUNCE_ZH = new RegExp(`^(?:好的?|嗯|行|那么?|接下来|然后)?(?:让我|我(?=这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|我[会将]|正在|(?=这就|马上|立刻|立即)|(?<=接下来))${STEP_ZH}${ACTION_ZH}`);
 const ANNOUNCE_EN = /^(?:(?:ok|okay|now|next|then|first)\s+)?(?:let me|i'll|i will|i'm going to|i am going to)\s+(?:(?:now|first|quickly|also|then)\s+)?(?:check|look|run|start|begin|investigate|fix|update|read|search|open|inspect|review|test|write|create|add|implement|find|explore|examine|debug|verify|edit|modify|install|build|fetch|analy[sz]e)\b/;
 const NOT_ANNOUNCEMENT = /如果|要是|的话|是否|要不要|需要我|等你|等您|先到这|先这样|关注|留意|\bif\b|\bwhether\b|\bonce you\b|\bwhen you\b|\bwould you\b|\blet me know\b/;
 

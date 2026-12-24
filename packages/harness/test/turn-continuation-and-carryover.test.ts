@@ -90,10 +90,10 @@ describe('stream interruption resume', () => {
 });
 
 describe('announced next step', () => {
-  it.each(['好的，我来看一下。', '问题找到了，我来修复：', 'Let me check the logs:', '接下来我会运行测试：', '```js\nconst fence = "```";\n```\n我来修复。', 'Found it. Let me check the logs.', "OK, I'll now fix the parser"])('detects %s', (text) => {
+  it.each(['好的，我来看一下。', '我会检查日志。', '我先跑一遍测试。', '我现在去修复。', '我来把测试跑一遍。', '让我先查一下日志', '接下来处理接口', '正在运行测试', '马上开始处理', '我现在开始。', '问题找到了，我来修复：', 'Let me check the logs:', '接下来我会运行测试：', '```js\nconst fence = "```";\n```\n我来修复。', 'Found it. Let me check the logs.', "OK, I'll now fix the parser"])('detects %s', (text) => {
     expect(announcesNextStep(text)).toBe(true);
   });
-  it.each(['已完成，测试通过。', '如果需要，我来改', '要我先看一下吗？', 'Let me know if you need more.', 'If you want, I will update the docs.',
+  it.each(['已完成，测试通过。', '我现在不能执行这个命令。', '我先总结一下。', '我来举个例子。', '我现在看不到日志。', '我先不修改代码。', '我会不再检查日志。', '我来解释原因。', '如果需要，我来改', '要我先看一下吗？', 'Let me know if you need more.', 'If you want, I will update the docs.',
     'If you want me to inspect the repository, let me know:', '结果如下：', '完成后我会通知你。', 'if condition:', '写法如下：\n```python\nif condition:\n```', '```\nlet me check\n```', '我来写一个示例：\n```js\nrun();\n```', ''])('ignores %s', (text) => {
     expect(announcesNextStep(text)).toBe(false);
   });
