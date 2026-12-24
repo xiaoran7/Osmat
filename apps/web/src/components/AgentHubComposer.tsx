@@ -65,6 +65,7 @@ import {
   applyAutocompleteSelectionWithCursor,
   ComposerSlashAndFileMenu,
   computeAcceptedSlashDismissKey,
+  computeOpenSlashDraft,
   resolveComposerAutocomplete,
   type ComposerAutocompleteItem,
 } from './ComposerSlashAndFileMenu';
@@ -106,6 +107,7 @@ export interface AgentHubComposerProps {
   runningSend?: RunningSendMode;
   queueLength?: number;
   sendingQueued?: boolean;
+  queueMutating?: boolean;
   queuedState?: 'waiting' | 'sending' | 'failed';
   queueIndex?: number;
   onQueueIndexChange?: (index: number) => void;
@@ -239,17 +241,7 @@ export function enqueueAgentHubAttachments(
   });
 }
 
-export function computeOpenSlashDraft(draft: string): { nextText: string; nextCursor: number } {
-  const trimmedStart = draft.trimStart();
-  if (trimmedStart.startsWith('/')) {
-    const wsIdx = trimmedStart.search(/\s/);
-    return {
-      nextText: trimmedStart,
-      nextCursor: wsIdx >= 0 ? wsIdx : trimmedStart.length,
-    };
-  }
-  return { nextText: `/${draft}`, nextCursor: 1 };
-}
+export { computeOpenSlashDraft };
 
 export const AgentHubComposer = memo(function AgentHubComposer({
   session,
@@ -276,6 +268,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   runningSend,
   queueLength = 1,
   sendingQueued = false,
+  queueMutating = false,
   queuedState,
   queueIndex = 0,
   onQueueIndexChange,
@@ -491,7 +484,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const submit = (alternate = false) => {
-    if (voice.active || submitting.current) return;
+    if (voice.active || submitting.current || queueMutating) return;
     const queueIntent = runningSendIntent(runningSend, alternate) === 'queue';
     const canDirectNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueIntent);
     if (desktopOccupied || controlPending || (!canDirectNow && !canEnqueuePrompt)) {
@@ -750,7 +743,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} canSend={canSend && !writeBlocked && !turnTransition}
+        <ComposerToolbar voice={voice} canSend={canSend && !writeBlocked && !turnTransition} sendDisabled={queueMutating}
           sendLabel={writeBlocked && writeBlockedReason ? writeBlockedReason : willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
           onStop={canInterruptTurn ? onInterrupt : undefined}
           stopDisabled={turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting')}
